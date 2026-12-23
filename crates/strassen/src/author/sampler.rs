@@ -417,6 +417,8 @@ pub struct StepInfo {
     sigma: f32,
     sigma_next: f32,
     timestep: f32,
+    regime: u32,
+    stream_active_mask: u64,
     is_terminal: bool,
     tables: Arc<BTreeMap<&'static str, f32>>,
     noise_stream: Option<NoiseStream>,
@@ -465,6 +467,23 @@ impl StepInfo {
     #[inline]
     pub fn guided(&self) -> bool {
         self.guided
+    }
+
+    /// Structural regime ID for this step (defaults to `0` unless set via [`Sampler::with_step_regimes`]).
+    #[inline]
+    pub fn regime(&self) -> u32 {
+        self.regime
+    }
+
+    #[inline]
+    pub(crate) fn stream_active_mask(&self) -> u64 {
+        self.stream_active_mask
+    }
+
+    #[inline]
+    pub(crate) fn with_stream_active_mask(mut self, mask: u64) -> Self {
+        self.stream_active_mask = mask;
+        self
     }
 
     /// Set this step's `guided` flag according to `interval` for explicit `Request::advance` loops.
@@ -579,6 +598,8 @@ impl DynamicStepInput {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StepFactReads {
     pub(crate) read_index: bool,
+    pub(crate) read_regime: bool,
+    pub(crate) read_stream_active_mask: u64,
     #[allow(dead_code)]
     pub(crate) read_stage: bool,
     pub(crate) read_guided: bool,
@@ -1005,6 +1026,27 @@ impl<'g> Step<'g> {
     pub fn index(&self) -> usize {
         self.facts.borrow_mut().read_index = true;
         self.step_info.index
+    }
+
+    /// Host fact: structural regime ID configured via [`Sampler::with_step_regimes`] (defaults to
+    /// `0`). Reading joins the recording key by regime rather than per-step index so steps sharing
+    /// a regime (e.g. dense prefix vs sparse suffix) reuse one compiled graph!
+    #[inline]
+    pub fn regime(&self) -> u32 {
+        self.facts.borrow_mut().read_regime = true;
+        self.step_info.regime
+    }
+
+    /// Host fact for multi-stream sampling: whether stream `stream_index` has a non-zero update
+    /// `dt` on this step. Reading joins the recording key for that stream bit only.
+    #[inline]
+    pub fn stream_active(&self, stream_index: usize) -> bool {
+        if stream_index >= 64 {
+            return false;
+        }
+        let bit = 1u64 << stream_index;
+        self.facts.borrow_mut().read_stream_active_mask |= bit;
+        (self.step_info.stream_active_mask & bit) != 0
     }
 
     /// Host fact: stage index within a multi-stage update (0 = predictor, 1 = corrector).
@@ -1467,6 +1509,14 @@ pub struct Sampler {
     vp_alphas: Option<Vec<f32>>,
     increasing: bool,
     schedule_offset: usize,
+    #[serde(skip)]
+    step_regimes: Option<Vec<u32>>,
+    #[serde(skip)]
+    global_step_offset: usize,
+    #[serde(skip)]
+    global_total_steps: Option<usize>,
+    #[serde(skip)]
+    progress_stage: Option<&'static str>,
     tables: BTreeMap<&'static str, Vec<f32>>,
     #[serde(skip)]
     tensor_tables: BTreeMap<&'static str, Vec<HostTensor>>,
@@ -1617,6 +1667,10 @@ impl Sampler {
             vp_alphas,
             increasing,
             schedule_offset: 0,
+            step_regimes: None,
+            global_step_offset: 0,
+            global_total_steps: None,
+            progress_stage: Some("sampling"),
             tables: BTreeMap::new(),
             tensor_tables: BTreeMap::new(),
             noise_stream: None,
@@ -1745,6 +1799,7 @@ impl Sampler {
                         self.sigmas = next_s;
                         self.model_timesteps = next_t;
                         self.vp_alphas = None;
+                        self.step_regimes = None;
                         self.tables.clear();
                         self.tensor_tables.clear();
                         self.schedule_offset =
@@ -1799,6 +1854,7 @@ impl Sampler {
                         }
                         self.sigmas = next_s;
                         self.model_timesteps = next_t;
+                        self.step_regimes = None;
                         self.tables.clear();
                         self.tensor_tables.clear();
                         self.schedule_offset =
@@ -1837,6 +1893,9 @@ impl Sampler {
         self.model_timesteps = self.model_timesteps[start..].to_vec();
         if let Some(ref alphas) = self.vp_alphas {
             self.vp_alphas = Some(alphas[start..].to_vec());
+        }
+        if let Some(ref regimes) = self.step_regimes {
+            self.step_regimes = (start < regimes.len()).then(|| regimes[start..].to_vec());
         }
         for rows in self.tables.values_mut() {
             if start < rows.len() {
@@ -1955,6 +2014,73 @@ impl Sampler {
         })
     }
 
+    /// Attach per-step structural regime IDs (`len == num_steps`) read via [`Step::regime`] so
+    /// steps sharing a regime (e.g. dense prefix vs sparse suffix) reuse one compiled graph.
+    pub fn with_step_regimes(mut self, regimes: Vec<u32>) -> AuthorResult<Self> {
+        let n = self.num_steps();
+        if regimes.len() != n {
+            return Err(err_op(
+                "Sampler::with_step_regimes",
+                format!("step regimes must have {n} entries, got {}", regimes.len()),
+            ));
+        }
+        self.step_regimes = Some(regimes);
+        Ok(self)
+    }
+
+    /// Configure global `(step_offset, total_steps)` for multi-phase schedules so progress events
+    /// and cooperative `StepYieldGate` boundaries use global step coordinates across phases.
+    pub fn with_step_window(
+        mut self,
+        step_offset: usize,
+        total_steps: usize,
+    ) -> AuthorResult<Self> {
+        let n = self.num_steps();
+        if total_steps == 0 || step_offset.saturating_add(n) > total_steps {
+            return Err(err_op(
+                "Sampler::with_step_window",
+                format!(
+                    "step window [{step_offset}..{}) exceeds total_steps={total_steps}",
+                    step_offset.saturating_add(n)
+                ),
+            ));
+        }
+        self.global_step_offset = step_offset;
+        self.global_total_steps = Some(total_steps);
+        Ok(self)
+    }
+
+    /// Configure the progress stage label (`Some("denoising")`) or suppress progress emission
+    /// (`None`, e.g. for distributed follower ranks or inner refinement passes).
+    #[inline]
+    pub fn with_progress_stage(mut self, stage: Option<&'static str>) -> Self {
+        self.progress_stage = stage;
+        self
+    }
+
+    #[inline]
+    pub fn step_regime_at(&self, index: usize) -> u32 {
+        self.step_regimes
+            .as_ref()
+            .and_then(|r| r.get(index).copied())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn global_step_index(&self, local_index: usize) -> usize {
+        self.global_step_offset.saturating_add(local_index)
+    }
+
+    #[inline]
+    pub fn global_total_steps(&self) -> usize {
+        self.global_total_steps.unwrap_or_else(|| self.num_steps())
+    }
+
+    #[inline]
+    pub fn progress_stage(&self) -> Option<&'static str> {
+        self.progress_stage
+    }
+
     /// Attach a deterministic [`NoiseStream`] backing [`Step::noise`] draws during sampling.
     #[inline]
     pub fn with_noise(mut self, stream: NoiseStream) -> Self {
@@ -2049,6 +2175,8 @@ impl Sampler {
                 sigma,
                 sigma_next,
                 timestep,
+                regime: self.step_regime_at(index),
+                stream_active_mask: 0,
                 is_terminal,
                 tables: Arc::new(row_tables),
                 noise_stream: noise_stream.clone(),
