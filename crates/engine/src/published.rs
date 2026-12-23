@@ -451,6 +451,11 @@ impl Publisher {
         observe: Option<Observer>,
         stop: Option<&Stop>,
     ) -> Result<Prepared, Failure> {
+        for choice in &request.choices {
+            for adapter in &choice.adapters {
+                adapter.refuse_retired_scale()?;
+            }
+        }
         if let Ok(Some(prepared)) = self.held(service, actor, request) {
             return Ok(prepared);
         }
@@ -1261,6 +1266,14 @@ impl Publisher {
         actor: &str,
         request: &Request,
     ) -> io::Result<Option<Prepared>> {
+        if request
+            .choices
+            .iter()
+            .flat_map(|choice| choice.adapters.iter())
+            .any(|adapter| adapter.retired_scale.is_some())
+        {
+            return Ok(None);
+        }
         let held = match &request.installed {
             Some(installed) => Some(installed.clone()),
             None => match self.held_by_alias(service, actor, request) {

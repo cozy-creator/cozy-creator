@@ -575,7 +575,7 @@ pub(crate) async fn recommended_groups(
             for adapter in models
                 .iter()
                 .flat_map(|choice| choice.adapters.iter())
-                .filter(|a| a.strength.is_empty())
+                .filter(|a| a.strength.is_empty() && a.retired_scale.is_none())
             {
                 if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
                     && org != "local"
@@ -642,7 +642,7 @@ pub(crate) async fn recommended_groups(
         for adapter in models
             .iter_mut()
             .flat_map(|choice| choice.adapters.iter_mut())
-            .filter(|a| a.strength.is_empty())
+            .filter(|a| a.strength.is_empty() && a.retired_scale.is_none())
         {
             let mut strength = None;
             if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
