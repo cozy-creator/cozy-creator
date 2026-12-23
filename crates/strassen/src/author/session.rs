@@ -2348,13 +2348,16 @@ mod tests {
         s.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let phases = [1.0_f32, 2.0, 3.0, 4.0]; // Dense DiT, Sparse DiT, Video VAE, Audio VAE
         for round in 0..2 {
-            let mut h = SessionRequestHost::new(&mut s);
-            with_request(&mut h, |r| {
-                for &scale in &phases {
-                    let x = ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
-                    let _ = ready(r.compute(&x, |ops, t| ops.scale(t, scale))).unwrap();
-                }
-            });
+            {
+                let mut h = SessionRequestHost::new(&mut s);
+                with_request(&mut h, |r| {
+                    for &scale in &phases {
+                        let x =
+                            ready(r.import(HostTensor::from_f32(&[1.0], [1]).unwrap())).unwrap();
+                        let _ = ready(r.compute(&x, |ops, t| ops.scale(t, scale))).unwrap();
+                    }
+                });
+            }
             if round == 0 {
                 assert_eq!(s.plan_cache_misses(), 4);
                 assert_eq!(s.plan_cache_hits(), 0);
