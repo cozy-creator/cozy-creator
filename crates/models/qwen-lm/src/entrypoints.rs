@@ -32,13 +32,13 @@ const LLM_PLAN_SLOT: &str = "llm_plan";
 const MEDIA_MARKER: &str = "<__media__>";
 
 /// Declared single-text output document (`{"text": "..."}`) for `write` and `qwen3/caption`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
 pub struct TextOutput {
     pub text: String,
 }
 
 /// Declared multi-text output document (`{"texts": [...]}`) for `ask` and `qwen3.5/caption`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
 pub struct TextBatchOutput {
     pub texts: Vec<String>,
 }
