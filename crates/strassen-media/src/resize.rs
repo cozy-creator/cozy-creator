@@ -1176,6 +1176,46 @@ pub fn resize_lanczos_rgba8_premultiplied(
     Ok(dst)
 }
 
+/// Aspect-preserving downscale of packed RGBA8 (`[h, w, 4]`) so its longest edge does not exceed
+/// `max_edge`, using premultiplied-alpha Lanczos-3 resampling ([`resize_lanczos_rgba8_premultiplied`])
+/// so transparent pixels never bleed dark/colored fringes into adjacent opaque edges.
+pub fn fit_resize_rgba8_lanczos(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    max_edge: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| MediaError::Geometry("fit_resize_rgba8_lanczos size overflow".into()))?;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "fit_resize_rgba8_lanczos invalid dims: {w}x{h} (len={})",
+            rgba.len()
+        )));
+    }
+    let longest = w.max(h);
+    if max_edge == 0 || longest <= max_edge {
+        return Ok((w, h, rgba));
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let dw = (f64::from(w) * scale).round().max(1.0) as u32;
+    let dh = (f64::from(h) * scale).round().max(1.0) as u32;
+    if (dw, dh) == (w, h) {
+        return Ok((w, h, rgba));
+    }
+    let resized = resize_lanczos_rgba8_premultiplied(
+        &rgba,
+        w as usize,
+        h as usize,
+        dw as usize,
+        dh as usize,
+        RoundingMode::TiesToEven,
+    )?;
+    Ok((dw, dh, resized))
+}
+
 /// Zero-stretch cover-crop premultiplied Lanczos-3 resize for packed RGBA8
 /// (`[src_h, src_w, 4]` -> `[dst_h, dst_w, 4]`).
 pub fn resize_cover_crop_rgba8(
@@ -1621,5 +1661,61 @@ mod tests {
         assert!(out_chw[..16].iter().all(|&v| v < 1e-4));
         assert!(out_chw[16..32].iter().all(|&v| (v - 1.0).abs() < 1e-4));
         assert!(out_chw[32..].iter().all(|&v| v < 1e-4));
+    }
+
+    #[test]
+    fn fit_resize_rgba8_lanczos_preserves_alpha_without_dark_fringes() {
+        // 16x8 image: left half pure opaque red `(255, 0, 0, 255)`, top-right transparent black
+        // `(0, 0, 0, 0)`, bottom-right transparent garbage green `(0, 255, 0, 0)`.
+        let mut rgba = Vec::with_capacity(16 * 8 * 4);
+        for y in 0..8 {
+            for x in 0..16 {
+                let px = if x < 8 {
+                    [255u8, 0, 0, 255]
+                } else if y < 4 {
+                    [0u8, 0, 0, 0]
+                } else {
+                    [0u8, 255, 0, 0]
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+
+        // max_edge >= longest or 0 is a no-op returning identical dimensions & bytes.
+        assert_eq!(
+            fit_resize_rgba8_lanczos(rgba.clone(), 16, 8, 16).unwrap(),
+            (16, 8, rgba.clone())
+        );
+        assert_eq!(
+            fit_resize_rgba8_lanczos(rgba.clone(), 16, 8, 0).unwrap(),
+            (16, 8, rgba.clone())
+        );
+        assert!(fit_resize_rgba8_lanczos(vec![0u8; 4], 2, 2, 1).is_err());
+
+        // Downscaling to max_edge=8 produces 8x4 with ZERO dark or green fringe bleeding on
+        // opaque/edge pixels and exact `[0, 0, 0, 0]` on fully transparent pixels.
+        let (dw, dh, out) = fit_resize_rgba8_lanczos(rgba, 16, 8, 8).unwrap();
+        assert_eq!((dw, dh), (8, 4));
+        let mut saw_opaque = false;
+        let mut saw_transparent = false;
+        for px in out.chunks_exact(4) {
+            if px[3] > 0 {
+                saw_opaque = true;
+                assert!(
+                    px[0] >= 250 && px[1] == 0 && px[2] == 0,
+                    "alpha fringe leak in {px:?}"
+                );
+            } else {
+                saw_transparent = true;
+                assert_eq!(px, &[0u8, 0, 0, 0][..]);
+            }
+        }
+        assert!(saw_opaque && saw_transparent);
+
+        // Semi-transparent constant field preserves exact RGB and alpha across downscale.
+        let semi = [40u8, 120, 220, 128].repeat(12 * 8);
+        let (sw, sh, semi_out) = fit_resize_rgba8_lanczos(semi, 12, 8, 6).unwrap();
+        assert_eq!((sw, sh), (6, 4));
+        assert!(semi_out.chunks_exact(4).all(|px| px == [40, 120, 220, 128]));
     }
 }

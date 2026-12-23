@@ -395,7 +395,7 @@ async fn run_qwen2_entrypoint<'r>(
         "Qwen-Image 2.1 pure #[entrypoint] stage timings"
     );
     req.set_output_meta("steps", serde_json::json!(actual_steps));
-    finish_rgba8_webp_output(req, rgba, out_w, out_h, None, false).await
+    finish_rgba8_webp_output(req, rgba, out_w, out_h, None).await
 }
 
 // ============================================================================

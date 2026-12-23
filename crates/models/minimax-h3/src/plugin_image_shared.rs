@@ -17,7 +17,6 @@ use strassen_media::edit_frame::EditFrame;
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
 };
-use strassen_media::image::composite_rgba8_over_white;
 use strassen_model::entrypoint_pkg::{
     CustomSlotMountFn, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
     SlotMountKind, StagedMediaRegistration, WarmSessionKeySpec,
@@ -132,7 +131,7 @@ pub(crate) async fn open_staged_references(
     for r in references {
         let handle = req.staged_image(&r.artifact_id)?;
         let host_img = req.open_image(&handle).await?;
-        let rgb = composite_rgba8_over_white(&host_img.to_rgba8()?);
+        let rgb = host_img.to_rgb8()?;
         images.push((host_img.width(), host_img.height(), rgb));
     }
     Ok(images)
