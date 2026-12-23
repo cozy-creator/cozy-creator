@@ -425,10 +425,19 @@ impl PluginRegistry {
                     .chain(spec.retired_fields.iter())
                     .find(|r| r.name == field_name)
                 {
-                    return Err(format!(
-                        "manifest for package `{}` entrypoint `{ep_name}` declares retired field `{field_name}`: {}",
-                        spec.id, retired.reason
-                    ));
+                    // Older published Hub package manifests may still advertise a field that the
+                    // runtime has since retired (`retired_fields`). Allow loading the package so
+                    // existing releases stay runnable; Calcifer hides retired options in UI and
+                    // request admission / `ModelInputs` refuses any caller passing the field with
+                    // `option_retired` / `SchemaError::RetiredField`.
+                    tracing::warn!(
+                        package = spec.id,
+                        entrypoint = ep_name,
+                        field = field_name.as_str(),
+                        reason = retired.reason,
+                        "published package manifest declares retired field; callers passing it will be refused loudly"
+                    );
+                    continue;
                 }
                 let accepted = accepted_fields
                     .iter()
