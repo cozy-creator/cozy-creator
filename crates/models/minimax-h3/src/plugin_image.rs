@@ -243,13 +243,15 @@ pub fn resolve_h3_image_vae_components(
             names.iter().find_map(|&n| ck.header().component(n).map(|_| (Arc::clone(ck), n.to_owned())))
         })
     };
-    let mut enc_cks = vec![primary_checkpoint];
+    let mut enc_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(3);
     enc_cks.extend(vae_encoder_checkpoint);
     enc_cks.extend(vae_checkpoint);
+    enc_cks.push(primary_checkpoint);
     let encoder = find_comp(&enc_cks, &["vae_encoder", "vae", "video_vae"]);
 
-    let mut dec_cks = vec![primary_checkpoint];
+    let mut dec_cks: Vec<&Arc<Checkpoint>> = Vec::with_capacity(2);
     dec_cks.extend(vae_checkpoint);
+    dec_cks.push(primary_checkpoint);
     let (decoder_checkpoint, decoder_component) = find_comp(&dec_cks, &["vae_decoder", "vae"]).ok_or_else(|| {
         Error::Config(
             "minimax-h3-image is missing required 2D `vae_decoder`/`vae` component (3D `video_vae` is incompatible with H3DecoderMode::Image2d)".into(),
@@ -627,4 +629,164 @@ pub fn image_package() -> TypedEntrypointPackage {
         .with_wire_policy(BoundaryWirePolicy::strict())
         .with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
         .with_mount_plan(h3_image_mount_plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_ckpt(
+        store: &tensorfs::store::Store,
+        tag: &[u8],
+        comp_names: &[&str],
+    ) -> Arc<Checkpoint> {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Tensor as TfsTensor,
+        };
+
+        let obj = store.put_bytes(tag).unwrap();
+        let comps = comp_names
+            .iter()
+            .map(|&name| Component {
+                name: name.into(),
+                class: ClassRef::new("test", "1", name),
+                config: Config::default(),
+                tensors: vec![TfsTensor {
+                    key: "w".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![1],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 2,
+                    }),
+                }],
+                assets: std::collections::BTreeMap::new(),
+                ..Default::default()
+            })
+            .collect();
+        let header = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
+        let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+    }
+
+    #[test]
+    fn resolve_h3_image_vae_components_prefers_companion_slots_and_separates_warm_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
+
+        let primary_ck = make_test_ckpt(
+            &store,
+            b"h3-image-primary-int8-bundled",
+            &["transformer", "vae_decoder", "vae_encoder"],
+        );
+        let companion_dec_ck =
+            make_test_ckpt(&store, b"h3-image-companion-bf16-decoder", &["vae_decoder"]);
+        let companion_vae_ck =
+            make_test_ckpt(&store, b"h3-image-companion-bf16-unified-vae", &["vae"]);
+        let companion_enc_ck =
+            make_test_ckpt(&store, b"h3-image-companion-bf16-encoder", &["vae_encoder"]);
+
+        let hints = EntrypointPrepareHints::typed("generate");
+
+        // 1. Primary-only (no companion slots) resolves both decoder and encoder to primary_ck.
+        let primary_only = resolve_h3_image_vae_components(&primary_ck, None, None).unwrap();
+        assert_eq!(primary_only.decoder_checkpoint.id().sha256, primary_ck.id().sha256);
+        assert_eq!(primary_only.decoder_component, "vae_decoder");
+        let (enc_ck, enc_comp) = primary_only.encoder.as_ref().unwrap();
+        assert_eq!(enc_ck.id().sha256, primary_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
+
+        let mut primary_weights = WeightSlots::new();
+        primary_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
+        let primary_plan = h3_image_mount_plan(&primary_weights, &hints).unwrap();
+        let primary_key = primary_plan.warm_key.unwrap();
+        assert_eq!(primary_key.primary_sha.as_deref(), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(primary_key.vae_tag.as_deref(), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(primary_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(primary_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
+        assert_eq!(primary_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae_decoder"));
+
+        // 2a. Explicit companion `vae` carrying `vae_decoder` overrides primary's bundled `vae_decoder`
+        //     and produces a distinct WarmSessionKeySpec (encoder falls back to primary_ck).
+        let with_comp_dec =
+            resolve_h3_image_vae_components(&primary_ck, Some(&companion_dec_ck), None).unwrap();
+        assert_eq!(with_comp_dec.decoder_checkpoint.id().sha256, companion_dec_ck.id().sha256);
+        assert_eq!(with_comp_dec.decoder_component, "vae_decoder");
+        let (enc_ck, enc_comp) = with_comp_dec.encoder.as_ref().unwrap();
+        assert_eq!(enc_ck.id().sha256, primary_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
+
+        let mut comp_dec_weights = WeightSlots::new();
+        comp_dec_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
+        comp_dec_weights.insert_checkpoint("vae", Arc::clone(&companion_dec_ck), None);
+        let comp_dec_key = h3_image_mount_plan(&comp_dec_weights, &hints).unwrap().warm_key.unwrap();
+        assert_ne!(comp_dec_key, primary_key);
+        assert_eq!(comp_dec_key.vae_tag.as_deref(), Some(companion_dec_ck.id().sha256.as_str()));
+        assert_eq!(comp_dec_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae_decoder"));
+        assert_eq!(comp_dec_key.extra_flags.get("vae_encoder").map(String::as_str), Some(primary_ck.id().sha256.as_str()));
+
+        // 2b. Explicit companion `vae` carrying unified `vae` overrides primary's bundled decoder + encoder.
+        let with_comp_vae =
+            resolve_h3_image_vae_components(&primary_ck, Some(&companion_vae_ck), None).unwrap();
+        assert_eq!(with_comp_vae.decoder_checkpoint.id().sha256, companion_vae_ck.id().sha256);
+        assert_eq!(with_comp_vae.decoder_component, "vae");
+        let (enc_ck, enc_comp) = with_comp_vae.encoder.as_ref().unwrap();
+        assert_eq!(enc_ck.id().sha256, companion_vae_ck.id().sha256);
+        assert_eq!(enc_comp, "vae");
+
+        let mut comp_vae_weights = WeightSlots::new();
+        comp_vae_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
+        comp_vae_weights.insert_checkpoint("vae", Arc::clone(&companion_vae_ck), None);
+        let comp_vae_key = h3_image_mount_plan(&comp_vae_weights, &hints).unwrap().warm_key.unwrap();
+        assert_ne!(comp_vae_key, primary_key);
+        assert_eq!(comp_vae_key.vae_tag.as_deref(), Some(companion_vae_ck.id().sha256.as_str()));
+        assert_eq!(comp_vae_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae"));
+        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_vae_ck.id().sha256.as_str()));
+        assert_eq!(comp_vae_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae"));
+
+        // 3a. Explicit companion `vae_encoder` with `vae` omitted overrides encoder while decoder stays primary_ck.
+        let enc_only =
+            resolve_h3_image_vae_components(&primary_ck, None, Some(&companion_enc_ck)).unwrap();
+        assert_eq!(enc_only.decoder_checkpoint.id().sha256, primary_ck.id().sha256);
+        assert_eq!(enc_only.decoder_component, "vae_decoder");
+        let (enc_ck, enc_comp) = enc_only.encoder.as_ref().unwrap();
+        assert_eq!(enc_ck.id().sha256, companion_enc_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
+
+        let mut enc_only_weights = WeightSlots::new();
+        enc_only_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
+        enc_only_weights.insert_checkpoint("generate.models.vae_encoder", Arc::clone(&companion_enc_ck), None);
+        let enc_only_key = h3_image_mount_plan(&enc_only_weights, &hints).unwrap().warm_key.unwrap();
+        assert_ne!(enc_only_key, primary_key);
+        assert_eq!(enc_only_key.vae_tag.as_deref(), Some(primary_ck.id().sha256.as_str()));
+        assert_eq!(enc_only_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_enc_ck.id().sha256.as_str()));
+        assert_eq!(enc_only_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
+
+        // 3b. Distinct companion `vae_encoder` + companion `vae`: `vae_encoder` beats `vae` for encoder,
+        //     `vae` beats `primary_ck` for decoder.
+        let both_comp = resolve_h3_image_vae_components(
+            &primary_ck,
+            Some(&companion_vae_ck),
+            Some(&companion_enc_ck),
+        )
+        .unwrap();
+        assert_eq!(both_comp.decoder_checkpoint.id().sha256, companion_vae_ck.id().sha256);
+        assert_eq!(both_comp.decoder_component, "vae");
+        let (enc_ck, enc_comp) = both_comp.encoder.as_ref().unwrap();
+        assert_eq!(enc_ck.id().sha256, companion_enc_ck.id().sha256);
+        assert_eq!(enc_comp, "vae_encoder");
+
+        let mut both_weights = WeightSlots::new();
+        both_weights.insert_checkpoint("transformer", Arc::clone(&primary_ck), None);
+        both_weights.insert_checkpoint("vae", Arc::clone(&companion_vae_ck), None);
+        both_weights.insert_checkpoint("generate.models.vae_encoder", Arc::clone(&companion_enc_ck), None);
+        let both_key = h3_image_mount_plan(&both_weights, &hints).unwrap().warm_key.unwrap();
+        assert_ne!(both_key, comp_vae_key);
+        assert_eq!(both_key.vae_tag.as_deref(), Some(companion_vae_ck.id().sha256.as_str()));
+        assert_eq!(both_key.extra_flags.get("vae_encoder").map(String::as_str), Some(companion_enc_ck.id().sha256.as_str()));
+        assert_eq!(both_key.extra_flags.get("vae_encoder_comp").map(String::as_str), Some("vae_encoder"));
+        assert_eq!(both_key.extra_flags.get("vae_decoder_comp").map(String::as_str), Some("vae"));
+    }
 }
