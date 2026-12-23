@@ -838,11 +838,11 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
             &[],
             &probe,
             |ops, _| {
-                let mut outs = vec![ops.weight_tensor("norm_out.table", &[t_rows, 2 * h], DType::Bf16)?];
+                let mut outs = vec![ops.weight_tensor("norm_out.table", &[t_rows, 2, h], DType::Bf16)?];
                 for i in 0..config.dit.num_layers {
                     outs.push(ops.weight_tensor(
                         &format!("transformer_blocks.{i}.adaln_proj.table"),
-                        &[b_rows, 6 * h],
+                        &[b_rows, 6, h],
                         DType::Bf16,
                     )?);
                 }
