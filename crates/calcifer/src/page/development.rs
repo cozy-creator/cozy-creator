@@ -81,6 +81,8 @@ async fn connect_vite(address: SocketAddr) -> Result<tokio::net::TcpStream, Refu
                 last_err = "no_socket";
                 tokio::time::sleep(std::time::Duration::from_millis(VITE_PEER_RETRY_MS[attempt])).await;
             }
+            // Asked while Vite accepts it, Linux can name the socket before its owner (13 of 269,638 connections): asked again, it's right.
+            Err("other_account") if last_err != "other_account" => last_err = "other_account",
             Err(why) => {
                 last_err = why;
                 break;
