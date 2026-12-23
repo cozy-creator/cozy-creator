@@ -606,7 +606,7 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
                 None
             };
         let finish = stop_reason_wire(&generated.stop);
-        if !plan.batch_output && let StopReason::Capacity { resource, retryable } = &generated.stop {
+        if plan.conversations.len() == 1 && let StopReason::Capacity { resource, retryable } = &generated.stop {
             req.set_output_meta("capacity_resource", json!(resource));
             req.set_output_meta("capacity_retryable", json!(retryable));
         }

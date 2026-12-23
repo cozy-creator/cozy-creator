@@ -640,6 +640,9 @@ impl Run {
 pub struct Retry {
     pub attempt: u32,
     pub attempts: u32,
+    /// The earlier attempt whose reasoning this attempt repeated exactly. Live completion only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_reasoning: Option<u32>,
     /// Why the attempt before stopped, in one line; empty when that wasn't kept.
     #[serde(default)]
     pub why: String,

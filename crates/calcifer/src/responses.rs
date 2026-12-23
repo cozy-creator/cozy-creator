@@ -963,6 +963,16 @@ mod tests {
         assert_eq!(terminal_only.last().unwrap()["response"]["error"]["code"], "answer_restarted");
         assert_eq!(said(&terminal_only), "");
 
+        let replay = answered(
+            true, &[(true, "same"), (false, "The fox")],
+            &[(true, "same"), (false, "The fox is red")], "The fox is red",
+        ).await;
+        assert_eq!(replay.last().unwrap()["type"], "response.completed");
+        assert_eq!(said(&replay), "The fox is red");
+        let repeated = answered(true, &[(true, "same")], &[(true, "same"), (false, "Yes")], "Yes").await;
+        assert_eq!(repeated.last().unwrap()["type"], "response.completed");
+        assert_eq!(said(&repeated), "Yes");
+
         // One not sent yet starts over, and so does a stream that has said nothing.
         let whole = answered(false, &fox, &cat, "A cat sat down").await;
         assert_eq!(

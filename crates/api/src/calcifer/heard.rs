@@ -85,7 +85,9 @@ impl Heard {
     /// The result can confirm a repeated answer, but it contains no reasoning to
     /// confirm that a replacement attempt repeated a previous thought.
     pub fn stale_reasoning(&self, run: &super::Run) -> bool {
-        run.retry.as_ref().is_some_and(|retry| retry.attempt > self.attempt)
+        run.retry.as_ref().is_some_and(|retry| {
+            retry.attempt > self.attempt && retry.replayed_reasoning != Some(self.attempt)
+        })
             && self.said.keys().any(|(_, thinking)| *thinking)
     }
 

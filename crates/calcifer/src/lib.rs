@@ -3604,6 +3604,23 @@ impl Calcifer {
                     let prior_batch_ms = received.elapsed().as_secs_f64() * 1000.0;
                     let store_began = Instant::now();
                     let mut events = self.with_run_store(id.as_str(), |store| store.settle(id.as_str(), &outcome, durable))?;
+                    // Identical replays keep the first stream's attempt number. Verify the
+                    // thoughts against this machine's own stream before vouching for them.
+                    // Nothing of the reasoning goes to the durable run record.
+                    if attempt > 1
+                        && let Some(live) = lock(&self.live).get(id)
+                        && live.attempt < attempt
+                        && live.words.keys().any(|key| key.2)
+                        && live.words.iter().filter(|(key, _)| key.2).all(|(key, words)| heard.get(key) == Some(words))
+                    {
+                        for event in &mut events {
+                            if let Event::Completed { run, .. } = event
+                                && let Some(retry) = &mut run.retry
+                            {
+                                retry.replayed_reasoning = Some(live.attempt);
+                            }
+                        }
+                    }
                     self.lease_stays_outputs(id, &mut events).await;
                     let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
                     self.publish(id, events);

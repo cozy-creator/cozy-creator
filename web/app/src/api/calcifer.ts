@@ -3081,6 +3081,10 @@ level: string, };
  */
 export type Retry = { attempt: number, attempts: number,
 /**
+ * The earlier attempt whose reasoning this attempt repeated exactly. Live completion only.
+ */
+replayed_reasoning?: number | null,
+/**
  * Why the attempt before stopped, in one line; empty when that wasn't kept.
  */
 why: string, };
