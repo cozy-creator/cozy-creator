@@ -529,7 +529,80 @@ pub struct AuthorSession {
     next_child_seq: u64,
 }
 
+/// Exclusive borrow of the calling session during a nested text encode. An opaque
+/// capability keeps device and allocator decisions inside Strassen.
+#[doc(hidden)]
+pub struct EncoderParent<'a>(pub(super) &'a mut AuthorSession);
+
+impl EncoderParent<'_> {
+    pub fn budget(&self) -> HardwareBudget {
+        self.0.spec.hw_budget
+    }
+
+    pub fn cancellation(&self) -> super::CancelToken {
+        self.0.spec.cancel_token()
+    }
+
+    /// Leave space for the caller's own previously resident working set on return.
+    pub fn resume_headroom(&self) -> u64 {
+        self.budget()
+            .effective_cap_bytes()
+            .saturating_sub(self.0.backend.resident_pinned_bytes())
+            .saturating_sub(self.0.backend.allocated_arena_bytes() as u64)
+            .saturating_sub(self.0.tensor_store().resident_tensor_bytes())
+    }
+}
+
 impl AuthorSession {
+    fn make_room_for_encoder(&self, parent: &mut Self, peak: u64) {
+        let engine = self.backend.engine();
+        if !engine.is_cuda()
+            || engine.device_ordinal() != parent.backend.engine().device_ordinal()
+        {
+            return;
+        }
+        let pinned = parent.backend.resident_pinned_bytes();
+        let arena = parent.backend.allocated_arena_bytes() as u64;
+        if pinned == 0 && arena == 0 {
+            return;
+        }
+        let resident = self
+            .backend
+            .resident_pinned_bytes()
+            .saturating_add(self.backend.allocated_arena_bytes() as u64);
+        let live = parent
+            .tensor_store()
+            .resident_tensor_bytes()
+            .saturating_add(self.tensor_store().resident_tensor_bytes());
+        let grant = self
+            .spec
+            .hw_budget
+            .effective_cap_bytes()
+            .min(parent.spec.hw_budget.effective_cap_bytes());
+        let grant_gap = peak
+            .max(resident)
+            .saturating_add(live)
+            .saturating_add(pinned)
+            .saturating_add(arena)
+            .saturating_sub(grant);
+        let device_gap = self.query_free_vram_bytes().map_or(0, |free| {
+            peak.saturating_sub(resident).saturating_sub(free)
+        });
+        let shortfall = grant_gap.max(device_gap);
+        if shortfall == 0 {
+            return;
+        }
+        // The caller already holds this session's mutex. Its ordinary try_lock
+        // reclaim hook cannot serve this nested request. Only retire idle backing.
+        if shortfall <= arena {
+            parent.drain_ephemeral_keep_pinned();
+        } else {
+            parent.drain_ephemeral();
+        }
+        let _ = engine.flush_pending_persistent_vram();
+        tracing::debug!(peak, resident, live, grant, shortfall, "native encoder plan pressure");
+    }
+
     pub fn new(engine: Arc<Engine>, spec: RequestSpec) -> Self {
         Self::with_config(engine, LiveBackendConfig::default(), spec)
     }
@@ -1271,8 +1344,28 @@ impl AuthorSession {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        self.execute_bound_with_parent(graph, inputs, output_bindings, allow_graph_capture, None)
+    }
+
+    pub(super) fn execute_bound_with_parent(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        allow_graph_capture: bool,
+        parent: Option<&mut AuthorSession>,
+    ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
         let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
+        if let Some(parent) = parent
+            && let Some(plan) = compiled.ladder.plans.get(start_tier)
+        {
+            let outputs = output_bindings.iter().filter_map(|(v, b)| {
+                matches!(b, ExecOutputBinding::Device).then_some(*v)
+            });
+            let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
+            self.make_room_for_encoder(parent, peak);
+        }
         let (bound_out, step_down) = OomStepDownRunner::new()
             .with_graph_capture(allow_graph_capture)
             .run_bound_from_tier(

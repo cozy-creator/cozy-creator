@@ -4882,6 +4882,7 @@ struct StateBinding {
 /// role-bound [`TextEncoderRole`]s (`A10`), and [`ChildDispatcher`] (`#5390`).
 pub struct SessionRequestHost<'a> {
     session: &'a mut AuthorSession,
+    encoder_parent: Option<&'a mut AuthorSession>,
     resolver: Option<&'a dyn WeightResolver>,
     empty_resolver: MemoryWeightResolver,
     default_slot: String,
@@ -4948,6 +4949,7 @@ impl<'a> SessionRequestHost<'a> {
         let cancel_token = session.request_spec().cancel_token();
         Self {
             session,
+            encoder_parent: None,
             resolver: None,
             empty_resolver: MemoryWeightResolver::new(),
             default_slot: WeightSlot::DEFAULT.to_owned(),
@@ -5550,42 +5552,14 @@ impl<'a> SessionRequestHost<'a> {
         <Self as RequestHost>::reclaim_dropped_handles(self);
     }
 
-    fn relieve_vram_for_external_text_role(&mut self, required_vram_bytes: u64) {
-        let pinned = self.session.backend().resident_pinned_bytes();
-        let arena = self.session.backend().allocated_arena_bytes() as u64;
-        if pinned == 0 && arena == 0 {
-            return;
-        }
-        let engine = Arc::clone(self.session.backend().engine());
-        if !engine.is_cuda() {
-            return;
-        }
-        let Some((used, total)) = engine.mem_info() else {
-            return;
-        };
-        const GIB: u64 = 1024 * 1024 * 1024;
-        const RESERVE: u64 = 1536 * 1024 * 1024;
-        let free = total.saturating_sub(used);
-        let desired_free = if required_vram_bytes > 0 {
-            required_vram_bytes
-                .saturating_add(RESERVE)
-                .min(total.saturating_sub(RESERVE))
-                .max(2 * GIB)
-        } else {
-            (total / 2).min(4 * GIB)
-        };
-        if free < desired_free {
-            self.session.drain_ephemeral();
-            engine.release_ephemeral_buffers();
-            let _ = engine.flush_pending_persistent_vram();
-            tracing::info!(
-                free_before_mib = free >> 20,
-                desired_free_mib = desired_free >> 20,
-                released_pinned_mib = pinned >> 20,
-                released_arena_mib = arena >> 20,
-                "SessionRequestHost reclaimed idle session weights before external text encoder"
-            );
-        }
+    /// Borrow only while a separately mounted encoder runs on this worker.
+    #[doc(hidden)]
+    pub fn with_encoder_parent(
+        mut self,
+        parent: Option<&'a mut super::session::EncoderParent<'_>>,
+    ) -> Self {
+        self.encoder_parent = parent.map(|p| &mut *p.0);
+        self
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -5951,9 +5925,13 @@ impl RequestHost for SessionRequestHost<'_> {
             output_bindings.insert(out_val, ExecOutputBinding::Device);
         }
 
-        let (bound_out, _) =
-            self.session
-                .execute_graph_with_bindings(graph, &input_map, &output_bindings)?;
+        let (bound_out, _) = self.session.execute_bound_with_parent(
+            graph,
+            &input_map,
+            &output_bindings,
+            true,
+            self.encoder_parent.as_deref_mut(),
+        )?;
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;
@@ -6043,9 +6021,13 @@ impl RequestHost for SessionRequestHost<'_> {
         for out_val in graph.unique_outputs() {
             output_bindings.insert(out_val, ExecOutputBinding::Host);
         }
-        let (bound_out, _) =
-            self.session
-                .execute_graph_with_bindings(graph, &input_map, &output_bindings)?;
+        let (bound_out, _) = self.session.execute_bound_with_parent(
+            graph,
+            &input_map,
+            &output_bindings,
+            true,
+            self.encoder_parent.as_deref_mut(),
+        )?;
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;
@@ -6693,15 +6675,6 @@ impl RequestHost for SessionRequestHost<'_> {
     ) -> AuthorResult<EncodedHostOutput> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let req_vram = self
-            .text_roles
-            .get(role)
-            .ok_or_else(|| AuthorError::UnknownSlot {
-                slot: role.to_owned(),
-            })?
-            .as_role()
-            .required_vram_bytes();
-        self.relieve_vram_for_external_text_role(req_vram);
         let encoder = self
             .text_roles
             .get(role)
@@ -6709,7 +6682,12 @@ impl RequestHost for SessionRequestHost<'_> {
                 slot: role.to_owned(),
             })?;
         let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
-        encoder.as_role().encode(role, spec, &artifacts)
+        encoder.as_role().encode_scoped(
+            role,
+            spec,
+            &artifacts,
+            Some(&mut super::session::EncoderParent(self.session)),
+        )
     }
 
     fn encode_texts_role(
@@ -6719,15 +6697,6 @@ impl RequestHost for SessionRequestHost<'_> {
     ) -> AuthorResult<Vec<EncodedHostOutput>> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let req_vram = self
-            .text_roles
-            .get(role)
-            .ok_or_else(|| AuthorError::UnknownSlot {
-                slot: role.to_owned(),
-            })?
-            .as_role()
-            .required_vram_bytes();
-        self.relieve_vram_for_external_text_role(req_vram);
         let encoder = self
             .text_roles
             .get(role)
@@ -6735,7 +6704,12 @@ impl RequestHost for SessionRequestHost<'_> {
                 slot: role.to_owned(),
             })?;
         let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
-        encoder.as_role().encode_batch(role, specs, &artifacts)
+        encoder.as_role().encode_batch_scoped(
+            role,
+            specs,
+            &artifacts,
+            Some(&mut super::session::EncoderParent(self.session)),
+        )
     }
 
     fn slot_config_json(&self, role: &str) -> AuthorResult<serde_json::Value> {

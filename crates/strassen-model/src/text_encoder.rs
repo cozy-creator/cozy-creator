@@ -400,6 +400,27 @@ pub trait TextEncoderService: Send + Sync {
         self.encode_with_tags(req)
     }
 
+    /// The host retains exclusive access to its session for the duration of a nested encode.
+    /// A provider that does no device work need not consult the parent at all.
+    #[doc(hidden)]
+    fn encode_with_tags_scoped(
+        &self,
+        req: &TextEncodeRequest,
+        on_stage: &mut (dyn FnMut(&str) + Send),
+        _parent: Option<&mut strassen::author::session::EncoderParent<'_>>,
+    ) -> Result<(TextEncodeOutput, Vec<u8>)> {
+        self.encode_with_tags_and_stage(req, on_stage)
+    }
+
+    #[doc(hidden)]
+    fn encode_batch_scoped(
+        &self,
+        reqs: &[TextEncodeRequest],
+        _parent: Option<&mut strassen::author::session::EncoderParent<'_>>,
+    ) -> Result<Vec<TextEncodeOutput>> {
+        self.encode_batch(reqs)
+    }
+
     /// Returns `true` when the text encoder executes on a GPU disjoint from `dit_device`, allowing
     /// concurrent TE + VAE reference encoding without contending for the same GPU.
     fn is_disjoint_from_device(&self, _dit_device: i32) -> bool {
