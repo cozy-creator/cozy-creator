@@ -1327,11 +1327,17 @@ impl Suite {
                     .push(form(&messages, &id, case.wants, &case.schema, seed));
             }
         }
-        let mut messages = vec![Message::user(
-            "I'm cooking dinner for six on Saturday. Suggest one main course.",
-        )];
+        let ask = "I'm cooking dinner for six on Saturday. Suggest one main course.";
+        let mut messages = vec![Message::user(ask)];
         let first = self.ask(&project, &messages, how);
-        messages.push(Message::new("assistant", first.text));
+        messages.push(Message::new("assistant", first.text.as_str()));
+        check.answers.push(judged(
+            "before the form in a conversation",
+            ask,
+            first,
+            &Expected::default(),
+            ask,
+        ));
         messages.push(Message::user("Put that into the form."));
         let dish = object(
             json!({"dish": {"type": "string"}, "minutes": {"type": "integer"}, "vegetarian": {"type": "boolean"}}),
