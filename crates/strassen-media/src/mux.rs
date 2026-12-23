@@ -982,7 +982,12 @@ pub fn ffmpeg_supports_fps_mode() -> bool {
 /// Returns `["-fps_mode", "passthrough"]` on FFmpeg `>= 5.1`, else `["-vsync", "0"]`.
 #[cfg(feature = "ffmpeg")]
 pub fn ffmpeg_passthrough_args() -> [&'static str; 2] {
-    if ffmpeg_supports_fps_mode() { ["-fps_mode", "passthrough"] } else { ["-vsync", "0"] }
+    passthrough_args(ffmpeg_supports_fps_mode())
+}
+
+#[cfg(feature = "ffmpeg")]
+fn passthrough_args(fps_mode: bool) -> [&'static str; 2] {
+    if fps_mode { ["-fps_mode", "passthrough"] } else { ["-vsync", "0"] }
 }
 
 /// Returns `["-fps_mode", "vfr"]` on FFmpeg `>= 5.1`, else `["-vsync", "vfr"]`.

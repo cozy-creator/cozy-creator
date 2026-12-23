@@ -786,7 +786,7 @@ Three bottlenecks were resolved in `cr-469`: (1) `cozy-model-catalog` `minimax-h
 
 ## 9. Developer Workflow, Pre-`v1.0` Versioning Policy & Release Operations
 
-**Local video composites (cl-1459).** `cozy media composite` applies a still or moving grayscale mask to two already exported, frame-aligned clips. The CLI supplies local paths and a half-open frame interval. Strassen media streams the decoded frames, keeps the original audio and publishes a new unencrypted MP4 after validation. This command neither accesses an encrypted project nor submits a model run. See `cozy media composite --help` and `scripts/verify-media-composite.sh`.
+**Local video composites (cl-1459).** `cozy media composite` applies a still or moving grayscale mask to two already exported, frame-aligned clips. The CLI supplies local paths and a half-open frame interval. Strassen media streams the decoded frames through Cozy's own FFmpeg, keeps the original audio and publishes a new unencrypted MP4 after validation. A clip with no colour tags is read as BT.709 from 720 lines up and refused below that, where players disagree. This command neither accesses an encrypted project nor submits a model run. See `cozy media composite --help` and `scripts/verify-media-composite.sh`.
 
 ### 9.1 Local Studio & Keyless Remote GPU Hot-Swap
 

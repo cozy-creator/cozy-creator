@@ -2,15 +2,16 @@
 //! original presentation clock. There is no model-side padding or rate conversion.
 use super::{
     Mp4StreamWriter, Mp4StreamWriterConfig, TempDirGuard, VideoColorRange, ffmpeg_file_arg,
-    ffmpeg_input_args_capped, ffmpeg_passthrough_args, reject_if_symlink,
-    run_ffmpeg_stdout_bounded_cancellable, spawn_stderr_drain,
+    ffmpeg_input_args_capped, ffmpeg_version_supports_fps_mode, passthrough_args,
+    reject_if_symlink, run_ffmpeg_stdout_bounded_cancellable, spawn_stderr_drain,
 };
 use crate::{MediaError, Result, blend_outpaint_mask_rgb8};
+use platform::lock::{Held, Kind, LockFile};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread::JoinHandle,
@@ -18,8 +19,17 @@ use std::{
 
 // Cap the decoders before ffprobe touches frame data. Output uses 4:2:0.
 const MAX_SIDE: u32 = 4096;
+/// Players read an untagged picture this tall as BT.709, and a smaller one as BT.601 or BT.709.
+const UNTAGGED_HD: u32 = 720;
 fn input(path: &Path) -> Result<Vec<std::ffi::OsString>> {
     ffmpeg_input_args_capped(path, false, true, u64::from(MAX_SIDE).pow(2))
+}
+
+/// The pair every step runs, and the build that answers (`ffmpeg -version`'s first line).
+pub struct Ffmpeg {
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    pub build: String,
 }
 
 /// An optional fade on each side of a half-open selection. No fade spills outside it.
@@ -123,12 +133,12 @@ fn stamp(path: &Path) -> Result<(platform::durable::FileId, std::time::SystemTim
 
 /// Check actual frame timestamps. An average of 24 fps does not rule out a
 /// shifted or variable-rate timeline. FFV1 in Matroska rounds to milliseconds.
-fn probe(path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
+fn probe(tools: &Ffmpeg, path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
     reject_if_symlink(path)?;
     if !fs::metadata(path)?.is_file() {
         return Err(MediaError::Config("expected an exported media file".into()));
     }
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Command::new(&tools.ffprobe);
     const FIELDS: &str = concat!(
         "format=format_name:format_tags=major_brand:",
         "stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_transfer,",
@@ -238,6 +248,11 @@ fn probe(path: &Path, mask: bool, cancel: &AtomicBool) -> Result<Shot> {
             .is_some_and(|s| s != "bt709")
     {
         return Err(MediaError::Config("use SDR BT.709 H.264 exports".into()));
+    } else if video.color_space.is_none() && height < UNTAGGED_HD {
+        return Err(MediaError::Config(format!(
+            "{} has no colour tags, and players disagree on what a picture under {UNTAGGED_HD} lines means without them. Export it again with the colour matrix, primaries and transfer set to BT.709",
+            path.display()
+        )));
     }
     let range = if video.color_range.as_deref() == Some("pc") {
         VideoColorRange::Full
@@ -291,8 +306,14 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn start(path: &Path, pixels: usize, gray: bool) -> Result<Self> {
-        let mut child = Command::new("ffmpeg")
+    fn start(tools: &Ffmpeg, path: &Path, pixels: usize, gray: bool) -> Result<Self> {
+        // Left to itself, FFmpeg decodes an untagged picture as BT.601.
+        let format = if gray {
+            ["-pix_fmt", "gray"]
+        } else {
+            ["-vf", "scale=in_color_matrix=bt709,format=rgb24"]
+        };
+        let mut child = Command::new(&tools.ffmpeg)
             .args([
                 "-nostdin",
                 "-loglevel",
@@ -311,10 +332,9 @@ impl Decoder {
                 "-an",
                 "-threads",
                 "1",
-                "-pix_fmt",
-                if gray { "gray" } else { "rgb24" },
             ])
-            .args(ffmpeg_passthrough_args())
+            .args(format)
+            .args(passthrough_args(ffmpeg_version_supports_fps_mode(&tools.build)))
             .args(["-f", "rawvideo", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -380,9 +400,78 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
     }
 }
 
+const WORK: &str = "composite";
+
+/// A private folder beside the output, locked while this run lives.
+struct Workspace {
+    dir: TempDirGuard,
+    _held: Option<Held>,
+}
+
+impl Workspace {
+    fn create(parent: &Path) -> Result<Self> {
+        clear_interrupted(parent);
+        loop {
+            let dir = TempDirGuard::create_private(parent, WORK)?;
+            let lock = dir.path().join("lock");
+            // Another run clearing this folder before its lock is taken takes the folder too. Make another.
+            let held = match LockFile::new(&lock).try_lock(Kind::Exclusive) {
+                Ok(None) => continue,
+                Ok(held) => held,
+                Err(_) if !dir.path().exists() => continue,
+                Err(_) => {
+                    fs::File::create(&lock)?;
+                    None
+                }
+            };
+            // The result is published by a hard link. Find out before the encode whether this drive has them.
+            let link = dir.path().join("link");
+            match fs::hard_link(&lock, &link) {
+                Ok(()) => fs::remove_file(&link)?,
+                Err(_) if !dir.path().exists() => continue,
+                Err(e) => {
+                    return Err(MediaError::Config(format!(
+                        "the output's drive has no hard links ({e}), so the result can't be put there safely. Choose a folder on another drive"
+                    )));
+                }
+            }
+            return Ok(Self { dir, _held: held });
+        }
+    }
+}
+
+/// Cleans up after an interrupted run. One still running holds its lock.
+fn clear_interrupted(parent: &Path) {
+    let prefix = format!(".cozy_media_{WORK}_");
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry.metadata().is_ok_and(|folder| folder.is_dir() && ours(&folder))
+            && let Ok(Some(_held)) = LockFile::new(entry.path().join("lock")).try_lock(Kind::Exclusive)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Nothing is opened or removed in a folder another user made.
+#[cfg(unix)]
+fn ours(folder: &fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::uid(folder) == platform::process::effective_uid()
+}
+#[cfg(not(unix))]
+fn ours(_: &fs::Metadata) -> bool {
+    true
+}
+
+/// A full disk reaches the frames as a broken pipe. FFmpeg's own error says which it was.
+fn why_stopped(writer: Mp4StreamWriter, error: MediaError) -> MediaError {
+    writer.finish().err().unwrap_or(error)
+}
+
 /// Render a new local file. The source is authoritative for dimensions, timing
 /// and audio. Omitting the replacement previews the actual selection in pink.
 pub fn apply(
+    tools: &Ffmpeg,
     source: &Path,
     take: Option<&Path>,
     mask: &Path,
@@ -404,7 +493,7 @@ pub fn apply(
         .flatten()
         .map(|p| stamp(p).map(|id| (p, id)))
         .collect::<Result<Vec<_>>>()?;
-    let shot = probe(source, false, cancel)?;
+    let shot = probe(tools, source, false, cancel)?;
     let Selection { start, end, fade } = selection;
     let end = end.unwrap_or(shot.frames);
     if end > shot.frames || start >= end || fade > (end - start) / 2 {
@@ -413,29 +502,30 @@ pub fn apply(
             shot.frames
         )));
     }
-    let matte = probe(mask, true, cancel)?;
+    let matte = probe(tools, mask, true, cancel)?;
     shot.check_alignment(&matte, "mask")?;
     if let Some(path) = take {
-        shot.check_alignment(&probe(path, false, cancel)?, "replacement")?
+        shot.check_alignment(&probe(tools, path, false, cancel)?, "replacement")?
     }
     cancelled(cancel)?;
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let tmp = TempDirGuard::create_private(parent, "composite")?;
-    let silent = tmp.path().join("picture.mp4");
-    let config = Mp4StreamWriterConfig::new(silent.clone(), shot.width, shot.height)
+    let work = Workspace::create(parent)?;
+    let silent = work.dir.path().join("picture.mp4");
+    let mut config = Mp4StreamWriterConfig::new(silent.clone(), shot.width, shot.height)
         .with_fps_rational(shot.rate.0, shot.rate.1)
         .with_color_range(shot.range)
         .with_crf(16)
         .with_preset("veryfast")
         .with_silent();
+    config.ffmpeg_bin = Some(tools.ffmpeg.clone());
     let mut writer = Mp4StreamWriter::start(config)?;
     let pixels = (shot.width as usize) * (shot.height as usize);
-    let mut original = Decoder::start(source, pixels, false)?;
-    let mut generated = take.map(|p| Decoder::start(p, pixels, false)).transpose()?;
-    let mut opacity = Decoder::start(mask, pixels, true)?;
+    let mut original = Decoder::start(tools, source, pixels, false)?;
+    let mut generated = take.map(|p| Decoder::start(tools, p, pixels, false)).transpose()?;
+    let mut opacity = Decoder::start(tools, mask, pixels, true)?;
     let mut alpha = vec![0u8; pixels];
     let mut selected_pixels = 0;
     for f in 0..shot.frames {
@@ -448,7 +538,9 @@ pub fn apply(
             opacity.read()?
         }
         if !(start..end).contains(&f) {
-            writer.push_rgb8_chunk(&original.frame, 1)?;
+            if let Err(e) = writer.push_rgb8_chunk(&original.frame, 1) {
+                return Err(why_stopped(writer, e));
+            }
             continue;
         }
         let gain = (f - start + 1).min(end - f).min(fade + 1);
@@ -469,7 +561,9 @@ pub fn apply(
             }
             overlay
         };
-        writer.push_rgb8_chunk_owned(result, 1)?;
+        if let Err(e) = writer.push_rgb8_chunk_owned(result, 1) {
+            return Err(why_stopped(writer, e));
+        }
     }
     original.finish()?;
     if let Some(r) = generated {
@@ -478,11 +572,11 @@ pub fn apply(
     opacity.finish()?;
     writer.finish()?;
     cancelled(cancel)?;
-    let final_path = tmp.path().join("result.mp4");
+    let final_path = work.dir.path().join("result.mp4");
     if selected_pixels == 0 {
         fs::copy(source, &final_path)?;
     } else if !shot.audio_pts.is_empty() {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(&tools.ffmpeg);
         cmd.args(["-nostdin", "-loglevel", "error", "-n"])
             .args(input(&silent)?)
             .args(input(source)?)
@@ -505,7 +599,7 @@ pub fn apply(
     } else {
         fs::rename(&silent, &final_path)?;
     }
-    let actual = probe(&final_path, false, cancel)?;
+    let actual = probe(tools, &final_path, false, cancel)?;
     shot.check_alignment(&actual, "output")?;
     if shot.audio_pts != actual.audio_pts {
         return Err(MediaError::Codec("source audio timeline changed".into()));
@@ -523,10 +617,14 @@ pub fn apply(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600))?;
     }
+    // On the disk before it has its name, so a power cut leaves the whole file or none.
+    // Windows flushes only a handle that can write.
+    fs::OpenOptions::new().write(true).open(&final_path)?.sync_all()?;
     cancelled(cancel)?;
     // Publish only after successful finalization. A competing writer wins
     // without any truncation or replacement of its output.
     fs::hard_link(&final_path, output)?;
+    let _ = platform::durable::sync_dir(parent);
     Ok(Summary {
         frames: shot.frames,
         start_frame: start,
