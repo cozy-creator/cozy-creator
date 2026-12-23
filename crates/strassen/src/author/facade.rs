@@ -5001,8 +5001,13 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn reclaim_dropped_handles(&mut self) {
+        // A pending cache export can still own the last reference to a result.
+        // Keep both queues intact during host-only activity on a parked parent.
+        if self.wait_permit.as_ref().is_some_and(|p| p.suspended() || p.reacquire_error().is_some()) {
+            return;
+        }
         // Persist any staged `.reusable()` entries BEFORE releasing dropped handles (`A15`) so
-        // `let y = req.compute(...).reusable().await?; drop(y);` still populates the cache.
+        // `let y = req.reusable().compute(...).await?; drop(y);` still populates the cache.
         self.flush_reusable_commits();
         // Retire finished/dropped state writer slots first so their backing refcounts drop before
         // handle reclamation checks final release.
@@ -5037,6 +5042,9 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn flush_reusable_commits(&mut self) {
+        if self.wait_permit.as_ref().is_some_and(|p| p.suspended() || p.reacquire_error().is_some()) {
+            return;
+        }
         let pending: Vec<(ReusableResultKey, Vec<u64>)> = self
             .reusable_commit_queue
             .lock()
@@ -5088,6 +5096,7 @@ impl RequestHost for SessionRequestHost<'_> {
         &mut self,
         key: &ReusableResultKey,
     ) -> AuthorResult<Option<Vec<HandleRecord>>> {
+        self.ensure_device_ready()?;
         self.flush_reusable_commits();
         let Some(cached) = self.session.lookup_reusable_result(key) else {
             return Ok(None);
@@ -5556,6 +5565,7 @@ impl RequestHost for SessionRequestHost<'_> {
         updates: &[(u64, u64, u64)],
         optional_output: Option<u64>,
     ) -> AuthorResult<Vec<u64>> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
 
         // Phase 1: prevalidate EVERY member + injectable failure seam BEFORE any retention/mutation!
@@ -5682,6 +5692,7 @@ impl RequestHost for SessionRequestHost<'_> {
         update_handle: u64,
         axis_starts: &[usize],
     ) -> AuthorResult<Option<SliceUndoRegion>> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let update_dev = self
             .lookup_device("in_place_write_slice", update_handle)?
@@ -5731,6 +5742,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()> {
+        self.ensure_device_ready()?;
         let attempt_idx = self.restore_undo_calls.fetch_add(1, Ordering::AcqRel);
         let fail_injected = self
             .fail_restore_undo
@@ -5761,6 +5773,7 @@ impl RequestHost for SessionRequestHost<'_> {
         role: &str,
         spec: &TextEncode<'_>,
     ) -> AuthorResult<EncodedHostOutput> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let req_vram = self
             .text_roles
@@ -5786,6 +5799,7 @@ impl RequestHost for SessionRequestHost<'_> {
         role: &str,
         specs: &[TextEncode<'_>],
     ) -> AuthorResult<Vec<EncodedHostOutput>> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let req_vram = self
             .text_roles
@@ -5832,6 +5846,7 @@ impl RequestHost for SessionRequestHost<'_> {
         &mut self,
         query: &LlmPrefixQuery,
     ) -> AuthorResult<Option<LlmPrefixRestored>> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         let Some(hit) = self.session.lookup_llm_prefix(query) else {
             return Ok(None);
@@ -5909,6 +5924,7 @@ impl RequestHost for SessionRequestHost<'_> {
 
     #[allow(private_interfaces)]
     fn llm_prefix_store(&mut self, inputs: Vec<LlmPrefixStoreInput>) -> AuthorResult<()> {
+        self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         // Retain every layer of every legal prefix cut before exposing the first one. A
         // missing handle or failed retain leaves both the old cache and its LRU intact.
