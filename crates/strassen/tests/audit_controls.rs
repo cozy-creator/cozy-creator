@@ -19,12 +19,15 @@ use std::task::{Context, Poll, Wake, Waker};
 use strassen::author::child::{
     ChildCompleter, ChildDispatcher, ChildEvent, ChildWaitPermit, PendingChild, PermitReleaseGuard,
 };
-use strassen::author::facade::{SessionRequestHost, with_request};
+use strassen::author::facade::{
+    RequestHost, RequestTransferTotals, SessionRequestHost, with_request,
+};
 use strassen::author::pipeline::OperationId;
 use strassen::author::registry::OperationRegistry;
 use strassen::author::weights::CheckpointWeightStore;
 use strassen::author::{AdapterOverlay, AuthorSession, RequestSpec};
 use strassen::exec::adapter_cache::bake_int8_convrot_weight_bytes;
+use strassen::exec::executor::ExecError;
 use strassen::exec::graph::WeightEncoding;
 use strassen::exec::planner::HardwareBudget;
 use strassen::prelude::*;
@@ -1580,5 +1583,572 @@ fn reusable_snapshot_checks_unique_payload_and_host_credit_before_copy() {
         assert_eq!(session.tensor_store().live_tensor_count(), 0);
         session.clear_reusable_cache();
         assert_eq!(budget.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn reusable_cache_yields_host_ram_budget_to_required_host_ram_tier_spills() {
+    let mut session = cpu_session();
+    session.set_reusable_cache_limits(4, 32);
+    let budget = varena::PinnedHostBudget::with_limit(32);
+    session
+        .backend_mut()
+        .set_host_ram_tier_budget(Arc::clone(&budget));
+
+    // Completely fill `host_ram_budget` (32/32 B) with 4 optional 8-byte `.reusable()` snapshots.
+    for pair in [[1.0_f32, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]] {
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![2], &pair);
+            let _ = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
+        });
+    }
+    assert_eq!(session.reusable_cache_entries(), 4);
+    assert_eq!(session.reusable_cache_bytes(), 32);
+    assert_eq!(budget.used_bytes(), 32);
+    assert_eq!(session.tensor_store().host_ram_tier_bytes(), 0);
+
+    // 1. Required persistent eviction (`evict_to_host_ram_cpu`) MUST reclaim oldest unborrowed
+    //    `reusable_cache` entries instead of failing with OutOfMemory.
+    session.backend_mut().config_mut().oom_limit_bytes = Some(24);
+    let desc12 = TensorDesc::contiguous([3], DType::F32);
+    let b1: Vec<u8> = [1.0_f32, 2.0, 3.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let b2: Vec<u8> = [4.0_f32, 5.0, 6.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let b3: Vec<u8> = [7.0_f32, 8.0, 9.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let t1 = session.import_tensor(desc12.clone(), &b1).unwrap();
+    let t2 = session.import_tensor(desc12.clone(), &b2).unwrap();
+    assert_eq!(session.reusable_cache_entries(), 4);
+    assert_eq!(budget.used_bytes(), 32);
+
+    // Importing `t3` pushes resident bytes (24 + 12 > 24), spilling `t1` (12 B) to HostRamTier.
+    // Reclaim evicts ONLY the 2 oldest reusable entries (16 B >= 12 B), keeping the 2 newest!
+    let t3 = session
+        .import_tensor(desc12, &b3)
+        .expect("required HostRamTier eviction must reclaim reusable_cache instead of OOM");
+    assert_eq!(session.tensor_store().host_ram_tier_bytes(), 12);
+    assert_eq!(session.reusable_cache_entries(), 2);
+    assert_eq!(session.reusable_cache_bytes(), 16);
+    assert_eq!(budget.used_bytes(), 28);
+    assert_eq!(session.readback_tensor(&t1).unwrap(), b1);
+
+    session.release_tensor(&t1).unwrap();
+    session.release_tensor(&t2).unwrap();
+    session.release_tensor(&t3).unwrap();
+    assert_eq!(session.tensor_store().host_ram_tier_bytes(), 0);
+    assert_eq!(budget.used_bytes(), 16);
+
+    // 2. Direct `insert_host_ram_tier` (> oom_limit_bytes) reclaims remaining `reusable_cache`.
+    let desc32 = TensorDesc::contiguous([8], DType::F32);
+    let big_bytes: Vec<u8> = (0..8)
+        .flat_map(|i| (i as f32 + 10.0).to_le_bytes())
+        .collect();
+    let t_big = session
+        .import_tensor(desc32.clone(), &big_bytes)
+        .expect("direct HostRamTier insert must reclaim remaining reusable_cache");
+    assert_eq!(session.tensor_store().host_ram_tier_bytes(), 32);
+    assert_eq!(session.reusable_cache_entries(), 0);
+    assert_eq!(session.reusable_cache_bytes(), 0);
+    assert_eq!(budget.used_bytes(), 32);
+    assert_eq!(session.readback_tensor(&t_big).unwrap(), big_bytes);
+
+    // 3. Once `reusable_cache` is empty and required `HostRamTier` fills `budget`, OOM is honest.
+    let err = session
+        .import_tensor(desc32, &big_bytes)
+        .expect_err("second 32B HostRamTier spill must fail with OutOfMemory when budget is full");
+    assert!(matches!(err, AuthorError::Exec(ExecError::OutOfMemory { .. })));
+
+    session.release_tensor(&t_big).unwrap();
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn reusable_cache_turns_over_lru_at_tight_host_budget() {
+    let mut session = cpu_session();
+    session.set_reusable_cache_limits(1, 8);
+    let budget = varena::PinnedHostBudget::with_limit(8);
+    session
+        .backend_mut()
+        .set_host_ram_tier_budget(Arc::clone(&budget));
+
+    let run_one = |session: &mut AuthorSession, input: f32| -> (Vec<f32>, RequestTransferTotals) {
+        let mut host = SessionRequestHost::new(session);
+        let vals = with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![1], &[input]);
+            let ys = ready(req.reusable().compute_many(&x, |ops, v| {
+                let y = ops.scale(v, 2.0)?;
+                Ok(vec![y, ops.scale(v, 3.0)?, y])
+            }))
+            .unwrap();
+            assert_eq!(ys.len(), 3);
+            vec![
+                ready(req.readback(&ys[0])).unwrap().to_f32().unwrap()[0],
+                ready(req.readback(&ys[1])).unwrap().to_f32().unwrap()[0],
+                ready(req.readback(&ys[2])).unwrap().to_f32().unwrap()[0],
+            ]
+        });
+        let totals = host.transfer_totals();
+        drop(host);
+        (vals, totals)
+    };
+
+    // Call 1 fills `(entries = 1, limit = 8, credit = 8)` completely.
+    let (v1, t1) = run_one(&mut session, 2.0);
+    assert_eq!(v1, vec![4.0, 6.0, 4.0]);
+    assert_eq!(t1.memo_admitted_bytes, 8);
+    assert_eq!(session.reusable_cache_entries(), 1);
+    assert_eq!(session.reusable_cache_bytes(), 8);
+    assert_eq!(budget.used_bytes(), 8);
+    assert_eq!(session.reusable_cache_hits(), 0);
+    assert_eq!(session.reusable_cache_misses(), 1);
+
+    // Call 2 (distinct 8-byte output) MUST evict Call 1 and replace it rather than wedging!
+    let (v2, t2) = run_one(&mut session, 5.0);
+    assert_eq!(v2, vec![10.0, 15.0, 10.0]);
+    assert_eq!(t2.memo_admitted_bytes, 8);
+    assert_eq!(t2.memo_skipped_bytes, 0);
+    assert_eq!(session.reusable_cache_entries(), 1);
+    assert_eq!(session.reusable_cache_bytes(), 8);
+    assert_eq!(budget.used_bytes(), 8);
+    assert_eq!(session.reusable_cache_hits(), 0);
+    assert_eq!(session.reusable_cache_misses(), 2);
+
+    // Repeating Call 2 hits the cache!
+    let (v2_hit, _) = run_one(&mut session, 5.0);
+    assert_eq!(v2_hit, vec![10.0, 15.0, 10.0]);
+    assert_eq!(session.reusable_cache_hits(), 1);
+    assert_eq!(session.reusable_cache_misses(), 2);
+
+    // Lowering budget ceiling below entry size skips cleanly without needlessly wiping Call 2.
+    budget.set_limit_bytes(4);
+    let (v3, t3) = run_one(&mut session, 7.0);
+    assert_eq!(v3, vec![14.0, 21.0, 14.0]);
+    assert_eq!(t3.memo_admitted_bytes, 0);
+    assert_eq!(t3.memo_skipped_bytes, 8);
+    assert_eq!(session.reusable_cache_entries(), 1);
+    assert_eq!(budget.used_bytes(), 8);
+
+    // Raising ceiling back to 8 restores LRU turnover cleanly.
+    budget.set_limit_bytes(8);
+    let (v1_again, t1_again) = run_one(&mut session, 2.0);
+    assert_eq!(v1_again, vec![4.0, 6.0, 4.0]);
+    assert_eq!(t1_again.memo_admitted_bytes, 8);
+    assert_eq!(session.reusable_cache_hits(), 1);
+    assert_eq!(session.reusable_cache_misses(), 4);
+    assert_eq!(budget.used_bytes(), 8);
+
+    session.clear_reusable_cache();
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+fn tiny_encode_lm_forward<'g>(
+    o: &Ops<'g>,
+    t: &Toks<'g>,
+    _p: &Pos<'g>,
+    _kv: &mut Kv<'g>,
+) -> Result<LmOut<'g>> {
+    let emb = t.embed(o, "token_embd", 1.0)?;
+    let emb_shape = o.shape(emb)?;
+    let x = o.reshape(emb, [1, emb_shape[0], emb_shape[1]])?;
+    let _ = o.tap_layer("result_norm", None, x);
+    Ok(LmOut {
+        logits: None,
+        hidden: None,
+    })
+}
+
+const TINY_ENCODE_LM: Lm = Lm {
+    forward: tiny_encode_lm_forward,
+    media: None,
+    draft: None,
+};
+
+#[test]
+fn reusable_authority_scope_isolates_compute_many_and_encode_text() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_f32(
+            "text_encoder",
+            "token_embd.weight",
+            [4, 2],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        )
+        .unwrap();
+    let mut session = cpu_session();
+    session.rebind_weights(store);
+
+    let run_compute = |session: &mut AuthorSession, scope: Option<&str>| -> Vec<f32> {
+        let mut host =
+            SessionRequestHost::new(session).with_authority_scope(scope.map(str::to_owned));
+        with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![1], &[2.0]);
+            let ys = ready(req.reusable().compute_many(&x, |ops, v| {
+                let y = ops.scale(v, 2.0)?;
+                Ok(vec![y, ops.scale(v, 3.0)?, y])
+            }))
+            .unwrap();
+            ready(req.readback(&ys[0])).unwrap().to_f32().unwrap()
+        })
+    };
+
+    // 1. `compute_many`: same scope hits; different project or unscoped MUST miss.
+    assert_eq!(run_compute(&mut session, Some("project:alpha:lane1")), vec![4.0]);
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (0, 1));
+    assert_eq!(run_compute(&mut session, Some("project:alpha:lane1")), vec![4.0]);
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (1, 1));
+    assert_eq!(run_compute(&mut session, Some("project:beta:lane1")), vec![4.0]);
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (1, 2));
+    assert_eq!(run_compute(&mut session, None), vec![4.0]);
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (1, 3));
+    assert_eq!(run_compute(&mut session, Some("project:beta:lane1")), vec![4.0]);
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (2, 3));
+
+    // 2. Native `encode_text`: same scope hits; different project or unscoped MUST miss.
+    let run_encode = |session: &mut AuthorSession, scope: Option<&str>| -> Vec<f32> {
+        let tok = Tokenizer::from_whitespace_vocab(&["<unk>", "alpine", "lake", "snow"]);
+        let mut host = SessionRequestHost::new(session)
+            .with_authority_scope(scope.map(str::to_owned))
+            .with_tokenizer("text_encoder", tok);
+        with_request(&mut host, |req| {
+            let spec = TextEncode::raw(&TINY_ENCODE_LM, "alpine lake")
+                .with_taps(Taps::single(Tap::FinalNorm));
+            let enc = ready(req.reusable().encode_text("text_encoder", &spec)).unwrap();
+            ready(req.readback(&enc.hidden)).unwrap().to_f32().unwrap()
+        })
+    };
+
+    assert_eq!(
+        run_encode(&mut session, Some("project:alpha:lane1")),
+        vec![3.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (2, 4));
+    assert_eq!(
+        run_encode(&mut session, Some("project:alpha:lane1")),
+        vec![3.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (3, 4));
+    assert_eq!(
+        run_encode(&mut session, Some("project:beta:lane1")),
+        vec![3.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (3, 5));
+    assert_eq!(run_encode(&mut session, None), vec![3.0, 4.0, 5.0, 6.0]);
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (3, 6));
+    assert_eq!(
+        run_encode(&mut session, Some("project:beta:lane1")),
+        vec![3.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!((session.reusable_cache_hits(), session.reusable_cache_misses()), (4, 6));
+    assert_eq!(session.reusable_cache_entries(), 6);
+}
+
+#[test]
+fn forget_llm_prefix_scope_revokes_cached_and_queued_reusable_entries_per_project() {
+    struct SuspendedPermit {
+        suspended: Arc<AtomicBool>,
+    }
+    impl ChildWaitPermit for SuspendedPermit {
+        fn suspend_for_child_wait(&self) -> Result<PermitReleaseGuard> {
+            Ok(PermitReleaseGuard::new(|| {}))
+        }
+        fn suspended(&self) -> bool {
+            self.suspended.load(Ordering::SeqCst)
+        }
+    }
+
+    let mut session = cpu_session();
+    let budget = varena::PinnedHostBudget::with_limit(64);
+    session
+        .backend_mut()
+        .set_host_ram_tier_budget(Arc::clone(&budget));
+
+    let populate = |session: &mut AuthorSession, scope: &str, val: f32| {
+        let mut host = SessionRequestHost::new(session).with_authority_scope(Some(scope.into()));
+        with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![2], &[val, val + 1.0]);
+            let _ = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
+        });
+    };
+
+    // Populate committed entries across `alpha` (two scope formats) and siblings `alpha2` & `beta`.
+    populate(&mut session, "project:alpha:req1", 1.0);
+    populate(&mut session, "alpha", 2.0);
+    populate(&mut session, "project:alpha2:req1", 3.0);
+    populate(&mut session, "project:beta:req1", 4.0);
+    assert_eq!(session.reusable_cache_entries(), 4);
+    assert_eq!(session.reusable_cache_bytes(), 32);
+    assert_eq!(budget.used_bytes(), 32);
+
+    // Stage a QUEUED commit for `project:alpha:queued` while `wait_permit` is suspended, then
+    // revoke `"alpha"` through `SessionRequestHost::forget_llm_prefix_scope` BEFORE resuming.
+    let suspended_a = Arc::new(AtomicBool::new(true));
+    {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_authority_scope(Some("project:alpha:queued".into()))
+            .with_wait_permit(Arc::new(SuspendedPermit {
+                suspended: Arc::clone(&suspended_a),
+            }));
+        with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![2], &[5.0, 6.0]);
+            let _ = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
+        });
+        assert_eq!(
+            RequestHost::reusable_commit_queue(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "suspended wait_permit must keep pending commit queued"
+        );
+
+        let _ = RequestHost::forget_llm_prefix_scope(&mut host, "alpha");
+        assert_eq!(
+            RequestHost::reusable_commit_queue(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            0,
+            "forget_llm_prefix_scope must purge matching queued commits before flush/drop"
+        );
+        // Unsuspend and drop host so `Drop::drop` runs `flush_reusable_commits` + handle release.
+        suspended_a.store(false, Ordering::SeqCst);
+    }
+
+    // Both committed `alpha` entries were evicted, `PinnedHostBudget` credit was released, the
+    // queued `alpha` entry was NOT re-inserted on drop, and siblings `alpha2` & `beta` remain!
+    assert_eq!(session.reusable_cache_entries(), 2);
+    assert_eq!(session.reusable_cache_bytes(), 16);
+    assert_eq!(budget.used_bytes(), 16);
+
+    // Stage a QUEUED commit for sibling `project:beta:queued`, call `forget_llm_prefix_scope("alpha")`,
+    // and confirm the sibling queued commit stays intact and flushes on resume/drop!
+    let suspended_b = Arc::new(AtomicBool::new(true));
+    {
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_authority_scope(Some("project:beta:queued".into()))
+            .with_wait_permit(Arc::new(SuspendedPermit {
+                suspended: Arc::clone(&suspended_b),
+            }));
+        with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![2], &[7.0, 8.0]);
+            let _ = ready(req.reusable().compute(&x, |ops, v| ops.scale(v, 2.0))).unwrap();
+        });
+        let _ = RequestHost::forget_llm_prefix_scope(&mut host, "alpha");
+        assert_eq!(
+            RequestHost::reusable_commit_queue(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "forget_llm_prefix_scope(alpha) must preserve sibling project queued commits"
+        );
+        suspended_b.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(session.reusable_cache_entries(), 3);
+    assert_eq!(session.reusable_cache_bytes(), 24);
+    assert_eq!(budget.used_bytes(), 24);
+
+    // Verify siblings `alpha2` and `beta` still HIT while revoked `alpha` scopes MISS.
+    let hits_before = session.reusable_cache_hits();
+    let misses_before = session.reusable_cache_misses();
+    populate(&mut session, "project:alpha2:req1", 3.0);
+    populate(&mut session, "project:beta:req1", 4.0);
+    populate(&mut session, "project:beta:queued", 7.0);
+    assert_eq!(session.reusable_cache_hits(), hits_before + 3);
+    assert_eq!(session.reusable_cache_misses(), misses_before);
+
+    populate(&mut session, "project:alpha:req1", 1.0);
+    populate(&mut session, "project:alpha:queued", 5.0);
+    assert_eq!(session.reusable_cache_hits(), hits_before + 3);
+    assert_eq!(session.reusable_cache_misses(), misses_before + 2);
+}
+
+#[test]
+fn reusable_cache_hit_preserves_output_aliases_and_records_memo_transfer_totals() {
+    let mut session = cpu_session();
+    let budget = varena::PinnedHostBudget::with_limit(64);
+    session
+        .backend_mut()
+        .set_host_ram_tier_budget(Arc::clone(&budget));
+    session.set_reusable_cache_limits(4, 64);
+
+    // 1. Cold miss on aliased `[y, z, y]` (2 unique 4B outputs, 1 duplicate handle).
+    let mut host1 = SessionRequestHost::new(&mut session);
+    let miss_vals = with_request(&mut host1, |req| {
+        let x = make_f32_tensor(req, vec![1], &[2.0]);
+        let ys = ready(req.reusable().compute_many(&x, |ops, v| {
+            let y = ops.scale(v, 2.0)?;
+            Ok(vec![y, ops.scale(v, 3.0)?, y])
+        }))
+        .unwrap();
+        assert_eq!(ys.len(), 3);
+        vec![
+            ready(req.readback(&ys[0])).unwrap().to_f32().unwrap()[0],
+            ready(req.readback(&ys[1])).unwrap().to_f32().unwrap()[0],
+            ready(req.readback(&ys[2])).unwrap().to_f32().unwrap()[0],
+        ]
+    });
+    assert_eq!(miss_vals, vec![4.0, 6.0, 4.0]);
+    let miss_backings = host1.last_graph_output_backings().to_vec();
+    assert_eq!(miss_backings.len(), 3);
+    assert_eq!(miss_backings[0].0, miss_backings[2].0);
+    assert_ne!(miss_backings[0].0, miss_backings[1].0);
+    let t1 = host1.transfer_totals();
+    assert_eq!(t1.memo_attempted_bytes, 8);
+    assert_eq!(t1.memo_admitted_bytes, 8);
+    assert_eq!(t1.memo_skipped_bytes, 0);
+    assert_eq!(t1.memo_duplicate_handles, 1);
+    assert_eq!(t1.memo_d2h_bytes, 0);
+    assert_eq!(t1.memo_h2d_bytes, 0);
+    drop(host1);
+    assert_eq!(session.tensor_store().live_tensor_count(), 0);
+
+    // 2. Warm HIT on `[y, z, y]` MUST preserve exact backing aliasing AND alias refcounting.
+    let mut host2 = SessionRequestHost::new(&mut session);
+    let hit_vals = with_request(&mut host2, |req| {
+        let x = make_f32_tensor(req, vec![1], &[2.0]);
+        let ys = ready(req.reusable().compute_many(&x, |ops, v| {
+            let y = ops.scale(v, 2.0)?;
+            Ok(vec![y, ops.scale(v, 3.0)?, y])
+        }))
+        .unwrap();
+        assert_eq!(ys.len(), 3);
+        let mut iter = ys.into_iter();
+        let y0 = iter.next().unwrap();
+        let z1 = iter.next().unwrap();
+        let y2 = iter.next().unwrap();
+        let v0 = ready(req.readback(&y0)).unwrap().to_f32().unwrap()[0];
+        // Dropping the first alias MUST keep the second alias live (retained refcount == 2).
+        drop(y0);
+        let v1 = ready(req.readback(&z1)).unwrap().to_f32().unwrap()[0];
+        let v2 = ready(req.readback(&y2)).unwrap().to_f32().unwrap()[0];
+        vec![v0, v1, v2]
+    });
+    assert_eq!(hit_vals, vec![4.0, 6.0, 4.0]);
+    let hit_backings = host2.last_graph_output_backings().to_vec();
+    assert_eq!(hit_backings.len(), 3);
+    assert_eq!(
+        hit_backings[0].0, hit_backings[2].0,
+        "cache hit on [y, z, y] must preserve shared backing ID"
+    );
+    assert_ne!(hit_backings[0].0, hit_backings[1].0);
+    let t2 = host2.transfer_totals();
+    assert_eq!(t2.memo_attempted_bytes, 0);
+    assert_eq!(t2.memo_admitted_bytes, 0);
+    assert_eq!(t2.memo_skipped_bytes, 0);
+    assert_eq!(t2.memo_duplicate_handles, 0);
+    drop(host2);
+    assert_eq!(session.reusable_cache_hits(), 1);
+    assert_eq!(session.reusable_cache_misses(), 1);
+    assert_eq!(session.tensor_store().live_tensor_count(), 0);
+
+    // 3. Skipped snapshot updates `memo_skipped_bytes` and `memo_duplicate_handles` accurately.
+    session.set_reusable_cache_limits(1, 4);
+    let mut host3 = SessionRequestHost::new(&mut session);
+    with_request(&mut host3, |req| {
+        let x = make_f32_tensor(req, vec![1], &[9.0]);
+        let ys = ready(req.reusable().compute_many(&x, |ops, v| {
+            let y = ops.scale(v, 2.0)?;
+            Ok(vec![y, ops.scale(v, 3.0)?, y])
+        }))
+        .unwrap();
+        assert_eq!(ys.len(), 3);
+    });
+    let t3 = host3.transfer_totals();
+    assert_eq!(t3.memo_attempted_bytes, 8);
+    assert_eq!(t3.memo_admitted_bytes, 0);
+    assert_eq!(t3.memo_skipped_bytes, 8);
+    assert_eq!(t3.memo_duplicate_handles, 1);
+    drop(host3);
+
+    // 4. `RequestTransferTotals` totals & `#[serde(default)]` backwards compatibility.
+    let sample = RequestTransferTotals {
+        memo_attempted_bytes: 16,
+        memo_admitted_bytes: 16,
+        memo_skipped_bytes: 4,
+        memo_duplicate_handles: 2,
+        memo_d2h_bytes: 12,
+        memo_h2d_bytes: 20,
+        import_bytes: 100,
+        readback_bytes: 200,
+        scalar_upload_bytes: 8,
+        noise_upload_bytes: 16,
+        graph_h2d_bytes: 32,
+        graph_d2h_bytes: 64,
+        host_sync_count: 3,
+    };
+    assert_eq!(sample.total_h2d_bytes(), 100 + 20 + 8 + 16 + 32);
+    assert_eq!(sample.total_d2h_bytes(), 200 + 12 + 64);
+    let from_legacy: RequestTransferTotals = serde_json::from_value(serde_json::json!({
+        "import_bytes": 10,
+        "readback_bytes": 20
+    }))
+    .unwrap();
+    assert_eq!(from_legacy.memo_attempted_bytes, 0);
+    assert_eq!(from_legacy.memo_admitted_bytes, 0);
+    assert_eq!(from_legacy.memo_skipped_bytes, 0);
+    assert_eq!(from_legacy.memo_duplicate_handles, 0);
+    assert_eq!(from_legacy.memo_d2h_bytes, 0);
+    assert_eq!(from_legacy.memo_h2d_bytes, 0);
+    assert_eq!(from_legacy.import_bytes, 10);
+    assert_eq!(from_legacy.readback_bytes, 20);
+}
+
+#[test]
+fn reusable_snapshot_cancel_mid_readback_releases_budget_without_inserting() {
+    // Test BOTH mid-loop cancellation (after handle 0 of 2 -> stops before reading handle 1)
+    // and post-last-readback cancellation (after handle 1 of 2 -> skips cache insertion).
+    for cancel_after in [0usize, 1usize] {
+        let mut session = cpu_session();
+        let budget = varena::PinnedHostBudget::with_limit(8);
+        session
+            .backend_mut()
+            .set_host_ram_tier_budget(Arc::clone(&budget));
+        session.set_reusable_cache_limits(4, 64);
+
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_cancel_reusable_snapshot_after_readback(cancel_after);
+        with_request(&mut host, |req| {
+            let x = make_f32_tensor(req, vec![1], &[2.0]);
+            let ys = ready(req.reusable().compute_many(&x, |ops, v| {
+                Ok(vec![ops.scale(v, 2.0)?, ops.scale(v, 3.0)?])
+            }))
+            .unwrap();
+            assert_eq!(ys.len(), 2);
+        });
+        let totals = host.transfer_totals();
+        assert_eq!(totals.memo_attempted_bytes, 8);
+        assert_eq!(totals.memo_admitted_bytes, 8);
+        assert_eq!(totals.memo_skipped_bytes, 0);
+        drop(host);
+
+        assert_eq!(
+            session.stats().device_to_host_output_bytes_last_run,
+            ((cancel_after + 1) * 4) as u64,
+            "cancel_after={cancel_after}"
+        );
+        assert_eq!(
+            session.reusable_cache_entries(),
+            0,
+            "cancelled snapshot must not insert into reusable_cache (cancel_after={cancel_after})"
+        );
+        assert_eq!(session.reusable_cache_bytes(), 0);
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "cancelled snapshot must release PinnedHostReservation (cancel_after={cancel_after})"
+        );
+        assert_eq!(session.tensor_store().live_tensor_count(), 0);
     }
 }

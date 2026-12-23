@@ -427,6 +427,8 @@ pub struct DeviceTensorStore {
     resident_tensor_bytes: u64,
     host_ram_tier_bytes: u64,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
+    use_live_host_admission: bool,
+    host_ram_reclaim: Option<Arc<dyn Fn(usize) -> usize + Send + Sync>>,
     #[cfg(feature = "cuda")]
     readback_staging: std::sync::Mutex<Option<crate::cuda_ffi::PinnedHostBuf>>,
 }
@@ -443,9 +445,10 @@ impl DeviceTensorStore {
     }
 
     pub fn with_device_ordinal(device_ordinal: Option<usize>) -> Self {
-        Self::with_host_ram_budget(
+        Self::with_host_ram_budget_inner(
             device_ordinal,
             Arc::clone(varena::global_pinned_host_budget()),
+            true,
         )
     }
 
@@ -453,6 +456,14 @@ impl DeviceTensorStore {
     pub(crate) fn with_host_ram_budget(
         device_ordinal: Option<usize>,
         host_ram_budget: Arc<varena::PinnedHostBudget>,
+    ) -> Self {
+        Self::with_host_ram_budget_inner(device_ordinal, host_ram_budget, false)
+    }
+
+    fn with_host_ram_budget_inner(
+        device_ordinal: Option<usize>,
+        host_ram_budget: Arc<varena::PinnedHostBudget>,
+        use_live_host_admission: bool,
     ) -> Self {
         Self {
             store_id: next_store_id(),
@@ -466,6 +477,8 @@ impl DeviceTensorStore {
             resident_tensor_bytes: 0,
             host_ram_tier_bytes: 0,
             host_ram_budget,
+            use_live_host_admission,
+            host_ram_reclaim: None,
             #[cfg(feature = "cuda")]
             readback_staging: std::sync::Mutex::new(None),
         }
@@ -473,11 +486,72 @@ impl DeviceTensorStore {
 
     /// A reusable snapshot is independent of any host-tier source or DMA staging buffer.
     pub(crate) fn reserve_snapshot(&self, bytes: usize) -> Option<varena::PinnedHostReservation> {
-        self.host_ram_budget.try_reserve_live(bytes)
+        if self.use_live_host_admission {
+            self.host_ram_budget.try_reserve_live(bytes)
+        } else {
+            self.host_ram_budget.try_reserve(bytes)
+        }
+    }
+
+    pub(crate) fn snapshot_admission_allows(&self, bytes: usize) -> bool {
+        !self.use_live_host_admission || varena::live_host_admission_allows(bytes)
+    }
+
+    pub(crate) fn host_ram_budget(&self) -> &Arc<varena::PinnedHostBudget> {
+        &self.host_ram_budget
     }
 
     pub(crate) fn set_host_ram_budget(&mut self, budget: Arc<varena::PinnedHostBudget>) {
         self.host_ram_budget = budget;
+        self.use_live_host_admission = false;
+    }
+
+    pub(crate) fn set_host_ram_reclaim(
+        &mut self,
+        reclaim: Arc<dyn Fn(usize) -> usize + Send + Sync>,
+    ) {
+        self.host_ram_reclaim = Some(reclaim);
+    }
+
+    fn try_reserve_host_ram_tier(
+        &self,
+        len: usize,
+        location: &'static str,
+    ) -> Result<varena::PinnedHostReservation, ExecError> {
+        if let Some(res) = self.host_ram_budget.try_reserve(len) {
+            return Ok(res);
+        }
+        if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
+            loop {
+                let limit = self.host_ram_budget.limit_bytes();
+                if len > limit {
+                    break;
+                }
+                let deficit = self
+                    .host_ram_budget
+                    .used_bytes()
+                    .saturating_add(len)
+                    .saturating_sub(limit);
+                if deficit == 0 {
+                    if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                        return Ok(res);
+                    }
+                    break;
+                }
+                let freed = reclaim(deficit);
+                if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                    return Ok(res);
+                }
+                if freed == 0 {
+                    break;
+                }
+            }
+        }
+        Err(ExecError::OutOfMemory {
+            location: location.to_owned(),
+            requested_bytes: len as u64,
+            available_bytes: self.host_ram_budget.remaining_bytes() as u64,
+        })
     }
 
     #[inline]
@@ -740,14 +814,7 @@ impl DeviceTensorStore {
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
         let len = bytes.len();
-        let res = self
-            .host_ram_budget
-            .try_reserve(len)
-            .ok_or_else(|| ExecError::OutOfMemory {
-                location: "host_ram_tier_insert".to_owned(),
-                requested_bytes: len as u64,
-                available_bytes: self.host_ram_budget.remaining_bytes() as u64,
-            })?;
+        let res = self.try_reserve_host_ram_tier(len, "host_ram_tier_insert")?;
         self.insert_resident(
             desc,
             len as u64,
@@ -887,14 +954,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cpu".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self
-            .host_ram_budget
-            .try_reserve(len)
-            .ok_or_else(|| ExecError::OutOfMemory {
-                location: "evict_to_host_ram_cpu".to_owned(),
-                requested_bytes: byte_len,
-                available_bytes: self.host_ram_budget.remaining_bytes() as u64,
-            })?;
+        let res = self.try_reserve_host_ram_tier(len, "evict_to_host_ram_cpu")?;
         let entry = self.entries.get_mut(&handle.id).expect("validated");
         let bytes = match &entry.backing {
             TensorBacking::CpuResident(arc) => Arc::clone(arc),
@@ -961,14 +1021,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cuda".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self
-            .host_ram_budget
-            .try_reserve(len)
-            .ok_or_else(|| ExecError::OutOfMemory {
-                location: "evict_to_host_ram_cuda".to_owned(),
-                requested_bytes: byte_len,
-                available_bytes: self.host_ram_budget.remaining_bytes() as u64,
-            })?;
+        let res = self.try_reserve_host_ram_tier(len, "evict_to_host_ram_cuda")?;
         let mut host_bytes = vec![0u8; len];
         {
             let entry = self.entries.get(&handle.id).expect("validated");

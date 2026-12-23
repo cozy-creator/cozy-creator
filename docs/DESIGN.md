@@ -163,7 +163,7 @@ The output lane identifies a representation. A named recipe identifies the calle
 
 ### Reusable results
 
-A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Explicit readbacks and spills are independent of this optional fill.
+A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.
 
 ### 2.1 Single-Declaration Schemas (`cozy-plugin-spec` -> `ALL_SPECS` -> Multi-Language Codegen)
 

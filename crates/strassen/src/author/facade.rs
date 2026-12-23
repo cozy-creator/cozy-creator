@@ -4927,6 +4927,7 @@ pub struct SessionRequestHost<'a> {
     in_place_write_calls: usize,
     fail_restore_undo: Arc<Mutex<Option<usize>>>,
     restore_undo_calls: Arc<AtomicUsize>,
+    cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
     stage_phase_cb: Option<StagePhaseFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
@@ -4993,6 +4994,7 @@ impl<'a> SessionRequestHost<'a> {
             in_place_write_calls: 0,
             fail_restore_undo: Arc::new(Mutex::new(None)),
             restore_undo_calls: Arc::new(AtomicUsize::new(0)),
+            cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
             stage_phase_cb: None,
             progress_cb: None,
@@ -5471,6 +5473,14 @@ impl<'a> SessionRequestHost<'a> {
             Arc::clone(&self.restore_undo_calls),
         )
     }
+
+    /// Deterministically cancel this host's `CancelToken` immediately after reading back unique
+    /// output `readback_index` during `snapshot_reusable` (host test hook for cancellation proofs).
+    #[doc(hidden)]
+    pub fn with_cancel_reusable_snapshot_after_readback(mut self, readback_index: usize) -> Self {
+        self.cancel_reusable_snapshot_after_readback = Some(readback_index);
+        self
+    }
     /// Inspect the backing [`DeviceTensorId`] for a request handle (host/conformance use only).
     pub fn device_tensor_id(&self, handle_id: u64) -> Option<&DeviceTensorId> {
         self.handles.get(&handle_id)
@@ -5639,14 +5649,12 @@ impl<'a> SessionRequestHost<'a> {
         totals.memo_admitted_bytes = totals.memo_admitted_bytes.saturating_add(bytes as u64);
         let charge = Arc::new(reservation);
         let mut unique_outputs = Vec::with_capacity(unique.len());
-        for dev in unique {
+        for (idx, dev) in unique.into_iter().enumerate() {
             if self.cancel_token.is_cancelled() {
                 return None;
             }
             let payload = self.session.readback_tensor(dev).ok()?;
-            if dev.device_ordinal().is_some()
-                && !self.session.tensor_store().is_in_host_ram_tier(dev).ok()?
-            {
+            if self.session.tensor_store().is_cuda_device(dev) {
                 totals.memo_d2h_bytes = totals.memo_d2h_bytes.saturating_add(dev.byte_len());
                 totals.host_sync_count = totals.host_sync_count.saturating_add(1);
             }
@@ -5654,6 +5662,9 @@ impl<'a> SessionRequestHost<'a> {
                 return None;
             }
             unique_outputs.push((dev.desc().clone(), Arc::new(payload)));
+            if self.cancel_reusable_snapshot_after_readback == Some(idx) {
+                self.cancel_token.cancel();
+            }
         }
         if !self.cancel_token.is_cancelled() {
             self.session.insert_reusable_result(
@@ -5798,6 +5809,15 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
+        {
+            let mut queue = self
+                .reusable_commit_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            queue.retain(|(key, _)| {
+                !super::session::matches_project(key.authority_scope.as_deref(), project)
+            });
+        }
         self.session.forget_llm_prefix_scope(project)
     }
 
@@ -5929,12 +5949,7 @@ impl RequestHost for SessionRequestHost<'_> {
         for (desc, bytes) in &cached.unique_outputs {
             match self.session.import_tensor(desc.clone(), bytes) {
                 Ok(dev_id) => {
-                    if dev_id.device_ordinal().is_some()
-                        && matches!(
-                            self.session.tensor_store().is_in_host_ram_tier(&dev_id),
-                            Ok(false)
-                        )
-                    {
+                    if self.session.tensor_store().is_cuda_device(&dev_id) {
                         let totals = &mut self.transfer_totals;
                         totals.memo_h2d_bytes =
                             totals.memo_h2d_bytes.saturating_add(dev_id.byte_len());

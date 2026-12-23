@@ -859,6 +859,10 @@ fn cpu_session(
 ) -> AuthorSession {
     let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), cpu_spec(1, pkg, op));
     session.rebind_weights(store);
+    // Give cache tests fixed credit even on hosts whose global memory budget is zero.
+    session
+        .backend_mut()
+        .set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(1 << 20));
     session
 }
 

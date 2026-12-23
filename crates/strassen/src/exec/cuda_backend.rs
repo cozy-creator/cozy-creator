@@ -1251,6 +1251,13 @@ impl LiveExecBackend {
         self.tensor_store.set_host_ram_budget(budget);
     }
 
+    pub(crate) fn set_host_ram_tier_reclaim(
+        &mut self,
+        reclaim: Arc<dyn Fn(usize) -> usize + Send + Sync>,
+    ) {
+        self.tensor_store.set_host_ram_reclaim(reclaim);
+    }
+
     /// Number of `(plan_layout_digest, segment_idx)` captures currently remembered as declined
     /// so they are not re-recorded on subsequent steps (`L1`).
     #[inline]
