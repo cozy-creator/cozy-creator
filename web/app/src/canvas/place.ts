@@ -327,6 +327,8 @@ export class Placer {
       }
     } catch (error) {
       if (!signal.aborted) say(file.name, error, { project: this.store.projectId ?? undefined })
+      // A closed project takes its notes with it. This one is of none, and names nothing in it.
+      else if (!this.store.active && "ready" in file) say("The project closed before the view you remembered was saved", undefined, { project: "" })
       if (!signal.aborted || queued) this.store.cancel(key, edit)
       // Its step was made, and nothing of it landed: there's nothing to undo.
       if (queued && own) this.store.history.forget(edit)

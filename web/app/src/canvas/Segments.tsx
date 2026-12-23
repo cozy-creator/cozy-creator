@@ -47,6 +47,7 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
   const fps = shown?.fps ?? FPS
   const playback = store.playbackOf(name, fps)
   const length = useSignal(playback.length)
+  const pictured = useSignal(playback.pictured)
   const full = Boolean(useFullScreen()?.full)
   useEffect(() => {
     playback.full.set(full)
@@ -58,7 +59,7 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
     if (!project || !store.active || store.focusedName.get() !== name) return
     const take = shown?.number === undefined ? "preview" : `take${shown.number}`
     try {
-      const { png, frame, aspect } = playback.capture()
+      const { png, frame, aspect } = playback.capture(shown?.fps, shown?.frames)
       const filename = `${name}_${take}_${frame == null ? "view" : "f" + frame}.png`
       const ready = png.then(blob => new File([blob], filename, { type: "image/png" }))
       store.ports.placeFiles({ name: filename, aspect, ready }, saved => {
@@ -70,9 +71,9 @@ export function VideoTransport({ name, view }: { name: string; view: NodeRecord 
       if (store.active) say("Couldn't remember this view", error, { project })
     }
   }
-  if (beingMade(view)) return <>{track}<Transport playback={playback} frames={length} fps={fps} remember={remember} /></>
+  if (beingMade(view)) return <>{track}<Transport playback={playback} frames={length} fps={fps} remember={remember} pictured={pictured} /></>
   if (shown?.field !== "video" || !shown.duration_ms || orbitOf(shown)) return null
-  return <>{track}<Transport playback={playback} frames={framesIn(shown.duration_ms, fps)} fps={fps} remember={remember} /></>
+  return <>{track}<Transport playback={playback} frames={framesIn(shown.duration_ms, fps)} fps={fps} remember={remember} pictured={pictured} /></>
 }
 
 /** Its track (Paul, 11-12; cl-965): the take's segments as spans on the time ruler every video has, the one the playhead is in marked,

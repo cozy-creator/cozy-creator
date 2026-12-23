@@ -13,7 +13,7 @@ export { type Playback, VideoPlayback }
 
 /** Under the player, as under any video: play, where it is of how long, a scrubber across the whole of it, volume/mute, and at its right end
  *  full screen (cl-1080), whose frame can. */
-export function Transport({ playback, frames, fps, remember }: { playback: Playback; frames: number; fps: number; remember?: () => void }) {
+export function Transport({ playback, frames, fps, remember, pictured }: { playback: Playback; frames: number; fps: number; remember?: () => void; pictured?: boolean }) {
   const frame = useSignal(playback.frame)
   const playing = useSignal(playback.playing)
   const volume = useSignal(playerVolume)
@@ -51,7 +51,7 @@ export function Transport({ playback, frames, fps, remember }: { playback: Playb
         {timecode(Math.min(frame, frames), fps)} <span className="tl-of">/ {timecode(frames, fps)}</span>
       </span>
       <input className="tl-scrub" type="range" aria-label="Scrub" min={0} max={last} step={1} value={Math.min(frame, last)} disabled={!frames} onChange={(event) => playback.seek(Number(event.target.value))} />
-      {remember && <button type="button" className="tb tl-go" aria-label="Remember this view" title="Remember this view (B)" aria-keyshortcuts="b"
+      {remember && <button type="button" className="tb tl-go" aria-label="Remember this view" title="Remember this view (B)" aria-keyshortcuts="b" disabled={!pictured}
         onPointerDown={event => event.preventDefault()} onClick={remember}>
         <Icon name="picture" />
       </button>}
