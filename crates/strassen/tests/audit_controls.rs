@@ -131,11 +131,7 @@ fn p0_2_tile_map_lineage_includes_computation_and_accum() {
             origin: vec![0, 0],
             extent: vec![2, 2],
         };
-        let tile = Tile {
-            src: region.clone(),
-            dst: region,
-            window: Window::Ramp,
-        };
+        let tile = Tile::new(region.clone(), region, Window::Ramp);
         for accum in [Accum::F32, Accum::F64] {
             let plan = TilePlan::approximate("t", vec![tile.clone()], accum);
             let t2 = ready(req.tile_map(&x, &plan, |ops, v| ops.scale(v, 2.0))).unwrap();

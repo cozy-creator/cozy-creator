@@ -55,6 +55,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/upscale-models",
 ];
 
 /// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.
@@ -1592,11 +1593,14 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 10);
+        assert_eq!(actual_servable.len(), 11);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/upscale-models",
+            "upscale-dat2/upscale",
+            "upscale-models/upscale_image",
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",
@@ -1632,7 +1636,6 @@ mod tests {
             ("flux-2/image", "_/flux-2"),
             ("_/ltx-2.5", "_/ltx-2.5"),
             ("ltx-2.5/generate", "_/ltx-2.5"),
-            ("upscale-dat2/upscale", "_/upscale-models"),
             ("rmbg3/remove_background", "_/rmbg-3"),
         ] {
             let err = servable(target).expect_err(&format!("expected `{target}` to refuse"));

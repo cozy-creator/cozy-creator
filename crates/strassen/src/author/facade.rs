@@ -342,12 +342,22 @@ fn lineage_for_tile_map(
     tile_digests: &[[u8; 32]],
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"strassen.lineage.tile_map/2:");
+    h.update(b"strassen.lineage.tile_map/3:");
     h.update(&input_digest);
     h.update(&[plan.accum as u8]);
     h.update(&(plan.tiles.len() as u64).to_le_bytes());
     for t in &plan.tiles {
         h.update(&[t.window as u8]);
+        match &t.ramp_edge {
+            None => h.update(&[0u8]),
+            Some(edges) => {
+                h.update(&[1u8]);
+                h.update(&(edges.len() as u64).to_le_bytes());
+                for &e in edges {
+                    h.update(&(e as u64).to_le_bytes());
+                }
+            }
+        }
         for &v in &t.src.origin {
             h.update(&(v as u64).to_le_bytes());
         }
@@ -3288,7 +3298,13 @@ impl<'r> Request<'r> {
                     ))?;
 
                     // Accumulate tile 0 into device accumulator.
-                    let win0_f32 = tile_window_nd_f32(&tile0.dst, &out_spatial, tile0.window);
+                    let total_tiles = plan.tiles.len();
+                    let win0_f32 = tile_window_nd_f32(
+                        &tile0.dst,
+                        &out_spatial,
+                        tile0.window,
+                        tile0.ramp_edge.as_deref(),
+                    );
                     let mut win0_shape = vec![1usize; out_leading_rank];
                     win0_shape.extend_from_slice(&tile0.dst.extent);
                     let win0_t = block_on(self.import(
@@ -3318,11 +3334,18 @@ impl<'r> Request<'r> {
                     ))?;
                     drop(tile0_out);
                     drop(win0_t);
+                    self.host.borrow_mut().reclaim_dropped_handles();
+                    self.host.borrow_mut().on_progress(1, total_tiles, "");
 
                     // Stream remaining tiles purely on device: slice -> f -> window -> accumulate.
                     for (idx, tile) in plan.tiles.iter().enumerate().skip(1) {
                         self.check_cancelled()?;
-                        let win_f32 = tile_window_nd_f32(&tile.dst, &out_spatial, tile.window);
+                        let win_f32 = tile_window_nd_f32(
+                            &tile.dst,
+                            &out_spatial,
+                            tile.window,
+                            tile.ramp_edge.as_deref(),
+                        );
                         let mut win_shape = vec![1usize; out_leading_rank];
                         win_shape.extend_from_slice(&tile.dst.extent);
                         let win_t = block_on(self.import(
@@ -3375,6 +3398,9 @@ impl<'r> Request<'r> {
                                 ops.write_slice(acc_v, &at, updated)
                             },
                         ))?;
+                        drop(win_t);
+                        self.host.borrow_mut().reclaim_dropped_handles();
+                        self.host.borrow_mut().on_progress(idx + 1, total_tiles, "");
                     }
 
                     // Normalize accumulated device tensor by inverse weight sum (0 B readback).
@@ -3408,6 +3434,7 @@ impl<'r> Request<'r> {
                     let mut tile_digests: Option<Vec<[u8; 32]>> =
                         Some(Vec::with_capacity(plan.tiles.len()));
 
+                    let total_tiles = plan.tiles.len();
                     for (idx, tile) in plan.tiles.iter().enumerate() {
                         self.check_cancelled()?;
                         let tile_out = block_on(self.compute(x, |ops, xv| {
@@ -3420,6 +3447,8 @@ impl<'r> Request<'r> {
                             (_, None) => {}
                         }
                         let tile_out_host = block_on(self.readback(&tile_out))?;
+                        drop(tile_out);
+                        self.host.borrow_mut().reclaim_dropped_handles();
                         let t_shape = tile_out_host.shape();
                         if t_shape.len() < spatial_rank
                             || t_shape[t_shape.len() - spatial_rank..] != tile.dst.extent[..]
@@ -3460,7 +3489,9 @@ impl<'r> Request<'r> {
                             &out_spatial,
                             &tile.dst,
                             tile.window,
+                            tile.ramp_edge.as_deref(),
                         );
+                        self.host.borrow_mut().on_progress(idx + 1, total_tiles, "");
                     }
 
                     let leading = out_leading.unwrap_or_default();
