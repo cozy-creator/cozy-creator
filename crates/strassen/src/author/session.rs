@@ -16,7 +16,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::HostTensor;
-use crate::author::llm::{CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery};
+use crate::author::llm::{
+    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, RecordedLmGraph,
+};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
@@ -494,6 +496,7 @@ pub struct AuthorSession {
     plan_cache_hits: u64,
     plan_cache_misses: u64,
     llm_prefix_cache: LlmPrefixCache,
+    recorded_lm_graphs: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     executed_kernels: BTreeSet<String>,
     recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,
     peak_plan_vram_bytes: u64,
@@ -533,6 +536,7 @@ impl AuthorSession {
             plan_cache_hits: 0,
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
+            recorded_lm_graphs: HashMap::new(),
             executed_kernels: BTreeSet::new(),
             recorded_telemetry_plans: HashSet::new(),
             peak_plan_vram_bytes: 0,
@@ -665,6 +669,24 @@ impl AuthorSession {
     ) {
         self.sync_store_if_mutated();
         self.reusable_cache.insert(key, outputs);
+    }
+
+    pub(crate) fn lookup_recorded_lm_graph(
+        &self,
+        key: &LmBucketKey,
+    ) -> Option<Arc<RecordedLmGraph>> {
+        self.recorded_lm_graphs.get(key).map(Arc::clone)
+    }
+
+    pub(crate) fn insert_recorded_lm_graph(
+        &mut self,
+        key: LmBucketKey,
+        graph: Arc<RecordedLmGraph>,
+    ) {
+        if self.recorded_lm_graphs.len() >= DEFAULT_PLAN_CACHE_MAX_ENTRIES {
+            self.recorded_lm_graphs.clear();
+        }
+        self.recorded_lm_graphs.insert(key, graph);
     }
 
     /// Unique non-marker kernel IDs executed across plans in this session (host telemetry only).
@@ -822,6 +844,19 @@ impl AuthorSession {
 
     pub fn restore_undo_region(&mut self, undo: SliceUndoRegion) -> AuthorResult<()> {
         Ok(self.backend.restore_undo_region(undo)?)
+    }
+
+    pub fn copy_device_bytes(
+        &mut self,
+        dst: &DeviceTensorId,
+        dst_offset: usize,
+        src: &DeviceTensorId,
+        src_offset: usize,
+        len_bytes: usize,
+    ) -> AuthorResult<()> {
+        Ok(self
+            .backend
+            .copy_device_bytes(dst, dst_offset, src, src_offset, len_bytes)?)
     }
 
     pub fn abort_state(
@@ -1108,16 +1143,32 @@ impl AuthorSession {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        self.execute_graph_with_bindings_capture(graph, inputs, output_bindings, true)
+    }
+
+    /// Like [`Self::execute_graph_with_bindings`], with explicit `allow_graph_capture` control
+    /// (e.g. `false` for one-shot large LLM prompt prefills `seq > 8` so they run unified eager
+    /// fusion without paying futile whole-graph capture overhead, while `M <= 8` decode/verify
+    /// keeps full CUDA Graph capture and replay).
+    pub(crate) fn execute_graph_with_bindings_capture(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        allow_graph_capture: bool,
+    ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
         let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
-        let (bound_out, step_down) = OomStepDownRunner::run_with_bindings_from_tier(
-            &compiled.graph,
-            &compiled.ladder,
-            start_tier,
-            &mut self.backend,
-            inputs,
-            output_bindings,
-        )?;
+        let (bound_out, step_down) = OomStepDownRunner::new()
+            .with_graph_capture(allow_graph_capture)
+            .run_bound_from_tier(
+                &compiled.graph,
+                &compiled.ladder,
+                start_tier,
+                &mut self.backend,
+                inputs,
+                output_bindings,
+            )?;
         self.update_tier_floor(key, step_down.winning_tier_index, cur_free);
         self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();

@@ -1254,6 +1254,15 @@ pub trait RequestHost {
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
+        self.run_graph_fast_mixed_outputs_with_capture(graph, inputs, true)
+    }
+    #[allow(private_interfaces)]
+    fn run_graph_fast_mixed_outputs_with_capture(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &[FastGraphInput<'_>],
+        _allow_graph_capture: bool,
+    ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         if graph.outputs.len() == 1 {
             let mut host_outs = self.run_graph_fast_host_outputs(graph, inputs)?;
             let logits = host_outs.pop().ok_or_else(|| AuthorError::InvalidOp {
@@ -1309,6 +1318,20 @@ pub trait RequestHost {
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64) {
         (0, 0, 0, 0, 0)
     }
+    #[allow(private_interfaces)]
+    fn lookup_recorded_lm_graph(
+        &self,
+        _key: &crate::author::llm::LmBucketKey,
+    ) -> Option<Arc<crate::author::llm::RecordedLmGraph>> {
+        None
+    }
+    #[allow(private_interfaces)]
+    fn insert_recorded_lm_graph(
+        &mut self,
+        _key: crate::author::llm::LmBucketKey,
+        _graph: Arc<crate::author::llm::RecordedLmGraph>,
+    ) {
+    }
     /// Zero-allocation warm CUDA Graph single-token decode fast path for both pure-KV and
     /// unaliased hybrid recurrent models (`cr-445`).
     fn try_replay_warm_decode_graph(
@@ -1350,6 +1373,10 @@ pub trait RequestHost {
         _proposals: &[u32],
         _first_logits: Option<Vec<f32>>,
     ) {
+    }
+    /// Whether the host requested capturing draft proposal logits (used by oracle parity tests).
+    fn should_capture_draft_proposals(&self) -> bool {
+        false
     }
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord>;
     fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor>;
@@ -1412,6 +1439,19 @@ pub trait RequestHost {
     }
     fn restore_undo_region(&mut self, _undo: SliceUndoRegion) -> AuthorResult<()> {
         Ok(())
+    }
+    fn copy_device_bytes(
+        &mut self,
+        _dst_handle: u64,
+        _dst_offset: usize,
+        _src_handle: u64,
+        _src_offset: usize,
+        _len_bytes: usize,
+    ) -> AuthorResult<()> {
+        Err(AuthorError::Unsupported {
+            op: "RequestHost::copy_device_bytes".into(),
+            detail: "device byte copy not implemented on this RequestHost".into(),
+        })
     }
     fn reclaim_dropped_handles(&mut self) {}
     fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
@@ -4789,6 +4829,7 @@ pub struct SessionRequestHost<'a> {
     llm_stats: LlmRuntimeStats,
     capture_prefill_logits: bool,
     last_prefill_logits: Option<Vec<f32>>,
+    prefill_logits_history: Vec<Vec<f32>>,
     capture_draft_proposals: bool,
     draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
@@ -4854,6 +4895,7 @@ impl<'a> SessionRequestHost<'a> {
             llm_stats: LlmRuntimeStats::default(),
             capture_prefill_logits: false,
             last_prefill_logits: None,
+            prefill_logits_history: Vec::new(),
             capture_draft_proposals: false,
             draft_proposals_log: Vec::new(),
             speculative_repair_fault: Arc::new(Mutex::new(None)),
@@ -5030,9 +5072,16 @@ impl<'a> SessionRequestHost<'a> {
         self.last_prefill_logits.as_deref()
     }
 
+    /// Inspect all captured prefill / incremental teacher-forced next-token logits in order.
+    #[inline]
+    pub fn prefill_logits_history(&self) -> &[Vec<f32>] {
+        &self.prefill_logits_history
+    }
+
     /// Clear any previously captured prefill next-token logits.
     pub fn clear_last_prefill_logits(&mut self) {
         self.last_prefill_logits = None;
+        self.prefill_logits_history.clear();
     }
 
     pub fn with_declared_role(mut self, role: impl Into<String>) -> Self {
@@ -5915,10 +5964,28 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     #[allow(private_interfaces)]
-    fn run_graph_fast_mixed_outputs(
+    fn lookup_recorded_lm_graph(
+        &self,
+        key: &crate::author::llm::LmBucketKey,
+    ) -> Option<Arc<crate::author::llm::RecordedLmGraph>> {
+        self.session.lookup_recorded_lm_graph(key)
+    }
+
+    #[allow(private_interfaces)]
+    fn insert_recorded_lm_graph(
+        &mut self,
+        key: crate::author::llm::LmBucketKey,
+        graph: Arc<crate::author::llm::RecordedLmGraph>,
+    ) {
+        self.session.insert_recorded_lm_graph(key, graph);
+    }
+
+    #[allow(private_interfaces)]
+    fn run_graph_fast_mixed_outputs_with_capture(
         &mut self,
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
+        allow_graph_capture: bool,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         if let Some(err) = self.wait_permit_error() {
             return Err(err);
@@ -5932,12 +5999,6 @@ impl RequestHost for SessionRequestHost<'_> {
                     graph.inputs.len(),
                     inputs.len()
                 ),
-            });
-        }
-        if graph.outputs.is_empty() {
-            return Err(AuthorError::InvalidOp {
-                op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
-                detail: "graph has 0 outputs".into(),
             });
         }
         let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
@@ -5955,6 +6016,25 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             input_map.insert(val_id, exec_in);
         }
+        if graph.outputs.is_empty() {
+            let output_bindings = BTreeMap::new();
+            let _ = self.session.execute_graph_with_bindings_capture(
+                graph,
+                &input_map,
+                &output_bindings,
+                allow_graph_capture,
+            )?;
+            let st = self.session.stats();
+            let h2d = st.host_to_device_input_bytes_last_run;
+            let d2h = st.device_to_host_output_bytes_last_run;
+            self.run_io_history.push((h2d, d2h));
+            self.transfer_totals.graph_h2d_bytes =
+                self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
+            self.transfer_totals.graph_d2h_bytes =
+                self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
+            self.last_graph_output_backings.clear();
+            return Ok((Vec::new(), Vec::new()));
+        }
         let logits_val = graph.outputs[0];
         let mut output_bindings = BTreeMap::new();
         for out_val in graph.unique_outputs() {
@@ -5965,9 +6045,12 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             output_bindings.insert(out_val, binding);
         }
-        let (bound_out, _) =
-            self.session
-                .execute_graph_with_bindings(graph, &input_map, &output_bindings)?;
+        let (bound_out, _) = self.session.execute_graph_with_bindings_capture(
+            graph,
+            &input_map,
+            &output_bindings,
+            allow_graph_capture,
+        )?;
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;
@@ -6117,6 +6200,10 @@ impl RequestHost for SessionRequestHost<'_> {
             self.draft_proposals_log
                 .push((round, proposals.to_vec(), first_logits));
         }
+    }
+
+    fn should_capture_draft_proposals(&self) -> bool {
+        self.capture_draft_proposals
     }
 
     fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HandleRecord> {
@@ -6453,6 +6540,25 @@ impl RequestHost for SessionRequestHost<'_> {
             .inspect_err(|_| self.cancel_token.cancel())
     }
 
+    fn copy_device_bytes(
+        &mut self,
+        dst_handle: u64,
+        dst_offset: usize,
+        src_handle: u64,
+        src_offset: usize,
+        len_bytes: usize,
+    ) -> AuthorResult<()> {
+        self.reclaim_dropped_handles();
+        let dst_dev = self
+            .lookup_device("copy_device_bytes(dst)", dst_handle)?
+            .clone();
+        let src_dev = self
+            .lookup_device("copy_device_bytes(src)", src_handle)?
+            .clone();
+        self.session
+            .copy_device_bytes(&dst_dev, dst_offset, &src_dev, src_offset, len_bytes)
+    }
+
     fn encode_text_role(
         &mut self,
         role: &str,
@@ -6731,6 +6837,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn record_prefill_logits(&mut self, logits: Vec<f32>) {
+        self.prefill_logits_history.push(logits.clone());
         self.last_prefill_logits = Some(logits);
     }
 

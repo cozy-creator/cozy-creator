@@ -1044,6 +1044,7 @@ impl<'g> Ops<'g> {
         prefix_len: Option<Value<'g>>,
         valid_q_len: Value<'g>,
         kv_len_i32: Option<Value<'g>>,
+        scatter_pos: Option<Value<'g>>,
         scatter_into_prefix: bool,
         heads: usize,
         kv_heads: usize,
@@ -1063,6 +1064,7 @@ impl<'g> Ops<'g> {
             prefix_len,
             valid_q_len,
             kv_len_i32,
+            scatter_pos,
             scatter_into_prefix,
             heads,
             kv_heads,
@@ -1072,6 +1074,17 @@ impl<'g> Ops<'g> {
             sliding_window,
             precision_override,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn concat_update_in0_tail(
+        &self,
+        prev_hist: Value<'g>,
+        x: Value<'g>,
+        axis: usize,
+        snap_out: Option<Value<'g>>,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.concat_update_in0_tail(prev_hist, x, axis, snap_out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1085,9 +1098,21 @@ impl<'g> Ops<'g> {
         beta: Value<'g>,
         state_in: Option<Value<'g>>,
         valid_rows: Value<'g>,
+        in_place_state: bool,
+        state_snap: Option<Value<'g>>,
     ) -> AuthorResult<(Value<'g>, Value<'g>)> {
-        self.net
-            .delta_net_op(name, q, k, v, gate, beta, state_in, valid_rows)
+        self.net.delta_net_op(
+            name,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            state_in,
+            valid_rows,
+            in_place_state,
+            state_snap,
+        )
     }
 
     // ------------------------------------------------------------------------
@@ -1383,6 +1408,14 @@ impl<'g> Ops<'g> {
     }
     pub fn rms_norm_weighted(&self, name: &str, x: Value<'g>, eps: f32) -> AuthorResult<Value<'g>> {
         self.net.rms_norm_weighted(name, x, eps)
+    }
+    pub fn rms_norm_zero_centered(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        eps: f32,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.rms_norm_zero_centered(name, x, eps)
     }
     pub fn rms_norm_with_weight(
         &self,

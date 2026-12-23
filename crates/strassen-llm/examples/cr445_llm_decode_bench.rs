@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use strassen::author::{
-    AuthorResult, AuthorSession, CheckpointWeightStore, GgufMetadata, GgufMountOptions,
+    AuthorResult, AuthorSession, CheckpointMount, CheckpointWeightStore, GgufMetadata,
+    GgufMountOptions,
     OperationId, RequestSpec, SafetensorsMountOptions,
 };
 #[cfg(feature = "cuda")]
@@ -35,6 +36,7 @@ use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
 use strassen_llm::qwen3::Qwen3Config;
 use strassen_llm::qwen3_5::Qwen35Config;
+use tensorfs::store::{Checkpoint, ReadOnlyStore};
 
 // ============================================================================
 // Prelude-only user package module (ZERO raw backend/runtime imports!)
@@ -65,13 +67,14 @@ mod user_pkg {
         arch: Arch,
         prompt_ids: &[u32],
         max_tokens: u32,
+        draft: DraftPolicy,
     ) -> Result<(Generated, f64)> {
         let toks = Tokens::from_ids(prompt_ids);
         let mut s = req.session("llm");
         let opts = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens,
-            draft: DraftPolicy::Off,
+            draft,
             stream: Stream::Parts,
             ..GenerateOptions::default()
         };
@@ -79,6 +82,24 @@ mod user_pkg {
         let out = req.generate(&mut s, &toks, lm_for(arch), &opts).await?;
         let wall_s = t0.elapsed().as_secs_f64();
         Ok((out, wall_s))
+    }
+
+    pub(super) async fn prefill_only(
+        req: &mut Request<'_>,
+        arch: Arch,
+        prompt_ids: &[u32],
+    ) -> Result<f64> {
+        let toks = Tokens::from_ids(prompt_ids);
+        let mut s = req.session("llm");
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens: 0,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let t0 = Instant::now();
+        let _ = req.generate(&mut s, &toks, lm_for(arch), &opts).await?;
+        Ok(t0.elapsed().as_secs_f64())
     }
 
     pub(super) fn tokenize_prompt(req: &mut Request<'_>, prompt: &str) -> Result<Vec<u32>> {
@@ -172,8 +193,13 @@ struct CliArgs {
     arch: String,
     checkpoint_dir: Option<PathBuf>,
     gguf_file: Option<PathBuf>,
+    tensorfs_store: Option<PathBuf>,
+    checkpoint_ref: Option<String>,
+    component: Option<String>,
     tokenizer_dir: Option<PathBuf>,
     decode_tokens: u32,
+    pp_len: Option<usize>,
+    draft_force: Option<usize>,
     trials: usize,
     warmup: usize,
     verify_eager_parity: bool,
@@ -190,8 +216,13 @@ fn parse_cli() -> Result<CliArgs, String> {
     let mut arch = "qwen3".to_owned();
     let mut checkpoint_dir = None;
     let mut gguf_file = None;
+    let mut tensorfs_store = None;
+    let mut checkpoint_ref = None;
+    let mut component = None;
     let mut tokenizer_dir = None;
     let mut decode_tokens: u32 = 128;
+    let mut pp_len: Option<usize> = None;
+    let mut draft_force: Option<usize> = None;
     let mut trials: usize = 5;
     let mut warmup: usize = 1;
     let mut verify_eager_parity = false;
@@ -217,6 +248,11 @@ fn parse_cli() -> Result<CliArgs, String> {
                 checkpoint_dir = Some(PathBuf::from(next(&raw, &mut i, "--checkpoint-dir")?))
             }
             "--gguf-file" => gguf_file = Some(PathBuf::from(next(&raw, &mut i, "--gguf-file")?)),
+            "--tensorfs-store" => {
+                tensorfs_store = Some(PathBuf::from(next(&raw, &mut i, "--tensorfs-store")?))
+            }
+            "--checkpoint-ref" => checkpoint_ref = Some(next(&raw, &mut i, "--checkpoint-ref")?),
+            "--component" => component = Some(next(&raw, &mut i, "--component")?),
             "--tokenizer-dir" => {
                 tokenizer_dir = Some(PathBuf::from(next(&raw, &mut i, "--tokenizer-dir")?))
             }
@@ -224,6 +260,20 @@ fn parse_cli() -> Result<CliArgs, String> {
                 decode_tokens = next(&raw, &mut i, "--decode-tokens")?
                     .parse()
                     .map_err(|e| format!("invalid --decode-tokens: {e}"))?;
+            }
+            "--pp" => {
+                pp_len = Some(
+                    next(&raw, &mut i, "--pp")?
+                        .parse()
+                        .map_err(|e| format!("invalid --pp: {e}"))?,
+                );
+            }
+            "--draft-force" => {
+                draft_force = Some(
+                    next(&raw, &mut i, "--draft-force")?
+                        .parse()
+                        .map_err(|e| format!("invalid --draft-force: {e}"))?,
+                );
             }
             "--trials" => {
                 trials = next(&raw, &mut i, "--trials")?
@@ -256,7 +306,7 @@ fn parse_cli() -> Result<CliArgs, String> {
             "--single-prompt-nsys" => single_prompt_nsys = true,
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: cr445_llm_decode_bench --cuda --arch <qwen3|qwen3_5> (--checkpoint-dir <dir> | --gguf-file <path>) [--tokenizer-dir <dir>] [--decode-tokens 128] [--trials 5] [--warmup 1] [--verify-eager-parity] [--teacher-forced-steps 16] [--dump-logits-dir <dir>] [--out-json <path>]"
+                    "Usage: cr445_llm_decode_bench --cuda --arch <qwen3|qwen3_5> (--checkpoint-dir <dir> | --gguf-file <path> | --tensorfs-store <dir> --checkpoint-ref <spec>) [--tokenizer-dir <dir>] [--decode-tokens 128] [--pp <len>] [--draft-force <k>] [--trials 5] [--warmup 1] [--verify-eager-parity] [--teacher-forced-steps 16] [--dump-logits-dir <dir>] [--out-json <path>]"
                 );
                 std::process::exit(0);
             }
@@ -264,8 +314,13 @@ fn parse_cli() -> Result<CliArgs, String> {
         }
         i += 1;
     }
-    if checkpoint_dir.is_none() && gguf_file.is_none() {
-        return Err("provide --checkpoint-dir or --gguf-file".into());
+    if checkpoint_dir.is_none()
+        && gguf_file.is_none()
+        && (tensorfs_store.is_none() || checkpoint_ref.is_none())
+    {
+        return Err(
+            "provide --checkpoint-dir, --gguf-file, or (--tensorfs-store + --checkpoint-ref)".into(),
+        );
     }
     if prompts.is_empty() {
         if single_prompt_nsys {
@@ -279,8 +334,13 @@ fn parse_cli() -> Result<CliArgs, String> {
         arch,
         checkpoint_dir,
         gguf_file,
+        tensorfs_store,
+        checkpoint_ref,
+        component,
         tokenizer_dir,
         decode_tokens,
+        pp_len,
+        draft_force,
         trials: trials.max(1),
         warmup,
         verify_eager_parity,
@@ -383,6 +443,77 @@ fn detect_git_sha() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+fn open_tensorfs_checkpoint(store: &ReadOnlyStore, spec: &str) -> Result<Checkpoint, String> {
+    let trimmed = spec.trim();
+    let hex_candidate = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex_candidate.len() == 64 && hex_candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return store
+            .checkpoint_by_digest(&hex_candidate.to_ascii_lowercase())
+            .map_err(|e| format!("open TensorFS digest '{hex_candidate}': {e}"));
+    }
+    let (base_and_ver, requested_lane) = match trimmed.rsplit_once(':') {
+        Some((lhs, lane)) if !lane.is_empty() && !lane.contains('/') => (lhs, Some(lane)),
+        _ => (trimmed, None),
+    };
+    let (model_name, requested_ver) = match base_and_ver.rsplit_once('@') {
+        Some((name, ver)) if !ver.is_empty() => (name, Some(ver)),
+        _ => (base_and_ver, None),
+    };
+    let model = store
+        .get_ref(model_name)
+        .map_err(|e| format!("read TensorFS ref '{model_name}': {e}"))?
+        .ok_or_else(|| format!("TensorFS ref '{model_name}' not found"))?;
+    let release = if let Some(ver) = requested_ver {
+        model
+            .releases
+            .iter()
+            .find(|r| r.version == ver)
+            .ok_or_else(|| format!("version '{ver}' not found on '{model_name}'"))?
+    } else {
+        model
+            .releases
+            .last()
+            .ok_or_else(|| format!("'{model_name}' has no releases"))?
+    };
+    let obj_ref = if let Some(lane) = requested_lane {
+        release
+            .lanes
+            .get(lane)
+            .ok_or_else(|| format!("lane '{lane}' not found on '{model_name}@{}'", release.version))?
+    } else {
+        let preferred = ["q8_0", "q4_k", "default", "bf16", "fp16"];
+        preferred
+            .iter()
+            .find_map(|&p| release.lanes.get(p))
+            .or_else(|| release.lanes.values().next())
+            .ok_or_else(|| format!("release '{model_name}@{}' has no lanes", release.version))?
+    };
+    let digest = obj_ref
+        .sha256
+        .strip_prefix("sha256:")
+        .unwrap_or(&obj_ref.sha256);
+    store
+        .checkpoint_by_digest(digest)
+        .map_err(|e| format!("open checkpoint digest '{digest}': {e}"))
+}
+
+fn load_tokenizer_from_tensorfs(ck: &Checkpoint, component: &str) -> Result<Tokenizer, String> {
+    let candidates = [component, "tokenizer", "language_model", "transformer"];
+    for c in candidates {
+        if let Ok(tok_bytes) = ck.asset(c, "tokenizer.json") {
+            let mut tok = Tokenizer::from_hf_tokenizer_json(&tok_bytes)
+                .map_err(|e| format!("parse TensorFS tokenizer.json: {e}"))?;
+            if let Ok(cfg_bytes) = ck.asset(c, "tokenizer_config.json")
+                && let Ok(updated) = tok.clone().with_hf_tokenizer_config_json(&cfg_bytes)
+            {
+                tok = updated;
+            }
+            return Ok(tok);
+        }
+    }
+    Err("no tokenizer.json asset found in TensorFS checkpoint".into())
+}
+
 fn load_hf_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
     let tok_bytes = std::fs::read(dir.join("tokenizer.json"))
         .map_err(|e| format!("read {}/tokenizer.json: {e}", dir.display()))?;
@@ -450,6 +581,8 @@ struct TrialResult {
     decode_h2d_bytes_median: u64,
     decode_d2h_bytes_median: u64,
     decode_d2h_bytes_last: u64,
+    drafted_tokens: u32,
+    accepted_tokens: u32,
     nvml_peak_bytes: Option<u64>,
     nvml_end_residency_bytes: Option<u64>,
     nvml_sample_count: usize,
@@ -507,7 +640,8 @@ struct BenchReceipt {
     trials_per_prompt: usize,
     warmup_runs: usize,
     sampling: &'static str,
-    draft_policy: &'static str,
+    draft_policy: String,
+    draft_bit_exact_vs_off: Option<bool>,
     overall_decode_tok_s_median: f64,
     overall_decode_tok_s_min: f64,
     overall_decode_tok_s_max: f64,
@@ -569,8 +703,10 @@ fn attach_slot_config<'a>(
             let mut cfg = Qwen35Config::from_hf_config_json(cfg_bytes)
                 .map_err(|e| format!("parse Qwen35Config: {e}"))?;
             if is_gguf {
-                // Stock llama.cpp Qwen3.5 GGUFs pre-bake `(1 + w)` into RMSNorm weights.
+                // Stock llama.cpp Qwen3.5 GGUFs pre-bake `(1 + w)` into RMSNorm weights and
+                // permute V/Z/A/B/out_proj heads for modulo (`v_head % Hk`) indexing.
                 cfg.zero_centered_rmsnorm = false;
+                cfg.gdn_repeat_interleave = false;
             }
             host.with_slot_config("llm", &cfg)
                 .map_err(|e| e.to_string())
@@ -693,6 +829,41 @@ fn main() {
             "gguf".to_owned(),
             gguf.display().to_string(),
         )
+    } else if let (Some(tfs_dir), Some(ck_ref)) = (&cli.tensorfs_store, &cli.checkpoint_ref)
+    {
+        let tfs = ReadOnlyStore::open(tfs_dir).expect("open TensorFS store");
+        let ck = Arc::new(open_tensorfs_checkpoint(&tfs, ck_ref).expect("open TensorFS checkpoint"));
+        let comp_name = if let Some(ref c) = cli.component {
+            c.clone()
+        } else if ck.component("transformer").is_ok() {
+            "transformer".to_owned()
+        } else if ck.component("language_model").is_ok() {
+            "language_model".to_owned()
+        } else {
+            ck.components()
+                .first()
+                .map(|c| c.name.clone())
+                .expect("TensorFS checkpoint has no components")
+        };
+        let comp = ck.component(&comp_name).expect("resolve component");
+        let cfg_b = match ck.asset(&comp_name, "config.json") {
+            Ok(b) => b,
+            Err(_) => serde_json::to_vec(&comp.config).expect("serialize component config"),
+        };
+        let tok = if let Some(ref tdir) = cli.tokenizer_dir {
+            load_hf_tokenizer(tdir).expect("load tokenizer-dir")
+        } else {
+            load_tokenizer_from_tensorfs(&ck, &comp_name).expect("load TensorFS tokenizer")
+        };
+        store
+            .mount(CheckpointMount::new("llm", Arc::clone(&ck), comp_name.clone()).with_hf_llm_aliases())
+            .expect("mount TensorFS component");
+        (
+            cfg_b,
+            tok,
+            "tensorfs".to_owned(),
+            format!("{}#{ck_ref}({comp_name})", tfs_dir.display()),
+        )
     } else {
         let dir = cli.checkpoint_dir.as_ref().unwrap();
         let cfg_b = std::fs::read(dir.join("config.json")).expect("read config.json");
@@ -713,9 +884,121 @@ fn main() {
         )
     };
 
+    let draft_policy = match cli.draft_force {
+        Some(k) if k > 0 => strassen::prelude::DraftPolicy::Force(k as u32),
+        _ => strassen::prelude::DraftPolicy::Off,
+    };
+    let draft_policy_str = match cli.draft_force {
+        Some(k) if k > 0 => format!("DraftPolicy::Force({k})"),
+        _ => "DraftPolicy::Off".to_owned(),
+    };
+
     // Build ONE warm persistent session with CUDA Graphs enabled.
     let mut session =
         build_session(&engine, is_cuda, true, Arc::clone(&store), budget).expect("build session");
+
+    // Dedicated prefill benchmark mode (`--pp <len>`, exact `100 + (i % 5000)` synthetic token IDs
+    // matching `llama_prompt_bench.cpp:223`).
+    if let Some(pp_len) = cli.pp_len {
+        let pp_ids: Vec<u32> = (0..pp_len).map(|i| 100u32 + (i % 5000) as u32).collect();
+        for w in 0..cli.warmup {
+            let mut host = attach_slot_config(
+                SessionRequestHost::new(&mut session)
+                    .with_resolver(store.as_ref())
+                    .with_tokenizer("llm", tok.clone()),
+                arch,
+                &cfg_bytes,
+                is_gguf,
+            )
+            .expect("attach config");
+            let _ = with_request(&mut host, |req| {
+                block_on(user_pkg::prefill_only(req, arch, &pp_ids))
+            })
+            .unwrap_or_else(|e| panic!("pp warmup {w} failed: {e}"));
+        }
+        let mut pp_ms_vec = Vec::with_capacity(cli.trials);
+        let mut pp_tps_vec = Vec::with_capacity(cli.trials);
+        let mut peak_vram: Option<u64> = None;
+        for t_idx in 0..cli.trials {
+            let ((wall_s, llm_st), pv, _ev, _ns) = run_with_nvml_poll(&engine, || {
+                let mut host = attach_slot_config(
+                    SessionRequestHost::new(&mut session)
+                        .with_resolver(store.as_ref())
+                        .with_tokenizer("llm", tok.clone()),
+                    arch,
+                    &cfg_bytes,
+                    is_gguf,
+                )?;
+                let wall_s = with_request(&mut host, |req| {
+                    block_on(user_pkg::prefill_only(req, arch, &pp_ids))
+                })
+                .map_err(|e| e.to_string())?;
+                Ok((wall_s, host.llm_stats()))
+            })
+            .expect("pp trial failed");
+            if let Some(p) = pv {
+                peak_vram = Some(peak_vram.map_or(p, |c| c.max(p)));
+            }
+            let ms = if llm_st.last_prefill_us > 0 {
+                llm_st.last_prefill_us as f64 / 1000.0
+            } else {
+                wall_s * 1000.0
+            };
+            let tps = (pp_len as f64) / (ms / 1000.0);
+            pp_ms_vec.push(ms);
+            pp_tps_vec.push(tps);
+            eprintln!(
+                "[pp{pp_len}] trial={t_idx}: prefill={tps:.1} tok/s ({ms:.2} ms, wall={:.2} ms) peak_vram={:?} MiB",
+                wall_s * 1000.0,
+                pv.map(|b| b / (1024 * 1024))
+            );
+        }
+        let end_vram = sample_nvml_process_bytes(&engine);
+        let binary_sha256 = std::env::current_exe()
+            .ok()
+            .and_then(|p| sha256_file(&p).ok());
+        let (sidecar_path, sidecar_sha256) = if let Some(id) = loaded_sidecar_identity() {
+            (Some(id.path.display().to_string()), Some(id.sha256))
+        } else if is_cuda {
+            let p = discover_sidecar_path(engine.arch());
+            let sha = p.as_deref().and_then(|pp| sha256_file(pp).ok());
+            (p.map(|pp| pp.display().to_string()), sha)
+        } else {
+            (None, None)
+        };
+        let pp_json = serde_json::json!({
+            "schema_version": "cr445.llm_prefill_bench.v1",
+            "git_sha": detect_git_sha(),
+            "binary_sha256": binary_sha256,
+            "sidecar_path": sidecar_path,
+            "sidecar_sha256": sidecar_sha256,
+            "gpu_sku": gpu_sku,
+            "driver_version": driver_version,
+            "arch": cli.arch,
+            "source_kind": source_kind,
+            "source_path": source_path,
+            "pp_len": pp_len,
+            "trials": cli.trials,
+            "warmup": cli.warmup,
+            "prefill_tok_s_median": median_f64(&pp_tps_vec),
+            "prefill_tok_s_min": pp_tps_vec.iter().copied().fold(f64::INFINITY, f64::min),
+            "prefill_tok_s_max": pp_tps_vec.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            "prefill_ms_median": median_f64(&pp_ms_vec),
+            "nvml_peak_bytes": peak_vram,
+            "nvml_end_residency_bytes": end_vram,
+            "raw_prefill_tok_s": pp_tps_vec,
+            "raw_prefill_ms": pp_ms_vec,
+        });
+        let s = serde_json::to_string_pretty(&pp_json).unwrap();
+        if let Some(ref p) = cli.out_json {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(p, &s).expect("write out-json");
+        }
+        println!("{s}");
+        return;
+    }
 
     // Tokenize all prompts once.
     let mut prompt_id_lists: Vec<Vec<u32>> = Vec::with_capacity(cli.prompts.len());
@@ -753,6 +1036,7 @@ fn main() {
                 arch,
                 &prompt_id_lists[0],
                 cli.decode_tokens.min(32).max(8),
+                draft_policy,
             ))
         })
         .unwrap_or_else(|e| panic!("warmup {w} failed: {e}"));
@@ -805,6 +1089,7 @@ fn main() {
                             arch,
                             pids,
                             cli.decode_tokens,
+                            draft_policy,
                         ))
                     })
                     .map_err(|e| e.to_string())?;
@@ -876,8 +1161,10 @@ fn main() {
             p_itl_p90.push(itl.p90_ms);
             p_itl_p99.push(itl.p99_ms);
 
+            let drafted_tokens = out.usage.drafted;
+            let accepted_tokens = out.usage.accepted;
             eprintln!(
-                "[bench] prompt={p_idx} trial={t_idx}: decode={decode_tok_s:.2} tok/s ({decode_ms_per_tok:.3} ms/tok, steps={decode_steps}) prefill={prefill_tok_s:.1} tok/s ttft={ttft_ms:.2}ms replays={rep_delta} fb={fb_delta} h2d={h2d_med}B d2h={d2h_med}B peak_vram={:?} MiB",
+                "[bench] prompt={p_idx} trial={t_idx}: decode={decode_tok_s:.2} tok/s ({decode_ms_per_tok:.3} ms/tok, steps={decode_steps}) prefill={prefill_tok_s:.1} tok/s ttft={ttft_ms:.2}ms replays={rep_delta} fb={fb_delta} h2d={h2d_med}B d2h={d2h_med}B draft={accepted_tokens}/{drafted_tokens} peak_vram={:?} MiB",
                 peak_v.map(|b| b / (1024 * 1024))
             );
 
@@ -901,6 +1188,8 @@ fn main() {
                 decode_h2d_bytes_median: h2d_med,
                 decode_d2h_bytes_median: d2h_med,
                 decode_d2h_bytes_last: d2h_last,
+                drafted_tokens,
+                accepted_tokens,
                 nvml_peak_bytes: peak_v,
                 nvml_end_residency_bytes: end_v,
                 nvml_sample_count: n_samp,
@@ -937,6 +1226,35 @@ fn main() {
         });
     }
 
+    // When benchmarking `--draft-force`, also check greedy bit-exact equivalence against
+    // `DraftPolicy::Off` on prompt 0!
+    let draft_bit_exact_vs_off = if cli.draft_force.is_some_and(|k| k > 0) {
+        let mut host = attach_slot_config(
+            SessionRequestHost::new(&mut session)
+                .with_resolver(store.as_ref())
+                .with_tokenizer("llm", tok.clone()),
+            arch,
+            &cfg_bytes,
+            is_gguf,
+        )
+        .expect("attach config");
+        let (off_out, _) = with_request(&mut host, |req| {
+            block_on(user_pkg::generate_from_ids(
+                req,
+                arch,
+                &prompt_id_lists[0],
+                cli.decode_tokens,
+                strassen::prelude::DraftPolicy::Off,
+            ))
+        })
+        .expect("draft-off reference run failed");
+        let exact = off_out.tokens == prompt_summaries[0].sample_generated_tokens;
+        eprintln!("[parity] draft_force vs DraftPolicy::Off bit_exact={exact}");
+        Some(exact)
+    } else {
+        None
+    };
+
     let total_captures = session.stats().cuda_graph_captures;
     let total_replays = session.stats().cuda_graph_replays;
     let total_fallbacks = session.stats().cuda_graph_fallbacks;
@@ -944,8 +1262,8 @@ fn main() {
 
     // TRUE incremental teacher-forced full-vocab F32 logits dump (`cr-445` Codex review item #1):
     // 1. Run incremental CUDA-graphed replay (`session`) on the forced continuation first while
-    //    `session` is warm, then drop `session` before allocating `eager_sess` so 4B models never
-    //    hold two copies of resident weights simultaneously.
+    //    `session` is warm, then drop `session` before allocating `eager_sess` so 4B/9B models
+    //    never hold two copies of resident weights simultaneously.
     let dump_dir = cli
         .dump_logits_dir
         .clone()
@@ -995,6 +1313,7 @@ fn main() {
                     arch,
                     base_prompt,
                     target_steps as u32,
+                    strassen::prelude::DraftPolicy::Off,
                 ))
             })
             .expect("incremental replay teacher-forced run failed");
@@ -1047,6 +1366,7 @@ fn main() {
                 arch,
                 &prompt_id_lists[0],
                 cli.decode_tokens,
+                draft_policy,
             ))
         })
         .expect("eager parity run failed");
@@ -1056,6 +1376,8 @@ fn main() {
         } else {
             0.0
         };
+        drop(host);
+
         let graphed_tok_s = prompt_summaries[0].decode_tok_s_median;
         let graphed_tokens = prompt_summaries[0].sample_generated_tokens.clone();
         let bit_exact = eager_out.tokens == graphed_tokens;
@@ -1119,6 +1441,7 @@ fn main() {
                     arch,
                     base_prompt,
                     target_steps as u32,
+                    strassen::prelude::DraftPolicy::Off,
                 ))
             })
             .expect("incremental eager teacher-forced run failed");
@@ -1196,7 +1519,8 @@ fn main() {
         trials_per_prompt: cli.trials,
         warmup_runs: cli.warmup,
         sampling: "greedy (temp=0.0)",
-        draft_policy: "DraftPolicy::Off",
+        draft_policy: draft_policy_str,
+        draft_bit_exact_vs_off,
         overall_decode_tok_s_median: median_f64(&all_dec),
         overall_decode_tok_s_min: all_dec.iter().copied().fold(f64::INFINITY, f64::min),
         overall_decode_tok_s_max: all_dec.iter().copied().fold(f64::NEG_INFINITY, f64::max),

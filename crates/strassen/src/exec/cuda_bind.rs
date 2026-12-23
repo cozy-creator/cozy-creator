@@ -2181,11 +2181,14 @@ fn check_operands(
                 matches!(ins[0].dtype, DType::F32 | DType::Bf16 | DType::Fp16),
                 || format!("argmax input must be F32/BF16/FP16, got {}", ins[0].dtype),
             )?;
+            let cols = ins[0].shape.last().copied().unwrap_or(0);
+            let numel = ins[0].numel().unwrap_or(0);
+            let rows = if cols > 0 { numel / cols } else { 0 };
             ensure(
-                ins[0].numel().is_ok_and(|n| n > 0 && n <= i32::MAX as usize),
-                || format!("argmax input shape {:?} has invalid numel", ins[0].shape),
+                cols > 0 && rows > 0 && cols <= i32::MAX as usize,
+                || format!("argmax input shape {:?} has invalid dims", ins[0].shape),
             )?;
-            shaped(outs[0], Some(&[1]), DType::I32, "argmax output")
+            shaped(outs[0], Some(&[rows]), DType::I32, "argmax output")
         }
         OpKind::RopePos {
             head_dim,
@@ -2226,6 +2229,7 @@ fn check_operands(
             has_prefix,
             has_new_kv,
             has_kv_len,
+            has_scatter_pos,
             ..
         } => {
             ensure(sliding_window.is_none(), || {
@@ -2239,9 +2243,10 @@ fn check_operands(
                     return Err("kv_attention requires prefix KV or new KV".to_owned());
                 }
             };
-            let expected_ins = base_ins + usize::from(*has_kv_len);
+            let expected_ins =
+                base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
             arity(ins, outs, expected_ins, 1)?;
-            let [b, _, h, hd] = bshd(ins[0], "q")?;
+            let [b, seq_q, h, hd] = bshd(ins[0], "q")?;
             same(ins[0], outs[0], "kv_attention output vs q")?;
             ensure(
                 *heads > 0
@@ -2303,6 +2308,13 @@ fn check_operands(
                     || "kv_attention kv_len must be 1-element I32".to_owned(),
                 )?;
             }
+            if *has_scatter_pos {
+                let sp = ins[base_ins + usize::from(*has_kv_len)];
+                ensure(
+                    sp.dtype == DType::I32 && sp.numel().ok() == Some(seq_q),
+                    || format!("kv_attention scatter_pos must be {seq_q}-element I32"),
+                )?;
+            }
             ensure(has_workspace, || {
                 "kv_attention requires a prepared workspace".to_owned()
             })
@@ -2312,8 +2324,11 @@ fn check_operands(
             num_v_heads,
             head_dim,
             has_state_in,
+            has_state_snap,
+            ..
         } => {
-            let expected_ins = if *has_state_in { 7 } else { 6 };
+            let expected_ins =
+                (if *has_state_in { 7 } else { 6 }) + usize::from(*has_state_snap);
             arity(ins, outs, expected_ins, 2)?;
             let [b, s, hk, d] = bshd(ins[0], "q")?;
             same(ins[0], ins[1], "k vs q")?;
@@ -2354,6 +2369,20 @@ fn check_operands(
                 vlen.dtype == DType::I64 && vlen.numel().ok() == Some(1),
                 || "delta_net valid_rows must be 1-element I64".to_owned(),
             )?;
+            if *has_state_snap {
+                let snap = ins[valid_idx + 1];
+                ensure(
+                    snap.dtype == DType::F32 && snap.shape == [s + 1, hv, d, d],
+                    || {
+                        format!(
+                            "delta_net state_snap must be F32 [{}, {hv}, {d}, {d}], got {:?} {}",
+                            s + 1,
+                            snap.shape,
+                            snap.dtype
+                        )
+                    },
+                )?;
+            }
             same(ins[2], outs[0], "delta_net output y vs v")?;
             shaped(
                 outs[1],

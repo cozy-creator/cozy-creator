@@ -1466,6 +1466,8 @@ pub enum OpKind {
     RmsNorm {
         eps: CanonicalF32,
         weight: Option<WeightRef>,
+        #[serde(default)]
+        zero_centered: bool,
     },
     LayerNorm {
         eps: CanonicalF32,
@@ -1598,6 +1600,10 @@ pub enum OpKind {
     },
     Concat {
         axis: usize,
+        #[serde(default)]
+        update_in0_tail: bool,
+        #[serde(default)]
+        has_snap_out: bool,
     },
     /// General N-dimensional zero-padding (`pads` has one `(before, after)` pair per axis).
     Pad {
@@ -1785,14 +1791,20 @@ pub enum OpKind {
         has_kv_len: bool,
         #[serde(default)]
         scatter_into_prefix: bool,
+        #[serde(default)]
+        has_scatter_pos: bool,
     },
-    /// Gated DeltaNet linear-time recurrence (`inputs = [q, k, v, gate, beta, (state_in?), valid_rows]`,
+    /// Gated DeltaNet linear-time recurrence (`inputs = [q, k, v, gate, beta, (state_in?), valid_rows, (state_snap?)]`,
     /// `outputs = [y, state_out]`, `cr-445` M3 Qwen3.5).
     DeltaNet {
         num_k_heads: usize,
         num_v_heads: usize,
         head_dim: usize,
         has_state_in: bool,
+        #[serde(default)]
+        in_place_state: bool,
+        #[serde(default)]
+        has_state_snap: bool,
     },
     /// Fused HF Qwen3.5 GDN log-decay gate `g = -exp(clamp(a_log, -20, 20)) * softplus(alpha + dt_bias)`
     /// (`inputs = [alpha]`, `weights = (a_log, dt_bias)`, `cr-445` M3).
@@ -2429,9 +2441,16 @@ impl CanonicalHasher {
     fn write_op_kind(&mut self, op: &OpKind) {
         self.write_str(op.tag().as_str());
         match op {
-            OpKind::RmsNorm { eps, weight } => {
+            OpKind::RmsNorm {
+                eps,
+                weight,
+                zero_centered,
+            } => {
                 self.write_u32(eps.to_bits());
                 self.write_opt_weight(weight.as_ref());
+                if *zero_centered {
+                    self.write_u8(1);
+                }
             }
             OpKind::LayerNorm {
                 eps,
@@ -2750,7 +2769,19 @@ impl CanonicalHasher {
                     }
                 }
             }
-            OpKind::Concat { axis } => self.write_usize(*axis),
+            OpKind::Concat {
+                axis,
+                update_in0_tail,
+                has_snap_out,
+            } => {
+                self.write_usize(*axis);
+                if *update_in0_tail {
+                    self.write_u8(1);
+                }
+                if *has_snap_out {
+                    self.write_u8(2);
+                }
+            }
             OpKind::Pad { pads } => {
                 self.write_usize(pads.len());
                 for &(before, after) in pads {
@@ -3001,6 +3032,7 @@ impl CanonicalHasher {
                 has_new_kv,
                 has_kv_len,
                 scatter_into_prefix,
+                has_scatter_pos,
             } => {
                 self.write_usize(*heads);
                 self.write_usize(*kv_heads);
@@ -3042,17 +3074,28 @@ impl CanonicalHasher {
                 self.write_u8(u8::from(*has_new_kv));
                 self.write_u8(u8::from(*has_kv_len));
                 self.write_u8(u8::from(*scatter_into_prefix));
+                if *has_scatter_pos {
+                    self.write_u8(1);
+                }
             }
             OpKind::DeltaNet {
                 num_k_heads,
                 num_v_heads,
                 head_dim,
                 has_state_in,
+                in_place_state,
+                has_state_snap,
             } => {
                 self.write_usize(*num_k_heads);
                 self.write_usize(*num_v_heads);
                 self.write_usize(*head_dim);
                 self.write_u8(u8::from(*has_state_in));
+                if *in_place_state {
+                    self.write_u8(1);
+                }
+                if *has_state_snap {
+                    self.write_u8(2);
+                }
             }
             OpKind::GdnDecayGate {
                 num_v_heads,
@@ -3702,6 +3745,7 @@ impl GraphBuilder {
             OpKind::RmsNorm {
                 eps: CanonicalF32::new(eps),
                 weight,
+                zero_centered: false,
             },
             vec![input],
             vec![(format!("{name}.out"), out_desc)],

@@ -308,7 +308,7 @@ fn allocate_arena_from_byte_lens(
                         tiny_expand_srcs.insert(out, vec![inp]);
                     }
                 }
-                OpKind::Concat { axis: 0 }
+                OpKind::Concat { axis: 0, .. }
                     if !node.inputs.is_empty()
                         && node.outputs.len() == 1
                         && !graph_outputs.contains(&node.outputs[0]) =>

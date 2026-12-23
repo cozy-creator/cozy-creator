@@ -727,7 +727,7 @@ impl RecordSink for RecordState<'_> {
         // When concatenating along a partitioned sequence axis (e.g. sharded image K/V +
         // unpartitioned text K/V), sum every input's valid length instead of inheriting only
         // input 0's `global_len` (`review-5400-delta` A3).
-        let out_part = if let (OpKind::Concat { axis }, Some(part)) = (&op, in_part)
+        let out_part = if let (OpKind::Concat { axis, .. }, Some(part)) = (&op, in_part)
             && *axis == part.axis
         {
             let total_global_len: usize = inputs
@@ -1387,6 +1387,7 @@ impl<'p> Net<'p> {
             OpKind::RmsNorm {
                 eps: CanonicalF32::new(eps),
                 weight: None,
+                zero_centered: false,
             },
             vec![x.id],
             vec![(format!("{op_name}.out"), x_desc)],
@@ -1407,7 +1408,26 @@ impl<'p> Net<'p> {
                 op: self.scoped_op_name(name),
                 detail: "rms_norm_weighted requires rank >= 1 input".to_owned(),
             })?;
-        self.rms_norm_with_weight(name, &format!("{name}.weight"), &[dim], x, eps)
+        self.rms_norm_with_weight_ext(name, &format!("{name}.weight"), &[dim], x, eps, false)
+    }
+
+    /// Zero-centered weighted RMSNorm `(1 + weight) * rms_norm(x, eps)` deriving
+    /// `"{prefix}.{name}.weight"` and validating `[dim]` (`cr-445` Qwen3.5 HF weights).
+    pub fn rms_norm_zero_centered(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        eps: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let dim = *x_desc
+            .shape
+            .last()
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: "rms_norm_zero_centered requires rank >= 1 input".to_owned(),
+            })?;
+        self.rms_norm_with_weight_ext(name, &format!("{name}.weight"), &[dim], x, eps, true)
     }
 
     /// Weighted RMSNorm resolving an explicit `weight_key` and checkpoint `weight_shape`
@@ -1420,6 +1440,18 @@ impl<'p> Net<'p> {
         weight_shape: &[usize],
         x: Value<'p>,
         eps: f32,
+    ) -> AuthorResult<Value<'p>> {
+        self.rms_norm_with_weight_ext(name, weight_key, weight_shape, x, eps, false)
+    }
+
+    fn rms_norm_with_weight_ext(
+        &self,
+        name: &str,
+        weight_key: &str,
+        weight_shape: &[usize],
+        x: Value<'p>,
+        eps: f32,
+        zero_centered: bool,
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let op_name = self.scoped_op_name(name);
@@ -1448,6 +1480,7 @@ impl<'p> Net<'p> {
             OpKind::RmsNorm {
                 eps: CanonicalF32::new(eps),
                 weight: Some(weight),
+                zero_centered,
             },
             vec![x.id],
             vec![(format!("{op_name}.out"), x_desc)],
@@ -4162,8 +4195,82 @@ impl<'p> Net<'p> {
         let ids: Vec<ValId> = inputs.iter().map(|v| v.id).collect();
         let outs = self.sink.push_op(
             op_name.clone(),
-            OpKind::Concat { axis },
+            OpKind::Concat {
+                axis,
+                update_in0_tail: false,
+                has_snap_out: false,
+            },
             ids,
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Concatenate `[prev_hist, x]` along `axis`, optionally copy the full concatenated window
+    /// into `snap_out` (`DeviceDirect`), and update `prev_hist` (`DeviceDirect`) in-place with
+    /// the trailing `prev_hist.shape[axis]` rows (`cr-445` direct decode / speculative verify).
+    pub(crate) fn concat_update_in0_tail(
+        &self,
+        prev_hist: Value<'p>,
+        x: Value<'p>,
+        axis: usize,
+        snap_out: Option<Value<'p>>,
+    ) -> AuthorResult<Value<'p>> {
+        let op_name = self.anon_op_name("concat_hist");
+        let first = self.desc(prev_hist)?;
+        let second = self.desc(x)?;
+        if axis >= first.shape.len() || first.shape.len() != second.shape.len() || first.dtype != second.dtype {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "concat_update_in0_tail incompatible prev={:?} ({}) vs x={:?} ({}) axis={axis}",
+                    first.shape, first.dtype, second.shape, second.dtype
+                ),
+            });
+        }
+        for (ax, (&a, &b)) in first.shape.iter().zip(second.shape.iter()).enumerate() {
+            if ax != axis && a != b {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!("concat_update_in0_tail non-axis dim mismatch on axis {ax}: {a} != {b}"),
+                });
+            }
+        }
+        let mut out_shape = first.shape.clone();
+        out_shape[axis] = first.shape[axis]
+            .checked_add(second.shape[axis])
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "concat_update_in0_tail axis length overflow".to_owned(),
+            })?;
+        let out_desc = TensorDesc::new(out_shape.clone(), first.dtype, first.layout);
+        let mut inputs = vec![prev_hist.id, x.id];
+        let has_snap_out = snap_out.is_some();
+        if let Some(sn) = snap_out {
+            let sd = self.desc(sn)?;
+            if sd.shape != out_shape || sd.dtype != first.dtype {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "concat_update_in0_tail snap_out {:?} {} != expected {:?} {}",
+                        sd.shape, sd.dtype, out_shape, first.dtype
+                    ),
+                });
+            }
+            inputs.push(sn.id);
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Concat {
+                axis,
+                update_in0_tail: true,
+                has_snap_out,
+            },
+            inputs,
             vec![(format!("{op_name}.out"), out_desc)],
             prec,
             &[],
@@ -4505,14 +4612,16 @@ impl<'p> Net<'p> {
                 detail: format!("argmax requires F32/BF16/FP16 logits, got {}", x_desc.dtype),
             });
         }
+        let cols = x_desc.shape.last().copied().unwrap_or(0);
         let numel = x_desc.numel()?;
-        if numel == 0 || numel > i32::MAX as usize {
+        let rows = if cols > 0 { numel / cols } else { 0 };
+        if cols == 0 || rows == 0 || cols > i32::MAX as usize {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("argmax invalid logits numel {numel}"),
+                detail: format!("argmax invalid logits shape {:?}", x_desc.shape),
             });
         }
-        let out_desc = TensorDesc::contiguous(vec![1], DType::I32);
+        let out_desc = TensorDesc::contiguous(vec![rows], DType::I32);
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name.clone(),
@@ -4628,6 +4737,7 @@ impl<'p> Net<'p> {
         prefix_len: Option<Value<'p>>,
         valid_q_len: Value<'p>,
         kv_len_i32: Option<Value<'p>>,
+        scatter_pos: Option<Value<'p>>,
         scatter_into_prefix: bool,
         heads: usize,
         kv_heads: usize,
@@ -4718,6 +4828,10 @@ impl<'p> Net<'p> {
         if let Some(kvl) = kv_len_i32 {
             inputs.push(kvl.id);
         }
+        let has_scatter_pos = scatter_pos.is_some();
+        if let Some(sp) = scatter_pos {
+            inputs.push(sp.id);
+        }
 
         let base_prec = precision_override
             .or(self.precision)
@@ -4736,6 +4850,7 @@ impl<'p> Net<'p> {
                 has_new_kv,
                 has_kv_len,
                 scatter_into_prefix,
+                has_scatter_pos,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],
@@ -4758,6 +4873,8 @@ impl<'p> Net<'p> {
         beta: Value<'p>,
         state_in: Option<Value<'p>>,
         valid_rows: Value<'p>,
+        in_place_state: bool,
+        state_snap: Option<Value<'p>>,
     ) -> AuthorResult<(Value<'p>, Value<'p>)> {
         let q_desc = self.desc(q)?;
         let k_desc = self.desc(k)?;
@@ -4816,6 +4933,22 @@ impl<'p> Net<'p> {
             inputs.push(st.id);
         }
         inputs.push(valid_rows.id);
+        let has_state_snap = state_snap.is_some();
+        if let Some(sn) = state_snap {
+            let sd = self.desc(sn)?;
+            if sd.shape != [seq + 1, num_v_heads, head_dim, head_dim] || sd.dtype != DType::F32 {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "delta_net state_snap {:?} {} != expected [{}, {num_v_heads}, {head_dim}, {head_dim}] F32",
+                        sd.shape,
+                        sd.dtype,
+                        seq + 1
+                    ),
+                });
+            }
+            inputs.push(sn.id);
+        }
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name.clone(),
@@ -4824,6 +4957,8 @@ impl<'p> Net<'p> {
                 num_v_heads,
                 head_dim,
                 has_state_in,
+                in_place_state,
+                has_state_snap,
             },
             inputs,
             vec![

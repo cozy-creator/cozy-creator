@@ -876,6 +876,7 @@ pub fn select_kernel_from_table(
                     has_new_kv: true,
                     has_kv_len: true,
                     scatter_into_prefix: true,
+                    has_scatter_pos,
                     ..
                 },
                 Some(q_d),
@@ -884,7 +885,7 @@ pub fn select_kernel_from_table(
                 q_d.shape.len() == 4
                     && kp_d.shape.len() == 4
                     && q_d.shape[0] == 1
-                    && q_d.shape[1] == 1
+                    && (q_d.shape[1] == 1 || (*has_scatter_pos && (1..=8).contains(&q_d.shape[1])))
                     && kp_d.shape[1].is_multiple_of(128)
                     && matches!(*head_dim, 64 | 128 | 256)
                     && matches!(q_d.dtype, DType::Bf16 | DType::Fp16)
@@ -897,13 +898,14 @@ pub fn select_kernel_from_table(
                 OpKind::DeltaNet {
                     head_dim,
                     has_state_in: true,
+                    in_place_state,
                     ..
                 },
                 Some(q_d),
             ) => {
                 q_d.shape.len() == 4
                     && q_d.shape[0] == 1
-                    && q_d.shape[1] == 1
+                    && (q_d.shape[1] == 1 || (*in_place_state && (1..=8).contains(&q_d.shape[1])))
                     && matches!(*head_dim, 16 | 32 | 64 | 128)
             }
             _ => false,

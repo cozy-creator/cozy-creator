@@ -691,6 +691,93 @@ pub fn plan_schedule_opt_range(
                     opt.skip_ops.insert(idx);
                 }
             }
+            OpKind::Expand { target_shape } => {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val)
+                    || graph_inputs.contains(&in_val)
+                    || target_shape.len() == 2
+                {
+                    continue;
+                }
+                let (Some(in_d), Some(out_d)) =
+                    (graph.value_desc(in_val), graph.value_desc(out_val))
+                else {
+                    continue;
+                };
+                if in_d.dtype != out_d.dtype || in_d.numel().ok() != out_d.numel().ok() {
+                    continue;
+                }
+                let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                if lu >= end_op {
+                    continue;
+                }
+                let clobbered = ((idx + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(
+                        src,
+                        mid,
+                        &opt.skip_ops,
+                        &opt.fused_gn_silu,
+                        &opt.fused_mod_quant,
+                        &opt.fused_act_prologues,
+                    )
+                });
+                if !clobbered {
+                    opt.alias_slice.insert(out_val, src);
+                    active_slice_of.insert(out_val, src);
+                    opt.skip_ops.insert(idx);
+                }
+            }
+            OpKind::Permute { dims } => {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
+                    continue;
+                }
+                let Some(in_d) = graph.value_desc(in_val) else {
+                    continue;
+                };
+                if dims.len() != in_d.shape.len() {
+                    continue;
+                }
+                let mut prev_non_unit: Option<usize> = None;
+                let mut is_noop = true;
+                for &d in dims {
+                    if d >= in_d.shape.len() {
+                        is_noop = false;
+                        break;
+                    }
+                    if in_d.shape[d] > 1 {
+                        if prev_non_unit.is_some_and(|p| d <= p) {
+                            is_noop = false;
+                            break;
+                        }
+                        prev_non_unit = Some(d);
+                    }
+                }
+                if !is_noop {
+                    continue;
+                }
+                let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                if lu >= end_op {
+                    continue;
+                }
+                let clobbered = ((idx + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(
+                        src,
+                        mid,
+                        &opt.skip_ops,
+                        &opt.fused_gn_silu,
+                        &opt.fused_mod_quant,
+                        &opt.fused_act_prologues,
+                    )
+                });
+                if !clobbered {
+                    opt.alias_slice.insert(out_val, src);
+                    active_slice_of.insert(out_val, src);
+                    opt.skip_ops.insert(idx);
+                }
+            }
             OpKind::Slice { axis, start, len } => {
                 let (in_val, out_val) = (ins[0].0, outs[0].0);
                 if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
@@ -1144,7 +1231,11 @@ pub fn plan_schedule_opt_range(
                     },
                 );
             }
-            OpKind::Concat { axis: 0 } if !ins.is_empty() && outs.len() == 1 => {
+            OpKind::Concat {
+                axis: 0,
+                update_in0_tail: false,
+                has_snap_out: false,
+            } if !ins.is_empty() && outs.len() == 1 => {
                 let out_val = outs[0].0;
                 if graph_outputs.contains(&out_val) {
                     continue;
@@ -1320,7 +1411,14 @@ pub fn plan_schedule_opt_range(
                             && x_d.shape.last() == Some(&seg_dim)
                             && x_n.is_multiple_of(seg_dim)
                             && x_n / seg_dim == seg_total_rows
-                    } else if matches!(cn.op, OpKind::Concat { axis: 0 })
+                    } else if matches!(
+                        cn.op,
+                        OpKind::Concat {
+                            axis: 0,
+                            update_in0_tail: false,
+                            has_snap_out: false,
+                        }
+                    )
                         && c_outs.first().is_some_and(|(ov, _)| snapshot.contains(ov))
                     {
                         true
@@ -1359,7 +1457,14 @@ pub fn plan_schedule_opt_range(
                     !cs.is_empty()
                         && cs.iter().all(|&op_c| {
                             get_compute(op_c).is_some_and(|(cn, _, _, c_outs, _)| {
-                                matches!(cn.op, OpKind::Concat { axis: 0 })
+                                matches!(
+                                    cn.op,
+                                    OpKind::Concat {
+                                        axis: 0,
+                                        update_in0_tail: false,
+                                        has_snap_out: false,
+                                    }
+                                )
                                     && c_outs
                                         .first()
                                         .is_some_and(|(ov, _)| valid_seg.contains(ov))
@@ -1517,7 +1622,11 @@ mod tests {
         let desc = TensorDesc::contiguous(out_shape, DType::Bf16);
         gb.push_op(
             name,
-            OpKind::Concat { axis },
+            OpKind::Concat {
+                axis,
+                update_in0_tail: false,
+                has_snap_out: false,
+            },
             xs,
             vec![(format!("{name}.out"), desc)],
             PrecisionReq::default(),
