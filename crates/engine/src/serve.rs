@@ -56,7 +56,7 @@ fn run(
     if let Err(error) = platform::exe::record(::api::VERSION) {
         eprintln!("cannot record this binary's launch path ({error}): it never activates another");
     }
-    let _ = crate::native_executor::publish_discovered_runtime_schema_hashes();
+    let _ = crate::registry::publish_discovered_runtime_schema_hashes();
     // Linux names the calling thread: this one, before any other starts.
     if let Err(error) = platform::process::set_name("engine") {
         if !error.is_unsupported() {

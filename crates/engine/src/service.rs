@@ -44,6 +44,8 @@ pub(crate) struct Call {
 pub(crate) struct Service {
     pub engine: Arc<Engine>,
     pub catalog: Catalog,
+    /// Built-in package registry backed by `<runtime> [__cozy_runtime] --describe` (`cr-426`).
+    builtins: std::sync::RwLock<crate::registry::Builtins>,
     parallelism: usize,
     stopped: Mutex<bool>,
     retained: Mutex<HashMap<RunKey, Arc<File>>>,
@@ -205,6 +207,7 @@ impl Service {
         let service = Arc::new(Self {
             engine,
             catalog: Catalog::new(generations)?,
+            builtins: std::sync::RwLock::new(crate::registry::Builtins::shared().clone()),
             parallelism,
             stopped: Mutex::new(false),
             retained: Mutex::new(HashMap::new()),
@@ -258,6 +261,19 @@ impl Service {
     /// The executor pool every run runs on, once configured.
     pub(crate) fn pool(&self) -> Option<Arc<Pool>> {
         self.pool.lock().unwrap().clone()
+    }
+    /// Every package served by this machine's runtime registry (`GET /v1/packages`, `cr-426`).
+    pub(crate) fn packages(&self) -> Result<Arc<api::registry::Registry>, String> {
+        let builtins = self
+            .builtins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        builtins.packages()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_builtins(&self, builtins: crate::registry::Builtins) {
+        *self.builtins.write().unwrap_or_else(|e| e.into_inner()) = builtins;
     }
     /// The pool when this machine has GPUs.
     pub(crate) fn gpu(&self) -> Option<Arc<Pool>> {

@@ -11,7 +11,7 @@ use strassen::author::{OperationDescriptor, OperationOutputKind, OperationRegist
 
 use crate::plugin_host::PluginRegistry;
 
-pub(crate) const FORMAT: &str = "cozy.describe/1";
+pub(crate) const FORMAT: &str = api::registry::DESCRIBE_FORMAT;
 
 fn is_structured_text_output(desc: &OperationDescriptor) -> bool {
     if desc.output_kind != OperationOutputKind::Structured {
@@ -405,6 +405,43 @@ mod tests {
             );
             assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
         }
+
+        // Verify the single `api::registry::Registry::from_describe` parser against all 10
+        // migrated built-in packages registered in `PluginRegistry::default_builtin()` (cr-426).
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let reg_a = api::registry::Registry::from_describe(&described, &digest)
+            .expect("built-in describe document must parse cleanly into api::registry::Registry");
+        let described_again = document(&registry);
+        assert_eq!(described, described_again, "describe output must be byte-stable");
+        let reg_b = api::registry::Registry::from_describe(&described_again, &digest).unwrap();
+        assert_eq!(
+            serde_json::to_string(&reg_a).unwrap(),
+            serde_json::to_string(&reg_b).unwrap(),
+            "parsed api::registry::Registry JSON must be byte-stable"
+        );
+        let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
+        let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
+        assert_eq!(reg_ids, expected_ids);
+        assert_eq!(reg_ids.len(), 10);
+        for entry in &reg_a.packages {
+            assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
+            for (pkg_id, op, hash) in entry.schema_hashes() {
+                let op_reg = registry
+                    .operations()
+                    .get(&pkg_id, &op)
+                    .unwrap_or_else(|| panic!("missing op {pkg_id}/{op} in OperationRegistry"));
+                assert_eq!(hash, format!("{:016x}", op_reg.schema_hash()));
+            }
+        }
+        assert_eq!(
+            reg_a.find("flux-3-klein").map(|e| e.package.as_str()),
+            Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            reg_a.find_by_application("h3:app").map(|e| e.package.as_str()),
+            Some("_/minimax-h3")
+        );
+        assert!(reg_a.find_by_application("qwen4:app").unwrap().is_llm());
     }
 
     #[derive(ModelInputs)]

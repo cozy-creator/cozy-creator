@@ -186,6 +186,8 @@ pub mod path {
     pub const HEALTH: &str = "/v1/health";
     /// `GET`: one JSON [`super::StatusFrame`]; SSE `status` frames with `Accept: text/event-stream`.
     pub const STATUS: &str = "/v1/status";
+    /// `GET`: every package served by this machine's runtime registry ([`crate::registry::Registry`], `cr-426`).
+    pub const PACKAGES: &str = "/v1/packages";
     /// `POST`: renews a rental's idle deadline; answers the frame.
     pub const KEEPALIVE: &str = "/v1/keepalive";
     /// `POST`: halts speculative load-ahead and terminates idle GPU executors/daemons without
