@@ -510,7 +510,7 @@ pub fn build_viescore_prompt(item: &EvalItem) -> String {
     build_viescore_prompt_with_refs(item, item.all_reference_paths().len())
 }
 
-pub use api::prompt_compiler::strip_think_blocks;
+pub use api::think::strip_think_blocks;
 
 /// Collect all candidate balanced `{ ... }` JSON objects from `text`, trying fenced code blocks
 /// first and then scanning the full string so non-JSON `{ref1}` tokens in preambles are skipped.

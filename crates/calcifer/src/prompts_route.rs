@@ -19,8 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     api::{Api, Refusal, parse},
-    rewrite::RewriteMention,
-    router::{AutoRoutePlan, RouteInput},
+    router::{AutoRoutePlan, RouteInput, RouteMention},
     vlm::VlmBackend,
 };
 
@@ -219,11 +218,11 @@ pub(crate) async fn route(
 
     let backend = VlmBackend::resolve(&api, project_id.as_deref()).map_err(Refusal)?;
 
-    let mentions: Vec<RewriteMention> = asked
+    let mentions: Vec<RouteMention> = asked
         .references
         .into_iter()
         .filter(|r| !r.key.trim().is_empty())
-        .map(|r| RewriteMention {
+        .map(|r| RouteMention {
             key: r.key.trim().to_owned(),
             role: if r.role.trim().is_empty() {
                 "reference".to_owned()

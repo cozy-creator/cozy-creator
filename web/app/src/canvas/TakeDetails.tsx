@@ -218,40 +218,20 @@ export function TakeDetails({
               {details.originalPrompt && (
                 <section className="take-details-prompt-section" data-detail-section="original-prompt">
                   <div className="take-details-section-head">
-                    <span className="take-details-section-label">Original prompt</span>
-                    <CopyPromptButton text={details.originalPrompt} label="original prompt" />
+                    <span className="take-details-section-label">Prompt</span>
+                    <CopyPromptButton text={details.originalPrompt} label="prompt" />
                   </div>
                   <p className="take-details-prompt">{details.originalPrompt}</p>
                 </section>
               )}
 
-              {details.enhancedPrompt && details.enhancedPrompt.prompt && (
-                <section className="take-details-prompt-section" data-detail-section="enhanced-prompt">
-                  <div className="take-details-section-head">
-                    <span className="take-details-section-title">
-                      <span className="take-details-section-label">Enhanced prompt</span>
-                      {details.enhancedPrompt.label && (
-                        <span className="take-details-badge">{details.enhancedPrompt.label}</span>
-                      )}
-                    </span>
-                    <CopyPromptButton text={details.enhancedPrompt.prompt} label="enhanced prompt" />
-                  </div>
-                  <p className="take-details-prompt is-enhanced">{details.enhancedPrompt.prompt}</p>
-                </section>
-              )}
-
-              {details.enhancedPrompt?.negativePrompt && (
+              {details.negativePrompt && (
                 <section className="take-details-prompt-section" data-detail-section="negative-prompt">
                   <div className="take-details-section-head">
                     <span className="take-details-section-label">Negative prompt</span>
-                    <CopyPromptButton
-                      text={details.enhancedPrompt.negativePrompt}
-                      label="negative prompt"
-                    />
+                    <CopyPromptButton text={details.negativePrompt} label="negative prompt" />
                   </div>
-                  <p className="take-details-prompt is-negative">
-                    {details.enhancedPrompt.negativePrompt}
-                  </p>
+                  <p className="take-details-prompt is-negative">{details.negativePrompt}</p>
                 </section>
               )}
             </>

@@ -15,12 +15,10 @@ export interface DraftTake {
   readonly number: number
   /** Tool ID active in this draft (e.g. `qwen-image-2/image` or `cozy/auto`), or null. */
   readonly tool: string | null
-  /** Deep-cloned snapshot of editable fields (prompt, parameters, models, lora, rewriter, enhanced, etc.). */
+  /** Deep-cloned snapshot of editable fields (prompt, parameters, models, lora, etc.). */
   readonly fields: Readonly<Record<string, unknown>>
   /** Creation timestamp in epoch milliseconds. */
   readonly createdAt: number
-  /** Ephemeral runtime flag: Render was clicked while prompt enhancement is in-flight (`cl-1407`). Never persisted. */
-  readonly pendingRender?: boolean
 }
 
 /** Per-node collection of open draft takes and active selection. */
@@ -215,30 +213,6 @@ export function updateDraftTake(
   return { ...state, drafts }
 }
 
-/** Updates a draft take's ephemeral `pendingRender` flag (`cl-1407`); returns the same reference if unchanged. */
-export function setDraftPendingRender(
-  state: NodeDraftState,
-  draftId: string,
-  pendingRender: boolean,
-): NodeDraftState {
-  const index = state.drafts.findIndex((draft) => draft.id === draftId)
-  if (index < 0) return state
-  const existing = state.drafts[index]
-  if (Boolean(existing.pendingRender) === pendingRender) return state
-  const updated: DraftTake = pendingRender
-    ? { ...existing, pendingRender: true }
-    : {
-        id: existing.id,
-        number: existing.number,
-        tool: existing.tool,
-        fields: existing.fields,
-        createdAt: existing.createdAt,
-      }
-  const drafts = state.drafts.slice()
-  drafts[index] = updated
-  return { ...state, drafts }
-}
-
 /** Selects `draftId` as active if it exists in `state.drafts`. */
 export function selectDraftTake(state: NodeDraftState, draftId: string): NodeDraftState {
   if (state.activeDraftId === draftId) return state
@@ -419,10 +393,7 @@ export function saveProjectDraftTakes(
     const compact: Record<string, NodeDraftState> = {}
     for (const [name, state] of Object.entries(byName)) {
       if (name && state.drafts.length > 0) {
-        compact[name] = {
-          ...state,
-          drafts: state.drafts.map(({ pendingRender: _, ...persisted }) => persisted),
-        }
+        compact[name] = state
       }
     }
     if (Object.keys(compact).length === 0) {

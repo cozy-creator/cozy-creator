@@ -110,7 +110,6 @@ import {
   resolveInheritedVersionState,
   saveProjectDraftTakes,
   selectDraftTake as selectDraftInState,
-  setDraftPendingRender,
   snapshotDraftFields,
   updateDraftTake,
 } from "./draftTakes"
@@ -133,9 +132,6 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { getEnhancedEntry, withEnhancedEntry } from "./enhancedPrompts"
-import { enhancedModelKey } from "./rewrite"
-import { rewriteStore, type RewriteSettledEvent } from "./rewriteStore"
 import { plainProject } from "../app/view"
 import { settled } from "../panels/runs/words"
 import {
@@ -454,8 +450,6 @@ export class CanvasStore {
   private persistedDraftTakes: Record<string, NodeDraftState> = {}
   private draftPersistTimer: ReturnType<typeof setTimeout> | null = null
   private applyingDraftSnapshot = new Set<NodeId>()
-  private pendingRendersAfterEnhance = new Map<string, { nodeId: NodeId; draftId: string | null; also: Also }>()
-  private unsubRewriteSettled: (() => void) | null = null
   private versionInputsCache = new Map<
     NodeId,
     { versionsCount: number; byNumber: Map<number, { made_by?: string | null; fields?: Record<string, unknown> | null }> }
@@ -516,7 +510,6 @@ export class CanvasStore {
     this.ports = { ...DEFAULT_PORTS, ...ports }
     this.history = new PageHistory(client, () => this.projectId)
     this.persistedDraftTakes = loadProjectDraftTakes(projectId)
-    this.unsubRewriteSettled = rewriteStore.onSettled((event) => this.handleRewriteSettled(event))
     this.initialSelection = new Set(selected)
     const { signal: abortSignal } = this.lifecycle
     if (typeof document !== "undefined") {
@@ -802,7 +795,6 @@ export class CanvasStore {
     this.ahead.set(new Map())
     this.viewport?.replaceNodes([])
     this.detach()
-    rewriteStore.abortProject(this.projectId)
     this.projectId = null
     this.state = null
     this.serverRows = null
@@ -839,9 +831,6 @@ export class CanvasStore {
     this.draftTakes.clear()
     this.persistedDraftTakes = {}
     this.applyingDraftSnapshot.clear()
-    this.pendingRendersAfterEnhance.clear()
-    this.unsubRewriteSettled?.()
-    this.unsubRewriteSettled = null
     this.versionInputsCache.clear()
     this.versionFetchInFlight.clear()
     this.selectedIds.clear()
@@ -1496,230 +1485,6 @@ export class CanvasStore {
     }))
   }
 
-  private pendingRenderKey(id: NodeId, draftId: string | null | undefined): string {
-    return `${id}\0${draftId ?? ""}`
-  }
-
-  private clearPendingRendersForNode(id: NodeId) {
-    const prefix = `${id}\0`
-    for (const key of [...this.pendingRendersAfterEnhance.keys()]) {
-      if (key.startsWith(prefix)) this.pendingRendersAfterEnhance.delete(key)
-    }
-  }
-
-  private setDraftPendingRenderFlag(id: NodeId, draftId: string | null, pending: boolean) {
-    if (!draftId) return
-    const cur = this.draftTakes.get(id)
-    if (!cur) return
-    const next = setDraftPendingRender(cur, draftId, pending)
-    if (next !== cur) {
-      this.draftTakes.set(id, next)
-    }
-  }
-
-  isPendingRenderAfterEnhance(name: string, draftId?: string | null): boolean {
-    const id = this.byLocalName.get(name)
-    if (!id) return false
-    const targetDraftId = draftId === undefined ? this.activeDraftIdOf(name) : draftId
-    return this.pendingRendersAfterEnhance.has(this.pendingRenderKey(id, targetDraftId))
-  }
-
-  cancelPendingRender(name: string, draftId?: string | null) {
-    const rec = this.get(name)
-    if (!rec) return
-    const targetDraftId = draftId === undefined ? this.activeDraftIdOf(rec.localName) : draftId
-    const key = this.pendingRenderKey(rec.id, targetDraftId)
-    if (!this.pendingRendersAfterEnhance.delete(key)) return
-    this.setDraftPendingRenderFlag(rec.id, targetDraftId, false)
-    this.notify(rec.localName)
-  }
-
-  private handleRewriteSettled(event: RewriteSettledEvent) {
-    if (this.retired || !this.projectId || event.projectId !== this.projectId) return
-    const id = asNodeId(event.nodeId)
-    const draftId = event.draftId || null
-    const key = this.pendingRenderKey(id, draftId)
-    const pending = this.pendingRendersAfterEnhance.get(key)
-    if (!pending) return
-
-    this.pendingRendersAfterEnhance.delete(key)
-    this.setDraftPendingRenderFlag(id, draftId, false)
-    const rec = this.getById(id)
-    if (!rec?.asset) return
-    this.notify(rec.localName)
-
-    if (event.outcome === "failed" || event.outcome === "canceled") {
-      this.note(
-        event.outcome === "failed"
-          ? `Queued render for ${rec.localName} canceled — prompt enhancement failed.`
-          : `Queued render for ${rec.localName} canceled — prompt enhancement stopped.`,
-      )
-      return
-    }
-
-    this.launchCompletedDraftRender(id, draftId, pending.also)
-  }
-
-  private launchCompletedDraftRender(id: NodeId, draftId: string | null, also: Also) {
-    const rec = this.getById(id)
-    const asset = rec?.asset
-    if (!rec || !asset) return
-    const key = rec.localName
-    const isLiveDraft =
-      !draftId || (Boolean(rec.ui.hereWords) && !watched(rec) && this.activeDraftIdOf(key) === draftId)
-    if (isLiveDraft) {
-      this.run(key, also)
-      return
-    }
-    this.runBackgroundDraftRender(id, draftId, also)
-  }
-
-  /**
-   * Renders a draft take that completed prompt enhancement in the background while the user
-   * moved on to another draft or take (`cl-1407`), without interrupting or clobbering the
-   * currently active draft's live edits.
-   */
-  private runBackgroundDraftRender(id: NodeId, draftId: string, also: Also) {
-    const rec = this.getById(id)
-    const asset = rec?.asset
-    if (!rec || !asset || !this.projectId) return
-    const key = rec.localName
-    const targetDraft = this.draftTakeById(key, draftId)
-    if (!targetDraft) return
-
-    const local = madeHere(targetDraft.tool ?? asset.tool)
-    const on = also.on ? [also.on] : local ? ["local"] : this.ports.machines()
-    if (!on.length) {
-      this.note(`Enhanced v${targetDraft.number} on ${key} is ready — add a machine to render it.`)
-      this.ports.askMachine()
-      return
-    }
-
-    const take = also.take ?? newTakeId()
-    const renderAlso: Also = { ...also, take }
-
-    // Promote the submitted draft out of the unrendered draft list while preserving all other drafts (including the active one).
-    const curDrafts = this.draftTakes.get(id)
-    if (curDrafts) {
-      const promoted = removeDraftTake(curDrafts, draftId)
-      if (promoted.state.drafts.length > 0) this.draftTakes.set(id, promoted.state)
-      else this.draftTakes.delete(id)
-      this.persistDraftTakesNow()
-    }
-
-    this.clearAssetLevelFailures(id)
-    this.updateRecord(id, (cur) => ({
-      ...cur,
-      render: startRenderOverlay(addOptimisticTake(cur.render, take), { takeId: take }),
-      ui: {
-        ...cur.ui,
-        waiting: undefined,
-        scrub: undefined,
-        takeSlots: { ...cur.ui.takeSlots, [take]: targetDraft.number },
-      },
-    }))
-
-    // Shield the active draft's UI state so intermediate SSE snapshots during the brief
-    // server-side swap -> render -> restore sequence never flicker Draft 1 into Draft 2.
-    const liveRec = this.getById(id) ?? rec
-    const liveAsset = liveRec.asset ?? asset
-    const liveValues = valuesOf(liveRec)
-    const liveAssetFields: Record<string, JsonValue> = {}
-    for (const [field, value] of Object.entries(liveValues)) {
-      if (value !== undefined && value !== null) liveAssetFields[field] = value as JsonValue
-    }
-    const shieldPatch = this.overlayPatch(id, {
-      tool: liveAsset.tool ?? undefined,
-      fields: liveAssetFields,
-    })
-
-    const settle = (ackSeq?: MutationSeq) => {
-      this.updateRecord(id, (cur) => ({
-        ...cur,
-        render: ackRenderOverlay(cur.render, { takeId: take, ackSeq }),
-      }))
-    }
-    const once = `take-${crypto.randomUUID()}`
-    const projectId = this.projectId
-    const targetTool = targetDraft.tool ?? liveAsset.tool ?? null
-    const targetFields = snapshotDraftFields(targetDraft.fields)
-
-    this.act<{ answer: Awaited<ReturnType<Client["render"]>>; restoreEtag?: string } | null>(id, {
-      send: async (served, write) => {
-        const beforeSwap = this.getById(id)
-        const serverFields = beforeSwap?.serverAsset?.fields ?? {}
-        const currentFields = beforeSwap ? valuesOf(beforeSwap) : liveValues
-        const combinedBefore: Record<string, unknown> = { ...serverFields, ...currentFields }
-        const serverTool = beforeSwap?.serverAsset?.tool ?? null
-        const currentTool = beforeSwap?.asset?.tool ?? liveAsset.tool ?? null
-        const swapDiff = buildDraftFieldPatch(combinedBefore, targetFields)
-        const swapToolChanged = Boolean(
-          targetTool &&
-            ((targetTool !== currentTool && !(isAutoTool(targetTool) && isAutoTool(currentTool))) ||
-              (targetTool !== serverTool && !(isAutoTool(targetTool) && isAutoTool(serverTool)))),
-        )
-        const swapPatch: AssetPatch = {
-          ...(swapToolChanged && targetTool ? { tool: targetTool } : {}),
-          ...(Object.keys(swapDiff).length ? { fields: swapDiff as Record<string, JsonValue> } : {}),
-        }
-        if (swapPatch.tool !== undefined || swapPatch.fields !== undefined) {
-          await this.client.patchAsset(projectId, served, swapPatch, { once: write.once })
-        }
-
-        const answer = await this.client.render(
-          projectId,
-          [served],
-          local || renderAlso.on ? on : [],
-          once,
-          {
-            pickup: renderAlso.pickup,
-            takes: [take],
-            ...(renderAlso.agreed ? { agreed: renderAlso.agreed } : {}),
-            ...(renderAlso.rewriter ? { rewriter: renderAlso.rewriter } : {}),
-            ...(renderAlso.no_enhance ? { no_enhance: renderAlso.no_enhance } : {}),
-          },
-          write.once,
-        )
-
-        // Immediately restore the user's currently active draft (including any keystrokes typed while submitting).
-        const afterRender = this.getById(id)
-        const restoreTool = afterRender?.asset?.tool ?? liveAsset.tool ?? null
-        const restoreFields = snapshotDraftFields(afterRender ? valuesOf(afterRender) : liveValues)
-        const restoreDiff = buildDraftFieldPatch(targetFields, restoreFields)
-        const restoreToolChanged = Boolean(
-          restoreTool &&
-            restoreTool !== (targetTool ?? serverTool) &&
-            !(isAutoTool(restoreTool) && isAutoTool(targetTool ?? serverTool)),
-        )
-        const restorePatch: AssetPatch = {
-          ...(restoreToolChanged && restoreTool ? { tool: restoreTool } : {}),
-          ...(Object.keys(restoreDiff).length ? { fields: restoreDiff as Record<string, JsonValue> } : {}),
-        }
-        let restoreEtag: string | undefined
-        if (restorePatch.tool !== undefined || restorePatch.fields !== undefined) {
-          const patched = await this.client.patchAsset(projectId, served, restorePatch, { once: write.once })
-          restoreEtag = patched.etag
-        }
-        return { answer, restoreEtag }
-      },
-      done: (result) => {
-        const ackSeq = nextProjectOrder()
-        shieldPatch.ack(ackSeq, result?.restoreEtag)
-        settle(result?.answer ? ackSeq : undefined)
-        this.readAfter([id])
-      },
-      refused: (error) => {
-        shieldPatch.drop()
-        settle()
-        this.note(`Couldn't render v${targetDraft.number} of ${key}`, error)
-      },
-      gone: () => {
-        shieldPatch.drop()
-        settle()
-      },
-    })
-  }
-
   /** Discards a draft take slot cleanly, switching to the next draft or newest rendered take if active. */
   discardDraftTake(name: string, draftId: string) {
     const rec = this.get(name)
@@ -1741,9 +1506,6 @@ export class CanvasStore {
     if (curState.drafts.length <= 1 && !hasOtherTakes) return
 
     const onDraft = Boolean(rec.ui.hereWords) && !watched(rec)
-    // Remove any queued render-after-enhance before aborting so explicit discard doesn't emit a spurious cancel toast.
-    this.pendingRendersAfterEnhance.delete(this.pendingRenderKey(id, draftId))
-    rewriteStore.abortDraft(this.projectId, id, draftId)
     const result = removeDraftTake(curState, draftId)
     if (result.state.drafts.length > 0) this.draftTakes.set(id, result.state)
     else this.draftTakes.delete(id)
@@ -1834,15 +1596,7 @@ export class CanvasStore {
         next = `${freshSelf} ${words}`
       }
     }
-    rewriteStore.abortDraft(this.projectId, rec.id, this.activeDraftIdOf(rec.localName))
     if (next !== words) this.setDraft(rec.localName, field, next)
-    const enhancedRaw = this.valueOf(rec.localName, "enhanced")
-    const modelKey = enhancedModelKey(asset.tool, this.valueOf(rec.localName, "models")) ?? ""
-    const existingEnhanced = modelKey ? getEnhancedEntry(enhancedRaw, modelKey) : undefined
-    if (existingEnhanced?.active) {
-      // Switch back to Original so `<edit:self.N>` is immediately visible without deleting saved/manual Enhanced text.
-      this.setDraft(rec.localName, "enhanced", withEnhancedEntry(enhancedRaw, modelKey, { active: false }))
-    }
     this.openDraft(rec.localName)
     this.syncActiveDraftFromLive(rec.id, true, false)
   }
@@ -2444,13 +2198,6 @@ export class CanvasStore {
     if (!cur || !prev) return
     const prevAsset = prev.serverAsset ?? prev.asset
     const assetChanged = prevAsset !== asset || Boolean(landedOf(prev))
-    if (assetChanged && (prevAsset?.tool ?? null) !== (asset.tool ?? null)) {
-      // Local tool switches (`setTool`/`putTool`) already call `abortDraft`, and switching between
-      // draft takes with different tools (`cl-1406`) must not cancel another draft's background rewrite.
-      if (!asset.tool || !mine) {
-        rewriteStore.abortNode(this.projectId, id)
-      }
-    }
     if (assetChanged) {
       chose(this, cur.localName, prevAsset?.chosen, asset.chosen, mine)
     }
@@ -3335,31 +3082,7 @@ export class CanvasStore {
     const submittingDraftId = wasEditingDraft ? this.activeDraftIdOf(key) : null
     const submittingSlotNumber = submittingDraftId ? this.draftTakeById(key, submittingDraftId)?.number : undefined
 
-    // Async Render-after-Enhance (cl-1407, cl-1426, Owner decision 2026-12-17/18):
-    // When Render is pressed while prompt enhancement (foreground or speculative background prep)
-    // is still running on this draft, promote/join it and queue Render to fire automatically once it lands.
-    // Skip joining when `no_enhance` is explicitly requested (e.g. "Render Original" failure recovery).
-    if (
-      !also.no_enhance &&
-      this.projectId &&
-      rewriteStore.promoteSpeculativeToForeground(this.projectId, id, submittingDraftId)
-    ) {
-      const pendingKey = this.pendingRenderKey(id, submittingDraftId)
-      this.pendingRendersAfterEnhance.set(pendingKey, { nodeId: id, draftId: submittingDraftId, also })
-      this.setDraftPendingRenderFlag(id, submittingDraftId, true)
-      this.notify(key)
-      return
-    }
-
     const take = also.take ?? newTakeId()
-    if (also.no_enhance) {
-      if (submittingDraftId) rewriteStore.cancelDraft(this.projectId, id, submittingDraftId)
-      else rewriteStore.cancelNode(this.projectId, id)
-    } else if (submittingDraftId) {
-      rewriteStore.resetDraft(this.projectId, id, submittingDraftId)
-    } else {
-      rewriteStore.resetNode(this.projectId, id)
-    }
     if (!also.take) this.aims.set(id, take)
     also = { ...also, take }
 
@@ -3435,8 +3158,6 @@ export class CanvasStore {
                 pickup: also.pickup,
                 takes: [take],
                 ...(also.agreed ? { agreed: also.agreed } : {}),
-                ...(also.rewriter ? { rewriter: also.rewriter } : {}),
-                ...(also.no_enhance ? { no_enhance: also.no_enhance } : {}),
               },
               write.once,
             )
@@ -3916,7 +3637,6 @@ export class CanvasStore {
     const wont = wontGoOn(tool, rec.asset, key)
     if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
-    rewriteStore.abortDraft(this.projectId, rec.id, this.activeDraftIdOf(key))
     void this.save(key)
     const step = goingOn(rec.asset, valuesOf(rec), this.tools.get().get(rec.asset.tool ?? ""), tool, rec.ui.viewed)
     this.retool(
@@ -3985,8 +3705,6 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
-    this.clearPendingRendersForNode(rec.id)
-    rewriteStore.abortNode(this.projectId, rec.id)
     this.draftTakes.delete(rec.id)
     this.persistDraftTakesNow()
     void this.save(key)
@@ -4229,17 +3947,6 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec || isRenderCanceling(rec)) return
     const id = rec.id
-    const prefix = `${id}\0`
-    let hadPendingAfterEnhance = false
-    for (const [pendingKey, pending] of [...this.pendingRendersAfterEnhance.entries()]) {
-      if (!pendingKey.startsWith(prefix)) continue
-      this.pendingRendersAfterEnhance.delete(pendingKey)
-      this.setDraftPendingRenderFlag(id, pending.draftId, false)
-      hadPendingAfterEnhance = true
-    }
-    const hadActiveRewrite = Boolean(this.projectId && rewriteStore.isNodeRewriting(this.projectId, id))
-    if (this.projectId) rewriteStore.cancelNode(this.projectId, id)
-
     const busy = Boolean(
       rec.asset?.making?.length ||
         rec.asset?.takes?.length ||
@@ -4248,10 +3955,6 @@ export class CanvasStore {
         isRenderAsked(rec) ||
         (rec.run && !settled(rec.run)),
     )
-    if ((hadPendingAfterEnhance || hadActiveRewrite) && !busy) {
-      this.notify(rec.localName)
-      return
-    }
     const priorRun = rec.run && !settled(rec.run) && !rec.run.cancel_requested ? rec.run : undefined
     const optimisticRun = priorRun ? { ...priorRun, cancel_requested: true } : undefined
     if (optimisticRun) this.runs.set(optimisticRun.number, optimisticRun)
@@ -4341,8 +4044,6 @@ export class CanvasStore {
   }
 
   private clearRuntimeForId(id: NodeId, localName: string) {
-    this.clearPendingRendersForNode(id)
-    rewriteStore.abortNode(this.projectId, id)
     this.unsettled.delete(id)
     this.estimating.delete(id)
     this.typedFrom.delete(id)
@@ -4707,9 +4408,7 @@ export class CanvasStore {
   }
 
   private fieldLabels(fields: Record<string, unknown>): string {
-    return Object.keys(fields)
-      .map((field) => (field === "rewriter" ? "prompt enhancer" : field))
-      .join(", ")
+    return Object.keys(fields).join(", ")
   }
 
   private writeStep(id: NodeId, key: string, fields: Record<string, unknown>, typed?: boolean): string {
@@ -4838,7 +4537,6 @@ export class CanvasStore {
     if (!rec?.asset) return
     const key = rec.localName
     if (rec.asset.tool === tool || (isAutoTool(tool) && isAutoTool(rec.asset.tool))) return
-    rewriteStore.abortDraft(this.projectId, rec.id, this.activeDraftIdOf(key))
     void this.save(key)
     const fromTool = isAutoTool(rec.asset.tool)
       ? autoToolForKind(rec.asset.kind)
@@ -4863,15 +4561,6 @@ export class CanvasStore {
         if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(currentFields.models)) {
           sendFields.models = (addOns.models ?? null) as JsonValue
         }
-      }
-      const rawRewriter = typeof currentFields.rewriter === "string" ? currentFields.rewriter.trim().toLowerCase() : ""
-      const keepAcrossTools = rawRewriter === "off" || rawRewriter === "qwen4" || rawRewriter === "qwen-4"
-      if (
-        currentFields.rewriter != null &&
-        !keepAcrossTools &&
-        (!toTool.native_rewriter || fromTool?.package !== toTool.package)
-      ) {
-        sendFields.rewriter = null
       }
     }
     const nextFields: Record<string, JsonValue> = {}
@@ -5615,7 +5304,6 @@ export class CanvasStore {
         clearTimeout(this.pauses.get(cur.id))
         this.pauses.delete(cur.id)
         this.typedFrom.delete(cur.id)
-        rewriteStore.abortNode(this.projectId, cur.id)
         this.applyOverlayEvent(cur.id, { type: "user_clear_write" })
         overlays.push(this.overlayPatch(cur.id, rowOf(snap.record.asset)))
         this.reshape(cur.localName)

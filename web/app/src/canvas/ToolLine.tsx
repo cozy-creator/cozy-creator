@@ -8,7 +8,7 @@ import { AutoRouteBadge } from "./AutoRouteBadge"
 import { useCanvasStore, useElement } from "./context"
 import { MegapixelsBarControl } from "./MegapixelsControl"
 import { ModelPicker, visibleSlotsOf } from "./ModelPicker"
-import { ModelConfig, activeModelRows, activeRewriterFor } from "./ModelConfig"
+import { ModelConfig, activeModelRows } from "./ModelConfig"
 import { modelSwitcherOptions } from "./palette"
 import { useClosesInPlace } from "./RenderOnNew"
 import { toolName } from "./shown"
@@ -149,8 +149,8 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
   const tools = useSignal(store.tools)
   if (isAutoTool(view?.asset?.tool)) return null
   const tool = tools.get(view?.asset?.tool ?? "")
-  if (!visibleSlotsOf(tool).length && !tool?.native_rewriter) return null
-  const count = activeModelRows(store, name, view, tool).length + (activeRewriterFor(store, name, tool) ? 1 : 0)
+  if (!visibleSlotsOf(tool).length) return null
+  const count = activeModelRows(store, name, view, tool).length
   return (
     <button
       type="button"

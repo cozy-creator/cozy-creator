@@ -935,6 +935,38 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
     })
 }
 
+fn resolve_native_rewriter_config(
+    package: &str,
+    iface: Option<&Interface>,
+    entrypoint: &str,
+) -> Option<crate::package_manifest::NativeRewriterConfig> {
+    if let Some(iface) = iface {
+        let set_name = (!entrypoint.is_empty())
+            .then(|| {
+                iface
+                    .callables
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(entrypoint))
+                    .and_then(|c| c.prompting.as_deref())
+            })
+            .flatten()
+            .or_else(|| iface.callables.iter().find_map(|c| c.prompting.as_deref()))
+            .or_else(|| iface.prompting.keys().next().map(String::as_str));
+        if let Some(dialects) = set_name.and_then(|s| iface.prompting.get(s))
+            && let Some(cfg) = dialects
+                .get("default")
+                .and_then(|d| d.native_rewriter.as_ref())
+            && cfg.applies_to_entrypoint(entrypoint)
+        {
+            return Some(cfg.clone());
+        }
+    }
+    let spec = crate::builtins::find(package)?.spec;
+    let nr = spec.prompting.native_rewriter.as_ref()?;
+    nr.applies_to_entrypoint(entrypoint)
+        .then(|| crate::package_manifest::NativeRewriterConfig::from(nr))
+}
+
 /// Declaratively derive a tool's optional native prompt rewriter metadata from its
 /// `cozy.package/1` [`Interface`] / [`cozy_plugin_spec::ModelSpec`] (zero hardcoded model-name
 /// switches; generic custom/WASM tools with an expander slot remain supported automatically).
@@ -951,7 +983,7 @@ pub fn native_rewriter_for_callable(
             .any(|m| crate::model_ref::slot_leaf(&m.slot).eq_ignore_ascii_case(want))
     };
 
-    if let Some(cfg) = crate::prompt_compiler::resolve_native_rewriter_config(
+    if let Some(cfg) = resolve_native_rewriter_config(
         package,
         Some(interface),
         &callable.name,

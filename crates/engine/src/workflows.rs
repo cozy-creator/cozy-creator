@@ -262,48 +262,19 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn rewrite(
         &self,
-        workflow_id: &str,
-        step_index: u32,
-        req: &RewriteRequest,
-        prior_child_runs: &[String],
-        cancel_flag: &AtomicBool,
-        timed_out: &AtomicBool,
-        on_starting: &dyn Fn(&str) -> Result<(), String>,
+        _workflow_id: &str,
+        _step_index: u32,
+        _req: &RewriteRequest,
+        _prior_child_runs: &[String],
+        _cancel_flag: &AtomicBool,
+        _timed_out: &AtomicBool,
+        _on_starting: &dyn Fn(&str) -> Result<(), String>,
     ) -> Result<RewriteResponse, HostError> {
-        let model = req.model.trim();
-        let plan = api::prompt_compiler::compile_workflow_rewrite(
-            model,
-            &req.prompt,
-            req.dialect.as_deref(),
-            req.style.as_deref(),
-        );
-        let llm_req = LlmRequest {
-            model: None,
-            system: Some(plan.system.clone()),
-            prompt: plan.user.clone(),
-            images: Vec::new(),
-            max_tokens: Some(plan.max_tokens),
-            temperature: Some(plan.temperature),
-            // `plan.json_schema_hint` is an example JSON snippet already embedded in
-            // `plan.system`, not a Draft-7 JSON Schema accepted by `ask.schema`.
-            json_schema: None,
-        };
-        let llm_resp = self.llm_ask(
-            workflow_id,
-            step_index,
-            &llm_req,
-            prior_child_runs,
-            cancel_flag,
-            timed_out,
-            on_starting,
-        )?;
-        let (prompt, negative_prompt) =
-            api::prompt_compiler::finalize_workflow_rewrite(&plan, &llm_resp.text);
-        Ok(RewriteResponse {
-            prompt,
-            negative_prompt,
-            model: model.to_owned(),
-        })
+        Err(HostError::new(
+            "unsupported",
+            "prompt enhancement is being rebuilt in cl-1454",
+            false,
+        ))
     }
 
     fn memo_get(&self, _key: &str) -> Result<Option<Vec<u8>>, HostError> {
@@ -4620,10 +4591,9 @@ mod tests {
         assert_eq!((&sent_ask["prompt"], sent_ask["images"].as_array().unwrap().len(), &sent_ask["schema"]["type"]), (&serde_json::json!("Judge image"), 1, &serde_json::json!("object")));
 
         let rw_req = RewriteRequest { prompt: "vintage poster ALPINE".into(), model: "ideogram-4-6".into(), dialect: None, style: None };
-        let rw_resp = dispatcher.rewrite("wf-llm", 2, &rw_req, &[], &cancel, &timed_out, &|_| Ok(())).expect("rewrite");
-        assert_eq!(rw_resp.prompt, r#"{"high_level_description":"Poster","compositional_deconstruction":{"background":"Alps","elements":[{"type":"text","text":"ALPINE","desc":"Headline"}]}}"#);
-        let sent_rw: serde_json::Value = serde_json::from_str(&dispatcher.0.lock().unwrap()[1].1).unwrap();
-        assert!(sent_rw.get("schema").is_none() && sent_rw.get("images").is_none());
+        let rw_err = dispatcher.rewrite("wf-llm", 2, &rw_req, &[], &cancel, &timed_out, &|_| Ok(())).expect_err("legacy rewrite disabled in cl-1454");
+        assert_eq!(rw_err.code, "unsupported");
+        assert!(rw_err.message.contains("cl-1454"));
     }
 
     #[test]

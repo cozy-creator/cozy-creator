@@ -2,7 +2,6 @@ import { type QueryClient, queryOptions, useQuery, useQueryClient } from "@tanst
 import { type FormEvent, lazy, Suspense, useEffect, useRef, useState } from "react"
 import { ApiError, type Client, type VaultAsk, type VaultProgress, type VaultStatus } from "../api/client"
 import { useConnection } from "../app/Connection"
-import { rewriteStore } from "../canvas/rewriteStore"
 import { CopyButton } from "../ui/Copyable"
 import { signal, useSignal } from "../ui/signal"
 import { useReloadHold } from "../app/reload"
@@ -195,7 +194,6 @@ export function VaultBody({ id }: { id: string }) {
   const change = (action: string, fields: Partial<VaultAsk> = {}) => ask.run(async () => {
     if (action === "lock") {
       if (!beginProjectLock(id)) return undefined
-      rewriteStore.abortProject(id)
     }
     if (action === "encrypt") setSourceRemoved(false)
     setPassphrase(""); setConfirmation(""); setRecovery("")

@@ -332,18 +332,17 @@ pub(crate) async fn request_with_priority(
     ask: RunRequest,
     priority: v1::RequestPriority,
 ) -> Result<Submitted, Error> {
-    request_with_priority_inner(api, key, ask, priority, true).await
+    request_with_priority_inner(api, key, ask, priority).await
 }
 
-/// Internal submission entry for Calcifer's own VLM calls (`vlm.rs`) that never invoke prompt
-/// enhancement (prevents recursion and keeps the future graph strictly acyclic and `Send`).
+/// Internal submission entry for Calcifer's own VLM calls (`vlm.rs`).
 pub(crate) async fn request_vlm(
     api: &Arc<Api>,
     key: &str,
     ask: RunRequest,
     priority: v1::RequestPriority,
 ) -> Result<Submitted, Error> {
-    request_with_priority_inner(api, key, ask, priority, false).await
+    request_with_priority_inner(api, key, ask, priority).await
 }
 
 async fn request_with_priority_inner(
@@ -351,7 +350,6 @@ async fn request_with_priority_inner(
     key: &str,
     ask: RunRequest,
     priority: v1::RequestPriority,
-    allow_auto_enhance: bool,
 ) -> Result<Submitted, Error> {
     // A job that plans a call (a quantization) goes on as that call, here: Calcifer's job of that type (cl-1028).
     let job = crate::store::Task::of_job(&ask.target);
@@ -409,16 +407,17 @@ async fn request_with_priority_inner(
             Ok(Submitted { run, replay: false, notes, preparing: true, lock })
         }
         Prepared::Run { mut submit, mut notes, offers } => {
-            if allow_auto_enhance {
-                let enh_fut: std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<(), Error>> + Send + '_>,
-                > = Box::pin(maybe_enhance_headless_submit(
-                    api,
-                    &ask,
-                    &mut submit,
-                    &mut notes,
-                ));
-                enh_fut.await?;
+            if let Some(raw_rewriter) = ask.rewriter.as_deref().map(str::trim)
+                && !raw_rewriter.is_empty()
+                && !matches!(
+                    raw_rewriter.to_ascii_lowercase().as_str(),
+                    "auto" | "default" | "off" | "raw" | "none"
+                )
+            {
+                notes.push(Note {
+                    level: NoteLevel::Info,
+                    message: "Prompt enhancement is disabled while being rebuilt (cl-1454); sending original prompt verbatim.".to_owned(),
+                });
             }
             submit.spec.priority = priority;
             if let Some(auto) = auto_note {
@@ -470,325 +469,6 @@ async fn request_with_priority_inner(
             Ok(Submitted { notes, lock, ..submitted })
         }
     }
-}
-
-/// Extracts prompt text + optional ordered reference image digests/roles from a bound payload
-/// field (supporting both structured `Type::Prompt` `{ "text", "references" }` objects and plain
-/// string prompt fields).
-fn extract_payload_prompt_field(
-    payload: &serde_json::Map<String, serde_json::Value>,
-) -> Option<(String, String, Vec<(String, String)>)> {
-    use serde_json::Value;
-    let field = "prompt";
-    let val = payload.get(field)?;
-    match val {
-        Value::String(s) if !s.trim().is_empty() => {
-            Some((field.to_owned(), s.clone(), Vec::new()))
-        }
-        Value::Object(obj) => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if text.trim().is_empty() {
-                return None;
-            }
-            let mut refs = Vec::new();
-            if let Some(arr) = obj.get("references").and_then(Value::as_array) {
-                for item in arr {
-                    let Some(robj) = item.as_object() else {
-                        continue;
-                    };
-                    let is_image = robj
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_none_or(|t| t.eq_ignore_ascii_case("image"));
-                    if !is_image {
-                        continue;
-                    }
-                    if let Some(file) = robj.get("file").and_then(Value::as_str) {
-                        let role = robj
-                            .get("role")
-                            .and_then(Value::as_str)
-                            .unwrap_or("reference")
-                            .to_owned();
-                        refs.push((file.to_owned(), role));
-                    }
-                }
-            }
-            Some((field.to_owned(), text.to_owned(), refs))
-        }
-        _ => None,
-    }
-}
-
-/// Applies automatic prompt enhancement on headless `cozy run` / API submissions (`cl-1425`,
-/// `cl-1428`, `cl-1432`, Owner decision 2026-12-18) using the exact same `rewrite_policy` and
-/// `EnhancePrep` coordinator as Canvas and `cozy render`.
-///
-/// Guarantees:
-/// - Skipped on `--no-enhance` / `--raw` / `rewriter: "off"`, non-Call runs (`--warm`, `quantize`),
-///   and ineligible tools (VLM `qwen4/ask`, `qwen3.5/ask`, `upscale`, `cozy/*`, etc.).
-/// - Skipped with a note when `Auto`'s enhancer has no runtime; a named one is refused.
-/// - Preserves exact bound reference files, order, edit roles, and model/LoRA overrides.
-///   Never changes reference bytes or silently falls back on enhancer failure.
-async fn maybe_enhance_headless_submit(
-    api: &Arc<Api>,
-    ask: &RunRequest,
-    submit: &mut SubmitRun,
-    notes: &mut Vec<Note>,
-) -> Result<(), Error> {
-    use serde_json::{Value, json};
-    if submit.kind != ::api::calcifer::Kind::Call
-        || ask.warm.is_some()
-        || ask.recipes
-        || ask.no_enhance
-    {
-        return Ok(());
-    }
-    let choice =
-        crate::rewrite_policy::EnhancementChoice::parse(ask.rewriter.as_deref(), ask.no_enhance)?;
-    if matches!(choice, crate::rewrite_policy::EnhancementChoice::Off) {
-        return Ok(());
-    }
-
-    let (pkg, _) = crate::rewrite_policy::split_tool_id(&submit.target);
-    let is_known_generative = ::api::builtins::find(&pkg).is_some();
-    if !is_known_generative && matches!(choice, crate::rewrite_policy::EnhancementChoice::Auto) {
-        return Ok(());
-    }
-
-    let Some(mut payload_val) = submit
-        .spec
-        .payload
-        .as_ref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-    else {
-        return Ok(());
-    };
-    let Some(payload_obj) = payload_val.as_object() else {
-        return Ok(());
-    };
-    let Some((primary_field, raw_prompt, ref_entries)) = extract_payload_prompt_field(payload_obj)
-    else {
-        return Ok(());
-    };
-
-    let resolved_tool = ::api::builtins::tool_of(&submit.target);
-    let resolved_enh = crate::rewrite_policy::resolve_enhancer(
-        &choice,
-        &submit.target,
-        resolved_tool.as_ref(),
-        Some(true),
-    )?;
-    if resolved_enh == crate::rewrite_policy::ResolvedEnhancer::Unavailable {
-        notes.push(Note {
-            level: NoteLevel::Info,
-            message: crate::rewrite_policy::SKIPPED_NOTE.to_owned(),
-        });
-    }
-    if !resolved_enh.is_active() {
-        return Ok(());
-    }
-
-    // Resolve ordered image references from staged `submit.inputs` (matching `references` order).
-    let mut images = Vec::new();
-    let mut image_sizes = Vec::new();
-    let mut image_digests = Vec::new();
-    let mut mentions = Vec::new();
-    let mut image_slots = std::collections::BTreeMap::new();
-    for (idx, (file_ref, role)) in ref_entries.iter().enumerate() {
-        let digest = file_ref
-            .strip_prefix("object://")
-            .and_then(|s| s.split('/').next())
-            .unwrap_or(file_ref.as_str())
-            .to_owned();
-        let dims = submit
-            .inputs
-            .iter()
-            .find(|inp| inp.digest.to_string() == digest)
-            .and_then(|inp| strassen_media::image::probe_file(&inp.path))
-            .map(|h| (h.width, h.height));
-        let key = format!("image_{}", idx + 1);
-        image_slots.insert(key.clone(), idx);
-        mentions.push(crate::rewrite::RewriteMention {
-            key,
-            role: role.clone(),
-            kind: "image".to_owned(),
-            asset_type: None,
-            description: None,
-        });
-        images.push(crate::vlm::VlmImage::from_sha256(digest.clone()));
-        image_sizes.push(dims);
-        image_digests.push(digest);
-    }
-
-    let aspect_ratio = payload_obj
-        .get("aspect_ratio")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let main_model = submit
-        .spec
-        .models
-        .iter()
-        .find(|m| {
-            let leaf = ::api::model_ref::slot_leaf(&m.parameter);
-            leaf.eq_ignore_ascii_case("model") || leaf.eq_ignore_ascii_case("base_model")
-        })
-        .map(|m| m.model.clone())
-        .filter(|s| !s.trim().is_empty());
-    let supports_negative = resolved_tool.as_ref().map_or_else(
-        || crate::rewrite::supports_negative_fallback(&submit.target),
-        |t| t.fields.iter().any(|f| f.field == "negative_prompt"),
-    );
-    let hub = if submit.hub.trim().is_empty() {
-        crate::runs::hub(api, "")
-    } else {
-        submit.hub.clone()
-    };
-    let model_tags = main_model
-        .as_deref()
-        .map(|m| api.model_tags.tags_for(&hub, m))
-        .unwrap_or_default();
-    let expert = main_model
-        .as_deref()
-        .and_then(|m| api.model_tags.expert_for(&hub, m));
-
-    let rewrite_req = crate::rewrite::RewriteRequest {
-        tool: submit.target.clone(),
-        model: main_model.clone(),
-        model_tags,
-        expert,
-        field: primary_field.clone(),
-        prompt: raw_prompt.clone(),
-        mentions: mentions.clone(),
-        image_slots,
-        mode: crate::rewrite::RewriteMode::Auto,
-        aspect_ratio: aspect_ratio.clone(),
-        supports_negative,
-        suggest_aspect_ratio: false,
-    };
-    let (system, user, profile) = crate::rewrite::build_messages(&rewrite_req);
-    let effective_supports_negative = supports_negative && !profile.json_output;
-    let max_tokens = crate::rewrite::max_tokens_for(&profile, effective_supports_negative);
-    let model_key = crate::rewrite::model_key(
-        &submit.target,
-        main_model.as_deref().map(|m| json!(m)).as_ref(),
-    );
-    let scope = submit
-        .project
-        .clone()
-        .unwrap_or_else(|| "standalone".to_owned());
-    let basis = crate::enhance_prep::standalone_basis(
-        &submit.target,
-        main_model.as_deref(),
-        choice.basis_key(),
-        &raw_prompt,
-        payload_obj.get("negative_prompt").and_then(Value::as_str),
-        aspect_ratio.as_deref(),
-        &image_digests,
-        &mentions,
-    );
-    let prep_key = crate::enhance_prep::PrepKey {
-        scope,
-        tool: submit.target.clone(),
-        model_key,
-        rewriter_key: choice.basis_key().to_owned(),
-        basis,
-    };
-    let backend = crate::vlm::VlmBackend::resolve_with(
-        api,
-        submit.project.as_deref(),
-        vec![submit.on.clone()],
-        hub,
-        submit.agreed.clone(),
-    )?;
-
-    let fallback_choice = choice.clone();
-    let spec = crate::enhance_prep::PrepSpec {
-        key: prep_key,
-        backend,
-        choice,
-        request: crate::rewrite::RewriteRequest {
-            supports_negative: effective_supports_negative,
-            ..rewrite_req
-        },
-        resolved_tool,
-        asset_models: None,
-        source_is_enhanced: false,
-        profile,
-        system,
-        user,
-        max_tokens,
-        images,
-        image_sizes,
-        labels: Vec::new(),
-        cancel: Some(api.stop_signal()),
-    };
-
-    let outcome = match api.enhance_prep.prepare_or_join(spec, false).await {
-        Ok(o) => o,
-        Err(err) => {
-            if let Some((is_warn, message)) =
-                crate::rewrite_policy::auto_enhance_fallback_note(&fallback_choice, &err)
-            {
-                notes.push(Note {
-                    level: if is_warn {
-                        NoteLevel::Warning
-                    } else {
-                        NoteLevel::Info
-                    },
-                    message,
-                });
-                return Ok(());
-            }
-            return Err(err);
-        }
-    };
-    let r = outcome.result;
-    if let Some(map) = payload_val.as_object_mut() {
-        if let Some(entry) = map.get_mut(&primary_field) {
-            match entry {
-                Value::String(s) => *s = r.prompt.clone(),
-                Value::Object(obj) => {
-                    obj.insert("text".to_owned(), Value::String(r.prompt.clone()));
-                }
-                _ => {}
-            }
-        }
-        if let Some(ref neg) = r.negative_prompt
-            && effective_supports_negative
-            && map
-                .get("negative_prompt")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            map.insert("negative_prompt".to_owned(), Value::String(neg.clone()));
-        }
-        if let Ok(serialized) = serde_json::to_string(&payload_val)
-            && let Ok(raw_json) = v1::Json::parse(serialized)
-        {
-            submit.spec.payload = Some(raw_json);
-        }
-    }
-
-    let how = if outcome.joined {
-        format!("joined in-flight, {}ms", r.timing_ms)
-    } else if outcome.reused {
-        "warm cache, 0ms".to_owned()
-    } else {
-        format!("{}ms", r.timing_ms)
-    };
-    notes.push(Note {
-        level: NoteLevel::Info,
-        message: format!(
-            "Enhanced prompt with {} ({how}): {}",
-            r.rewriter_label, r.prompt
-        ),
-    });
-    Ok(())
 }
 
 /// Whether `ask` opted into Qwen4-35B auto-routing (`target == "auto"` / `"cozy/auto"`, or

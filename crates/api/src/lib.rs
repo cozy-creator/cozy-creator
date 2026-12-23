@@ -28,11 +28,11 @@ pub mod names;
 pub mod node_status;
 pub mod package_manifest;
 pub mod prerelease;
-pub mod prompt_compiler;
 pub mod release;
 pub mod sidecars;
 pub mod stage;
 pub mod target;
+pub mod think;
 pub mod tls;
 #[cfg(feature = "tools")]
 pub mod tools;

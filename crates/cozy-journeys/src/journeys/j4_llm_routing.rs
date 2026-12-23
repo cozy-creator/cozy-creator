@@ -1,18 +1,18 @@
-//! J4 (`gpu`) — Interactive LLM/VLM, `cozy/auto` Routing & Prompt Enhancement.
+//! J4 (`gpu`) — Interactive LLM/VLM, `cozy/auto` Routing & Captioning.
 //!
 //! Exercises:
 //! 1. `cozy run qwen4/ask` with strict JSON `schema` -> parses and validates response JSON.
 //! 2. `cozy route --kind image --style realistic --json` -> verifies routed model & positive prompt.
-//! 3. `cozy/auto` canvas render with `--rewriter qwen4` and `--no-enhance` using the **same seed**,
-//!    inspecting the actual submitted/recorded enhanced prompt in the run record / take metadata
-//!    to assert `enhanced_prompt != raw_prompt` and non-empty, plus non-blank image outputs.
+//! 3. `cozy/auto` canvas render (including `--no-enhance` no-op compatibility) using a fixed seed,
+//!    verifying non-blank image output and that the user's raw prompt passes straight through cleanly
+//!    (Owner decision 2026-12-23, cl-1454 Phase 1A: legacy prompt rewriter hard-deleted).
 //! 4. `cozy run qwen4/caption` on the rendered image -> verifies non-empty VLM caption.
 use serde_json::{Value, json};
 
 use crate::{
     harness::{CozyRunner, HarnessConfig, JourneyError, ScratchProject, random_hex},
     journeys::{fetch_run_full, require_gpu_machine, resolve_take_details},
-    media::{compare_images, verify_image},
+    media::verify_image,
 };
 
 const RAW_PROMPT: &str = "warm lantern-lit ramen stall in gentle night rain";
@@ -106,7 +106,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         .ok_or_else(|| JourneyError::Assertion(format!("cozy route missing model: {routed}")))?
         .to_owned();
 
-    // 3. `cozy/auto` node rendered with `--rewriter qwen4` vs `--no-enhance` using the SAME seed.
+    // 3. `cozy/auto` node render passes the user's raw prompt cleanly straight through.
     let auto_yaml = format!(
         "auto_shot:\n  kind: image\n  cozy/auto:\n    prompt: \"{RAW_PROMPT}\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n"
     );
@@ -117,22 +117,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &auto_yaml,
     )?;
     runner.run_ok(
-        "render cozy/auto --rewriter qwen4 (matched seed)",
-        &[
-            "render",
-            "auto_shot",
-            "--on",
-            &machine,
-            "--rewriter",
-            "qwen4",
-            "--seed",
-            MATCHED_SEED,
-            "--json",
-        ],
-        &scratch.path,
-    )?;
-    runner.run_ok(
-        "render cozy/auto --no-enhance (matched seed)",
+        "render cozy/auto (matched seed)",
         &[
             "render",
             "auto_shot",
@@ -146,60 +131,32 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         &scratch.path,
     )?;
     let take1 = resolve_take_details(runner, &scratch.path, "auto_shot", 1)?;
-    let take2 = resolve_take_details(runner, &scratch.path, "auto_shot", 2)?;
-    let (img1, m1) = verify_image(&take1.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
-    let (img2, m2) = verify_image(&take2.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
-    let takes_delta = compare_images(&img1, &img2);
+    let (_img1, m1) = verify_image(&take1.path, 256, 256, 5.0).map_err(JourneyError::Assertion)?;
 
-    // Inspect the actual submitted/recorded prompts in the full run records (and take metadata).
     let run1_num = take1.run_number.ok_or_else(|| {
         JourneyError::Assertion(format!(
             "auto_shot.1 missing run number in take metadata: {}",
             take1.take
         ))
     })?;
-    let run2_num = take2.run_number.ok_or_else(|| {
-        JourneyError::Assertion(format!(
-            "auto_shot.2 missing run number in take metadata: {}",
-            take2.take
-        ))
-    })?;
     let run1_full = fetch_run_full(runner, &scratch.path, &run1_num.to_string())?;
-    let run2_full = fetch_run_full(runner, &scratch.path, &run2_num.to_string())?;
 
-    // Verify both runs actually received the matched seed.
     let seed1 = run1_full.pointer("/request/seed").and_then(Value::as_i64);
-    let seed2 = run2_full.pointer("/request/seed").and_then(Value::as_i64);
-    if seed1 != Some(301) || seed2 != Some(301) {
+    if seed1 != Some(301) {
         return Err(JourneyError::Assertion(format!(
-            "J4 matched-seed check failed: expected seed 301 for both takes, got take1={seed1:?}, take2={seed2:?}"
+            "J4 seed check failed: expected seed 301, got {seed1:?}"
         )));
     }
 
-    let enhanced_prompt = extract_submitted_prompt(&run1_full, &take1.take).ok_or_else(|| {
+    let submitted_prompt = extract_submitted_prompt(&run1_full, &take1.take).ok_or_else(|| {
         JourneyError::Assertion(format!(
-            "auto_shot.1 (--rewriter qwen4) run record & take metadata missing submitted prompt (run={run1_num})"
+            "auto_shot.1 run record & take metadata missing submitted prompt (run={run1_num})"
         ))
     })?;
-    let no_enhance_prompt = extract_submitted_prompt(&run2_full, &take2.take).ok_or_else(|| {
-        JourneyError::Assertion(format!(
-            "auto_shot.2 (--no-enhance) run record & take metadata missing submitted prompt (run={run2_num})"
-        ))
-    })?;
-    if enhanced_prompt.trim().is_empty() {
+    if submitted_prompt.trim().is_empty() {
         return Err(JourneyError::Assertion(
-            "auto_shot.1 (--rewriter qwen4) submitted an empty enhanced prompt".into(),
+            "auto_shot.1 submitted an empty prompt".into(),
         ));
-    }
-    if enhanced_prompt.trim() == RAW_PROMPT.trim() {
-        return Err(JourneyError::Assertion(format!(
-            "auto_shot.1 (--rewriter qwen4) did not enhance prompt: submitted prompt equals raw prompt {RAW_PROMPT:?}"
-        )));
-    }
-    if enhanced_prompt.trim() == no_enhance_prompt.trim() {
-        return Err(JourneyError::Assertion(format!(
-            "auto_shot.1 (--rewriter qwen4) and auto_shot.2 (--no-enhance) submitted identical prompts: {enhanced_prompt:?}"
-        )));
     }
 
     let ctx_original = runner.run_json(
@@ -249,11 +206,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "routed_model": routed_model,
         "matched_seed": 301,
         "raw_prompt": RAW_PROMPT,
-        "enhanced_prompt": enhanced_prompt,
-        "no_enhance_prompt": no_enhance_prompt,
-        "takes_delta_same_seed": takes_delta,
+        "submitted_prompt": submitted_prompt,
         "auto_take1": m1,
-        "auto_take2": m2,
         "run1_routed": run1_full.get("routed"),
         "prompt_context_source": ctx_original.get("source"),
         "caption_preview": caption.trim(),
@@ -280,7 +234,7 @@ fn extract_submitted_prompt(run_full: &Value, take_meta: &Value) -> Option<Strin
             }
         }
     }
-    for ptr in ["/enhanced_prompt", "/prompt", "/input/prompt"] {
+    for ptr in ["/prompt", "/input/prompt"] {
         if let Some(v) = take_meta.pointer(ptr).and_then(extract_prompt_field) {
             return Some(v);
         }

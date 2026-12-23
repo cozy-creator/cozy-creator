@@ -11,7 +11,6 @@ import type { Asset, Machine, MachineList, ProjectState, Run, StreamEvent, Calci
 import type { Project } from "../types"
 import { revokeProjectMedia } from "../canvas/Media"
 import { clearSteady } from "../canvas/RunFace"
-import { rewriteStore } from "../canvas/rewriteStore"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
 import { forgetProjectView, protectProjectView } from "./view"
@@ -662,7 +661,6 @@ export async function connect(): Promise<Boot> {
   }
   const privateViewEpoch = signal(0)
   const retireProject = (id: string) => {
-    rewriteStore.abortProject(id)
     bridge.forgetProject(id)
     outbox.discardProject(id)
     canvases.get(id)?.retire()

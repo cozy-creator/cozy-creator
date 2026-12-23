@@ -351,7 +351,7 @@ impl ThinkStripper {
     }
 }
 
-pub(crate) use ::api::prompt_compiler::strip_think_blocks;
+pub(crate) use ::api::think::strip_think_blocks;
 
 fn find_first_open_tag(haystack: &str) -> Option<(usize, usize)> {
     [

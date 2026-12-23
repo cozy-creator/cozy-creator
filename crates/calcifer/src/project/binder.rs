@@ -945,7 +945,7 @@ impl<'a> Binder<'a> {
         let multimodal = matches!(at, "prompt" | "system")
             && self.call.fields.get("images").and_then(Value::as_array).is_some_and(|files| !files.is_empty());
         let tokens = tokenize_prompt_mentions(text, &mut |inner| {
-            if self.tag(inner) || (multimodal && crate::rewrite::native_image_label(inner)) {
+            if self.tag(inner) || (multimodal && native_image_label(inner)) {
                 return PromptAction::Keep;
             }
             let Some(mention) = self.mention_of(inner) else {
@@ -1317,7 +1317,7 @@ impl<'a> Binder<'a> {
             // Strip any missing/deleted mentions recorded from Original cleanly.
             let missing_keys = &state.missing_keys;
             tokenize_prompt_mentions(text, &mut |inner| {
-                if crate::rewrite::native_image_label(inner) || self.tag(inner) {
+                if native_image_label(inner) || self.tag(inner) {
                     return PromptAction::Keep;
                 }
                 let Some(mention) = self.mention_of(inner) else { return PromptAction::Keep };
@@ -1328,7 +1328,7 @@ impl<'a> Binder<'a> {
                 {
                     return PromptAction::Strip;
                 }
-                let Some(found) = state.keys.keys().find(|k| crate::rewrite::canonical_media_key(k) == key) else {
+                let Some(found) = state.keys.keys().find(|k| canonical_media_key(k) == key) else {
                     return PromptAction::Keep;
                 };
                 PromptAction::BoundRef { key: found.clone() }
@@ -1405,7 +1405,7 @@ impl<'a> Binder<'a> {
         for (idx, r) in state.references.iter().enumerate() {
             let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
             let display_name = state.names.get(key).map(String::as_str).unwrap_or(key);
-            let rendered = crate::rewrite::render_label(
+            let rendered = render_label(
                 spec, &self.call.callable.request, &request_ctx, &state.references,
                 idx, display_name, carried.is_some(),
             );
@@ -2214,6 +2214,78 @@ pub(crate) fn cuts_filled(value: &mut Value, slots: &[String], files: &[String])
             && let Some(file) = text.strip_prefix(CUT).and_then(|n| n.parse::<usize>().ok()).and_then(|n| files.get(n))
         {
             *text = file.clone();
+        }
+    }
+}
+
+/// Native positional image labels (`<image1>`, `<image_2>`, ...) are never project lookups.
+pub(crate) fn native_image_label(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    let Some(n) = lower.strip_prefix("image") else {
+        return false;
+    };
+    let n = n.strip_prefix('_').unwrap_or(n);
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Canonical lookup key for a project media mention (`hero.2`, `hero_copy`, etc.).
+pub(crate) fn canonical_media_key(key: &str) -> String {
+    match super::graph::mention(key) {
+        Some(m) => m.spelled(&name_key(m.name)).to_ascii_lowercase(),
+        None => name_key(key),
+    }
+}
+
+/// Apply the package's ordered label rules to a reference after edit promotion.
+/// A label is model text. It does not establish a dependency on a project asset.
+pub(crate) fn render_label(
+    spec: &api::interface::PromptSpec,
+    request: &api::interface::Struct,
+    request_ctx: &Value,
+    references: &[Value],
+    idx: usize,
+    display_name: &str,
+    enhanced: bool,
+) -> String {
+    let r = &references[idx];
+    let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
+    let role = r.get("role").and_then(Value::as_str).unwrap_or("reference");
+    let kind = r.get("type").and_then(Value::as_str).unwrap_or("image");
+    let desc = r.get("description").and_then(Value::as_str).unwrap_or_default();
+    let current_ref = json!({
+        "n": idx + 1,
+        "i": idx,
+        "role": role,
+        "kind": kind,
+        "type": kind,
+        "name": display_name,
+        "key": key,
+        "description": desc,
+    });
+    if spec.labels.is_empty() {
+        format!("<{key}>")
+    } else {
+        let matched = spec.labels.iter().find(|rule| match rule.when.as_deref() {
+            None => true,
+            Some(when_expr) => needs::eval_label_when(
+                when_expr,
+                request,
+                request_ctx,
+                references,
+                &current_ref,
+            )
+            .unwrap_or(false),
+        });
+        match matched {
+            Some(rule) => {
+                let effective_desc = if enhanced && spec.renders_description() {
+                    ""
+                } else {
+                    desc
+                };
+                spec.render_rule(rule, idx, display_name, effective_desc)
+            }
+            None => format!("<{key}>"),
         }
     }
 }

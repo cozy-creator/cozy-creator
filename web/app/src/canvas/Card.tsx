@@ -1,4 +1,4 @@
-import { type CSSProperties, type MouseEvent, memo, type PointerEvent, useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { type CSSProperties, type MouseEvent, memo, type PointerEvent, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { MainFile, Tool, ToolField } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
@@ -13,13 +13,10 @@ import { carryOnMove } from "./carry"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { fieldsOf, mainText, shapeNear } from "./controls"
 import { useDragScroll } from "./dragScroll"
-import { effectivePromptText, getEnhancedEntry, truncatePromptPreview } from "./enhancedPrompts"
 import { downloadable, Media, Preview, Thumb, usePreview } from "./Media"
 import { caretToEnd } from "./MentionText"
 import { ratioWords } from "./ratios"
 import { compactAutoFrom } from "./board/presentation"
-import { enhancedModelKey } from "./rewrite"
-import { rewriteStore } from "./rewriteStore"
 import { ContinueFrom, LeadIn, Segments, VideoTransport } from "./Segments"
 import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, toolName, valuesOf, viewedFailedVersion, watched, widthFor } from "./shown"
 import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
@@ -116,12 +113,17 @@ function draftToolLabel(toolId: string | null, tools: Map<string, Tool>): string
   return toolId.split(/[/\\]/).at(-1) || toolId
 }
 
+function truncatePromptPreview(text: string, maxChars = 72): string {
+  const flat = text.replace(/\s+/g, " ").trim()
+  if (!flat) return ""
+  return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1).trimEnd()}…`
+}
+
 /** Truncated prompt summary computed directly from an individual draft take's snapshot. */
 function draftPromptSummary(
   draft: DraftTake,
   asset: NonNullable<NodeRecord["asset"]>,
   tools: Map<string, Tool>,
-  isLiveDraft: boolean,
 ): string {
   const effectiveTool = draft.tool ?? asset.tool ?? undefined
   const fields = effectiveTool ? fieldsOf({ ...asset, tool: effectiveTool }, tools) : []
@@ -130,17 +132,7 @@ function draftPromptSummary(
     primaryField && typeof draft.fields[primaryField.field] === "string"
       ? (draft.fields[primaryField.field] as string)
       : ""
-  const modelKey = effectiveTool ? (enhancedModelKey(effectiveTool, draft.fields.models) ?? "") : ""
-  let activePrompt = ""
-  if (primaryField) {
-    if (isLiveDraft) {
-      activePrompt = effectivePromptText(rawMainPrompt, draft.fields.enhanced, modelKey, asset.basis)
-    } else {
-      const entry = getEnhancedEntry(draft.fields.enhanced, modelKey)
-      activePrompt = entry?.active && entry.prompt?.trim() ? entry.prompt : rawMainPrompt
-    }
-  }
-  const fallbackBeatPrompt = !activePrompt.trim()
+  const fallbackBeatPrompt = !rawMainPrompt.trim()
     ? fields
         .filter((field) => field.type === "group" && field.list)
         .flatMap((group) => rowsIn(draft.fields[group.field]))
@@ -150,7 +142,7 @@ function draftPromptSummary(
         })
         .find(Boolean) ?? ""
     : ""
-  return truncatePromptPreview(activePrompt || fallbackBeatPrompt, 54)
+  return truncatePromptPreview(rawMainPrompt || fallbackBeatPrompt, 54)
 }
 
 /** In Focus, on the title row's flex layout, the same for every tool: Crop / Edit Frame and Render, never hidden while a take renders. */
@@ -202,10 +194,6 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const asset = view.asset!
-  const projectId = store.projectId ?? ""
-  const nodeId = store.idOf(name) ?? name
-  // Subscribe to per-draft prompt enhancement updates so each draft slot's spinner stays live even when inactive.
-  useSyncExternalStore(rewriteStore.subscribe, rewriteStore.getRevision)
   const list = useDragScroll({
     axis: "y",
     lift(pressed) {
@@ -285,11 +273,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
         if (item.kind === "draft") {
           const { draft } = item
           const isSelected = Boolean(onWords) && !watch && activeDraftId === draft.id
-          const effectiveTool = draft.tool ?? asset.tool ?? undefined
-          const modelKey = effectiveTool ? (enhancedModelKey(effectiveTool, draft.fields.models) ?? "") : ""
-          const rewriting = Boolean(projectId && rewriteStore.isDraftRewriting(projectId, nodeId, draft.id, modelKey || undefined))
-          const pendingRender = Boolean(draft.pendingRender && rewriting)
-          const summary = draftPromptSummary(draft, asset, tools, isSelected)
+          const summary = draftPromptSummary(draft, asset, tools)
           const toolLabel = draftToolLabel(draft.tool ?? asset.tool ?? null, tools)
           const canDiscard = drafts.length > 1 || hasNonDraftTakes
           const versionTag = `v${draft.number}`
@@ -306,45 +290,21 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
               )}
               <button
                 type="button"
-                className={`take take-draft ${isSelected ? "on" : ""} ${rewriting ? "rewriting" : ""} ${pendingRender ? "pending-render" : ""}`}
+                className={`take take-draft ${isSelected ? "on" : ""}`}
                 data-take-draft="true"
                 data-draft-id={draft.id}
                 data-draft-number={draft.number}
                 data-take-number={draft.number}
-                data-rewriting={rewriting ? "true" : undefined}
-                data-pending-render={pendingRender ? "true" : undefined}
-                aria-label={
-                  pendingRender
-                    ? `${versionTag} Draft (enhancing then rendering)`
-                    : rewriting
-                      ? `${versionTag} Draft (enhancing prompt)`
-                      : `${versionTag} Draft`
-                }
+                aria-label={`${versionTag} Draft`}
                 aria-pressed={isSelected}
-                title={[
-                  `${versionTag} · Draft`,
-                  toolLabel,
-                  pendingRender ? "Enhancing prompt — queued to render automatically" : rewriting ? "Enhancing prompt…" : summary,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
+                title={[`${versionTag} · Draft`, toolLabel, summary].filter(Boolean).join(" · ")}
                 onClick={() => selectDraft(draft.id)}
               >
                 <span className="take-draft-head">
                   <span className="take-draft-title">{hasMediaRail ? "Draft" : `${versionTag} · Draft`}</span>
                   {toolLabel && <span className="take-draft-tool">{toolLabel}</span>}
                 </span>
-                {pendingRender ? (
-                  <span className="take-draft-status pending-render" role="status">
-                    <span className="take-draft-spinner" aria-hidden="true" />
-                    <span>Enhancing → Render</span>
-                  </span>
-                ) : rewriting ? (
-                  <span className="take-draft-status rewriting" role="status">
-                    <span className="take-draft-spinner" aria-hidden="true" />
-                    <span>Enhancing…</span>
-                  </span>
-                ) : summary ? (
+                {summary ? (
                   <span className="take-draft-summary">{summary}</span>
                 ) : (
                   <span className="take-draft-empty">Empty prompt</span>
@@ -1039,10 +999,6 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
       targetVersion,
       currentValues: valuesOf(view),
     })
-    const primary = asset ? mainText(fieldsOf(asset, tools)) : undefined
-    if ("enhanced" in nextFields || (primary && primary.field in nextFields)) {
-      rewriteStore.abortDraft(store.projectId, store.idOf(name) ?? name, store.activeDraftIdOf(name))
-    }
     void store.setFields(name, nextFields)
     if (!view.ui.hereWords && asset?.tool) {
       store.openDraft(name)

@@ -5,8 +5,34 @@ import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
-import { canAutoDescribeAsset, formatVlmError, showAssetDescription } from "./rewrite"
 import { shownOf } from "./shown"
+
+interface DescribableAsset {
+  kind: string
+  sha256?: string | null
+  absent?: boolean
+  prefixes?: ReadonlyArray<{ main?: { field?: string; absent?: boolean } | null }>
+}
+
+function canAutoDescribeAsset(asset: DescribableAsset | undefined): boolean {
+  if (!asset || asset.kind !== "image") return false
+  if (asset.sha256 && !asset.absent) return true
+  return Boolean(asset.prefixes?.some((version) => version.main && !version.main.absent && version.main.field === "image"))
+}
+
+function showAssetDescription(asset: DescribableAsset | undefined, description: unknown): boolean {
+  if (!asset || asset.kind !== "image") return false
+  return canAutoDescribeAsset(asset) || (typeof description === "string" && description.trim().length > 0)
+}
+
+function formatVlmError(error: { code?: string; message?: string; remedy?: string | null }): string {
+  const message = error.message?.trim()
+  const remedy = error.remedy?.trim()
+  if (message && remedy && !message.includes(remedy)) return `${message} ${remedy}`
+  if (message) return message
+  if (error.code === "vlm_unavailable") return "No VLM backend is ready. Connect a machine or configure a VLM endpoint."
+  return "Couldn't complete VLM request."
+}
 
 /**
  * Compact, quiet inline Asset Description control for image/character/prop/environment assets
