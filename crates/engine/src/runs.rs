@@ -1890,7 +1890,7 @@ impl Runs {
                 &spec.input,
                 &spec.inputs,
                 (&spec.attention_kernel, &spec.lane),
-                call_memo::models(plan.as_ref(), &own),
+                call_memo::models(plan.as_ref(), &spec.models),
             ),
             true => Memo::Off,
         };
