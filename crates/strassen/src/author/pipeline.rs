@@ -29,7 +29,8 @@ use crate::exec::executor::{
 use crate::exec::graph::{DType, GraphFingerprint, Layout, OpGraph, OpNode, TensorDesc, ValId};
 use crate::exec::kernels::{KernelChoice, PlanError};
 use crate::exec::planner::{
-    HardwareBudget, PlanLadder, ResidencyMode, compile_plan_ladder_prepared,
+    HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, compile_plan_ladder_prepared,
+    compile_plan_ladder_prepared_with_policy,
 };
 use crate::model::RunCallbacks;
 use crate::toolkit::diffusion::{TimestepSchedule, bf16_bits_to_f32, f32_to_bf16_bits};
@@ -52,6 +53,23 @@ pub fn compile_plan_for<B: ExecBackend>(
         graph,
         backend.target(),
         hw_budget,
+        |node: &OpNode, choice: &KernelChoice| backend.workspace_bytes(graph, node, choice),
+    )
+}
+
+/// [`compile_plan_for`] with an explicit [`PlanSearchPolicy`].
+pub fn compile_plan_for_with_policy<B: ExecBackend>(
+    graph: &OpGraph,
+    backend: &B,
+    hw_budget: &HardwareBudget,
+    policy: PlanSearchPolicy,
+) -> Result<PlanLadder, PlanError> {
+    backend.validate_weight_sources(graph)?;
+    compile_plan_ladder_prepared_with_policy(
+        graph,
+        backend.target(),
+        hw_budget,
+        policy,
         |node: &OpNode, choice: &KernelChoice| backend.workspace_bytes(graph, node, choice),
     )
 }
@@ -910,6 +928,9 @@ pub struct RequestSpec {
     pub hw_budget: HardwareBudget,
     pub engine_request_id: Option<String>,
     pub operation_label: Option<(String, String)>,
+    /// Optional block-weight byte ceiling above which 1-step multi-block graphs prefer
+    /// `FullDoubleBuffered` streaming instead of pinning & immediately unpinning weights.
+    pub streaming_block_threshold_bytes: Option<u64>,
     cancel_token: CancelToken,
 }
 
@@ -921,8 +942,33 @@ impl RequestSpec {
             hw_budget,
             engine_request_id: None,
             operation_label: None,
+            streaming_block_threshold_bytes: None,
             cancel_token: CancelToken::new(),
         }
+    }
+
+    pub fn with_streaming_block_threshold_bytes(mut self, bytes: u64) -> Self {
+        self.streaming_block_threshold_bytes = Some(bytes);
+        self
+    }
+
+    pub(crate) fn plan_search_policy_for(&self, graph: &OpGraph) -> PlanSearchPolicy {
+        if let Some(thresh) = self.streaming_block_threshold_bytes
+            && graph.blocks.len() >= 2
+        {
+            let total_block_bytes: u64 = graph
+                .blocks
+                .iter()
+                .fold(0u64, |acc, b| acc.saturating_add(b.weight_bytes));
+            if total_block_bytes > thresh {
+                return PlanSearchPolicy {
+                    allow_full_resident: false,
+                    allow_partial_resident_pin: false,
+                    ..PlanSearchPolicy::default()
+                };
+            }
+        }
+        PlanSearchPolicy::default()
     }
 
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
@@ -960,6 +1006,7 @@ impl RequestSpec {
             hw_budget: self.hw_budget,
             engine_request_id: self.engine_request_id.clone(),
             operation_label: None,
+            streaming_block_threshold_bytes: self.streaming_block_threshold_bytes,
             cancel_token: self.cancel_token.child(),
         }
     }
@@ -1186,7 +1233,9 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
         }
         let cache_hit = self.plan_cache.contains_key(&graph.fingerprint);
         if !cache_hit {
-            let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;
+            let policy = self.spec.plan_search_policy_for(graph);
+            let ladder =
+                compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, policy)?;
             self.plan_cache.insert(graph.fingerprint, ladder);
         }
         let ladder = &self.plan_cache[&graph.fingerprint];
@@ -1288,5 +1337,73 @@ pub fn decode_f32_slice(bytes: &[u8], dtype: DType) -> AuthorResult<Vec<f32>> {
             op: "decode_f32_slice".to_owned(),
             detail: format!("unsupported activation dtype {other}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod streaming_policy_tests {
+    use super::*;
+    use crate::exec::graph::{BlockId, BlockSummary, GraphFingerprint, NodeId, OpGraph};
+    use crate::exec::ulysses::UlyssesRankConfig;
+
+    fn dummy_block_graph(num_blocks: usize, bytes_per_block: u64) -> OpGraph {
+        let blocks = (0..num_blocks)
+            .map(|i| BlockSummary {
+                id: BlockId(i as u32),
+                name: format!("blk.{i}"),
+                enter_node: NodeId(0),
+                exit_node: NodeId(0),
+                weights: Vec::new(),
+                weight_bytes: bytes_per_block,
+                is_stripeable: true,
+            })
+            .collect();
+        OpGraph {
+            values: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            states: Vec::new(),
+            nodes: Vec::new(),
+            blocks,
+            pinned_weights: Vec::new(),
+            pinned_weight_bytes: 0,
+            is_stripeable: true,
+            ulysses_rank: UlyssesRankConfig::default(),
+            fingerprint: GraphFingerprint([0; 4]),
+        }
+    }
+
+    #[test]
+    fn streaming_block_threshold_skips_pinning_only_above_threshold() {
+        let gib = 1024u64 * 1024 * 1024;
+        let spec = RequestSpec::new(
+            1,
+            crate::author::OperationId::new("test", "te"),
+            HardwareBudget {
+                usable_vram_bytes: 30 * gib,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 16.0,
+                steps: 1,
+                block_compute_ms_hint: 1.0,
+            },
+        )
+        .with_streaming_block_threshold_bytes(6 * gib);
+
+        // Large 50-block TE backbone (25 GiB > 6 GiB) disables pinning -> FullDoubleBuffered.
+        let big_te = dummy_block_graph(50, 512 * 1024 * 1024);
+        let big_pol = spec.plan_search_policy_for(&big_te);
+        assert!(!big_pol.allow_full_resident);
+        assert!(!big_pol.allow_partial_resident_pin);
+        assert!(big_pol.allow_double_buffered);
+
+        // Smaller 27-block vision tower (1.3 GiB <= 6 GiB) retains FullResident pinning.
+        let vis = dummy_block_graph(27, 48 * 1024 * 1024);
+        let vis_pol = spec.plan_search_policy_for(&vis);
+        assert!(vis_pol.allow_full_resident);
+        assert!(vis_pol.allow_partial_resident_pin);
+
+        // Child spec propagates threshold downward.
+        let child = spec.child(2, crate::author::OperationId::new("test", "sub"));
+        assert_eq!(child.streaming_block_threshold_bytes, Some(6 * gib));
     }
 }

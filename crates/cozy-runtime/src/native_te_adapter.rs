@@ -574,6 +574,16 @@ pub fn probe_engine_has_ggml_ops(engine: &Arc<Engine>) -> bool {
 // 2. Native `strassen-llm` Service (`StrassenNativeTeService`) & Warm Cache
 // ============================================================================
 
+/// Whether a native TE is large enough relative to GPU VRAM (or under a VRAM cap) that
+/// `post_encode_vram_hygiene` will immediately unpin its weights after a single forward pass.
+/// For these 1-step encoders, pinning 26+ GiB in VRAM gains zero reuse while evicting warm
+/// DiT/VAE weights; instead they stream via `FullDoubleBuffered` (~2.6–4 GiB working set) from
+/// page cache via parallel `PinnedDmaRing`.
+#[inline]
+fn is_streaming_large_te(approx_weight_bytes: u64, total_vram: u64, vram_cap_bytes: Option<u64>) -> bool {
+    vram_cap_bytes.is_some() || (total_vram > 0 && approx_weight_bytes > total_vram / 5)
+}
+
 /// Stateless-per-request in-process text encoder powered by [`strassen_llm`] (`qwen3`,
 /// `qwen3_vl`, `qwen3_5`) executing inside `engine`'s `varena` pool via [`AuthorSession`] +
 /// [`LiveExecBackend`] (`cr-445`).
@@ -1337,6 +1347,15 @@ impl StrassenNativeTeService {
             RequestSpec::new(1, OperationId::new("strassen-llm", "native-te"), scoped.budget);
         if let Some(caller) = parent.as_ref() {
             spec = spec.with_cancel_token(caller.cancellation());
+        }
+        // Large 1-step text encoders (e.g. 32B Qwen3-VL on 24–32 GiB GPUs) stream via
+        // `FullDoubleBuffered` (~3.5 GiB peak VRAM) instead of pinning 33 GiB and evicting warm
+        // DiT/VAE weights on every new prompt.
+        if self.engine.is_cuda()
+            && let Some((_, total)) = self.engine.mem_info()
+            && is_streaming_large_te(self.mounted.approx_weight_bytes, total, self.vram_cap_bytes)
+        {
+            spec = spec.with_streaming_block_threshold_bytes(total / 5);
         }
         let mut sess_guard = ScopedOomLimitGuard::new(
             &mut sess,
@@ -3718,5 +3737,18 @@ mod tests {
             assert_eq!(guard.sess.backend().config().oom_limit_bytes, Some(5 * GIB));
         }
         assert_eq!(sess.backend().config().oom_limit_bytes, Some(12 * GIB));
+    }
+
+    #[test]
+    fn streaming_large_te_predicate_gates_on_vram_ratio_and_cap() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total_32g = 32 * GIB;
+        let total_24g = 24 * GIB;
+        // 32B Qwen3-VL (~33 GiB) streams on both 24 GiB and 32 GiB GPUs.
+        assert!(is_streaming_large_te(33 * GIB, total_32g, None));
+        assert!(is_streaming_large_te(33 * GIB, total_24g, None));
+        // Small 4 GiB TE stays resident on uncapped 32 GiB, but streams under an active VRAM cap.
+        assert!(!is_streaming_large_te(4 * GIB, total_32g, None));
+        assert!(is_streaming_large_te(4 * GIB, total_32g, Some(6 * GIB)));
     }
 }

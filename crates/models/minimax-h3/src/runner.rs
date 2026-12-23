@@ -1820,11 +1820,31 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         let t_phase = Instant::now();
         let mut state = req.state((init_v, init_a)).await?;
 
+        // Pre-import per-step AdaLN/norm conditioning (~7.4 MiB/step, ~59 MiB for 8-step turbo)
+        // ahead of the step loop when VRAM headroom is comfortable (>10 GiB), eliminating
+        // per-step `DeviceBuf::alloc_on_stream` + `upload_sync` host-GPU sync bubbles between steps.
+        let preimport_step_cond = effective_vram > 10 * 1024 * 1024 * 1024;
+        let mut prepared_steps = Vec::with_capacity(step_meta.len());
         for (s_idx, segs, adaln_h, norm_h, dt_v, dt_a) in step_meta {
+            if preimport_step_cond {
+                let adaln_dev = req.import(adaln_h).await?;
+                let norm_dev = req.import(norm_h).await?;
+                prepared_steps.push((s_idx, segs, None, Some((adaln_dev, norm_dev)), dt_v, dt_a));
+            } else {
+                prepared_steps.push((s_idx, segs, Some((adaln_h, norm_h)), None, dt_v, dt_a));
+            }
+        }
+
+        for (s_idx, segs, host_cond, dev_cond, dt_v, dt_a) in prepared_steps {
             req.check_cancelled()?;
             let t_step = Instant::now();
-            let adaln_dev = req.import(adaln_h).await?;
-            let norm_dev = req.import(norm_h).await?;
+            let (adaln_dev, norm_dev) = match dev_cond {
+                Some(pair) => pair,
+                None => {
+                    let (adaln_h, norm_h) = host_cond.expect("host conditioning present");
+                    (req.import(adaln_h).await?, req.import(norm_h).await?)
+                }
+            };
             let spec = H3Ref2VaStepSpec {
                 blocks: H3DitBlockSpec {
                     segments: segs,

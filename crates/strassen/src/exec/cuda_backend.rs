@@ -111,6 +111,38 @@ use residency::{PinnedWeightCache, WeightKey};
 /// Canonical alias emphasizing CUDA GPU execution support on [`LiveExecBackend`].
 pub type CudaExecBackend = LiveExecBackend;
 
+/// One contiguous segment of a packed/multi-part weight streamed straight into [`PinnedDmaRing`]
+/// without intermediate multi-GiB `Vec<u8>` allocations (`PackedEncoded` `[weight, scale]` etc.).
+#[derive(Debug)]
+pub enum WeightSpan {
+    /// Direct byte range in an open chunk/shard file (`pread` straight into pinned DMA ring).
+    FileSlice {
+        file: Arc<std::fs::File>,
+        offset: u64,
+        length: usize,
+    },
+    /// Small inline/widened byte payload (e.g., 20 KiB widened FP32 quantization scales).
+    Inline(Vec<u8>),
+    /// Zero-filled alignment padding between packed parts.
+    ZeroPad(usize),
+}
+
+impl WeightSpan {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::FileSlice { length, .. } => *length,
+            Self::Inline(v) => v.len(),
+            Self::ZeroPad(n) => *n,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Optional host-byte provider bound to [`LiveExecBackend`] (e.g., TensorFS checkpoint reader or
 /// shared in-memory weight store) so weights need not be duplicated per backend instance.
 pub trait WeightByteSource: Send + Sync {
@@ -157,6 +189,17 @@ pub trait WeightByteSource: Send + Sync {
         Ok(None)
     }
 
+    /// Optional direct mixed spans (`FileSlice` + tiny `Inline` scales + `ZeroPad`) for
+    /// `PackedEncoded` tensors (e.g. Qwen3-VL `int8.convrot` `[weight, scale]`) so `PinnedDmaRing`
+    /// streams the weight body straight from page cache via parallel `pread` without allocating
+    /// temporary `Vec<u8>` buffers.
+    fn load_weight_packed_spans_for_ref(
+        &self,
+        _weight: &WeightRef,
+    ) -> Result<Option<Vec<WeightSpan>>, ExecError> {
+        Ok(None)
+    }
+
     /// Prepare/bake active adapters for all planned [`WeightRef`]s (including any per-use
     /// `ops.slot_with` adapter subsets) strictly BEFORE `Ready` (`A11`).
     fn prepare_adapters_for_refs(&self, weights: &[WeightRef]) -> Result<(), ExecError> {
@@ -183,6 +226,10 @@ enum LoadedWeightBytes {
         spans: Vec<(Arc<std::fs::File>, u64, usize)>,
         total_len: usize,
     },
+    PackedSpans {
+        spans: Vec<WeightSpan>,
+        total_len: usize,
+    },
 }
 #[cfg(feature = "cuda")]
 impl LoadedWeightBytes {
@@ -191,7 +238,7 @@ impl LoadedWeightBytes {
         match self {
             Self::ReadonlyArc(a) => (**a).as_ref().len(),
             Self::Owned(v) => v.len(),
-            Self::FileSlices { total_len, .. } => *total_len,
+            Self::FileSlices { total_len, .. } | Self::PackedSpans { total_len, .. } => *total_len,
         }
     }
 
@@ -227,6 +274,42 @@ impl LoadedWeightBytes {
                         f.read_exact(&mut buf[dst_off..dst_off + *length]).ok()?;
                     }
                     dst_off += *length;
+                }
+                Some(std::borrow::Cow::Owned(buf))
+            }
+            Self::PackedSpans { spans, total_len } => {
+                let mut buf = vec![0u8; *total_len];
+                let mut dst_off = 0usize;
+                for sp in spans {
+                    match sp {
+                        WeightSpan::FileSlice {
+                            file,
+                            offset,
+                            length,
+                        } => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::FileExt;
+                                file.read_exact_at(&mut buf[dst_off..dst_off + *length], *offset)
+                                    .ok()?;
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                use std::io::{Read, Seek, SeekFrom};
+                                let mut f = file.as_ref();
+                                f.seek(SeekFrom::Start(*offset)).ok()?;
+                                f.read_exact(&mut buf[dst_off..dst_off + *length]).ok()?;
+                            }
+                            dst_off += *length;
+                        }
+                        WeightSpan::Inline(v) => {
+                            buf[dst_off..dst_off + v.len()].copy_from_slice(v);
+                            dst_off += v.len();
+                        }
+                        WeightSpan::ZeroPad(n) => {
+                            dst_off += *n;
+                        }
+                    }
                 }
                 Some(std::borrow::Cow::Owned(buf))
             }
@@ -303,6 +386,56 @@ impl LoadedWeightBytes {
                 }
                 Ok(agg)
             }
+            Self::PackedSpans { spans, .. } => {
+                let mut agg = DmaUploadOutcome::default();
+                let mut off = dst_offset;
+                let mut merge = |o: DmaUploadOutcome| {
+                    if agg.kind.is_none() {
+                        agg.kind = o.kind;
+                    }
+                    agg.bytes = agg.bytes.saturating_add(o.bytes);
+                    agg.zero_copy_bytes = agg.zero_copy_bytes.saturating_add(o.zero_copy_bytes);
+                    agg.pinned_ring_bytes =
+                        agg.pinned_ring_bytes.saturating_add(o.pinned_ring_bytes);
+                    agg.fallback_bytes = agg.fallback_bytes.saturating_add(o.fallback_bytes);
+                    agg.stage_peak_bytes = agg.stage_peak_bytes.max(o.stage_peak_bytes);
+                };
+                for sp in spans {
+                    match sp {
+                        WeightSpan::FileSlice {
+                            file,
+                            offset,
+                            length,
+                        } => {
+                            if *length > 0 {
+                                merge(dma_ring.upload_file_slice(
+                                    dst,
+                                    off,
+                                    file.as_ref(),
+                                    *offset,
+                                    *length,
+                                    None,
+                                )?);
+                                off += *length;
+                            }
+                        }
+                        WeightSpan::Inline(v) => {
+                            if !v.is_empty() {
+                                merge(dma_ring.upload_bytes(dst, off, v.as_slice(), None)?);
+                                off += v.len();
+                            }
+                        }
+                        WeightSpan::ZeroPad(n) => {
+                            if *n > 0 {
+                                let zeros = vec![0u8; *n];
+                                merge(dma_ring.upload_bytes(dst, off, &zeros, None)?);
+                                off += *n;
+                            }
+                        }
+                    }
+                }
+                Ok(agg)
+            }
         }
     }
 }
@@ -324,6 +457,9 @@ fn load_weight_for_dma_ref(
         } else if let Some(spans) = src.load_weight_file_slices_for_ref(weight)? {
             let total_len: usize = spans.iter().map(|(_, _, l)| *l).sum();
             LoadedWeightBytes::FileSlices { spans, total_len }
+        } else if let Some(spans) = src.load_weight_packed_spans_for_ref(weight)? {
+            let total_len: usize = spans.iter().map(WeightSpan::len).sum();
+            LoadedWeightBytes::PackedSpans { spans, total_len }
         } else {
             LoadedWeightBytes::Owned(src.load_weight_bytes_for_ref(weight)?)
         }
@@ -9816,6 +9952,58 @@ impl LiveExecBackend {
             .insert_cpu_resident(desc, vec![0u8; byte_len])?;
         self.sync_tensor_store_stats();
         Ok(handle)
+    }
+
+    /// Evict just enough pinned weight slabs to free at least `target_bytes` (prioritizing
+    /// auxiliary non-`"model"` slots like VAEs first so hot DiT blocks stay resident on 24 GiB GPUs).
+    pub fn evict_pinned_to_free_bytes(&mut self, target_bytes: u64) -> u64 {
+        if target_bytes == 0 {
+            return 0;
+        }
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            if let Ok(cuda) = self.engine.cuda_inner() {
+                let _ = cuda.bind_thread_context();
+            }
+            let _ = self.engine.sync_compute();
+            let _ = self.engine.sync_copy();
+            if let Some(state) = self.cuda_state.as_mut() {
+                let (removed_vec, freed) = state.pinned.evict_to_free_bytes(target_bytes);
+                if !removed_vec.is_empty() {
+                    let removed: BTreeSet<WeightKey> = removed_vec.into_iter().collect();
+                    let retired = state.captured_plans.retire_referencing_keys(&removed);
+                    if !retired.is_empty() {
+                        self.engine.destroy_graph_slots(&retired);
+                    }
+                    retire_graphs(&self.engine, state, false);
+                    self.stats.pinned_weights_evicted_total = self
+                        .stats
+                        .pinned_weights_evicted_total
+                        .saturating_add(removed.len() as u64);
+                    self.stats.pinned_bytes_evicted_total = self
+                        .stats
+                        .pinned_bytes_evicted_total
+                        .saturating_add(freed);
+                    self.stats.resident_pinned_bytes = state.pinned.total_bytes();
+                    self.stats.captured_graph_count = state.captured_plans.len() as u64;
+                }
+                return freed;
+            }
+            return 0;
+        }
+        let (removed, freed) = self.cpu_pinned.evict_to_free_bytes(target_bytes);
+        if !removed.is_empty() {
+            self.stats.pinned_weights_evicted_total = self
+                .stats
+                .pinned_weights_evicted_total
+                .saturating_add(removed.len() as u64);
+            self.stats.pinned_bytes_evicted_total = self
+                .stats
+                .pinned_bytes_evicted_total
+                .saturating_add(freed);
+            self.stats.resident_pinned_bytes = self.cpu_pinned.total_bytes();
+        }
+        freed
     }
 
     /// Retire idle scratch/staging buffers up to `target` without evicting pinned weights.
