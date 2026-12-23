@@ -9,8 +9,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use super::{
-    check_format, invalid, Body, ClassRef, Component, ConfigValue, Dtype, Encoding, Header,
-    Location, Metadata, ObjectRef, Part, Pipeline, Result, Tensor, Value, CONFIG_FILE, HEADER_FORMAT,
+    check_format, invalid, Body, ClassRef, Component, ComponentV2, ConfigValue, Dtype, Encoding,
+    Error, GroupKind, GroupMeta, Header, HeaderVersion, Location, Metadata, ObjectRef, Part,
+    Pipeline, Result, Tensor, Value, CONFIG_FILE, HEADER_FORMAT, HEADER_FORMAT_V2,
 };
 
 /// The deepest nesting a value may use.
@@ -175,11 +176,12 @@ fn from_half(h: u16) -> f64 {
 }
 
 pub(crate) fn write(h: &Header) -> Result<Vec<u8>> {
+    let is_v2 = h.is_v2();
     let encodings = h.encodings();
     let index = |e: &Encoding| encodings.iter().position(|x| *x == e).unwrap() as u64 + 1;
     let mut w = Writer(Vec::with_capacity(256 * 1024));
     w.array(6);
-    w.text(HEADER_FORMAT);
+    w.text(h.format_tag());
     w.array(h.chunks.len());
     h.chunks.iter().for_each(|c| w.object(c));
     w.array(encodings.len());
@@ -198,13 +200,23 @@ pub(crate) fn write(h: &Header) -> Result<Vec<u8>> {
     }
     w.array(h.components().len());
     for (ci, c) in h.components().iter().enumerate() {
-        w.array(5 + c.config_file.is_some() as usize);
+        if is_v2 {
+            w.array(8);
+        } else {
+            w.array(5 + c.config_file.is_some() as usize);
+        }
         w.text(&c.name);
         w.class(&c.class);
         w.map(&c.config, Writer::config)?;
         w.array(c.tensors.len());
         for (ti, t) in c.tensors.iter().enumerate() {
             let group_id = h.tensor_group_id_at(ci, ti);
+            if is_v2 && group_id.is_none() {
+                return invalid(format!(
+                    "{}/{}: cozytensors/2 tensor missing required group_id",
+                    c.name, t.key
+                ));
+            }
             w.array(5 + usize::from(group_id.is_some()));
             w.text(&t.key);
             w.text(t.dtype.name());
@@ -231,7 +243,40 @@ pub(crate) fn write(h: &Header) -> Result<Vec<u8>> {
             }
         }
         w.map(&c.assets, |w, r| { w.object(r); Ok(()) })?;
-        if let Some(file) = &c.config_file {
+        if is_v2 {
+            w.text(c.config_name());
+            let arch = h.component_arch_at(ci).ok_or_else(|| {
+                Error::Invalid(format!("component {:?}: cozytensors/2 missing arch", c.name))
+            })?;
+            w.text(arch);
+            let groups = h.component_groups_at(ci).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "component {:?}: cozytensors/2 missing groups",
+                    c.name
+                ))
+            })?;
+            w.array(groups.len());
+            for (&gid, meta) in groups {
+                w.array(3);
+                w.uint(u64::from(gid));
+                match meta.kind {
+                    GroupKind::PinnedShared => {
+                        w.array(1);
+                        w.text("pinned_shared");
+                    }
+                    GroupKind::StreamedBlock { index } => {
+                        w.array(2);
+                        w.text("streamed_block");
+                        w.uint(u64::from(index));
+                    }
+                    GroupKind::StageOnly => {
+                        w.array(1);
+                        w.text("stage_only");
+                    }
+                }
+                w.uint(meta.aligned_bytes);
+            }
+        } else if let Some(file) = &c.config_file {
             w.text(file);
         }
     }
@@ -534,7 +579,17 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Header> {
 fn parse(bytes: &[u8]) -> Result<Header> {
     let mut r = Reader { b: bytes, at: 0 };
     let fields = r.list("the header")?;
-    check_format(r.text("format")?, HEADER_FORMAT)?;
+    let format_str = r.text("format")?;
+    let version = if check_format(format_str, HEADER_FORMAT).is_ok() {
+        HeaderVersion::V1
+    } else if check_format(format_str, HEADER_FORMAT_V2).is_ok() {
+        HeaderVersion::V2
+    } else {
+        return Err(Error::Format {
+            found: format_str.into(),
+            expected: HEADER_FORMAT,
+        });
+    };
     let Some(more) = fields.checked_sub(6) else {
         return invalid(format!("the header: {fields} fields, not at least 6"));
     };
@@ -569,6 +624,84 @@ fn parse(bytes: &[u8]) -> Result<Header> {
     };
     let mut cited = 0;
     let n = r.list("components")?;
+    if version == HeaderVersion::V2 {
+        let mut components_v2 = Vec::with_capacity(room(n));
+        for _ in 0..n {
+            let fields = r.record(8, "a v2 component")?;
+            let name = r.text("a component name")?.to_owned();
+            let class = r.class("a component class")?;
+            let config = r.map(2, Reader::config)?.into_iter().collect();
+            let tn = r.list("tensors")?;
+            let mut tensors = Vec::with_capacity(room(tn));
+            let mut comp_groups = Vec::with_capacity(room(tn));
+            for _ in 0..tn {
+                let (t, group_id) = tensor(&mut r, &encodings, &mut cited)?;
+                let Some(gid) = group_id else {
+                    return invalid(format!(
+                        "{name}/{}: cozytensors/2 tensor missing required group_id",
+                        t.key
+                    ));
+                };
+                comp_groups.push(gid);
+                tensors.push(t);
+            }
+            let assets = r.map(2, |r, _| r.object("an asset"))?;
+            let cf = r.text("a config file")?;
+            let config_file = (cf != CONFIG_FILE).then(|| cf.to_owned());
+            let arch = r.text("a component arch")?.to_owned();
+            let gn = r.list("component groups")?;
+            let mut groups = BTreeMap::new();
+            let mut prev_gid: Option<u32> = None;
+            for _ in 0..gn {
+                let gmore = r.record(3, "a group_meta")?;
+                let raw_gid = r.uint("a group_id")?;
+                let gid = u32::try_from(raw_gid).map_err(|_| {
+                    Error::Invalid(format!(
+                        "component {name:?}: group_id {raw_gid} exceeds u32::MAX"
+                    ))
+                })?;
+                if let Some(prev) = prev_gid {
+                    if gid <= prev {
+                        return invalid(format!(
+                            "component {name:?}: groups must be strictly ascending by group_id (got {gid} after {prev})"
+                        ));
+                    }
+                }
+                prev_gid = Some(gid);
+                let kind = parse_group_kind(&mut r, &name, gid)?;
+                let aligned_bytes = r.uint("group aligned_bytes")?;
+                r.skip(gmore, 3)?;
+                groups.insert(gid, GroupMeta { kind, aligned_bytes });
+            }
+            r.skip(fields, 2)?;
+            components_v2.push(ComponentV2 {
+                component: Component {
+                    name,
+                    class,
+                    config,
+                    tensors,
+                    assets,
+                    config_file,
+                },
+                arch,
+                groups,
+                tensor_groups: comp_groups,
+            });
+        }
+        if cited != encodings.len() {
+            return invalid(format!(
+                "{cited} of {} encodings are cited",
+                encodings.len()
+            ));
+        }
+        let metadata: Metadata = r.map(0, Reader::value)?;
+        r.skip(more, 1)?;
+        if r.at != bytes.len() {
+            return invalid(format!("{} bytes after the header", bytes.len() - r.at));
+        }
+        return Header::new_v2(chunks, pipeline, components_v2, metadata);
+    }
+
     let mut components = Vec::with_capacity(room(n));
     let mut tensor_groups = std::collections::HashMap::new();
     for ci in 0..n {
@@ -619,6 +752,42 @@ fn parse(bytes: &[u8]) -> Result<Header> {
     let mut header = Header::new(chunks, pipeline, components, metadata)?;
     header.set_tensor_groups_raw(tensor_groups);
     Ok(header)
+}
+
+fn parse_group_kind(r: &mut Reader, comp: &str, gid: u32) -> Result<GroupKind> {
+    let klen = r.list("a group kind")?;
+    if klen == 0 {
+        return invalid(format!("component {comp:?}: group {gid}: empty group kind"));
+    }
+    let tag = r.text("a group kind tag")?;
+    match tag {
+        "pinned_shared" => {
+            r.skip(klen - 1, 4)?;
+            Ok(GroupKind::PinnedShared)
+        }
+        "streamed_block" => {
+            if klen < 2 {
+                return invalid(format!(
+                    "component {comp:?}: group {gid}: streamed_block requires block index"
+                ));
+            }
+            let raw_idx = r.uint("a streamed_block index")?;
+            let index = u32::try_from(raw_idx).map_err(|_| {
+                Error::Invalid(format!(
+                    "component {comp:?}: group {gid}: streamed_block index {raw_idx} exceeds u32::MAX"
+                ))
+            })?;
+            r.skip(klen - 2, 4)?;
+            Ok(GroupKind::StreamedBlock { index })
+        }
+        "stage_only" => {
+            r.skip(klen - 1, 4)?;
+            Ok(GroupKind::StageOnly)
+        }
+        other => invalid(format!(
+            "component {comp:?}: group {gid}: unknown group kind {other:?}"
+        )),
+    }
 }
 
 /// One tensor plus its optional pack-time logical `group_id`.
@@ -809,5 +978,218 @@ mod tests {
         assert_eq!(groups[0].group_id, 7);
         assert_eq!(groups[0].chunks, vec![0, 1]);
         assert_eq!(groups[0].total_bytes, 72 << 20);
+    }
+
+    #[test]
+    fn v2_header_roundtrips_deterministically_with_open_arches_and_256b_slabs() {
+        use crate::format::{GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, HEADER_FORMAT_V2, SLAB_ALIGN};
+
+        // Chunk 0 (group 0, PinnedShared): two BF16 tensors packed at 0 and 256 (aligned_bytes = 512)
+        // Chunk 1 (group 1, StreamedBlock{0}): fp8.rowwise weight (4096 B @ 0) + F32 scale (256 B @ 4096) => 4352 B
+        // Chunk 2 (group StageOnly): plain F32 bias (128 B @ 0), padded to 256 B
+        let chunks = vec![
+            ObjectRef { sha256: "1".repeat(64), length: 512 },
+            ObjectRef { sha256: "2".repeat(64), length: 4352 },
+            ObjectRef { sha256: "3".repeat(64), length: 256 },
+        ];
+        let mut dit_cfg = crate::format::Config::new();
+        dit_cfg.insert("dim".into(), serde_json::json!(64));
+        dit_cfg.insert("num_layers".into(), serde_json::json!(1));
+
+        let dit = ComponentV2 {
+            component: Component {
+                name: "transformer".into(),
+                class: ClassRef::default(),
+                config: dit_cfg,
+                tensors: vec![
+                    Tensor {
+                        key: "proj_in.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![8, 8], // 128 bytes
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 128 }),
+                    },
+                    Tensor {
+                        key: "norm_out.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![64], // 128 bytes at 256B intra-slab offset!
+                        body: Body::Data(Location { chunk: 0, offset: SLAB_ALIGN, length: 128 }),
+                    },
+                    Tensor {
+                        key: "transformer_blocks.0.attn.to_q.weight".into(),
+                        dtype: Dtype::BF16,
+                        shape: vec![64, 64],
+                        body: Body::Encoded {
+                            encoding: Encoding::fp8_rowwise(),
+                            parts: vec![
+                                Part {
+                                    role: "weight".into(),
+                                    dtype: Dtype::F8_E4M3,
+                                    shape: vec![64, 64],
+                                    chunk: 1,
+                                    offset: 0,
+                                    length: 4096,
+                                },
+                                Part {
+                                    role: "scale".into(),
+                                    dtype: Dtype::F32,
+                                    shape: vec![64],
+                                    chunk: 1,
+                                    offset: 4096,
+                                    length: 256,
+                                },
+                            ],
+                        },
+                    },
+                    Tensor {
+                        key: "time_embedder.bias".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![32], // 128 bytes
+                        body: Body::Data(Location { chunk: 2, offset: 0, length: 128 }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            },
+            // Open third-party creator namespace accepted without central registry!
+            arch: "alice/my_dit/1".into(),
+            groups: BTreeMap::from([
+                (GROUP_PINNED_SHARED, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 512 }),
+                (1, GroupMeta { kind: GroupKind::StreamedBlock { index: 0 }, aligned_bytes: 4352 }),
+                (GROUP_STAGE_ONLY_BASE, GroupMeta { kind: GroupKind::StageOnly, aligned_bytes: 256 }),
+            ]),
+            tensor_groups: vec![GROUP_PINNED_SHARED, GROUP_PINNED_SHARED, 1, GROUP_STAGE_ONLY_BASE],
+        };
+
+        let tokenizer = ComponentV2 {
+            component: Component {
+                name: "tokenizer".into(),
+                class: ClassRef::default(),
+                config: crate::format::Config::new(),
+                tensors: Vec::new(),
+                assets: BTreeMap::from([(
+                    "tokenizer.json".into(),
+                    ObjectRef { sha256: "9".repeat(64), length: 42 },
+                )]),
+                config_file: Some("tokenizer_config.json".into()),
+            },
+            arch: "cozy.tokenizer/1".into(),
+            groups: BTreeMap::new(),
+            tensor_groups: Vec::new(),
+        };
+
+        let mut meta = Metadata::new();
+        meta.insert("provenance".into(), Value::Map(BTreeMap::from([
+            ("recipe".into(), Value::Str("migrate-v2".into())),
+        ])));
+
+        let header = Header::new_v2(chunks, None, vec![dit, tokenizer], meta).unwrap();
+        assert!(header.is_v2());
+        assert_eq!(header.version(), HeaderVersion::V2);
+        assert_eq!(header.format_tag(), HEADER_FORMAT_V2);
+        assert_eq!(header.component_arch("transformer"), Some("alice/my_dit/1"));
+        assert_eq!(header.component_arch("tokenizer"), Some("cozy.tokenizer/1"));
+        assert_eq!(header.tensor_group_id("transformer", "norm_out.weight"), Some(0));
+        assert_eq!(
+            header.tensor_group_id("transformer", "transformer_blocks.0.attn.to_q.weight"),
+            Some(1)
+        );
+        assert_eq!(
+            header.tensor_group_id("transformer", "time_embedder.bias"),
+            Some(GROUP_STAGE_ONLY_BASE)
+        );
+
+        let bytes_a = header.to_cbor().unwrap();
+        let parsed = Header::from_cbor(&bytes_a).unwrap();
+        assert_eq!(parsed, header);
+        let bytes_b = parsed.to_cbor().unwrap();
+        assert_eq!(bytes_a, bytes_b, "cozytensors/2 CBOR must be deterministic");
+    }
+
+    #[test]
+    fn v2_cbor_rejects_unsorted_groups_and_missing_tensor_group_id() {
+        use crate::format::{GROUP_PINNED_SHARED, HEADER_FORMAT_V2};
+
+        let chunk = ObjectRef { sha256: "a".repeat(64), length: 256 };
+        // Hand-craft v2 CBOR whose tensor omits field 6 (`group_id`): must be rejected.
+        let mut w = Writer(Vec::new());
+        w.array(6);
+        w.text(HEADER_FORMAT_V2);
+        w.array(1);
+        w.object(&chunk);
+        w.array(0); // encodings
+        w.array(0); // pipeline
+        w.array(1); // components
+        w.array(8);
+        w.text("net");
+        w.class(&ClassRef::default());
+        w.map(&BTreeMap::<String, ConfigValue>::new(), Writer::config).unwrap();
+        w.array(1); // tensors
+        w.array(5); // MISSING group_id!
+        w.text("w");
+        w.text("BF16");
+        w.shape(&[64]);
+        w.uint(0);
+        w.location(&Location { chunk: 0, offset: 0, length: 128 });
+        w.map(&BTreeMap::<String, ObjectRef>::new(), |w, r| { w.object(r); Ok(()) }).unwrap();
+        w.text(CONFIG_FILE);
+        w.text("org.example.custom/1");
+        w.array(1); // groups
+        w.array(3);
+        w.uint(u64::from(GROUP_PINNED_SHARED));
+        w.array(1);
+        w.text("pinned_shared");
+        w.uint(256);
+        w.map(&Metadata::new(), Writer::value).unwrap();
+        let err = read(&w.0).unwrap_err();
+        assert!(err.to_string().contains("group_id"), "got: {err}");
+
+        // Hand-craft v2 CBOR with unsorted groups `[1, 0]`: must be rejected for CBOR determinism.
+        let mut w2 = Writer(Vec::new());
+        w2.array(6);
+        w2.text(HEADER_FORMAT_V2);
+        w2.array(2);
+        w2.object(&chunk);
+        w2.object(&ObjectRef { sha256: "b".repeat(64), length: 256 });
+        w2.array(0);
+        w2.array(0);
+        w2.array(1);
+        w2.array(8);
+        w2.text("net");
+        w2.class(&ClassRef::default());
+        w2.map(&BTreeMap::<String, ConfigValue>::new(), Writer::config).unwrap();
+        w2.array(2);
+        w2.array(6);
+        w2.text("a");
+        w2.text("BF16");
+        w2.shape(&[64]);
+        w2.uint(0);
+        w2.location(&Location { chunk: 0, offset: 0, length: 128 });
+        w2.uint(0);
+        w2.array(6);
+        w2.text("b");
+        w2.text("BF16");
+        w2.shape(&[64]);
+        w2.uint(0);
+        w2.location(&Location { chunk: 1, offset: 0, length: 128 });
+        w2.uint(1);
+        w2.map(&BTreeMap::<String, ObjectRef>::new(), |w, r| { w.object(r); Ok(()) }).unwrap();
+        w2.text(CONFIG_FILE);
+        w2.text("cozy.birefnet/1");
+        w2.array(2);
+        // Unsorted: group 1 before group 0
+        w2.array(3);
+        w2.uint(1);
+        w2.array(2);
+        w2.text("streamed_block");
+        w2.uint(0);
+        w2.uint(256);
+        w2.array(3);
+        w2.uint(0);
+        w2.array(1);
+        w2.text("pinned_shared");
+        w2.uint(256);
+        w2.map(&Metadata::new(), Writer::value).unwrap();
+        let err = read(&w2.0).unwrap_err();
+        assert!(err.to_string().contains("strictly ascending"), "got: {err}");
     }
 }

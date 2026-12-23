@@ -26,9 +26,10 @@ pub use exec_layout::{
     GGML_MATRIX_ROW_PADDING,
 };
 pub use format::{
-    Body, ClassRef, Component, Config, ConfigValue, Dtype, Encoding, GlobalScale, GroupDescriptor,
-    Header, Location, Metadata, Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline,
-    Provenance, Release, ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor,
-    Tree, Value,
+    is_valid_arch, Body, ClassRef, Component, ComponentV2, Config, ConfigValue, Dtype, Encoding,
+    GlobalScale, GroupDescriptor, GroupKind, GroupMeta, Header, HeaderVersion, Location, Metadata,
+    Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline, Provenance, Release,
+    ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor, Tree, Value,
+    GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE, HEADER_FORMAT_V2, SLAB_ALIGN,
 };
 pub use store::{Checkpoint, ObjectFetcher, ReadOnlyStore, Selection};

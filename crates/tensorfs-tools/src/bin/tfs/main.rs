@@ -22,7 +22,7 @@ use tensorfs::store::{ReadOnlyStore, Store, StoreWriter};
 use tensorfs::{fetch, Checkpoint, Client, Config, Download, Open, Ref, Selection};
 use tensorfs_tools::{
     conform as tools_conform, convert_to_cozytensors, export, import, materialize_checkpoint,
-    Convert, Format,
+    migrate_v2, Convert, Format,
 };
 
 const VERBS: &[&str] = &[
@@ -35,6 +35,8 @@ const VERBS: &[&str] = &[
     "measure <ref> [--scheme <scheme>] [--component <c>]... [--include <glob>]... [--exclude <glob>]... [--max-buffer-mib <n>] [--max-relative-frobenius <f>]  discard encoded tensors",
     "verify <ref>",
     "repack <src-ref> <dst-ref> [--lane <lane>]  lossless CPU repack into block-scoped 64 MiB slabs",
+    "migrate-v2 --in <v1-store-or-checkpoint> [--out <v2-store>] [--verify-parity] [--dry-run] [--ref <ref>] [--arch <[comp=]ns/major>]... [--dequantize-legacy] [--lane <lane>]  stream v1 checkpoint(s) into canonical cozytensors/2",
+    "migrate-v2 inventory [--catalog-dir <dir> | --hub-index <path.json>] [--out <path.json>]  emit structured JSON migration inventory manifest",
     "table list <repo-dir|ref> [--lane <lane>]   list side-file precomputed tables in tables/index.json",
     "table verify <repo-dir|ref> [--lane <lane>] verify tables/index.json (cozy.tables/1), side-file SHA-256/tensors, and chunk isolation",
     "table inspect-savings <repo-dir|ref> --exclude <components> [--component <c>] [--lane <lane>]  report total vs selective download vs side-file bytes",
@@ -68,12 +70,16 @@ source's weights variant (fp16). The store is --store, else $TENSORFS_HOME, else
     text
 }
 
-const SWITCHES: &[&str] = &["help", "json", "safetensors", "decode", "gguf", "plain", "no-configs", "write"];
+const SWITCHES: &[&str] = &[
+    "help", "json", "safetensors", "decode", "gguf", "plain", "no-configs", "write",
+    "verify-parity", "dry-run", "dequantize-legacy",
+];
 const VALUED: &[&str] = &[
     "store", "endpoint", "name", "converter", "lane", "source-variant", "blocks", "scale",
     "token-env", "dir", "gpu", "scheme", "component", "include", "exclude", "upload", "dest",
     "max-buffer-mib", "max-relative-frobenius", "report", "resume", "id", "kind", "file", "meta",
     "replaces", "schedule-fingerprint", "table-path", "meta-path", "out", "meta-key", "meta-out",
+    "in", "ref", "arch", "catalog-dir", "hub-index",
 ];
 
 pub(crate) struct Args {
@@ -274,6 +280,8 @@ async fn run(args: &Args) -> Done {
             return conform(url, args.on("write"), args.get("token-env"), args.on("json")).await
         }
         ["table", "attach", repo_dir] => return table::attach_dir(args, repo_dir),
+        ["migrate-v2", "inventory"] => return run_migrate_v2_inventory(args),
+        ["migrate-v2"] => return run_migrate_v2(args),
         _ => {}
     }
     let config = config(args)?;
@@ -474,6 +482,9 @@ fn inspect(ck: &Checkpoint) -> Done {
         let mut encodings: Vec<(String, usize)> = Vec::new();
         for t in &c.tensors {
             let mut doc = json!({"key": t.key, "dtype": t.dtype.name(), "shape": t.shape});
+            if let Some(gid) = header.tensor_group_id(&c.name, &t.key) {
+                doc["group_id"] = gid.into();
+            }
             let shown = match &t.body {
                 Body::Data(at) => {
                     bytes += at.length;
@@ -491,15 +502,24 @@ fn inspect(ck: &Checkpoint) -> Done {
             }
             tensors.push(doc);
         }
-        human.push(format!("  {}: {} tensors, {bytes} bytes", c.name, c.tensors.len()));
+        let arch_suffix = header
+            .component_arch(&c.name)
+            .map(|a| format!(" [{a}]"))
+            .unwrap_or_default();
+        human.push(format!("  {}{arch_suffix}: {} tensors, {bytes} bytes", c.name, c.tensors.len()));
         human.extend(encodings.iter().map(|(e, n)| format!("    {n} × {e}")));
         let assets: Map<String, Json> = c.assets.iter().map(|(p, o)| (p.clone(), object(o))).collect();
-        components.push(json!({"name": c.name, "class": class(&c.class), "config": c.config, "assets": assets, "bytes": bytes, "tensors": tensors}));
+        let mut comp_doc = json!({"name": c.name, "class": class(&c.class), "config": c.config, "assets": assets, "bytes": bytes, "tensors": tensors});
+        if let Some(arch) = header.component_arch(&c.name) {
+            comp_doc["arch"] = arch.into();
+        }
+        components.push(comp_doc);
     }
     let chunk_bytes: u64 = header.chunks.iter().map(|c| c.length).sum();
-    human.push(format!("  {} chunks, {chunk_bytes} bytes", header.chunks.len()));
+    human.push(format!("  {} chunks, {chunk_bytes} bytes ({})", header.chunks.len(), header.format_tag()));
     let mut doc = identity(ck);
     doc.extend([
+        ("format".into(), header.format_tag().into()),
         ("pipeline".into(), json!(header.pipeline().map(|p| json!({"class": class(&p.class), "config": p.config})))),
         ("chunks".into(), header.chunks.len().into()),
         ("bytes".into(), chunk_bytes.into()),
@@ -507,6 +527,89 @@ fn inspect(ck: &Checkpoint) -> Done {
         ("components".into(), Json::Array(components)),
     ]);
     Ok(Some((Json::Object(doc), human.join("\n"))))
+}
+
+fn run_migrate_v2(args: &Args) -> Done {
+    let Some(in_raw) = args.get("in") else {
+        return fail(Kind::Invalid, "migrate-v2 requires --in <v1-store-or-checkpoint>");
+    };
+    let dry_run = args.on("dry-run");
+    let out_path = args.get("out").map(Path::new);
+    if !dry_run && out_path.is_none() {
+        return fail(
+            Kind::Invalid,
+            "migrate-v2 requires --out <v2-store> (or pass --dry-run)",
+        );
+    }
+    let mut arch_overrides = std::collections::BTreeMap::new();
+    for raw in args.all("arch") {
+        if let Some((comp, arch)) = raw.split_once('=') {
+            arch_overrides.insert(comp.to_owned(), arch.to_owned());
+        } else {
+            arch_overrides.insert("*".to_owned(), raw.to_owned());
+        }
+    }
+    let opts = migrate_v2::MigrateOptions {
+        verify_parity: args.on("verify-parity"),
+        dry_run,
+        arch_overrides,
+        dequantize_legacy: args.on("dequantize-legacy"),
+        lane: args.get("lane").map(str::to_owned),
+    };
+    let batch = migrate_v2::migrate_path(Path::new(in_raw), out_path, args.get("ref"), &opts)?;
+    let doc = serde_json::to_value(&batch)
+        .map_err(|e| Failure { kind: Kind::Invalid, detail: e.to_string() })?;
+    let mut lines = Vec::new();
+    for m in &batch.migrated {
+        let out_str = m
+            .output_header
+            .as_ref()
+            .map(|o| format!("sha256:{}", o.sha256))
+            .unwrap_or_else(|| "dry-run".to_owned());
+        let parity_str = m.parity.as_ref().map_or_else(String::new, |p| {
+            format!(
+                " [parity ok: {} exact, {} folded (max_abs={:.2e}), {} ggml tails]",
+                p.exact_zero_diff_tensors,
+                p.folded_tensors,
+                p.max_fold_abs_diff,
+                p.verified_ggml_tails
+            )
+        });
+        lines.push(format!(
+            "migrated sha256:{} -> {out_str} ({} component(s)){parity_str}",
+            m.source_header.sha256,
+            m.components.len()
+        ));
+    }
+    if !batch.skipped_already_v2.is_empty() {
+        lines.push(format!(
+            "skipped {} checkpoint(s) already at cozytensors/2",
+            batch.skipped_already_v2.len()
+        ));
+    }
+    Ok(Some((doc, lines.join("\n"))))
+}
+
+fn run_migrate_v2_inventory(args: &Args) -> Done {
+    let manifest = if let Some(hub_index) = args.get("hub-index") {
+        migrate_v2::generate_hub_index_inventory(Path::new(hub_index))?
+    } else {
+        migrate_v2::generate_catalog_inventory(args.get("catalog-dir").map(Path::new))?
+    };
+    let doc = migrate_v2::manifest_to_json(&manifest);
+    let pretty = serde_json::to_string_pretty(&doc)
+        .map_err(|e| Failure { kind: Kind::Invalid, detail: e.to_string() })?;
+    if let Some(out) = args.get("out") {
+        fs::write(out, pretty.as_bytes()).map_err(|e| Failure {
+            kind: Kind::Io,
+            detail: format!("write {out}: {e}"),
+        })?;
+        return Ok(Some((
+            doc,
+            format!("wrote {} inventory refs to {out}", manifest.total_refs),
+        )));
+    }
+    Ok(Some((doc, pretty)))
 }
 
 /// A class as the header writes it, `[library, version, name]`.

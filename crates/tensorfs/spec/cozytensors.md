@@ -1,4 +1,4 @@
-# cozytensors/1
+# cozytensors/1 & cozytensors/2
 
 Start with the [Rust and Python usage guide](../README.md). Readable documents are in [examples/](examples/); their
 schemas are in [schema/](schema/).
@@ -6,10 +6,11 @@ schemas are in [schema/](schema/).
 This is the authoritative specification of the stored format and its decode semantics. A reader can implement it
 without TensorFS, Cozy or Tensorhub. Library APIs, cache policy and GPU execution are outside the format contract.
 
-cozytensors/1 describes model weights as immutable, content-addressed objects. One **header** describes a model:
-its pipeline, components, plain or encoded tensors, and the chunks and assets those components use. A **tree** is a
-**commit**: one header, its repository files such as configs, a tokenizer, README and LICENSE, and one **lane**
-label. A **repo** document lists a model's **releases**, each naming one commit per lane, and its other commits.
+cozytensors (`cozytensors/1` and execution-ready `cozytensors/2`, §12) describes model weights as immutable,
+content-addressed objects. One **header** describes a model: its pipeline, components, plain or encoded tensors, and
+the chunks and assets those components use. A **tree** is a **commit**: one header, its repository files such as
+configs, a tokenizer, README and LICENSE, and one **lane** label. A **repo** document lists a model's **releases**,
+each naming one commit per lane, and its other commits.
 
 ```text
 repo -> release -> lane -> commit (tree) -> header -> tensor chunks and component assets
@@ -43,20 +44,22 @@ representations that produce the same logical tensor need not have the same id.
 
 ## 2. Documents
 
-Trees, headers and repos are documents. Each carries a `format` tag `<kind>/1`. A writer MUST write exactly that
-(`cozytensors/1`, never `cozytensors/1.0` or another minor): a document's id is its digest, so one document has one
-spelling. A reader also accepts `<kind>/1.<minor>`, the minor one or more decimal digits.
+Trees, headers and repos are documents. Each carries a `format` tag `<kind>/<major>`. A writer MUST write exactly
+that (`cozytensors/1` or `cozytensors/2`, `cozytensors.tree/1`, `cozytensors.model/1`, never `<kind>/<major>.0` or
+another minor): a document's id is its digest, so one document has one spelling. A reader also accepts
+`<kind>/<major>.<minor>`, the minor one or more decimal digits.
 
 | Document | `format` kind | Encoding (§9) | Usual name |
 |---|---|---|---|
-| tree | `cozytensors.tree` | JSON object | an object, a commit |
-| header | `cozytensors` | CBOR array | any tree file ending in `.cozytensors` |
-| model | `cozytensors.model` | JSON object | `refs/<org>/<name>.json` |
+| tree | `cozytensors.tree` (major `1`) | JSON object | an object, a commit |
+| header | `cozytensors` (major `1` or `2`, §12) | CBOR array | any tree file ending in `.cozytensors` |
+| model | `cozytensors.model` (major `1`) | JSON object | `refs/<org>/<name>.json` |
 
 The schemas describe structure; they do not replace the rules below for canonical encoding, duplicate keys,
 value domains, arithmetic bounds and reference closure.
 
-- A reader MUST refuse a document whose kind differs or whose major is not `1`.
+- A reader MUST refuse a document whose kind differs or whose major is unsupported (`1` for trees/models; `1` or `2`
+  for headers during the v1→v2 migration window, §12).
 - A reader MUST ignore what a later writer adds (§8): unknown fields of a JSON document, at every level, and
   trailing elements of the header's records (§4), whatever they hold: the rules below bind what it reads.
 - Values are booleans, integers in [−2^63, 2^64), strings, lists and maps with string keys. There are no null values
@@ -862,6 +865,120 @@ This proves closure of declared model data, not an arbitrary model's loading con
 packages must retain and require the construction config, tokenizer assets and adapter parameters their model
 needs. Ancillary documentation and previews remain outside that closure; executable implementation remains in
 the installed package and Runtime.
+
+## 12. `cozytensors/2` Execution-Ready Canonical Checkpoints
+
+`cozytensors/2` upgrades the header contract from a raw upstream mirror into an execution-ready canonical artifact
+while keeping the immutable transport and storage layers **100% intact**:
+
+- Content-addressed blobs at `blobs/<sha256[0:2]>/<sha256[2:4]>/<sha256>` (§1), `<= 64 MiB` physical chunks,
+  `cozytensors.tree/1` (§3), `cozytensors.model/1` (§7), deterministic RFC 8949 core CBOR (§9), and portable complete
+  files (§11) are unchanged.
+- Only the header format tag (`"cozytensors/2"`), component/tensor metadata records, and execution-layout invariants
+  change.
+
+### 12.1 Wire Structure (Deterministic CBOR)
+
+A `cozytensors/2` header uses the exact RFC 8949 core deterministic CBOR rules of §9 (definite lengths, shortest
+heads, text-keyed maps sorted by encoded key bytes, no tags, floats/null only inside `config`):
+
+```text
+header_v2    = ["cozytensors/2", chunks: [* object], encodings: [* encoding], pipeline, components: [* component_v2], metadata]
+component_v2 = [name, class, config, tensors: [* tensor_v2], assets: {* path => object}, config_file, arch, groups: [* group_meta]]
+tensor_v2    = [key, dtype, shape, 0, location, group_id]                ; plain
+             / [key, dtype, shape, encoding_index, [+ part], group_id]   ; encoded, index >= 1
+group_meta   = [group_id: uint, kind: group_kind, aligned_bytes: uint]
+group_kind   = ["pinned_shared"]
+             / ["streamed_block", index: uint]
+             / ["stage_only"]
+```
+
+- `config_file` is always written positionally (`"config.json"` for the default) because `arch` and `groups` follow it.
+- `class` is preserved purely as informative upstream provenance (`["", "", ""]` when none); runtime execution never
+  switches on `class`.
+- `groups` MUST be sorted in strictly ascending `group_id` order with no duplicate `group_id` entries so CBOR bytes
+  are uniquely determined. A reader MUST refuse unsorted or duplicate `groups` entries.
+
+### 12.2 Open Namespaced Component Identity (`arch`) & Complete Typed `config`
+
+- Every component in a `cozytensors/2` header MUST carry a non-empty, open, namespaced architecture tag `arch`:
+  `<namespace>/<major>` where `<major>` is a positive base-10 integer without leading zeros (`1`, `2`, ...) and
+  `<namespace>` consists of at least two lowercase `[a-z0-9_-]` segments separated by `.` or `/` (starting with
+  `[a-z0-9]`, total length `<= 128` bytes).
+- **`arch` is intentionally OPEN (never a closed central registry or enum):**
+  - Built-in Cozy architectures use the `cozy.` namespace: e.g. `cozy.qwen_image_2.dit/1`,
+    `cozy.flux_3_klein.dit/1`, `cozy.minimax_h3.dit/1`, `cozy.minimax_h3_image.dit/1`, `cozy.p_h3_image.dit/1`,
+    `cozy.p_h3_image.text_connector/1`, `cozy.minimax_h3.video_vae/1`, `cozy.minimax_h3.audio_vae/1`,
+    `cozy.autoencoder_kl.vae/1`, `cozy.birefnet/1`, `cozy.qwen3.lm/1`, `cozy.qwen3_vl.lm/1`, `cozy.qwen3_vl.vision/1`,
+    `cozy.qwen3_5.lm/1`, `cozy.qwen4.lm/1`, `cozy.lora/1`, `cozy.tokenizer/1`, `cozy.scheduler/1`, `cozy.processor/1`.
+  - Third-party packages (e.g. `.wasm` model packages) MAY define their own namespace (e.g. `alice/my_dit/1` or
+    `org.example.my_dit/1`) and their own typed `config` map; `cozytensors` and runtime loaders MUST accept any valid
+    namespaced `arch` string without requiring a central registration.
+- `component.config` MUST hold the **complete canonical typed config** expected by `arch`, deserializable directly via
+  `Component::config_as::<T>()` with zero missing required fields, zero tensor-shape sniffing, zero GGUF-KV synthesis,
+  and zero upstream alias probing.
+
+### 12.3 Canonical Cozy Tensor Namespace
+
+All ETL normalization happens strictly at offline import or migration time (`tfs migrate-v2`):
+
+- Strip wrapper prefixes (`model.`, `diffusion_model.`, `fl2va_turbo.`, `fl2va_regenerate.`, `.base_layer.`).
+- Strip all training-only / eval-unused tensors (`*.num_batches_tracked`, `*.relative_position_index`, BiRefNet
+  `decoder.conv_ms_spvn_*` and `decoder.gdt_convs_pred_*`, duplicate `vocoder.*`).
+- Use ONE canonical LLM/VLM tensor namespace (`token_embd.*`, `blk.{i}.*`, `output_norm.*`, `output.*`,
+  `v.patch_embd.*`, `v.position_embd.*`, `v.blk.{i}.*`, `v.post_ln.*`, `mm.fc1.*`, `mm.fc2.*`, `v.deepstack.{k}.*`,
+  `mtp.*`), eliminating runtime HF↔GGUF key translation and multi-spelling probes.
+- Normalize LoRA/DoRA tensors to canonical `<module>.lora_A.weight`, `<module>.lora_B.weight`, optional
+  `<module>.alpha`, and `<module>.lora_magnitude_vector` (`[out]`).
+
+### 12.4 Execution-Ready Weights
+
+A `cozytensors/2` checkpoint MUST require zero load-time math, casting, or layout transcoding:
+
+1. **Canonical `ExecLayout` ONLY:** Every tensor MUST pass canonical execution-layout validation (`Plain` with a known
+   dtype, `int8.convrot`, `fp8.tensorwise`, `fp8.rowwise`, `nvfp4` with `block_size=16, global_scale="multiply",
+   nibble_order="low_first", scale_layout="row_major"`, `svdq.nvfp4` with canonical NVFP4 params, `w4a8.convrot`, or
+   canonical `ggml.{q8_0,q5_0,q5_1,q4_k,q5_k,q6_k}`). Third-party wire carriers (`high_first`, `cublas_128x4`,
+   `divide`, `comfy.*`, `bnb.*`, `gptq.*`, `awq.*`, `ct.*`, `fp8.blockwise`, `mxfp8`, `mxfp4`) MUST be transcoded at
+   import/migration time and are strictly refused in `cozytensors/2` headers.
+2. **Pre-widened `F32` floating-point scales:** For `int8.convrot`, `fp8.rowwise`, `fp8.tensorwise`, and
+   `w4a8.convrot`, the `scale` part MUST have dtype `F32` (never `BF16` or `F16`). Microscaling block scales
+   (`nvfp4` / `svdq.nvfp4` `scale`) remain `F8_E4M3` with `F32` `scale_2`.
+3. **Pre-folded `weight_norm` & runtime constants:** `weight_g`/`weight_v` pairs are folded into `weight` (`F32`,
+   dim-0 L2 normalization), `audio_vae` QKV biases are pre-concatenated into `pre_block.attn.qkv.bias`, and GDN
+   `ssm_a` decay constants are pre-converted to `ssm_a_log = ln(-ssm_a)` (`F32`).
+4. **Kernel-exact dtypes & shapes:** 1D block norm/bias dtypes are aligned to the kernel's expected dtype; 2D
+   depthwise `conv1d` weights `[C, K]` are reshaped to 3D `[C, 1, K]`.
+5. **Pre-zeroed 512-element GGML row tails:** For every `ggml.*` tensor whose row width `ne0` is not divisible by 512,
+   its chunk(s) MUST reserve at least `row_tail_bytes(ne0)` zero-filled (`0x00`) bytes immediately following its
+   `blocks` payload before any subsequent part or the end of the group slab.
+
+### 12.5 Mandatory Pack-Time `group_id`, `GroupMeta`, and 256B / 4 KiB Slab Packing
+
+- Every tensor in a `cozytensors/2` header MUST carry an explicit `group_id: u32` matching an entry in its
+  component's `groups` table:
+  - `0` (`PinnedShared`): always-resident shared weights (embeddings, input/output projections, global norms).
+  - `1..0x7fff_ffff` (`StreamedBlock { index }`, where `group_id == index + 1`): numbered execution blocks `0..N`.
+  - `0x8000_0000..=0xffff_ffff` (`StageOnly`): selectively-skippable or stage-only groups (AdaLN projections,
+    `lm_head`, vision tower, MTP draft head, VAE encoder/decoder isolation, audio sub-heads, token refiner).
+- Every declared entry in `groups` MUST be referenced by at least one tensor in its component (components with zero
+  tensors have an empty `groups` list).
+- **4 KiB group/chunk boundaries:** Two distinct `(component, group_id)` groups MUST NOT share a chunk. Every group's
+  first non-zero-length part MUST start at a 4 KiB (`4096`-byte) boundary (offset `0` of its first chunk), and its
+  owned chunks MUST form one contiguous index range `c_start..=c_end` in `chunks`.
+- **256B intra-slab alignment:** Every non-zero-length tensor or part location MUST start at a multiple of `256` bytes
+  (`SLAB_ALIGN`) inside its chunk, laid out monotonically without overlap in group order.
+- **`aligned_bytes`:** For every group, `aligned_bytes` MUST be a multiple of `256` and MUST equal the sum of byte
+  lengths of all chunks owned by that group (including 256B intra-slab zero padding, any pre-zeroed 512-element GGML
+  row tails, and trailing zero padding to a 256B boundary). Groups exceeding `64 MiB` spill contiguously onto offset
+  `0` of consecutive `<= 64 MiB` chunks.
+- Consequently, streaming one logical block performs **one coalesced contiguous read → one pinned slab → one async H2D
+  DMA**, with zero runtime zero-padding allocations.
+
+### 12.6 Unified Metadata Provenance
+
+`cozytensors/2` unifies write/quantize/migrate provenance under `metadata["provenance"]` (§4). Legacy
+`metadata["native_quantization"]` MUST NOT appear in a `cozytensors/2` header and is strictly refused by v2 readers.
 
 ## Appendix A. Fixed tables
 

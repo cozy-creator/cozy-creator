@@ -200,3 +200,124 @@ fn override_takes_precedence_over_target_and_copied_source_groups() {
     assert_eq!(ck.read("net", "blocks.0.x").unwrap(), [2; 4]);
     assert_eq!(ck.read("net", "blocks.0.y").unwrap(), [1; 4]);
 }
+
+#[test]
+fn writer_v2_packs_contiguous_256b_group_slabs_and_ggml_zeroed_tails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_hold, store) = open(dir.path());
+    let mut writer = Writer::open(&store, None, None).unwrap();
+    writer.set_format_version(format::HeaderVersion::V2);
+    let mut cfg = Config::new();
+    cfg.insert("hidden_size".into(), serde_json::json!(256));
+    let mut comp = writer
+        .component("lm", ClassRef::default(), cfg, None)
+        .unwrap();
+    comp.set_arch("cozy.qwen4.lm/1").unwrap();
+
+    // Shared tensor at beginning of construction order (group 0, PinnedShared): 128 B
+    let emb = vec![0x11u8; 128];
+    comp.put(
+        "token_embd.weight",
+        &Dtype::BF16,
+        &[64],
+        Data::Plain(Source::Read(&mut &emb[..])),
+    )
+    .unwrap();
+
+    // Block 0 GGML Q8_0 tensor with ne0 = 256 (not multiple of 512 -> 272-byte zeroed row tail!)
+    // Shape [2, 256] => blocks shape [2, 8, 34] = 544 bytes payload + 272 bytes zero tail = 816 -> padded to 1024 B!
+    let blocks = vec![0x22u8; 544];
+    comp.put(
+        "blk.0.attn_q.weight",
+        &Dtype::BF16,
+        &[2, 256],
+        Data::Encoded {
+            encoding: Encoding::ggml(crate::GgmlQuant::Q8_0),
+            parts: vec![PartData {
+                role: "blocks".into(),
+                dtype: Dtype::U8,
+                shape: vec![2, 8, 34],
+                data: Source::Read(&mut &blocks[..]),
+            }],
+        },
+    )
+    .unwrap();
+
+    // Shared tensor at END of construction order (also group 0, PinnedShared): MUST pack contiguously
+    // with token_embd.weight in the SAME chunk at 256B intra-slab offset!
+    let norm = vec![0x33u8; 128];
+    comp.put(
+        "output_norm.weight",
+        &Dtype::BF16,
+        &[64],
+        Data::Plain(Source::Read(&mut &norm[..])),
+    )
+    .unwrap();
+
+    // Stage-only lm_head (group_id >= 0x8000_0000)
+    let head = vec![0x44u8; 128];
+    comp.put(
+        "output.weight",
+        &Dtype::BF16,
+        &[64],
+        Data::Plain(Source::Read(&mut &head[..])),
+    )
+    .unwrap();
+
+    let id = writer.commit().unwrap();
+    let ck = store.checkpoint(&id).unwrap();
+    let h = ck.header();
+    assert!(h.is_v2());
+    assert_eq!(h.format_tag(), format::HEADER_FORMAT_V2);
+    assert_eq!(h.component_arch("lm"), Some("cozy.qwen4.lm/1"));
+
+    // Group 0 (PinnedShared): token_embd @ (0, 0, 128) + output_norm @ (0, 256, 128) => aligned_bytes = 512
+    let emb_loc = ck.tensor("lm", "token_embd.weight").unwrap().locations()[0].1;
+    let norm_loc = ck.tensor("lm", "output_norm.weight").unwrap().locations()[0].1;
+    assert_eq!(emb_loc.chunk, 0);
+    assert_eq!(emb_loc.offset, 0);
+    assert_eq!(norm_loc.chunk, 0);
+    assert_eq!(norm_loc.offset, format::SLAB_ALIGN);
+
+    // Group 1 (StreamedBlock { index: 0 }): GGML Q8_0 @ (1, 0, 544) with 272B zeroed tail inside chunk 1 (1024 B)
+    let q_tensor = ck.tensor("lm", "blk.0.attn_q.weight").unwrap();
+    let q_loc = q_tensor.locations()[0].1;
+    assert_eq!(q_loc.chunk, 1);
+    assert_eq!(q_loc.offset, 0);
+    assert_eq!(q_loc.length, 544);
+    let chunk1_bytes = store.read(&h.chunks[1]).unwrap();
+    assert_eq!(chunk1_bytes.len(), 1024);
+    let placement = crate::ExecLayout::ggml_placement(q_tensor).unwrap();
+    cozytensors::validate_ggml_row_tail_zeroed(&placement, &chunk1_bytes).unwrap();
+
+    // Group StageOnly (lm_head) lives in chunk 2
+    let head_loc = ck.tensor("lm", "output.weight").unwrap().locations()[0].1;
+    assert_eq!(head_loc.chunk, 2);
+    assert_eq!(head_loc.offset, 0);
+
+    let groups = h.component_groups("lm").unwrap();
+    assert_eq!(
+        groups.get(&0),
+        Some(&format::GroupMeta {
+            kind: format::GroupKind::PinnedShared,
+            aligned_bytes: 512
+        })
+    );
+    assert_eq!(
+        groups.get(&1),
+        Some(&format::GroupMeta {
+            kind: format::GroupKind::StreamedBlock { index: 0 },
+            aligned_bytes: 1024
+        })
+    );
+    assert_eq!(
+        groups.get(&layout::GROUP_STAGE_LM_HEAD),
+        Some(&format::GroupMeta {
+            kind: format::GroupKind::StageOnly,
+            aligned_bytes: 256
+        })
+    );
+    assert_eq!(ck.read("lm", "token_embd.weight").unwrap(), emb);
+    assert_eq!(ck.read("lm", "output_norm.weight").unwrap(), norm);
+    assert_eq!(ck.read("lm", "output.weight").unwrap(), head);
+}
