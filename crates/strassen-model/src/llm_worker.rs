@@ -76,7 +76,6 @@ pub struct LlmWorkerJob {
     pub staged_image_max_edge: Option<u32>,
     pub staged_videos: Vec<StagedVideoRegistration>,
     pub resolved_slot_configs: BTreeMap<String, Value>,
-    pub use_int8_attention: bool,
 }
 
 impl LlmWorkerJob {
@@ -91,7 +90,6 @@ impl LlmWorkerJob {
         authority_scope: Option<String>,
         cancel: Arc<AtomicBool>,
         loras: Arc<LoraSet>,
-        use_int8_attention: bool,
     ) -> Self {
         Self {
             request_id,
@@ -107,7 +105,6 @@ impl LlmWorkerJob {
             staged_image_max_edge: hints.staged_image_max_edge,
             staged_videos: hints.staged_videos.clone(),
             resolved_slot_configs: hints.resolved_slot_configs.clone(),
-            use_int8_attention,
         }
     }
 }
@@ -860,8 +857,7 @@ fn run_worker_loop(
 
         {
             let mut host = SessionRequestHost::new(session)
-                .with_default_slot(state.default_slot.clone())
-                .with_use_int8_attention(first_submit.0.use_int8_attention);
+                .with_default_slot(state.default_slot.clone());
             for (k, v) in &state.slot_configs {
                 host = host.with_slot_config_json(k, v.clone());
             }
@@ -1135,7 +1131,6 @@ mod tests {
             staged_image_max_edge: None,
             staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
-            use_int8_attention: false,
         };
 
         // Launch A (long, will be cancelled mid-flight) and B (survivor) simultaneously!

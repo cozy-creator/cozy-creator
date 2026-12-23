@@ -2157,7 +2157,7 @@ impl HostAuthorSession {
         entrypoint: &str,
         expected_schema_hash: Option<u64>,
         hints: &EntrypointPrepareHints,
-        use_int8_attention: bool,
+        dense_attention: strassen::prelude::DenseAttention,
     ) -> Result<(serde_json::Value, u64)> {
         let empty = BTreeMap::new();
         self.run_entrypoint_with_resources(
@@ -2167,7 +2167,7 @@ impl HostAuthorSession {
             entrypoint,
             expected_schema_hash,
             hints,
-            use_int8_attention,
+            dense_attention,
             &empty,
         )
     }
@@ -2183,7 +2183,7 @@ impl HostAuthorSession {
         entrypoint: &str,
         expected_schema_hash: Option<u64>,
         hints: &EntrypointPrepareHints,
-        use_int8_attention: bool,
+        dense_attention: strassen::prelude::DenseAttention,
         extra_resources: &BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     ) -> Result<(serde_json::Value, u64)> {
         let _artifact_cleanup = ArtifactCleanupGuard::arm(Arc::clone(&self.artifacts));
@@ -2256,7 +2256,7 @@ impl HostAuthorSession {
         let (raw_output, req_meta, peak_vram_bytes) = self.run_request_configured(
             ctx,
             hints.steps_hint.max(1),
-            use_int8_attention,
+            dense_attention,
             &hints.resolved_slot_configs,
             extra_resources,
             &(
@@ -2448,8 +2448,15 @@ impl HostAuthorSession {
     {
         let empty_cfg = BTreeMap::new();
         let empty_res = BTreeMap::new();
-        let (val, _, _) =
-            self.run_request_configured(ctx, steps_hint, false, &empty_cfg, &empty_res, env, f)?;
+        let (val, _, _) = self.run_request_configured(
+            ctx,
+            steps_hint,
+            Default::default(),
+            &empty_cfg,
+            &empty_res,
+            env,
+            f,
+        )?;
         Ok(val)
     }
 
@@ -2458,7 +2465,7 @@ impl HostAuthorSession {
         &mut self,
         ctx: &mut RunCtx<'_>,
         steps_hint: usize,
-        use_int8_attention: bool,
+        dense_attention: strassen::prelude::DenseAttention,
         extra_slot_configs: &BTreeMap<String, serde_json::Value>,
         extra_resources: &BTreeMap<String, Arc<dyn Any + Send + Sync>>,
         env: &'env E,
@@ -2577,8 +2584,8 @@ impl HostAuthorSession {
             let mut host = SessionRequestHost::new(&mut sess_guard)
                 .with_default_slot(default_slot)
                 .with_artifact_store(artifacts)
+                .with_dense_attention(dense_attention)
                 .with_authority_scope(authority_scope)
-                .with_use_int8_attention(use_int8_attention)
                 .with_inference_profile(profile)
                 .with_attention_backend(attention_backend)
                 .with_text_delta_cb(move |delta: &TextDelta| {

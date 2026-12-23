@@ -11,7 +11,6 @@
 
 use strassen::author::{WeightMeta, WeightResolver, derive_manifest_from_graphs};
 use strassen::exec::WeightEncoding;
-use strassen::exec::graph::OperandQuantMask;
 use strassen::kernels::QuantLane;
 use strassen::prelude::*;
 use strassen::weights::WeightManifest;
@@ -268,8 +267,7 @@ pub fn forward_step<'g>(
     prefix_kv: &[Value<'g>],
     cfg: &QwenImage2Config,
     pdd_step: Option<usize>,
-    use_int8_attn: bool,
-    exact_attn_layers: &[usize],
+    attention: &DenseAttention,
 ) -> AuthorResult<Value<'g>> {
     if prefix_kv.len() != cfg.num_layers * 2 {
         return Err(AuthorError::InvalidShape {
@@ -281,10 +279,8 @@ pub fn forward_step<'g>(
             ),
         });
     }
-    let (d, heads, hd, out_c, eps) = (
+    let (d, out_c, eps) = (
         cfg.hidden_dim() as usize,
-        cfg.num_attention_heads as usize,
-        cfg.attention_head_dim as usize,
         cfg.packed_out_channels() as usize,
         cfg.eps,
     );
@@ -301,19 +297,7 @@ pub fn forward_step<'g>(
         let (k_prefix, v_prefix) = (prefix_kv[2 * idx], prefix_kv[2 * idx + 1]);
         h = ops.block(idx, "transformer_blocks", |blk| {
             let (q, k, v) = block_qkv_rope(blk, h, mods, cos_target, sin_target, target_len, cfg)?;
-            let mut attn_spec = Attn::new(heads, heads, hd);
-            let attn = if use_int8_attn && !exact_attn_layers.contains(&idx) {
-                attn_spec.approx = Approx::MayApproximate {
-                    protect_layers: false,
-                    protect_steps: false,
-                };
-                blk.with_precision(
-                    PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8),
-                )
-                .attention(q, &[(k_prefix, v_prefix), (k, v)], &attn_spec)?
-            } else {
-                blk.attention(q, &[(k_prefix, v_prefix), (k, v)], &attn_spec)?
-            };
+            let attn = attention.apply(blk, idx, q, &[(k_prefix, v_prefix), (k, v)])?;
             block_out_and_mlp(blk, h, attn, mods, target_len, cfg)
         })?;
     }
@@ -403,7 +387,7 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
     let s_pairs: Vec<(&str, TensorDesc)> =
         s_names.iter().map(String::as_str).zip(s_descs).collect();
     let step_g = Ops::record(&s_pairs, &probe, |ops, i| {
-        forward_step(ops, i[0], i[1], i[2], i[3], &i[4..], cfg, None, false, &[])
+        forward_step(ops, i[0], i[1], i[2], i[3], &i[4..], cfg, None, &DenseAttention::default())
     })?;
 
     derive_manifest_from_graphs(&[&prefix_g, &step_g], Some(WeightSlot::DEFAULT), |k| {

@@ -277,7 +277,7 @@ fn resize_to_canvas_author(rgb: &[u8], sw: u32, sh: u32, ew: u32, eh: u32) -> Re
 async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedLayout) -> Result<Image> {
     let cfg: Flux3KleinConfig = req.config(DIT_SLOT)?;
     let vae_cfg: AutoencoderKlConfig = req.config(VAE_SLOT)?;
-    let use_int8_attn = req.use_int8_attention();
+    let attention = req.dense_attention();
     let patch_px = vae_cfg.patch_px();
     let (rows, cols) = (layout.height / patch_px, layout.width / patch_px);
     let img_tokens = (rows as usize) * (cols as usize);
@@ -425,7 +425,7 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
             let t_sin = st.tensor("t_sin")?;
             let t_tgt = st.tensor("t_target_sin")?;
             flux3_klein_forward_preprojected(
-                ops, &cfg, ops.cast(x_f32, DType::Bf16)?, ti, t_sin, tz, cp, sp, Some(t_tgt), rl, use_int8_attn,
+                ops, &cfg, ops.cast(x_f32, DType::Bf16)?, ti, t_sin, tz, cp, sp, Some(t_tgt), rl, &attention,
             )
         })
         .await?
@@ -442,7 +442,7 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
                     None => None,
                 };
                 flux3_klein_conditions_forward(
-                    ops, &cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, use_int8_attn,
+                    ops, &cfg, tz, pe, ops.slice(cp, 0, img_tokens, pos_seq)?, ops.slice(sp, 0, img_tokens, pos_seq)?, ref_in, &attention,
                 )
             })
             .await?;
@@ -454,7 +454,7 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
                 .reusable()
                 .compute_many(&(&t_zero, neg_emb, cn, sn), |ops, (tz, ne, cn_v, sn_v)| {
                     flux3_klein_conditions_forward(
-                        ops, &cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, use_int8_attn,
+                        ops, &cfg, tz, ne, ops.slice(cn_v, 0, img_tokens, *neg_seq)?, ops.slice(sn_v, 0, img_tokens, *neg_seq)?, None, &attention,
                     )
                 })
                 .await?;
@@ -462,13 +462,13 @@ async fn run_klein_entrypoint<'r>(req: &mut Request<'r>, layout: &KleinResolvedL
             let guided = Guided::new(pos_branch, neg_branch, Guidance::Cfg { scale: layout.guidance_scale });
             req.sample(init_f32, &sampler, &guided, |ops, x_f32, st, br| {
                 let t_sin = st.tensor("t_sin")?;
-                flux3_klein_cached_step_pair(ops, &cfg, ops.cast(x_f32, DType::Bf16)?, t_sin, br, use_int8_attn)
+                flux3_klein_cached_step_pair(ops, &cfg, ops.cast(x_f32, DType::Bf16)?, t_sin, br, &attention)
             })
             .await?
         } else {
             req.sample(init_f32, &sampler, &pos_branch, |ops, x_f32, st, (ph, pm, cp, sp, rc)| {
                 let t_sin = st.tensor("t_sin")?;
-                flux3_klein_cached_step_forward(ops, &cfg, ops.cast(x_f32, DType::Bf16)?, t_sin, ph, pm, cp, sp, rc, None, use_int8_attn)
+                flux3_klein_cached_step_forward(ops, &cfg, ops.cast(x_f32, DType::Bf16)?, t_sin, ph, pm, cp, sp, rc, None, &attention)
             })
             .await?
         }

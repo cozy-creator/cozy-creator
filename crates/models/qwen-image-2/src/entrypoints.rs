@@ -76,7 +76,6 @@ const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
-const QWEN2_INT8_ATTN_MIN_TOKENS: usize = 2048;
 
 // ============================================================================
 // Public Domain Helpers
@@ -759,8 +758,7 @@ async fn run_qwen2_entrypoint<'r>(
     //    - Turbo (4-step PDD): `pdd_steps == Some(4)` -> binds per-step `pdd:pdd_head.{step}`!
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
-    let use_int8_attn = req.use_int8_attention() && joint.target_len >= QWEN2_INT8_ATTN_MIN_TOKENS;
-    let exact_attn_layers: &[usize] = if use_int8_attn { &[0] } else { &[] };
+    let attention = req.dense_attention();
     let pdd_steps = pdd_plan.as_ref().map(|p| p.steps);
     let cond = (&cos_target, &sin_target, &prefix_kv);
     let final_latent = req
@@ -776,8 +774,7 @@ async fn run_qwen2_entrypoint<'r>(
                 &pkv,
                 &cfg,
                 pdd_step,
-                use_int8_attn,
-                exact_attn_layers,
+                &attention,
             )
         })
         .await?;
@@ -1902,7 +1899,7 @@ mod tests {
                 "generate_turbo",
                 Some(GENERATE_TURBO.schema_hash()),
                 &hints,
-                false,
+                Default::default(),
             )
             .unwrap_err();
         assert!(

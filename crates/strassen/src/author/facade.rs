@@ -45,7 +45,7 @@ use crate::author::net::{
     AuthorError, AuthorResult, Index, MemoryWeightResolver, Value, WeightResolver, WeightSlot,
 };
 use crate::author::noise::{NoiseSpec, generate_noise_bytes};
-use crate::author::ops::{Ops, Seq, SeqLayout};
+use crate::author::ops::{DenseAttention, Ops, Seq, SeqLayout};
 use crate::author::pending::{Pending, block_on};
 use crate::author::pipeline::ComputeHost;
 use crate::author::registry::{DispatchToken, OperationDescriptor};
@@ -1596,8 +1596,8 @@ pub trait RequestHost {
         Ok(())
     }
 
-    fn use_int8_attention(&self) -> bool {
-        false
+    fn dense_attention(&self) -> DenseAttention {
+        DenseAttention::default()
     }
 
     fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
@@ -2012,10 +2012,10 @@ impl<'r> Request<'r> {
         release_ephemeral_raw(&self.host, ephemeral);
     }
 
-    /// Whether the host-validated request selected INT8 attention (`S4` / `cr-434`).
+    /// Request-scoped dense attention for the recorded network.
     #[inline]
-    pub fn use_int8_attention(&self) -> bool {
-        self.host.borrow().use_int8_attention()
+    pub fn dense_attention(&self) -> DenseAttention {
+        self.host.borrow().dense_attention()
     }
 
     /// Attach structured JSON output metadata to the active request receipt.
@@ -4854,7 +4854,7 @@ pub struct SessionRequestHost<'a> {
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
     tap_sink: Option<TapSink>,
     tap_f32_cb: Option<TapF32Fn<'a>>,
-    use_int8_attention: bool,
+    dense_attention: DenseAttention,
     inference_profile: crate::adapter::InferenceProfile,
     attention_backend: Option<crate::adapter::AttentionBackend>,
     work_dir: Option<PathBuf>,
@@ -4920,7 +4920,7 @@ impl<'a> SessionRequestHost<'a> {
             logit_filter: None,
             tap_sink: None,
             tap_f32_cb: None,
-            use_int8_attention: false,
+            dense_attention: DenseAttention::default(),
             inference_profile: crate::adapter::InferenceProfile::Quality,
             attention_backend: None,
             work_dir: None,
@@ -5133,9 +5133,9 @@ impl<'a> SessionRequestHost<'a> {
         self
     }
 
-    /// Configure whether INT8 attention is active for this request (`S4`).
-    pub fn with_use_int8_attention(mut self, enabled: bool) -> Self {
-        self.use_int8_attention = enabled;
+    /// Install the validated dense attention selection for this request.
+    pub fn with_dense_attention(mut self, selection: DenseAttention) -> Self {
+        self.dense_attention = selection;
         self
     }
 
@@ -6980,8 +6980,8 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    fn use_int8_attention(&self) -> bool {
-        self.use_int8_attention
+    fn dense_attention(&self) -> DenseAttention {
+        self.dense_attention.clone()
     }
 
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {

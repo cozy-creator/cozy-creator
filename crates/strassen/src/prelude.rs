@@ -224,8 +224,8 @@ pub use crate::author::needs::{
 pub use crate::author::net::{AuthorError, AuthorResult, BiasMode, Index, Value, WeightSlot};
 pub use crate::author::noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
 pub use crate::author::ops::{
-    Approx, Attn, Bias, Buckets, Causal, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq, SeqLayout,
-    SeqSegSpec, TimeEmbed, TimeEmbedOrder,
+    Approx, Attn, Bias, Buckets, Causal, DenseAttention, Mod, Norm, NormWeight, Ops, Rows, SegKind, Seq,
+    SeqLayout, SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use crate::author::pending::{Pending, PendingFuture};
 pub use crate::author::registry::{
