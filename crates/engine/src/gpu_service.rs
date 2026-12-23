@@ -7948,8 +7948,63 @@ fn check_insufficient_gpus(
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
+    use std::io::Write as _;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    const MOCK_RUNTIME_ENTRYPOINT_TEST: &str =
+        "gpu_service::test_helpers::mock_cozy_runtime_entrypoint";
+    const MOCK_RUNTIME_CONFIG_ARG: &str = "--cozy-mock-runtime-config";
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct MockRuntimeConfig {
+        multi_lane: u32,
+        parallel_capabilities: Vec<executor_api::ParallelCapability>,
+        argv_log: Option<PathBuf>,
+        require_worker_incarnation: bool,
+        emit_stderr_marker: bool,
+    }
+
+    fn absolutize(path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        }
+    }
+
+    fn shell_single_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+
+    fn write_mock_cozy_runtime_launcher(
+        dir: &Path,
+        name: &str,
+        config: &MockRuntimeConfig,
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let config_path = dir.join(format!(".{name}.mock-runtime.json"));
+        let config_bytes = serde_json::to_vec(config).expect("serialize mock cozy-runtime config");
+        fs::write(&config_path, &config_bytes).expect("write mock cozy-runtime config");
+        let config_path_abs =
+            fs::canonicalize(&config_path).unwrap_or_else(|_| absolutize(&config_path));
+        let config_digest = tensorfs::sha256::hex_digest(&config_bytes);
+        let exe = std::env::current_exe().expect("current_exe for mock cozy-runtime");
+        let exe = fs::canonicalize(&exe).unwrap_or(exe);
+        let script = format!(
+            "#!/bin/sh\n# config: {config_digest}\nexec {} --exact --nocapture --test-threads=1 -- {MOCK_RUNTIME_ENTRYPOINT_TEST} {MOCK_RUNTIME_CONFIG_ARG} {} \"$@\"\n",
+            shell_single_quote(&exe.to_string_lossy()),
+            shell_single_quote(&config_path_abs.to_string_lossy()),
+        );
+        fs::write(&path, script).expect("write mock cozy-runtime launcher");
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).expect("chmod +x mock cozy-runtime launcher");
+        }
+        path
+    }
 
     pub(crate) fn write_mock_cozy_runtime(dir: &Path, name: &str, multi_lane: u32) -> PathBuf {
         write_mock_cozy_runtime_with_caps(dir, name, multi_lane, "[]")
@@ -7961,133 +8016,199 @@ pub(crate) mod test_helpers {
         multi_lane: u32,
         parallel_caps_json: &str,
     ) -> PathBuf {
-        let path = dir.join(name);
-        let script = format!(
-            r#"#!/usr/bin/python3
-import json, os, socket, struct, sys, threading
-
-SEALED_NAMES = [
-    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "TMPDIR", "CUDA_CACHE_PATH",
-    "NCCL_GRAPH_REGISTER", "NCCL_LOCAL_REGISTER", "NCCL_RUNTIME_CONNECT",
-    "NCCL_NVLS_ENABLE",
-]
-MULTI_LANE = {multi_lane}
-PARALLEL_CAPS = {parallel_caps_json}
-
-def recv_exact(sock, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
-
-def read_frame(sock):
-    hdr = recv_exact(sock, 4)
-    if hdr is None:
-        return None
-    (length,) = struct.unpack(">I", hdr)
-    body = recv_exact(sock, length)
-    if body is None:
-        return None
-    return json.loads(body.decode("utf-8"))
-
-def write_frame(sock, obj):
-    raw = json.dumps(obj).encode("utf-8")
-    sock.sendall(struct.pack(">I", len(raw)) + raw)
-
-def serve_conn(sock):
-    try:
-        while True:
-            cmd = read_frame(sock)
-            if cmd is None:
-                break
-            name = cmd.get("cmd", "")
-            if name == "hello":
-                sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
-                reply = {{
-                    "reply": "hello",
-                    "ok": True,
-                    "pid": os.getpid(),
-                    "ppid": os.getppid(),
-                    "pgid": os.getpgrp(),
-                    "runtime_version": "cozy-runtime/0.29.0-test",
-                    "tensorfs_version": "0.28.0",
-                    "sealed": sealed,
-                    "previews": 1,
-                    "releases": 1,
-                    "prewarms": 1,
-                }}
-                if MULTI_LANE > 0:
-                    reply["option_b_worker"] = MULTI_LANE
-                if PARALLEL_CAPS:
-                    reply["parallel_capabilities"] = PARALLEL_CAPS
-                write_frame(sock, reply)
-            elif name == "open_lane":
-                if MULTI_LANE == 0:
-                    write_frame(sock, {{
-                        "reply": "open_lane", "ok": False,
-                        "code": "unsupported", "detail": "legacy single-lane binary",
-                    }})
-                    continue
-                target = cmd.get("socket", "")
-                try:
-                    lane_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    lane_sock.connect(target)
-                except Exception as err:
-                    write_frame(sock, {{
-                        "reply": "open_lane", "ok": False,
-                        "code": "connect_failed", "detail": str(err),
-                    }})
-                    continue
-                t = threading.Thread(target=serve_conn, args=(lane_sock,), daemon=True)
-                t.start()
-                write_frame(sock, {{"reply": "open_lane", "ok": True, "quiescent": True}})
-            elif name == "start":
-                write_frame(sock, {{"reply": "start", "ok": True, "quiescent": True}})
-            elif name == "load":
-                write_frame(sock, {{"reply": "load", "ok": True, "quiescent": True, "resident_models": []}})
-            elif name == "map":
-                write_frame(sock, {{"reply": "map", "ok": True, "quiescent": True, "resident_models": []}})
-            elif name in ("cancel", "release", "preview", "prewarm"):
-                pass
-            else:
-                write_frame(sock, {{"reply": name, "ok": False, "code": "unsupported", "detail": name}})
-    except Exception:
-        pass
-    finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
-
-def main():
-    sys.stderr.write("mock-node-daemon-stderr-marker\n")
-    sys.stderr.flush()
-    endpoint = None
-    args = sys.argv[1:]
-    for i, a in enumerate(args):
-        if a in ("--connect", "--socket") and i + 1 < len(args):
-            endpoint = args[i + 1]
-    if not endpoint:
-        sys.exit(2)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(endpoint)
-    serve_conn(s)
-
-if __name__ == "__main__":
-    main()
-"#
-        );
-        fs::write(&path, script).expect("write mock cozy-runtime");
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod +x");
-        path
+        let parallel_capabilities: Vec<executor_api::ParallelCapability> =
+            serde_json::from_str(parallel_caps_json).expect("parse mock parallel_capabilities");
+        write_mock_cozy_runtime_launcher(
+            dir,
+            name,
+            &MockRuntimeConfig {
+                multi_lane,
+                parallel_capabilities,
+                argv_log: None,
+                require_worker_incarnation: false,
+                emit_stderr_marker: true,
+            },
+        )
     }
 
+    pub(super) fn write_mock_cozy_runtime_recording_argv(
+        dir: &Path,
+        name: &str,
+        argv_log_path: &Path,
+    ) -> PathBuf {
+        write_mock_cozy_runtime_launcher(
+            dir,
+            name,
+            &MockRuntimeConfig {
+                multi_lane: 1,
+                parallel_capabilities: Vec::new(),
+                argv_log: Some(absolutize(argv_log_path)),
+                require_worker_incarnation: true,
+                emit_stderr_marker: false,
+            },
+        )
+    }
+
+    fn serve_mock_runtime_conn(
+        stream: &mut platform::ipc::LocalStream,
+        config: &MockRuntimeConfig,
+        worker_incarnation: u64,
+    ) {
+        use executor_api::{Frame, Hello, SEALED_ENV_NAMES, read_frame, write_frame};
+
+        while let Ok(Some(raw)) = read_frame(&mut *stream) {
+            let Ok(cmd) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                break;
+            };
+            let name = cmd
+                .get("cmd")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let reply = match name {
+                "hello" => {
+                    let pid = std::process::id();
+                    #[cfg(unix)]
+                    let ppid = std::os::unix::process::parent_id();
+                    #[cfg(not(unix))]
+                    let ppid = platform::process::parent_of(pid).unwrap_or(0);
+                    #[cfg(unix)]
+                    let pgid =
+                        u32::try_from(rustix::process::getpgrp().as_raw_pid()).unwrap_or(pid);
+                    #[cfg(not(unix))]
+                    let pgid = pid;
+                    let sealed: BTreeMap<String, String> = SEALED_ENV_NAMES
+                        .iter()
+                        .map(|&key| (key.to_owned(), std::env::var(key).unwrap_or_default()))
+                        .collect();
+                    Some(Frame {
+                        reply: "hello".into(),
+                        ok: true,
+                        hello: Hello {
+                            pid,
+                            ppid,
+                            pgid,
+                            runtime_version: "cozy-runtime/0.29.0-test".into(),
+                            tensorfs_version: "0.28.0".into(),
+                            sealed,
+                            previews: 1,
+                            releases: 1,
+                            prewarms: 1,
+                            option_b_worker: config.multi_lane,
+                            parallel_capabilities: config.parallel_capabilities.clone(),
+                            worker_incarnation,
+                            ..Hello::default()
+                        },
+                        ..Frame::default()
+                    })
+                }
+                "start" => Some(Frame {
+                    reply: "start".into(),
+                    ok: true,
+                    quiescent: true,
+                    ..Frame::default()
+                }),
+                "load" | "map" => Some(Frame {
+                    reply: name.to_owned(),
+                    ok: true,
+                    quiescent: true,
+                    resident_models: Some(Vec::new()),
+                    ..Frame::default()
+                }),
+                "cancel" | "release" | "preview" | "prewarm" => None,
+                other => Some(Frame {
+                    reply: other.to_owned(),
+                    ok: false,
+                    code: "unsupported".into(),
+                    detail: other.to_owned(),
+                    ..Frame::default()
+                }),
+            };
+            if let Some(frame) = reply {
+                if write_frame(&mut *stream, &frame).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn run_mock_cozy_runtime(config_path: &Path, forwarded_args: &[String]) -> Result<(), String> {
+        let config_bytes = fs::read(config_path).map_err(|err| {
+            format!("mock cozy-runtime failed to read config {}: {err}", config_path.display())
+        })?;
+        let config: MockRuntimeConfig = serde_json::from_slice(&config_bytes).map_err(|err| {
+            format!("mock cozy-runtime failed to parse config {}: {err}", config_path.display())
+        })?;
+        if config.emit_stderr_marker {
+            let _ = writeln!(io::stderr(), "mock-node-daemon-stderr-marker");
+            let _ = io::stderr().flush();
+        }
+        if let Some(argv_log) = &config.argv_log {
+            let mut fh = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(argv_log)
+                .map_err(|err| {
+                    format!("mock cozy-runtime failed to open argv log {}: {err}", argv_log.display())
+                })?;
+            let line = serde_json::to_string(forwarded_args)
+                .map_err(|err| format!("mock cozy-runtime failed to serialize argv: {err}"))?;
+            writeln!(fh, "{line}").and_then(|()| fh.flush()).map_err(|err| {
+                format!("mock cozy-runtime failed to write argv log {}: {err}", argv_log.display())
+            })?;
+        }
+
+        let mut endpoint: Option<&str> = None;
+        let mut worker_inc: u64 = 0;
+        for (i, arg) in forwarded_args.iter().enumerate() {
+            if (arg == "--connect" || arg == "--socket") && i + 1 < forwarded_args.len() {
+                endpoint = Some(forwarded_args[i + 1].as_str());
+            } else if arg == "--worker-incarnation" && i + 1 < forwarded_args.len() {
+                worker_inc = forwarded_args[i + 1].parse::<u64>().map_err(|_| {
+                    format!("missing endpoint or invalid --worker-incarnation: {forwarded_args:?}")
+                })?;
+            }
+        }
+
+        let endpoint = endpoint.ok_or_else(|| {
+            format!("missing endpoint or invalid --worker-incarnation: {forwarded_args:?}")
+        })?;
+        if config.require_worker_incarnation && worker_inc < 1 {
+            return Err(format!(
+                "missing endpoint or invalid --worker-incarnation: {forwarded_args:?}"
+            ));
+        }
+
+        let mut stream = platform::ipc::LocalStream::connect(Path::new(endpoint))
+            .map_err(|err| format!("mock cozy-runtime connect({endpoint}) failed: {err}"))?;
+        serve_mock_runtime_conn(&mut stream, &config, worker_inc);
+        Ok(())
+    }
+
+    #[test]
+    fn mock_cozy_runtime_entrypoint() {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let Some(pos) = args
+            .iter()
+            .position(|a| a.as_os_str() == std::ffi::OsStr::new(MOCK_RUNTIME_CONFIG_ARG))
+        else {
+            return;
+        };
+        let Some(config_path) = args.get(pos + 1).map(PathBuf::from) else {
+            let _ = writeln!(io::stderr(), "missing config path after {MOCK_RUNTIME_CONFIG_ARG}");
+            std::process::exit(2);
+        };
+        let forwarded_args: Vec<String> = args[pos + 2..]
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        match run_mock_cozy_runtime(&config_path, &forwarded_args) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                std::process::exit(2);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8760,108 +8881,6 @@ mod option_b_pool_tests {
         assert_eq!(pool.widths_cached(upscale_entry, &held.record, 0), vec![1, 2]);
 
         pool.stop().expect("stop pool");
-    }
-
-    fn write_mock_cozy_runtime_recording_argv(
-        dir: &Path,
-        name: &str,
-        argv_log_path: &Path,
-    ) -> PathBuf {
-        let path = dir.join(name);
-        let script = format!(
-            r#"#!/usr/bin/python3
-import json, os, socket, struct, sys
-
-SEALED_NAMES = [
-    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "TMPDIR", "CUDA_CACHE_PATH",
-    "NCCL_GRAPH_REGISTER", "NCCL_LOCAL_REGISTER", "NCCL_RUNTIME_CONNECT",
-    "NCCL_NVLS_ENABLE",
-]
-ARGV_LOG = {argv_log:?}
-
-def recv_exact(sock, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            return None
-        buf.extend(chunk)
-    return bytes(buf)
-
-def read_frame(sock):
-    hdr = recv_exact(sock, 4)
-    if hdr is None:
-        return None
-    (length,) = struct.unpack(">I", hdr)
-    body = recv_exact(sock, length)
-    if body is None:
-        return None
-    return json.loads(body.decode("utf-8"))
-
-def write_frame(sock, obj):
-    raw = json.dumps(obj).encode("utf-8")
-    sock.sendall(struct.pack(">I", len(raw)) + raw)
-
-def main():
-    args = sys.argv[1:]
-    with open(ARGV_LOG, "a") as fh:
-        fh.write(json.dumps(args) + "\n")
-    endpoint = None
-    worker_inc = 0
-    for i, a in enumerate(args):
-        if a in ("--connect", "--socket") and i + 1 < len(args):
-            endpoint = args[i + 1]
-        elif a == "--worker-incarnation" and i + 1 < len(args):
-            worker_inc = int(args[i + 1])
-    if not endpoint or worker_inc < 1:
-        sys.stderr.write(f"missing endpoint or invalid --worker-incarnation: {{args}}\n")
-        sys.exit(2)
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(endpoint)
-    try:
-        while True:
-            cmd = read_frame(s)
-            if cmd is None:
-                break
-            name = cmd.get("cmd", "")
-            if name == "hello":
-                sealed = {{k: os.environ.get(k, "") for k in SEALED_NAMES}}
-                write_frame(s, {{
-                    "reply": "hello",
-                    "ok": True,
-                    "pid": os.getpid(),
-                    "ppid": os.getppid(),
-                    "pgid": os.getpgrp(),
-                    "runtime_version": "cozy-runtime/0.29.0-test",
-                    "tensorfs_version": "0.28.0",
-                    "sealed": sealed,
-                    "previews": 1,
-                    "releases": 1,
-                    "prewarms": 1,
-                    "option_b_worker": 1,
-                    "worker_incarnation": worker_inc,
-                }})
-            elif name in ("start", "load", "map"):
-                write_frame(s, {{"reply": name, "ok": True, "quiescent": True}})
-            else:
-                write_frame(s, {{"reply": name, "ok": False, "code": "unsupported", "detail": name}})
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass
-
-if __name__ == "__main__":
-    main()
-"#,
-            argv_log = argv_log_path.to_string_lossy(),
-        );
-        fs::write(&path, script).expect("write mock cozy-runtime recording argv");
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod +x");
-        path
     }
 
     #[test]
