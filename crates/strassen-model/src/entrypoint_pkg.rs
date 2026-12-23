@@ -8,13 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cozy_plugin_spec::{InputFieldSpec, ModelSpec, StagedInputs};
 use serde_json::Value;
 use strassen::DenoiseGeometry;
-use strassen::adapter::{InferenceProfile, ModelWorkload};
+use strassen::Engine;
+use strassen::adapter::{InferenceProfile, LoraSet, ModelWorkload};
+use strassen::author::CheckpointWeightStore;
 use strassen::author::registry::{OperationRegistration, OperationRegistry};
 
 use crate::ctx::RunArtifactMeta;
@@ -73,6 +77,19 @@ pub struct CompanionSlotSpec {
     pub include_in_warm_key: bool,
 }
 
+/// Host-side custom slot mount closure executed once per warm [`crate::HostAuthorSession`].
+pub type CustomSlotMountFn = Arc<
+    dyn Fn(
+            &Arc<Engine>,
+            &CheckpointWeightStore,
+            &WeightSlots,
+            &mut BTreeMap<String, Value>,
+            &mut BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+        ) -> Result<()>
+        + Send
+        + Sync,
+>;
+
 /// Declarative slot mount kind executed by the host inside [`crate::HostAuthorSession`].
 #[derive(Clone)]
 pub enum SlotMountKind {
@@ -109,6 +126,16 @@ pub enum SlotMountKind {
         max_layers: Option<usize>,
         fallback_template: Option<fn() -> TextEncodeRequest>,
     },
+    /// Model-specific declarative mount executed once when opening a warm session.
+    /// Mounts checkpoint weights into the single unified [`CheckpointWeightStore`], records
+    /// immutable slot configs for `req.config(slot)`, and optionally populates typed host
+    /// resources accessible via `req.host_resource::<T>(key)`.
+    Custom { mount: CustomSlotMountFn },
+    /// Mount a full generative native `strassen-llm` chat / VLM checkpoint (`Qwen3`, `Qwen3-VL`,
+    /// `Qwen3.5`) with LM head, vision tower, tokenizer, optional checkpoint `system_prompt.txt`,
+    /// and metadata config stored under `"llm_meta"`. Refuses unsupported architectures cleanly
+    /// with `ModelError::LlmUnavailable` and encode-only checkpoints with a clear validation error.
+    NativeLlm,
 }
 
 /// One declarative weight slot to mount onto a [`crate::HostAuthorSession`].
@@ -131,11 +158,43 @@ pub struct EntrypointMountPlan {
     pub default_slot: String,
     pub slots: Vec<EntrypointSlotMount>,
     pub extra_slot_configs: BTreeMap<String, Value>,
+    pub extra_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     pub declared_roles: Vec<String>,
     pub warm_key: Option<WarmSessionKeySpec>,
     /// Optional `(weight_slot, preferred_component)` checked for quant policy validation (`S4`).
     pub primary_quant_slot: Option<(String, Option<String>)>,
+    /// Optional `TextEncodeRequest` template applied to `RunCtx::text_encoder()` bridge calls
+    /// (for models using host-managed `NativeTeAdapter` with VRAM-hygienic eviction).
+    pub text_encode_template: Option<TextEncodeRequest>,
+    /// When `true`, host this package on a cooperative single-worker multi-request
+    /// [`crate::WorkerLlmHost`] sharing ONE pinned weight set, ONE shared VRAM budget, and ONE
+    /// project-scoped prefix cache across concurrent interleaved generations (no request-wide lock).
+    pub concurrent_llm_worker: bool,
 }
+
+/// Request-scoped custom adapter bundle resolved by [`EntrypointPackage::resolve_request_adapters`]
+/// (e.g. MiniMax-H3 PDD-8 Turbo, Plate, ORB360, or Regenerate-2K overlays + companion tables).
+pub struct ResolvedRequestAdapters {
+    /// Deterministic fingerprint of this adapter configuration (reused across warm requests so
+    /// identical PDD-8/Plate stacks skip re-parsing and re-baking!).
+    pub fingerprint: Vec<String>,
+    /// Combined [`LoraSet`] synced atomically onto the warm session's single weight store.
+    pub loras: Arc<LoraSet>,
+    /// Companion immutable resources (e.g. `PddOutputHeads`, `AdalnPrunedHostTables`, receipts)
+    /// exposed to the `#[entrypoint]` via `req.host_resource::<T>(key)`.
+    pub resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+}
+
+/// Optional per-request custom adapter resolver hook on [`EntrypointPackage`].
+///
+/// Receives `prev_fingerprint`: when the requested adapter stack matches `prev_fingerprint`,
+/// returns `Ok(None)` so warm sessions skip re-parsing safetensors and reuse already-baked GPU
+/// weights + cached resources with zero overhead!
+pub type ResolveRequestAdaptersFn = fn(
+    hints: &EntrypointPrepareHints,
+    weights: &WeightSlots,
+    prev_fingerprint: Option<&[String]>,
+) -> Result<Option<ResolvedRequestAdapters>>;
 
 /// Staged input media file to register into `ArtifactStore` before invoking `#[entrypoint]`.
 #[derive(Debug, Clone)]
@@ -145,10 +204,26 @@ pub struct StagedMediaRegistration {
     pub media_type: String,
 }
 
+/// Staged input video file + sampling parameters to decode with real source FPS and per-frame
+/// timestamps into `ArtifactStore` before invoking `#[entrypoint]`.
+#[derive(Debug, Clone)]
+pub struct StagedVideoRegistration {
+    pub artifact_id: String,
+    pub path: PathBuf,
+    pub fps: Option<f64>,
+    pub min_frames: Option<usize>,
+    pub max_frames: Option<usize>,
+    pub max_edge: Option<u32>,
+    pub video_end: Option<f64>,
+}
+
 /// Pure prepared hints returned by [`EntrypointPackage::prepare`] (both during `PrepareRequest`
 /// with `staged = None` and once staged files arrive on `Invoke` with `staged = Some(...)`).
 #[derive(Debug, Clone)]
 pub struct EntrypointPrepareHints {
+    /// Optional target package ID when one `EntrypointPackage` serves companion specs (e.g.
+    /// `_/qwen3.5` + `_/qwen3`). Defaults to `pkg.spec().id` when `None`.
+    pub target_package: Option<&'static str>,
     /// Canonical `#[entrypoint]` name to dispatch via [`OperationRegistry`].
     pub canonical_entrypoint: String,
     /// Normalized JSON wire payload ready to pass directly into [`OperationRegistry::dispatch`].
@@ -165,9 +240,14 @@ pub struct EntrypointPrepareHints {
     pub session_key_tags: BTreeMap<String, String>,
     pub steps_hint: usize,
     pub default_profile: InferenceProfile,
-    /// Staged input media files to bind into `ArtifactStore` for this invocation (cleaned up via
+    /// Staged input image files to bind into `ArtifactStore` for this invocation (cleaned up via
     /// RAII guard on completion/error/cancel).
     pub staged_media: Vec<StagedMediaRegistration>,
+    /// Optional Lanczos3 max-edge resize applied to `staged_media` images when staging (e.g. VLM `max_edge`).
+    pub staged_image_max_edge: Option<u32>,
+    /// Staged input video files to decode with exact `frame_times` into `ArtifactStore` (cleaned up
+    /// via RAII guard on completion/error/cancel).
+    pub staged_videos: Vec<StagedVideoRegistration>,
     /// Per-request immutable resolved configs injected into `req.config::<T>(key)` (e.g. Klein's
     /// resolved staged layout geometry used for BOTH admission and execution!).
     pub resolved_slot_configs: BTreeMap<String, Value>,
@@ -178,6 +258,7 @@ pub struct EntrypointPrepareHints {
 impl EntrypointPrepareHints {
     pub fn new(canonical_entrypoint: impl Into<String>, payload: Value) -> Self {
         Self {
+            target_package: None,
             canonical_entrypoint: canonical_entrypoint.into(),
             payload,
             features: BTreeMap::new(),
@@ -190,6 +271,8 @@ impl EntrypointPrepareHints {
             steps_hint: 1,
             default_profile: InferenceProfile::Quality,
             staged_media: Vec::new(),
+            staged_image_max_edge: None,
+            staged_videos: Vec::new(),
             resolved_slot_configs: BTreeMap::new(),
             output_meta: RunArtifactMeta::default(),
         }
@@ -215,6 +298,7 @@ pub struct EntrypointPackage {
     pub mount_plan: Option<fn(&WeightSlots, &EntrypointPrepareHints) -> Result<EntrypointMountPlan>>,
     pub validate_before_load: Option<fn(&EntrypointPrepareHints, &WeightSlots) -> Result<()>>,
     pub is_excluded_adapter_slot: Option<fn(&str) -> bool>,
+    pub resolve_request_adapters: Option<ResolveRequestAdaptersFn>,
 }
 
 impl EntrypointPackage {

@@ -31,7 +31,9 @@ cuda = [
     "strassen-llm/cuda",
     "strassen-model/cuda",
     "flux-3-klein/cuda",
+    "minimax-h3/cuda",
     "qwen-image-2/cuda",
+    "qwen-lm/cuda",
 ]
 # Real Apple Silicon Metal / MPS GPU execution.
 metal = [
@@ -39,6 +41,7 @@ metal = [
     "strassen/metal",
     "strassen-components/metal",
     "strassen-model/metal",
+    "qwen-lm/metal",
 ]
 
 [dependencies]
@@ -56,7 +59,9 @@ strassen-media.workspace = true
 strassen-model.workspace = true
 executor-api.workspace = true
 flux-3-klein = { path = "../models/flux-3-klein" }
+minimax-h3 = { path = "../models/minimax-h3" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
+qwen-lm = { path = "../models/qwen-lm" }
 serde.workspace = true
 serde_json.workspace = true
 tensorfs = { workspace = true, features = ["net"] }

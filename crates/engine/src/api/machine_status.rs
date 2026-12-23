@@ -320,6 +320,9 @@ fn accessible_unsaved_outputs(runs: &Runs, actor: VerifiedActor) -> u64 {
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
     let store = identity.store.clone();
+    let identity_limit = identity.gpus.iter()
+        .find_map(|g| crate::gpu_service::effective_memory_limit(identity.gpu_memory_limit, g.memory_bytes))
+        .unwrap_or(0);
     blocking(runs, move |runs| {
         let service = &runs.service;
         let machine = service.publisher().map(|publisher| publisher.machine().clone());
@@ -364,7 +367,11 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
                 }
             })
             .collect();
-        let mut times = service.engine.all_run_times(api::estimate::HISTORY).map_err(problem)?;
+        let memory_limit_bytes = service
+            .pool()
+            .map(|pool| pool.memory_limit_bytes())
+            .unwrap_or(identity_limit);
+        let mut times = service.engine.all_run_times(api::estimate::HISTORY, memory_limit_bytes).map_err(problem)?;
         // What each function's newest run here read, and of it what isn't here now (cl-967).
         for (function, read) in service.engine.function_reads().map_err(problem)? {
             let said = crate::access::said(&service.engine.store, &read, machine.as_ref());
@@ -584,7 +591,7 @@ fn picture(
                         cc => crate::precision::Gpus::of(&[cc]).name,
                     },
                     memory_class: g.memory_class.clone(),
-                    memory_limit_bytes: identity.gpu_memory_limit.filter(|&l| l < g.memory_bytes).unwrap_or(0),
+                    memory_limit_bytes: crate::gpu_service::effective_memory_limit(identity.gpu_memory_limit, g.memory_bytes).unwrap_or(0),
                     display: drives_display(&g.device_uuid),
                     memory: memory.remove(&g.device_uuid),
                     out_of_service: out.remove(&g.device_uuid).unwrap_or_default(),

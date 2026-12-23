@@ -21,6 +21,7 @@ pub mod diffusion;
 pub mod entrypoint_pkg;
 pub mod error;
 pub mod geometry;
+pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
 pub mod oracle;
@@ -66,9 +67,12 @@ pub use crate::diffusion::{
     validate_author_request_policy, validate_quant_policy,
 };
 pub use crate::entrypoint_pkg::{
-    CompanionSlotSpec, EntrypointMountPlan, EntrypointPackage, EntrypointPrepareHints,
-    EntrypointSlotMount, PrepareMeta, SlotMountKind, StagedMediaRegistration, WarmSessionKeySpec,
+    CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPackage,
+    EntrypointPrepareHints, EntrypointSlotMount, PrepareMeta, ResolveRequestAdaptersFn,
+    ResolvedRequestAdapters, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
+    WarmSessionKeySpec,
 };
+pub use crate::llm_worker::{LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost};
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
 pub use crate::media::{
@@ -231,6 +235,7 @@ mod tests {
             mount_plan: None,
             validate_before_load: None,
             is_excluded_adapter_slot: None,
+            resolve_request_adapters: None,
         };
         let registry = pkg.build_registry().unwrap();
         let gate = StepYieldGate::new_arc();

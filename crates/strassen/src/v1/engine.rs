@@ -1557,6 +1557,11 @@ pub(crate) struct CudaEngineInner {
     max_graph_slots: usize,
     cublas: CublasLt,
     ops: StrassenKernelOps,
+    /// True iff the loaded sidecar's `strassen_argmax_f32` passed live startup NaN/Inf/tie
+    /// self-probing across both single-block (`stage1`) and multi-block (`stage1 + stage2`)
+    /// reductions (`cr-445` Codex review item #2). Pre-fix ABI v4 sidecars automatically report
+    /// `false` so GPU argmax stays disabled and falls back to host-validated logits.
+    argmax_f32_nan_safe: bool,
     conv_vae_ops: Option<StrassenConvVaeOps>,
     varena_upload: Arc<VarenaUploadContext>,
     varena_owner: varena::OwnerHandle,
@@ -1995,6 +2000,9 @@ impl Engine {
             crate::v1::ctx::SCRATCH_VMM_GRANULARITY_BYTES,
         );
 
+        let argmax_f32_nan_safe =
+            probe_argmax_f32_nan_safe(&driver, device, compute_stream, &ops);
+
         let eng = Arc::new_cyclic(|weak_eng: &Weak<Self>| {
             let weak_for_hook = weak_eng.clone();
             let hook_name = format!("gpu{}:strassen_engine_ephemera", config.device);
@@ -2043,6 +2051,7 @@ impl Engine {
                     max_graph_slots: config.max_graph_slots,
                     cublas,
                     ops,
+                    argmax_f32_nan_safe,
                     conv_vae_ops,
                     varena_upload,
                     varena_owner,
@@ -2274,6 +2283,15 @@ impl Engine {
             return Some((pool.used_bytes() as u64, pool.budget_bytes() as u64));
         }
         None
+    }
+
+    /// Measured fixed CUDA runtime/cuBLAS workspace bytes owned by this engine (`0` on CPU).
+    pub fn cuda_workspace_overhead_bytes(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            return c.cublas_workspace.bytes() as u64;
+        }
+        0
     }
 
     /// Number of cached cuBLASLt matmul plans (`0` on CPU).
@@ -4767,6 +4785,19 @@ impl Engine {
         }
     }
 
+    /// True iff this engine is live CUDA and the loaded kernel sidecar's `strassen_argmax_f32`
+    /// passed startup NaN/Inf/tie verification across single- and multi-block reductions.
+    pub(crate) fn has_nan_safe_argmax_f32(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            matches!(&self.backend, EngineBackend::Cuda(c) if c.has_nan_safe_argmax_f32())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
     #[cfg(feature = "metal")]
     pub(crate) fn metal_inner(&self) -> Result<&MetalEngineInner> {
         match &self.backend {
@@ -4943,6 +4974,111 @@ impl MetalEngineInner {
 }
 
 #[cfg(feature = "cuda")]
+fn probe_argmax_f32_nan_safe(
+    driver: &Arc<CudaDriver>,
+    device: CuDevice,
+    stream: StreamHandle,
+    ops: &StrassenKernelOps,
+) -> bool {
+    if !ops.has_argmax_f32() {
+        return false;
+    }
+    const MULTI_N: usize = 4096;
+    const LOGITS_BYTES: usize = MULTI_N * 4;
+    const SCRATCH_PART: usize = 256;
+    const TOTAL_BYTES: usize = LOGITS_BYTES + SCRATCH_PART * 3;
+    let Ok(buf) = DeviceBuf::alloc_on_stream(Arc::clone(driver), device, TOTAL_BYTES, stream)
+    else {
+        return false;
+    };
+    let logits_ptr = buf.ptr();
+    let scratch_vals_ptr = logits_ptr + LOGITS_BYTES as u64;
+    let scratch_idxs_ptr = scratch_vals_ptr + SCRATCH_PART as u64;
+    let dst_off = LOGITS_BYTES + SCRATCH_PART * 2;
+    let dst_ptr = logits_ptr + dst_off as u64;
+
+    let run_case = |vals: &[f32]| -> Option<i32> {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.upload_at_sync(0, &raw, stream).ok()?;
+        let n = vals.len() as i32;
+        let max_blocks = vals.len().div_ceil(2048).clamp(1, 64) as i32;
+        ops.argmax_f32(
+            logits_ptr,
+            n,
+            dst_ptr,
+            Some(scratch_vals_ptr),
+            Some(scratch_idxs_ptr),
+            max_blocks,
+            stream,
+        )
+        .ok()?;
+        let mut out = [0u8; 4];
+        buf.download_at_sync(dst_off, &mut out, stream).ok()?;
+        Some(i32::from_le_bytes(out))
+    };
+
+    let mut multi_nan = vec![0.0_f32; MULTI_N];
+    multi_nan[10] = 5.0;
+    multi_nan[3000] = f32::NAN;
+
+    let mut multi_inf_tie = vec![-1.0_f32; MULTI_N];
+    multi_inf_tie[0] = f32::INFINITY;
+    multi_inf_tie[10] = 5.0;
+    multi_inf_tie[3000] = 5.0;
+    multi_inf_tie[4095] = f32::NEG_INFINITY;
+
+    let cases: [(&[f32], i32, &str); 7] = [
+        (&[1.0, f32::NAN, 2.0, 0.0], -2, "single_block_mixed_nan"),
+        (&[f32::NAN; 4], -2, "single_block_all_nan"),
+        (
+            &[
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ],
+            -1,
+            "single_block_all_inf",
+        ),
+        (
+            &[f32::INFINITY, 3.0, 3.0, f32::NEG_INFINITY],
+            1,
+            "single_block_inf_and_finite_tie",
+        ),
+        (
+            &[
+                f32::NEG_INFINITY,
+                -f32::MAX,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ],
+            1,
+            "single_block_neg_flt_max",
+        ),
+        (&multi_nan, -2, "multi_block_mixed_nan"),
+        (&multi_inf_tie, 10, "multi_block_inf_and_finite_tie"),
+    ];
+    for (vals, expected, label) in cases {
+        match run_case(vals) {
+            Some(got) if got == expected => {}
+            other => {
+                tracing::warn!(
+                    case = label,
+                    expected,
+                    got = ?other,
+                    "strassen_argmax_f32 failed NaN/Inf/tie self-probe; disabling GPU argmax fast path until kernel sidecar is rebuilt"
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(feature = "cuda")]
 impl CudaEngineInner {
     #[inline]
     pub(crate) fn device(&self) -> CuDevice {
@@ -4992,6 +5128,11 @@ impl CudaEngineInner {
     #[inline]
     pub(crate) fn ops(&self) -> &StrassenKernelOps {
         &self.ops
+    }
+
+    #[inline]
+    pub(crate) fn has_nan_safe_argmax_f32(&self) -> bool {
+        self.argmax_f32_nan_safe
     }
 
     #[inline]
@@ -7709,6 +7850,107 @@ impl ProcessGroup {
             let _ = (engine, root_payload);
             Err(Error::Unsupported(format!(
                 "ProcessGroup::broadcast_host_bytes with world_size={} requires --features cuda",
+                self.world_size
+            )))
+        }
+    }
+
+    /// Gather uneven (possibly zero-length) host byte shards from every rank onto `root` via
+    /// [`Self::gather_bytes_ragged`], returning `Ok(Some(concatenated))` on `root` and `Ok(None)`
+    /// on follower ranks. Zero-cost clone when `world_size == 1`.
+    pub fn gather_host_bytes_ragged(
+        &self,
+        engine: &Arc<Engine>,
+        local_bytes: &[u8],
+        rank_byte_counts: &[usize],
+        root: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        if rank_byte_counts.len() != self.world_size {
+            return Err(Error::Config(format!(
+                "gather_host_bytes_ragged rank_byte_counts len ({}) != world_size ({})",
+                rank_byte_counts.len(),
+                self.world_size
+            )));
+        }
+        if root >= self.world_size {
+            return Err(Error::Config(format!(
+                "gather_host_bytes_ragged root ({root}) >= world_size ({})",
+                self.world_size
+            )));
+        }
+        if rank_byte_counts[self.rank] != local_bytes.len() {
+            return Err(Error::Config(format!(
+                "gather_host_bytes_ragged rank {} local_bytes ({}) != rank_byte_counts[{}] ({})",
+                self.rank,
+                local_bytes.len(),
+                self.rank,
+                rank_byte_counts[self.rank]
+            )));
+        }
+        if self.world_size == 1 {
+            return Ok(Some(local_bytes.to_vec()));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let Ok(cuda) = engine.cuda_inner() else {
+                return Err(Error::Unsupported(
+                    "ProcessGroup::gather_host_bytes_ragged with world_size > 1 requires a CUDA Engine"
+                        .into(),
+                ));
+            };
+            let _ctx_guard = cuda.driver.push_context(cuda.context)?;
+            let _protect = cuda.varena_owner.protect_reclaim();
+            let total_bytes: usize = rank_byte_counts
+                .iter()
+                .try_fold(0usize, |acc, &b| acc.checked_add(b))
+                .ok_or_else(|| Error::Config("gather_host_bytes_ragged total byte overflow".into()))?;
+            if total_bytes == 0 {
+                return Ok((self.rank == root).then(Vec::new));
+            }
+            let send_buf = if !local_bytes.is_empty() {
+                let buf = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&cuda.driver),
+                    cuda.device,
+                    local_bytes.len().max(256),
+                    cuda.compute_stream,
+                )?;
+                buf.upload_sync(local_bytes, cuda.compute_stream)?;
+                Some(buf)
+            } else {
+                None
+            };
+            let recv_buf = if self.rank == root {
+                Some(DeviceBuf::alloc_on_stream(
+                    Arc::clone(&cuda.driver),
+                    cuda.device,
+                    total_bytes.max(256),
+                    cuda.compute_stream,
+                )?)
+            } else {
+                None
+            };
+            self.gather_bytes_ragged(
+                engine,
+                send_buf.as_ref().map(DeviceBuf::ptr),
+                local_bytes.len(),
+                rank_byte_counts,
+                recv_buf.as_ref().map(DeviceBuf::ptr),
+                root,
+            )?;
+            if let Some(ref recv) = recv_buf {
+                let mut out = vec![0u8; total_bytes];
+                recv.download_sync(&mut out, cuda.compute_stream)?;
+                Ok(Some(out))
+            } else {
+                cuda.driver.synchronize_stream(cuda.compute_stream)?;
+                Ok(None)
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = engine;
+            Err(Error::Unsupported(format!(
+                "ProcessGroup::gather_host_bytes_ragged with world_size={} requires --features cuda",
                 self.world_size
             )))
         }

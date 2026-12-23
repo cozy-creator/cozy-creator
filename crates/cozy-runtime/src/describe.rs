@@ -13,14 +13,30 @@ use crate::plugin_host::PluginRegistry;
 
 pub(crate) const FORMAT: &str = "cozy.describe/1";
 
-fn output_kind_matches(spec_output: OutputKind, desc_output: OperationOutputKind) -> bool {
+fn is_structured_text_output(desc: &OperationDescriptor) -> bool {
+    if desc.output_kind != OperationOutputKind::Structured {
+        return false;
+    }
+    let Some(fields) = desc.output_schema.get("fields").and_then(Value::as_array) else {
+        return false;
+    };
+    fields.len() == 1
+        && matches!(
+            fields[0].get("name").and_then(Value::as_str),
+            Some("text" | "texts")
+        )
+}
+
+fn output_kind_matches(spec_output: OutputKind, desc: &OperationDescriptor) -> bool {
     match spec_output {
-        OutputKind::Image => desc_output == OperationOutputKind::Image,
-        OutputKind::Video => desc_output == OperationOutputKind::Video,
-        OutputKind::Audio => desc_output == OperationOutputKind::Audio,
-        OutputKind::Text => desc_output == OperationOutputKind::Text,
+        OutputKind::Image => desc.output_kind == OperationOutputKind::Image,
+        OutputKind::Video => desc.output_kind == OperationOutputKind::Video,
+        OutputKind::Audio => desc.output_kind == OperationOutputKind::Audio,
+        OutputKind::Text => {
+            desc.output_kind == OperationOutputKind::Text || is_structured_text_output(desc)
+        }
         OutputKind::Multi => matches!(
-            desc_output,
+            desc.output_kind,
             OperationOutputKind::Json | OperationOutputKind::Structured
         ),
     }
@@ -75,7 +91,7 @@ pub(crate) fn verify_spec_matches_operations(
                 spec.id, ep.name, desc.schema_hash, reg_hash
             ));
         }
-        if !output_kind_matches(ep.output, desc.output_kind) {
+        if !output_kind_matches(ep.output, &desc) {
             return Err(format!(
                 "describe/dispatch mismatch for `{}.{}`: spec output kind {:?} != #[entrypoint] output kind {:?}",
                 spec.id, ep.name, ep.output, desc.output_kind
@@ -275,6 +291,35 @@ mod tests {
             assert_eq!(desc.schema_hash, reg.schema_hash());
             assert_eq!(desc.schema_hash, caller_hash);
             assert_eq!(hash, format!("{:016x}", caller_hash));
+        }
+
+        for (pkg_id, ops) in [
+            ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
+            ("_/qwen3.5", &["ask", "caption", "write"][..]),
+            ("_/qwen3", &["ask", "caption", "write"][..]),
+        ] {
+            let pkg_doc = packages
+                .iter()
+                .find(|p| p["interface"]["package"] == pkg_id)
+                .unwrap_or_else(|| panic!("{pkg_id} must be described"));
+            let funcs = pkg_doc["interface"]["functions"]
+                .as_array()
+                .expect("package functions");
+            for &op in ops {
+                let func = funcs
+                    .iter()
+                    .find(|f| f["name"] == op)
+                    .unwrap_or_else(|| panic!("missing function {pkg_id}/{op} in describe output"));
+                let hash = func["schema_hash"]
+                    .as_str()
+                    .expect("registered #[entrypoint] must stamp 16-hex schema_hash");
+                assert_eq!(hash.len(), 16, "{pkg_id}/{op} schema_hash must be 16 hex chars");
+                let reg = registry
+                    .operations()
+                    .get(pkg_id, op)
+                    .expect("registered in OperationRegistry");
+                assert_eq!(hash, format!("{:016x}", reg.schema_hash()));
+            }
         }
 
         // Verify catalog parity for every built-in package registered in this runtime (ignoring

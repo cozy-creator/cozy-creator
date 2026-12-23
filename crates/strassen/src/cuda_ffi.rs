@@ -2187,6 +2187,41 @@ impl DeviceBuf {
         Ok(())
     }
 
+    /// Synchronously download `len` bytes from `self[byte_offset..]` into a caller-owned
+    /// page-locked [`PinnedHostBuf`] on `stream`, eliminating pageable staging stalls on hot
+    /// CUDA Graph decode readbacks (`cr-445`).
+    pub fn download_at_to_pinned_sync(
+        &self,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuf,
+        len: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes)
+            || len > dst.len()
+            || stream.raw().is_null()
+        {
+            return Err(Error::Kernel(
+                "DeviceBuf::download_at_to_pinned_sync invalid bounds or stream".into(),
+            ));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: Bounds and non-null stream verified above; `dst` is page-locked host memory
+        // (`CU_MEMHOSTALLOC_PORTABLE`) and `stream_synchronize` completes before returning.
+        unsafe {
+            self.driver.memcpy_dtoh_async(
+                dst.as_mut_slice().as_mut_ptr().cast(),
+                self.ptr + byte_offset as u64,
+                len,
+                stream.raw(),
+            )?;
+            self.driver.stream_synchronize(stream.raw())?;
+        }
+        Ok(())
+    }
+
     /// Asynchronously zero-fill the buffer on `stream`.
     pub fn zero_async(&self, stream: StreamHandle) -> Result<()> {
         if self.bytes == 0 {
@@ -12456,6 +12491,18 @@ impl StrassenKernelOps {
         let func = self.ew().dilated_causal_conv1d_silu_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_dilated_causal_conv1d_silu_f32".into()))?;
         // SAFETY: Caller supplies valid non-aliasing F32 x/out/hist buffers and typed conv_w `[channels, kernel_size]`.
         check_cu("strassen_dilated_causal_conv1d_silu_f32", unsafe { func(x as _, conv_w as _, conv_w_dtype, hist_in.map_or(std::ptr::null(), |p| p as _), out as _, hist_out.map_or(std::ptr::null_mut(), |p| p as _), n_tokens, channels, kernel_size, dilation, stream.raw()) })
+    }
+
+    /// Whether the loaded sidecar exports `strassen_argmax_f32`.
+    #[inline]
+    pub fn has_argmax_f32(&self) -> bool {
+        self.ew().argmax_f32.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `residual_rms_norm_adaln_bf16`.
+    #[inline]
+    pub fn has_fused_residual_rmsnorm_adaln_bf16(&self) -> bool {
+        self.ew().fused_residual_rmsnorm_adaln_bf16.is_some()
     }
 
     /// Multi-SM 2-stage device-side greedy argmax over FP32 logits (`strassen_argmax_f32`):

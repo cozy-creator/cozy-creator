@@ -123,7 +123,7 @@ impl SlotSpec {
                 *role != "applied" && names.contains(&component)
             })
         };
-        ["transformer", "model"].into_iter().find(|&component| {
+        ["transformer", "transformer_ref", "model"].into_iter().find(|&component| {
             (self.components.is_empty() || self.components.contains(&component)) && used(component)
         })
     }

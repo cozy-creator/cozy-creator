@@ -1315,11 +1315,11 @@ impl Engine {
         self.read_journal(|j| j.gpu_births_after(after, limit))
     }
     /// See `Journal::run_times`.
-    pub(crate) fn run_times(&self, function: &str, limit: usize) -> io::Result<Vec<crate::journal::RunTime>> {
-        self.read_journal(|j| j.run_times(function, limit))
+    pub(crate) fn run_times(&self, function: &str, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<crate::journal::RunTime>> {
+        self.read_journal(|j| j.run_times(function, limit, memory_limit_bytes))
     }
-    pub(crate) fn all_run_times(&self, limit: usize) -> io::Result<Vec<api::machine::Timed>> {
-        self.read_journal(|j| j.all_run_times(limit))
+    pub(crate) fn all_run_times(&self, limit: usize, memory_limit_bytes: u64) -> io::Result<Vec<api::machine::Timed>> {
+        self.read_journal(|j| j.all_run_times(limit, memory_limit_bytes))
     }
     pub(crate) fn record_reads(&self, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
         self.with_journal_coalesced(|j| j.record_reads(function, reads))
@@ -1852,26 +1852,50 @@ impl Engine {
     }
 
     /// Run `id`'s executor sent words of a text output (`kind: text`): appended to what it said of
-    /// it, for its followers to hear. Memory only, and only while it runs.
+    /// it, for its followers to hear. Deduplicates overlapping `byte_offset` frames so retransmitted
+    /// or lagging deltas never duplicate committed bytes. Memory only, and only while it runs.
     pub(crate) fn observe_text(&self, id: &str, frame: &executor_api::TextFrame) {
         let key = self.run_key(id);
         if frame.delta.is_empty() || frame.output.is_empty() || !self.owned.lock().contains(&key) {
             return;
         }
+        if !frame.part_kind.is_empty() && frame.part_kind != "text" {
+            return;
+        }
         {
             let mut texts = self.texts.lock().unwrap();
             let outputs = texts.entry(key).or_default();
-            if outputs.values().map(String::len).sum::<usize>() + frame.delta.len() > TEXT_BYTES {
+            let total_before: usize = outputs.values().map(String::len).sum();
+            let buf = outputs.entry((frame.output.clone(), frame.index)).or_default();
+            let slice = if frame.sequence > 0 || frame.byte_offset > 0 {
+                let off = frame.byte_offset as usize;
+                let end = off.saturating_add(frame.delta.len());
+                if end <= buf.len() {
+                    return;
+                }
+                if off < buf.len() {
+                    let skip = buf.len() - off;
+                    if !frame.delta.is_char_boundary(skip) {
+                        return;
+                    }
+                    &frame.delta[skip..]
+                } else {
+                    frame.delta.as_str()
+                }
+            } else {
+                frame.delta.as_str()
+            };
+            if slice.is_empty() || total_before + slice.len() > TEXT_BYTES {
                 return;
             }
-            outputs.entry((frame.output.clone(), frame.index)).or_default().push_str(&frame.delta);
+            buf.push_str(slice);
         }
         self.notify_observed();
     }
 
     /// Run `id`'s text outputs past what a follower has heard of each (`heard`, bytes): each
-    /// output, its item and the words it hasn't heard; `heard` moves past them.
-    pub(crate) fn texts_after(&self, id: &str, heard: &mut BTreeMap<(String, u32), usize>) -> Vec<(String, u32, String)> {
+    /// output, its item, its starting byte offset, and the words it hasn't heard; `heard` moves past them.
+    pub(crate) fn texts_after(&self, id: &str, heard: &mut BTreeMap<(String, u32), usize>) -> Vec<(String, u32, u64, String)> {
         let key = self.run_key(id);
         let texts = self.texts.lock().unwrap();
         let Some(outputs) = texts.get(&key) else { return vec![] };
@@ -1879,7 +1903,8 @@ impl Engine {
         for (key, text) in outputs {
             let at = heard.entry(key.clone()).or_default();
             if text.len() > *at {
-                news.push((key.0.clone(), key.1, text[*at..].to_owned()));
+                let start = *at as u64;
+                news.push((key.0.clone(), key.1, start, text[*at..].to_owned()));
                 *at = text.len();
             }
         }

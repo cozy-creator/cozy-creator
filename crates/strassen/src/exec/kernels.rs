@@ -660,6 +660,10 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: F32, ..backend("cuda_backend::bmm_nt", OpTag::BmmNT, NO_W) },
     KernelRow { activation: F32, ..backend("cuda_backend::scale_softmax_rows", OpTag::ScaleSoftmaxRows, EncodingMatch::DenseFloat) },
     KernelRow { activation: F32, ..backend("cuda_backend::aim_gate_fuse", OpTag::AimGateFuse, NO_W) },
+    KernelRow { activation: F32, ..backend("cuda_backend::conv1d_f32", OpTag::Conv1d, W_F32) },
+    KernelRow { activation: F32, ..backend("cuda_backend::conv_transpose1d_f32", OpTag::ConvTranspose1d, W_F32) },
+    KernelRow { activation: F32, ..backend("cuda_backend::snake1d_f32", OpTag::Snake1d, W_F32) },
+    KernelRow { activation: F32, ..backend("cuda_backend::kaiser_sinc_resample1d_f32", OpTag::KaiserSincResample1d, W_F32) },
     cpu("cpu_ref_weight_const", OpTag::WeightConst, EXACT),
     cpu("cpu_ref_permute", OpTag::Permute, EXACT),
     cpu("cpu_ref_pixel_shuffle", OpTag::PixelShuffle, EXACT),
@@ -676,6 +680,10 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_bmm_nt", OpTag::BmmNT, EXACT),
     cpu("cpu_ref_scale_softmax_rows", OpTag::ScaleSoftmaxRows, EXACT),
     cpu("cpu_ref_aim_gate_fuse", OpTag::AimGateFuse, EXACT),
+    cpu("cpu_ref_conv1d", OpTag::Conv1d, EXACT),
+    cpu("cpu_ref_conv_transpose1d", OpTag::ConvTranspose1d, EXACT),
+    cpu("cpu_ref_snake1d", OpTag::Snake1d, EXACT),
+    cpu("cpu_ref_kaiser_sinc_resample1d", OpTag::KaiserSincResample1d, EXACT),
     cpu("cpu_ref_quick_gelu", OpTag::QuickGelu, EXACT),
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_expand", OpTag::Expand, EXACT) },
     cpu("cpu_ref_scale_by", OpTag::ScaleBy, EXACT),
@@ -686,6 +694,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q8_0, ..cpu("cpu_ref_ggml_q8_0_embedding", OpTag::Embedding, GGML_Q8_0_EXACT_EFFECTS) },
     KernelRow { activation: DTypeMask::ANY, encoding: W_GGML_Q4K, ..cpu("cpu_ref_ggml_q4k_embedding", OpTag::Embedding, GGML_Q4K_EXACT_EFFECTS) },
     KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_gather_rows", OpTag::GatherRows, EXACT) },
+    cpu("cpu_ref_argmax", OpTag::Argmax, EXACT),
     cpu("cpu_ref_rope_pos", OpTag::RopePos, EXACT),
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention", OpTag::KvAttention, EXACT) },
     KernelRow { supports_gqa: true, ..cpu("cpu_ref_kv_attention_causal", OpTag::KvAttention, exact_sparsity(Sparsity::Causal)) },
@@ -695,6 +704,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     KernelRow { activation: DTypeMask::ANY, effects: GGML_Q8_0_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q8_0_embedding", OpTag::Embedding, W_GGML_Q8_0) },
     KernelRow { activation: DTypeMask::ANY, effects: GGML_Q4K_EXACT_EFFECTS, workspace: WorkspaceRule::Prepared { query: "ggml_embedding_workspace_bytes" }, priority: 10, ..backend("cuda_backend::ggml_q4k_embedding", OpTag::Embedding, W_GGML_Q4K) },
     KernelRow { activation: DTypeMask::ANY, capture_safe: false, ..backend("cuda_backend::gather_rows", OpTag::GatherRows, NO_W) },
+    KernelRow { workspace: WorkspaceRule::Prepared { query: "argmax_workspace_bytes" }, ..backend("cuda_backend::argmax", OpTag::Argmax, NO_W) },
     backend("cuda_backend::rope_pos", OpTag::RopePos, NO_W),
     KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention", OpTag::KvAttention, NO_W) },
     KernelRow { activation: HALF, layouts: LayoutMask::BSHD, supports_gqa: true, effects: exact_sparsity(Sparsity::Causal), capture_safe: false, workspace: WorkspaceRule::Prepared { query: "kv_attention_workspace_bytes" }, ..backend("cuda_backend::kv_attention_causal", OpTag::KvAttention, NO_W) },
@@ -866,6 +876,7 @@ pub fn select_kernel_from_table(
                     has_new_kv: true,
                     has_kv_len: true,
                     scatter_into_prefix: true,
+                    has_scatter_pos,
                     ..
                 },
                 Some(q_d),
@@ -874,7 +885,7 @@ pub fn select_kernel_from_table(
                 q_d.shape.len() == 4
                     && kp_d.shape.len() == 4
                     && q_d.shape[0] == 1
-                    && q_d.shape[1] == 1
+                    && (q_d.shape[1] == 1 || (*has_scatter_pos && (1..=8).contains(&q_d.shape[1])))
                     && kp_d.shape[1].is_multiple_of(128)
                     && matches!(*head_dim, 64 | 128 | 256)
                     && matches!(q_d.dtype, DType::Bf16 | DType::Fp16)
@@ -887,13 +898,14 @@ pub fn select_kernel_from_table(
                 OpKind::DeltaNet {
                     head_dim,
                     has_state_in: true,
+                    in_place_state,
                     ..
                 },
                 Some(q_d),
             ) => {
                 q_d.shape.len() == 4
                     && q_d.shape[0] == 1
-                    && q_d.shape[1] == 1
+                    && (q_d.shape[1] == 1 || (*in_place_state && (1..=8).contains(&q_d.shape[1])))
                     && matches!(*head_dim, 16 | 32 | 64 | 128)
             }
             _ => false,

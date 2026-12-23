@@ -270,6 +270,9 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
         }
         self.release_locked(&mut active)?;
         active.deferred_reacquire = false;
+        if active.grant_token.is_none() {
+            return Ok(PermitReleaseGuard::noop());
+        }
         active.waiters = active.waiters.saturating_add(1);
         drop(active);
 
@@ -312,9 +315,16 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
         Ok(())
     }
 
-    fn ensure_device_ready(&self) -> AuthorResult<()> {
+    fn suspended(&self) -> bool {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).grant_token.is_some()
+    }
+
+    fn resume_if_uncontended(&self) -> AuthorResult<bool> {
         {
             let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if g.waiters > 0 && g.grant_token.is_some() {
+                return self.reacquire_error().map_or(Ok(false), Err);
+            }
             if g.deferred_reacquire && g.waiters == 0 {
                 g.deferred_reacquire = false;
                 if let Some(grant_token) = g.grant_token.take() {
@@ -332,7 +342,7 @@ impl ChildWaitPermit for IpcGpuReleasePermit {
         if let Some(err) = self.reacquire_error() {
             return Err(err);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn reacquire_error(&self) -> Option<AuthorError> {

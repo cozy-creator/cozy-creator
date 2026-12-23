@@ -295,12 +295,14 @@ pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
     pub frames: u32,
-    /// Underlying source video frame rate (frames per second).
+    /// Underlying source video frame rate in frames per second (`0.0` for non-video or pre-sampled
+    /// clips without a source rate).
     pub fps: f32,
     /// Optional target sampling rate requested by `Media::Video { fps }` (separate from source
     /// `fps` so 5-minute 24 fps clips sampled at 2 fps preserve real timestamps up to ~300s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_fps: Option<f32>,
+    /// Actual per-frame source timestamps in seconds (`len == frames` when populated).
     pub frame_times: Vec<f64>,
     pub samples: u64,
     pub sample_rate: u32,
@@ -635,7 +637,9 @@ pub struct Kv<'g> {
     prefix_len: Option<Value<'g>>,
     valid_q_len: Value<'g>,
     kv_len_i32: Option<Value<'g>>,
+    scatter_pos: Option<Value<'g>>,
     scatter_into_prefix: bool,
+    snapshot_steps: bool,
     recorder: crate::author::net::InputRecorder<'g>,
     /// Owner layer -> `(k_prefix_val, v_prefix_val)` already bound into this recording.
     bound_prefix: BTreeMap<usize, (Value<'g>, Value<'g>, RecordedKvLayerSpec)>,
@@ -664,7 +668,9 @@ impl<'g> Kv<'g> {
             prefix_len,
             valid_q_len,
             kv_len_i32: None,
+            scatter_pos: None,
             scatter_into_prefix: false,
+            snapshot_steps: false,
             recorder,
             bound_prefix: BTreeMap::new(),
             shared_links: BTreeMap::new(),
@@ -680,6 +686,8 @@ impl<'g> Kv<'g> {
         prefix_len: Value<'g>,
         valid_q_len: Value<'g>,
         kv_len_i32: Value<'g>,
+        scatter_pos: Option<Value<'g>>,
+        snapshot_steps: bool,
         recorder: crate::author::net::InputRecorder<'g>,
     ) -> Self {
         Self {
@@ -688,7 +696,9 @@ impl<'g> Kv<'g> {
             prefix_len: Some(prefix_len),
             valid_q_len,
             kv_len_i32: Some(kv_len_i32),
+            scatter_pos,
             scatter_into_prefix: true,
+            snapshot_steps,
             recorder,
             bound_prefix: BTreeMap::new(),
             shared_links: BTreeMap::new(),
@@ -755,6 +765,9 @@ impl<'g> Kv<'g> {
         let prec_override = match p.approx {
             Approx::Exact => Some(PrecisionReq::exact_dense()),
             Approx::MayApproximate { .. } => None,
+            Approx::Int8Dense | Approx::SolBlockSparse { .. } => {
+                Some(PrecisionReq::exact_dense().with_operand_quant(crate::exec::OperandQuantMask::INT8))
+            }
         };
         match (cache, kv) {
             (Cache::Shared(src), None) => {
@@ -790,6 +803,7 @@ impl<'g> Kv<'g> {
                     Some(pl),
                     self.valid_q_len,
                     None,
+                    None,
                     false,
                     p.heads,
                     p.kv_heads,
@@ -823,6 +837,7 @@ impl<'g> Kv<'g> {
                         None,
                         None,
                         self.valid_q_len,
+                        None,
                         None,
                         false,
                         p.heads,
@@ -886,6 +901,7 @@ impl<'g> Kv<'g> {
                         Some(pl),
                         self.valid_q_len,
                         self.kv_len_i32,
+                        self.scatter_pos,
                         self.scatter_into_prefix,
                         p.heads,
                         p.kv_heads,
@@ -932,9 +948,28 @@ impl<'g> Kv<'g> {
             let prev_val = self
                 .recorder
                 .add_input(&format!("hist_{layer}_{name}"), prev_desc);
-            let cat = ops.concat(&[prev_val, x], seq_axis)?;
             let total = keep + x_desc.shape[seq_axis];
-            let next_keep = ops.slice(cat, seq_axis, total - keep, keep)?;
+            let cat = if self.scatter_into_prefix {
+                let snap_val = if self.snapshot_steps {
+                    let mut snap_shape = x_desc.shape.clone();
+                    snap_shape[seq_axis] = total;
+                    let snap_desc = TensorDesc::new(snap_shape, x_desc.dtype, x_desc.layout);
+                    Some(
+                        self.recorder
+                            .add_input(&format!("conv_snap_{layer}_{name}"), snap_desc),
+                    )
+                } else {
+                    None
+                };
+                ops.concat_update_in0_tail(prev_val, x, seq_axis, snap_val)?
+            } else {
+                ops.concat(&[prev_val, x], seq_axis)?
+            };
+            let next_keep = if self.scatter_into_prefix {
+                prev_val
+            } else {
+                ops.slice(cat, seq_axis, total - keep, keep)?
+            };
             self.history_outputs.push((
                 RecordedHistorySpec {
                     layer,
@@ -978,8 +1013,18 @@ impl<'g> Kv<'g> {
         let num_v_heads = vd.shape[2];
         let head_dim = vd.shape[3];
         if self.stateless {
-            let (y, _st) =
-                ops.delta_net_op("gdn", i.q, i.k, i.v, i.gate, i.beta, None, self.valid_q_len)?;
+            let (y, _st) = ops.delta_net_op(
+                "gdn",
+                i.q,
+                i.k,
+                i.v,
+                i.gate,
+                i.beta,
+                None,
+                self.valid_q_len,
+                false,
+                None,
+            )?;
             Ok(y)
         } else {
             let state_desc =
@@ -987,6 +1032,19 @@ impl<'g> Kv<'g> {
             let state_in = self
                 .recorder
                 .add_input(&format!("gdn_state_{layer}"), state_desc);
+            let state_snap = if self.scatter_into_prefix && self.snapshot_steps {
+                let seq = vd.shape[1];
+                let snap_desc = TensorDesc::contiguous(
+                    vec![seq + 1, num_v_heads, head_dim, head_dim],
+                    DType::F32,
+                );
+                Some(
+                    self.recorder
+                        .add_input(&format!("gdn_snap_{layer}"), snap_desc),
+                )
+            } else {
+                None
+            };
             let (y, state_out) = ops.delta_net_op(
                 "gdn",
                 i.q,
@@ -996,6 +1054,8 @@ impl<'g> Kv<'g> {
                 i.beta,
                 Some(state_in),
                 self.valid_q_len,
+                self.scatter_into_prefix,
+                state_snap,
             )?;
             self.gdn_outputs.push((
                 RecordedGdnSpec {
@@ -1072,9 +1132,9 @@ pub enum Media {
 impl Media {
     /// Stable content digest for reference lineage and conditioning/prefix cache keys.
     ///
-    /// Preserves the exact [`Artifact::content_digest`] for images and audio, and folds `fps`
-    /// and any explicit `frame_times` into video digests so changing video timing invalidates
-    /// cached conditioning/KV.
+    /// Preserves the exact [`Artifact::content_digest`] for images and audio, and folds source
+    /// FPS, target sampling `fps`, and any explicit `frame_times` into video digests so changing
+    /// video sampling or timestamps invalidates cached conditioning/KV.
     pub fn content_digest(&self) -> [u8; 32] {
         match self {
             Self::Image(img) => img.content_digest(),
@@ -1086,6 +1146,8 @@ impl Media {
                 let mut h = Sha256::new();
                 h.update(b"strassen.media.video/2:");
                 h.update(&video.content_digest());
+                h.update(&video.fps().num.to_le_bytes());
+                h.update(&video.fps().den.to_le_bytes());
                 h.update(&fps.to_bits().to_le_bytes());
                 h.update(&(frame_times.len() as u64).to_le_bytes());
                 for &t in frame_times {
@@ -1790,6 +1852,8 @@ pub(crate) struct LmBucketKey {
     pub(crate) all_hidden: bool,
     pub(crate) stateless: bool,
     pub(crate) direct_decode: bool,
+    pub(crate) direct_decode_argmax: bool,
+    pub(crate) snapshot_steps: bool,
     pub(crate) mrope_4d: bool,
     pub(crate) is_draft: bool,
 }
@@ -1804,6 +1868,7 @@ pub(crate) struct RecordedLmGraph {
     pub(crate) has_logits: bool,
     pub(crate) has_hidden: bool,
     pub(crate) logits_dtype: Option<DType>,
+    pub(crate) logits_vocab_len: usize,
 }
 
 /// Request-scoped, transactional LLM KV & recurrent session (`f0fb08ccc` §4).
@@ -1829,11 +1894,13 @@ pub struct Session<'r> {
     pub(crate) kv_layers: Vec<KvLayerState<'r>>,
     pub(crate) conv_histories: BTreeMap<(usize, &'static str), Tensor<'r>>,
     pub(crate) gdn_states: BTreeMap<usize, Tensor<'r>>,
+    pub(crate) spec_conv_snaps: BTreeMap<(usize, &'static str), Tensor<'r>>,
+    pub(crate) spec_gdn_snaps: BTreeMap<usize, Tensor<'r>>,
     pub(crate) draft_kv_layers: Vec<KvLayerState<'r>>,
     pub(crate) draft_consumed: usize,
     pub(crate) last_target_carry: Option<Tensor<'r>>,
     pub(crate) diagnostic_draft_rounds: VecDeque<Vec<u32>>,
-    pub(crate) recorded_buckets: HashMap<LmBucketKey, RecordedLmGraph>,
+    pub(crate) recorded_buckets: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) rng_branch: u64,
     pub(crate) state_drop_queue: Arc<Mutex<Vec<u64>>>,
     _brand: Brand<'r>,
@@ -1862,6 +1929,8 @@ impl<'r> Session<'r> {
             kv_layers: Vec::new(),
             conv_histories: BTreeMap::new(),
             gdn_states: BTreeMap::new(),
+            spec_conv_snaps: BTreeMap::new(),
+            spec_gdn_snaps: BTreeMap::new(),
             draft_kv_layers: Vec::new(),
             draft_consumed: 0,
             last_target_carry: None,
@@ -1976,6 +2045,8 @@ impl<'r> Session<'r> {
             kv_layers: forked_layers,
             conv_histories: self.conv_histories.clone(),
             gdn_states: self.gdn_states.clone(),
+            spec_conv_snaps: BTreeMap::new(),
+            spec_gdn_snaps: BTreeMap::new(),
             draft_kv_layers: forked_draft,
             draft_consumed: self.draft_consumed,
             last_target_carry: self.last_target_carry.clone(),
@@ -2062,6 +2133,12 @@ impl<'s, 'r> Generating<'s, 'r> {
         }
     }
 
+    /// Advance generation by AT MOST ONE incremental step (prefill or 1 decode / verification
+    /// step). Returns `true` if more steps remain, or `false` once a terminal outcome is ready.
+    pub fn step_one(&mut self) -> bool {
+        self.advance_one_step()
+    }
+
     fn advance_one_step(&mut self) -> bool {
         if self.outcome.is_some() {
             return false;
@@ -2132,18 +2209,24 @@ impl<'s, 'r> IntoFuture for Generating<'s, 'r> {
 impl Future for GeneratingFuture<'_, '_> {
     type Output = AuthorResult<Generated>;
 
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        while this.inner.outcome.is_none() && this.inner.runner.is_some() {
+        // Cooperative worker-driven execution: advance AT MOST ONE step per poll so multiple
+        // concurrent generations sharing one worker & memory budget interleave fairly (DESIGN.md).
+        if this.inner.outcome.is_none() && this.inner.runner.is_some() {
             this.inner.advance_one_step();
         }
-        let out = this.inner.outcome.take().unwrap_or_else(|| {
-            Err(AuthorError::InvalidOp {
+        if let Some(out) = this.inner.outcome.take() {
+            Poll::Ready(out)
+        } else if this.inner.runner.is_some() {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Err(AuthorError::InvalidOp {
                 op: "Generating::poll".into(),
                 detail: "Generating future polled after completion".into(),
-            })
-        });
-        Poll::Ready(out)
+            }))
+        }
     }
 }
 
@@ -2207,6 +2290,7 @@ pub(crate) struct PrefixMediaSpan {
 
 /// Borrowed prefix candidate validated uniformly across active `Session` and `.reusable()` cache.
 pub(crate) struct PrefixCandidate<'a> {
+    pub(crate) authority_scope: Option<&'a str>,
     pub(crate) role: &'a str,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2226,8 +2310,8 @@ pub(crate) struct PrefixCandidate<'a> {
 /// prefix-cache lookup (`cr-445` / Codex P2).
 ///
 /// Validates:
-/// 1. Full binding identity (`role`, `model_ptr`, `config_digest`, `weights_revision`,
-///    `adapter_digest`, `template_id`).
+/// 1. Explicit authority scope isolation (`authority_scope`) plus full binding identity (`role`,
+///    `model_ptr`, `config_digest`, `weights_revision`, `adapter_digest`, `template_id`).
 /// 2. Full ordered token IDs, 1D positions, 4D M-RoPE positions, and `TokenKind`s.
 /// 3. Full ordered media spans (`start`, `len`, content `digest`, and resolved `MediaLayout`),
 ///    capping the match strictly BEFORE the first differing media span and never splitting a span.
@@ -2236,7 +2320,8 @@ pub(crate) fn validate_reusable_prefix(
     cached: &PrefixCandidate<'_>,
     query: &PrefixCandidate<'_>,
 ) -> usize {
-    if cached.role != query.role
+    if cached.authority_scope != query.authority_scope
+        || cached.role != query.role
         || cached.model_ptr != query.model_ptr
         || cached.config_digest != query.config_digest
         || cached.weights_revision != query.weights_revision
@@ -2269,7 +2354,12 @@ pub(crate) fn validate_reusable_prefix(
                     mr[3 * total_len + idx],
                 ]
             } else {
-                [positions[idx], positions[idx], positions[idx], 0]
+                [
+                    positions[idx],
+                    positions[idx],
+                    positions[idx],
+                    positions[idx],
+                ]
             }
         };
 
@@ -2331,6 +2421,7 @@ pub(crate) fn validate_reusable_prefix(
 
 #[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixQuery {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2404,6 +2495,7 @@ pub(crate) struct StoreGdnStateInput {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LlmPrefixStoreInput {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2456,6 +2548,7 @@ pub(crate) struct CachedPrefixHit {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedPrefixEntry {
+    pub(crate) authority_scope: Option<String>,
     pub(crate) role: String,
     pub(crate) model_ptr: usize,
     pub(crate) config_digest: [u8; 32],
@@ -2493,6 +2586,7 @@ impl LlmPrefixCache {
 
     pub(crate) fn lookup_best(&mut self, query: &LlmPrefixQuery) -> Option<CachedPrefixHit> {
         let query_cand = PrefixCandidate {
+            authority_scope: query.authority_scope.as_deref(),
             role: &query.role,
             model_ptr: query.model_ptr,
             config_digest: query.config_digest,
@@ -2512,6 +2606,7 @@ impl LlmPrefixCache {
         for (idx, entry) in self.entries.iter().enumerate() {
             let has_recurrent = !entry.conv_histories.is_empty() || !entry.gdn_states.is_empty();
             let cached_cand = PrefixCandidate {
+                authority_scope: entry.authority_scope.as_deref(),
                 role: &entry.role,
                 model_ptr: entry.model_ptr,
                 config_digest: entry.config_digest,
@@ -2570,7 +2665,8 @@ impl LlmPrefixCache {
         entry.last_used_seq = self.access_seq;
 
         if let Some(pos) = self.entries.iter().position(|e| {
-            e.role == entry.role
+            e.authority_scope == entry.authority_scope
+                && e.role == entry.role
                 && e.model_ptr == entry.model_ptr
                 && e.config_digest == entry.config_digest
                 && e.weights_revision == entry.weights_revision
@@ -2610,6 +2706,34 @@ impl LlmPrefixCache {
             Self::entry_release_ids(entry, &mut to_release);
         }
         to_release
+    }
+
+    /// Remove all entries scoped to `project` (exact scope match or `"project:<project>:..."`)
+    /// and return `(removed_count, device_ids_to_release)`.
+    pub(crate) fn forget_scope(&mut self, project: &str) -> (usize, Vec<DeviceTensorId>) {
+        let trimmed = project.trim();
+        if trimmed.is_empty() {
+            return (0, Vec::new());
+        }
+        let prefix = format!("project:{trimmed}:");
+        let mut to_release = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let mut removed = 0usize;
+        for entry in self.entries.drain(..) {
+            let matches = entry.authority_scope.as_deref().is_some_and(|scope| {
+                scope == trimmed
+                    || scope == format!("project:{trimmed}")
+                    || scope.starts_with(&prefix)
+            });
+            if matches {
+                removed += 1;
+                Self::entry_release_ids(entry, &mut to_release);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        (removed, to_release)
     }
 }
 
@@ -3229,7 +3353,13 @@ fn media_to_info(media: &Media) -> MediaInfo {
             fps,
             frame_times,
         } => {
-            let source_fps = video.fps().as_f64() as f32;
+            let v_fps = video.fps();
+            let source_fps_f64 = if v_fps.num > 0 && v_fps.den > 0 {
+                f64::from(v_fps.num) / f64::from(v_fps.den)
+            } else {
+                0.0
+            };
+            let source_fps = source_fps_f64 as f32;
             let requested_sample_fps = (*fps > 0.0 && fps.is_finite()).then_some(*fps);
             let effective_times = if !frame_times.is_empty() {
                 frame_times.clone()
@@ -3401,32 +3531,86 @@ fn apply_grammar_mask(
             }
             Ok(())
         }
-        Grammar::JsonSchema(_) => {
-            // Restrict the first visible non-whitespace token to valid JSON openers once outside
-            // any `<think>` block (full per-token enforcement is wired via `LlmLogitFilter`).
-            if !in_thinking && generated_so_far.trim().is_empty() {
-                let mut any_allowed = false;
-                let mut mask = vec![false; logits.len()];
-                for (id, slot) in mask.iter_mut().enumerate() {
-                    if let Some(bytes) = tok.decode_token_bytes(id as u32)
-                        && let Ok(piece) = std::str::from_utf8(&bytes)
+        Grammar::JsonSchema(schema_str) => {
+            if !in_thinking {
+                let trimmed_so_far = generated_so_far.trim();
+                if trimmed_so_far.is_empty() {
+                    // Restrict the first visible non-whitespace token to valid JSON openers
+                    // matching the schema's declared root `"type"` (when present).
+                    let schema_val = serde_json::from_str::<serde_json::Value>(schema_str).ok();
+                    let allowed_opener = |b: u8| -> bool {
+                        let Some(ty) = schema_val.as_ref().and_then(|s| s.get("type")) else {
+                            return matches!(
+                                b,
+                                b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+                            );
+                        };
+                        let matches_ty = |t: &str| match t {
+                            "object" => b == b'{',
+                            "array" => b == b'[',
+                            "string" => b == b'"',
+                            "boolean" => b == b't' || b == b'f',
+                            "null" => b == b'n',
+                            "integer" | "number" => b == b'-' || b.is_ascii_digit(),
+                            _ => false,
+                        };
+                        match ty {
+                            serde_json::Value::String(s) => matches_ty(s),
+                            serde_json::Value::Array(arr) => {
+                                arr.iter().filter_map(serde_json::Value::as_str).any(matches_ty)
+                            }
+                            _ => true,
+                        }
+                    };
+                    let mut any_allowed = false;
+                    let mut mask = vec![false; logits.len()];
+                    for (id, slot) in mask.iter_mut().enumerate() {
+                        if let Some(bytes) = tok.decode_token_bytes(id as u32)
+                            && let Ok(piece) = std::str::from_utf8(&bytes)
+                        {
+                            let trimmed = piece.trim_start();
+                            if trimmed.is_empty()
+                                || trimmed.as_bytes().first().copied().is_some_and(allowed_opener)
+                            {
+                                *slot = true;
+                                any_allowed = true;
+                            }
+                        }
+                    }
+                    if any_allowed {
+                        for (i, slot) in logits.iter_mut().enumerate() {
+                            if !mask[i] {
+                                *slot = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                } else if matches!(trimmed_so_far.as_bytes().first(), Some(b'{' | b'[' | b'"'))
+                    && serde_json::from_str::<serde_json::Value>(trimmed_so_far).is_ok()
+                {
+                    // Root JSON container/string is already syntactically complete: allow ONLY
+                    // EOS/control stop tokens or trailing whitespace so the model stops cleanly
+                    // without emitting trailing prose after `}` / `]` / `"`.
+                    let mut any_allowed = false;
+                    let mut mask = vec![false; logits.len()];
+                    if let Some((_, id)) = tok.special_tokens().eos
+                        && let Some(slot) = mask.get_mut(id as usize)
                     {
-                        let trimmed = piece.trim_start();
-                        if trimmed.is_empty()
-                            || matches!(
-                                trimmed.as_bytes().first(),
-                                Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
-                            )
+                        *slot = true;
+                        any_allowed = true;
+                    }
+                    for stop_tok in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
+                        if let Some(id) = tok.token_to_id(stop_tok)
+                            && let Some(slot) = mask.get_mut(id as usize)
                         {
                             *slot = true;
                             any_allowed = true;
                         }
                     }
-                }
-                if any_allowed {
-                    for (i, slot) in logits.iter_mut().enumerate() {
-                        if !mask[i] {
-                            *slot = f32::NEG_INFINITY;
+                    if any_allowed {
+                        for (i, slot) in logits.iter_mut().enumerate() {
+                            if !mask[i] {
+                                *slot = f32::NEG_INFINITY;
+                            }
                         }
                     }
                 }
@@ -3938,6 +4122,7 @@ fn longest_partial_suffix(buf: &str, markers: &[&str]) -> usize {
 
 #[derive(Clone)]
 struct StreamAccumulator {
+    item: usize,
     in_thinking: bool,
     /// True ONLY at turn start (before any non-whitespace visible text has been emitted and when
     /// thinking was not already closed by `generation_prefix`, i.e. `Reasoning::Off`). Once any
@@ -3955,11 +4140,12 @@ struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    fn new(generation_prefix: &str, stop_strings: Vec<String>, emit_events: bool) -> Self {
+    fn new(item: usize, generation_prefix: &str, stop_strings: Vec<String>, emit_events: bool) -> Self {
         let already_closed = generation_prefix.contains("</think>");
         let in_thinking = generation_prefix.contains("<think>") && !already_closed;
         let allow_thinking_open = !in_thinking && !already_closed;
         Self {
+            item,
             in_thinking,
             allow_thinking_open,
             utf8_pending: Vec::new(),
@@ -4020,7 +4206,7 @@ impl StreamAccumulator {
                 Part::Text(chunk.to_owned())
             };
             let delta = TextDelta {
-                item: 0,
+                item: self.item,
                 part_index,
                 seq: self.next_seq,
                 byte_offset,
@@ -4676,16 +4862,29 @@ fn encode_media_spans_on_device(
         let out_h = first_tf.height as usize;
         let patch_sz = first_tf.patch_size as usize;
         let merge_sz = first_tf.merge_size;
-        let n_pairs = piece_spans.len();
+        // Encode each temporal frame pair independently (`temporal = 1`) so vision self-attention
+        // NEVER crosses between separate video frame pairs (exact Hugging Face Qwen3-VL parity).
         let grid = PatchGrid {
-            temporal: n_pairs as u32,
+            temporal: 1,
             height: (out_h / patch_sz) as u32,
             width: (out_w / patch_sz) as u32,
         };
-        let n_patches = (grid.temporal * grid.height * grid.width) as usize;
+        let n_patches = (grid.height * grid.width) as usize;
 
-        // Decode & resize frames under ArtifactStore lock, then drop lock before GPU execution.
-        let (frame_shape, frame_f32): (Vec<usize>, Vec<f32>) = match &span.media {
+        // Prepare lightweight frame source without retaining all expanded F32 pair buffers
+        // simultaneously (`LLM-REVIEW.md` layout sizing) and report progress per pair so long
+        // Ref2VA clips never trip the worker's 240s watchdog (`#5415` review).
+        enum VisionPairSource {
+            Still {
+                shape: Vec<usize>,
+                nchw: Option<Vec<f32>>,
+            },
+            Video {
+                spool: Arc<crate::author::media::VideoSpool>,
+                pairs: Vec<(usize, usize, [f32; 3], [f32; 3])>,
+            },
+        }
+        let mut pair_source = match &span.media {
             Media::Image(img) => {
                 let rgb8 = {
                     let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -4700,7 +4899,10 @@ fn encode_media_spans_on_device(
                     first_tf.mean,
                     first_tf.std,
                 )?;
-                (vec![1, 3, out_h, out_w], nchw)
+                VisionPairSource::Still {
+                    shape: vec![1, 3, out_h, out_w],
+                    nchw: Some(nchw),
+                }
             }
             Media::Video { video, .. } => {
                 let spool = {
@@ -4708,20 +4910,18 @@ fn encode_media_spans_on_device(
                     let (_info, spool, _audio, _hb) = store.resolve_video(video)?;
                     spool
                 };
-                let mut all_frames = Vec::with_capacity(n_pairs * 2 * 3 * out_h * out_w);
-                for (src, tf) in &piece_spans {
-                    let f0 = src.start as usize;
-                    let f1 = src.end.saturating_sub(1) as usize;
-                    for fi in [f0, f1] {
-                        let ht = spool.read_frame(fi)?;
-                        let (rgb8, fw, fh) = video_frame_to_rgb8(&ht)?;
-                        let nchw = resize_rgb8_bicubic_nchw_f32(
-                            &rgb8, fw, fh, out_w, out_h, tf.mean, tf.std,
-                        )?;
-                        all_frames.extend_from_slice(&nchw);
-                    }
-                }
-                (vec![n_pairs * 2, 3, out_h, out_w], all_frames)
+                let pairs = piece_spans
+                    .iter()
+                    .map(|(src, tf)| {
+                        (
+                            src.start as usize,
+                            src.end.saturating_sub(1) as usize,
+                            tf.mean,
+                            tf.std,
+                        )
+                    })
+                    .collect();
+                VisionPairSource::Video { spool, pairs }
             }
             Media::Audio(_) => {
                 release_parts(host, &primary_parts, &ds_parts);
@@ -4732,20 +4932,24 @@ fn encode_media_spans_on_device(
             }
         };
 
-        let frame_bytes = f32_to_dtype_bytes(&frame_f32, act_dtype)?;
         let tower_pos = build_vision_tower_positions_4d(grid, merge_sz)?;
+        let (batch_frame_shape, total_pairs) = match &pair_source {
+            VisionPairSource::Still { shape, .. } => (shape.clone(), 1usize),
+            VisionPairSource::Video { pairs, .. } => (vec![2, 3, out_h, out_w], pairs.len()),
+        };
 
         let mut ds_targets: Vec<usize> = Vec::new();
         let vis_descs = [
             (
                 "vis_pixels",
-                TensorDesc::new(frame_shape.clone(), act_dtype, Layout::Nchw),
+                TensorDesc::new(batch_frame_shape.clone(), act_dtype, Layout::Nchw),
             ),
             (
                 "vis_pos",
                 TensorDesc::contiguous(vec![4, n_patches], DType::I32),
             ),
         ];
+        let n_pairs = grid.temporal as usize;
         let vis_seq_layout = if n_pairs <= 1 {
             SeqLayout::new().seg("vision", n_patches, SegKind::Dense)
         } else {
@@ -4790,64 +4994,152 @@ fn encode_media_spans_on_device(
         };
         host.record_llm_stat(LlmStatEvent::GraphRecorded);
 
-        let pix_ht = HostTensor::from_raw(
-            TensorDesc::new(frame_shape, act_dtype, Layout::Nchw),
-            frame_bytes,
-        )?;
-        let pix_rec = match host.import_host_tensor(pix_ht) {
-            Ok(r) => r,
-            Err(e) => {
-                release_parts(host, &primary_parts, &ds_parts);
-                return Err(e);
-            }
-        };
         let pos_rec = match import_i32_vec(host, vec![4, n_patches], &tower_pos) {
             Ok(r) => r,
             Err(e) => {
-                host.release_handle(pix_rec.0);
                 release_parts(host, &primary_parts, &ds_parts);
                 return Err(e);
             }
         };
-        let vis_outs_res = host.run_graph_handles(&vis_graph, &[pix_rec.0, pos_rec.0]);
-        host.release_handle(pix_rec.0);
-        host.release_handle(pos_rec.0);
-        let mut vis_outs = match vis_outs_res {
-            Ok(o) => o,
-            Err(e) => {
+
+        for pair_idx in 0..total_pairs {
+            if host.is_cancelled() {
+                host.release_handle(pos_rec.0);
                 release_parts(host, &primary_parts, &ds_parts);
-                return Err(e);
+                return Err(AuthorError::Cancelled);
             }
-        };
-        if vis_outs.is_empty() {
-            release_parts(host, &primary_parts, &ds_parts);
-            return Err(AuthorError::InvalidOp {
-                op: "llm::encode_media_spans_on_device".into(),
-                detail: "vision tower produced 0 outputs".into(),
-            });
-        }
-        let p_rec = vis_outs.remove(0);
-        let p_desc = vis_graph
-            .value_desc(vis_graph.outputs[0])
-            .cloned()
-            .ok_or_else(|| AuthorError::InvalidOp {
-                op: "llm::encode_media_spans_on_device".into(),
-                detail: "missing primary vision output descriptor".into(),
-            })?;
-        primary_parts.push((p_rec.0, p_desc));
-        for (idx, (dst_layer, ds_rec)) in ds_targets.into_iter().zip(vis_outs.into_iter()).enumerate() {
-            let ds_desc = vis_graph
-                .value_desc(vis_graph.outputs[1 + idx])
-                .cloned()
-                .ok_or_else(|| AuthorError::InvalidOp {
+            if total_pairs > 1 {
+                let stage_msg = format!(
+                    "encoding reference video ({}/{})",
+                    pair_idx + 1,
+                    total_pairs
+                );
+                host.on_stage(&stage_msg);
+                host.on_progress(pair_idx + 1, total_pairs, "encoding reference video");
+            }
+            let (frame_shape, frame_f32) = match &mut pair_source {
+                VisionPairSource::Still { shape, nchw } => (
+                    shape.clone(),
+                    nchw.take().unwrap_or_default(),
+                ),
+                VisionPairSource::Video { spool, pairs } => {
+                    let (f0, f1, mean, std) = pairs[pair_idx];
+                    let mut pair_frames = Vec::with_capacity(2 * 3 * out_h * out_w);
+                    for fi in [f0, f1] {
+                        let ht = match spool.read_frame(fi) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        let (rgb8, fw, fh) = match video_frame_to_rgb8(&ht) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        let nchw = match resize_rgb8_bicubic_nchw_f32(
+                            &rgb8, fw, fh, out_w, out_h, mean, std,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                host.release_handle(pos_rec.0);
+                                release_parts(host, &primary_parts, &ds_parts);
+                                return Err(e);
+                            }
+                        };
+                        pair_frames.extend_from_slice(&nchw);
+                    }
+                    (vec![2, 3, out_h, out_w], pair_frames)
+                }
+            };
+            let frame_bytes = match f32_to_dtype_bytes(&frame_f32, act_dtype) {
+                Ok(b) => b,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            drop(frame_f32);
+            let pix_ht = match HostTensor::from_raw(
+                TensorDesc::new(frame_shape, act_dtype, Layout::Nchw),
+                frame_bytes,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            let pix_rec = match host.import_host_tensor(pix_ht) {
+                Ok(r) => r,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            let vis_outs_res = host.run_graph_handles(&vis_graph, &[pix_rec.0, pos_rec.0]);
+            host.release_handle(pix_rec.0);
+            let mut vis_outs = match vis_outs_res {
+                Ok(o) => o,
+                Err(e) => {
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(e);
+                }
+            };
+            if vis_outs.is_empty() {
+                host.release_handle(pos_rec.0);
+                release_parts(host, &primary_parts, &ds_parts);
+                return Err(AuthorError::InvalidOp {
                     op: "llm::encode_media_spans_on_device".into(),
-                    detail: "missing deepstack vision output descriptor".into(),
-                })?;
-            ds_parts
-                .entry(dst_layer)
-                .or_default()
-                .push((ds_rec.0, ds_desc));
+                    detail: "vision tower produced 0 outputs".into(),
+                });
+            }
+            let p_rec = vis_outs.remove(0);
+            let p_desc = match vis_graph.value_desc(vis_graph.outputs[0]).cloned() {
+                Some(d) => d,
+                None => {
+                    host.release_handle(p_rec.0);
+                    for r in vis_outs {
+                        host.release_handle(r.0);
+                    }
+                    host.release_handle(pos_rec.0);
+                    release_parts(host, &primary_parts, &ds_parts);
+                    return Err(AuthorError::InvalidOp {
+                        op: "llm::encode_media_spans_on_device".into(),
+                        detail: "missing primary vision output descriptor".into(),
+                    });
+                }
+            };
+            primary_parts.push((p_rec.0, p_desc));
+            for (idx, (&dst_layer, ds_rec)) in ds_targets.iter().zip(vis_outs.into_iter()).enumerate() {
+                let ds_desc = match vis_graph.value_desc(vis_graph.outputs[1 + idx]).cloned() {
+                    Some(d) => d,
+                    None => {
+                        host.release_handle(ds_rec.0);
+                        host.release_handle(pos_rec.0);
+                        release_parts(host, &primary_parts, &ds_parts);
+                        return Err(AuthorError::InvalidOp {
+                            op: "llm::encode_media_spans_on_device".into(),
+                            detail: "missing deepstack vision output descriptor".into(),
+                        });
+                    }
+                };
+                ds_parts
+                    .entry(dst_layer)
+                    .or_default()
+                    .push((ds_rec.0, ds_desc));
+            }
         }
+        host.release_handle(pos_rec.0);
     }
 
     let (primary_handle, primary_desc) = concat_device_rows_axis0(host, role, primary_parts)?;
@@ -5984,6 +6276,45 @@ where
     Ok(())
 }
 
+/// Detach any aliased recurrent conv-history or GDN state buffers on `session` via copy-on-write
+/// ONCE so capture-safe single-token decode can update them in-place via `DeviceDirect` with zero
+/// per-token external `cuMemcpyDtoDAsync` copies and zero aliasing of sibling forks / prefix cache!
+fn detach_recurrent_states_cow<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<()>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    let mut detach_one = |t: &mut Tensor<'r>| -> AuthorResult<()> {
+        if t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1) {
+            return Ok(());
+        }
+        let desc = t.desc().clone();
+        let rank = desc.shape.len();
+        let fresh = wrap_tensor(host.create_zeros(desc)?, None);
+        let (sid, _, _) = host.create_state(fresh.handle_id())?;
+        let zero_starts = vec![0usize; rank];
+        let write_res = (|| -> AuthorResult<()> {
+            let _ = host.in_place_write_slice(sid, 0, t.handle_id(), &zero_starts)?;
+            let _ = host.commit_state_group(&[(sid, 0, fresh.handle_id())], None)?;
+            Ok(())
+        })();
+        host.drop_state(sid);
+        write_res?;
+        *t = fresh;
+        Ok(())
+    };
+    for t in session.conv_histories.values_mut() {
+        detach_one(t)?;
+    }
+    for t in session.gdn_states.values_mut() {
+        detach_one(t)?;
+    }
+    Ok(())
+}
+
 /// Detach any aliased KV layer buffers on `session` via copy-on-write ONCE so subsequent
 /// capture-safe direct single-token decode steps can scatter directly into `session.kv_layers`
 /// with zero full-KV copies and zero aliasing of sibling forks or prefix-cache entries!
@@ -6024,9 +6355,11 @@ fn get_or_record_lm_step(
     needs_logits: bool,
     all_hidden: bool,
     direct_decode: bool,
+    direct_decode_argmax: bool,
+    snapshot_steps: bool,
     mrope_4d: bool,
     media: Option<&EncodedMediaDevice>,
-) -> AuthorResult<RecordedLmGraph> {
+) -> AuthorResult<Arc<RecordedLmGraph>> {
     let (weights_revision, adapter_digest) = host.weights_revision();
     let cacheable = media.is_none();
     let key = LmBucketKey {
@@ -6042,12 +6375,21 @@ fn get_or_record_lm_step(
         all_hidden,
         stateless: false,
         direct_decode,
+        direct_decode_argmax,
+        snapshot_steps,
         mrope_4d,
         is_draft: false,
     };
-    if cacheable && let Some(cached) = session.recorded_buckets.get(&key) {
-        host.record_llm_stat(LlmStatEvent::GraphReused);
-        return Ok(cached.clone());
+    if cacheable {
+        if let Some(cached) = session.recorded_buckets.get(&key) {
+            host.record_llm_stat(LlmStatEvent::GraphReused);
+            return Ok(Arc::clone(cached));
+        }
+        if let Some(cached) = host.lookup_recorded_lm_graph(&key) {
+            session.recorded_buckets.insert(key, Arc::clone(&cached));
+            host.record_llm_stat(LlmStatEvent::GraphReused);
+            return Ok(cached);
+        }
     }
 
     let pos_shape = if mrope_4d {
@@ -6109,6 +6451,7 @@ fn get_or_record_lm_step(
     let mut has_logits = false;
     let mut has_hidden = false;
     let mut logits_dtype = None;
+    let mut logits_vocab_len = 0usize;
 
     let graph = Ops::record_multi_with_context(
         &session.role,
@@ -6157,7 +6500,15 @@ fn get_or_record_lm_step(
                 causal_seq,
             );
             let mut kv = if let Some(kvl_i) = kv_len_idx {
-                Kv::new_direct_decode(kv_cap, vals[4], vals[5], vals[kvl_i], ops.input_recorder())
+                Kv::new_direct_decode(
+                    kv_cap,
+                    vals[4],
+                    vals[5],
+                    vals[kvl_i],
+                    Some(vals[3]),
+                    snapshot_steps,
+                    ops.input_recorder(),
+                )
             } else {
                 Kv::new(false, kv_cap, Some(vals[4]), vals[5], ops.input_recorder())
             };
@@ -6171,11 +6522,18 @@ fn get_or_record_lm_step(
                     detail: "Lm::forward returned logits = None when Pos::needs_logits() == true"
                         .into(),
                 })?;
-                logits_dtype = Some(ops.dtype(l)?);
+                logits_vocab_len = ops.desc(l)?.shape.last().copied().unwrap_or(0);
                 has_logits = true;
-                outs.push(l);
+                if direct_decode_argmax {
+                    let tok_val = ops.argmax(l)?;
+                    logits_dtype = Some(DType::I32);
+                    outs.push(tok_val);
+                } else {
+                    logits_dtype = Some(ops.dtype(l)?);
+                    outs.push(l);
+                }
             }
-            if !direct_decode && let Some(h) = lm_out.hidden {
+            if (!direct_decode || all_hidden) && let Some(h) = lm_out.hidden {
                 has_hidden = true;
                 outs.push(h);
             }
@@ -6186,17 +6544,21 @@ fn get_or_record_lm_step(
             }
             for (hspec, hval) in hists {
                 history_specs.push(hspec);
-                outs.push(hval);
+                if !direct_decode {
+                    outs.push(hval);
+                }
             }
             for (gspec, gval) in gdns {
                 gdn_specs.push(gspec);
-                outs.push(gval);
+                if !direct_decode {
+                    outs.push(gval);
+                }
             }
             Ok(outs)
         },
     )?;
 
-    let recorded = RecordedLmGraph {
+    let recorded = Arc::new(RecordedLmGraph {
         graph,
         prefix_specs,
         new_kv_specs,
@@ -6205,12 +6567,189 @@ fn get_or_record_lm_step(
         has_logits,
         has_hidden,
         logits_dtype,
-    };
+        logits_vocab_len,
+    });
     if cacheable {
-        session.recorded_buckets.insert(key, recorded.clone());
+        host.insert_recorded_lm_graph(key.clone(), Arc::clone(&recorded));
+        session.recorded_buckets.insert(key, Arc::clone(&recorded));
     }
     host.record_llm_stat(LlmStatEvent::GraphRecorded);
     Ok(recorded)
+}
+
+#[inline]
+fn can_use_device_argmax(opts: &GenerateOptions, host: &dyn RequestHost) -> bool {
+    let greedy = match opts.sampling {
+        Sampling::Greedy => true,
+        Sampling::Sample { temperature, .. } => temperature == 0.0,
+    };
+    greedy
+        && host.supports_device_argmax()
+        && opts.grammar.is_none()
+        && !host.has_logit_filter()
+        && (opts.penalties.last_n == 0
+            || (opts.penalties.presence == 0.0
+                && opts.penalties.frequency == 0.0
+                && (opts.penalties.repeat - 1.0).abs() <= f32::EPSILON))
+}
+
+struct WarmDecodeBindCache {
+    fingerprint: GraphFingerprint,
+    kv_cap: usize,
+    kv_handles: Vec<u64>,
+    recurrent_out_handles: Vec<u64>,
+    logits_dtype: DType,
+    logits_vocab_len: usize,
+    argmax: bool,
+}
+
+enum FastDecodeResult {
+    ArgmaxToken(u32),
+    Logits(Vec<f32>),
+}
+
+fn decode_fast_argmax_vec(
+    bytes: &[u8],
+    expected_rows: usize,
+    vocab_len: usize,
+) -> AuthorResult<Vec<u32>> {
+    let expected_bytes = expected_rows.saturating_mul(4);
+    if bytes.len() != expected_bytes {
+        return Err(AuthorError::InvalidOp {
+            op: "decode_fast_argmax_vec".into(),
+            detail: format!(
+                "device argmax expected {expected_bytes} bytes ({expected_rows} rows), got {}",
+                bytes.len()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(expected_rows);
+    for chunk in bytes.chunks_exact(4) {
+        let id = i32::from_le_bytes(chunk.try_into().unwrap());
+        if id == -2 {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "NaN detected in unmasked logits".into(),
+            });
+        }
+        if id == -1 {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: "no finite legal token remains after masking".into(),
+            });
+        }
+        if id < 0 || (id as usize) >= vocab_len {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::generate".into(),
+                detail: format!(
+                    "device argmax returned invalid token id {id} for vocab={vocab_len}"
+                ),
+            });
+        }
+        out.push(id as u32);
+    }
+    Ok(out)
+}
+
+fn decode_fast_argmax_bytes(bytes: &[u8], vocab_len: usize) -> AuthorResult<u32> {
+    Ok(decode_fast_argmax_vec(bytes, 1, vocab_len)?[0])
+}
+
+fn pack_i32_le_bytes(vals: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn ensure_spec_snaps_ready<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    history_specs: &[RecordedHistorySpec],
+    gdn_specs: &[RecordedGdnSpec],
+    seq_len: usize,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<()>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    for hspec in history_specs {
+        let seq_axis = if hspec.row_shape.len() >= 3 { 1 } else { 0 };
+        let mut snap_shape = hspec.row_shape.clone();
+        snap_shape[seq_axis] = hspec.keep + seq_len;
+        let key = (hspec.layer, hspec.name);
+        let need_alloc = session
+            .spec_conv_snaps
+            .get(&key)
+            .is_none_or(|t| t.desc().shape != snap_shape || t.desc().dtype != hspec.dtype);
+        if need_alloc {
+            let desc = TensorDesc::contiguous(snap_shape, hspec.dtype);
+            let rec = host.create_zeros(desc)?;
+            session.spec_conv_snaps.insert(key, wrap_tensor(rec, None));
+        }
+    }
+    for gspec in gdn_specs {
+        let snap_shape = vec![seq_len + 1, gspec.num_v_heads, gspec.head_dim, gspec.head_dim];
+        let need_alloc = session
+            .spec_gdn_snaps
+            .get(&gspec.layer)
+            .is_none_or(|t| t.desc().shape != snap_shape || t.desc().dtype != DType::F32);
+        if need_alloc {
+            let desc = TensorDesc::contiguous(snap_shape, DType::F32);
+            let rec = host.create_zeros(desc)?;
+            session
+                .spec_gdn_snaps
+                .insert(gspec.layer, wrap_tensor(rec, None));
+        }
+    }
+    Ok(())
+}
+
+/// Restore per-layer conv histories & GDN states from persistent on-device speculative snapshots
+/// (`step = 0` restores pre-round state on error/cancel; `step = c` restores post-step-`c` state
+/// on rejection rollback in ~0.04 ms without re-running the target trunk!).
+fn restore_spec_snaps(
+    host: &mut (dyn RequestHost + '_),
+    session: &Session<'_>,
+    step: usize,
+) -> AuthorResult<()> {
+    for (&key, hist) in &session.conv_histories {
+        let Some(snap) = session.spec_conv_snaps.get(&key) else {
+            continue;
+        };
+        let h_desc = hist.desc();
+        let seq_axis = if h_desc.shape.len() >= 3 { 1 } else { 0 };
+        let row_elems: usize = h_desc.shape[seq_axis + 1..].iter().product();
+        let row_bytes = row_elems * h_desc.dtype.byte_size();
+        let keep_bytes = h_desc.shape[seq_axis] * row_bytes;
+        host.copy_device_bytes(
+            hist.handle_id(),
+            0,
+            snap.handle_id(),
+            step * row_bytes,
+            keep_bytes,
+        )?;
+    }
+    for (&layer, gdn) in &session.gdn_states {
+        let Some(snap) = session.spec_gdn_snaps.get(&layer) else {
+            continue;
+        };
+        let state_bytes = usize::try_from(gdn.desc().byte_len()?).map_err(|_| {
+            AuthorError::InvalidShape {
+                op: "restore_spec_snaps".into(),
+                detail: "GDN state byte length overflows usize".into(),
+            }
+        })?;
+        host.copy_device_bytes(
+            gdn.handle_id(),
+            0,
+            snap.handle_id(),
+            step * state_bytes,
+            state_bytes,
+        )?;
+    }
+    Ok(())
 }
 
 /// Capture-safe, zero-per-token-alloc, zero-full-KV-copy single-token CUDA Graph decode step!
@@ -6218,6 +6757,8 @@ fn get_or_record_lm_step(
 /// Eligible on CUDA for both pure-KV (`Qwen3`, `Qwen3-VL`) and hybrid KV + GDN/conv-history
 /// (`Qwen3.5`) models when every KV layer has `Cache::Full`, `kv_cap % 128 == 0`,
 /// `head_dim in {64, 128, 256}`, `BF16/FP16` KV, and unaliased KV buffers.
+/// When `use_argmax` is true, appends in-graph `OpKind::Argmax` (`strassen_argmax_f32`) so
+/// per-token D2H shrinks from full vocab logits (`~304–496 KB`) to `4 bytes` (`i32` token ID).
 #[allow(clippy::too_many_arguments)]
 fn try_run_lm_decode_fast<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -6228,12 +6769,71 @@ fn try_run_lm_decode_fast<'r, FWrap>(
     pos_val: i32,
     mrope_4d: bool,
     cursor: usize,
+    use_argmax: bool,
+    warm_cache: &mut Option<WarmDecodeBindCache>,
     wrap_tensor: &FWrap,
-) -> AuthorResult<Option<Vec<f32>>>
+) -> AuthorResult<Option<FastDecodeResult>>
 where
     FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
 {
+    let tok_bytes = (token_id as i32).to_le_bytes();
+    let pos_1d = pos_val.to_le_bytes();
+    let pos_4d = pack_mrope_1tok_bytes(pos_val);
+    let out_row_bytes = 0i32.to_le_bytes();
+    let ord_bytes = (cursor as i32).to_le_bytes();
+    let pl_bytes = (cursor as i64).to_le_bytes();
+    let vq_bytes = 1i64.to_le_bytes();
+    let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
+    let pos_slice: &[u8] = if mrope_4d { &pos_4d } else { &pos_1d };
+
+    // Ultra-fast warm replay for pure-KV and unaliased hybrid recurrent models: zero
+    // HashMap/BTreeMap/OpGraph/String rebuilds and zero per-token recurrent DeviceBuf churn!
+    let recurrent_unaliased = session
+        .conv_histories
+        .values()
+        .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1))
+        && session
+            .gdn_states
+            .values()
+            .all(|t| t.interest_count() == 1 && host.is_handle_unaliased(t.handle_id(), 1));
+    if recurrent_unaliased
+        && let Some(cache) = warm_cache.as_ref()
+        && cache.argmax == use_argmax
+        && cursor + 1 <= cache.kv_cap
+        && cache.recurrent_out_handles.is_empty()
+        && cache.kv_handles.len()
+            == session.kv_layers.len() * 2 + session.conv_histories.len() + session.gdn_states.len()
+    {
+        let host_inputs: [&[u8]; 7] = [
+            &tok_bytes,
+            pos_slice,
+            &out_row_bytes,
+            &ord_bytes,
+            &pl_bytes,
+            &vq_bytes,
+            &kv_len_bytes,
+        ];
+        if let Some(out_bytes) = host.try_replay_warm_decode_graph(
+            cache.fingerprint,
+            &host_inputs,
+            &cache.kv_handles,
+            &[],
+            &[],
+        )? {
+            host.record_llm_stat(LlmStatEvent::GraphReused);
+            host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
+            return if cache.argmax {
+                let tok = decode_fast_argmax_bytes(&out_bytes, cache.logits_vocab_len)?;
+                Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
+            } else {
+                let logits_f32 = dtype_bytes_to_f32(&out_bytes, cache.logits_dtype)?;
+                Ok(Some(FastDecodeResult::Logits(logits_f32)))
+            };
+        }
+    }
+
     if !host.is_cuda_host() || session.kv_layers.is_empty() {
+        *warm_cache = None;
         return Ok(None);
     }
     let all_eligible = session.kv_layers.iter().all(|l| {
@@ -6242,6 +6842,7 @@ where
             && matches!(l.dtype, DType::Bf16 | DType::Fp16)
     });
     if !all_eligible {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6249,6 +6850,7 @@ where
     let current_cap = session.kv_layers.first().map_or(needed_cap, |l| l.cap);
     let target_cap = current_cap.max(needed_cap);
     if !target_cap.is_multiple_of(128) {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6263,11 +6865,14 @@ where
         true,
         false,
         true,
+        use_argmax,
+        false,
         mrope_4d,
         None,
     )?;
 
     if !recorded.new_kv_specs.is_empty() || !recorded.has_logits {
+        *warm_cache = None;
         return Ok(None);
     }
 
@@ -6285,32 +6890,21 @@ where
         &recorded.gdn_specs,
         wrap_tensor,
     )?;
-    // Guarantee every KV buffer is unaliased (detaching COW once after fork/prefix-restore) so
-    // in-place device scatter at `cursor >= consumed` never mutates sibling/cached prefixes!
+    // Guarantee every KV & recurrent buffer is unaliased (detaching COW once after fork or
+    // prefix-restore) so in-place `DeviceDirect` writes never mutate sibling/cached prefixes!
     detach_kv_layers_cow(host, session, wrap_tensor)?;
-
-    let tok_bytes = (token_id as i32).to_le_bytes();
-    let pos_1d = pos_val.to_le_bytes();
-    let pos_4d = pack_mrope_1tok_bytes(pos_val);
-    let out_row_bytes = 0i32.to_le_bytes();
-    let ord_bytes = (cursor as i32).to_le_bytes();
-    let pl_bytes = (cursor as i64).to_le_bytes();
-    let vq_bytes = 1i64.to_le_bytes();
-    let kv_len_bytes = ((cursor + 1) as i32).to_le_bytes();
+    detach_recurrent_states_cow(host, session, wrap_tensor)?;
 
     let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
     fast_inputs.push(FastGraphInput::Host(&tok_bytes));
-    fast_inputs.push(FastGraphInput::Host(if mrope_4d {
-        &pos_4d
-    } else {
-        &pos_1d
-    }));
+    fast_inputs.push(FastGraphInput::Host(pos_slice));
     fast_inputs.push(FastGraphInput::Host(&out_row_bytes));
     fast_inputs.push(FastGraphInput::Host(&ord_bytes));
     fast_inputs.push(FastGraphInput::Host(&pl_bytes));
     fast_inputs.push(FastGraphInput::Host(&vq_bytes));
     fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
 
+    let mut direct_handles = Vec::with_capacity(recorded.graph.inputs.len().saturating_sub(7));
     for &vid in &recorded.graph.inputs[7..] {
         let name = recorded
             .graph
@@ -6331,7 +6925,9 @@ where
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing KV layer {layer_idx}"),
                 })?;
-            fast_inputs.push(FastGraphInput::DeviceDirect(l.k.handle_id()));
+            let hid = l.k.handle_id();
+            direct_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else if let Some(rest) = name.strip_prefix("kv_v_") {
             let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
                 op: "try_run_lm_decode_fast".into(),
@@ -6345,7 +6941,9 @@ where
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing KV layer {layer_idx}"),
                 })?;
-            fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+            let hid = l.v.handle_id();
+            direct_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else if let Some(rest) = name.strip_prefix("hist_") {
             let (layer_str, hist_name) =
                 rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
@@ -6356,16 +6954,17 @@ where
                 op: "try_run_lm_decode_fast".into(),
                 detail: format!("malformed conv history layer '{name}'"),
             })?;
-            let t = session
+            let (_, t) = session
                 .conv_histories
                 .iter()
                 .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
-                .map(|(_, t)| t)
                 .ok_or_else(|| AuthorError::InvalidOp {
                     op: "try_run_lm_decode_fast".into(),
                     detail: format!("missing conv history state ({layer_idx}, '{hist_name}')"),
                 })?;
-            fast_inputs.push(FastGraphInput::Device(t.handle_id()));
+            let hid = t.handle_id();
+            direct_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else if let Some(rest) = name.strip_prefix("gdn_state_") {
             let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
                 op: "try_run_lm_decode_fast".into(),
@@ -6377,16 +6976,18 @@ where
                     detail: format!("missing GDN state for layer {layer_idx}"),
                 }
             })?;
-            fast_inputs.push(FastGraphInput::Device(t.handle_id()));
+            let hid = t.handle_id();
+            direct_handles.push(hid);
+            fast_inputs.push(FastGraphInput::DeviceDirect(hid));
         } else {
+            *warm_cache = None;
             return Ok(None);
         }
     }
 
-    let (logits_bytes, dev_outs) =
+    let (out_bytes, dev_outs) =
         host.run_graph_fast_mixed_outputs(&recorded.graph, &fast_inputs)?;
-    let expected_recurrent = recorded.history_specs.len() + recorded.gdn_specs.len();
-    if dev_outs.len() != expected_recurrent {
+    if !dev_outs.is_empty() {
         let actual_len = dev_outs.len();
         for rec in dev_outs {
             host.release_handle(rec.0);
@@ -6394,42 +6995,40 @@ where
         return Err(AuthorError::InvalidOp {
             op: "try_run_lm_decode_fast".into(),
             detail: format!(
-                "fast decode produced {actual_len} recurrent device outputs, expected {expected_recurrent}"
+                "direct in-place fast decode produced {actual_len} unexpected device outputs"
             ),
         });
     }
-    let mut dev_iter = dev_outs.into_iter();
-    for hspec in &recorded.history_specs {
-        if let Some(rec) = dev_iter.next() {
-            session
-                .conv_histories
-                .insert((hspec.layer, hspec.name), wrap_tensor(rec, None));
-        }
-    }
-    for gspec in &recorded.gdn_specs {
-        if let Some(rec) = dev_iter.next() {
-            session
-                .gdn_states
-                .insert(gspec.layer, wrap_tensor(rec, None));
-        }
-    }
-    if expected_recurrent > 0 {
-        host.reclaim_dropped_handles();
-    }
     let logits_dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
-    let logits_f32 = dtype_bytes_to_f32(&logits_bytes, logits_dt)?;
+    *warm_cache = Some(WarmDecodeBindCache {
+        fingerprint: recorded.graph.fingerprint,
+        kv_cap: target_cap,
+        kv_handles: direct_handles,
+        recurrent_out_handles: Vec::new(),
+        logits_dtype: logits_dt,
+        logits_vocab_len: recorded.logits_vocab_len,
+        argmax: use_argmax,
+    });
     host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
-    Ok(Some(logits_f32))
+    if use_argmax {
+        let tok = decode_fast_argmax_bytes(&out_bytes, recorded.logits_vocab_len)?;
+        Ok(Some(FastDecodeResult::ArgmaxToken(tok)))
+    } else {
+        let logits_f32 = dtype_bytes_to_f32(&out_bytes, logits_dt)?;
+        Ok(Some(FastDecodeResult::Logits(logits_f32)))
+    }
 }
 
 struct LmStepOutput<'r> {
     logits: Option<Vec<f32>>,
+    argmax_tokens: Option<Vec<u32>>,
     hidden: Option<Tensor<'r>>,
+    used_direct: bool,
 }
 
 /// Run one recorded prefill, decode, or speculative verification forward step (`seq_len` input
 /// tokens starting at `cursor`), committing KV + recurrent conv/GDN states cleanly and returning
-/// F32 logits (for `out_rows`) plus optional device-resident hidden carry tensor!
+/// F32 logits (or in-graph argmax tokens for `out_rows`) plus optional device-resident hidden carry!
 #[allow(clippy::too_many_arguments)]
 fn run_lm_forward_step<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -6445,6 +7044,8 @@ fn run_lm_forward_step<'r, FWrap>(
     needs_logits: bool,
     all_hidden: bool,
     keep_hidden: bool,
+    snapshot_steps: bool,
+    use_argmax: bool,
     media: Option<&EncodedMediaDevice>,
     wrap_tensor: &FWrap,
 ) -> AuthorResult<LmStepOutput<'r>>
@@ -6463,6 +7064,260 @@ where
     let current_cap = session.kv_layers.first().map_or(needed_cap, |l| l.cap);
     let target_cap = current_cap.max(needed_cap);
 
+    let eff_out_rows: Vec<i32> = if out_rows.is_empty() {
+        vec![(valid_rows.saturating_sub(1)) as i32]
+    } else {
+        out_rows.to_vec()
+    };
+
+    // Zero-VMM-alloc direct in-place CUDA path for prefill (`pp512`/`pp2048`), headless chunk
+    // prefill, AND capture-safe `M <= 8` speculative verification (`cr-445`)!
+    let kv_layers_eligible = session.kv_layers.iter().all(|l| {
+        matches!(l.cache, Cache::Full)
+            && matches!(l.head_dim, 64 | 128 | 256)
+            && matches!(l.dtype, DType::Bf16 | DType::Fp16)
+    });
+    let try_direct = host.is_cuda_host()
+        && media.is_none()
+        && valid_rows == seq_len
+        && target_cap.is_multiple_of(128)
+        && kv_layers_eligible
+        && (all_hidden || !keep_hidden)
+        && (!keep_hidden || needs_logits);
+    if try_direct {
+        let eff_argmax = use_argmax && needs_logits;
+        let recorded = get_or_record_lm_step(
+            host,
+            session,
+            model,
+            config_digest,
+            seq_len,
+            target_cap,
+            eff_out_rows.len(),
+            needs_logits,
+            all_hidden,
+            true,
+            eff_argmax,
+            snapshot_steps,
+            mrope_4d,
+            None,
+        )?;
+        let specs_eligible = recorded.new_kv_specs.is_empty()
+            && recorded.prefix_specs.iter().all(|s| {
+                matches!(s.cache, Cache::Full)
+                    && matches!(s.head_dim, 64 | 128 | 256)
+                    && matches!(s.dtype, DType::Bf16 | DType::Fp16)
+            })
+            && recorded.graph.inputs[7..].iter().all(|&vid| {
+                let name = recorded
+                    .graph
+                    .values
+                    .get(vid.index())
+                    .map(|v| v.name.as_str())
+                    .unwrap_or("");
+                name.starts_with("kv_k_")
+                    || name.starts_with("kv_v_")
+                    || name.starts_with("hist_")
+                    || name.starts_with("gdn_state_")
+                    || name.starts_with("conv_snap_")
+                    || name.starts_with("gdn_snap_")
+            });
+        if specs_eligible {
+            ensure_kv_layers_ready(
+                host,
+                session,
+                &recorded.prefix_specs,
+                target_cap,
+                wrap_tensor,
+            )?;
+            ensure_recurrent_states_ready(
+                host,
+                session,
+                &recorded.history_specs,
+                &recorded.gdn_specs,
+                wrap_tensor,
+            )?;
+            if snapshot_steps {
+                ensure_spec_snaps_ready(
+                    host,
+                    session,
+                    &recorded.history_specs,
+                    &recorded.gdn_specs,
+                    seq_len,
+                    wrap_tensor,
+                )?;
+            }
+            detach_kv_layers_cow(host, session, wrap_tensor)?;
+            detach_recurrent_states_cow(host, session, wrap_tensor)?;
+
+            let ids_i32: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
+            let ord_i32: Vec<i32> = (0..seq_len).map(|i| (cursor + i) as i32).collect();
+            let ids_bytes = pack_i32_le_bytes(&ids_i32);
+            let pos_bytes = pack_i32_le_bytes(positions);
+            let out_row_bytes = pack_i32_le_bytes(&eff_out_rows);
+            let ord_bytes = pack_i32_le_bytes(&ord_i32);
+            let pl_bytes = (cursor as i64).to_le_bytes();
+            let vq_bytes = (valid_rows as i64).to_le_bytes();
+            let kv_len_bytes = ((cursor + valid_rows) as i32).to_le_bytes();
+
+            let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
+            fast_inputs.push(FastGraphInput::Host(&ids_bytes));
+            fast_inputs.push(FastGraphInput::Host(&pos_bytes));
+            fast_inputs.push(FastGraphInput::Host(&out_row_bytes));
+            fast_inputs.push(FastGraphInput::Host(&ord_bytes));
+            fast_inputs.push(FastGraphInput::Host(&pl_bytes));
+            fast_inputs.push(FastGraphInput::Host(&vq_bytes));
+            fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
+
+            for &vid in &recorded.graph.inputs[7..] {
+                let name = recorded
+                    .graph
+                    .values
+                    .get(vid.index())
+                    .map(|v| v.name.as_str())
+                    .unwrap_or("");
+                if let Some(rest) = name.strip_prefix("kv_k_") {
+                    let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed KV input name '{name}'"),
+                    })?;
+                    let l = session
+                        .kv_layers
+                        .iter()
+                        .find(|l| l.layer == layer_idx)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("missing KV layer {layer_idx}"),
+                        })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(l.k.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("kv_v_") {
+                    let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed KV input name '{name}'"),
+                    })?;
+                    let l = session
+                        .kv_layers
+                        .iter()
+                        .find(|l| l.layer == layer_idx)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("missing KV layer {layer_idx}"),
+                        })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("hist_") {
+                    let (layer_str, hist_name) =
+                        rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("malformed conv history input name '{name}'"),
+                        })?;
+                    let layer_idx: usize = layer_str.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed conv history layer '{name}'"),
+                    })?;
+                    let (_, t) = session
+                        .conv_histories
+                        .iter()
+                        .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!(
+                                "missing conv history state ({layer_idx}, '{hist_name}')"
+                            ),
+                        })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(t.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("gdn_state_") {
+                    let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed GDN state input name '{name}'"),
+                    })?;
+                    let t = session.gdn_states.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("missing GDN state for layer {layer_idx}"),
+                        }
+                    })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(t.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("conv_snap_") {
+                    let (layer_str, hist_name) =
+                        rest.split_once('_').ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("malformed conv snap input name '{name}'"),
+                        })?;
+                    let layer_idx: usize = layer_str.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed conv snap layer '{name}'"),
+                    })?;
+                    let (_, t) = session
+                        .spec_conv_snaps
+                        .iter()
+                        .find(|&(&(l, n), _)| l == layer_idx && n == hist_name)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("missing conv snap ({layer_idx}, '{hist_name}')"),
+                        })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(t.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("gdn_snap_") {
+                    let layer_idx: usize = rest.parse().map_err(|_| AuthorError::InvalidOp {
+                        op: "run_lm_forward_step".into(),
+                        detail: format!("malformed GDN snap input name '{name}'"),
+                    })?;
+                    let t = session.spec_gdn_snaps.get(&layer_idx).ok_or_else(|| {
+                        AuthorError::InvalidOp {
+                            op: "run_lm_forward_step".into(),
+                            detail: format!("missing GDN snap for layer {layer_idx}"),
+                        }
+                    })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(t.handle_id()));
+                }
+            }
+
+            let (out_bytes, mut dev_outs) = host.run_graph_fast_mixed_outputs_with_capture(
+                &recorded.graph,
+                &fast_inputs,
+                seq_len <= 8,
+            )?;
+            let hidden_out = if recorded.has_hidden {
+                let rec = dev_outs.drain(..1).next();
+                match rec {
+                    Some(r) if keep_hidden => Some(wrap_tensor(r, None)),
+                    Some(r) => {
+                        host.release_handle(r.0);
+                        None
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            for extra in dev_outs {
+                host.release_handle(extra.0);
+            }
+            host.record_llm_stat(LlmStatEvent::InPlaceKvWrite);
+            let (logits, argmax_tokens) = if recorded.has_logits {
+                if eff_argmax {
+                    let toks = decode_fast_argmax_vec(
+                        &out_bytes,
+                        eff_out_rows.len(),
+                        recorded.logits_vocab_len,
+                    )?;
+                    (None, Some(toks))
+                } else {
+                    let dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
+                    (Some(dtype_bytes_to_f32(&out_bytes, dt)?), None)
+                }
+            } else {
+                (None, None)
+            };
+            host.reclaim_dropped_handles();
+            return Ok(LmStepOutput {
+                logits,
+                argmax_tokens,
+                hidden: hidden_out,
+                used_direct: true,
+            });
+        }
+    }
+
     let recorded = get_or_record_lm_step(
         host,
         session,
@@ -6470,9 +7325,11 @@ where
         config_digest,
         seq_len,
         target_cap,
-        out_rows.len().max(1),
+        eff_out_rows.len(),
         needs_logits,
         all_hidden,
+        false,
+        false,
         false,
         mrope_4d,
         media,
@@ -6498,11 +7355,6 @@ where
         vec![4, seq_len]
     } else {
         vec![seq_len]
-    };
-    let eff_out_rows: Vec<i32> = if out_rows.is_empty() {
-        vec![(valid_rows.saturating_sub(1)) as i32]
-    } else {
-        out_rows.to_vec()
     };
     let ord_i32: Vec<i32> = (0..seq_len)
         .map(|i| {
@@ -6755,12 +7607,18 @@ where
 
     Ok(LmStepOutput {
         logits: logits_f32,
+        argmax_tokens: None,
         hidden: hidden_out,
+        used_direct: false,
     })
 }
 
 /// Run one private `ShiftedOwnKv` NextN MTP draft forward step (`draft.run`), using
 /// `session.draft_kv_layers` (isolated from target KV!) and `h_prev` carry tensor.
+///
+/// On CUDA with `target_cap % 128 == 0`, uses `direct_decode = true` (`DeviceDirect` draft KV,
+/// `ExecInput::Device` `h_prev`, optional 4-byte in-graph `Argmax`, and 0-output headless catch-up
+/// / repair) so single-token MTP draft steps execute as captured CUDA Graphs!
 #[allow(clippy::too_many_arguments)]
 fn run_draft_forward_step<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
@@ -6773,6 +7631,7 @@ fn run_draft_forward_step<'r, FWrap>(
     h_prev: &Tensor<'r>,
     draft_cursor: usize,
     needs_logits: bool,
+    use_argmax: bool,
     wrap_tensor: &FWrap,
 ) -> AuthorResult<LmStepOutput<'r>>
 where
@@ -6784,6 +7643,14 @@ where
     let target_cap = current_cap.max(needed_cap);
     let (weights_revision, adapter_digest) = host.weights_revision();
     let h_desc = h_prev.desc().clone();
+
+    let draft_kv_ok = session.draft_kv_layers.iter().all(|l| {
+        matches!(l.cache, Cache::Full)
+            && matches!(l.head_dim, 64 | 128 | 256)
+            && matches!(l.dtype, DType::Bf16 | DType::Fp16)
+    });
+    let direct_draft = host.is_cuda_host() && target_cap.is_multiple_of(128) && draft_kv_ok;
+    let eff_argmax = direct_draft && needs_logits && use_argmax;
 
     let key = LmBucketKey {
         role: session.role.clone(),
@@ -6797,16 +7664,22 @@ where
         needs_logits,
         all_hidden: false,
         stateless: false,
-        direct_decode: false,
+        direct_decode: direct_draft,
+        direct_decode_argmax: eff_argmax,
+        snapshot_steps: false,
         mrope_4d: false,
         is_draft: true,
     };
 
     let recorded = if let Some(cached) = session.recorded_buckets.get(&key) {
         host.record_llm_stat(LlmStatEvent::GraphReused);
-        cached.clone()
+        Arc::clone(cached)
+    } else if let Some(cached) = host.lookup_recorded_lm_graph(&key) {
+        session.recorded_buckets.insert(key, Arc::clone(&cached));
+        host.record_llm_stat(LlmStatEvent::GraphReused);
+        cached
     } else {
-        let base_descs = [
+        let mut base_descs = vec![
             ("tok_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
             ("pos_ids", TensorDesc::contiguous(vec![seq_len], DType::I32)),
             ("out_rows", TensorDesc::contiguous(vec![1], DType::I32)),
@@ -6816,8 +7689,16 @@ where
                 "valid_q_len",
                 TensorDesc::contiguous(Vec::new(), DType::I64),
             ),
-            ("h_prev", h_desc),
         ];
+        if direct_draft {
+            base_descs.push((
+                "kv_total_len",
+                TensorDesc::contiguous(vec![1], DType::I32),
+            ));
+        }
+        let h_prev_idx = base_descs.len();
+        base_descs.push(("h_prev", h_desc));
+
         let seq_layout = SeqLayout::new().seg("draft", seq_len, SegKind::Causal);
         let slot_configs_owned = host.slot_configs_map().cloned();
         let mut prefix_specs = Vec::new();
@@ -6825,6 +7706,7 @@ where
         let mut has_logits = false;
         let mut has_hidden = false;
         let mut logits_dtype = None;
+        let mut logits_vocab_len = 0usize;
         let graph = Ops::record_multi_with_context(
             &session.role,
             host.ulysses_rank(),
@@ -6849,8 +7731,20 @@ where
                     causal_seq,
                     causal_seq,
                 );
-                let mut kv = Kv::new(false, target_cap, Some(vals[4]), vals[5], ops.input_recorder());
-                let out = draft_fn(ops, &toks, vals[6], &pos, &mut kv)?;
+                let mut kv = if direct_draft {
+                    Kv::new_direct_decode(
+                        target_cap,
+                        vals[4],
+                        vals[5],
+                        vals[6],
+                        Some(vals[3]),
+                        false,
+                        ops.input_recorder(),
+                    )
+                } else {
+                    Kv::new(false, target_cap, Some(vals[4]), vals[5], ops.input_recorder())
+                };
+                let out = draft_fn(ops, &toks, vals[h_prev_idx], &pos, &mut kv)?;
                 let (ps, nkv, _, _) = kv.into_recorded();
                 prefix_specs = ps;
                 let mut outs = Vec::new();
@@ -6859,11 +7753,18 @@ where
                         op: "run_draft_forward_step".into(),
                         detail: "DraftFn returned logits = None when needs_logits == true".into(),
                     })?;
-                    logits_dtype = Some(ops.dtype(l)?);
+                    logits_vocab_len = ops.desc(l)?.shape.last().copied().unwrap_or(0);
                     has_logits = true;
-                    outs.push(l);
+                    if eff_argmax {
+                        let tok_val = ops.argmax(l)?;
+                        logits_dtype = Some(DType::I32);
+                        outs.push(tok_val);
+                    } else {
+                        logits_dtype = Some(ops.dtype(l)?);
+                        outs.push(l);
+                    }
                 }
-                if let Some(h) = out.hidden {
+                if (!direct_draft || needs_logits) && let Some(h) = out.hidden {
                     has_hidden = true;
                     outs.push(h);
                 }
@@ -6875,7 +7776,7 @@ where
                 Ok(outs)
             },
         )?;
-        let rec = RecordedLmGraph {
+        let rec = Arc::new(RecordedLmGraph {
             graph,
             prefix_specs,
             new_kv_specs,
@@ -6884,14 +7785,16 @@ where
             has_logits,
             has_hidden,
             logits_dtype,
-        };
-        session.recorded_buckets.insert(key, rec.clone());
+            logits_vocab_len,
+        });
+        host.insert_recorded_lm_graph(key.clone(), Arc::clone(&rec));
+        session.recorded_buckets.insert(key, Arc::clone(&rec));
         host.record_llm_stat(LlmStatEvent::GraphRecorded);
         rec
     };
 
-    // Temporarily swap `draft_kv_layers` into `kv_layers` to reuse `ensure_kv_layers_ready` &
-    // `commit_kv_append` cleanly with zero duplication!
+    // Temporarily swap `draft_kv_layers` into `kv_layers` to reuse `ensure_kv_layers_ready`,
+    // `detach_kv_layers_cow`, and `commit_kv_append` cleanly with zero duplication!
     std::mem::swap(&mut session.kv_layers, &mut session.draft_kv_layers);
     let step_res = (|| -> AuthorResult<LmStepOutput<'r>> {
         ensure_kv_layers_ready(
@@ -6904,6 +7807,89 @@ where
         let ids_i32: Vec<i32> = token_ids.iter().map(|&id| id as i32).collect();
         let out_rows_i32 = vec![(seq_len - 1) as i32];
         let ord_i32: Vec<i32> = (draft_cursor as i32..(draft_cursor + seq_len) as i32).collect();
+
+        if direct_draft && recorded.new_kv_specs.is_empty() {
+            detach_kv_layers_cow(host, session, wrap_tensor)?;
+            let ids_bytes = pack_i32_le_bytes(&ids_i32);
+            let pos_bytes = pack_i32_le_bytes(positions);
+            let out_row_bytes = pack_i32_le_bytes(&out_rows_i32);
+            let ord_bytes = pack_i32_le_bytes(&ord_i32);
+            let pl_bytes = (draft_cursor as i64).to_le_bytes();
+            let vq_bytes = (seq_len as i64).to_le_bytes();
+            let kv_len_bytes = ((draft_cursor + seq_len) as i32).to_le_bytes();
+
+            let mut fast_inputs = Vec::with_capacity(recorded.graph.inputs.len());
+            fast_inputs.push(FastGraphInput::Host(&ids_bytes));
+            fast_inputs.push(FastGraphInput::Host(&pos_bytes));
+            fast_inputs.push(FastGraphInput::Host(&out_row_bytes));
+            fast_inputs.push(FastGraphInput::Host(&ord_bytes));
+            fast_inputs.push(FastGraphInput::Host(&pl_bytes));
+            fast_inputs.push(FastGraphInput::Host(&vq_bytes));
+            fast_inputs.push(FastGraphInput::Host(&kv_len_bytes));
+            fast_inputs.push(FastGraphInput::Device(h_prev.handle_id()));
+            for &vid in &recorded.graph.inputs[8..] {
+                let name = recorded
+                    .graph
+                    .values
+                    .get(vid.index())
+                    .map(|v| v.name.as_str())
+                    .unwrap_or("");
+                if let Some(rest) = name.strip_prefix("kv_k_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let l = session
+                        .kv_layers
+                        .iter()
+                        .find(|l| l.layer == layer_idx)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft KV layer {layer_idx}"),
+                        })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(l.k.handle_id()));
+                } else if let Some(rest) = name.strip_prefix("kv_v_") {
+                    let layer_idx: usize = rest.parse().unwrap_or(0);
+                    let l = session
+                        .kv_layers
+                        .iter()
+                        .find(|l| l.layer == layer_idx)
+                        .ok_or_else(|| AuthorError::InvalidOp {
+                            op: "run_draft_forward_step".into(),
+                            detail: format!("missing draft KV layer {layer_idx}"),
+                        })?;
+                    fast_inputs.push(FastGraphInput::DeviceDirect(l.v.handle_id()));
+                }
+            }
+            let (out_bytes, mut dev_outs) = host.run_graph_fast_mixed_outputs_with_capture(
+                &recorded.graph,
+                &fast_inputs,
+                seq_len <= 8,
+            )?;
+            let hidden = if recorded.has_hidden {
+                dev_outs.drain(..1).next().map(|r| wrap_tensor(r, None))
+            } else {
+                None
+            };
+            for extra in dev_outs {
+                host.release_handle(extra.0);
+            }
+            let (logits, argmax_tokens) = if recorded.has_logits {
+                if eff_argmax {
+                    let tok = decode_fast_argmax_vec(&out_bytes, 1, recorded.logits_vocab_len)?;
+                    (None, Some(tok))
+                } else {
+                    let dt = recorded.logits_dtype.unwrap_or(DType::Bf16);
+                    (Some(dtype_bytes_to_f32(&out_bytes, dt)?), None)
+                }
+            } else {
+                (None, None)
+            };
+            host.reclaim_dropped_handles();
+            return Ok(LmStepOutput {
+                logits,
+                argmax_tokens,
+                hidden,
+                used_direct: true,
+            });
+        }
         let mut ephemeral = Vec::new();
         let mut in_handles = Vec::with_capacity(recorded.graph.inputs.len());
         let bind_res: AuthorResult<()> = (|| {
@@ -7005,19 +7991,22 @@ where
         commit_res?;
         Ok(LmStepOutput {
             logits: logits_f32,
+            argmax_tokens: None,
             hidden,
+            used_direct: false,
         })
     })();
     std::mem::swap(&mut session.kv_layers, &mut session.draft_kv_layers);
     step_res
 }
 
-/// Slice row `[row_idx..row_idx+1]` along axis 1 of a `[1, seq, hidden]` device carry tensor on device.
-fn slice_hidden_row_on_device<'r, FWrap>(
+/// Slice rows `[start_row..start_row+count]` along the sequence axis of a `[1, seq, hidden]`
+/// device carry tensor directly on device via `copy_device_bytes` (ZERO graph compilation!).
+fn slice_hidden_rows_on_device<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
-    role: &str,
     hidden: &Tensor<'r>,
-    row_idx: usize,
+    start_row: usize,
+    count: usize,
     wrap_tensor: &FWrap,
 ) -> AuthorResult<Tensor<'r>>
 where
@@ -7025,27 +8014,44 @@ where
 {
     let desc = hidden.desc().clone();
     let seq_axis = if desc.shape.len() >= 3 { 1 } else { 0 };
-    if desc.shape[seq_axis] == 1 && row_idx == 0 {
+    if desc.shape[seq_axis] == count && start_row == 0 {
         return Ok(hidden.clone());
     }
-    let slot_configs_owned = host.slot_configs_map().cloned();
-    let graph = Ops::record_multi_with_context(
-        role,
-        host.ulysses_rank(),
-        &[("h", desc)],
-        host.weight_resolver(),
-        slot_configs_owned.as_ref(),
-        |ops, vals| Ok(vec![ops.slice(vals[0], seq_axis, row_idx, 1)?]),
+    let row_elems: usize = desc.shape[seq_axis + 1..].iter().product();
+    let row_bytes = row_elems * desc.dtype.byte_size();
+    let mut out_shape = desc.shape.clone();
+    out_shape[seq_axis] = count;
+    let out_desc = TensorDesc::new(out_shape, desc.dtype, desc.layout);
+    let out_rec = host.create_zeros(out_desc)?;
+    host.copy_device_bytes(
+        out_rec.0,
+        0,
+        hidden.handle_id(),
+        start_row * row_bytes,
+        count * row_bytes,
     )?;
-    let outs = host.run_graph_handles(&graph, &[hidden.handle_id()])?;
-    Ok(wrap_tensor(outs.into_iter().next().expect("1 out"), None))
+    Ok(wrap_tensor(out_rec, None))
+}
+
+/// Slice row `[row_idx..row_idx+1]` along axis 1 of a `[1, seq, hidden]` device carry tensor on device.
+fn slice_hidden_row_on_device<'r, FWrap>(
+    host: &mut (dyn RequestHost + '_),
+    _role: &str,
+    hidden: &Tensor<'r>,
+    row_idx: usize,
+    wrap_tensor: &FWrap,
+) -> AuthorResult<Tensor<'r>>
+where
+    FWrap: Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r>,
+{
+    slice_hidden_rows_on_device(host, hidden, row_idx, 1, wrap_tensor)
 }
 
 /// Construct device-resident shifted carries `[initial_carry (or zeros), h_all[0..seq_len - 1]]`
-/// along the sequence axis with ZERO D2H transfers (`cr-445` / Codex P4.4).
+/// along the sequence axis with ZERO D2H transfers and ZERO graph compilations (`cr-445` / Codex P4.4).
 fn build_shifted_prefill_carries_on_device<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
-    role: &str,
+    _role: &str,
     h_all: &Tensor<'r>,
     initial_carry: Option<&Tensor<'r>>,
     wrap_tensor: &FWrap,
@@ -7056,33 +8062,31 @@ where
     let desc = h_all.desc().clone();
     let seq_axis = if desc.shape.len() >= 3 { 1 } else { 0 };
     let seq_len = desc.shape[seq_axis];
-    let row0 = if let Some(prev) = initial_carry {
-        prev.clone()
-    } else {
-        let mut row0_shape = desc.shape.clone();
-        row0_shape[seq_axis] = 1;
-        let row0_desc = TensorDesc::new(row0_shape, desc.dtype, desc.layout);
-        let rec = host.create_zeros(row0_desc)?;
-        wrap_tensor(rec, None)
-    };
     if seq_len <= 1 {
-        return Ok(row0);
+        return if let Some(prev) = initial_carry {
+            Ok(prev.clone())
+        } else {
+            let mut row0_shape = desc.shape.clone();
+            row0_shape[seq_axis] = 1;
+            let row0_desc = TensorDesc::new(row0_shape, desc.dtype, desc.layout);
+            let rec = host.create_zeros(row0_desc)?;
+            Ok(wrap_tensor(rec, None))
+        };
     }
-    let row0_desc = row0.desc().clone();
-    let slot_configs_owned = host.slot_configs_map().cloned();
-    let graph = Ops::record_multi_with_context(
-        role,
-        host.ulysses_rank(),
-        &[("row0", row0_desc), ("h_all", desc)],
-        host.weight_resolver(),
-        slot_configs_owned.as_ref(),
-        |ops, vals| {
-            let prefix = ops.slice(vals[1], seq_axis, 0, seq_len - 1)?;
-            Ok(vec![ops.concat(&[vals[0], prefix], seq_axis)?])
-        },
+    let row_elems: usize = desc.shape[seq_axis + 1..].iter().product();
+    let row_bytes = row_elems * desc.dtype.byte_size();
+    let out_rec = host.create_zeros(desc)?;
+    if let Some(prev) = initial_carry {
+        host.copy_device_bytes(out_rec.0, 0, prev.handle_id(), 0, row_bytes)?;
+    }
+    host.copy_device_bytes(
+        out_rec.0,
+        row_bytes,
+        h_all.handle_id(),
+        0,
+        (seq_len - 1) * row_bytes,
     )?;
-    let outs = host.run_graph_handles(&graph, &[row0.handle_id(), h_all.handle_id()])?;
-    Ok(wrap_tensor(outs.into_iter().next().expect("1 out"), None))
+    Ok(wrap_tensor(out_rec, None))
 }
 
 fn publish_prefixes<'s, 'r: 's>(
@@ -7091,11 +8095,13 @@ fn publish_prefixes<'s, 'r: 's>(
     model: &'static Lm,
     config_digest: [u8; 32],
 ) -> AuthorResult<()> {
+    let authority_scope = host.authority_scope().map(str::to_owned);
+    let weights_rev = host.weights_revision();
     let entries: Vec<_> = sessions
         .filter(|s| {
             s.reusable && s.consumed > 0 && !(s.kv_layers.is_empty() && s.gdn_states.is_empty())
         })
-        .map(|s| prefix_input(s, model, config_digest, host.weights_revision()))
+        .map(|s| prefix_input(s, authority_scope.clone(), model, config_digest, weights_rev))
         .collect();
     if !entries.is_empty() {
         host.llm_prefix_store(entries)?;
@@ -7105,6 +8111,7 @@ fn publish_prefixes<'s, 'r: 's>(
 
 fn prefix_input(
     session: &Session<'_>,
+    authority_scope: Option<String>,
     model: &'static Lm,
     config_digest: [u8; 32],
     (weights_revision, adapter_digest): (u64, u64),
@@ -7142,6 +8149,7 @@ fn prefix_input(
         })
         .collect();
     LlmPrefixStoreInput {
+        authority_scope,
         role: session.role.clone(),
         model_ptr: model.semantic_id(),
         config_digest,
@@ -7163,7 +8171,10 @@ fn prefix_input(
 enum DecodeModeState {
     Lockstep {
         next_logits: Option<Vec<f32>>,
+        pending_fast_tok: Option<u32>,
         pending_forward_tok: Option<u32>,
+        use_device_argmax: bool,
+        warm_decode_cache: Option<WarmDecodeBindCache>,
         step_idx: u32,
     },
     Speculative {
@@ -7456,6 +8467,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             decode_steps: st.decode_steps,
         });
 
+        // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
+        // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
         if !matches!(stop_reason, StopReason::Cancelled) {
             validate_final_grammar(opts.grammar.as_ref(), &text)?;
         }
@@ -7568,13 +8581,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let mut previous = std::mem::replace(self.session, candidate);
 
                     let run_init_tx = || -> AuthorResult<Option<Generated>> {
+                    let active_scope = host.authority_scope().map(str::to_owned);
 
                     // 1. Resolve longest valid reusable prefix via the ONE unified validator
-                    //    (`validate_reusable_prefix`) checking binding identity, ordered tokens,
-                    //    1D + 4D M-RoPE positions, kinds, and full ordered media spans & layouts
-                    //    (`cr-445` / Codex P2)!
+                    //    (`validate_reusable_prefix`) checking authority scope, binding identity,
+                    //    ordered tokens, 1D + 4D M-RoPE positions, kinds, and full ordered media
+                    //    spans & layouts!
                     let query_media_spans = self.prompt.prefix_media_spans();
                     let query_cand = PrefixCandidate {
+                        authority_scope: active_scope.as_deref(),
                         role: &self.session.role,
                         model_ptr,
                         config_digest,
@@ -7597,6 +8612,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             || !self.session.gdn_states.is_empty();
                         let cached_media_spans = self.session.history.prefix_media_spans();
                         let cached_cand = PrefixCandidate {
+                            authority_scope: active_scope.as_deref(),
                             role: &self.session.role,
                             model_ptr: self.session.model_ptr.unwrap_or(usize::MAX),
                             config_digest: self.session.config_digest.unwrap_or([0u8; 32]),
@@ -7638,6 +8654,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         self.session.consumed = cached_len;
                     } else if self.session.reusable && real_shifted_draft.is_none() {
                         let query = LlmPrefixQuery {
+                            authority_scope: active_scope.clone(),
                             role: self.session.role.clone(),
                             model_ptr,
                             config_digest,
@@ -7774,6 +8791,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             false,
                             false,
                             false,
+                            false,
+                            false,
                             encoded_media.as_ref(),
                             &wrap_tensor,
                         );
@@ -7799,31 +8818,67 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         full_n,
                     )?;
 
-                    let prefill_out_res = run_lm_forward_step(
-                        host,
-                        self.session,
-                        model,
-                        config_digest,
-                        suffix_ids,
-                        &suffix_pos,
-                        prompt_has_mrope,
-                        cur,
-                        &[(suffix_len - 1) as i32],
-                        None,
-                        true,
-                        real_shifted_draft.is_some(),
-                        real_shifted_draft.is_some(),
-                        encoded_media.as_ref(),
-                        &wrap_tensor,
-                    );
-                    if let Some(em) = encoded_media {
-                        em.release_all(host);
+                    // Incremental 1-token continuation on an already-prefilled session (e.g.
+                    // teacher-forced logit parity evaluation with `max_tokens: 0`) routes through
+                    // `try_run_lm_decode_fast(use_argmax = false)` so graphed and eager sessions
+                    // execute the exact single-token decode graph path!
+                    let mut fast_inc_logits: Option<Vec<f32>> = None;
+                    if suffix_len == 1
+                        && cur > 0
+                        && real_shifted_draft.is_none()
+                        && encoded_media.is_none()
+                    {
+                        let mut one_warm = None;
+                        let pos0 = self.prompt.positions()[cur];
+                        if let Some(FastDecodeResult::Logits(l)) = try_run_lm_decode_fast(
+                            host,
+                            self.session,
+                            model,
+                            config_digest,
+                            suffix_ids[0],
+                            pos0,
+                            prompt_has_mrope,
+                            cur,
+                            false,
+                            &mut one_warm,
+                            &wrap_tensor,
+                        )? {
+                            fast_inc_logits = Some(l);
+                        }
                     }
-                    let prefill_out = prefill_out_res?;
-                    let next_logits = prefill_out.logits.ok_or_else(|| AuthorError::InvalidOp {
-                        op: "Request::generate".into(),
-                        detail: "prefill produced no logits".into(),
-                    })?;
+
+                    let (next_logits, prefill_hidden) = if let Some(fl) = fast_inc_logits {
+                        (fl, None)
+                    } else {
+                        let prefill_out_res = run_lm_forward_step(
+                            host,
+                            self.session,
+                            model,
+                            config_digest,
+                            suffix_ids,
+                            &suffix_pos,
+                            prompt_has_mrope,
+                            cur,
+                            &[(suffix_len - 1) as i32],
+                            None,
+                            true,
+                            real_shifted_draft.is_some(),
+                            real_shifted_draft.is_some(),
+                            false,
+                            false,
+                            encoded_media.as_ref(),
+                            &wrap_tensor,
+                        );
+                        if let Some(em) = encoded_media {
+                            em.release_all(host);
+                        }
+                        let prefill_out = prefill_out_res?;
+                        let nl = prefill_out.logits.ok_or_else(|| AuthorError::InvalidOp {
+                            op: "Request::generate".into(),
+                            detail: "prefill produced no logits".into(),
+                        })?;
+                        (nl, prefill_out.hidden)
+                    };
                     let prefill_us = prefill_t0.elapsed().as_micros() as u64;
                     if host.should_capture_prefill_logits() {
                         host.record_prefill_logits(next_logits.clone());
@@ -7833,7 +8888,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     //     P4.4): populate private `ShiftedOwnKv` draft KV across ALL suffix rows
                     //     `cached_len..prompt.len()` using true shifted target carries
                     //     `[prev_carry (or zeros), h_prefill[0..suffix_len - 1]]`!
-                    if let (Some(draft_fn), Some(h_all)) = (real_shifted_draft, prefill_out.hidden)
+                    if let (Some(draft_fn), Some(h_all)) = (real_shifted_draft, prefill_hidden)
                     {
                         let suffix_pos_1d = &self.prompt.positions()[cur..full_n];
                         let initial_carry =
@@ -7860,6 +8915,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             &h_prev_batch,
                             cur,
                             false,
+                            false,
                             &wrap_tensor,
                         )?;
                         let last_carry = slice_hidden_row_on_device(
@@ -7876,6 +8932,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let prompt_count = self.prompt.len() as u32;
 
                     let stream_acc = StreamAccumulator::new(
+                        host.active_stream_item(),
                         self.prompt.generation_prefix(),
                         self.opts.stop.as_slice().to_vec(),
                         matches!(self.opts.stream, Stream::Parts),
@@ -7891,7 +8948,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     } else {
                         DecodeModeState::Lockstep {
                             next_logits: Some(next_logits),
+                            pending_fast_tok: None,
                             pending_forward_tok: None,
+                            use_device_argmax: can_use_device_argmax(&self.opts, host),
+                            warm_decode_cache: None,
                             step_idx: 0,
                         }
                     };
@@ -7960,7 +9020,10 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 let step_res: AuthorResult<Option<StopReason>> = match &mut st.mode {
                     DecodeModeState::Lockstep {
                         next_logits,
+                        pending_fast_tok,
                         pending_forward_tok,
+                        use_device_argmax,
+                        warm_decode_cache,
                         step_idx,
                     } => (|| {
                         if host.is_cancelled() {
@@ -7986,17 +9049,24 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 decode_pos,
                                 st.prompt_has_mrope,
                                 decode_cursor,
+                                *use_device_argmax,
+                                warm_decode_cache,
                                 &wrap_tensor,
                             );
-                            let logits = match fast_res {
-                                Ok(Some(fl)) => fl,
+                            match fast_res {
+                                Ok(Some(FastDecodeResult::ArgmaxToken(tok_id))) => {
+                                    *pending_fast_tok = Some(tok_id);
+                                }
+                                Ok(Some(FastDecodeResult::Logits(fl))) => {
+                                    *next_logits = Some(fl);
+                                }
                                 Ok(None) => {
                                     let dec_pos_slice: Vec<i32> = if st.prompt_has_mrope {
                                         pack_mrope_1d_slice(&[decode_pos])
                                     } else {
                                         vec![decode_pos]
                                     };
-                                    match run_lm_forward_step(
+                                    let logits = match run_lm_forward_step(
                                         host,
                                         self.session,
                                         model,
@@ -8008,6 +9078,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &[0],
                                         None,
                                         true,
+                                        false,
+                                        false,
                                         false,
                                         false,
                                         None,
@@ -8029,7 +9101,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             }));
                                         }
                                         Err(e) => return Err(e),
-                                    }
+                                    };
+                                    *next_logits = Some(logits);
                                 }
                                 Err(e)
                                     if is_kv_capacity_err(&e)
@@ -8041,34 +9114,38 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     }));
                                 }
                                 Err(e) => return Err(e),
-                            };
+                            }
                             st.decode_us =
                                 st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
                             st.decode_steps = st.decode_steps.saturating_add(1);
                             self.session.consumed = decode_cursor + 1;
                             self.session.pending_token = None;
-                            *next_logits = Some(logits);
                         }
 
                         if host.is_cancelled() {
                             return Ok(Some(StopReason::Cancelled));
                         }
 
-                        let mut logits = next_logits.take().ok_or_else(|| AuthorError::InvalidOp {
-                            op: "Request::generate".into(),
-                            detail: "missing logits for lockstep decode step".into(),
-                        })?;
-                        let next_tok = select_next_token(
-                            host,
-                            &mut logits,
-                            self.session.history.ids(),
-                            &self.opts,
-                            &st.tok,
-                            &st.stream_acc.visible_text,
-                            st.stream_acc.in_thinking,
-                            self.session.rng_branch,
-                            u64::from(*step_idx),
-                        )?;
+                        let next_tok = if let Some(t) = pending_fast_tok.take() {
+                            t
+                        } else {
+                            let mut logits =
+                                next_logits.take().ok_or_else(|| AuthorError::InvalidOp {
+                                    op: "Request::generate".into(),
+                                    detail: "missing logits for lockstep decode step".into(),
+                                })?;
+                            select_next_token(
+                                host,
+                                &mut logits,
+                                self.session.history.ids(),
+                                &self.opts,
+                                &st.tok,
+                                &st.stream_acc.visible_text,
+                                st.stream_acc.in_thinking,
+                                self.session.rng_branch,
+                                u64::from(*step_idx),
+                            )?
+                        };
 
                         if self.opts.stop_tokens.as_slice().contains(&next_tok) {
                             return Ok(Some(StopReason::StopToken(next_tok)));
@@ -8234,10 +9311,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                         // 1. Obtain `k` draft proposals (diagnostic forced OR real `ShiftedOwnKv`
                         //    draft starting from exact caught-up `session.draft_consumed`).
+                        let round_t0 = Instant::now();
+                        let mut used_diagnostic_draft = false;
                         let mut first_proposal_logits: Option<Vec<f32>> = None;
+                        let draft_use_argmax = can_use_device_argmax(&self.opts, host)
+                            && !host.should_capture_draft_proposals();
                         let proposals: Vec<u32> = if let Some(forced) =
                             self.session.diagnostic_draft_rounds.pop_front()
                         {
+                            used_diagnostic_draft = true;
                             forced.into_iter().take(remaining_budget).collect()
                         } else if let Some(draft_fn) = *real_shifted_draft {
                             let k = (*force_draft_k).min(remaining_budget);
@@ -8251,7 +9333,11 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     .last()
                                     .unwrap_or(&(self.session.consumed as i32));
                                 let mut d_cur = self.session.draft_consumed;
-                                let mut draft_probe_hist = self.session.history.ids().to_vec();
+                                let mut draft_probe_hist = if draft_use_argmax {
+                                    Vec::new()
+                                } else {
+                                    self.session.history.ids().to_vec()
+                                };
                                 for j in 0..k {
                                     let d_out = run_draft_forward_step(
                                         host,
@@ -8264,27 +9350,33 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &cur_carry,
                                         d_cur,
                                         true,
+                                        draft_use_argmax,
                                         &wrap_tensor,
                                     )?;
                                     d_cur += 1;
                                     d_pos += 1;
-                                    let mut d_logits = d_out.logits.unwrap_or_default();
-                                    if j == 0 {
-                                        first_proposal_logits = Some(d_logits.clone());
-                                    }
-                                    let d_tok = select_next_token(
-                                        host,
-                                        &mut d_logits,
-                                        &draft_probe_hist,
-                                        &self.opts,
-                                        &st.tok,
-                                        &st.stream_acc.visible_text,
-                                        st.stream_acc.in_thinking,
-                                        self.session.rng_branch,
-                                        (st.generated_tokens.len() + j) as u64,
-                                    )?;
+                                    let d_tok = if let Some(toks) = d_out.argmax_tokens {
+                                        toks[0]
+                                    } else {
+                                        let mut d_logits = d_out.logits.unwrap_or_default();
+                                        if j == 0 && host.should_capture_draft_proposals() {
+                                            first_proposal_logits = Some(d_logits.clone());
+                                        }
+                                        let t = select_next_token(
+                                            host,
+                                            &mut d_logits,
+                                            &draft_probe_hist,
+                                            &self.opts,
+                                            &st.tok,
+                                            &st.stream_acc.visible_text,
+                                            st.stream_acc.in_thinking,
+                                            self.session.rng_branch,
+                                            (st.generated_tokens.len() + j) as u64,
+                                        )?;
+                                        draft_probe_hist.push(t);
+                                        t
+                                    };
                                     props.push(d_tok);
-                                    draft_probe_hist.push(d_tok);
                                     cur_tok = d_tok;
                                     if let Some(h_next) = d_out.hidden {
                                         cur_carry = h_next;
@@ -8307,21 +9399,34 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         //    selection / repair transaction (Codex P4.3): any error in verify,
                         //    masking, selection, recurrent rollback, or draft repair rolls back
                         //    cleanly so ZERO partial state or callbacks escape!
+                        //    On CUDA direct capture-safe verify (`M <= 8`), pre-round conv/GDN
+                        //    snapshots live in `spec_conv_snaps[0..keep]` & `spec_gdn_snaps[0]`
+                        //    so `interest_count()` stays `1` (ZERO COW churn, 100% graph replay!).
                         let pre_c = self.session.consumed;
                         let pre_draft_c = self.session.draft_consumed;
                         let pre_last_carry = self.session.last_target_carry.clone();
                         let has_recurrent = !self.session.conv_histories.is_empty()
                             || !self.session.gdn_states.is_empty();
-                        let saved_conv = if has_recurrent {
+                        let want_direct_verify = host.is_cuda_host()
+                            && (1..=8).contains(&(1 + k))
+                            && kv_bucket_capacity(pre_c + 1 + k).is_multiple_of(128)
+                            && self.session.kv_layers.iter().all(|l| {
+                                matches!(l.cache, Cache::Full)
+                                    && matches!(l.head_dim, 64 | 128 | 256)
+                                    && matches!(l.dtype, DType::Bf16 | DType::Fp16)
+                            });
+                        let saved_conv = if has_recurrent && !want_direct_verify {
                             Some(self.session.conv_histories.clone())
                         } else {
                             None
                         };
-                        let saved_gdn = if has_recurrent {
+                        let saved_gdn = if has_recurrent && !want_direct_verify {
                             Some(self.session.gdn_states.clone())
                         } else {
                             None
                         };
+                        let verify_use_argmax =
+                            want_direct_verify && can_use_device_argmax(&self.opts, host);
 
                         let mut verify_ids = Vec::with_capacity(1 + k);
                         verify_ids.push(anchor);
@@ -8339,6 +9444,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             verify_pos_1d.clone()
                         };
                         let out_rows: Vec<i32> = (0..=k as i32).collect();
+                        let mut verify_ran_direct = false;
 
                         let round_tx: AuthorResult<(
                             Vec<u32>,
@@ -8347,7 +9453,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             Option<StopReason>,
                             Option<(usize, Option<Tensor<'r>>)>,
                         )> = (|| {
-                            let decode_t0 = Instant::now();
                             let verify_out = run_lm_forward_step(
                                 host,
                                 self.session,
@@ -8362,24 +9467,36 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 true,
                                 real_shifted_draft.is_some(),
                                 real_shifted_draft.is_some(),
+                                want_direct_verify && has_recurrent,
+                                verify_use_argmax,
                                 None,
                                 &wrap_tensor,
                             )?;
-                            st.decode_us =
-                                st.decode_us.saturating_add(decode_t0.elapsed().as_micros() as u64);
-                            st.decode_steps = st.decode_steps.saturating_add(1);
+                            verify_ran_direct = verify_out.used_direct;
 
-                            let all_logits =
+                            let verify_argmax = verify_out.argmax_tokens;
+                            let all_logits = if verify_argmax.is_some() {
+                                Vec::new()
+                            } else {
                                 verify_out.logits.ok_or_else(|| AuthorError::InvalidOp {
                                     op: "Request::generate(speculative)".into(),
                                     detail: "verify forward produced no logits".into(),
-                                })?;
-                            let vocab = all_logits.len() / (1 + k);
+                                })?
+                            };
+                            let vocab = if verify_argmax.is_some() {
+                                0
+                            } else {
+                                all_logits.len() / (1 + k)
+                            };
 
                             // 3. Pure decision pass on scratch state: ZERO mutations to
                             //    `session.history`, ZERO `host.on_token_committed`, and ZERO
                             //    `host.emit_text_delta` until ALL fallible repairs succeed (`P4.3`)!
-                            let mut probe_history_ids = self.session.history.ids().to_vec();
+                            let mut probe_history_ids = if verify_argmax.is_some() {
+                                Vec::new()
+                            } else {
+                                self.session.history.ids().to_vec()
+                            };
                             let mut probe_stream = st.stream_acc.clone();
                             let mut tentative_accepted: Vec<u32> = Vec::with_capacity(k);
                             let mut matched = 0usize;
@@ -8387,19 +9504,23 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             let mut terminated_on_match: Option<StopReason> = None;
 
                             for j in 0..k {
-                                let mut row_logits =
-                                    all_logits[j * vocab..(j + 1) * vocab].to_vec();
-                                let target_tok = select_next_token(
-                                    host,
-                                    &mut row_logits,
-                                    &probe_history_ids,
-                                    &self.opts,
-                                    &st.tok,
-                                    &probe_stream.visible_text,
-                                    probe_stream.in_thinking,
-                                    self.session.rng_branch,
-                                    (st.generated_tokens.len() + tentative_accepted.len()) as u64,
-                                )?;
+                                let target_tok = if let Some(ref toks) = verify_argmax {
+                                    toks[j]
+                                } else {
+                                    let mut row_logits =
+                                        all_logits[j * vocab..(j + 1) * vocab].to_vec();
+                                    select_next_token(
+                                        host,
+                                        &mut row_logits,
+                                        &probe_history_ids,
+                                        &self.opts,
+                                        &st.tok,
+                                        &probe_stream.visible_text,
+                                        probe_stream.in_thinking,
+                                        self.session.rng_branch,
+                                        (st.generated_tokens.len() + tentative_accepted.len()) as u64,
+                                    )?
+                                };
                                 if target_tok == proposals[j] {
                                     if self.opts.stop_tokens.as_slice().contains(&target_tok) {
                                         terminated_on_match =
@@ -8412,7 +9533,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                     }
                                     matched += 1;
                                     tentative_accepted.push(target_tok);
-                                    probe_history_ids.push(target_tok);
+                                    if verify_argmax.is_none() {
+                                        probe_history_ids.push(target_tok);
+                                    }
                                     let piece_bytes =
                                         st.tok.decode_token_bytes(target_tok).unwrap_or_else(|| {
                                             st.tok
@@ -8438,55 +9561,69 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             }
 
                             if terminated_on_match.is_none() && matched == k {
-                                let mut bonus_logits =
-                                    all_logits[k * vocab..(k + 1) * vocab].to_vec();
-                                let bonus_tok = select_next_token(
-                                    host,
-                                    &mut bonus_logits,
-                                    &probe_history_ids,
-                                    &self.opts,
-                                    &st.tok,
-                                    &probe_stream.visible_text,
-                                    probe_stream.in_thinking,
-                                    self.session.rng_branch,
-                                    (st.generated_tokens.len() + tentative_accepted.len()) as u64,
-                                )?;
+                                let bonus_tok = if let Some(ref toks) = verify_argmax {
+                                    toks[k]
+                                } else {
+                                    let mut bonus_logits =
+                                        all_logits[k * vocab..(k + 1) * vocab].to_vec();
+                                    select_next_token(
+                                        host,
+                                        &mut bonus_logits,
+                                        &probe_history_ids,
+                                        &self.opts,
+                                        &st.tok,
+                                        &probe_stream.visible_text,
+                                        probe_stream.in_thinking,
+                                        self.session.rng_branch,
+                                        (st.generated_tokens.len() + tentative_accepted.len()) as u64,
+                                    )?
+                                };
                                 correction_or_bonus = Some(bonus_tok);
                             }
 
                             // 4. Execute ALL fallible state repairs BEFORE any publication,
                             //    callback, history mutation, or grammar advance (`P4.3`)!
                             let consumed_in_round = 1 + matched;
-                            if consumed_in_round < 1 + k
-                                && let (Some(conv_pre), Some(gdn_pre)) =
+                            if consumed_in_round < 1 + k && has_recurrent {
+                                if verify_ran_direct {
+                                    host.maybe_inject_speculative_repair_fault(
+                                        "recurrent_rollback",
+                                    )?;
+                                    restore_spec_snaps(host, self.session, consumed_in_round)?;
+                                } else if let (Some(conv_pre), Some(gdn_pre)) =
                                     (saved_conv.as_ref(), saved_gdn.as_ref())
-                            {
-                                self.session.conv_histories = conv_pre.clone();
-                                self.session.gdn_states = gdn_pre.clone();
-                                host.maybe_inject_speculative_repair_fault("recurrent_rollback")?;
-                                let accepted_ids = &verify_ids[..consumed_in_round];
-                                let accepted_pos: Vec<i32> = if st.prompt_has_mrope {
-                                    pack_mrope_1d_slice(&verify_pos_1d[..consumed_in_round])
-                                } else {
-                                    verify_pos_1d[..consumed_in_round].to_vec()
-                                };
-                                let _ = run_lm_forward_step(
-                                    host,
-                                    self.session,
-                                    model,
-                                    st.config_digest,
-                                    accepted_ids,
-                                    &accepted_pos,
-                                    st.prompt_has_mrope,
-                                    pre_c,
-                                    &[(consumed_in_round - 1) as i32],
-                                    Some(consumed_in_round),
-                                    false,
-                                    false,
-                                    false,
-                                    None,
-                                    &wrap_tensor,
-                                )?;
+                                {
+                                    self.session.conv_histories = conv_pre.clone();
+                                    self.session.gdn_states = gdn_pre.clone();
+                                    host.maybe_inject_speculative_repair_fault(
+                                        "recurrent_rollback",
+                                    )?;
+                                    let accepted_ids = &verify_ids[..consumed_in_round];
+                                    let accepted_pos: Vec<i32> = if st.prompt_has_mrope {
+                                        pack_mrope_1d_slice(&verify_pos_1d[..consumed_in_round])
+                                    } else {
+                                        verify_pos_1d[..consumed_in_round].to_vec()
+                                    };
+                                    let _ = run_lm_forward_step(
+                                        host,
+                                        self.session,
+                                        model,
+                                        st.config_digest,
+                                        accepted_ids,
+                                        &accepted_pos,
+                                        st.prompt_has_mrope,
+                                        pre_c,
+                                        &[(consumed_in_round - 1) as i32],
+                                        Some(consumed_in_round),
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        None,
+                                        &wrap_tensor,
+                                    )?;
+                                }
                             }
 
                             let mut next_draft_state = None;
@@ -8495,33 +9632,75 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             {
                                 host.maybe_inject_speculative_repair_fault("draft_repair")?;
                                 let mut repair_cur = self.session.draft_consumed;
-                                let mut prev_carry = self.session.last_target_carry.clone();
-                                for r in 0..consumed_in_round {
-                                    if let Some(ref pc) = prev_carry {
+                                let skip_r0 = !used_diagnostic_draft
+                                    && k > 0
+                                    && self.session.last_target_carry.is_some();
+                                if skip_r0 {
+                                    // Proposal step `j = 0` already ran `(anchor, last_target_carry)`
+                                    // at `pre_draft_c` with identical inputs & draft KV prefix!
+                                    repair_cur += 1;
+                                    if consumed_in_round > 1 {
+                                        let h_repair = slice_hidden_rows_on_device(
+                                            host,
+                                            &h_verify,
+                                            0,
+                                            consumed_in_round - 1,
+                                            &wrap_tensor,
+                                        )?;
                                         let _ = run_draft_forward_step(
                                             host,
                                             self.session,
                                             model,
                                             draft_fn,
                                             st.config_digest,
-                                            &[verify_ids[r]],
-                                            &[verify_pos_1d[r]],
-                                            pc,
+                                            &verify_ids[1..consumed_in_round],
+                                            &verify_pos_1d[1..consumed_in_round],
+                                            &h_repair,
                                             repair_cur,
+                                            false,
                                             false,
                                             &wrap_tensor,
                                         )?;
-                                        repair_cur += 1;
+                                        repair_cur += consumed_in_round - 1;
                                     }
-                                    prev_carry = Some(slice_hidden_row_on_device(
+                                    let new_carry = slice_hidden_row_on_device(
                                         host,
                                         &self.session.role,
                                         &h_verify,
-                                        r,
+                                        consumed_in_round - 1,
                                         &wrap_tensor,
-                                    )?);
+                                    )?;
+                                    next_draft_state = Some((repair_cur, Some(new_carry)));
+                                } else {
+                                    let mut prev_carry = self.session.last_target_carry.clone();
+                                    for r in 0..consumed_in_round {
+                                        if let Some(ref pc) = prev_carry {
+                                            let _ = run_draft_forward_step(
+                                                host,
+                                                self.session,
+                                                model,
+                                                draft_fn,
+                                                st.config_digest,
+                                                &[verify_ids[r]],
+                                                &[verify_pos_1d[r]],
+                                                pc,
+                                                repair_cur,
+                                                false,
+                                                false,
+                                                &wrap_tensor,
+                                            )?;
+                                            repair_cur += 1;
+                                        }
+                                        prev_carry = Some(slice_hidden_row_on_device(
+                                            host,
+                                            &self.session.role,
+                                            &h_verify,
+                                            r,
+                                            &wrap_tensor,
+                                        )?);
+                                    }
+                                    next_draft_state = Some((repair_cur, prev_carry));
                                 }
-                                next_draft_state = Some((repair_cur, prev_carry));
                             }
                             Ok((
                                 tentative_accepted,
@@ -8543,11 +9722,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             Err(err) => {
                                 // Roll back ALL round state atomically so ZERO speculative state,
                                 // text deltas, history, or grammar advances escape!
-                                if let Some(conv_pre) = saved_conv {
-                                    self.session.conv_histories = conv_pre;
-                                }
-                                if let Some(gdn_pre) = saved_gdn {
-                                    self.session.gdn_states = gdn_pre;
+                                if verify_ran_direct && has_recurrent {
+                                    let _ = restore_spec_snaps(host, self.session, 0);
+                                } else {
+                                    if let Some(conv_pre) = saved_conv {
+                                        self.session.conv_histories = conv_pre;
+                                    }
+                                    if let Some(gdn_pre) = saved_gdn {
+                                        self.session.gdn_states = gdn_pre;
+                                    }
                                 }
                                 self.session.consumed = pre_c;
                                 self.session.draft_consumed = pre_draft_c;
@@ -8562,15 +9745,25 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             }
                         };
 
+                        // Record full end-to-end speculative round time (draft + verify + repair).
+                        st.decode_us =
+                            st.decode_us.saturating_add(round_t0.elapsed().as_micros() as u64);
+                        st.decode_steps =
+                            st.decode_steps.saturating_add(consumed_in_round as u64);
+
                         // Final commit-or-cancel decision RIGHT BEFORE visible publication (Codex P4.3):
                         // if cancelled during verification/mask/repair, discard the entire uncommitted
                         // group and restore prior session cursors/recurrent state!
                         if host.is_cancelled() {
-                            if let Some(conv_pre) = saved_conv {
-                                self.session.conv_histories = conv_pre;
-                            }
-                            if let Some(gdn_pre) = saved_gdn {
-                                self.session.gdn_states = gdn_pre;
+                            if verify_ran_direct && has_recurrent {
+                                let _ = restore_spec_snaps(host, self.session, 0);
+                            } else {
+                                if let Some(conv_pre) = saved_conv {
+                                    self.session.conv_histories = conv_pre;
+                                }
+                                if let Some(gdn_pre) = saved_gdn {
+                                    self.session.gdn_states = gdn_pre;
+                                }
                             }
                             self.session.consumed = pre_c;
                             self.session.draft_consumed = pre_draft_c;
@@ -8592,11 +9785,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                         for &ct in &commit_toks {
                             if let Err(err) = host.on_token_committed(ct) {
-                                if let Some(conv_pre) = saved_conv {
-                                    self.session.conv_histories = conv_pre;
-                                }
-                                if let Some(gdn_pre) = saved_gdn {
-                                    self.session.gdn_states = gdn_pre;
+                                if verify_ran_direct && has_recurrent {
+                                    let _ = restore_spec_snaps(host, self.session, 0);
+                                } else {
+                                    if let Some(conv_pre) = saved_conv {
+                                        self.session.conv_histories = conv_pre;
+                                    }
+                                    if let Some(gdn_pre) = saved_gdn {
+                                        self.session.gdn_states = gdn_pre;
+                                    }
                                 }
                                 self.session.consumed = pre_c;
                                 self.session.draft_consumed = pre_draft_c;
@@ -8708,5 +9905,241 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod video_encoding_tests {
+    use super::*;
+    use crate::author::media::{ArtifactStore, RationalFps, VideoSpec};
+    use crate::author::net::MemoryWeightResolver;
+    use crate::exec::graph::TensorDesc;
+
+    #[test]
+    fn media_to_info_preserves_video_source_fps_timestamps_and_separate_sample_fps() {
+        let mut store = ArtifactStore::new();
+        let spec = VideoSpec::mp4(32, 32, RationalFps::new(24_000, 1000));
+        let frames: Vec<HostTensor> = (0..25)
+            .map(|i| {
+                HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![32, 32, 3], DType::U8),
+                    vec![(i as u8).saturating_mul(10); 32 * 32 * 3],
+                )
+                .unwrap()
+            })
+            .collect();
+        let video = store.register_video(&spec, frames, None).unwrap();
+        let explicit_ts: Vec<f64> = (0..25).map(|i| f64::from(i) / 24.0).collect();
+        let media = Media::Video {
+            video,
+            fps: 2.0,
+            frame_times: explicit_ts.clone(),
+        };
+        let info = media_to_info(&media);
+        assert_eq!(info.kind, MediaKind::Video);
+        assert_eq!(info.frames, 25);
+        assert!((info.fps - 24.0).abs() < 1e-4, "source fps must be 24.0, got {}", info.fps);
+        assert_eq!(info.sample_fps, Some(2.0), "target sample_fps must stay separate");
+        assert_eq!(info.frame_times, explicit_ts);
+    }
+
+    #[test]
+    fn video_vision_encoding_isolates_frame_pairs_with_zero_cross_pair_attention() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::author::facade::SessionRequestHost;
+        use crate::author::ops::Attn;
+        use crate::author::pipeline::RequestSpec;
+        use crate::author::session::AuthorSession;
+        use crate::{Engine, SmArch};
+
+        fn dummy_forward<'g>(
+            _o: &Ops<'g>,
+            _t: &Toks<'g>,
+            _p: &Pos<'g>,
+            _kv: &mut Kv<'g>,
+        ) -> AuthorResult<LmOut<'g>> {
+            Err(AuthorError::Unsupported {
+                op: "dummy_forward".into(),
+                detail: "not invoked by vision-only isolation test".into(),
+            })
+        }
+
+        // Mock MediaFn that runs real dense self-attention across ALL patches in one `Patches`
+        // invocation (`grid.temporal` pairs). If multiple video pairs were encoded in a single
+        // sequence, changing pair 1's pixels would contaminate pair 0's output via attention;
+        // with per-pair isolation (`grid.temporal == 1`), pair 0's output is bit-exact invariant
+        // to pair 1!
+        fn cross_patch_attn_pair<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
+            assert_eq!(
+                a.grid.temporal, 1,
+                "each video frame pair must be encoded independently with grid.temporal == 1"
+            );
+            // `[2, 3, 16, 16]` -> `[1, 4, 1, 384]` dense self-attention across all patches in call -> `[1, 4]`
+            let flat = o.reshape(a.data, [1, 4, 1, 384])?;
+            let attn = o.attention(flat, &[(flat, flat)], &Attn::new(1, 1, 384))?;
+            let attn_flat = o.reshape(attn, [1536])?;
+            let first4 = o.slice(attn_flat, 0, 0, 4)?;
+            let row = o.reshape(first4, [1, 4])?;
+            Ok(MediaRows {
+                primary: row,
+                deepstack: Vec::new(),
+            })
+        }
+
+        fn two_pair_layout(_f: &SlotFacts, _m: &MediaInfo) -> AuthorResult<MediaLayout> {
+            let tf = MediaTransform {
+                width: 16,
+                height: 16,
+                mean: [0.0; 3],
+                std: [1.0; 3],
+                patch_size: 8,
+                temporal_patch_size: 2,
+                merge_size: 2,
+            };
+            let pos = MediaPositions {
+                dims: [1, 1, 1],
+                temporal: vec![0],
+                height: vec![0],
+                width: vec![0],
+            };
+            Ok(MediaLayout {
+                pieces: vec![
+                    MediaPiece::Delimiter(vec![1]),
+                    MediaPiece::Span {
+                        source: SourceRange {
+                            start: 0,
+                            end: 13,
+                            times: vec![0.0, 0.5],
+                        },
+                        transform: tf.clone(),
+                        positions: pos.clone(),
+                        rows: 1,
+                    },
+                    MediaPiece::Delimiter(vec![2]),
+                    MediaPiece::Delimiter(vec![1]),
+                    MediaPiece::Span {
+                        source: SourceRange {
+                            start: 24,
+                            end: 25,
+                            times: vec![1.0, 1.0],
+                        },
+                        transform: tf,
+                        positions: pos,
+                        rows: 1,
+                    },
+                    MediaPiece::Delimiter(vec![2]),
+                ],
+            })
+        }
+
+        static TEST_LM: Lm = Lm {
+            forward: dummy_forward,
+            media: Some(MediaModel {
+                layout: two_pair_layout,
+                encode: cross_patch_attn_pair,
+            }),
+            draft: None,
+        };
+
+        let encode_with_pair1 = |pair1_val: u8| -> Vec<f32> {
+            let mut store = ArtifactStore::new();
+            let spec = VideoSpec::mp4(16, 16, RationalFps::new(24_000, 1000));
+            let mut frames = Vec::with_capacity(25);
+            for i in 0..25 {
+                let v = if i < 16 { 64u8 } else { pair1_val };
+                frames.push(
+                    HostTensor::from_raw(
+                        TensorDesc::contiguous(vec![16, 16, 3], DType::U8),
+                        vec![v; 16 * 16 * 3],
+                    )
+                    .unwrap(),
+                );
+            }
+            let video = store.register_video(&spec, frames, None).unwrap();
+            let media = Media::Video {
+                video,
+                fps: 2.0,
+                frame_times: (0..25).map(|i| f64::from(i) / 24.0).collect(),
+            };
+            let layout = two_pair_layout(
+                &SlotFacts::new("v", serde_json::json!({})),
+                &media_to_info(&media),
+            )
+            .unwrap();
+            let span = MediaSpan {
+                media_index: 0,
+                media,
+                start: 0,
+                len: 6,
+                digest: [0u8; 32],
+            };
+            let tokens = Tokens::from_parts(
+                vec![1, 10, 2, 1, 10, 2],
+                vec![span],
+                vec![
+                    TokenKind::Special,
+                    TokenKind::Vision,
+                    TokenKind::Special,
+                    TokenKind::Special,
+                    TokenKind::Vision,
+                    TokenKind::Special,
+                ],
+                vec![0, 1, 2, 3, 4, 5],
+                Vec::new(),
+                Some("v".to_owned()),
+                None,
+                None,
+                String::new(),
+                String::new(),
+                0,
+            )
+            .with_media_mrope(vec![layout], None, 6);
+
+            let engine = Engine::cpu(SmArch::Sm89);
+            let spec_req = RequestSpec::new(
+                1,
+                crate::author::pipeline::OperationId::new("test", "vision_isolation"),
+                crate::exec::HardwareBudget {
+                    usable_vram_bytes: 1 << 30,
+                    vram_cap_bytes: None,
+                    pcie_h2d_gbps: 25.0,
+                    steps: 1,
+                    block_compute_ms_hint: 1.0,
+                },
+            );
+            let mut session = AuthorSession::new(engine, spec_req);
+            let resolver = MemoryWeightResolver::new();
+            let mut host = SessionRequestHost::new(&mut session)
+                .with_resolver(&resolver)
+                .with_artifact_store(Arc::new(Mutex::new(store)));
+            let encoded = encode_media_spans_on_device(&mut host, "v", &TEST_LM, &tokens, 0, 6)
+                .unwrap()
+                .expect("expected encoded media");
+            let out = host
+                .readback_handle(encoded.primary_handle)
+                .unwrap()
+                .to_f32()
+                .unwrap();
+            encoded.release_all(&mut host);
+            out
+        };
+
+        let out_dark = encode_with_pair1(0);
+        let out_bright = encode_with_pair1(255);
+        // Primary tensor has 3 rows: [zero_pad_row, pair0_row, pair1_row] x 4 cols = 12 floats
+        // OR 2 rows [pair0_row, pair1_row] x 4 cols = 8 floats; check pair 0 invariant & pair 1 differs!
+        assert_eq!(out_dark.len(), out_bright.len());
+        assert_eq!(out_dark.len(), 8, "expected 2 pairs x 4 features");
+        assert_eq!(
+            &out_dark[0..4],
+            &out_bright[0..4],
+            "pair 0 vision encoding must be 100% isolated from pair 1 pixels"
+        );
+        assert_ne!(
+            &out_dark[4..8],
+            &out_bright[4..8],
+            "pair 1 vision encoding must reflect pair 1's own pixels"
+        );
     }
 }

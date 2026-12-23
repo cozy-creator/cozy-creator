@@ -55,6 +55,8 @@ pub fn derive_bindings(input: TokenStream) -> TokenStream {
 
 /// Derive exact field-level [`strassen::author::registry::WireSchema`] for structured record
 /// inputs/outputs used in `#[entrypoint]` signatures (invariant under Rust struct renames).
+/// A field may use a symmetric serde rename. For asymmetric keys, flattening,
+/// omission, or other custom serialization, describe the wire format explicitly.
 #[proc_macro_derive(WireSchema, attributes(wire))]
 pub fn derive_wire_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

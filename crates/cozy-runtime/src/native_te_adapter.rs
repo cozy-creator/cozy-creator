@@ -967,7 +967,7 @@ impl StrassenNativeTeService {
                 .iter()
                 .all(|r| matches!(r, TextEncodeRefMedia::Image(_)));
             match mode.trim().to_ascii_lowercase().as_str() {
-                "ref2va" | "ref2va_turbo" => {}
+                "ref2va" | "ref2va_turbo" | "preformatted" => {}
                 "fl2va" | "fl2va_turbo" | "fl2va_regenerate" | "minimax_h3_image"
                 | "qwen_image_2"
                     if images_only => {}
@@ -1017,6 +1017,7 @@ impl StrassenNativeTeService {
                 .as_deref()
                 .map(|m| m.trim().to_ascii_lowercase())
                 .unwrap_or_else(|| "ref2va".to_owned());
+            let is_preformatted = mode == "preformatted";
             let mut prompt_out = String::new();
             let mut audio_idx = 0usize;
             let mut pic_idx = 0usize;
@@ -1038,7 +1039,9 @@ impl StrassenNativeTeService {
                 match r {
                     TextEncodeRefMedia::Audio => {
                         audio_idx += 1;
-                        prompt_out.push_str(&format!("<Audio {audio_idx}>: "));
+                        if !is_preformatted {
+                            prompt_out.push_str(&format!("<Audio {audio_idx}>: "));
+                        }
                     }
                     TextEncodeRefMedia::Image(img) => {
                         pic_idx += 1;
@@ -1046,18 +1049,20 @@ impl StrassenNativeTeService {
                             .register_image_rgb8(img.width, img.height, img.rgb.clone())
                             .map_err(|e| Error::Config(format!("stage TE ref image: {e}")))?;
                         media_items.push(Media::Image(handle));
-                        if mode == "qwen_image_2" {
-                            if pic_idx > 1 {
-                                prompt_out.push(' ');
+                        if !is_preformatted {
+                            if mode == "qwen_image_2" {
+                                if pic_idx > 1 {
+                                    prompt_out.push(' ');
+                                }
+                                prompt_out
+                                    .push_str(&format!("<image{pic_idx}>{DEFAULT_MEDIA_MARKER}"));
+                            } else if mode == "minimax_h3_image" {
+                                prompt_out
+                                    .push_str(&format!("Picture {pic_idx}: {DEFAULT_MEDIA_MARKER}"));
+                            } else {
+                                prompt_out
+                                    .push_str(&format!("<Picture {pic_idx}>: {DEFAULT_MEDIA_MARKER}"));
                             }
-                            prompt_out
-                                .push_str(&format!("<image{pic_idx}>{DEFAULT_MEDIA_MARKER}"));
-                        } else if mode == "minimax_h3_image" {
-                            prompt_out
-                                .push_str(&format!("Picture {pic_idx}: {DEFAULT_MEDIA_MARKER}"));
-                        } else {
-                            prompt_out
-                                .push_str(&format!("<Picture {pic_idx}>: {DEFAULT_MEDIA_MARKER}"));
                         }
                     }
                     TextEncodeRefMedia::Video(vid) => {
@@ -1068,10 +1073,15 @@ impl StrassenNativeTeService {
                         }
                         if vid.has_audio {
                             audio_idx += 1;
-                            prompt_out.push_str(&format!("<Audio {audio_idx}>: "));
+                            if !is_preformatted {
+                                prompt_out.push_str(&format!("<Audio {audio_idx}>: "));
+                            }
                         }
                         vid_idx += 1;
-                        prompt_out.push_str(&format!("<Video {vid_idx}>: {DEFAULT_MEDIA_MARKER}"));
+                        if !is_preformatted {
+                            prompt_out
+                                .push_str(&format!("<Video {vid_idx}>: {DEFAULT_MEDIA_MARKER}"));
+                        }
                         let first = &vid.frames[0];
                         let fps_f64 = vid.source_fps.unwrap_or(vid.sample_fps).max(0.1);
                         let fps = RationalFps::new((fps_f64 * 1000.0).round().max(1.0) as u32, 1000);
@@ -1091,13 +1101,41 @@ impl StrassenNativeTeService {
                         let video_handle = artifacts
                             .register_video(&spec, frame_tensors, None)
                             .map_err(|e| Error::Config(format!("register TE ref video: {e}")))?;
+                        let frame_times = match vid.timestamps_sec.as_ref() {
+                            Some(ts) if ts.len() == vid.frames.len() => ts.clone(),
+                            Some(ts) => {
+                                return Err(Error::Config(format!(
+                                    "TE ref video timestamps_sec len {} != frames {}",
+                                    ts.len(),
+                                    vid.frames.len()
+                                )));
+                            }
+                            None => (0..vid.frames.len())
+                                .map(|i| (i as f64) / fps_f64)
+                                .collect(),
+                        };
                         media_items.push(Media::Video {
                             video: video_handle,
                             fps: vid.sample_fps as f32,
-                            frame_times: Vec::new(),
+                            frame_times,
                         });
                     }
                 }
+            }
+
+            if is_preformatted {
+                let formatted = if req.prompt.is_empty() {
+                    " ".to_owned()
+                } else {
+                    req.prompt.clone()
+                };
+                return Ok((
+                    formatted,
+                    media_items,
+                    resolved_drop_idx,
+                    req.add_special_tokens,
+                    req.parse_special,
+                ));
             }
 
             let body = if mode == "qwen_image_2" && req.prompt.is_empty() {
@@ -1139,7 +1177,7 @@ impl StrassenNativeTeService {
                     return Ok((formatted, Vec::new(), resolved_drop_idx, false, true));
                 }
                 "t2va" | "t2va_turbo" | "fl2va" | "fl2va_turbo" | "fl2va_regenerate" | "ref2va"
-                | "ref2va_turbo" | "minimax_h3_image" => {
+                | "ref2va_turbo" | "minimax_h3_image" | "preformatted" => {
                     let formatted = if req.prompt.is_empty() {
                         " ".to_owned()
                     } else {
@@ -1253,6 +1291,16 @@ impl StrassenNativeTeService {
     pub fn encode_with_tags(
         &self,
         req: &TextEncodeRequest,
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
+        self.encode_with_tags_staged(req, None)
+    }
+
+    /// Encode `req` while forwarding per-pair visual encoder / prefill stage heartbeats into
+    /// `on_stage` so long Ref2VA video encodings never hit the worker's 240s watchdog (`#5415`).
+    pub fn encode_with_tags_staged(
+        &self,
+        req: &TextEncodeRequest,
+        mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
         Self::validate_request(req).map_err(ModelError::Strassen)?;
 
@@ -1370,6 +1418,9 @@ impl StrassenNativeTeService {
                 .with_artifact_store(Arc::clone(&artifacts))
                 .with_slot_config_json(TE_SLOT_NAME, cfg_for_depth)
                 .with_tokenizer(TE_SLOT_NAME, tok_clone);
+            if let Some(cb) = on_stage {
+                host = host.with_stage_cb(move |stage| cb(stage));
+            }
             with_request(&mut host, |request| {
                 block_on(async move {
                     let encoded = request.encode_text(TE_SLOT_NAME, &enc_spec).await?;
@@ -1865,7 +1916,7 @@ impl<'a> NativeTeAdapter<'a> {
         svc: &StrassenNativeTeService,
         req: &TextEncodeRequest,
         mut memo_pending: Option<NativeMemoPending>,
-        on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
+        mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
         need_tags: bool,
     ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeMiss> {
         if memo_pending.is_none() && req.layer_indices.iter().any(|&idx| idx < 0) {
@@ -1889,10 +1940,10 @@ impl<'a> NativeTeAdapter<'a> {
                 NativeMemoLookup::Miss(pending) => memo_pending = pending,
             }
         }
-        if let Some(cb) = on_stage {
+        if let Some(cb) = on_stage.as_deref_mut() {
             cb("encoding prompt");
         }
-        match svc.encode_with_tags(req) {
+        match svc.encode_with_tags_staged(req, on_stage) {
             Ok((raw_out, tags)) => {
                 self.native_dispatch_count.fetch_add(1, Ordering::Relaxed);
                 let norm =

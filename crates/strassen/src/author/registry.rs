@@ -388,7 +388,7 @@ impl std::fmt::Debug for OperationRegistration {
 /// External packages register `&pkg::<OP>_REGISTRATION`; the same registry drives package
 /// discovery (`describe*`), schema-hash validation, pre-Load `needs` evaluation, and sealed
 /// `DispatchToken`-gated runtime dispatch.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct OperationRegistry {
     entries: BTreeMap<(String, String), &'static OperationRegistration>,
 }

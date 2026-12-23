@@ -409,12 +409,56 @@ __global__ void __launch_bounds__(256) dilated_causal_conv1d_hist_f32_kernel(
     }
 }
 
-__device__ __forceinline__ bool argmax_is_better(
+constexpr int32_t kArgmaxNone = INT_MAX;
+constexpr int32_t kArgmaxNoFinite = -1;
+constexpr int32_t kArgmaxNan = -2;
+
+__device__ __forceinline__ void argmax_update_elem(
     float val,
     int32_t idx,
-    float best_val,
-    int32_t best_idx) {
-    return (val > best_val) || (val == best_val && idx < best_idx);
+    float& best_val,
+    int32_t& best_idx) {
+    if (::isnan(val)) {
+        best_idx = kArgmaxNan;
+        best_val = 0.0f;
+        return;
+    }
+    if (best_idx == kArgmaxNan || !::isfinite(val)) {
+        return;
+    }
+    if (best_idx == kArgmaxNone || val > best_val || (val == best_val && idx < best_idx)) {
+        best_val = val;
+        best_idx = idx;
+    }
+}
+
+__device__ __forceinline__ void argmax_combine(
+    float o_val,
+    int32_t o_idx,
+    float& best_val,
+    int32_t& best_idx) {
+    if (best_idx == kArgmaxNan || o_idx == kArgmaxNan) {
+        best_idx = kArgmaxNan;
+        best_val = 0.0f;
+        return;
+    }
+    if (o_idx == kArgmaxNone) {
+        return;
+    }
+    if (best_idx == kArgmaxNone || o_val > best_val || (o_val == best_val && o_idx < best_idx)) {
+        best_val = o_val;
+        best_idx = o_idx;
+    }
+}
+
+__device__ __forceinline__ int32_t argmax_finalize_idx(int32_t idx) {
+    if (idx == kArgmaxNan) {
+        return kArgmaxNan;
+    }
+    if (idx == kArgmaxNone || idx < 0) {
+        return kArgmaxNoFinite;
+    }
+    return idx;
 }
 
 __global__ void __launch_bounds__(256) argmax_f32_stage1_kernel(
@@ -427,7 +471,7 @@ __global__ void __launch_bounds__(256) argmax_f32_stage1_kernel(
     __shared__ int32_t s_idx[8];
 
     float best_val = -INFINITY;
-    int32_t best_idx = INT_MAX;
+    int32_t best_idx = kArgmaxNone;
 
     const int32_t vec_end = vocab_size & ~3;
     int32_t start_scalar = 0;
@@ -440,42 +484,23 @@ __global__ void __launch_bounds__(256) argmax_f32_stage1_kernel(
         for (int32_t i4 = tid; i4 < n4; i4 += stride) {
             const float4 v4 = logits4[i4];
             const int32_t base = i4 << 2;
-            if (argmax_is_better(v4.x, base + 0, best_val, best_idx)) {
-                best_val = v4.x;
-                best_idx = base + 0;
-            }
-            if (argmax_is_better(v4.y, base + 1, best_val, best_idx)) {
-                best_val = v4.y;
-                best_idx = base + 1;
-            }
-            if (argmax_is_better(v4.z, base + 2, best_val, best_idx)) {
-                best_val = v4.z;
-                best_idx = base + 2;
-            }
-            if (argmax_is_better(v4.w, base + 3, best_val, best_idx)) {
-                best_val = v4.w;
-                best_idx = base + 3;
-            }
+            argmax_update_elem(v4.x, base + 0, best_val, best_idx);
+            argmax_update_elem(v4.y, base + 1, best_val, best_idx);
+            argmax_update_elem(v4.z, base + 2, best_val, best_idx);
+            argmax_update_elem(v4.w, base + 3, best_val, best_idx);
         }
         start_scalar = vec_end;
     }
 
     for (int32_t i = start_scalar + tid; i < vocab_size; i += stride) {
-        const float v = logits[i];
-        if (argmax_is_better(v, i, best_val, best_idx)) {
-            best_val = v;
-            best_idx = i;
-        }
+        argmax_update_elem(logits[i], i, best_val, best_idx);
     }
 
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float o_val = __shfl_xor_sync(0xffffffffu, best_val, off);
         const int32_t o_idx = __shfl_xor_sync(0xffffffffu, best_idx, off);
-        if (argmax_is_better(o_val, o_idx, best_val, best_idx)) {
-            best_val = o_val;
-            best_idx = o_idx;
-        }
+        argmax_combine(o_val, o_idx, best_val, best_idx);
     }
 
     const int lane = static_cast<int>(threadIdx.x & 31u);
@@ -488,22 +513,19 @@ __global__ void __launch_bounds__(256) argmax_f32_stage1_kernel(
 
     if (warp == 0) {
         float w_val = (lane < 8) ? s_val[lane] : -INFINITY;
-        int32_t w_idx = (lane < 8) ? s_idx[lane] : INT_MAX;
+        int32_t w_idx = (lane < 8) ? s_idx[lane] : kArgmaxNone;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
             const float o_val = __shfl_xor_sync(0xffffffffu, w_val, off);
             const int32_t o_idx = __shfl_xor_sync(0xffffffffu, w_idx, off);
-            if (argmax_is_better(o_val, o_idx, w_val, w_idx)) {
-                w_val = o_val;
-                w_idx = o_idx;
-            }
+            argmax_combine(o_val, o_idx, w_val, w_idx);
         }
         if (lane == 0) {
             if (scratch_vals != nullptr) {
                 scratch_vals[blockIdx.x] = w_val;
                 scratch_idxs[blockIdx.x] = w_idx;
             } else {
-                dst_token_id[0] = (w_idx == INT_MAX) ? 0 : w_idx;
+                dst_token_id[0] = argmax_finalize_idx(w_idx);
             }
         }
     }
@@ -518,24 +540,16 @@ __global__ void __launch_bounds__(256) argmax_f32_stage2_kernel(
     __shared__ int32_t s_idx[8];
 
     float best_val = -INFINITY;
-    int32_t best_idx = INT_MAX;
+    int32_t best_idx = kArgmaxNone;
     for (int32_t i = static_cast<int32_t>(threadIdx.x); i < nblocks; i += 256) {
-        const float v = scratch_vals[i];
-        const int32_t idx = scratch_idxs[i];
-        if (argmax_is_better(v, idx, best_val, best_idx)) {
-            best_val = v;
-            best_idx = idx;
-        }
+        argmax_combine(scratch_vals[i], scratch_idxs[i], best_val, best_idx);
     }
 
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float o_val = __shfl_xor_sync(0xffffffffu, best_val, off);
         const int32_t o_idx = __shfl_xor_sync(0xffffffffu, best_idx, off);
-        if (argmax_is_better(o_val, o_idx, best_val, best_idx)) {
-            best_val = o_val;
-            best_idx = o_idx;
-        }
+        argmax_combine(o_val, o_idx, best_val, best_idx);
     }
 
     const int lane = static_cast<int>(threadIdx.x & 31u);
@@ -548,18 +562,15 @@ __global__ void __launch_bounds__(256) argmax_f32_stage2_kernel(
 
     if (warp == 0) {
         float w_val = (lane < 8) ? s_val[lane] : -INFINITY;
-        int32_t w_idx = (lane < 8) ? s_idx[lane] : INT_MAX;
+        int32_t w_idx = (lane < 8) ? s_idx[lane] : kArgmaxNone;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
             const float o_val = __shfl_xor_sync(0xffffffffu, w_val, off);
             const int32_t o_idx = __shfl_xor_sync(0xffffffffu, w_idx, off);
-            if (argmax_is_better(o_val, o_idx, w_val, w_idx)) {
-                w_val = o_val;
-                w_idx = o_idx;
-            }
+            argmax_combine(o_val, o_idx, w_val, w_idx);
         }
         if (lane == 0) {
-            dst_token_id[0] = (w_idx == INT_MAX) ? 0 : w_idx;
+            dst_token_id[0] = argmax_finalize_idx(w_idx);
         }
     }
 }
