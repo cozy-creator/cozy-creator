@@ -231,6 +231,117 @@ fn stop_reason_wire(stop: &StopReason) -> &'static str {
     }
 }
 
+/// Aggregate per-item finish reasons into a single backward-compatible top-level summary without
+/// letting a later `"stop"` mask an earlier `"length"`, `"capacity"`, or `"cancelled"` item.
+fn aggregate_finish_reason(reasons: &[&'static str]) -> &'static str {
+    if reasons.contains(&"cancelled") {
+        "cancelled"
+    } else if reasons.contains(&"capacity") {
+        "capacity"
+    } else if reasons.contains(&"length") {
+        "length"
+    } else {
+        reasons.last().copied().unwrap_or("stop")
+    }
+}
+
+fn usage_wire_json(
+    prompt: u32,
+    cached: u32,
+    generated: u32,
+    drafted: u32,
+    accepted: u32,
+) -> Value {
+    json!({
+        "prompt_tokens": prompt,
+        "cached_tokens": cached,
+        "completion_tokens": generated,
+        "total_tokens": prompt.saturating_add(generated),
+        "drafted_tokens": drafted,
+        "accepted_tokens": accepted,
+    })
+}
+
+struct BatchCompletionSummary {
+    finish_reason: &'static str,
+    finish_reasons: Vec<&'static str>,
+    items: Vec<Value>,
+    usage: Value,
+    single_json: Option<Value>,
+    aligned_jsons: Option<Vec<Value>>,
+}
+
+fn summarize_batch_completion(
+    batch_output: bool,
+    has_schema: bool,
+    item_finishes: Vec<&'static str>,
+    item_usages: Vec<(u32, u32, u32, u32, u32)>,
+    item_jsons: Vec<Option<Value>>,
+) -> BatchCompletionSummary {
+    let mut total_prompt: u32 = 0;
+    let mut total_cached: u32 = 0;
+    let mut total_generated: u32 = 0;
+    let mut total_drafted: u32 = 0;
+    let mut total_accepted: u32 = 0;
+    let mut items = Vec::with_capacity(item_finishes.len());
+    for (idx, ((&finish, &(p, c, g, d, a)), parsed)) in item_finishes
+        .iter()
+        .zip(item_usages.iter())
+        .zip(item_jsons.iter())
+        .enumerate()
+    {
+        total_prompt = total_prompt.saturating_add(p);
+        total_cached = total_cached.saturating_add(c);
+        total_generated = total_generated.saturating_add(g);
+        total_drafted = total_drafted.saturating_add(d);
+        total_accepted = total_accepted.saturating_add(a);
+        let mut entry = json!({
+            "index": idx,
+            "finish_reason": finish,
+            "usage": usage_wire_json(p, c, g, d, a),
+        });
+        if has_schema {
+            entry["json"] = parsed.clone().unwrap_or(Value::Null);
+        }
+        items.push(entry);
+    }
+    let finish_reason = aggregate_finish_reason(&item_finishes);
+    let usage = usage_wire_json(
+        total_prompt,
+        total_cached,
+        total_generated,
+        total_drafted,
+        total_accepted,
+    );
+    let any_parsed = item_jsons.iter().any(Option::is_some);
+    let (single_json, aligned_jsons) = if has_schema && any_parsed {
+        if batch_output {
+            let single = if item_jsons.len() == 1 {
+                item_jsons[0].clone()
+            } else {
+                None
+            };
+            let aligned = item_jsons
+                .into_iter()
+                .map(|v| v.unwrap_or(Value::Null))
+                .collect();
+            (single, Some(aligned))
+        } else {
+            (item_jsons.into_iter().next().flatten(), None)
+        }
+    } else {
+        (None, None)
+    };
+    BatchCompletionSummary {
+        finish_reason,
+        finish_reasons: item_finishes,
+        items,
+        usage,
+        single_json,
+        aligned_jsons,
+    }
+}
+
 async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<Vec<String>> {
     let meta: LlmSlotMeta = req.config(LLM_META_SLOT)?;
     let model = select_lm_model(&meta.arch)?;
@@ -276,13 +387,9 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
     };
 
     let mut texts = Vec::with_capacity(plan.turns.len());
-    let mut parsed_jsons: Vec<Value> = Vec::new();
-    let mut total_prompt: u32 = 0;
-    let mut total_cached: u32 = 0;
-    let mut total_generated: u32 = 0;
-    let mut total_drafted: u32 = 0;
-    let mut total_accepted: u32 = 0;
-    let mut last_finish = "stop";
+    let mut item_finishes: Vec<&'static str> = Vec::with_capacity(plan.turns.len());
+    let mut item_usages: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(plan.turns.len());
+    let mut item_jsons: Vec<Option<Value>> = Vec::with_capacity(plan.turns.len());
 
     req.stage("answering");
     for (idx, turn) in plan.turns.iter().enumerate() {
@@ -390,46 +497,50 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
         } else {
             generated.text.clone()
         };
-        if plan.schema.is_some()
-            && !matches!(generated.stop, StopReason::Cancelled)
-            && let Ok(parsed) = serde_json::from_str::<Value>(final_text.trim())
+        let parsed_json = if plan.schema.is_some() && !matches!(generated.stop, StopReason::Cancelled)
         {
-            parsed_jsons.push(parsed);
-        }
-
-        total_prompt = total_prompt.saturating_add(generated.usage.prompt);
-        total_cached = total_cached.saturating_add(generated.usage.cached);
-        total_generated = total_generated.saturating_add(generated.usage.generated);
-        total_drafted = total_drafted.saturating_add(generated.usage.drafted);
-        total_accepted = total_accepted.saturating_add(generated.usage.accepted);
-        last_finish = stop_reason_wire(&generated.stop);
+            serde_json::from_str::<Value>(final_text.trim()).ok()
+        } else {
+            None
+        };
+        let finish = stop_reason_wire(&generated.stop);
+        item_finishes.push(finish);
+        item_usages.push((
+            generated.usage.prompt,
+            generated.usage.cached,
+            generated.usage.generated,
+            generated.usage.drafted,
+            generated.usage.accepted,
+        ));
+        item_jsons.push(parsed_json);
         texts.push(final_text);
-    }
 
-    if plan.schema.is_some() && !parsed_jsons.is_empty() {
-        if plan.batch_output {
-            if parsed_jsons.len() == 1 {
-                req.set_output_meta("json", parsed_jsons[0].clone());
-            }
-            req.set_output_meta("jsons", Value::Array(parsed_jsons));
-        } else if let Some(first) = parsed_jsons.into_iter().next() {
-            req.set_output_meta("json", first);
+        if matches!(generated.stop, StopReason::Cancelled) {
+            break;
         }
     }
-    req.set_output_meta("finish_reason", json!(last_finish));
+
+    let summary = summarize_batch_completion(
+        plan.batch_output,
+        plan.schema.is_some(),
+        item_finishes,
+        item_usages,
+        item_jsons,
+    );
+    if let Some(j) = summary.single_json {
+        req.set_output_meta("json", j);
+    }
+    if let Some(js) = summary.aligned_jsons {
+        req.set_output_meta("jsons", Value::Array(js));
+    }
+    req.set_output_meta("finish_reason", json!(summary.finish_reason));
+    if plan.batch_output || summary.finish_reasons.len() > 1 {
+        req.set_output_meta("finish_reasons", json!(summary.finish_reasons));
+    }
+    req.set_output_meta("items", Value::Array(summary.items));
     req.set_output_meta("arch", json!(meta.arch));
     req.set_output_meta("backend", json!("strassen-llm"));
-    req.set_output_meta(
-        "usage",
-        json!({
-            "prompt_tokens": total_prompt,
-            "cached_tokens": total_cached,
-            "completion_tokens": total_generated,
-            "total_tokens": total_prompt.saturating_add(total_generated),
-            "drafted_tokens": total_drafted,
-            "accepted_tokens": total_accepted,
-        }),
-    );
+    req.set_output_meta("usage", summary.usage);
     Ok(texts)
 }
 
@@ -1453,5 +1564,61 @@ mod tests {
             retired_err.to_string().contains("instructions"),
             "expected retired field refusal, got: {retired_err}"
         );
+    }
+
+    #[test]
+    fn mixed_batch_completion_preserves_per_item_finish_usage_and_json_alignment() {
+        // Case 1: item 0 completes cleanly (`stop`), item 1 truncates (`length`) — both
+        // individual finish reasons & usages are preserved and top-level summarizes `length`.
+        let s1 = summarize_batch_completion(
+            true,
+            false,
+            vec!["stop", "length"],
+            vec![(24, 0, 2, 0, 0), (25, 10, 24, 0, 0)],
+            vec![None, None],
+        );
+        assert_eq!(s1.finish_reason, "length");
+        assert_eq!(s1.finish_reasons, vec!["stop", "length"]);
+        assert_eq!(s1.items.len(), 2);
+        assert_eq!(s1.items[0]["finish_reason"], json!("stop"));
+        assert_eq!(s1.items[0]["usage"]["completion_tokens"], json!(2));
+        assert_eq!(s1.items[1]["finish_reason"], json!("length"));
+        assert_eq!(s1.items[1]["usage"]["completion_tokens"], json!(24));
+        assert_eq!(s1.items[1]["usage"]["cached_tokens"], json!(10));
+        assert_eq!(s1.usage["prompt_tokens"], json!(49));
+        assert_eq!(s1.usage["completion_tokens"], json!(26));
+        assert_eq!(s1.usage["total_tokens"], json!(75));
+
+        // Case 2: reversed order (`[length, stop]`) must NEVER hide truncation behind later `stop`!
+        // Also verifies schema JSON alignment when item 0 is truncated/invalid JSON and item 1 is valid.
+        let s2 = summarize_batch_completion(
+            true,
+            true,
+            vec!["length", "stop"],
+            vec![(30, 0, 24, 0, 0), (20, 0, 5, 0, 0)],
+            vec![None, Some(json!({"city": "Tokyo"}))],
+        );
+        assert_eq!(s2.finish_reason, "length");
+        assert_eq!(s2.finish_reasons, vec!["length", "stop"]);
+        assert_eq!(s2.single_json, None);
+        assert_eq!(
+            s2.aligned_jsons,
+            Some(vec![Value::Null, json!({"city": "Tokyo"})]),
+            "valid item 1 JSON must remain at index 1 instead of shifting into index 0"
+        );
+        assert_eq!(s2.items[0]["json"], Value::Null);
+        assert_eq!(s2.items[1]["json"], json!({"city": "Tokyo"}));
+
+        // Case 3: cancellation outranks length/capacity/stop.
+        let s3 = summarize_batch_completion(
+            true,
+            false,
+            vec!["stop", "cancelled"],
+            vec![(20, 0, 3, 0, 0), (20, 0, 1, 0, 0)],
+            vec![None, None],
+        );
+        assert_eq!(s3.finish_reason, "cancelled");
+        assert_eq!(s3.finish_reasons, vec!["stop", "cancelled"]);
+        assert_eq!(s3.items[1]["finish_reason"], json!("cancelled"));
     }
 }

@@ -10812,9 +10812,15 @@ fn connect_local_stream(endpoint: &Path) -> io::Result<LocalStream> {
 
 /// Connect to Calcifer/TensorD's listening IPC endpoint (Unix socket on Linux/macOS, Windows Named
 /// Pipe via `platform::ipc` on Windows) and serve `executor-api` commands until clean EOF.
+///
+/// Construct `ExecutorSession` (including static built-in plugin registration) BEFORE dialing the
+/// endpoint so any deterministic startup/registry failure exits before accept and surfaces as
+/// `EndedBeforeStart` with full stderr instead of a post-connect `Connection reset by peer`
+/// (`cr-454`).
 pub fn serve_connect(endpoint: &Path, config: ServerConfig) -> Result<()> {
+    let session = ExecutorSession::new(config);
     let stream = connect_local_stream(endpoint)?;
-    serve_ipc_stream(stream, config)
+    serve_ipc_stream_with_session(stream, session)
 }
 
 /// Accept one connection from a bound cross-platform `platform::ipc::LocalListener` and serve
