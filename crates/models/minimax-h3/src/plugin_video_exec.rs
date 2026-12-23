@@ -109,7 +109,8 @@ use crate::{
     H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_FRAMES, H3_TEXT_TAG,
     H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor, MinimaxH3Config,
     MinimaxH3Modulation, MinimaxH3Variant, align_num_frames, audio_latent_num_frames,
-    patchify_video_latents, unpatchify_video_latents, video_latent_num_frames,
+    h3_token_tags_from_token_kinds, patchify_video_latents, unpatchify_video_latents,
+    video_latent_num_frames,
 };
 
 /// Resource key for per-invoke unbound slots (`BTreeMap<String, (String, String)>`).
@@ -1436,12 +1437,7 @@ async fn encode_h3_qwen3vl_on_request<'r>(
             detail: format!("Qwen3-VL hidden_dim {hidden_last} != expected {expected_text_dim}"),
         });
     }
-    let token_tags: Vec<u8> = encoded
-        .meta
-        .kinds
-        .iter()
-        .map(|k| if matches!(k, TokenKind::Vision) { 0u8 } else { 1u8 })
-        .collect();
+    let token_tags = h3_token_tags_from_token_kinds(&encoded.meta.kinds);
     Ok((encoded.hidden, token_tags))
 }
 
