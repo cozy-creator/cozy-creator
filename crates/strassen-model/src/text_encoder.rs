@@ -432,8 +432,9 @@ pub trait TextEncoderService: Send + Sync {
         false
     }
 
-    /// Advisory GPU VRAM footprint (bytes) of this text encoder when running on the same device
-    /// as the caller (`0` when unknown, external, or host-only).
+    /// Legacy advisory metadata (`0` when unknown, external, or host-only). Never used to
+    /// reserve, allocate, or evict GPU memory; native encoders request space from their selected
+    /// graph plan via `encode_with_tags_scoped` / `encode_batch_scoped`.
     fn estimated_vram_bytes(&self) -> u64 {
         0
     }

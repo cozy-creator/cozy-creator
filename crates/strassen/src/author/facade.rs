@@ -6107,11 +6107,12 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         if graph.outputs.is_empty() {
             let output_bindings = BTreeMap::new();
-            let _ = self.session.execute_graph_with_bindings_capture(
+            let _ = self.session.execute_bound_with_parent(
                 graph,
                 &input_map,
                 &output_bindings,
                 allow_graph_capture,
+                self.encoder_parent.as_deref_mut(),
             )?;
             let st = self.session.stats();
             let h2d = st.host_to_device_input_bytes_last_run;
@@ -6134,11 +6135,12 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             output_bindings.insert(out_val, binding);
         }
-        let (bound_out, _) = self.session.execute_graph_with_bindings_capture(
+        let (bound_out, _) = self.session.execute_bound_with_parent(
             graph,
             &input_map,
             &output_bindings,
             allow_graph_capture,
+            self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;

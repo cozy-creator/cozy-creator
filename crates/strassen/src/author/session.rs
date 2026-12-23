@@ -23,7 +23,7 @@ use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
-use crate::exec::executor::{ExecBackend, ExecOutput, OomStepDownRunner, StepDownReceipt};
+use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{HardwareBudget, PlanLadder, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES};
@@ -516,6 +516,8 @@ pub struct AuthorSession {
     tier_floors: std::collections::HashMap<ExecutableKey, TierFloor>,
     #[cfg(test)]
     test_free_vram_override: Option<u64>,
+    #[cfg(test)]
+    test_same_cuda_device_override: Option<bool>,
     plan_cache_hits: u64,
     plan_cache_misses: u64,
     llm_prefix_cache: LlmPrefixCache,
@@ -543,64 +545,209 @@ impl EncoderParent<'_> {
         self.0.spec.cancel_token()
     }
 
+    /// Returns `true` when the caller and `engine` execute on the same live CUDA device.
+    pub fn same_cuda_device(&self, engine: &Engine) -> bool {
+        self.0.same_cuda_device_engine(engine)
+    }
+
+    /// Bytes of live caller-owned device tensors that cannot be evicted by ephemeral drains.
+    pub fn live_tensor_bytes(&self) -> u64 {
+        self.0.tensor_store().resident_tensor_bytes()
+    }
+
     /// Leave space for the caller's own previously resident working set on return.
     pub fn resume_headroom(&self) -> u64 {
         self.budget()
             .effective_cap_bytes()
             .saturating_sub(self.0.backend.resident_pinned_bytes())
             .saturating_sub(self.0.backend.allocated_arena_bytes() as u64)
+            .saturating_sub(self.0.backend.allocated_non_arena_scratch_bytes())
             .saturating_sub(self.0.tensor_store().resident_tensor_bytes())
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EncoderPressureInputs {
+    same_cuda_device: bool,
+    peak_bytes: u64,
+    encoder_resident_bytes: u64,
+    live_tensor_bytes: u64,
+    parent_pinned_bytes: u64,
+    parent_arena_bytes: u64,
+    parent_non_arena_scratch_bytes: u64,
+    parent_has_captured_graphs: bool,
+    parent_has_prefix_cache: bool,
+    effective_grant_bytes: u64,
+    free_vram_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncoderDrainAction {
+    None,
+    DrainKeepPinned { shortfall: u64 },
+    DrainAll { shortfall: u64 },
+}
+
+/// Pure pressure decision for nested text-encoder admission against a locked parent session.
+fn decide_encoder_pressure(inputs: EncoderPressureInputs) -> EncoderDrainAction {
+    if !inputs.same_cuda_device {
+        return EncoderDrainAction::None;
+    }
+    let ephemeral = inputs
+        .parent_arena_bytes
+        .saturating_add(inputs.parent_non_arena_scratch_bytes);
+    let has_reclaimable = inputs.parent_pinned_bytes > 0
+        || ephemeral > 0
+        || inputs.parent_has_captured_graphs
+        || inputs.parent_has_prefix_cache;
+    if !has_reclaimable {
+        return EncoderDrainAction::None;
+    }
+    let grant_gap = inputs
+        .peak_bytes
+        .max(inputs.encoder_resident_bytes)
+        .saturating_add(inputs.live_tensor_bytes)
+        .saturating_add(inputs.parent_pinned_bytes)
+        .saturating_add(ephemeral)
+        .saturating_sub(inputs.effective_grant_bytes);
+    let device_gap = inputs.free_vram_bytes.map_or(0, |free| {
+        inputs
+            .peak_bytes
+            .saturating_sub(inputs.encoder_resident_bytes)
+            .saturating_sub(free)
+    });
+    let shortfall = grant_gap.max(device_gap);
+    if shortfall == 0 {
+        return EncoderDrainAction::None;
+    }
+    if shortfall <= ephemeral
+        || (inputs.parent_pinned_bytes == 0 && !inputs.parent_has_prefix_cache)
+    {
+        EncoderDrainAction::DrainKeepPinned { shortfall }
+    } else {
+        EncoderDrainAction::DrainAll { shortfall }
+    }
+}
+
+/// Post-drain verification after [`EncoderDrainAction::DrainKeepPinned`]: escalate immediately
+/// to a full `parent.drain_ephemeral()` if physical free VRAM is still short while `parent`
+/// still holds reclaimable pinned weights or cached prefix tensors.
+fn should_escalate_after_keep_pinned_drain(
+    peak_bytes: u64,
+    encoder_resident_bytes: u64,
+    post_drain_free_vram_bytes: Option<u64>,
+    parent_has_remaining_reclaimable: bool,
+) -> bool {
+    parent_has_remaining_reclaimable
+        && post_drain_free_vram_bytes
+            .is_some_and(|free| peak_bytes.saturating_sub(encoder_resident_bytes) > free)
+}
+
 impl AuthorSession {
+    /// Borrow this session as an opaque [`EncoderParent`] capability for a nested text encode.
+    #[doc(hidden)]
+    pub fn encoder_parent(&mut self) -> EncoderParent<'_> {
+        EncoderParent(self)
+    }
+
+    fn same_cuda_device_engine(&self, other: &Engine) -> bool {
+        #[cfg(test)]
+        if let Some(ov) = self.test_same_cuda_device_override {
+            return ov;
+        }
+        let self_engine = self.backend.engine();
+        self_engine.is_cuda()
+            && other.is_cuda()
+            && self_engine.device_ordinal() == other.device_ordinal()
+    }
+
+    pub(crate) fn has_reclaimable_storage(&self) -> bool {
+        self.backend.has_reclaimable_storage() || !self.llm_prefix_cache.is_empty()
+    }
+
     fn make_room_for_encoder(&self, parent: &mut Self, peak: u64) {
         let engine = self.backend.engine();
-        if !engine.is_cuda()
-            || engine.device_ordinal() != parent.backend.engine().device_ordinal()
-        {
-            return;
-        }
+        let same_cuda_device = self.same_cuda_device_engine(parent.backend.engine());
         let pinned = parent.backend.resident_pinned_bytes();
         let arena = parent.backend.allocated_arena_bytes() as u64;
-        if pinned == 0 && arena == 0 {
-            return;
-        }
+        let non_arena_scratch = parent.backend.allocated_non_arena_scratch_bytes();
+        let captured_graphs = parent.backend.has_cached_captured_graphs();
+        let has_prefix_cache = !parent.llm_prefix_cache.is_empty();
         let resident = self
             .backend
             .resident_pinned_bytes()
             .saturating_add(self.backend.allocated_arena_bytes() as u64);
-        let live = parent
-            .tensor_store()
-            .resident_tensor_bytes()
-            .saturating_add(self.tensor_store().resident_tensor_bytes());
+        let parent_live = parent.tensor_store().resident_tensor_bytes();
+        let live = parent_live.saturating_add(self.tensor_store().resident_tensor_bytes());
+        // `self.spec.hw_budget` already reserves `parent_live` in `encode_scoped`; add
+        // `parent_live` back when deriving the combined `(self + parent)` device grant so
+        // `parent_live` is accounted once rather than twice.
         let grant = self
             .spec
             .hw_budget
             .effective_cap_bytes()
+            .saturating_add(parent_live)
             .min(parent.spec.hw_budget.effective_cap_bytes());
-        let grant_gap = peak
-            .max(resident)
-            .saturating_add(live)
-            .saturating_add(pinned)
-            .saturating_add(arena)
-            .saturating_sub(grant);
-        let device_gap = self.query_free_vram_bytes().map_or(0, |free| {
-            peak.saturating_sub(resident).saturating_sub(free)
+        let free_vram = if same_cuda_device {
+            self.query_free_vram_bytes()
+        } else {
+            None
+        };
+        let action = decide_encoder_pressure(EncoderPressureInputs {
+            same_cuda_device,
+            peak_bytes: peak,
+            encoder_resident_bytes: resident,
+            live_tensor_bytes: live,
+            parent_pinned_bytes: pinned,
+            parent_arena_bytes: arena,
+            parent_non_arena_scratch_bytes: non_arena_scratch,
+            parent_has_captured_graphs: captured_graphs,
+            parent_has_prefix_cache: has_prefix_cache,
+            effective_grant_bytes: grant,
+            free_vram_bytes: free_vram,
         });
-        let shortfall = grant_gap.max(device_gap);
-        if shortfall == 0 {
-            return;
-        }
         // The caller already holds this session's mutex. Its ordinary try_lock
         // reclaim hook cannot serve this nested request. Only retire idle backing.
-        if shortfall <= arena {
-            parent.drain_ephemeral_keep_pinned();
-        } else {
-            parent.drain_ephemeral();
+        match action {
+            EncoderDrainAction::None => return,
+            EncoderDrainAction::DrainKeepPinned { shortfall } => {
+                parent.drain_ephemeral_keep_pinned();
+                let _ = engine.flush_pending_persistent_vram();
+                let post_free = self.query_free_vram_bytes();
+                let escalated = should_escalate_after_keep_pinned_drain(
+                    peak,
+                    resident,
+                    post_free,
+                    parent.backend.resident_pinned_bytes() > 0
+                        || !parent.llm_prefix_cache.is_empty(),
+                );
+                if escalated {
+                    parent.drain_ephemeral();
+                    let _ = engine.flush_pending_persistent_vram();
+                }
+                tracing::debug!(
+                    peak,
+                    resident,
+                    live,
+                    grant,
+                    shortfall,
+                    escalated,
+                    "native encoder plan pressure (keep-pinned)"
+                );
+            }
+            EncoderDrainAction::DrainAll { shortfall } => {
+                parent.drain_ephemeral();
+                let _ = engine.flush_pending_persistent_vram();
+                tracing::debug!(
+                    peak,
+                    resident,
+                    live,
+                    grant,
+                    shortfall,
+                    "native encoder plan pressure (drain-all)"
+                );
+            }
         }
-        let _ = engine.flush_pending_persistent_vram();
-        tracing::debug!(peak, resident, live, grant, shortfall, "native encoder plan pressure");
     }
 
     pub fn new(engine: Arc<Engine>, spec: RequestSpec) -> Self {
@@ -631,6 +778,8 @@ impl AuthorSession {
             tier_floors: std::collections::HashMap::new(),
             #[cfg(test)]
             test_free_vram_override: None,
+            #[cfg(test)]
+            test_same_cuda_device_override: None,
             plan_cache_hits: 0,
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
@@ -1353,12 +1502,13 @@ impl AuthorSession {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
-        parent: Option<&mut AuthorSession>,
+        mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
         let (start_tier, cur_free) = self.resolve_start_tier(&key, &compiled.ladder);
-        if let Some(parent) = parent
-            && let Some(plan) = compiled.ladder.plans.get(start_tier)
+        let first_tier = start_tier.min(compiled.ladder.plans.len().saturating_sub(1));
+        if let Some(parent) = parent.as_deref_mut()
+            && let Some(plan) = compiled.ladder.plans.get(first_tier)
         {
             let outputs = output_bindings.iter().filter_map(|(v, b)| {
                 matches!(b, ExecOutputBinding::Device).then_some(*v)
@@ -1366,16 +1516,39 @@ impl AuthorSession {
             let peak = plan.peak_vram_with_surviving_outputs(graph, outputs);
             self.make_room_for_encoder(parent, peak);
         }
-        let (bound_out, step_down) = OomStepDownRunner::new()
-            .with_graph_capture(allow_graph_capture)
-            .run_bound_from_tier(
-                &compiled.graph,
-                &compiled.ladder,
-                start_tier,
-                &mut self.backend,
-                inputs,
-                output_bindings,
-            )?;
+        let run = |backend: &mut CudaExecBackend| {
+            OomStepDownRunner::new()
+                .with_graph_capture(allow_graph_capture)
+                .run_bound_from_tier(
+                    &compiled.graph,
+                    &compiled.ladder,
+                    first_tier,
+                    backend,
+                    inputs,
+                    output_bindings,
+                )
+        };
+        let (bound_out, step_down) = match run(&mut self.backend) {
+            Ok(ok) => ok,
+            Err(err @ (ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. })) => {
+                if let Some(parent) = parent.as_deref_mut()
+                    && !compiled.ladder.plans.is_empty()
+                    && self.same_cuda_device_engine(parent.backend.engine())
+                    && parent.has_reclaimable_storage()
+                {
+                    tracing::info!(
+                        %err,
+                        "native encoder OOM while locked parent still holds reclaimable storage; draining parent and retrying once"
+                    );
+                    parent.drain_ephemeral();
+                    let _ = self.backend.engine().flush_pending_persistent_vram();
+                    run(&mut self.backend)?
+                } else {
+                    return Err(err.into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        };
         self.update_tier_floor(key, step_down.winning_tier_index, cur_free);
         self.record_plan_telemetry(&compiled, step_down.winning_mode);
         let st = self.backend.stats();
@@ -1577,5 +1750,241 @@ mod tests {
 
         s.update_tier_floor(key.clone(), 0, s.test_free_vram_override);
         assert!(!s.tier_floors.contains_key(&key));
+    }
+
+    #[test]
+    fn encoder_pressure_decision_covers_all_regimes_and_escalation() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let base = EncoderPressureInputs {
+            same_cuda_device: true,
+            peak_bytes: 6 * GIB,
+            encoder_resident_bytes: 0,
+            live_tensor_bytes: 0,
+            parent_pinned_bytes: 12 * GIB,
+            parent_arena_bytes: 4 * GIB,
+            parent_non_arena_scratch_bytes: 0,
+            parent_has_captured_graphs: false,
+            parent_has_prefix_cache: false,
+            effective_grant_bytes: 24 * GIB,
+            free_vram_bytes: Some(8 * GIB),
+        };
+
+        // 1. Cross-device / non-CUDA skip never drains parent.
+        assert_eq!(
+            decide_encoder_pressure(EncoderPressureInputs {
+                same_cuda_device: false,
+                free_vram_bytes: Some(0),
+                ..base
+            }),
+            EncoderDrainAction::None
+        );
+
+        // 2. Shortfall == 0: fits inside grant (6 + 12 + 4 = 22 <= 24) and free VRAM (6 <= 8).
+        assert_eq!(decide_encoder_pressure(base), EncoderDrainAction::None);
+
+        // 3. Shortfall <= arena (grant gap = 2 GiB <= 4 GiB arena): keep pinned weights warm.
+        assert_eq!(
+            decide_encoder_pressure(EncoderPressureInputs {
+                peak_bytes: 10 * GIB,
+                free_vram_bytes: Some(12 * GIB),
+                ..base
+            }),
+            EncoderDrainAction::DrainKeepPinned { shortfall: 2 * GIB }
+        );
+
+        // 4. Shortfall > arena (grant gap = 5 GiB > 4 GiB arena): full parent drain.
+        assert_eq!(
+            decide_encoder_pressure(EncoderPressureInputs {
+                peak_bytes: 13 * GIB,
+                free_vram_bytes: Some(14 * GIB),
+                ..base
+            }),
+            EncoderDrainAction::DrainAll { shortfall: 5 * GIB }
+        );
+
+        // 5. Live tensors + surviving device outputs push a previously fitting plan over grant.
+        // Without live tensors: 6 + 12 + 4 = 22 <= 24 (None).
+        // With 3 GiB live tensors + 4 GiB surviving outputs (peak 6 -> 10): 10 + 3 + 12 + 4 - 24 = 5 GiB > 4 GiB arena.
+        assert_eq!(
+            decide_encoder_pressure(EncoderPressureInputs {
+                peak_bytes: 10 * GIB,
+                live_tensor_bytes: 3 * GIB,
+                free_vram_bytes: Some(12 * GIB),
+                ..base
+            }),
+            EncoderDrainAction::DrainAll { shortfall: 5 * GIB }
+        );
+
+        // 6. Non-arena idle scratch or captured CUDA graphs must still be drained when
+        //    `device_gap > 0`, even when `parent_pinned_bytes == 0 && parent_arena_bytes == 0`.
+        assert_eq!(
+            decide_encoder_pressure(EncoderPressureInputs {
+                parent_pinned_bytes: 0,
+                parent_arena_bytes: 0,
+                parent_non_arena_scratch_bytes: 512 * MIB,
+                free_vram_bytes: Some(6 * GIB - 256 * MIB),
+                ..base
+            }),
+            EncoderDrainAction::DrainKeepPinned {
+                shortfall: 256 * MIB,
+            }
+        );
+        assert_eq!(
+            decide_encoder_pressure(EncoderPressureInputs {
+                parent_pinned_bytes: 0,
+                parent_arena_bytes: 0,
+                parent_non_arena_scratch_bytes: 0,
+                parent_has_captured_graphs: true,
+                free_vram_bytes: Some(6 * GIB - 128 * MIB),
+                ..base
+            }),
+            EncoderDrainAction::DrainKeepPinned {
+                shortfall: 128 * MIB,
+            }
+        );
+        // Truly nothing reclaimable -> None.
+        assert_eq!(
+            decide_encoder_pressure(EncoderPressureInputs {
+                parent_pinned_bytes: 0,
+                parent_arena_bytes: 0,
+                parent_non_arena_scratch_bytes: 0,
+                parent_has_captured_graphs: false,
+                parent_has_prefix_cache: false,
+                free_vram_bytes: Some(0),
+                ..base
+            }),
+            EncoderDrainAction::None
+        );
+
+        // 7. Post-drain verification escalates to full drain iff free VRAM is still short and
+        //    reclaimable parent pinned/prefix storage remains.
+        assert!(!should_escalate_after_keep_pinned_drain(
+            8 * GIB,
+            2 * GIB,
+            Some(6 * GIB),
+            true,
+        ));
+        assert!(should_escalate_after_keep_pinned_drain(
+            8 * GIB,
+            2 * GIB,
+            Some(5 * GIB),
+            true,
+        ));
+        assert!(!should_escalate_after_keep_pinned_drain(
+            8 * GIB,
+            2 * GIB,
+            Some(5 * GIB),
+            false,
+        ));
+        assert!(!should_escalate_after_keep_pinned_drain(
+            8 * GIB,
+            2 * GIB,
+            None,
+            true,
+        ));
+    }
+
+    #[test]
+    fn execute_bound_with_parent_clamps_start_tier_and_retries_after_locked_parent_drain() {
+        let mut parent = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        parent.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        let populate_parent_arena = |p: &mut AuthorSession| {
+            let mut h = SessionRequestHost::new(p);
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&[1.0; 64], [64]).unwrap())).unwrap();
+                let _ = ready(r.compute(&x, |ops, t| ops.scale(t, 2.0))).unwrap();
+            });
+        };
+        populate_parent_arena(&mut parent);
+        assert!(parent.backend().allocated_arena_bytes() > 0);
+        assert!(parent.has_reclaimable_storage());
+        assert_eq!(parent.stats().drain_count, 0);
+
+        // Live tensor byte accounting + non-CUDA cross-device guard on `EncoderParent`.
+        let live = parent
+            .import_tensor(
+                TensorDesc::contiguous([64], crate::exec::graph::DType::F32),
+                &vec![0u8; 256],
+            )
+            .unwrap();
+        let mut child = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(2, 25.0, 1));
+        child.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        {
+            let parent_cap = parent.encoder_parent();
+            assert!(!parent_cap.same_cuda_device(child.backend().engine()));
+            assert_eq!(parent_cap.live_tensor_bytes(), 256);
+        }
+        parent.release_tensor(&live).unwrap();
+        assert_eq!(parent.encoder_parent().live_tensor_bytes(), 0);
+
+        // Locked-parent OOM retry: inject one-shot OOM on child's single-tier graph while parent
+        // holds reclaimable arena. `execute_bound_with_parent` must drain `parent` and retry once.
+        child.test_same_cuda_device_override = Some(true);
+        child.backend_mut().inject_oom_once_at_node = Some(crate::exec::graph::NodeId(0));
+        let out_vals: Vec<f32> = {
+            let mut parent_cap = parent.encoder_parent();
+            let mut h = SessionRequestHost::new(&mut child)
+                .with_encoder_parent(Some(&mut parent_cap));
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&[2.0; 64], [64]).unwrap())).unwrap();
+                let y = ready(r.compute(&x, |ops, t| ops.scale(t, 3.0)))
+                    .expect("OOM while locked parent has reclaimable storage must drain and retry");
+                ready(r.readback(&y)).unwrap().to_f32().unwrap()
+            })
+        };
+        assert_eq!(out_vals, vec![6.0; 64]);
+        assert_eq!(parent.stats().drain_count, 1);
+        assert!(!parent.has_reclaimable_storage());
+
+        // Negative control: once parent has no reclaimable storage, OOM fails without retrying.
+        child.backend_mut().inject_oom_once_at_node = Some(crate::exec::graph::NodeId(0));
+        let second_res: AuthorResult<Vec<f32>> = {
+            let mut parent_cap = parent.encoder_parent();
+            let mut h = SessionRequestHost::new(&mut child)
+                .with_encoder_parent(Some(&mut parent_cap));
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&[2.0; 64], [64]).unwrap())).unwrap();
+                let y = ready(r.compute(&x, |ops, t| ops.scale(t, 3.0)))?;
+                Ok(ready(r.readback(&y))?.to_f32().unwrap())
+            })
+        };
+        assert!(matches!(
+            second_res,
+            Err(AuthorError::Exec(ExecError::LadderExhausted { .. }))
+        ));
+        assert_eq!(parent.stats().drain_count, 1);
+
+        // `start_tier` clamp: an out-of-range remembered tier floor must still clamp to the last
+        // valid plan tier and run `make_room_for_encoder` instead of skipping pressure checks.
+        populate_parent_arena(&mut parent);
+        assert!(parent.has_reclaimable_storage());
+        let cached_key = *child
+            .plan_cache
+            .entries
+            .keys()
+            .next()
+            .expect("child plan cache populated");
+        child.drain_ephemeral();
+        child.tier_floors.insert(
+            cached_key,
+            TierFloor {
+                tier: 99,
+                free_vram_at_step_down: Some(0),
+            },
+        );
+        child.test_free_vram_override = Some(0);
+        {
+            let mut parent_cap = parent.encoder_parent();
+            let mut h = SessionRequestHost::new(&mut child)
+                .with_encoder_parent(Some(&mut parent_cap));
+            with_request(&mut h, |r| {
+                let x = ready(r.import(HostTensor::from_f32(&[2.0; 64], [64]).unwrap())).unwrap();
+                let _ = ready(r.compute(&x, |ops, t| ops.scale(t, 3.0))).unwrap();
+            });
+        }
+        assert_eq!(parent.stats().drain_count, 2);
+        assert!(!parent.has_reclaimable_storage());
     }
 }
