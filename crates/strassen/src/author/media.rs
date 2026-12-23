@@ -1398,18 +1398,14 @@ impl HostImage {
         }
     }
 
-    /// Convert into interleaved RGB8 bytes (compositing alpha over white if needed).
+    /// Convert into interleaved RGB8 bytes (compositing straight alpha over white when present).
     pub fn to_rgb8(&self) -> AuthorResult<Vec<u8>> {
         let pixels = (self.width as usize) * (self.height as usize);
         match self.format {
             HostPixelFormat::Rgb8 => Ok(self.bytes.clone()),
-            HostPixelFormat::Rgba8 => {
-                let mut rgb = Vec::with_capacity(pixels * 3);
-                for px in self.bytes.chunks_exact(4) {
-                    rgb.extend_from_slice(&px[..3]);
-                }
-                Ok(rgb)
-            }
+            HostPixelFormat::Rgba8 => Ok(strassen_media::image::composite_rgba8_over_white(
+                &self.bytes,
+            )),
             HostPixelFormat::Mask8 => {
                 let mut rgb = Vec::with_capacity(pixels * 3);
                 for &v in &self.bytes {
@@ -1428,10 +1424,12 @@ impl HostImage {
             HostPixelFormat::RgbaF32 => {
                 let mut rgb = Vec::with_capacity(pixels * 3);
                 for px in self.bytes.chunks_exact(16) {
+                    let a = f32::from_le_bytes([px[12], px[13], px[14], px[15]]).clamp(0.0, 1.0);
                     for ch in 0..3 {
                         let c = &px[ch * 4..(ch + 1) * 4];
-                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        rgb.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).clamp(0.0, 1.0);
+                        let blended = v * a + (1.0 - a);
+                        rgb.push((blended.clamp(0.0, 1.0) * 255.0).round() as u8);
                     }
                 }
                 Ok(rgb)
@@ -1638,14 +1636,19 @@ impl PixelSpec {
             alpha: AlphaMode::Drop,
         }
     }
+
+    pub const fn with_alpha(mut self, alpha: AlphaMode) -> Self {
+        self.alpha = alpha;
+        self
+    }
 }
 
 /// Channel layout encoded by `req.image` / `req.image_from_host` (`API-REVISION.md` A11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageChannels {
-    #[default]
     Rgb,
+    #[default]
     Rgba,
     Mask,
 }
@@ -1679,15 +1682,8 @@ pub struct ImageEncode {
 }
 
 impl ImageEncode {
+    /// Default lossless RGBA WebP (`ImageChannels::Rgba`, `[-1, 1]` tensor range).
     pub const fn webp() -> Self {
-        Self {
-            channels: ImageChannels::Rgb,
-            codec: ImageCodec::Webp,
-            range: PixelRange::NegOneToOne,
-        }
-    }
-
-    pub const fn rgba_webp() -> Self {
         Self {
             channels: ImageChannels::Rgba,
             codec: ImageCodec::Webp,
@@ -1695,9 +1691,23 @@ impl ImageEncode {
         }
     }
 
-    pub const fn png() -> Self {
+    pub const fn rgba_webp() -> Self {
+        Self::webp()
+    }
+
+    /// Explicit 3-channel RGB WebP (no alpha channel).
+    pub const fn rgb_webp() -> Self {
         Self {
             channels: ImageChannels::Rgb,
+            codec: ImageCodec::Webp,
+            range: PixelRange::NegOneToOne,
+        }
+    }
+
+    /// Default 4-channel RGBA PNG (`ImageChannels::Rgba`, `[-1, 1]` tensor range).
+    pub const fn png() -> Self {
+        Self {
+            channels: ImageChannels::Rgba,
             codec: ImageCodec::Png,
             range: PixelRange::NegOneToOne,
         }
@@ -1708,6 +1718,15 @@ impl ImageEncode {
             channels: ImageChannels::Rgba,
             codec: ImageCodec::Png,
             range: PixelRange::ZeroToOne,
+        }
+    }
+
+    /// Explicit 3-channel RGB PNG (no alpha channel).
+    pub const fn rgb_png() -> Self {
+        Self {
+            channels: ImageChannels::Rgb,
+            codec: ImageCodec::Png,
+            range: PixelRange::NegOneToOne,
         }
     }
 
@@ -2859,18 +2878,18 @@ impl ArtifactStore {
         (id, grant)
     }
 
-    /// Register raw interleaved RGB8 pixels as an immutable [`Image`] handle.
-    pub fn register_image_rgb8(
+    /// Register raw interleaved RGBA8 pixels as an immutable [`Image`] handle (RGBA PNG).
+    pub fn register_image_rgba8(
         &mut self,
         width: u32,
         height: u32,
-        rgb8: Vec<u8>,
+        rgba8: Vec<u8>,
     ) -> AuthorResult<Image> {
-        let host = HostImage::from_rgb8(width, height, rgb8)?;
+        let host = HostImage::from_rgba8(width, height, rgba8)?;
         let encoded =
-            strassen_media::image::encode_png_rgb(host.bytes(), width, height).map_err(|e| {
+            strassen_media::image::encode_png_rgba(host.bytes(), width, height).map_err(|e| {
                 AuthorError::InvalidOp {
-                    op: "ArtifactStore::register_image_rgb8".into(),
+                    op: "ArtifactStore::register_image_rgba8".into(),
                     detail: e.to_string(),
                 }
             })?;
@@ -2897,6 +2916,19 @@ impl ArtifactStore {
         )
     }
 
+    /// Register raw interleaved RGB8 pixels as an immutable [`Image`] handle (promoted to opaque
+    /// RGBA8 PNG so every registered image uses RGBA by default).
+    pub fn register_image_rgb8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgb8: Vec<u8>,
+    ) -> AuthorResult<Image> {
+        let host = HostImage::from_rgb8(width, height, rgb8)?;
+        let rgba8 = host.to_rgba8()?;
+        self.register_image_rgba8(width, height, rgba8)
+    }
+
     /// Register a [`HostImage`] encoded according to `enc` as an immutable [`Image`] handle.
     pub fn register_host_image(
         &mut self,
@@ -2904,6 +2936,14 @@ impl ArtifactStore {
         enc: &ImageEncode,
     ) -> AuthorResult<Image> {
         let (w, h) = (host.width(), host.height());
+        let host = if enc.channels == ImageChannels::Rgba
+            && matches!(enc.codec, ImageCodec::Png | ImageCodec::Webp)
+            && host.format() != HostPixelFormat::Rgba8
+        {
+            HostImage::from_rgba8(w, h, host.to_rgba8()?)?
+        } else {
+            host
+        };
         let encoded = encode_host_image(&host, enc)?;
         let media_type = enc.codec.media_type().to_owned();
         let digest = sha256_digest(&encoded);
@@ -2942,21 +2982,21 @@ impl ArtifactStore {
         let host = if media_type == "image/webp" {
             match strassen_media::image::decode_webp_lossless_rgba(&encoded) {
                 Ok((rgba, dw, dh)) => HostImage::from_rgba8(dw, dh, rgba)?,
-                Err(_) => HostImage::from_rgb8(
+                Err(_) => HostImage::from_rgba8(
                     width,
                     height,
-                    vec![0u8; (width as usize) * (height as usize) * 3],
+                    vec![0u8; (width as usize) * (height as usize) * 4],
                 )?,
             }
-        } else if encoded.len() == (width as usize) * (height as usize) * 3 {
-            HostImage::from_rgb8(width, height, encoded.clone())?
         } else if encoded.len() == (width as usize) * (height as usize) * 4 {
             HostImage::from_rgba8(width, height, encoded.clone())?
+        } else if encoded.len() == (width as usize) * (height as usize) * 3 {
+            HostImage::from_rgb8(width, height, encoded.clone())?
         } else {
-            HostImage::from_rgb8(
+            HostImage::from_rgba8(
                 width,
                 height,
-                vec![0u8; (width as usize) * (height as usize) * 3],
+                vec![0u8; (width as usize) * (height as usize) * 4],
             )?
         };
         self.entries.insert(
@@ -3690,20 +3730,35 @@ pub(crate) fn host_tensor_to_image(
             });
         }
     };
-    let expected_c = match enc.channels {
-        ImageChannels::Rgb => 3,
-        ImageChannels::Rgba => 4,
-        ImageChannels::Mask => 1,
+    let out_c = match enc.channels {
+        ImageChannels::Rgb => {
+            if c != 3 {
+                return Err(AuthorError::InvalidShape {
+                    op: "Request::image".into(),
+                    detail: format!("ImageEncode Rgb expects 3 channels, got {c}"),
+                });
+            }
+            3
+        }
+        ImageChannels::Rgba => {
+            if c != 3 && c != 4 {
+                return Err(AuthorError::InvalidShape {
+                    op: "Request::image".into(),
+                    detail: format!("ImageEncode Rgba expects 3 or 4 channels, got {c}"),
+                });
+            }
+            4
+        }
+        ImageChannels::Mask => {
+            if c != 1 {
+                return Err(AuthorError::InvalidShape {
+                    op: "Request::image".into(),
+                    detail: format!("ImageEncode Mask expects 1 channel, got {c}"),
+                });
+            }
+            1
+        }
     };
-    if c != expected_c {
-        return Err(AuthorError::InvalidShape {
-            op: "Request::image".into(),
-            detail: format!(
-                "ImageEncode {:?} expects {expected_c} channel(s), got {c}",
-                enc.channels
-            ),
-        });
-    }
     let vals = tensor.to_f32()?;
     let hw = h * w;
     let to_u8 = |v: f32| -> u8 {
@@ -3717,12 +3772,15 @@ pub(crate) fn host_tensor_to_image(
         };
         (unit.clamp(0.0, 1.0) * 255.0).round() as u8
     };
-    let mut out = Vec::with_capacity(hw * c);
+    let mut out = Vec::with_capacity(hw * out_c);
     for y in 0..h {
         for x in 0..w {
             let pix = y * w + x;
             for ch in 0..c {
                 out.push(to_u8(vals[ch * hw + pix]));
+            }
+            if out_c == 4 && c == 3 {
+                out.push(255);
             }
         }
     }
@@ -3738,14 +3796,14 @@ fn encode_host_image(host: &HostImage, enc: &ImageEncode) -> AuthorResult<Vec<u8
     let (w, h) = (host.width(), host.height());
     match (enc.codec, enc.channels) {
         (ImageCodec::Png, ImageChannels::Rgba) => {
-            let rgba = match host.format() {
-                HostPixelFormat::Rgba8 => host.bytes().to_vec(),
-                _ => {
-                    let rgb = host.to_rgb8()?;
-                    strassen_media::image::rgb8_to_rgba8(&rgb)
-                }
+            let owned;
+            let rgba = if host.format() == HostPixelFormat::Rgba8 {
+                host.bytes()
+            } else {
+                owned = host.to_rgba8()?;
+                &owned
             };
-            strassen_media::image::encode_png_rgba(&rgba, w, h).map_err(|e| {
+            strassen_media::image::encode_png_rgba(rgba, w, h).map_err(|e| {
                 AuthorError::InvalidOp {
                     op: "encode_host_image".into(),
                     detail: e.to_string(),
@@ -3753,14 +3811,14 @@ fn encode_host_image(host: &HostImage, enc: &ImageEncode) -> AuthorResult<Vec<u8
             })
         }
         (ImageCodec::Webp, ImageChannels::Rgba) => {
-            let rgba = match host.format() {
-                HostPixelFormat::Rgba8 => host.bytes().to_vec(),
-                _ => {
-                    let rgb = host.to_rgb8()?;
-                    strassen_media::image::rgb8_to_rgba8(&rgb)
-                }
+            let owned;
+            let rgba = if host.format() == HostPixelFormat::Rgba8 {
+                host.bytes()
+            } else {
+                owned = host.to_rgba8()?;
+                &owned
             };
-            strassen_media::image::encode_webp_rgba(&rgba, w, h).map_err(|e| {
+            strassen_media::image::encode_webp_rgba(rgba, w, h).map_err(|e| {
                 AuthorError::InvalidOp {
                     op: "encode_host_image".into(),
                     detail: e.to_string(),
@@ -3917,5 +3975,73 @@ mod tests {
         assert_eq!(win.len(), 3);
         assert_eq!(win[0].to_f32().unwrap(), vec![3.0_f32; 16]);
         assert_eq!(win[2].to_f32().unwrap(), vec![5.0_f32; 16]);
+    }
+
+    #[test]
+    fn image_encode_defaults_to_rgba_promotes_opaque_tensors_and_composites_rgb8_over_white() {
+        assert_eq!(ImageChannels::default(), ImageChannels::Rgba);
+        assert_eq!(ImageEncode::webp().channels, ImageChannels::Rgba);
+        assert_eq!(ImageEncode::png().channels, ImageChannels::Rgba);
+        assert_eq!(ImageEncode::rgb_webp().channels, ImageChannels::Rgb);
+        assert_eq!(ImageEncode::rgb_png().channels, ImageChannels::Rgb);
+
+        // 3-channel opaque tensor under default RGBA ImageEncode promotes cleanly to A = 255.
+        let t3 = HostTensor::from_f32(&[1.0, -1.0, 0.0, 0.0, -1.0, 1.0], [1, 3, 1, 2]).unwrap();
+        let h3 = host_tensor_to_image(&t3, &ImageEncode::webp()).unwrap();
+        assert_eq!(h3.format(), HostPixelFormat::Rgba8);
+        assert_eq!(h3.bytes(), &[255, 128, 0, 255, 0, 128, 255, 255]);
+
+        // 4-channel transparent tensor preserves exact alpha through WebP & PNG encoding.
+        let t4 = HostTensor::from_f32(
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5],
+            [1, 4, 1, 2],
+        )
+        .unwrap();
+        let h4 = host_tensor_to_image(&t4, &ImageEncode::webp().with_range(PixelRange::ZeroToOne))
+            .unwrap();
+        assert_eq!(h4.format(), HostPixelFormat::Rgba8);
+        assert_eq!(h4.bytes(), &[255, 0, 0, 0, 0, 0, 255, 128]);
+
+        let mut store = ArtifactStore::new();
+        let webp_img = store
+            .register_host_image(h4.clone(), &ImageEncode::webp())
+            .unwrap();
+        let webp_bytes = store.resolve_image_encoded_bytes(&webp_img).unwrap();
+        let hdr = strassen_media::image::decode_webp_lossless_header(webp_bytes).unwrap();
+        assert!(hdr.alpha_is_used);
+        let (dec_rgba, dw, dh) = strassen_media::image::decode_webp_lossless_rgba(webp_bytes).unwrap();
+        assert_eq!((dw, dh), (2, 1));
+        assert_eq!(dec_rgba, h4.bytes());
+
+        let png_img = store
+            .register_host_image(h4.clone(), &ImageEncode::png())
+            .unwrap();
+        let png_bytes = store.resolve_image_encoded_bytes(&png_img).unwrap();
+        assert_eq!(png_bytes[25], 6, "default PNG must write RGBA (color_type=6)");
+
+        // Explicit rgb_png() writes 3-channel RGB PNG (color_type=2) composited over white.
+        let rgb_png_img = store
+            .register_host_image(h4.clone(), &ImageEncode::rgb_png())
+            .unwrap();
+        assert_eq!(store.resolve_image_encoded_bytes(&rgb_png_img).unwrap()[25], 2);
+
+        // `register_image_rgba8` and `register_image_rgb8` both store RGBA8 + RGBA PNG.
+        let reg_rgba = store
+            .register_image_rgba8(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 0])
+            .unwrap();
+        assert_eq!(store.resolve_image_encoded_bytes(&reg_rgba).unwrap()[25], 6);
+        let opened_rgba = store.resolve_image(&reg_rgba).unwrap();
+        assert_eq!(opened_rgba.format(), HostPixelFormat::Rgba8);
+        assert_eq!(opened_rgba.bytes(), &[255, 0, 0, 255, 0, 255, 0, 0]);
+        // `to_rgb8()` composites straight alpha over white (never leaks hidden green under A=0!).
+        assert_eq!(opened_rgba.to_rgb8().unwrap(), vec![255, 0, 0, 255, 255, 255]);
+
+        let reg_rgb = store
+            .register_image_rgb8(1, 1, vec![10, 20, 30])
+            .unwrap();
+        assert_eq!(store.resolve_image_encoded_bytes(&reg_rgb).unwrap()[25], 6);
+        let opened_rgb = store.resolve_image(&reg_rgb).unwrap();
+        assert_eq!(opened_rgb.format(), HostPixelFormat::Rgba8);
+        assert_eq!(opened_rgb.bytes(), &[10, 20, 30, 255]);
     }
 }

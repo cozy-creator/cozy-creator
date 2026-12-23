@@ -2150,6 +2150,19 @@ impl<'r> Request<'r> {
         Video::follower_noop()
     }
 
+    /// Register decoded RGBA8 image bytes in the host artifact store for multimodal `Media::Image`.
+    pub fn register_image_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> AuthorResult<Image> {
+        self.check_cancelled()?;
+        let store_arc = self.host.borrow().artifact_store()?;
+        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        store.register_image_rgba8(width, height, rgba)
+    }
+
     /// Register decoded RGB8 image bytes in the host artifact store for multimodal `Media::Image`.
     pub fn register_image_rgb8(
         &mut self,

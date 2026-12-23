@@ -1369,3 +1369,76 @@ fn birefnet_full_graph_binds_cuda_plans_on_sm89_and_sm120() {
         }
     }
 }
+
+#[test]
+fn birefnet_accepts_transparent_rgba_input_and_emits_rgba_png_for_white_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let img_path = dir.path().join("transparent.png");
+    let (w, h) = (16u32, 16u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            if x < 8 {
+                rgba.extend_from_slice(&[240, 30, 30, 255]);
+            } else {
+                // Transparent pixel with garbage green RGB must composite cleanly over white.
+                rgba.extend_from_slice(&[0, 255, 0, 0]);
+            }
+        }
+    }
+    std::fs::write(
+        &img_path,
+        strassen_media::image::encode_png_rgba(&rgba, w, h).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = BiRefNetConfig::tiny_test();
+    let (engine, mut host) = build_synthetic_birefnet_host(&cfg, 91, None);
+    let pkg = package();
+    let reg = pkg.build_registry().unwrap();
+    let mut staged = StagedInputs::new();
+    let mut item = ResolvedStagedMedia::from_path("image", MediaKind::Image, img_path);
+    item.width = Some(w);
+    item.height = Some(h);
+    item.media_type = "image/png".into();
+    staged.insert(item);
+
+    let hints = pkg
+        .prepare_invocation(
+            "remove_background",
+            json!({ "image": "image", "output_mode": "white", "output_format": "png" }),
+            &PrepareMeta::default(),
+            Some(&staged),
+        )
+        .unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+    let mut ctx = harness.ctx().unwrap();
+    let _ = host
+        .run_entrypoint(
+            &mut ctx,
+            &reg,
+            "_/birefnet",
+            &hints.canonical_entrypoint,
+            Some(REMOVE_BACKGROUND.schema_hash()),
+            &hints,
+            Default::default(),
+        )
+        .unwrap();
+    let emitted = ctx.emitted_images();
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].bytes[25], 6, "white-mode PNG must default to 4-channel RGBA (color_type=6)");
+    let (dw, dh, dec) = strassen_media::image::decode_image_file_rgba(
+        &{
+            let p = dir.path().join("out.png");
+            std::fs::write(&p, &emitted[0].bytes).unwrap();
+            p
+        },
+    )
+    .unwrap();
+    assert_eq!((dw, dh), (w, h));
+    // Every pixel in opaque white-mode RGBA output has A == 255, and the transparent right half
+    // composited cleanly over white (never leaking garbage green [0, 255, 0]!).
+    assert!(dec.chunks_exact(4).all(|px| px[3] == 255));
+    let right_px = &dec[((h / 2) * w + w - 2) as usize * 4..][..4];
+    assert_eq!(right_px, &[255, 255, 255, 255]);
+}

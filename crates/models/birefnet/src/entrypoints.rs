@@ -100,17 +100,15 @@ fn parse_output_format(raw: &str) -> strassen_model::Result<ImageFormat> {
 }
 
 fn image_encode_for(mode: BiRefNetOutputMode, format: ImageFormat) -> Result<ImageEncode> {
-    match (mode.has_alpha(), format) {
-        (true, ImageFormat::Png) => Ok(ImageEncode::rgba_png()),
-        (true, ImageFormat::Webp) => Ok(ImageEncode::rgba_webp()),
-        (false, ImageFormat::Png) => Ok(ImageEncode::png()),
-        (false, ImageFormat::Webp) => Ok(ImageEncode::webp()),
-        (true, ImageFormat::Jpeg) => Err(AuthorError::InvalidOp {
+    match format {
+        ImageFormat::Png => Ok(ImageEncode::png()),
+        ImageFormat::Webp => Ok(ImageEncode::webp()),
+        ImageFormat::Jpeg if mode.has_alpha() => Err(AuthorError::InvalidOp {
             op: "birefnet::remove_background".into(),
             detail: "JPEG output does not support transparent `rgba` mode; use `png` or `webp`"
                 .into(),
         }),
-        (false, ImageFormat::Jpeg) => Ok(ImageEncode::png()),
+        ImageFormat::Jpeg => Ok(ImageEncode::rgb_png()),
     }
 }
 
@@ -235,18 +233,18 @@ async fn remove_background(
         }
         BiRefNetOutputMode::WhiteBackground => {
             let white = composite_on_white(&rgb_img, &alpha).map_err(AuthorError::Strassen)?;
-            HostImage::from_rgb8(iw, ih, white.0.data)?
+            HostImage::from_rgba8(iw, ih, strassen_media::image::rgb8_to_rgba8(&white.0.data))?
         }
         BiRefNetOutputMode::CustomRgb(bg) => {
             let comp = composite_on_rgb(&rgb_img, &alpha, bg).map_err(AuthorError::Strassen)?;
-            HostImage::from_rgb8(iw, ih, comp.0.data)?
+            HostImage::from_rgba8(iw, ih, strassen_media::image::rgb8_to_rgba8(&comp.0.data))?
         }
         BiRefNetOutputMode::AlphaMask => {
-            let mut mask_rgb = Vec::with_capacity((iw as usize) * (ih as usize) * 3);
+            let mut mask_rgba = Vec::with_capacity((iw as usize) * (ih as usize) * 4);
             for &a in &alpha.alpha_u8 {
-                mask_rgb.extend_from_slice(&[a, a, a]);
+                mask_rgba.extend_from_slice(&[a, a, a, 255]);
             }
-            HostImage::from_rgb8(iw, ih, mask_rgb)?
+            HostImage::from_rgba8(iw, ih, mask_rgba)?
         }
     };
 
