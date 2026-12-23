@@ -11,6 +11,8 @@ use crate::store::{Checkpoint as Stored, Store};
 
 use super::{remote::Remote, Download, Fetched, Ref, Selection};
 
+mod decoded_range;
+
 struct LocalRepo {
     root: PathBuf,
     files: BTreeMap<String, PathBuf>,
@@ -603,6 +605,10 @@ impl Component {
     /// `out.len()` bytes of `key` from `offset`, as Python's `read_into`: a plain tensor's data,
     /// one stored part (`role`), or with `decode` an encoded tensor's logical bytes. An encoded
     /// tensor with neither is `Invalid`, naming its roles. For remote sources, missing bytes are fetched on demand.
+    ///
+    /// Partial decoded reads cover the smallest enclosing first-axis row tiles and any shared
+    /// parts. A scheme without a row plan returns `Kind::Unsupported` for nonempty partial
+    /// reads. Use [`Self::read_decoded`] to opt into decoding the entire tensor.
     pub fn read_into(&self, key: &str, out: &mut [u8], options: &ReadInto<'_>) -> Result<()> {
         let tensor = self.data.raw.tensor(&self.name, key)?;
         let role = match (options.role, &tensor.body) {
@@ -620,17 +626,8 @@ impl Component {
                 let detail = format!("{key} is encoded: pass decode or a role ({roles})");
                 return fail(Kind::Invalid, detail);
             }
-            (None, Body::Encoded { .. }) => {
-                let bytes = self.read_decoded(key)?;
-                let start = usize::try_from(options.offset).unwrap_or(usize::MAX);
-                let end = start.saturating_add(out.len());
-                let Some(window) = bytes.get(start..end) else {
-                    let (len, total) = (out.len(), bytes.len());
-                    let detail = format!("{key}: {len} bytes from {start} of {total}");
-                    return fail(Kind::Invalid, detail);
-                };
-                out.copy_from_slice(window);
-                return Ok(());
+            (None, Body::Encoded { encoding, .. }) => {
+                return self.read_decoded_range(tensor, encoding, options.offset, out);
             }
         };
         self.read_part(key, role, options.offset, out)
@@ -717,6 +714,9 @@ fn local_header_bytes(raw: &Stored, path: &Path) -> Result<Vec<u8>> {
     }
     fail(Kind::Integrity, "the header changed during open")
 }
+
+#[cfg(test)]
+mod decoded_range_tests;
 
 #[cfg(test)]
 mod blocking_tests {
