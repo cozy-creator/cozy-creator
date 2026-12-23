@@ -298,6 +298,9 @@ pub(crate) struct Version {
     /// The take it picked up from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<api::calcifer::project::Pickup>,
+    /// A chat's: the question it answers, and the answer that goes on from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<super::chat::Turn>,
     /// An Edit's: the clips that made it, each with its file, and their rate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<api::calcifer::project::Clip>,
@@ -327,6 +330,26 @@ impl Version {
     /// Whether this version records a failed run rather than a landed output.
     pub(crate) fn is_failed(&self) -> bool {
         self.failure.is_some()
+    }
+
+    /// Every file it needs: its own, and what its question mentions.
+    pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
+        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::files))
+    }
+
+    /// Whether it's a chat's answer, which the chat can go on from.
+    pub(crate) fn answers(&self) -> bool {
+        self.turn.is_some() && !self.is_failed()
+    }
+
+    /// Whether someone stopped it partway: its words end where they had got to.
+    pub(crate) fn stopped(&self) -> bool {
+        self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
+    }
+
+    /// Whether it answers what was said before it, too.
+    pub(crate) fn goes_on(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.after.is_some())
     }
 
     /// The file people mean by it: its video, else its picture, else its sound, else its first.
@@ -412,6 +435,9 @@ pub(crate) struct Pending {
     pub words: Option<String>,
     /// Where it goes.
     pub target: Target,
+    /// Someone waits for its words as they're written (`chat::Next::waited`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waited: bool,
     /// Strict live StepVerifier qualification mode (`--verify-plan`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_plan: bool,
@@ -476,14 +502,21 @@ impl Asset {
         self.versions.iter().filter(|version| !version.is_failed())
     }
 
-    /// Its newest succeeded version (skipping failed attempts).
+    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from.
     pub(crate) fn latest_succeeded(&self) -> Option<&Version> {
-        self.succeeded_versions().next_back()
+        self.succeeded_versions().rev().find(|version| !version.stopped())
     }
 
     /// Whether it has at least one succeeded version.
     pub(crate) fn has_succeeded(&self) -> bool {
         self.versions.iter().any(|version| !version.is_failed())
+    }
+
+    /// The answer a function gives the same `inputs` (and `seed`, when one is asked) every time, made already. A chat's later turn has
+    /// more than its inputs, and one someone stopped isn't the whole answer.
+    pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>) -> Option<&Version> {
+        let same = |version: &&Version| version.inputs == inputs && (seed.is_none() || version.seed == seed);
+        self.succeeded_versions().rev().filter(same).find(|version| !version.goes_on() && !version.stopped())
     }
 
     /// Its versions and those discarded.
@@ -493,7 +526,7 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(|version| version.files.values()).chain(&self.held)
+        self.on_record().flat_map(Version::kept).chain(&self.held)
     }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
@@ -521,6 +554,11 @@ impl Asset {
             version.text = text.clone().filter(|text| Some(text) != last.as_ref());
             last = text.or(last);
         }
+    }
+
+    /// The version with this `id`.
+    pub(crate) fn by_id(&self, id: &str) -> Option<&Version> {
+        self.versions.iter().find(|version| version.id == id)
     }
 
     /// `version` on the list in its place, in place of one of that number.
@@ -761,6 +799,9 @@ impl Owed {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Coming {
     pub name: String,
+    /// The version's id: its number can move as projects sync.
+    #[serde(default)]
+    pub id: String,
     pub number: u32,
     pub take: bool,
 }
@@ -789,6 +830,9 @@ pub(crate) struct Take {
     /// Pick up from here: the take its new part goes on from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<api::calcifer::project::Pickup>,
+    /// A chat's: how it was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<super::chat::Next>,
     /// Explicit seed override for this take (`cozy render --seed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -813,6 +857,21 @@ impl Lock {
     /// Whether its walk owes anything: asked and not sent, or sent and not landed.
     pub(crate) fn owes(&self) -> bool {
         !self.walk.asks.is_empty() || !self.pending.is_empty() || !self.walk.renames.is_empty() || !self.walk.runs.is_empty()
+    }
+
+    /// The next version of `name`'s number, taken: past what's listed and what this walk gave.
+    pub(crate) fn next_number(&mut self, name: &str) -> u32 {
+        let listed = self.listed_number(name);
+        let last = self.walk.numbered.entry(name_key(name)).or_default();
+        *last = (*last).max(listed) + 1;
+        *last
+    }
+
+    /// The number `version` of `name` lands with: the one it was sent with, else the next when another version took that meanwhile, as one
+    /// from another computer does.
+    pub(crate) fn number_for(&mut self, name: &str, version: &Version) -> u32 {
+        let taken = self.asset(name).is_some_and(|held| held.on_record().any(|other| other.number == version.number && other.id != version.id));
+        if taken && !version.id.is_empty() { self.next_number(name) } else { version.number }
     }
 
     /// The number the next version of `name` would take, as far as what's listed says.
@@ -967,7 +1026,7 @@ impl Lock {
 
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
-        let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(|version| version.files.values()).map(String::as_str);
+        let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
         let held = self.assets.values().filter_map(|row| row.held.as_deref());
         self.named(|_| true).into_iter().chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
@@ -1065,7 +1124,7 @@ impl Lock {
     pub(crate) fn named(&self, keep: impl Fn(&str) -> bool) -> BTreeSet<&str> {
         let versions = (self.assets.iter().filter(|(key, _)| keep(key))).flat_map(|(_, asset)| &asset.versions);
         let pending = self.pending.values().map(|pending| &pending.version);
-        versions.chain(pending).flat_map(|version| version.files.values()).map(String::as_str).collect()
+        versions.chain(pending).flat_map(Version::kept).map(String::as_str).collect()
     }
 }
 

@@ -196,7 +196,8 @@ export function useFocusCameraController({
           const activeTakes = takingOf(view)
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
-          const words = !hasRendered && !inFlight
+          const chat = Boolean(store.chatOf(cmd.name))
+          const words = !hasRendered && !inFlight && !chat
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)
@@ -204,7 +205,7 @@ export function useFocusCameraController({
             store.prefetchVersionInputs(cmd.name)
           }
           store.patchUi(cmd.name, { here: true, hereWords: words || undefined })
-          if (!words && !hasRendered && activeTakes.length > 0) {
+          if (!words && !hasRendered && !chat && activeTakes.length > 0) {
             store.watchTake(cmd.name, activeTakes[activeTakes.length - 1].id, false, true)
           }
           if (store.writeOnOpen === cmd.name) {

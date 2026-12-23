@@ -527,6 +527,7 @@ export function MentionText({
   focus,
   thumbs = true,
   literal = false,
+  enterSubmits = false,
   onDraft,
   onSave,
   onBlur,
@@ -547,6 +548,8 @@ export function MentionText({
   thumbs?: boolean
   /** Enhanced words can include native model labels such as `<image1>`. Edit these as text. */
   literal?: boolean
+  /** Enter submits, and Shift+Enter is a new line: a chat's message. */
+  enterSubmits?: boolean
   onDraft: (text: string) => void
   onSave: () => void
   onBlur?: () => void
@@ -1475,12 +1478,13 @@ export function MentionText({
         }
       }
     }
-    if (event.key === "Enter" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    const submits = enterSubmits && event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229
+    if (event.key === "Enter" && !submits && !event.metaKey && !event.ctrlKey && !event.altKey) {
       // Plain Enter inserts a newline; Cmd/Ctrl+Enter renders (Paul, 11-12, cl-934 / cl-1400 UX-1).
       event.stopPropagation()
       return
     }
-    if ((event.metaKey || event.ctrlKey) && (event.key === "Enter" || event.key.toLowerCase() === "s")) {
+    if (submits || (event.metaKey || event.ctrlKey) && (event.key === "Enter" || event.key.toLowerCase() === "s")) {
       event.preventDefault()
       setMenu(null)
       if (openRangeRef.current) closeOpenMention(openRangeRef.current.end)

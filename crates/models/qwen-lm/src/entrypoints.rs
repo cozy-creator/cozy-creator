@@ -89,6 +89,7 @@ fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> {
 fn qwen35_write_req(i: &qwen3_5::WriteInput) -> LlmPromptTurnRequest<'_> {
     LlmPromptTurnRequest {
         prompt: &i.prompt,
+        messages: &i.messages,
         system: &i.system,
         thinking: i.thinking,
         reasoning_effort: i.reasoning_effort.as_deref(),
@@ -98,6 +99,7 @@ fn qwen35_write_req(i: &qwen3_5::WriteInput) -> LlmPromptTurnRequest<'_> {
         top_k: None,
         seed: i.seed,
         presence_penalty: i.presence_penalty,
+        schema: i.schema.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
     }
 }
@@ -129,6 +131,7 @@ fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> {
 fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
     LlmPromptTurnRequest {
         prompt: &i.prompt,
+        messages: &[],
         system: &i.system,
         thinking: i.thinking,
         reasoning_effort: i.reasoning_effort.as_deref(),
@@ -138,6 +141,7 @@ fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
         top_k: i.top_k,
         seed: i.seed,
         presence_penalty: i.presence_penalty,
+        schema: None,
         draft_policy: i.draft_policy.as_deref(),
     }
 }
@@ -145,6 +149,7 @@ fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
 fn qwen3_write_req(i: &qwen3::WriteInput) -> LlmPromptTurnRequest<'_> {
     LlmPromptTurnRequest {
         prompt: &i.prompt,
+        messages: &i.messages,
         system: &i.system,
         thinking: i.thinking,
         reasoning_effort: i.reasoning_effort.as_deref(),
@@ -154,6 +159,7 @@ fn qwen3_write_req(i: &qwen3::WriteInput) -> LlmPromptTurnRequest<'_> {
         top_k: i.top_k,
         seed: i.seed,
         presence_penalty: i.presence_penalty,
+        schema: i.schema.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
     }
 }
@@ -209,6 +215,7 @@ fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> {
 fn qwen4_write_req(i: &qwen4::WriteInput) -> LlmPromptTurnRequest<'_> {
     LlmPromptTurnRequest {
         prompt: &i.prompt,
+        messages: &i.messages,
         system: &i.system,
         thinking: i.thinking,
         reasoning_effort: i.reasoning_effort.as_deref(),
@@ -218,6 +225,7 @@ fn qwen4_write_req(i: &qwen4::WriteInput) -> LlmPromptTurnRequest<'_> {
         top_k: None,
         seed: i.seed,
         presence_penalty: i.presence_penalty,
+        schema: i.schema.as_ref(),
         draft_policy: i.draft_policy.as_deref(),
     }
 }
@@ -587,6 +595,39 @@ mod tests {
         }
         let words = read(&pkg3, "caption", "", &["a", "b"]);
         assert_eq!(words, ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]);
+
+        // Said again as an earlier turn, a question reads as it did when asked, or the model would
+        // read the whole conversation anew at each turn.
+        let asked =
+            |text: &str| json!({ "text": text, "references": [{ "name": "a", "file": "a" }] });
+        let plan = |input: Value| {
+            pkg35
+                .prepare_invocation("write", input, &PrepareMeta::default(), Some(&staged))
+                .unwrap()
+                .prepared_state::<LlmResolvedPlan>()
+                .unwrap()
+        };
+        let words = |parts: &[PlanPart]| -> Vec<Option<String>> {
+            let part = |part: &PlanPart| match part {
+                PlanPart::Text { text } => Some(text.clone()),
+                _ => None,
+            };
+            parts.iter().map(part).collect()
+        };
+        for question in ["What is in <a>?", "What is this?", "Plain words"] {
+            let first = plan(json!({ "prompt": asked(question) }));
+            let next = plan(json!({
+                "messages": [
+                    { "role": "user", "text": asked(question) },
+                    { "role": "assistant", "text": "A fox." }
+                ],
+                "prompt": "And its colour?"
+            }));
+            let turns = &next.conversations[0];
+            assert_eq!(turns.len(), 3);
+            assert_eq!(words(&turns[0].parts), words(&first.conversations[0][0].parts));
+            assert_eq!(words(&turns[2].parts), [Some("And its colour?".to_owned())]);
+        }
     }
 
     #[test]

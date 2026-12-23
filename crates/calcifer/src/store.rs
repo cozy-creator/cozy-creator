@@ -888,6 +888,9 @@ pub(crate) fn key_digest(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
+/// What each running run had said, by its id, as its result would hold it.
+pub(crate) type Unfinished = std::collections::HashMap<String, v1::Json>;
+
 /// Shared run-journal operations across maintenance (`Store`), project (`ProjectStore`),
 /// routed (`RunStore`), and vault-transition (`SealingStore`) journals.
 pub(crate) trait RunJournal {
@@ -1634,33 +1637,24 @@ pub(crate) trait RunJournal {
     }
 
     /// Returns run `id` to Calcifer's queue, its machine lost, saying `why` (`requeue_in`, cl-1132). `unsent`: only one never sent,
-    /// as a machine that doesn't answer may hold one it was sent.
-    fn requeue(&self, id: &str, why: &str, unsent: bool) -> Result<Vec<Event>> {
+    /// as a machine that doesn't answer may hold one it was sent. `said`: what a canceled one had said.
+    fn requeue(&self, id: &str, why: &str, unsent: bool, said: &Unfinished) -> Result<Vec<Event>> {
         self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && (!unsent || row.state == State::Queued) => {
                 let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
-                requeue_in(tx, &row, why, served)
+                requeue_in(tx, &row, why, served, said)
             }
             _ => Ok(vec![]),
         })
     }
 
     /// Settles a canceled run its machine keeps answering an internal failure about. Anything else stays unsettled: only its
-    /// machine's outcome settles it.
-    fn cancel_unanswered(&self, id: &str, machine: &str, code: &str, message: &str) -> Result<Vec<Event>> {
+    /// machine's outcome settles it. It keeps what it had `said`.
+    fn cancel_unanswered(&self, id: &str, machine: &str, code: &str, message: &str, said: &Unfinished) -> Result<Vec<Event>> {
         self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && row.cancel_requested => {
                 let message = format!("canceled, though {machine} wouldn't answer: {code}: {message}");
-                end(
-                    tx,
-                    id,
-                    Status::Canceled,
-                    Some(Reason {
-                        code: "canceled".into(),
-                        message,
-                        ..Default::default()
-                    }),
-                )
+                end_canceled(tx, id, message, said)
             }
             _ => Ok(vec![]),
         })
@@ -1730,8 +1724,8 @@ pub(crate) trait RunJournal {
     }
 
     /// Returns every unsettled run on `machine` to Calcifer's queue, saying `why` (`requeue_in`, cl-1132): it ended, or is no machine
-    /// here. Answers the events, by run.
-    fn requeue_machine(&self, machine: &str, why: &str) -> Result<Vec<(RunId, Event)>> {
+    /// here. `said`: what each canceled one had said. Answers the events, by run.
+    fn requeue_machine(&self, machine: &str, why: &str, said: &Unfinished) -> Result<Vec<(RunId, Event)>> {
         self.journal_write(|tx| {
             let mut statement = tx.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs WHERE machine = ?1 AND state <> 'settled' AND (?2 IS NULL OR owner=?2) ORDER BY number"
@@ -1741,7 +1735,7 @@ pub(crate) trait RunJournal {
             for row in rows {
                 let row = row?;
                 let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
-                events.extend(requeue_in(tx, &row, why, served)?.into_iter().map(|event| (row.id.clone(), event)));
+                events.extend(requeue_in(tx, &row, why, served, said)?.into_iter().map(|event| (row.id.clone(), event)));
             }
             Ok(events)
         })
@@ -2130,7 +2124,7 @@ impl Store {
         RunJournal::drop_measurements(self, before_ms)
     }
 
-    pub(crate) fn machine_ended(&self, machine: &str, reason: &str) -> Result<Vec<(RunId, Event)>> {
+    pub(crate) fn machine_ended(&self, machine: &str, reason: &str, said: &Unfinished) -> Result<Vec<(RunId, Event)>> {
         self.machine(machine)?.ok_or_else(|| StoreError::UnknownMachine(machine.into()))?;
         self.write(|tx| {
             tx.execute("UPDATE machines SET state = 'ended', reason = ?2, ended_at = coalesce(ended_at, ?3) WHERE name = ?1", params![machine, reason, now_ms()])?;
@@ -2138,7 +2132,7 @@ impl Store {
             tx.execute("DELETE FROM machine_warm WHERE machine = ?1", [machine])?;
             Ok(())
         })?;
-        let ended = self.requeue_machine(machine, &ended_why(machine, reason));
+        let ended = self.requeue_machine(machine, &ended_why(machine, reason), said);
         // A machine that ends takes out a few ended past 90 days.
         if let Err(e) = self.prune_machines(PRUNED_EACH) { tracing::warn!("ended machines past 90 days: {e}"); }
         ended
@@ -3406,11 +3400,11 @@ fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
 /// machine's own job (an install, a warm set, an update: it was for that machine, and what asked for it places its work again), or a
 /// call its caller pinned to the machine (`--on <machine>`: it measures that machine, and another may be another session's: cl-1316),
 /// it fails in one line. A pin is to a machine: a rental whose order never filled (it never served) was none yet, so a call asked of
-/// it is placed again, as `--on new`'s is (Paul 11-19). One its asker canceled ends canceled.
-fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool) -> Result<Vec<Event>> {
+/// it is placed again, as `--on new`'s is (Paul 11-19). One its asker canceled ends canceled, with what it had `said`.
+fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: &Unfinished) -> Result<Vec<Event>> {
     let id = row.id.as_str();
     if row.cancel_requested {
-        return end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message: format!("canceled; {why}"), ..Default::default() }));
+        return end_canceled(tx, id, format!("canceled; {why}"), said);
     }
     let run = match run_name(tx, row) {
         name if name.is_empty() => row.target.clone(),
@@ -3454,6 +3448,16 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool) -> Result
         params![id, seq as i64, at_ms, "warning", seal_run_text(tx, id, &log_context(id, seq), &text)?],
     )?;
     Ok(vec![log_event(seq, at_ms, "warning".to_owned(), text), lifecycle(tx, id)?])
+}
+
+/// Ends run `id` canceled with no outcome of its machine's: what it had `said` stands as its result, as it does with one.
+fn end_canceled(tx: &Transaction, id: &str, message: String, said: &Unfinished) -> Result<Vec<Event>> {
+    if let Some(result) = said.get(id) {
+        let outcome = v1::Outcome { status: "canceled".into(), result: Some(result.clone()), ..Default::default() };
+        let sealed = seal_run(tx, id, &run_context(id, "outcome"), &serde_json::to_vec(&outcome).expect("serializes"))?;
+        tx.execute("UPDATE runs SET outcome = ?2 WHERE id = ?1", params![id, sealed])?;
+    }
+    end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message, ..Default::default() }))
 }
 
 fn lifecycle(tx: &Transaction, id: &str) -> Result<Event> {

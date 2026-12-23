@@ -678,7 +678,7 @@ fn preview(
     out.seed_policy = Some(
         if !draw {
             out.reuse_take = held
-                .and_then(|held| held.succeeded_versions().rev().find(|v| Some(&v.inputs) == key))
+                .and_then(|held| held.made_of(key?, None))
                 .map(|v| v.number);
             if bound.payload.contains_key("seed") {
                 "fixed"
