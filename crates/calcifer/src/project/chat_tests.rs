@@ -317,9 +317,11 @@ async fn response_in_its_project() {
     let unnamed = ask(None).await;
     assert_eq!(unnamed["code"], "previous_response_not_found");
     assert!(unnamed["message"].as_str().unwrap().contains("Name its project"), "{unnamed}");
-    assert_eq!(ask(Some(&other)).await["code"], "previous_response_not_found");
     assert_eq!(ask(Some(&mine)).await, Value::Null);
     let store = api.projects.store(&api, &mine).await.unwrap();
+    // Open, it still isn't another project's to read.
+    assert!(api.projects.open_now(&mine).is_some());
+    assert_eq!(ask(Some(&other)).await["code"], "previous_response_not_found");
     let asked = store.run_by_number(2).unwrap().unwrap().spec.payload.unwrap();
     let asked: Value = serde_json::from_str(asked.get()).unwrap();
     assert_eq!(asked["prompt"]["text"], "And at night?");
