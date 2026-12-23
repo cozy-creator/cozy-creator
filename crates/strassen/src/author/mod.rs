@@ -119,7 +119,7 @@ pub use weights::{
     AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
     ProbeWeightResolver, SafetensorsMountOptions, WeightKeyFilterFn, WeightKeyMapFn,
     apply_adapter_overlay_bytes, derive_manifest_from_graph, derive_manifest_from_graphs,
-    hf_llm_to_gguf_key, is_lm_head_key,
+    hf_llm_key_parts, hf_llm_to_gguf_key, is_lm_head_key,
 };
 
 #[cfg(test)]

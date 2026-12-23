@@ -70,15 +70,15 @@ pub use crate::entrypoint_pkg::{
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
-    DEFAULT_VIDEO_SAMPLE_FPS, DetectedTeArch, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
+    DEFAULT_VIDEO_SAMPLE_FPS, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
     LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts,
     MountedLlmRuntime, ParsedLlmConfig, register_global_llm_arch, register_global_llm_archs,
     register_global_prompt_asset_loader, with_global_llm_arch_registry,
 };
 pub use crate::llm_entrypoint::{
     BatchCompletionSummary, DEFAULT_CAPTION_PROMPT, DEFAULT_LLM_MODEL_SLOT, DEFAULT_MAX_TOKENS,
-    LLM_META_SLOT, LLM_PLAN_SLOT, LlmAskRequest, LlmPromptTurnRequest, LlmResolvedPlan,
-    LlmSlotMeta, MEDIA_MARKER, PlanMessage, PlanPart, PlanRole, TextBatchOutput, TextOutput,
+    LlmAskRequest, LlmPromptTurnRequest, LlmResolvedPlan,
+    MEDIA_MARKER, PlanMessage, PlanPart, PlanRole, TextBatchOutput, TextOutput,
     VideoSamplingParams, aggregate_finish_reason, build_llm_ask_plan, build_llm_mount_plan,
     build_llm_prompt_turn_plan, finalize_llm_hints, llm_package, opened, parse_draft_policy,
     placed, prepare_llm_ask_hints, prepare_llm_prompt_turn_hints, run_llm_batch_entrypoint,

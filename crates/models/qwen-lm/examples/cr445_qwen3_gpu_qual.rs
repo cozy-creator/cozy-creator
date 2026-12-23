@@ -1078,7 +1078,7 @@ impl LoadedCheckpoint {
     ) -> Result<usize, String> {
         match &self.backing {
             CheckpointBacking::HfDir(dir) => {
-                let mut opts = SafetensorsMountOptions::new().with_hf_llm_aliases();
+                let mut opts = SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key);
                 if strip_lm_head {
                     opts = opts.without_lm_head();
                 }
@@ -1087,7 +1087,7 @@ impl LoadedCheckpoint {
                     .map_err(|e| format!("mount HF safetensors dir '{}': {e}", dir.display()))
             }
             CheckpointBacking::GgufFile(path) => {
-                let mut opts = GgufMountOptions::new().with_hf_llm_aliases();
+                let mut opts = GgufMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key);
                 if strip_lm_head {
                     opts = opts.without_lm_head();
                 }
@@ -1102,7 +1102,7 @@ impl LoadedCheckpoint {
             } => {
                 let mut mount =
                     CheckpointMount::new(slot, Arc::clone(checkpoint), component.clone())
-                        .with_hf_llm_aliases();
+                        .with_key_map(qwen_lm::hf_llm_to_gguf_key);
                 if strip_lm_head {
                     mount = mount.without_lm_head();
                 }

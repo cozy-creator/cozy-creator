@@ -42,12 +42,8 @@ pub static QWEN3_5_ARCH: Qwen35ArchSpec = Qwen35ArchSpec;
 pub static QWEN4_ARCH: Qwen4ArchSpec = Qwen4ArchSpec;
 
 /// All built-in Qwen [`LlmArchSpec`] descriptors.
-pub const ARCHITECTURES: &[&'static dyn LlmArchSpec] = &[
-    &QWEN3_ARCH,
-    &QWEN3_VL_ARCH,
-    &QWEN3_5_ARCH,
-    &QWEN4_ARCH,
-];
+pub const ARCHITECTURES: &[&'static dyn LlmArchSpec] =
+    &[&QWEN3_ARCH, &QWEN3_VL_ARCH, &QWEN3_5_ARCH, &QWEN4_ARCH];
 
 /// Return all Qwen [`LlmArchSpec`] descriptors.
 #[inline]
@@ -77,22 +73,16 @@ fn apply_qwen3vl_preprocessor_overrides(
     let Some(obj) = load_scoped_preprocessor_map(ckpt, comp) else {
         return;
     };
-    let min_px = obj
-        .get("min_pixels")
-        .and_then(Json::as_u64)
-        .or_else(|| {
-            obj.get("size")
-                .and_then(|s| s.get("shortest_edge"))
-                .and_then(Json::as_u64)
-        });
-    let max_px = obj
-        .get("max_pixels")
-        .and_then(Json::as_u64)
-        .or_else(|| {
-            obj.get("size")
-                .and_then(|s| s.get("longest_edge"))
-                .and_then(Json::as_u64)
-        });
+    let min_px = obj.get("min_pixels").and_then(Json::as_u64).or_else(|| {
+        obj.get("size")
+            .and_then(|s| s.get("shortest_edge"))
+            .and_then(Json::as_u64)
+    });
+    let max_px = obj.get("max_pixels").and_then(Json::as_u64).or_else(|| {
+        obj.get("size")
+            .and_then(|s| s.get("longest_edge"))
+            .and_then(Json::as_u64)
+    });
     if let (Some(lo), Some(hi)) = (min_px, max_px)
         && lo > 0
         && hi >= lo
@@ -426,17 +416,18 @@ fn enrich_qwen4_hf_json_from_kv(raw: &Json, hf_val: &mut Json) {
         if let Some(v) = get_u64("ple.heads_per_ngram") {
             ple.insert("heads_per_ngram".into(), Json::from(v));
         }
-        if let Some(v) = get_u64("embedding_length_per_layer_input")
-            .or_else(|| get_u64("ple.embd_dim"))
+        if let Some(v) =
+            get_u64("embedding_length_per_layer_input").or_else(|| get_u64("ple.embd_dim"))
         {
             ple.insert("embd_dim".into(), Json::from(v));
         }
         if let Some(v) = get_u64("ple.conv_kernel") {
             ple.insert("conv_kernel".into(), Json::from(v));
         }
-        if let Some(v) = get_u64("ple.eos_token_id")
-            .or_else(|| obj.get("tokenizer.ggml.eos_token_id").and_then(Json::as_u64))
-        {
+        if let Some(v) = get_u64("ple.eos_token_id").or_else(|| {
+            obj.get("tokenizer.ggml.eos_token_id")
+                .and_then(Json::as_u64)
+        }) {
             ple.insert("eos_token_id".into(), Json::from(v));
         }
         if let Some(v) = get_u64("ple.image_token_id") {
@@ -509,8 +500,8 @@ fn enrich_qwen4_hf_json_from_meta(meta: &GgufMetadata, hf_val: &mut Json) {
         {
             qsa.insert("indexer_dim".into(), Json::from(v));
         }
-        if let Some(v) = compress_kpool
-            .or_else(|| meta.arch_get("qsa.pool_size").and_then(GgufValue::as_u64))
+        if let Some(v) =
+            compress_kpool.or_else(|| meta.arch_get("qsa.pool_size").and_then(GgufValue::as_u64))
         {
             qsa.insert("kpool".into(), Json::from(v));
         }
@@ -575,7 +566,10 @@ fn enrich_qwen4_hf_json_from_meta(meta: &GgufMetadata, hf_val: &mut Json) {
         {
             ple.insert("image_token_id".into(), Json::from(v));
         }
-        if let Some(v) = meta.arch_get("ple.layer_multipliers").and_then(u64_arr_json) {
+        if let Some(v) = meta
+            .arch_get("ple.layer_multipliers")
+            .and_then(u64_arr_json)
+        {
             ple.insert("layer_multipliers".into(), v);
         }
         if let Some(v) = meta.arch_get("ple.head_offsets").and_then(u64_arr_json) {
@@ -616,6 +610,13 @@ fn gguf_hf_cfg_bytes(ctx: &GgufConfigCtx<'_>, enrich_qwen4: bool) -> Result<Vec<
 // LlmArchSpec Implementations (Qwen3, Qwen3-VL, Qwen3.5, Qwen4)
 // ============================================================================
 
+fn retained_depth(raw: &Json) -> Option<usize> {
+    raw.pointer("/cozy_h3/retained_decoder_layers")?
+        .as_u64()?
+        .try_into()
+        .ok()
+}
+
 impl LlmArchSpec for Qwen3ArchSpec {
     fn id(&self) -> &'static str {
         "qwen3"
@@ -631,17 +632,21 @@ impl LlmArchSpec for Qwen3ArchSpec {
                 && !c.starts_with("qwen36"))
     }
 
+    fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {
+        Some(crate::hf_llm_to_gguf_key)
+    }
+
     fn model(&self) -> &'static Lm {
         &qwen3::MODEL
     }
 
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
         let hf_bytes = cozytensors_hf_cfg_bytes(ctx.raw_config, false)?;
-        let mut cfg =
-            Qwen3Config::from_hf_config_json(&hf_bytes).map_err(|e| Error::Config(e.to_string()))?;
+        let mut cfg = Qwen3Config::from_hf_config_json(&hf_bytes)
+            .map_err(|e| Error::Config(e.to_string()))?;
         let declared = cfg.layers;
         let mut retained = count_retained_layers(ctx.store, ctx.slot, declared);
-        if let Some(hint) = ctx.retained_hint {
+        if let Some(hint) = retained_depth(ctx.raw_config) {
             retained = retained.min(hint.max(1));
         }
         cfg.layers = retained;
@@ -668,8 +673,8 @@ impl LlmArchSpec for Qwen3ArchSpec {
 
     fn parse_gguf_config(&self, ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
         let hf_bytes = gguf_hf_cfg_bytes(ctx, false)?;
-        let mut cfg =
-            Qwen3Config::from_hf_config_json(&hf_bytes).map_err(|e| Error::Config(e.to_string()))?;
+        let mut cfg = Qwen3Config::from_hf_config_json(&hf_bytes)
+            .map_err(|e| Error::Config(e.to_string()))?;
         let declared = cfg.layers;
         let retained = count_retained_layers(ctx.store, ctx.slot, declared);
         cfg.layers = retained;
@@ -716,6 +721,10 @@ impl LlmArchSpec for Qwen3VlArchSpec {
         ) || (c.contains("qwen3vl") && !c.contains("moe"))
     }
 
+    fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {
+        Some(crate::hf_llm_to_gguf_key)
+    }
+
     fn model(&self) -> &'static Lm {
         &qwen3_vl::MODEL
     }
@@ -730,7 +739,7 @@ impl LlmArchSpec for Qwen3VlArchSpec {
             .map_err(|e| Error::Config(e.to_string()))?;
         let declared = cfg.layers;
         let mut retained = count_retained_layers(ctx.store, ctx.slot, declared);
-        if let Some(hint) = ctx.retained_hint {
+        if let Some(hint) = retained_depth(ctx.raw_config) {
             retained = retained.min(hint.max(1));
         }
         cfg.layers = retained;
@@ -834,6 +843,10 @@ impl LlmArchSpec for Qwen35ArchSpec {
         ) || ((c.contains("qwen35") || c.contains("qwen36")) && !c.contains("moe"))
     }
 
+    fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {
+        Some(crate::hf_llm_to_gguf_key)
+    }
+
     fn model(&self) -> &'static Lm {
         &qwen3_5::MODEL
     }
@@ -842,11 +855,7 @@ impl LlmArchSpec for Qwen35ArchSpec {
         Some(DEFAULT_VIDEO_SAMPLE_FPS)
     }
 
-    fn default_sampling(
-        &self,
-        thinking: bool,
-        chat_template: Option<&str>,
-    ) -> LlmSamplingDefaults {
+    fn default_sampling(&self, thinking: bool, chat_template: Option<&str>) -> LlmSamplingDefaults {
         if !thinking {
             return LlmSamplingDefaults {
                 temperature: 0.7,
@@ -875,14 +884,15 @@ impl LlmArchSpec for Qwen35ArchSpec {
         }
         let declared = cfg.trunk_layers;
         let mut retained = count_retained_layers(ctx.store, ctx.slot, declared);
-        if let Some(hint) = ctx.retained_hint {
+        if let Some(hint) = retained_depth(ctx.raw_config) {
             retained = retained.min(hint.max(1));
         }
         cfg.trunk_layers = retained;
         if cfg.layer_is_recurrent.len() > retained {
             cfg.layer_is_recurrent.truncate(retained);
         }
-        cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
+        cfg.has_mtp_draft =
+            cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
         if let Some(ref mut v) = cfg.vision {
             apply_qwen3vl_preprocessor_overrides(ctx.checkpoint, ctx.component, v);
             sync_vision_token_ids_from_tokenizer(v, ctx.tokenizer);
@@ -922,7 +932,8 @@ impl LlmArchSpec for Qwen35ArchSpec {
         if cfg.layer_is_recurrent.len() > retained {
             cfg.layer_is_recurrent.truncate(retained);
         }
-        cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
+        cfg.has_mtp_draft =
+            cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
         if cfg.vision.is_none()
             && let Some(mm) = ctx.mmproj_meta
         {
@@ -959,7 +970,9 @@ impl LlmArchSpec for Qwen35ArchSpec {
         let mut val = config_json.clone();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("trunk_layers".into(), Json::from(depth));
-            if let Some(arr) = obj.get_mut("layer_is_recurrent").and_then(Json::as_array_mut)
+            if let Some(arr) = obj
+                .get_mut("layer_is_recurrent")
+                .and_then(Json::as_array_mut)
                 && arr.len() > depth
             {
                 arr.truncate(depth);
@@ -977,6 +990,10 @@ impl LlmArchSpec for Qwen4ArchSpec {
     fn matches_tag(&self, raw_tag: &str) -> bool {
         let c = compact_arch_tag(raw_tag);
         matches!(c.as_str(), "qwen4" | "qwen4exp") || c.contains("qwen4")
+    }
+
+    fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {
+        Some(crate::hf_llm_to_gguf_key)
     }
 
     fn model(&self) -> &'static Lm {
@@ -1011,22 +1028,23 @@ impl LlmArchSpec for Qwen4ArchSpec {
 
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
         let hf_bytes = cozytensors_hf_cfg_bytes(ctx.raw_config, true)?;
-        let mut cfg =
-            Qwen4Config::from_hf_config_json(&hf_bytes).map_err(|e| Error::Config(e.to_string()))?;
+        let mut cfg = Qwen4Config::from_hf_config_json(&hf_bytes)
+            .map_err(|e| Error::Config(e.to_string()))?;
         if ctx.uses_gguf_keys {
             cfg.zero_centered_rmsnorm = false;
             cfg.gdn_repeat_interleave = false;
         }
         let declared = cfg.trunk_layers;
         let mut retained = count_retained_layers(ctx.store, ctx.slot, declared);
-        if let Some(hint) = ctx.retained_hint {
+        if let Some(hint) = retained_depth(ctx.raw_config) {
             retained = retained.min(hint.max(1));
         }
         cfg.trunk_layers = retained;
         if cfg.layer_is_recurrent.len() > retained {
             cfg.layer_is_recurrent.truncate(retained);
         }
-        cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
+        cfg.has_mtp_draft =
+            cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
         if cfg.vision.is_none()
             && let Some(mm_json) = ctx.sibling_mmproj_json
         {
@@ -1065,8 +1083,8 @@ impl LlmArchSpec for Qwen4ArchSpec {
 
     fn parse_gguf_config(&self, ctx: &GgufConfigCtx<'_>) -> Result<ParsedLlmConfig> {
         let hf_bytes = gguf_hf_cfg_bytes(ctx, true)?;
-        let mut cfg =
-            Qwen4Config::from_hf_config_json(&hf_bytes).map_err(|e| Error::Config(e.to_string()))?;
+        let mut cfg = Qwen4Config::from_hf_config_json(&hf_bytes)
+            .map_err(|e| Error::Config(e.to_string()))?;
         cfg.zero_centered_rmsnorm = false;
         cfg.gdn_repeat_interleave = false;
         let declared = cfg.trunk_layers;
@@ -1075,7 +1093,8 @@ impl LlmArchSpec for Qwen4ArchSpec {
         if cfg.layer_is_recurrent.len() > retained {
             cfg.layer_is_recurrent.truncate(retained);
         }
-        cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
+        cfg.has_mtp_draft =
+            cfg.has_mtp_draft && has_mtp_draft_weights(ctx.store, ctx.slot, retained);
         if cfg.vision.is_none()
             && let Some(mm) = ctx.mmproj_meta
         {
@@ -1112,7 +1131,9 @@ impl LlmArchSpec for Qwen4ArchSpec {
         let mut val = config_json.clone();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("trunk_layers".into(), Json::from(depth));
-            if let Some(arr) = obj.get_mut("layer_is_recurrent").and_then(Json::as_array_mut)
+            if let Some(arr) = obj
+                .get_mut("layer_is_recurrent")
+                .and_then(Json::as_array_mut)
                 && arr.len() > depth
             {
                 arr.truncate(depth);
@@ -1130,8 +1151,7 @@ mod tests {
     use serde_json::json;
     use strassen::prelude::Reasoning;
     use strassen_model::native_llm::{
-        DetectedTeArch, MountedNativeLlm, mount_cozytensors_llm_into_store_with_registry,
-        normalize_gguf_kv_json,
+        MountedNativeLlm, mount_cozytensors_llm_into_store_with_registry, normalize_gguf_kv_json,
     };
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
@@ -1181,6 +1201,10 @@ mod tests {
         let mut reg = LlmArchRegistry::new();
         register_architectures(&mut reg);
 
+        let conflicting = serde_json::json!({
+            "architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3"
+        });
+        assert!(reg.match_config_json(&conflicting).is_none());
         for (tag, expected) in [
             ("qwen3", Some("qwen3")),
             ("Qwen3Model", Some("qwen3")),
@@ -1211,7 +1235,10 @@ mod tests {
                     assert_eq!(reg.match_tag(tag).map(LlmArchSpec::id), Some(id));
                 }
                 None => {
-                    assert!(matches.is_empty(), "tag `{tag}` must not match any Qwen arch: {matches:?}");
+                    assert!(
+                        matches.is_empty(),
+                        "tag `{tag}` must not match any Qwen arch: {matches:?}"
+                    );
                     assert!(reg.match_tag(tag).is_none());
                 }
             }
@@ -1223,31 +1250,66 @@ mod tests {
         // Verify Qwen model-card published sampling defaults (`#5495`).
         assert_eq!(
             QWEN3_ARCH.default_sampling(false, None),
-            LlmSamplingDefaults { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 0.0 }
+            LlmSamplingDefaults {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                presence_penalty: 0.0
+            }
         );
         assert_eq!(
             QWEN3_ARCH.default_sampling(true, None),
-            LlmSamplingDefaults { temperature: 0.6, top_p: 0.95, top_k: 20, presence_penalty: 0.0 }
+            LlmSamplingDefaults {
+                temperature: 0.6,
+                top_p: 0.95,
+                top_k: 20,
+                presence_penalty: 0.0
+            }
         );
         assert_eq!(
             QWEN3_5_ARCH.default_sampling(false, None),
-            LlmSamplingDefaults { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5 }
+            LlmSamplingDefaults {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                presence_penalty: 1.5
+            }
         );
         assert_eq!(
             QWEN3_5_ARCH.default_sampling(true, None),
-            LlmSamplingDefaults { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5 }
+            LlmSamplingDefaults {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                presence_penalty: 1.5
+            }
         );
         assert_eq!(
             QWEN3_5_ARCH.default_sampling(true, Some("{% if preserve_thinking %}")),
-            LlmSamplingDefaults { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0 }
+            LlmSamplingDefaults {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                presence_penalty: 0.0
+            }
         );
         assert_eq!(
             QWEN4_ARCH.default_sampling(false, None),
-            LlmSamplingDefaults { temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5 }
+            LlmSamplingDefaults {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                presence_penalty: 1.5
+            }
         );
         assert_eq!(
             QWEN4_ARCH.default_sampling(true, None),
-            LlmSamplingDefaults { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0 }
+            LlmSamplingDefaults {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                presence_penalty: 0.0
+            }
         );
     }
 
@@ -1329,7 +1391,10 @@ mod tests {
         ]);
         assert_eq!(stripped.retained_layers, 2);
         assert_eq!(
-            stripped.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            stripped
+                .config_json
+                .get("has_mtp_draft")
+                .and_then(Json::as_bool),
             Some(false)
         );
         assert!(!has_mtp_draft_weights(&ws_stripped, "model", 2));
@@ -1342,7 +1407,10 @@ mod tests {
             "mtp.pre_fc_norm_embedding.weight",
         ]);
         assert_eq!(
-            partial.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            partial
+                .config_json
+                .get("has_mtp_draft")
+                .and_then(Json::as_bool),
             Some(false)
         );
         assert!(!has_mtp_draft_weights(&ws_partial, "model", 2));
@@ -1356,7 +1424,10 @@ mod tests {
             "mtp.fc.weight",
         ]);
         assert_eq!(
-            hf_mtp.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            hf_mtp
+                .config_json
+                .get("has_mtp_draft")
+                .and_then(Json::as_bool),
             Some(true)
         );
         assert!(has_mtp_draft_weights(&ws_hf_mtp, "model", 2));
@@ -1371,7 +1442,10 @@ mod tests {
         ]);
         assert_eq!(gguf_mtp.retained_layers, 2);
         assert_eq!(
-            gguf_mtp.config_json.get("has_mtp_draft").and_then(Json::as_bool),
+            gguf_mtp
+                .config_json
+                .get("has_mtp_draft")
+                .and_then(Json::as_bool),
             Some(true)
         );
         assert!(has_mtp_draft_weights(&ws_gguf_mtp, "model", 2));
@@ -1426,8 +1500,12 @@ mod tests {
         let hf_json: Json = serde_json::from_slice(&hf_bytes).unwrap();
         assert_eq!(hf_json["model_type"], json!("qwen4exp"));
         assert_eq!(
-            DetectedTeArch::from_config_json(&hf_json),
-            Some(DetectedTeArch::Qwen4Exp)
+            {
+                let mut registry = LlmArchRegistry::new();
+                register_architectures(&mut registry);
+                registry.match_config_json(&hf_json).map(LlmArchSpec::id)
+            },
+            Some("qwen4")
         );
         assert_eq!(QWEN4_ARCH.id(), "qwen4");
 

@@ -899,12 +899,12 @@ fn run_qwen3_vl_suite(
 
     let store = Arc::new(CheckpointWeightStore::new());
     let enc_opts = SafetensorsMountOptions::new()
-        .with_hf_llm_aliases()
+        .with_key_map(qwen_lm::hf_llm_to_gguf_key)
         .without_lm_head();
     if let Err(e) = store.mount_safetensors_dir("vl_encoder", dir, enc_opts) {
         return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": format!("mount vl_encoder: {e}")});
     }
-    let llm_opts = SafetensorsMountOptions::new().with_hf_llm_aliases();
+    let llm_opts = SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key);
     if let Err(e) = store.mount_safetensors_dir("vl_llm", dir, llm_opts) {
         return serde_json::json!({"suite": "qwen3_vl", "status": "failed", "error": format!("mount vl_llm: {e}")});
     }
@@ -1135,7 +1135,7 @@ fn run_qwen3_5_suite(
     };
 
     let store = Arc::new(CheckpointWeightStore::new());
-    let opts = SafetensorsMountOptions::new().with_hf_llm_aliases();
+    let opts = SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key);
     if let Err(e) = store.mount_safetensors_dir("qwen35", dir, opts) {
         return serde_json::json!({"suite": "qwen3_5", "status": "failed", "error": format!("mount qwen35: {e}")});
     }
@@ -2010,7 +2010,7 @@ fn run_qwen3_graph_bench_suite(
     if let Err(e) = store.mount_safetensors_dir(
         "llm",
         dir,
-        SafetensorsMountOptions::new().with_hf_llm_aliases(),
+        SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key),
     ) {
         return serde_json::json!({"suite": "qwen3_cuda_graph_decode", "status": "failed", "error": format!("mount llm: {e}")});
     }

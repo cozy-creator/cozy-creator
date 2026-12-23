@@ -3004,7 +3004,7 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use strassen::ComputeHost;
     use strassen::author::facade::LlmLogitFilter;
-    use strassen::author::hf_llm_to_gguf_key;
+    use qwen_lm::hf_llm_to_gguf_key;
     use strassen::prelude::*;
     use qwen_lm::{qwen3_5, qwen3_vl};
 

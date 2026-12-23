@@ -821,7 +821,7 @@ fn main() {
             meta.build_tokenizer().expect("build GGUF tokenizer")
         };
         store
-            .mount_gguf_file("llm", gguf, GgufMountOptions::new().with_hf_llm_aliases())
+            .mount_gguf_file("llm", gguf, GgufMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key))
             .expect("mount GGUF file");
         (
             cfg_b,
@@ -856,7 +856,7 @@ fn main() {
             load_tokenizer_from_tensorfs(&ck, &comp_name).expect("load TensorFS tokenizer")
         };
         store
-            .mount(CheckpointMount::new("llm", Arc::clone(&ck), comp_name.clone()).with_hf_llm_aliases())
+            .mount(CheckpointMount::new("llm", Arc::clone(&ck), comp_name.clone()).with_key_map(qwen_lm::hf_llm_to_gguf_key))
             .expect("mount TensorFS component");
         (
             cfg_b,
@@ -873,7 +873,7 @@ fn main() {
             .mount_safetensors_dir(
                 "llm",
                 dir,
-                SafetensorsMountOptions::new().with_hf_llm_aliases(),
+                SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key),
             )
             .expect("mount safetensors dir");
         (

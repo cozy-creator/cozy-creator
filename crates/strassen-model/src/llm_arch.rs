@@ -16,10 +16,10 @@
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::Value as Json;
+use strassen::Result;
 use strassen::author::{CheckpointWeightStore, GgufMetadata};
 use strassen::prelude::{Lm, Reasoning};
 use strassen::tokenizer::Tokenizer;
-use strassen::Result;
 use tensorfs::format::Component as CozyComponent;
 use tensorfs::store::Checkpoint;
 
@@ -58,135 +58,6 @@ impl std::fmt::Debug for MountedLlmRuntime {
             .field("vision_sample_fps", &self.vision_sample_fps)
             .field("retained_layers", &self.retained_layers)
             .finish()
-    }
-}
-
-/// Architecture detected from checkpoint metadata (covers both registered native LLM families
-/// and recognized-but-unqualified / unsupported families for honest fail-closed diagnostics).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DetectedTeArch {
-    Qwen3,
-    Qwen25Vl,
-    Qwen3Vl,
-    Qwen35,
-    Mistral3,
-    Gemma4,
-    Qwen3Moe,
-    Qwen3VlMoe,
-    Qwen35Moe,
-    Qwen4Exp,
-}
-
-impl DetectedTeArch {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Qwen3 => "qwen3",
-            Self::Qwen25Vl => "qwen25vl",
-            Self::Qwen3Vl => "qwen3vl",
-            Self::Qwen35 => "qwen35",
-            Self::Mistral3 => "mistral3",
-            Self::Gemma4 => "gemma4",
-            Self::Qwen3Moe => "qwen3moe",
-            Self::Qwen3VlMoe => "qwen3vlmoe",
-            Self::Qwen35Moe => "qwen35moe",
-            Self::Qwen4Exp => "qwen4exp",
-        }
-    }
-
-    /// Canonical [`LlmArchSpec::id`] corresponding to this detected family, if one exists.
-    #[inline]
-    pub const fn canonical_arch_id(self) -> Option<&'static str> {
-        match self {
-            Self::Qwen3 => Some("qwen3"),
-            Self::Qwen3Vl => Some("qwen3_vl"),
-            Self::Qwen35 => Some("qwen3_5"),
-            Self::Qwen4Exp => Some("qwen4"),
-            Self::Qwen25Vl => Some("qwen25_vl"),
-            Self::Mistral3 => Some("mistral3"),
-            Self::Gemma4 => Some("gemma4"),
-            Self::Qwen3Moe => Some("qwen3_moe"),
-            Self::Qwen3VlMoe => Some("qwen3_vl_moe"),
-            Self::Qwen35Moe => Some("qwen3_5_moe"),
-        }
-    }
-
-    /// Map a canonical [`LlmArchSpec::id`] back to its [`DetectedTeArch`] tag when known.
-    pub fn from_arch_id(id: &str) -> Option<Self> {
-        match id {
-            "qwen3" => Some(Self::Qwen3),
-            "qwen3_vl" | "qwen3vl" => Some(Self::Qwen3Vl),
-            "qwen3_5" | "qwen35" => Some(Self::Qwen35),
-            "qwen4" | "qwen4exp" => Some(Self::Qwen4Exp),
-            "qwen25_vl" | "qwen25vl" => Some(Self::Qwen25Vl),
-            "mistral3" => Some(Self::Mistral3),
-            "gemma4" => Some(Self::Gemma4),
-            "qwen3_moe" | "qwen3moe" => Some(Self::Qwen3Moe),
-            "qwen3_vl_moe" | "qwen3vlmoe" => Some(Self::Qwen3VlMoe),
-            "qwen3_5_moe" | "qwen35moe" => Some(Self::Qwen35Moe),
-            _ => Self::from_tag(id),
-        }
-    }
-
-    /// Parse a HuggingFace `architectures[]` / `model_type` or GGUF `general.architecture` tag.
-    pub fn from_tag(raw: &str) -> Option<Self> {
-        let compact = compact_arch_tag(raw);
-        match compact.as_str() {
-            "qwen4" | "qwen4exp" => Some(Self::Qwen4Exp),
-            "qwen35moe" | "qwen36moe" => Some(Self::Qwen35Moe),
-            "qwen35" | "qwen36" | "qwen35text" | "qwen35model" | "qwen35forcausallm"
-            | "qwen35forconditionalgeneration" => Some(Self::Qwen35),
-            "qwen3vlmoe" | "qwen3vlmoeforconditionalgeneration" => Some(Self::Qwen3VlMoe),
-            "qwen3vl" | "qwen3vltext" | "qwen3vlmodel" | "qwen3vlforconditionalgeneration" => {
-                Some(Self::Qwen3Vl)
-            }
-            "qwen3moe" | "qwen3moemodel" | "qwen3moeforcausallm" => Some(Self::Qwen3Moe),
-            "qwen3" | "qwen3model" | "qwen3forcausallm" => Some(Self::Qwen3),
-            "qwen25vl" | "qwen25vltext" | "qwen25vlforconditionalgeneration" => {
-                Some(Self::Qwen25Vl)
-            }
-            "mistral3" | "ministral3" | "mistral3model" => Some(Self::Mistral3),
-            "gemma4" | "gemma4unified" | "gemma4forconditionalgeneration" | "gemma4forcausallm" => {
-                Some(Self::Gemma4)
-            }
-            _ => {
-                if compact.contains("qwen4") {
-                    Some(Self::Qwen4Exp)
-                } else if (compact.contains("qwen35") || compact.contains("qwen36"))
-                    && compact.contains("moe")
-                {
-                    Some(Self::Qwen35Moe)
-                } else if compact.contains("qwen35") || compact.contains("qwen36") {
-                    Some(Self::Qwen35)
-                } else if compact.contains("qwen3vl") && compact.contains("moe") {
-                    Some(Self::Qwen3VlMoe)
-                } else if compact.contains("qwen3vl") {
-                    Some(Self::Qwen3Vl)
-                } else if compact.contains("qwen3") && compact.contains("moe") {
-                    Some(Self::Qwen3Moe)
-                } else if compact.starts_with("qwen3") {
-                    Some(Self::Qwen3)
-                } else if compact.contains("qwen25vl") {
-                    Some(Self::Qwen25Vl)
-                } else if compact.contains("mistral3") || compact.contains("ministral3") {
-                    Some(Self::Mistral3)
-                } else if compact.starts_with("gemma4") {
-                    Some(Self::Gemma4)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Detect architecture from a parsed HuggingFace `config.json` or GGUF KV JSON document.
-    pub fn from_config_json(root: &Json) -> Option<Self> {
-        for tag in config_arch_tags(root) {
-            if let Some(found) = Self::from_tag(tag) {
-                return Some(found);
-            }
-        }
-        None
     }
 }
 
@@ -259,7 +130,6 @@ pub struct CozytensorsConfigCtx<'a> {
     pub sibling_mmproj_json: Option<&'a Json>,
     pub tokenizer: &'a Tokenizer,
     pub uses_gguf_keys: bool,
-    pub retained_hint: Option<usize>,
 }
 
 /// Read-only context passed to [`LlmArchSpec::parse_gguf_config`] at checkpoint mount time.
@@ -346,7 +216,7 @@ pub trait LlmArchSpec: Send + Sync + 'static {
     /// Optional HF↔GGUF weight-alias mapper applied when mounting checkpoints into
     /// [`CheckpointWeightStore`] and canonicalizing LLM LoRAs.
     fn weight_key_map(&self) -> Option<LlmWeightKeyMap> {
-        Some(strassen::author::hf_llm_to_gguf_key)
+        None
     }
 
     /// Parse a TensorFS `.cozytensors` checkpoint's config (+ optional sibling vision component
@@ -364,7 +234,9 @@ pub trait LlmArchSpec: Send + Sync + 'static {
         if let Some(obj) = val.as_object_mut() {
             if obj.contains_key("trunk_layers") {
                 obj.insert("trunk_layers".into(), Json::from(depth));
-                if let Some(arr) = obj.get_mut("layer_is_recurrent").and_then(Json::as_array_mut)
+                if let Some(arr) = obj
+                    .get_mut("layer_is_recurrent")
+                    .and_then(Json::as_array_mut)
                     && arr.len() > depth
                 {
                     arr.truncate(depth);
@@ -499,20 +371,12 @@ impl LlmArchRegistry {
 
     /// Match a parsed HF `config.json` or flattened GGUF KV JSON document.
     pub fn match_config_json(&self, root: &Json) -> Option<&'static dyn LlmArchSpec> {
-        for tag in config_arch_tags(root) {
-            if let Some(spec) = self.match_tag(tag) {
-                return Some(spec);
-            }
-        }
-        None
-    }
-
-    /// Resolve a [`DetectedTeArch`] against registered native [`LlmArchSpec`]s.
-    pub fn resolve_detected(&self, detected: DetectedTeArch) -> Option<&'static dyn LlmArchSpec> {
-        detected
-            .canonical_arch_id()
-            .and_then(|id| self.by_id(id))
-            .or_else(|| self.match_tag(detected.as_str()))
+        // Never reinterpret an unsupported primary architecture as its nested text model.
+        // A MoE or multimodal checkpoint may also advertise the dense base model.
+        let tag = config_arch_tags(root)
+            .into_iter()
+            .find(|tag| !tag.trim().is_empty())?;
+        self.match_tag(tag)
     }
 
     /// Invoke registered [`CheckpointPromptAssetLoader`]s in registration order (zero weight I/O).
@@ -581,11 +445,6 @@ pub fn global_llm_arch_for_config(root: &Json) -> Option<&'static dyn LlmArchSpe
     with_global_llm_arch_registry(|reg| reg.match_config_json(root))
 }
 
-/// Check whether `detected` has a registered [`LlmArchSpec`] in the process-wide default registry.
-pub fn global_llm_arch_for_detected(detected: DetectedTeArch) -> Option<&'static dyn LlmArchSpec> {
-    with_global_llm_arch_registry(|reg| reg.resolve_detected(detected))
-}
-
 /// Extract standard EOS token IDs from an HF config JSON + tokenizer (shared helper for
 /// [`LlmArchSpec`] implementors).
 pub fn extract_eos_token_ids(raw_cfg: &Json, tokenizer: &Tokenizer) -> Vec<u32> {
@@ -609,7 +468,10 @@ pub fn extract_eos_token_ids(raw_cfg: &Json, tokenizer: &Tokenizer) -> Vec<u32> 
     if let Some(v) = raw_cfg.get("eos_token_id") {
         inspect_val(v, &mut push_unique);
     }
-    if let Some(v) = raw_cfg.get("text_config").and_then(|tc| tc.get("eos_token_id")) {
+    if let Some(v) = raw_cfg
+        .get("text_config")
+        .and_then(|tc| tc.get("eos_token_id"))
+    {
         inspect_val(v, &mut push_unique);
     }
     if let Some(v) = raw_cfg.get("tokenizer.ggml.eos_token_id") {
@@ -715,15 +577,12 @@ mod tests {
         assert!(reg.match_tag("Fake_LM").is_some());
         assert!(reg.match_tag("unknown_arch").is_none());
         let cfg = json!({ "architectures": ["Fake_LM"] });
-        assert_eq!(reg.match_config_json(&cfg).map(LlmArchSpec::id), Some("fake_lm"));
         assert_eq!(
-            FAKE_ARCH.resolve_reasoning(false, None),
-            Reasoning::Off
+            reg.match_config_json(&cfg).map(LlmArchSpec::id),
+            Some("fake_lm")
         );
-        assert_eq!(
-            FAKE_ARCH.resolve_reasoning(true, None),
-            Reasoning::On
-        );
+        assert_eq!(FAKE_ARCH.resolve_reasoning(false, None), Reasoning::Off);
+        assert_eq!(FAKE_ARCH.resolve_reasoning(true, None), Reasoning::On);
         assert_eq!(
             FAKE_ARCH.resolve_reasoning(false, Some("xhigh")),
             Reasoning::XHigh
@@ -748,21 +607,11 @@ mod tests {
     }
 
     #[test]
-    fn detected_te_arch_identifies_known_and_unqualified_families_fail_closed() {
-        assert_eq!(DetectedTeArch::from_tag("Qwen3Model"), Some(DetectedTeArch::Qwen3));
-        assert_eq!(
-            DetectedTeArch::from_tag("Qwen3VLForConditionalGeneration"),
-            Some(DetectedTeArch::Qwen3Vl)
-        );
-        assert_eq!(
-            DetectedTeArch::from_tag("Qwen3_5ForConditionalGeneration"),
-            Some(DetectedTeArch::Qwen35)
-        );
-        assert_eq!(DetectedTeArch::from_tag("qwen4exp"), Some(DetectedTeArch::Qwen4Exp));
-        assert_eq!(DetectedTeArch::from_tag("gemma4"), Some(DetectedTeArch::Gemma4));
-        assert_eq!(DetectedTeArch::from_tag("mistral3"), Some(DetectedTeArch::Mistral3));
-        assert_eq!(DetectedTeArch::from_tag("qwen2_5_vl"), Some(DetectedTeArch::Qwen25Vl));
-        assert_eq!(DetectedTeArch::from_tag("qwen3_5_moe"), Some(DetectedTeArch::Qwen35Moe));
-        assert_eq!(DetectedTeArch::from_tag("gemma3"), None);
+    fn unregistered_primary_cannot_fall_through_to_a_registered_backbone() {
+        let mut reg = LlmArchRegistry::new();
+        reg.register(&FAKE_ARCH);
+        let cfg = json!({"architectures": ["UnknownExperts"], "model_type": "fake_lm"});
+        assert!(reg.match_config_json(&cfg).is_none());
+        assert!(FAKE_ARCH.weight_key_map().is_none());
     }
 }

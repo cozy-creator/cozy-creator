@@ -370,7 +370,7 @@ impl WorkerLlmHost {
                         }
                         continue;
                     };
-                    let (mounted, runtime, llm_meta) = mount_native_llm_checkpoint_slot(
+                    let (mounted, runtime) = mount_native_llm_checkpoint_slot(
                         &store,
                         &slot.slot_name,
                         ckpt,
@@ -378,9 +378,7 @@ impl WorkerLlmHost {
                     )?;
                     default_slot = slot.slot_name.clone();
                     declared_roles.insert(slot.slot_name.clone());
-                    declared_roles.insert("llm_meta".to_owned());
                     slot_configs.insert(slot.slot_name.clone(), mounted.config_json.clone());
-                    slot_configs.insert("llm_meta".to_owned(), llm_meta);
                     session_resources
                         .insert(LLM_RUNTIME_RESOURCE_KEY.to_owned(), Arc::new(runtime));
                     tokenizers.insert(slot.slot_name.clone(), mounted.tokenizer.clone());
@@ -435,6 +433,10 @@ impl WorkerLlmHost {
         store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
         let mut declared_roles: BTreeSet<String> = slot_configs.keys().cloned().collect();
         declared_roles.extend(tokenizers.keys().cloned());
+        let mut session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
+        if let Some((slot, mounted)) = &native_llm_slot {
+            session_resources.insert(LLM_RUNTIME_RESOURCE_KEY.to_owned(), Arc::new(mounted.runtime(slot, None, None)));
+        }
         Self::spawn_worker(
             engine,
             vram_cap_bytes,
@@ -442,7 +444,7 @@ impl WorkerLlmHost {
             baked_cache,
             default_slot.into(),
             slot_configs,
-            BTreeMap::new(),
+            session_resources,
             tokenizers,
             declared_roles,
             native_llm_slot,
@@ -781,16 +783,8 @@ impl WorkerLoopState {
     }
 
     fn default_vision_fps(&self) -> f64 {
-        self.slot_configs
-            .get("llm_meta")
-            .and_then(|v| v.get("vision_sample_fps"))
-            .and_then(Value::as_f64)
-            .filter(|&f| f.is_finite() && f > 0.0)
-            .or_else(|| {
-                self.native_llm_slot
-                    .as_ref()
-                    .map(|(_, m)| m.effective_video_sample_fps())
-            })
+        self.native_llm_slot.as_ref()
+            .map(|(_, mounted)| mounted.effective_video_sample_fps())
             .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS)
     }
 

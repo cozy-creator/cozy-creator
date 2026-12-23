@@ -27,13 +27,12 @@ use tensorfs::{ExecLayout, GgmlQuant};
 
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
-    DEFAULT_VIDEO_SAMPLE_FPS, DetectedTeArch, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
-    LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts,
-    MountedLlmRuntime, ParsedLlmConfig, compact_arch_tag, config_arch_tags,
-    default_resolve_reasoning, extract_eos_token_ids, global_llm_arch_by_id,
-    global_llm_arch_for_config, global_llm_arch_for_detected, global_llm_arch_for_tag,
-    register_global_llm_arch, register_global_llm_archs, register_global_prompt_asset_loader,
-    with_global_llm_arch_registry,
+    DEFAULT_VIDEO_SAMPLE_FPS, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY, LlmArchRegistry,
+    LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts, MountedLlmRuntime,
+    ParsedLlmConfig, compact_arch_tag, config_arch_tags, default_resolve_reasoning,
+    extract_eos_token_ids, global_llm_arch_by_id, global_llm_arch_for_config,
+    global_llm_arch_for_tag, register_global_llm_arch, register_global_llm_archs,
+    register_global_prompt_asset_loader, with_global_llm_arch_registry,
 };
 
 /// Summary returned after mounting a native LLM / text-encoder checkpoint into a
@@ -71,6 +70,23 @@ impl std::fmt::Debug for MountedNativeLlm {
 }
 
 impl MountedNativeLlm {
+    pub(crate) fn runtime(
+        &self,
+        slot: &str,
+        default_system_prompt: Option<String>,
+        prompt_formatter: Option<Arc<dyn CheckpointTurnFormatter>>,
+    ) -> MountedLlmRuntime {
+        MountedLlmRuntime {
+            spec: self.spec,
+            slot: slot.to_owned(),
+            has_vision: self.has_vision,
+            default_system_prompt,
+            prompt_formatter,
+            vision_sample_fps: self.effective_video_sample_fps(),
+            retained_layers: self.retained_layers,
+        }
+    }
+
     /// Return a slot-config JSON value clamped to `depth` layers (`1..=self.retained_layers`) so
     /// early-exit requests only record, stage, and execute layers `0..depth`.
     pub fn config_json_for_depth(&self, depth: usize) -> Json {
@@ -79,11 +95,6 @@ impl MountedNativeLlm {
             return self.config_json.clone();
         }
         self.spec.clamp_config_depth(&self.config_json, clamped)
-    }
-
-    /// Resolve the [`DetectedTeArch`] diagnostic tag corresponding to this mounted architecture.
-    pub fn detected_arch(&self) -> Option<DetectedTeArch> {
-        DetectedTeArch::from_arch_id(self.arch_id)
     }
 
     /// Resolve the effective default video sampling rate (FPS) from mounted facts -> arch spec ->
@@ -183,11 +194,11 @@ fn validate_cozytensors_component_encodings(comp: &CozyComponent, headless: bool
                     | ExecLayout::Nvfp4
                     | ExecLayout::Ggml(
                         GgmlQuant::Q8_0
-                            | GgmlQuant::Q5_0
-                            | GgmlQuant::Q5_1
-                            | GgmlQuant::Q4K
-                            | GgmlQuant::Q5K
-                            | GgmlQuant::Q6K,
+                        | GgmlQuant::Q5_0
+                        | GgmlQuant::Q5_1
+                        | GgmlQuant::Q4K
+                        | GgmlQuant::Q5K
+                        | GgmlQuant::Q6K,
                     ) => {}
                     other => {
                         return Err(Error::Unsupported(format!(
@@ -269,13 +280,15 @@ fn resolve_cozytensors_raw_config(
         return Ok(normalize_gguf_kv_json(val));
     }
 
+    let mut unrecognized = None;
     if !comp.config.is_empty()
         && let Ok(val) = comp.config_as::<Json>()
     {
         let val = normalize_gguf_kv_json(val);
-        if registry.match_config_json(&val).is_some() || DetectedTeArch::from_config_json(&val).is_some() {
+        if registry.match_config_json(&val).is_some() {
             return Ok(val);
         }
+        unrecognized = Some(val);
     }
 
     for asset_name in comp.assets.keys() {
@@ -292,19 +305,35 @@ fn resolve_cozytensors_raw_config(
         }
     }
 
+    if let Some(raw) = unrecognized {
+        return Ok(raw);
+    }
     Err(Error::Unsupported(format!(
         "cozytensors component {:?} has no supported HF config.json or GGUF KV metadata",
         comp.name
     )))
 }
 
-/// Metadata-only architecture probe for a TensorFS `.cozytensors` text-encoder checkpoint using an
-/// explicit [`LlmArchRegistry`] (zero weight reads, zero GPU allocations).
-pub fn inspect_cozytensors_te_arch_with_registry(
+/// Result of inspecting a text encoder without reading tensor payloads.
+/// Only the runtime interprets unregistered names for qualification diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlmArchProbe {
+    Registered(&'static str),
+    Unregistered(String),
+}
+
+impl LlmArchProbe {
+    pub fn is_registered(&self) -> bool {
+        matches!(self, Self::Registered(_))
+    }
+}
+
+fn probe_component(
     registry: &LlmArchRegistry,
     ckpt: &Checkpoint,
     component: Option<&str>,
-) -> Result<DetectedTeArch> {
+    headless: bool,
+) -> Result<LlmArchProbe> {
     let comp = select_llm_component(ckpt, component)?;
     if comp.tensors.is_empty() {
         return Err(Error::Unsupported(format!(
@@ -312,84 +341,71 @@ pub fn inspect_cozytensors_te_arch_with_registry(
             comp.name
         )));
     }
-    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp, registry)?;
-    let arch = DetectedTeArch::from_config_json(&raw_cfg).ok_or_else(|| {
-        Error::Unsupported(format!(
-            "cozytensors component {:?} config does not identify a supported LLM architecture",
-            comp.name
-        ))
-    })?;
-    if registry.resolve_detected(arch).is_some() {
-        validate_cozytensors_component_encodings(comp, true)?;
+    let config = resolve_cozytensors_raw_config(ckpt, comp, registry)?;
+    if let Some(spec) = registry.match_config_json(&config) {
+        validate_cozytensors_component_encodings(comp, headless)?;
+        return Ok(LlmArchProbe::Registered(spec.id()));
     }
-    Ok(arch)
+    let tag = config_arch_tags(&config)
+        .into_iter()
+        .find(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            Error::Unsupported(format!("component {:?} has no architecture tag", comp.name))
+        })?;
+    Ok(LlmArchProbe::Unregistered(tag.to_owned()))
 }
 
-/// Metadata-only architecture probe for a TensorFS `.cozytensors` text-encoder checkpoint against
-/// the process-wide default [`LlmArchRegistry`] (zero weight reads, zero GPU allocations).
+pub fn inspect_cozytensors_te_arch_with_registry(
+    registry: &LlmArchRegistry,
+    ckpt: &Checkpoint,
+    component: Option<&str>,
+) -> Result<LlmArchProbe> {
+    probe_component(registry, ckpt, component, true)
+}
+
 pub fn inspect_cozytensors_te_arch(
     ckpt: &Checkpoint,
     component: Option<&str>,
-) -> Result<DetectedTeArch> {
+) -> Result<LlmArchProbe> {
     with_global_llm_arch_registry(|reg| {
         inspect_cozytensors_te_arch_with_registry(reg, ckpt, component)
     })
 }
 
-/// Metadata-only architecture + encoding probe for a generative TensorFS `.cozytensors` LLM/VLM
-/// checkpoint using an explicit [`LlmArchRegistry`] (validates LM-head encodings as well as trunk
-/// layers; zero weight reads).
 pub fn inspect_cozytensors_llm_arch_with_registry(
     registry: &LlmArchRegistry,
     ckpt: &Checkpoint,
     component: Option<&str>,
-) -> Result<DetectedTeArch> {
-    let comp = select_llm_component(ckpt, component)?;
-    if comp.tensors.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "cozytensors component {:?} has 0 tensors (opaque bundled asset; no native loader)",
-            comp.name
-        )));
+) -> Result<&'static str> {
+    match probe_component(registry, ckpt, component, false)? {
+        LlmArchProbe::Registered(id) => Ok(id),
+        LlmArchProbe::Unregistered(tag) => Err(Error::Unsupported(format!(
+            "unregistered LLM architecture {tag:?}"
+        ))),
     }
-    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp, registry)?;
-    let arch = DetectedTeArch::from_config_json(&raw_cfg).ok_or_else(|| {
-        Error::Unsupported(format!(
-            "cozytensors component {:?} config does not identify a supported LLM architecture",
-            comp.name
-        ))
-    })?;
-    if registry.resolve_detected(arch).is_some() {
-        validate_cozytensors_component_encodings(comp, false)?;
-    }
-    Ok(arch)
 }
 
-/// Metadata-only architecture + encoding probe for a generative TensorFS `.cozytensors` LLM/VLM
-/// checkpoint against the process-wide default [`LlmArchRegistry`].
 pub fn inspect_cozytensors_llm_arch(
     ckpt: &Checkpoint,
     component: Option<&str>,
-) -> Result<DetectedTeArch> {
+) -> Result<&'static str> {
     with_global_llm_arch_registry(|reg| {
         inspect_cozytensors_llm_arch_with_registry(reg, ckpt, component)
     })
 }
 
-/// Metadata-only architecture probe for a standalone `.gguf` file (zero tensor I/O / zero GPU).
-pub fn inspect_gguf_te_arch(gguf_path: &Path) -> Result<DetectedTeArch> {
+pub fn inspect_gguf_te_arch(gguf_path: &Path) -> Result<LlmArchProbe> {
     let meta = GgufMetadata::from_file(gguf_path)
         .map_err(|e| Error::Unsupported(format!("inspect GGUF '{}': {e}", gguf_path.display())))?;
     if meta.architecture.trim().is_empty() {
         return Err(Error::Unsupported(format!(
-            "GGUF '{}' metadata missing `general.architecture`",
+            "GGUF '{}' metadata missing general.architecture",
             gguf_path.display()
         )));
     }
-    DetectedTeArch::from_tag(&meta.architecture).ok_or_else(|| {
-        Error::Unsupported(format!(
-            "GGUF architecture {:?} is not supported by native LLM text encoder",
-            meta.architecture
-        ))
+    Ok(match global_llm_arch_for_tag(&meta.architecture) {
+        Some(spec) => LlmArchProbe::Registered(spec.id()),
+        None => LlmArchProbe::Unregistered(meta.architecture),
     })
 }
 
@@ -407,11 +423,10 @@ pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
         .and_then(Json::as_str)
         .unwrap_or("");
     let get_u64 = |suffix: &str| -> Option<u64> {
-        obj.get(&format!("{arch}.{suffix}"))
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-            })
+        obj.get(&format!("{arch}.{suffix}")).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+        })
     };
     let get_u64_or_first_pos = |suffix: &str| -> Option<u64> {
         obj.get(&format!("{arch}.{suffix}")).and_then(|v| {
@@ -444,8 +459,8 @@ pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
     if let Some(v) = get_u64("attention.head_count") {
         out.insert("num_attention_heads".into(), Json::from(v));
     }
-    if let Some(v) = get_u64_or_first_pos("attention.head_count_kv")
-        .or_else(|| get_u64("attention.head_count"))
+    if let Some(v) =
+        get_u64_or_first_pos("attention.head_count_kv").or_else(|| get_u64("attention.head_count"))
     {
         out.insert("num_key_value_heads".into(), Json::from(v));
     }
@@ -713,8 +728,8 @@ fn prioritized_tokenizer_components<'a>(
     }
     for c in comps {
         let name_lc = c.name.to_ascii_lowercase();
-        let class_lc = c.class.name.to_ascii_lowercase();
-        if (class_lc.contains("qwen") || class_lc.contains("gpt") || class_lc.contains("llama"))
+        if (c.config.contains_key("tokenizer_class")
+            || c.class.name.to_ascii_lowercase().contains("tokenizer"))
             && !name_lc.contains("t5")
             && name_lc != "tokenizer_2"
         {
@@ -821,7 +836,10 @@ fn load_cozytensors_llm_tokenizer(
     }
 
     // 3. Fallback path: GGUF KV JSON embedded tokenizer arrays
-    if let Some(tokens_arr) = raw_cfg.get("tokenizer.ggml.tokens").and_then(Json::as_array) {
+    if let Some(tokens_arr) = raw_cfg
+        .get("tokenizer.ggml.tokens")
+        .and_then(Json::as_array)
+    {
         let tokens: Vec<String> = tokens_arr
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
@@ -926,8 +944,7 @@ pub fn count_retained_layers(store: &CheckpointWeightStore, slot: &str, declared
 pub fn has_mtp_draft_weights(store: &CheckpointWeightStore, slot: &str, retained: usize) -> bool {
     (store.contains(slot, &format!("blk.{retained}.nextn.enorm.weight"))
         && store.contains(slot, &format!("blk.{retained}.nextn.eh_proj.weight")))
-        || (store.contains(slot, "mtp.enorm.weight")
-            && store.contains(slot, "mtp.eh_proj.weight"))
+        || (store.contains(slot, "mtp.enorm.weight") && store.contains(slot, "mtp.eh_proj.weight"))
 }
 
 fn resolve_arch_spec_for_config(
@@ -935,18 +952,12 @@ fn resolve_arch_spec_for_config(
     raw_cfg: &Json,
     comp_name: &str,
 ) -> Result<&'static dyn LlmArchSpec> {
-    if let Some(spec) = registry.match_config_json(raw_cfg) {
-        return Ok(spec);
-    }
-    if let Some(detected) = DetectedTeArch::from_config_json(raw_cfg) {
-        return Err(Error::Unsupported(format!(
-            "architecture `{}` is not natively supported by the registered LLM runtime",
-            detected.as_str()
-        )));
-    }
-    Err(Error::Unsupported(format!(
-        "cozytensors component {comp_name:?} does not identify a supported LLM architecture"
-    )))
+    registry.match_config_json(raw_cfg).ok_or_else(|| {
+        let tags = config_arch_tags(raw_cfg);
+        Error::Unsupported(format!(
+            "cozytensors component {comp_name:?} does not identify a supported LLM architecture: {tags:?}"
+        ))
+    })
 }
 
 /// Mount a TensorFS `.cozytensors` LLM / text-encoder checkpoint into `store` under `slot` using
@@ -1005,8 +1016,8 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     // component and `comp` itself does not already carry vision patch weights, mount it into the
     // same slot without overwriting `comp`'s own vision tower in multi-component bundles.
     let mut sibling_mmproj_json: Option<Json> = None;
-    let already_has_vision =
-        store.contains(slot, "v.patch_embd.weight") || store.contains(slot, "v.patch_embd.0.weight");
+    let already_has_vision = store.contains(slot, "v.patch_embd.weight")
+        || store.contains(slot, "v.patch_embd.0.weight");
     if !already_has_vision {
         for sibling in ckpt.header().components() {
             if sibling.name == comp.name || sibling.tensors.is_empty() {
@@ -1033,12 +1044,6 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
 
     let tokenizer = load_cozytensors_llm_tokenizer(ckpt, comp, &raw_cfg)?;
 
-    let retained_hint = raw_cfg
-        .get("cozy_h3")
-        .and_then(|v| v.get("retained_decoder_layers"))
-        .and_then(Json::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
-
     let parsed = spec.parse_cozytensors_config(&CozytensorsConfigCtx {
         store,
         slot,
@@ -1048,7 +1053,6 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
         sibling_mmproj_json: sibling_mmproj_json.as_ref(),
         tokenizer: &tokenizer,
         uses_gguf_keys,
-        retained_hint,
     })?;
 
     let has_output_norm =
@@ -1113,31 +1117,23 @@ pub fn mount_gguf_llm_into_store_with_registry(
     mmproj_path: Option<&Path>,
     headless: bool,
 ) -> Result<MountedNativeLlm> {
-    let probe_meta = GgufMetadata::from_file(gguf_path)
-        .map_err(|e| Error::Unsupported(format!("inspect GGUF '{}': {e}", gguf_path.display())))?;
-    let spec = registry.match_tag(&probe_meta.architecture).ok_or_else(|| {
-        if let Some(detected) = DetectedTeArch::from_tag(&probe_meta.architecture) {
-            Error::Unsupported(format!(
-                "architecture `{}` is not natively supported by the registered LLM runtime",
-                detected.as_str()
-            ))
-        } else {
-            Error::Unsupported(format!(
-                "GGUF architecture {:?} is not supported by native LLM text encoder",
-                probe_meta.architecture
-            ))
-        }
-    })?;
-
-    let mut opts = GgufMountOptions::new();
-    if let Some(mapper) = spec.weight_key_map() {
-        opts = opts.with_key_map(mapper);
-    }
-    if headless {
-        opts = opts.without_lm_head();
-    }
-    let meta = store
-        .mount_gguf_file(slot, gguf_path, opts)
+    let (meta, spec) = store
+        .mount_gguf_file_resolving(slot, gguf_path, |meta| {
+            let spec = registry.match_tag(&meta.architecture).ok_or_else(|| {
+                strassen::author::AuthorError::InvalidOp {
+                    op: "mount_gguf_llm".into(),
+                    detail: format!("unregistered GGUF architecture {:?}", meta.architecture),
+                }
+            })?;
+            let mut opts = GgufMountOptions::new();
+            if let Some(mapper) = spec.weight_key_map() {
+                opts = opts.with_key_map(mapper);
+            }
+            if headless {
+                opts = opts.without_lm_head();
+            }
+            Ok((opts, spec))
+        })
         .map_err(|e| Error::Unsupported(format!("mount GGUF '{}': {e}", gguf_path.display())))?;
 
     let mm_meta = if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
@@ -1178,8 +1174,8 @@ pub fn mount_gguf_llm_into_store_with_registry(
 
     let mut approx_weight_bytes = std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0);
     if let Some(mp) = mmproj_path.filter(|p| p.is_file()) {
-        approx_weight_bytes = approx_weight_bytes
-            .saturating_add(std::fs::metadata(mp).map(|m| m.len()).unwrap_or(0));
+        approx_weight_bytes =
+            approx_weight_bytes.saturating_add(std::fs::metadata(mp).map(|m| m.len()).unwrap_or(0));
     }
 
     Ok(MountedNativeLlm {
@@ -1331,22 +1327,9 @@ pub fn check_generative_llm_checkpoint_header_with_registry(
         })
         .unwrap_or(false);
 
-    let spec_opt = registry.match_config_json(&raw_cfg);
-    let detected = DetectedTeArch::from_config_json(&raw_cfg);
-    if spec_opt.is_none() && detected.is_none() {
-        return Err(Error::Unsupported(format!(
-            "cozytensors component {:?} config does not identify a supported LLM architecture",
-            comp.name
-        )));
-    }
-    if spec_opt.is_some() {
-        validate_cozytensors_component_encodings(comp, false)?;
-    }
-
-    let arch_label = spec_opt
-        .map(LlmArchSpec::id)
-        .or_else(|| detected.map(DetectedTeArch::as_str))
-        .unwrap_or("unknown");
+    let spec = resolve_arch_spec_for_config(registry, &raw_cfg, &comp.name)?;
+    validate_cozytensors_component_encodings(comp, false)?;
+    let arch_label = spec.id();
 
     if !has_lm_head && !tied {
         return Err(Error::Config(format!(
@@ -1354,11 +1337,6 @@ pub fn check_generative_llm_checkpoint_header_with_registry(
             comp.name,
         )));
     }
-    let spec = spec_opt.ok_or_else(|| {
-        Error::Unsupported(format!(
-            "model architecture `{arch_label}` is not yet supported by the native LLM runtime"
-        ))
-    })?;
     Ok((spec, comp.name.clone()))
 }
 
@@ -1581,7 +1559,10 @@ mod tests {
                     name: "text_encoder".into(),
                     class: ClassRef::new("transformers", "5", "MockVLModel"),
                     config: Config::new(),
-                    tensors: vec![make_dummy_tensor("model.language_model.embed_tokens.weight", 0)],
+                    tensors: vec![make_dummy_tensor(
+                        "model.language_model.embed_tokens.weight",
+                        0,
+                    )],
                     assets: te_assets.clone(),
                     config_file: None,
                 },
@@ -1627,7 +1608,10 @@ mod tests {
                     name: "text_encoder".into(),
                     class: ClassRef::new("transformers", "5", "MockVLModel"),
                     config: Config::new(),
-                    tensors: vec![make_dummy_tensor("model.language_model.embed_tokens.weight", 0)],
+                    tensors: vec![make_dummy_tensor(
+                        "model.language_model.embed_tokens.weight",
+                        0,
+                    )],
                     assets: te_assets,
                     config_file: None,
                 },
@@ -1673,7 +1657,9 @@ mod tests {
         let te_tok = put_wordlevel_tokenizer_json(&store, "te_tok");
         let pup_tok = put_wordlevel_tokenizer_json(&store, "pup_tok");
         let te_pre = store
-            .put_bytes(&serde_json::to_vec(&json!({ "min_pixels": 1111, "max_pixels": 2222 })).unwrap())
+            .put_bytes(
+                &serde_json::to_vec(&json!({ "min_pixels": 1111, "max_pixels": 2222 })).unwrap(),
+            )
             .unwrap();
         let pup_proc = store
             .put_bytes(
@@ -1786,16 +1772,21 @@ mod tests {
             Metadata::new(),
         )
         .unwrap();
-        let ck_gen = Arc::new(store.checkpoint(&store.put_bytes(&hdr_gen.to_cbor().unwrap()).unwrap()).unwrap());
+        let ck_gen = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&hdr_gen.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
         let (spec, comp) =
             check_generative_llm_checkpoint_header_with_registry(&reg, &ck_gen, None).unwrap();
         assert_eq!(spec.id(), "mock_lm");
         assert_eq!(comp, "model");
 
         let ws = CheckpointWeightStore::new();
-        let mounted =
-            mount_cozytensors_llm_into_store_with_registry(&reg, &ws, "model", &ck_gen, None, false)
-                .unwrap();
+        let mounted = mount_cozytensors_llm_into_store_with_registry(
+            &reg, &ws, "model", &ck_gen, None, false,
+        )
+        .unwrap();
         assert_eq!(mounted.arch_id, "mock_lm");
         assert_eq!(mounted.retained_layers, 2);
         assert!(mounted.facts.has_mtp_draft);
@@ -1819,7 +1810,11 @@ mod tests {
             Metadata::new(),
         )
         .unwrap();
-        let ck_enc = Arc::new(store.checkpoint(&store.put_bytes(&hdr_enc.to_cbor().unwrap()).unwrap()).unwrap());
+        let ck_enc = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&hdr_enc.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
         let err = check_generative_llm_checkpoint_header_with_registry(&reg, &ck_enc, None)
             .err()
             .expect("encode-only checkpoint must fail");
@@ -1863,10 +1858,7 @@ mod tests {
             ]
         });
         let flat = normalize_gguf_kv_json(v3_model);
-        assert_eq!(
-            DetectedTeArch::from_config_json(&flat),
-            Some(DetectedTeArch::Qwen4Exp)
-        );
+        assert_eq!(config_arch_tags(&flat), ["qwen4exp"]);
         assert_eq!(
             flat["qwen4exp.rope.dimension_sections"],
             json!([11, 11, 10, 0])
@@ -1875,7 +1867,8 @@ mod tests {
             flat["tokenizer.ggml.tokens"],
             json!(["<|endoftext|>", "hello"])
         );
-        let hf = gguf_kv_json_to_common_hf_json(&flat).expect("v3 GGUF KV converts cleanly to HF JSON");
+        let hf =
+            gguf_kv_json_to_common_hf_json(&flat).expect("v3 GGUF KV converts cleanly to HF JSON");
         assert_eq!(hf["num_hidden_layers"], json!(40));
         assert_eq!(hf["num_experts"], json!(256));
     }

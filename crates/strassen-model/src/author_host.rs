@@ -29,7 +29,6 @@ use strassen::author::{
     CheckpointMount, CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack,
     Media, OperationId, OperationRegistry, RequestSpec, SidecarArtifactSpec, Tap, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind, Video, WeightResolver, WeightSlot,
-    hf_llm_to_gguf_key,
 };
 use strassen::exec::{
     BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
@@ -51,7 +50,7 @@ use crate::entrypoint_pkg::{
 use crate::error::{ModelError, Result};
 use crate::native_llm::{
     DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, MountedLlmRuntime, MountedNativeLlm,
-    check_generative_llm_checkpoint_header, find_sibling_mmproj_gguf, global_llm_arch_for_detected,
+    check_generative_llm_checkpoint_header, find_sibling_mmproj_gguf,
     inspect_cozytensors_te_arch, inspect_gguf_te_arch, load_checkpoint_prompt_formatter,
     load_checkpoint_system_prompt, mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
 };
@@ -274,7 +273,7 @@ pub(crate) fn canonicalize_llm_lora_set(
     loras: &LoraSet,
 ) -> Result<LoraSet> {
     let arch_label = mounted.arch_id;
-    let key_map = mounted.spec.weight_key_map().unwrap_or(hf_llm_to_gguf_key);
+    let key_map = mounted.spec.weight_key_map();
     let resolve_stem = |raw_target: &str| -> Option<String> {
         let trimmed = raw_target.trim().trim_end_matches(".weight");
         if store.contains(slot_name, &format!("{trimmed}.weight")) {
@@ -287,7 +286,7 @@ pub(crate) fn canonicalize_llm_lora_set(
         if store.contains(slot_name, &format!("{stripped}.weight")) {
             return Some(stripped.to_owned());
         }
-        if let Some(mapped) = key_map(&format!("{stripped}.weight"))
+        if let Some(mapped) = key_map.and_then(|map| map(&format!("{stripped}.weight")))
             && store.contains(slot_name, &mapped)
         {
             return Some(mapped.trim_end_matches(".weight").to_owned());
@@ -334,14 +333,13 @@ pub(crate) fn canonicalize_llm_lora_set(
 }
 
 /// Mount a generative native LLM checkpoint slot into `store` with upfront header validation
-/// (zero tracker IDs in errors) and extract both typed [`MountedLlmRuntime`] and `llm_meta` JSON
-/// for pure `#[entrypoint]` code.
+/// and build the typed, session-scoped runtime used by all entrypoints.
 pub(crate) fn mount_native_llm_checkpoint_slot(
     store: &CheckpointWeightStore,
     slot_name: &str,
     ckpt: &Arc<tensorfs::store::Checkpoint>,
     component: Option<&str>,
-) -> Result<(MountedNativeLlm, MountedLlmRuntime, serde_json::Value)> {
+) -> Result<(MountedNativeLlm, MountedLlmRuntime)> {
     let (_spec, comp_name) =
         check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| match e {
             strassen::Error::Unsupported(_) => {
@@ -358,25 +356,8 @@ pub(crate) fn mount_native_llm_checkpoint_slot(
         })?;
     let default_system_prompt = load_checkpoint_system_prompt(ckpt, Some(&comp_name));
     let prompt_formatter = load_checkpoint_prompt_formatter(ckpt, Some(&comp_name));
-    let vision_sample_fps = mounted.effective_video_sample_fps();
-    let runtime = MountedLlmRuntime {
-        spec: mounted.spec,
-        slot: slot_name.to_owned(),
-        has_vision: mounted.has_vision,
-        default_system_prompt: default_system_prompt.clone(),
-        prompt_formatter,
-        vision_sample_fps,
-        retained_layers: mounted.retained_layers,
-    };
-    let llm_meta = serde_json::json!({
-        "arch": mounted.arch_id,
-        "slot": slot_name,
-        "has_vision": mounted.has_vision,
-        "default_system_prompt": default_system_prompt,
-        "vision_sample_fps": vision_sample_fps,
-        "retained_layers": mounted.retained_layers,
-    });
-    Ok((mounted, runtime, llm_meta))
+    let runtime = mounted.runtime(slot_name, default_system_prompt, prompt_formatter);
+    Ok((mounted, runtime))
 }
 
 fn resolve_vram_cap(ctx: &RunCtx<'_>) -> Option<u64> {
@@ -1638,9 +1619,7 @@ impl HostAuthorSession {
                     if let Some(ckpt) = resolve_ckpt() {
                         let comp = weights.component_name(&slot.weight_slot);
                         if inspect_cozytensors_te_arch(ckpt, comp)
-                            .ok()
-                            .and_then(global_llm_arch_for_detected)
-                            .is_some()
+                            .is_ok_and(|probe| probe.is_registered())
                         {
                             let m = self.mount_native_text_encoder_checkpoint(
                                 &slot.slot_name,
@@ -1661,9 +1640,7 @@ impl HostAuthorSession {
                             .extension()
                             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
                         && inspect_gguf_te_arch(path)
-                            .ok()
-                            .and_then(global_llm_arch_for_detected)
-                            .is_some()
+                            .is_ok_and(|probe| probe.is_registered())
                     {
                         let mmproj = find_sibling_mmproj_gguf(path);
                         let m = self.mount_native_text_encoder_gguf(
@@ -1677,9 +1654,7 @@ impl HostAuthorSession {
                         for (_, ckpt) in weights.checkpoints() {
                             if ckpt.header().component("text_encoder").is_some()
                                 && inspect_cozytensors_te_arch(ckpt, Some("text_encoder"))
-                                    .ok()
-                                    .and_then(global_llm_arch_for_detected)
-                                    .is_some()
+                                    .is_ok_and(|probe| probe.is_registered())
                             {
                                 let m = self.mount_native_text_encoder_checkpoint(
                                     &slot.slot_name,
@@ -1735,17 +1710,15 @@ impl HostAuthorSession {
                         }
                         continue;
                     };
-                    let (mounted, runtime, llm_meta) = mount_native_llm_checkpoint_slot(
+                    let (mounted, runtime) = mount_native_llm_checkpoint_slot(
                         &self.store,
                         &slot.slot_name,
                         ckpt,
                         comp,
                     )?;
                     self.declared_roles.insert(slot.slot_name.clone());
-                    self.declared_roles.insert("llm_meta".to_owned());
                     self.slot_configs
                         .insert(slot.slot_name.clone(), mounted.config_json.clone());
-                    self.slot_configs.insert("llm_meta".to_owned(), llm_meta);
                     self.session_resources
                         .insert(LLM_RUNTIME_RESOURCE_KEY.to_owned(), Arc::new(runtime));
                     self.tokenizers
@@ -1948,9 +1921,7 @@ impl HostAuthorSession {
         {
             let comp = weights.component_name(role);
             if inspect_cozytensors_te_arch(ck, comp)
-                .ok()
-                .and_then(global_llm_arch_for_detected)
-                .is_some()
+                .is_ok_and(|probe| probe.is_registered())
             {
                 let mounted =
                     self.mount_native_text_encoder_checkpoint(role, Arc::clone(ck), comp)?;
@@ -1963,9 +1934,7 @@ impl HostAuthorSession {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
             && inspect_gguf_te_arch(path)
-                .ok()
-                .and_then(global_llm_arch_for_detected)
-                .is_some()
+                .is_ok_and(|probe| probe.is_registered())
         {
             let mmproj = find_sibling_mmproj_gguf(path);
             let mounted = self.mount_native_text_encoder_gguf(role, path, mmproj.as_deref())?;
@@ -1975,9 +1944,7 @@ impl HostAuthorSession {
         for (_, ck) in weights.checkpoints() {
             if ck.header().component("text_encoder").is_some()
                 && inspect_cozytensors_te_arch(ck, Some("text_encoder"))
-                    .ok()
-                    .and_then(global_llm_arch_for_detected)
-                    .is_some()
+                    .is_ok_and(|probe| probe.is_registered())
             {
                 let mounted = self.mount_native_text_encoder_checkpoint(
                     role,
@@ -2199,17 +2166,8 @@ impl HostAuthorSession {
         // 1. Stage declared reference / input images & timestamped videos into ArtifactStore ONCE
         //    under their exact IDs (preserving RGBA alpha when unresized; cleaned up automatically
         //    by `_artifact_cleanup` on drop).
-        let default_vision_fps = self
-            .slot_configs
-            .get("llm_meta")
-            .and_then(|v| v.get("vision_sample_fps"))
-            .and_then(serde_json::Value::as_f64)
-            .filter(|&f| f.is_finite() && f > 0.0)
-            .or_else(|| {
-                self.native_llm_slot
-                    .as_ref()
-                    .map(|(_, m)| m.effective_video_sample_fps())
-            })
+        let default_vision_fps = self.native_llm_slot.as_ref()
+            .map(|(_, mounted)| mounted.effective_video_sample_fps())
             .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS);
         let cancel_ref = ctx.cancellation();
         stage_entrypoint_media_into_store(
@@ -3781,8 +3739,8 @@ mod tests {
             Tensor as CozyTensor,
         };
         use crate::native_llm::{
-            CozytensorsConfigCtx, GgufConfigCtx, LlmArchRegistry, LlmArchSpec, MountedArchFacts,
-            ParsedLlmConfig, compact_arch_tag, mount_cozytensors_llm_into_store_with_registry,
+            CozytensorsConfigCtx, GgufConfigCtx, LlmArchSpec, MountedArchFacts,
+            ParsedLlmConfig, compact_arch_tag, register_global_llm_arch,
         };
 
         fn tiny_embed_forward<'g>(
@@ -3875,7 +3833,7 @@ mod tests {
             });
         };
 
-        push_f32("model.embed_tokens.weight", vec![16, 8], 0.1);
+        push_f32("token_embd.weight", vec![16, 8], 0.1);
         push_f32("model.layers.0.input_layernorm.weight", vec![8], 1.0);
         let final_len = (chunk_bytes.len() as u64).next_multiple_of(ALIGN);
         chunk_bytes.resize(final_len as usize, 0);
@@ -3920,8 +3878,9 @@ mod tests {
         let href = store_fs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         let ckpt = Arc::new(store_fs.checkpoint(&href).unwrap());
 
-        let mut reg = LlmArchRegistry::new();
-        reg.register(&TINY_TE_ARCH);
+        register_global_llm_arch(&TINY_TE_ARCH);
+        let mut weights = WeightSlots::new();
+        weights.insert_checkpoint("text_encoder", ckpt, Some("text_encoder".into()));
 
         let ws = Arc::new(CheckpointWeightStore::new());
         let mut eye = vec![0.0_f32; 64];
@@ -3930,20 +3889,12 @@ mod tests {
         }
         ws.insert_f32("model", "dit_proj.weight", [8, 8], &eye)
             .unwrap();
-        let mounted = mount_cozytensors_llm_into_store_with_registry(
-            &reg,
-            &ws,
-            "text_encoder",
-            &ckpt,
-            Some("text_encoder"),
-            true,
-        )
-        .unwrap();
-
         let mut harness = LocalRunHarness::new();
         let mut ctx = harness.ctx().unwrap();
         let mut host = HostAuthorSession::open_inner(&ctx, Arc::clone(&ws), false).unwrap();
-        host.register_mounted_native_text_encoder("text_encoder".into(), mounted);
+        let mounted = host.try_mount_native_text_encoder_from_weights(&weights, "text_encoder")
+            .unwrap().expect("registered text encoder must be discovered through the production host");
+        assert_eq!(mounted.arch_id, "tiny_test_te");
         assert!(host.has_native_text_encoder("text_encoder"));
         assert!(ws.contains("text_encoder", "token_embd.weight"));
 

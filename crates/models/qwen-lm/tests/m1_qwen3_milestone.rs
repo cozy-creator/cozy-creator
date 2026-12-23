@@ -1466,7 +1466,7 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
             "text_encoder",
             dir.path(),
             SafetensorsMountOptions::new()
-                .with_hf_llm_aliases()
+                .with_key_map(qwen_lm::hf_llm_to_gguf_key)
                 .without_lm_head(),
         )
         .unwrap();
@@ -1474,7 +1474,7 @@ fn m1_hf_config_tokenizer_and_safetensors_dir_end_to_end() {
         .mount_safetensors_dir(
             "llm",
             dir.path(),
-            SafetensorsMountOptions::new().with_hf_llm_aliases(),
+            SafetensorsMountOptions::new().with_key_map(qwen_lm::hf_llm_to_gguf_key),
         )
         .unwrap();
     store

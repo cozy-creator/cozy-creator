@@ -9,6 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+mod aliases;
+pub use aliases::hf_llm_to_gguf_key;
+
 pub mod arch;
 pub mod entrypoints;
 pub mod qwen3;

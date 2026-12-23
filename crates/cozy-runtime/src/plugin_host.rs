@@ -246,11 +246,30 @@ impl PluginRegistry {
         if q.is_empty() {
             return None;
         }
-        let canonical = self
-            .lookup
-            .get(q)
-            .or_else(|| self.lookup.get(&normalize_lookup_key(q)))?;
-        self.by_canonical_id.get(canonical)
+        if let Some(canonical) = self.lookup.get(q).or_else(|| self.lookup.get(&normalize_lookup_key(q))) {
+            return self.by_canonical_id.get(canonical);
+        }
+        // Legacy LLM application names were case insensitive. Keep other packages exact.
+        let canonical = self.lookup.get(&normalize_lookup_key(q).to_ascii_lowercase())?;
+        self.by_canonical_id.get(canonical).filter(|pkg| {
+            pkg.spec().runtime == cozy_plugin_spec::RuntimeKind::NativeLlm
+        })
+    }
+
+    fn resolve_for_application(
+        &self,
+        id_or_family: &str,
+        application: &str,
+    ) -> Option<&Arc<RegisteredPackage>> {
+        // Old bindings carry only the shared family plus the application name.
+        // An explicit package id always wins over a stale application hint.
+        if id_or_family.trim().eq_ignore_ascii_case("llm")
+            && let Some(pkg) = self.resolve(application)
+            && pkg.spec().runtime == cozy_plugin_spec::RuntimeKind::NativeLlm
+        {
+            return Some(pkg);
+        }
+        self.resolve(id_or_family)
     }
 
     /// Returns `true` if `id_or_alias` resolves to a registered `#[entrypoint]` package.
@@ -1462,7 +1481,7 @@ impl PluginHost {
         payload: &Value,
         meta: &HostPrepareMeta<'_>,
     ) -> std::result::Result<PreparedPluginCall, String> {
-        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+        let pkg = self.registry.resolve_for_application(id_or_family, meta.application).ok_or_else(|| {
             if self.registry.is_known_unmigrated(id_or_family) {
                 format!(
                     "model_unmigrated: `{id_or_family}` has not yet been migrated onto #[entrypoint] + req.sample"
@@ -1600,7 +1619,7 @@ impl PluginHost {
         call: &mut PreparedPluginCall,
         invoke_inputs: &BTreeMap<String, executor_api::InputFile>,
     ) -> std::result::Result<(), ResolvePreparedError> {
-        let Some(pkg) = self.registry.resolve(id_or_family) else {
+        let Some(pkg) = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application) else {
             return Err(ResolvePreparedError::TypeMismatch(format!(
                 "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
             )));
@@ -1638,7 +1657,7 @@ impl PluginHost {
         call: PreparedPluginCall,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
-        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+        let pkg = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application).ok_or_else(|| {
             Error::Config(format!(
                 "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
             ))
@@ -1759,7 +1778,7 @@ impl PluginHost {
         load_ctx: &LoadCtx<'_>,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
-        let pkg = self.registry.resolve(id_or_family).ok_or_else(|| {
+        let pkg = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application).ok_or_else(|| {
             Error::Config(format!(
                 "model_unmigrated: no #[entrypoint] package registered for `{id_or_family}`"
             ))
@@ -3232,6 +3251,35 @@ mod tests {
         assert_eq!((geom.width, geom.height), (512, 512));
         assert_eq!(geom.reference_tokens, 16_384);
         assert_eq!(call.hints.staged_media.len(), 1);
+    }
+
+    #[test]
+    fn shared_llm_family_uses_the_application_through_preparation() {
+        let host = PluginHost::default_builtin();
+        for (application, expected) in [
+            (" QWEN3:app ", "_/qwen3"),
+            ("_/Qwen3", "_/qwen3"),
+            ("Qwen-4", "_/qwen4"),
+            ("qwen4:app", "_/qwen4"),
+            ("qwen3.5", "_/qwen3.5"),
+        ] {
+            let meta = HostPrepareMeta {
+                application,
+                variant_name: "",
+                block_count: 0,
+                residency_mode: None,
+                output_schema: None,
+                encode_only: false,
+            };
+            let mut input = json!({"prompt": "hello"});
+            if expected == "_/qwen3" {
+                input["reasoning_effort"] = json!("low");
+            }
+            let mut call = host.prepare_request("llm", "ask", &input, &meta).unwrap();
+            assert_eq!(call.hints.target_package, Some(expected));
+            host.resolve_prepared_inputs("llm", &mut call, &BTreeMap::new()).unwrap();
+            assert_eq!(call.hints.target_package, Some(expected));
+        }
     }
 
     #[test]

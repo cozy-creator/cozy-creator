@@ -35,10 +35,7 @@ use crate::entrypoint_pkg::{
     StagedMediaRegistration, StagedVideoRegistration, TypedEntrypointPackage,
 };
 use crate::error::ModelError;
-use crate::llm_arch::{
-    CheckpointTurnFormatter, DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, MountedLlmRuntime,
-    global_llm_arch_by_id,
-};
+use crate::llm_arch::{CheckpointTurnFormatter, LLM_RUNTIME_RESOURCE_KEY, MountedLlmRuntime};
 use crate::native_llm::check_generative_llm_checkpoint_header;
 use crate::weights::WeightSlots;
 
@@ -48,12 +45,6 @@ pub const DEFAULT_CAPTION_PROMPT: &str = "Say what this shows, in one or two pla
 
 /// Canonical default weight slot name for generative native LLM checkpoints.
 pub const DEFAULT_LLM_MODEL_SLOT: &str = "model";
-/// Slot config key storing JSON fallback metadata when a session does not install
-/// [`MountedLlmRuntime`] directly.
-pub const LLM_META_SLOT: &str = "llm_meta";
-/// Fallback slot config key checked if a caller injects an [`LlmResolvedPlan`] via `req.config`
-/// instead of `req.prepared::<LlmResolvedPlan>()`.
-pub const LLM_PLAN_SLOT: &str = "llm_plan";
 /// Default output token ceiling ("Adequate Output Length" across modern reasoning models) when a
 /// request leaves `max_tokens` unset.
 pub const DEFAULT_MAX_TOKENS: u32 = 32_768;
@@ -88,25 +79,6 @@ macro_rules! text_record {
 
 text_record!(TextOutput, text: String);
 text_record!(TextBatchOutput, texts: Vec<String>);
-
-/// JSON fallback metadata deserialized from `req.config::<LlmSlotMeta>("llm_meta")` only when
-/// [`MountedLlmRuntime`] was not installed as a typed session host resource.
-#[derive(Debug, Clone, Deserialize)]
-pub struct LlmSlotMeta {
-    pub arch: String,
-    #[serde(default = "default_model_slot")]
-    pub slot: String,
-    #[serde(default)]
-    pub has_vision: bool,
-    #[serde(default)]
-    pub default_system_prompt: Option<String>,
-    #[serde(default)]
-    pub vision_sample_fps: Option<f64>,
-}
-
-fn default_model_slot() -> String {
-    DEFAULT_LLM_MODEL_SLOT.to_owned()
-}
 
 /// Speaker role of one turn in a resolved [`LlmResolvedPlan`] conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,40 +409,18 @@ pub async fn run_llm_plan(
     req: &mut Request<'_>,
     plan: &LlmResolvedPlan,
 ) -> strassen::prelude::Result<Vec<String>> {
-    let (spec, slot, has_vision, default_system_prompt, prompt_formatter, vision_sample_fps) =
-        if let Some(rt) = req.host_resource::<MountedLlmRuntime>(LLM_RUNTIME_RESOURCE_KEY) {
-            (
-                rt.spec,
-                rt.slot.clone(),
-                rt.has_vision,
-                rt.default_system_prompt.clone(),
-                rt.prompt_formatter.clone(),
-                rt.vision_sample_fps,
-            )
-        } else {
-            let meta: LlmSlotMeta = req.config(LLM_META_SLOT)?;
-            let spec = global_llm_arch_by_id(&meta.arch).ok_or_else(|| AuthorError::Unsupported {
-                op: "strassen_model::llm_entrypoint::select_lm_model".into(),
-                detail: format!(
-                    "model architecture `{}` is not supported by native Strassen LLM",
-                    meta.arch
-                ),
-            })?;
-            let fps = meta
-                .vision_sample_fps
-                .filter(|&f| f.is_finite() && f > 0.0)
-                .or_else(|| spec.default_video_sample_fps())
-                .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS);
-            (
-                spec,
-                meta.slot,
-                meta.has_vision,
-                meta.default_system_prompt,
-                None,
-                fps,
-            )
-        };
-
+    let rt = req
+        .host_resource::<MountedLlmRuntime>(LLM_RUNTIME_RESOURCE_KEY)
+        .ok_or_else(|| AuthorError::InvalidOp {
+            op: "run_llm_plan".into(),
+            detail: "LLM entrypoint requires a mounted architecture".into(),
+        })?;
+    let spec = rt.spec;
+    let slot = rt.slot.clone();
+    let has_vision = rt.has_vision;
+    let default_system_prompt = rt.default_system_prompt.clone();
+    let prompt_formatter = rt.prompt_formatter.clone();
+    let vision_sample_fps = rt.vision_sample_fps;
     let arch_id = spec.id();
     let model = spec.model();
     let reasoning = spec.resolve_reasoning(plan.thinking, plan.reasoning_effort.as_deref());
@@ -576,7 +526,9 @@ pub async fn run_llm_plan(
         };
         let prompt_tokens = req.template(&slot, model, &chat)?;
         let mut sess = req.session(&slot).reusable();
-        let generated = req.generate(&mut sess, &prompt_tokens, model, &opts).await?;
+        let generated = req
+            .generate(&mut sess, &prompt_tokens, model, &opts)
+            .await?;
 
         let final_text = generated.text.clone();
         let parsed_json =
@@ -636,15 +588,13 @@ pub async fn run_llm_plan(
 }
 
 /// Resolve the active [`LlmResolvedPlan`] (preferring zero-JSON `req.prepared::<LlmResolvedPlan>()`
-/// -> `req.config(LLM_PLAN_SLOT)` -> `fallback`) and execute a batched [`TextBatchOutput`]
+/// or constructing it on a direct call) and execute a batched [`TextBatchOutput`]
 /// entrypoint (`ask`, batch `caption`).
 pub async fn run_llm_batch_entrypoint(
     req: &mut Request<'_>,
     fallback: impl FnOnce() -> strassen::prelude::Result<LlmResolvedPlan>,
 ) -> strassen::prelude::Result<TextBatchOutput> {
     let texts = if let Some(plan) = req.prepared::<LlmResolvedPlan>() {
-        run_llm_plan(req, &plan).await?
-    } else if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
         run_llm_plan(req, &plan).await?
     } else {
         let plan = fallback()?;
@@ -660,8 +610,6 @@ pub async fn run_llm_text_entrypoint(
     fallback: impl FnOnce() -> strassen::prelude::Result<LlmResolvedPlan>,
 ) -> strassen::prelude::Result<TextOutput> {
     let mut texts = if let Some(plan) = req.prepared::<LlmResolvedPlan>() {
-        run_llm_plan(req, &plan).await?
-    } else if let Ok(plan) = req.config::<LlmResolvedPlan>(LLM_PLAN_SLOT) {
         run_llm_plan(req, &plan).await?
     } else {
         let plan = fallback()?;
@@ -872,7 +820,10 @@ fn question(mut parts: Vec<PlanPart>, text: &str, field: &str) -> Planned<Vec<Pl
     Ok(parts)
 }
 
-fn prompt_input_parts(prompt: &PromptInput, staging: &mut LlmStaging<'_>) -> Planned<Vec<PlanPart>> {
+fn prompt_input_parts(
+    prompt: &PromptInput,
+    staging: &mut LlmStaging<'_>,
+) -> Planned<Vec<PlanPart>> {
     let mut parts = Vec::new();
     let mut mentioned = Vec::new();
     for (i, reference) in prompt.references.iter().enumerate() {
@@ -1232,7 +1183,7 @@ pub fn build_llm_mount_plan(
         }],
         extra_slot_configs: BTreeMap::new(),
         extra_resources: BTreeMap::new(),
-        declared_roles: vec![DEFAULT_LLM_MODEL_SLOT.to_owned(), LLM_META_SLOT.to_owned()],
+        declared_roles: vec![DEFAULT_LLM_MODEL_SLOT.to_owned()],
         warm_key: None,
         primary_quant_slot: None,
         text_encode_template: None,
@@ -1528,7 +1479,10 @@ mod tests {
             read("Compare <b> with <a>", &["a", "b", "c"]),
             ["c.png", "Compare ", "b.png", " with ", "a.png"]
         );
-        assert_eq!(read("", &["a", "b"]), ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]);
+        assert_eq!(
+            read("", &["a", "b"]),
+            ["a.png", "b.png", DEFAULT_CAPTION_PROMPT]
+        );
     }
 
     #[test]
@@ -1539,12 +1493,28 @@ mod tests {
         let txt = |s: &str| PlanPart::Text { text: s.into() };
 
         assert_eq!(
-            placed(vec![img("a"), img("b")], "<Picture 1>: <__media__><Picture 2>: <__media__>Edit"),
-            vec![txt("<Picture 1>: "), img("a"), txt("<Picture 2>: "), img("b"), txt("Edit")]
+            placed(
+                vec![img("a"), img("b")],
+                "<Picture 1>: <__media__><Picture 2>: <__media__>Edit"
+            ),
+            vec![
+                txt("<Picture 1>: "),
+                img("a"),
+                txt("<Picture 2>: "),
+                img("b"),
+                txt("Edit")
+            ]
         );
         assert_eq!(
-            placed(vec![img("a")], "<Picture 1>: <__media__><Picture 2>: <__media__>Edit"),
-            vec![txt("<Picture 1>: "), img("a"), txt("<Picture 2>: <__media__>Edit")]
+            placed(
+                vec![img("a")],
+                "<Picture 1>: <__media__><Picture 2>: <__media__>Edit"
+            ),
+            vec![
+                txt("<Picture 1>: "),
+                img("a"),
+                txt("<Picture 2>: <__media__>Edit")
+            ]
         );
         assert_eq!(
             placed(vec![img("a"), img("b")], "Describe this"),
@@ -1576,11 +1546,14 @@ mod tests {
         );
 
         // Explicit system overrides both checkpoint formatter and default_system_prompt.
-        let (sys2, asked2) =
-            opened("Caller System", Some("Fallback"), Some(&MockFormatter), &conv, |_| {
-                Ok((1024, 576))
-            })
-            .unwrap();
+        let (sys2, asked2) = opened(
+            "Caller System",
+            Some("Fallback"),
+            Some(&MockFormatter),
+            &conv,
+            |_| Ok((1024, 576)),
+        )
+        .unwrap();
         assert_eq!(sys2, "Caller System");
         assert_eq!(asked2.as_ref(), conv.as_slice());
 
@@ -1615,7 +1588,10 @@ mod tests {
                 Some(&staged),
             )
             .expect("whole conversation prepares cleanly");
-        assert_eq!(hints.output_meta.text_output_field.as_deref(), Some("texts"));
+        assert_eq!(
+            hints.output_meta.text_output_field.as_deref(),
+            Some("texts")
+        );
         assert_eq!(hints.staged_media.len(), 1);
         assert_eq!(hints.staged_media[0].artifact_id, "llm:messages.1.images.0");
         let plan = hints.prepared_state::<LlmResolvedPlan>().unwrap();
@@ -1642,11 +1618,20 @@ mod tests {
                 Some(&staged),
             )
             .unwrap_err();
-        assert!(bad_media_role.to_string().contains("only a `user` turn takes files"));
+        assert!(
+            bad_media_role
+                .to_string()
+                .contains("only a `user` turn takes files")
+        );
 
         // Retired field refused loudly.
         let retired = pkg
-            .prepare_invocation("ask", json!({ "prompt": "Hi", "instructions": "old" }), &meta, None)
+            .prepare_invocation(
+                "ask",
+                json!({ "prompt": "Hi", "instructions": "old" }),
+                &meta,
+                None,
+            )
             .unwrap_err();
         assert!(retired.to_string().contains("instructions"));
 

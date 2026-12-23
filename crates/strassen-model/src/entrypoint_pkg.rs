@@ -182,7 +182,7 @@ pub enum SlotMountKind {
     /// Mount a full generative native LLM / VLM checkpoint (resolved through
     /// [`crate::LlmArchRegistry`]) with LM head, vision tower, tokenizer, optional checkpoint
     /// `system_prompt.txt`, optional prompt formatter, and runtime metadata stored under
-    /// [`crate::LLM_RUNTIME_RESOURCE_KEY`] + `"llm_meta"`. Refuses unsupported architectures
+    /// [`crate::LLM_RUNTIME_RESOURCE_KEY`]. Refuses unsupported architectures
     /// cleanly with `ModelError::LlmUnavailable` and encode-only checkpoints with a clear
     /// validation error.
     NativeLlm,
