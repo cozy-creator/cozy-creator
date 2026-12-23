@@ -273,6 +273,8 @@ mod user_pkg {
     pub(super) struct Cr451ReplacementOutcome {
         pub(super) failed_schema_rejected: bool,
         pub(super) continuation_parity_ok: bool,
+        pub(super) expected_a_rows: usize,
+        pub(super) restored_a_rows: u32,
         pub(super) failed_prompt_cached_rows: u32,
         pub(super) valid_replacement_tokens: Vec<u32>,
     }
@@ -282,10 +284,8 @@ mod user_pkg {
         has_mtp: bool,
     ) -> Result<Cr451ReplacementOutcome> {
         let prompt_a = "The capital of France is";
-        let prompt_a_ext = "The capital of France is located in";
         let prompt_b = "Ocean currents carry thermal energy across deep basins and regulate coastal climates.";
         let toks_a = req.tokenize("qwen35", prompt_a, &TokenizeOpts::default())?;
-        let toks_a_ext = req.tokenize("qwen35", prompt_a_ext, &TokenizeOpts::default())?;
         let toks_b = req.tokenize("qwen35", prompt_b, &TokenizeOpts::default())?;
 
         let seed_opts = GenerateOptions {
@@ -314,6 +314,10 @@ mod user_pkg {
         let _ = req
             .generate(&mut oracle, &toks_a, &qwen3_5::MODEL, &seed_opts)
             .await?;
+        // Extend the exact sampled history. Retokenizing a guessed suffix can force
+        // a cold prefill on both sides and hide corrupted recurrent state.
+        let mut toks_a_ext = oracle.history();
+        toks_a_ext.push(&[toks_a.ids()[0]])?;
         let oracle_cont = req
             .generate(&mut oracle, &toks_a_ext, &qwen3_5::MODEL, &cont_opts)
             .await?;
@@ -323,6 +327,8 @@ mod user_pkg {
         let _ = req
             .generate(&mut s, &toks_a, &qwen3_5::MODEL, &seed_opts)
             .await?;
+        let before_consumed = s.consumed();
+        let before_history = s.tokens().to_vec();
         let fail_opts = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens: 0,
@@ -340,21 +346,34 @@ mod user_pkg {
         };
         let failed_schema_rejected = req
             .generate(&mut s, &toks_b, &qwen3_5::MODEL, &fail_opts)
-            .await
-            .is_err();
+            .await;
+        let failed_schema_rejected = match failed_schema_rejected {
+            Err(AuthorError::InvalidOp { op, detail })
+                if op == "Grammar::JsonSchema" && detail.contains("not valid complete JSON") => true,
+            Err(error) => return Err(error),
+            Ok(_) => false,
+        };
+        let history_intact = s.consumed() == before_consumed && s.tokens() == before_history;
 
         // Continuing A on the SAME session must match the untouched oracle bit-for-bit!
         let recovered_cont = req
             .generate(&mut s, &toks_a_ext, &qwen3_5::MODEL, &cont_opts)
             .await?;
-        let continuation_parity_ok = recovered_cont.tokens == oracle_cont.tokens;
+        let continuation_parity_ok = history_intact
+            && before_consumed > 0
+            && recovered_cont.usage.cached as usize == before_consumed
+            && oracle_cont.usage.cached as usize == before_consumed
+            && recovered_cont.tokens == oracle_cont.tokens;
 
-        // Fresh reusable session querying B must see 0 cached rows from the failed replacement!
+        // An exact recurrent hit requires at least one new token to produce logits.
+        // Probe B plus a real suffix so a leaked B checkpoint is eligible for reuse.
+        let mut toks_b_ext = toks_b.clone();
+        toks_b_ext.push(&[toks_a.ids()[0]])?;
         let mut probe_b = req.session("qwen35").reusable();
         let probe_out = req
             .generate(
                 &mut probe_b,
-                &toks_b,
+                &toks_b_ext,
                 &qwen3_5::MODEL,
                 &GenerateOptions {
                     sampling: Sampling::Greedy,
@@ -383,6 +402,8 @@ mod user_pkg {
         Ok(Cr451ReplacementOutcome {
             failed_schema_rejected,
             continuation_parity_ok,
+            expected_a_rows: before_consumed,
+            restored_a_rows: recovered_cont.usage.cached,
             failed_prompt_cached_rows: probe_out.usage.cached,
             valid_replacement_tokens: valid_rep.tokens,
         })
@@ -1407,9 +1428,10 @@ fn run_qwen3_5_suite(
         let cr451_out = block_on(user_pkg::qwen35_cr451_replacement_check(
             req,
             has_mtp_weights && cfg.has_mtp_draft,
-        ))?;
+        ));
         rep_stop.store(true, Ordering::Relaxed);
         let _ = rep_poller.join();
+        let cr451_out = cr451_out?;
         let rep_after_nvml = sample_nvml_process_bytes(engine);
         let rep_after_varena = sample_varena_resident_bytes(engine).map(|(r, _, _)| r);
         let cr451_txn_json = serde_json::json!({
@@ -1419,6 +1441,8 @@ fn run_qwen3_5_suite(
                 && !cr451_out.valid_replacement_tokens.is_empty(),
             "failed_schema_rejected": cr451_out.failed_schema_rejected,
             "continuation_parity_ok": cr451_out.continuation_parity_ok,
+            "expected_a_rows": cr451_out.expected_a_rows,
+            "restored_a_rows": cr451_out.restored_a_rows,
             "failed_prompt_cached_rows": cr451_out.failed_prompt_cached_rows,
             "valid_replacement_tokens": cr451_out.valid_replacement_tokens.len(),
             "before_nvml_bytes": rep_before_nvml,
@@ -1853,7 +1877,7 @@ fn run_qwen3_5_suite(
                     && varena_peak_bytes
                         .is_some_and(|p| p > 0 && p <= shared_cap_bytes as u64)
                     && varena_quarantined_bytes.unwrap_or(0) == 0);
-            let shared_pressure_verified = is_cuda
+            let shared_growth_observed = is_cuda
                 && shared_cap_compliant
                 && max_conc >= 2
                 && overlap_ok
@@ -1882,7 +1906,10 @@ fn run_qwen3_5_suite(
                 "passed": constrained_ok,
                 "budget_scope": "shared_varena_grant",
                 "shared_cap_compliant": shared_cap_compliant,
-                "shared_pressure_verified": shared_pressure_verified,
+                "shared_growth_observed": shared_growth_observed,
+                // The example observes concurrent growth under one limit. It does not
+                // record an extension waiting for another member to surrender a page.
+                "shared_pressure_verified": false,
                 "shared_vram_cap_gib": shared_cap_gib,
                 "shared_vram_cap_bytes": installed_cap_bytes,
                 "varena_usable_capacity_bytes": varena_usable_bytes,
@@ -1938,7 +1965,7 @@ fn run_qwen3_5_suite(
                 "grammar_text": gram_out.text,
                 "grammar_ok": gram_ok,
                 "fork_parity_ok": fork_ok,
-                "constrained_vram_4gib_two_chat_parity_ok": constrained_ok,
+                "shared_cap_two_chat_parity_ok": constrained_ok,
                 "p4_5_concurrent_two_chat": p4_5_json,
                 "constrained_vram_nvml_bytes": nvml_peak_bytes,
                 "nvml_process_bytes": nvml_end_residency_bytes,
