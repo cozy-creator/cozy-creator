@@ -1607,34 +1607,7 @@ impl Sampler {
             _ => {}
         }
 
-        // Refuse singular rectified-flow epsilon evaluations where alpha == 0 (x0 = (x - sigma*eps)/alpha
-        // is mathematically undefined at sigma == 1.0 on decreasing flow or t == 0.0 on increasing flow;
-        // `AUDIT.md` P1). Velocity and Sample remain mathematically valid at sigma == 1.0.
-        if predicts == PredictionKind::Epsilon
-            && matches!(
-                (&grid, sigma_space),
-                (Grid::Sigmas { space: SigmaSpace::Flow, .. }, _) | (Grid::Times { .. }, _)
-            )
-        {
-            let num_steps = sigmas.len().saturating_sub(1);
-            for (idx, &s) in sigmas[..num_steps].iter().enumerate() {
-                let alpha = if increasing {
-                    f64::from(s)
-                } else {
-                    1.0 - f64::from(s)
-                };
-                if alpha.abs() <= 1e-7 {
-                    return Err(err_op(
-                        "Sampler::new",
-                        format!(
-                            "PredictionKind::Epsilon cannot invert zero signal coefficient (alpha={alpha:.3e}) at step {idx} (sigma={s}); start below sigma=1.0 or use PredictionKind::Velocity/Sample"
-                        ),
-                    ));
-                }
-            }
-        }
-
-        Ok(Self {
+        let sampler = Self {
             kind,
             predicts,
             sigma_space,
@@ -1647,7 +1620,78 @@ impl Sampler {
             tables: BTreeMap::new(),
             tensor_tables: BTreeMap::new(),
             noise_stream: None,
-        })
+        };
+        sampler.validate_evaluated_endpoints("Sampler::new")?;
+        Ok(sampler)
+    }
+
+    fn validate_evaluated_endpoints(&self, op: &str) -> AuthorResult<()> {
+        let space = self.schedule_space();
+        let check_inv_alpha = (matches!(self.predicts, PredictionKind::Epsilon)
+            && matches!(
+                space,
+                ScheduleSpace::FlowDecreasing | ScheduleSpace::FlowIncreasing | ScheduleSpace::Vp
+            ))
+            || (space == ScheduleSpace::Vp
+                && matches!(self.kind, SamplerKind::Heun | SamplerKind::PiFlow { .. }));
+        let check_inv_noise_sigma = matches!(self.predicts, PredictionKind::Sample)
+            && matches!(
+                self.kind,
+                SamplerKind::Heun | SamplerKind::PiFlow { .. } | SamplerKind::Ddim { .. }
+            );
+        if !check_inv_alpha && !check_inv_noise_sigma {
+            return Ok(());
+        }
+        let alpha_eps = if matches!(
+            space,
+            ScheduleSpace::FlowDecreasing | ScheduleSpace::FlowIncreasing
+        ) {
+            1e-7
+        } else {
+            1e-12
+        };
+        let total = self.num_steps();
+        for step_index in 0..total {
+            let mut stages = vec![StageSigmaKind::Primary];
+            let sigma_next = self.sigmas[step_index + 1];
+            let is_terminal = if self.increasing {
+                sigma_next >= 1.0
+            } else {
+                sigma_next <= 0.0
+            };
+            match self.kind {
+                SamplerKind::Heun if !is_terminal => stages.push(StageSigmaKind::HeunNext),
+                SamplerKind::PiFlow { substeps } => {
+                    let sub = substeps.max(1);
+                    for k in 1..sub {
+                        stages.push(StageSigmaKind::PiFlowSubstep { k, substeps: sub });
+                    }
+                }
+                _ => {}
+            }
+            for stage in stages {
+                let (s_stage, alpha, noise_sigma) = self.stage_coords(stage, step_index)?;
+                if check_inv_alpha && alpha.abs() <= alpha_eps {
+                    return Err(err_op(
+                        op,
+                        format!(
+                            "singular evaluated endpoint at step {step_index} (sigma={s_stage}): {:?} cannot invert zero signal coefficient alpha={alpha:.3e}; start below sigma=1.0 or use PredictionKind::Velocity/Sample",
+                            self.predicts
+                        ),
+                    ));
+                }
+                if check_inv_noise_sigma && noise_sigma.abs() <= 1e-12 {
+                    return Err(err_op(
+                        op,
+                        format!(
+                            "singular evaluated endpoint at step {step_index} (sigma={s_stage}): {:?} with PredictionKind::Sample cannot invert zero noise coefficient noise_sigma={noise_sigma:.3e}",
+                            self.kind
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1784,6 +1828,7 @@ impl Sampler {
                 "truncation left zero active steps",
             ));
         }
+        self.validate_evaluated_endpoints("Sampler::truncated")?;
         Ok(self)
     }
 
@@ -2126,25 +2171,27 @@ impl Sampler {
             "__alpha" => Ok(alpha as f32),
             "__inv_alpha" => {
                 if alpha.abs() <= 1e-12 {
-                    if self.predicts == PredictionKind::Epsilon {
-                        return Err(err_op(
-                            "Step::table",
-                            format!(
-                                "PredictionKind::Epsilon cannot invert zero signal coefficient (alpha={alpha:.3e}) at step {step_index}"
-                            ),
-                        ));
-                    }
-                    Ok(0.0)
-                } else {
-                    Ok((1.0 / alpha) as f32)
+                    return Err(err_op(
+                        "Step::table",
+                        format!(
+                            "singular inversion 1/alpha at step {step_index} (sigma={s_stage}, alpha={alpha:.3e}): signal coefficient is zero"
+                        ),
+                    ));
                 }
+                Ok((1.0 / alpha) as f32)
             }
             "__noise_sigma" => Ok(noise_sigma as f32),
-            "__inv_noise_sigma" => Ok(if noise_sigma.abs() < 1e-12 {
-                0.0
-            } else {
-                (1.0 / noise_sigma) as f32
-            }),
+            "__inv_noise_sigma" => {
+                if noise_sigma.abs() <= 1e-12 {
+                    return Err(err_op(
+                        "Step::table",
+                        format!(
+                            "singular inversion 1/noise_sigma at step {step_index} (sigma={s_stage}, noise_sigma={noise_sigma:.3e}): noise coefficient is zero"
+                        ),
+                    ));
+                }
+                Ok((1.0 / noise_sigma) as f32)
+            }
             "__one_minus_t" => Ok((1.0 - s_stage) as f32),
             "__v_x0_x_coeff" | "__v_x0_v_coeff" | "__v_eps_x_coeff" | "__v_eps_v_coeff" => {
                 let (x0_x, x0_v, eps_x, eps_v) = match self.schedule_space() {

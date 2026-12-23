@@ -90,7 +90,7 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
                         fn values_shape<#g_lt>(_values: &()) -> #strassen_path::__bindings_private::BindingShape {
                             #strassen_path::__bindings_private::BindingShape::Unit
                         }
-                        fn contains_guided(&self) -> bool {
+                        fn __type_contains_guided() -> bool {
                             false
                         }
                         fn collect_inputs(&self, _out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {}
@@ -156,8 +156,8 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
                         ])
                     }
 
-                    fn contains_guided(&self) -> bool {
-                        false #(|| <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::contains_guided(&self.#field_idents))*
+                    fn __type_contains_guided() -> bool {
+                        false #(|| <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::__type_contains_guided())*
                     }
 
                     fn collect_inputs(&self, out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {
@@ -219,7 +219,7 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
                         fn values_shape<#g_lt>(_values: &()) -> #strassen_path::__bindings_private::BindingShape {
                             #strassen_path::__bindings_private::BindingShape::Unit
                         }
-                        fn contains_guided(&self) -> bool {
+                        fn __type_contains_guided() -> bool {
                             false
                         }
                         fn collect_inputs(&self, _out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {}
@@ -285,8 +285,8 @@ pub(crate) fn expand_bindings(input: DeriveInput) -> syn::Result<TokenStream> {
                         ])
                     }
 
-                    fn contains_guided(&self) -> bool {
-                        false #(|| <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::contains_guided(&self.#field_indices))*
+                    fn __type_contains_guided() -> bool {
+                        false #(|| <#field_tys as #strassen_path::author::facade::Bindings<#r_lt>>::__type_contains_guided())*
                     }
 
                     fn collect_inputs(&self, out: &mut ::std::vec::Vec<#strassen_path::__bindings_private::BoundInput<#r_lt>>) {
