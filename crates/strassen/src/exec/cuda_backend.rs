@@ -9818,6 +9818,14 @@ impl LiveExecBackend {
         Ok(handle)
     }
 
+    /// Retire idle scratch/staging buffers up to `target` without evicting pinned weights.
+    /// Only the manager can credit bytes once the fences have completed.
+    pub fn reclaim_idle_scratch(&mut self, target: usize) {
+        if target > 0 {
+            self.drain_ephemeral_internal(false, target);
+        }
+    }
+
     /// Retire idle execution storage, limiting victim selection to the requested
     /// shortage. Only the manager can credit bytes once the fences have completed.
     pub fn reclaim_idle_storage(&mut self, target: usize) {
@@ -9827,6 +9835,46 @@ impl LiveExecBackend {
     }
 
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool, target: usize) {
+        #[cfg(feature = "cuda")]
+        let cuda_victims = if self.engine.is_cuda() && target != usize::MAX {
+            let Some(state) = self.cuda_state.as_ref() else {
+                return;
+            };
+            let scratch = state.idle_scratch_bytes();
+            let victims = if clear_pinned {
+                let shortfall = target.saturating_sub(scratch);
+                state.pinned.idle_victims(shortfall as u64, |key| {
+                    state.captured_plans.last_touch_of(key)
+                })
+            } else {
+                BTreeSet::new()
+            };
+            if scratch == 0 && victims.is_empty() {
+                return;
+            }
+            Some(victims)
+        } else {
+            None
+        };
+
+        let cpu_victims = if !self.engine.is_cuda() && target != usize::MAX {
+            let has_cpu_scratch = !self.cpu_arena.is_empty()
+                || !self.cpu_prepared_outputs.is_empty()
+                || !self.cpu_staged.is_empty();
+            let victims = if clear_pinned && self.cpu_pinned.len() > 0 {
+                let shortfall = target.saturating_sub(self.cpu_arena.len());
+                self.cpu_pinned.idle_victims(shortfall as u64, |_| 0)
+            } else {
+                BTreeSet::new()
+            };
+            if !has_cpu_scratch && victims.is_empty() {
+                return;
+            }
+            Some(victims)
+        } else {
+            None
+        };
+
         let before_pinned = self.resident_pinned_bytes();
         let before_count = self.resident_pinned_weight_count();
         self.declined_captures.clear();
@@ -9846,14 +9894,7 @@ impl LiveExecBackend {
                 state.import_staging_cursor = 0;
             }
             if let Some(state) = self.cuda_state.as_mut() {
-                let victims = if clear_pinned && target != usize::MAX {
-                    let shortfall = target.saturating_sub(state.idle_scratch_bytes());
-                    state.pinned.idle_victims(shortfall as u64, |key| {
-                        state.captured_plans.last_touch_of(key)
-                    })
-                } else {
-                    BTreeSet::new()
-                };
+                let victims = cuda_victims.unwrap_or_default();
                 retire_graphs(&self.engine, state, true);
                 state.prepared_exec_generation =
                     state.prepared_exec_generation.wrapping_add(1).max(1);
@@ -9893,21 +9934,27 @@ impl LiveExecBackend {
         {
             pg.clear_workspaces();
         }
-        let shortfall = target.saturating_sub(self.cpu_arena.len());
         self.cpu_arena.clear();
         self.cpu_prepared_outputs.clear();
         self.cpu_staged.clear();
         if clear_pinned && target == usize::MAX {
             self.cpu_pinned.clear();
-        } else if clear_pinned && self.cpu_pinned.len() > 0 {
-            let victims = self.cpu_pinned.idle_victims(shortfall as u64, |_| 0);
+        } else if let Some(victims) = cpu_victims
+            && !victims.is_empty()
+        {
             self.cpu_pinned.retain(|key| !victims.contains(key));
         }
         if target != usize::MAX {
-            self.stats.pinned_bytes_evicted_total = self.stats.pinned_bytes_evicted_total
+            self.stats.pinned_bytes_evicted_total = self
+                .stats
+                .pinned_bytes_evicted_total
                 .saturating_add(before_pinned.saturating_sub(self.resident_pinned_bytes()));
-            self.stats.pinned_weights_evicted_total = self.stats.pinned_weights_evicted_total
-                .saturating_add(before_count.saturating_sub(self.resident_pinned_weight_count()) as u64);
+            self.stats.pinned_weights_evicted_total = self
+                .stats
+                .pinned_weights_evicted_total
+                .saturating_add(
+                    before_count.saturating_sub(self.resident_pinned_weight_count()) as u64,
+                );
         }
         self.cpu_ready_events.clear();
         self.cpu_free_events.clear();

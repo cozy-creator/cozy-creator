@@ -534,12 +534,14 @@ impl<'a> PersistentWaitGuard<'a> {
         manager: &'a GpuMemoryManager,
         target_bytes: usize,
         excluded_streams: &'a HashSet<u64>,
+        skip_ids: &HashSet<u64>,
     ) -> Self {
         let entries = {
             let mut st = manager.state.lock().unwrap_or_else(|e| e.into_inner());
             st.persistent.begin_pending_waits_excluding(
                 target_bytes,
                 excluded_streams,
+                skip_ids,
                 |va, len| manager.is_va_range_nccl_pinned(va, len),
             )
         };
@@ -2958,8 +2960,15 @@ impl GpuMemoryManager {
         let mut freed = 0usize;
         while freed < target {
             let Some(hook) = hooks.pop() else { break };
-            let request = if target == usize::MAX { target } else { target - freed };
-            let pending = self.persistent_stats().pending_fence_bytes;
+            let request = if target == usize::MAX {
+                target
+            } else {
+                target - freed
+            };
+            let watermark = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.persistent.next_pending_id()
+            };
             let before = hook.reclaimable_bytes();
             let direct = {
                 let _hook_scope = ReclaimHookScopeGuard::enter();
@@ -2971,10 +2980,18 @@ impl GpuMemoryManager {
             }
             let (confirmed, err, waiting) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let (n, err) = self.poll_persistent_up_to_locked(
-                    &mut st, excluded, target.saturating_sub(freed),
+                let poll_target = if target == usize::MAX {
+                    usize::MAX
+                } else {
+                    target.saturating_sub(freed)
+                };
+                let (n, err) = self.poll_persistent_up_to_locked(&mut st, excluded, poll_target);
+                let waiting = st.persistent.has_waitable_pending_since(
+                    watermark,
+                    excluded,
+                    |va, len| self.is_va_range_nccl_pinned(va, len),
                 );
-                (n, err, st.persistent.stats().pending_fence_bytes > pending)
+                (n, err, waiting)
             };
             if confirmed > 0 {
                 self.account_persistent_sub(confirmed);
@@ -2997,7 +3014,12 @@ impl GpuMemoryManager {
                 if !allow_wait {
                     break;
                 }
-                let n = self.sync_pending_persistent_off_lock(target - freed, excluded)?;
+                let wait_target = if target == usize::MAX {
+                    usize::MAX
+                } else {
+                    target - freed
+                };
+                let n = self.sync_pending_persistent_off_lock(wait_target, excluded)?;
                 freed = freed.saturating_add(n);
             }
         }
@@ -3009,57 +3031,78 @@ impl GpuMemoryManager {
         target_bytes: usize,
         excluded_streams: &HashSet<u64>,
     ) -> Result<usize> {
-        let mut first_err: Option<Error> = None;
+        let mut total_freed = 0usize;
+        let mut attempted_ids: HashSet<u64> = HashSet::new();
 
-        // Step A (under lock): select pending PersistentPool retirements up to `target_bytes`
-        // (excluding capturing streams and NCCL-pinned VA ranges) and mark every selected
-        // retirement with `waiters_in_flight += 1` BEFORE releasing the lock.
-        // `PersistentWaitGuard` guarantees unwind safety: if dropped without reconciling, it
-        // marks affected retirements failed, quarantines them permanently, and poisons the
-        // manager without leaking `waiters_in_flight`.
-        let wait_guard = PersistentWaitGuard::begin(self, target_bytes, excluded_streams);
+        while total_freed < target_bytes {
+            let rem = if target_bytes == usize::MAX {
+                usize::MAX
+            } else {
+                target_bytes - total_freed
+            };
+            let mut first_err: Option<Error> = None;
 
-        // Step B (STRICTLY OFF-LOCK): sync each selected retirement's events while holding
-        // `Arc<TrackedEvent>` so concurrent polls cannot destroy a handle mid-sync and cannot
-        // finalize/unmap while `waiters_in_flight > 0`. Never calls `ctx_synchronize()` and
-        // never ignores sync errors (`var-045`).
-        let mut synced_ids: HashSet<u64> = HashSet::new();
-        let mut failed_ids: HashSet<u64> = HashSet::new();
+            // Step A (under lock): select pending PersistentPool retirements up to `rem`
+            // (excluding capturing streams, NCCL-pinned VA ranges, and already-attempted IDs)
+            // and mark every selected retirement with `waiters_in_flight += 1` BEFORE releasing
+            // the lock. `PersistentWaitGuard` guarantees unwind safety: if dropped without
+            // reconciling, it marks affected retirements failed, quarantines them permanently,
+            // and poisons the manager without leaking `waiters_in_flight`.
+            let wait_guard =
+                PersistentWaitGuard::begin(self, rem, excluded_streams, &attempted_ids);
+            if wait_guard.entries.is_empty() {
+                break;
+            }
+            for entry in &wait_guard.entries {
+                attempted_ids.insert(entry.pending_id);
+            }
 
-        for entry in &wait_guard.entries {
-            let mut entry_failed = false;
-            for ev in &entry.events {
-                if let Err(err) = ev.sync() {
-                    entry_failed = true;
-                    self.mark_poisoned(&err);
-                    if first_err.is_none() {
-                        first_err = Some(err);
+            // Step B (STRICTLY OFF-LOCK): sync each selected retirement's events while holding
+            // `Arc<TrackedEvent>` so concurrent polls cannot destroy a handle mid-sync and cannot
+            // finalize/unmap while `waiters_in_flight > 0`. Never calls `ctx_synchronize()` and
+            // never ignores sync errors (`var-045`).
+            let mut synced_ids: HashSet<u64> = HashSet::new();
+            let mut failed_ids: HashSet<u64> = HashSet::new();
+
+            for entry in &wait_guard.entries {
+                let mut entry_failed = false;
+                for ev in &entry.events {
+                    if let Err(err) = ev.sync() {
+                        entry_failed = true;
+                        self.mark_poisoned(&err);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        break;
                     }
-                    break;
+                }
+                if entry_failed {
+                    failed_ids.insert(entry.pending_id);
+                } else {
+                    synced_ids.insert(entry.pending_id);
                 }
             }
-            if entry_failed {
-                failed_ids.insert(entry.pending_id);
-            } else {
-                synced_ids.insert(entry.pending_id);
+
+            let (pool_freed, finish_err) = wait_guard.reconcile(&synced_ids, &failed_ids);
+            if pool_freed > 0 {
+                self.account_persistent_sub(pool_freed);
+                total_freed = total_freed.saturating_add(pool_freed);
+            }
+            if let Some(err) = finish_err {
+                self.mark_poisoned(&err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            if target_bytes == usize::MAX {
+                break;
             }
         }
-
-        let (pool_freed, finish_err) = wait_guard.reconcile(&synced_ids, &failed_ids);
-        if pool_freed > 0 {
-            self.account_persistent_sub(pool_freed);
-        }
-        if let Some(err) = finish_err {
-            self.mark_poisoned(&err);
-            if first_err.is_none() {
-                first_err = Some(err);
-            }
-        }
-
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(pool_freed)
+        Ok(total_freed)
     }
 
     fn run_rung4_fence_wait_and_retry(

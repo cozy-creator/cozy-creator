@@ -3211,24 +3211,24 @@ impl Engine {
     /// the exact ephemeral bytes freed.
     pub fn release_ephemeral_buffers_reporting(&self) -> u64 {
         let before = self.ephemeral_vram_bytes();
-        self.release_ephemeral_buffers_inner(false);
+        let _ = self.release_ephemeral_buffers_inner(false);
         let after = self.ephemeral_vram_bytes();
         before.saturating_sub(after)
     }
 
     /// Reclaim-hook entrypoint (`HookPriority::WarmCache`): skips if this engine is capturing or
-    /// actively executing a step with live scratch leases, and never re-enters `varena::trim_fast()`.
-    #[cfg(feature = "cuda")]
-    fn release_ephemeral_buffers_from_reclaim_hook(&self) -> u64 {
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            if cuda.capturing.load(Ordering::Acquire) || cuda.has_active_scratch_leases() {
-                return 0;
-            }
+    /// actively executing a step with live scratch leases, never re-enters `varena::trim_fast()`,
+    /// and credits ONLY synchronous non-`PersistentPool` VMM unmaps (returning `0` for
+    /// `PersistentPool`-backed `DeviceBuf` drops so `varena` polls and credits their slabs once
+    /// retirement fences complete).
+    pub fn release_ephemeral_buffers_from_reclaim_hook(&self) -> u64 {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend
+            && (cuda.capturing.load(Ordering::Acquire) || cuda.has_active_scratch_leases())
+        {
+            return 0;
         }
-        let before = self.ephemeral_vram_bytes();
-        self.release_ephemeral_buffers_inner(true);
-        let after = self.ephemeral_vram_bytes();
-        before.saturating_sub(after)
+        self.release_ephemeral_buffers_inner(true)
     }
 
     /// Release ephemeral GPU scratch physical backing (`scratch_slabs`, `conv_im2col_buf`,
@@ -3247,18 +3247,21 @@ impl Engine {
     /// Only destroys captured graphs and bumps `graph_scratch_generation` when a genuine non-VMM
     /// (`cuMemAlloc`) scratch/conv fallback buffer is freed or a VMM unmap fails.
     pub fn release_ephemeral_buffers(&self) {
-        self.release_ephemeral_buffers_inner(false);
+        let _ = self.release_ephemeral_buffers_inner(false);
     }
 
-    fn release_ephemeral_buffers_inner(&self, #[allow(unused_variables)] from_reclaim_hook: bool) {
-        match &self.backend {
+    fn release_ephemeral_buffers_inner(
+        &self,
+        #[allow(unused_variables)] from_reclaim_hook: bool,
+    ) -> u64 {
+        let vmm_unmapped_bytes = match &self.backend {
             EngineBackend::Cpu(cpu) => {
                 cpu.scratch_slabs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 #[cfg(test)]
-                if let Some(ref vmm_test) = cpu.vmm_test {
+                let unmapped = if let Some(ref vmm_test) = cpu.vmm_test {
                     let mut any_non_vmm_freed = !vmm_test
                         .raw_fallback_arenas
                         .lock()
@@ -3266,22 +3269,31 @@ impl Engine {
                         .is_empty();
                     let mut vmm_slabs =
                         vmm_test.slabs.lock().unwrap_or_else(|e| e.into_inner());
-                    vmm_slabs.retain(|_, slab| {
-                        if slab.unmap_physical().is_err() {
+                    let mut unmapped_vmm = 0u64;
+                    vmm_slabs.retain(|_, slab| match slab.unmap_physical() {
+                        Ok(bytes) => {
+                            unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
+                            true
+                        }
+                        Err(_) => {
                             any_non_vmm_freed = true;
                             false
-                        } else {
-                            true
                         }
                     });
                     if any_non_vmm_freed {
                         cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
                     }
+                    unmapped_vmm
                 } else {
                     cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
-                }
+                    0
+                };
                 #[cfg(not(test))]
-                cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                let unmapped = {
+                    cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                    0
+                };
+                unmapped
             }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
@@ -3307,6 +3319,7 @@ impl Engine {
                 cuda.release_auto_pinned_regions(true);
 
                 let mut any_non_vmm_freed = false;
+                let mut unmapped_vmm = 0u64;
 
                 // 1. Unmap physical pages from VMM-backed scratch slabs STRICTLY OFF-LOCK while
                 //    keeping their exact VA reservations intact; drop any raw `DeviceBuf` fallback slabs.
@@ -3321,9 +3334,14 @@ impl Engine {
                             if vmm.is_in_use() {
                                 continue;
                             }
-                            if vmm.unmap_physical().is_err() {
-                                any_non_vmm_freed = true;
-                                remove_ids.push(id);
+                            match vmm.unmap_physical() {
+                                Ok(bytes) => {
+                                    unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
+                                }
+                                Err(_) => {
+                                    any_non_vmm_freed = true;
+                                    remove_ids.push(id);
+                                }
                             }
                         }
                         CudaScratchSlab::Raw(_) => {
@@ -3351,12 +3369,16 @@ impl Engine {
                     let drop_im2col = match slab.as_ref() {
                         CudaScratchSlab::Vmm(vmm) => {
                             if vmm.mapped_bytes() > 0 && !vmm.is_in_use() {
-                                if vmm.unmap_physical().is_err() {
-                                    any_non_vmm_freed = true;
-                                    true
-                                } else {
-                                    unmapped_conv_vmm = true;
-                                    false
+                                match vmm.unmap_physical() {
+                                    Ok(bytes) => {
+                                        unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
+                                        unmapped_conv_vmm = true;
+                                        false
+                                    }
+                                    Err(_) => {
+                                        any_non_vmm_freed = true;
+                                        true
+                                    }
                                 }
                             } else {
                                 false
@@ -3387,12 +3409,16 @@ impl Engine {
                     let drop_out = match slab.as_ref() {
                         CudaScratchSlab::Vmm(vmm) => {
                             if vmm.mapped_bytes() > 0 && !vmm.is_in_use() {
-                                if vmm.unmap_physical().is_err() {
-                                    any_non_vmm_freed = true;
-                                    true
-                                } else {
-                                    unmapped_conv_vmm = true;
-                                    false
+                                match vmm.unmap_physical() {
+                                    Ok(bytes) => {
+                                        unmapped_vmm = unmapped_vmm.saturating_add(bytes as u64);
+                                        unmapped_conv_vmm = true;
+                                        false
+                                    }
+                                    Err(_) => {
+                                        any_non_vmm_freed = true;
+                                        true
+                                    }
                                 }
                             } else {
                                 false
@@ -3437,6 +3463,7 @@ impl Engine {
                         .varena_device
                         .trim_fast_on_stream(cuda.compute_stream.as_u64());
                 }
+                unmapped_vmm
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -3452,9 +3479,11 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 metal.scratch_generation.fetch_add(1, Ordering::AcqRel);
+                0
             }
-        }
+        };
         self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
+        vmm_unmapped_bytes
     }
 
     /// Release all registered weight regions, captured CUDA graphs, and cached conv/LoRA scratch
@@ -9441,5 +9470,20 @@ mod tests {
             "stable-VA ephemeral release must preserve captured graph generation"
         );
         assert!(eng.pin_loop_prefix_for_groups(&["transformer_blocks.0"], 0, 1).is_none());
+    }
+
+    #[test]
+    fn release_ephemeral_buffers_from_reclaim_hook_credits_only_vmm_unmaps() {
+        const GRAN: usize = 2 * 1024 * 1024;
+        const RESERVE: usize = 16 * 1024 * 1024;
+        let eng = Engine::cpu_with_stable_va_scratch(SmArch::Sm120, GRAN, RESERVE);
+        let ctx = crate::v1::ctx::StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+        let arena_id = ctx.scratch().arena_id();
+        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(GRAN));
+        // Reclaim-hook path must credit ONLY synchronous VMM unmaps, excluding non-VMM buffers.
+        let freed = eng.release_ephemeral_buffers_from_reclaim_hook();
+        assert_eq!(freed, GRAN as u64);
+        assert_eq!(eng.ephemeral_vram_bytes(), 0);
+        assert_eq!(eng.cpu_vmm_slab_mapped_bytes(arena_id), Some(0));
     }
 }

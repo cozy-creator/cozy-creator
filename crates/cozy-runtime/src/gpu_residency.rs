@@ -1192,8 +1192,11 @@ pub(crate) fn register_shared_vae_reclaim_hook(
             let entries = cache.take_device(gpu_id);
             let mut freed = 0usize;
             for entry in entries {
-                let ephem = entry.engine.release_ephemeral_buffers_reporting() as usize;
-                let vmm = entry.engine.reclaim_own_vmm_weights() as usize;
+                // Only credit synchronous non-PersistentPool VMM unmaps; dropped DeviceBufs
+                // enqueue stream-fenced PersistentPool retirements that varena credits once
+                // their retirement fences complete.
+                let ephem = entry.engine.release_ephemeral_buffers_from_reclaim_hook() as usize;
+                let vmm = entry.engine.reclaim_own_vmm_weights();
                 freed = freed.saturating_add(ephem).saturating_add(vmm);
                 drop(entry);
             }

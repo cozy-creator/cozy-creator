@@ -676,8 +676,11 @@ impl StrassenNativeTeService {
                             return 0;
                         };
                         let pinned_before = sess.backend().resident_pinned_bytes() as usize;
-                        let arena_before = sess.backend().allocated_arena_bytes();
-                        let before = pinned_before.saturating_add(arena_before);
+                        let scratch_before = sess.backend().idle_scratch_bytes();
+                        let tensor_before = sess.tensor_store().resident_tensor_bytes() as usize;
+                        let before = pinned_before
+                            .saturating_add(scratch_before)
+                            .saturating_add(tensor_before);
                         if before == 0 {
                             return 0;
                         }
@@ -688,7 +691,8 @@ impl StrassenNativeTeService {
                             retired_mib = before / (1024 * 1024),
                             "varena WarmCache hook evicted pinned native TE weights"
                         );
-                        // Device buffers are retired asynchronously. Only Varena may credit them.
+                        // DeviceBuf drops enqueue stream-fenced PersistentPool retirements;
+                        // only varena can credit physical slabs once retirement fences complete.
                         0
                     },
                 )))

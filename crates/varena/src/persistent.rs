@@ -768,9 +768,43 @@ impl PersistentPool {
         err0.or(err1)
     }
 
+    fn is_entry_waitable(
+        slabs: &HashMap<u64, SmallSlab>,
+        entry: &PendingFree,
+        excluded_streams: &HashSet<u64>,
+        is_nccl_pinned: &impl Fn(u64, usize) -> bool,
+    ) -> bool {
+        if entry.failed || !entry.deferred_streams.is_empty() || entry.events.is_empty() {
+            return false;
+        }
+        if !excluded_streams.is_empty()
+            && entry.streams.iter().any(|s| excluded_streams.contains(s))
+        {
+            return false;
+        }
+        !Self::is_kind_nccl_pinned(slabs, &entry.kind, is_nccl_pinned)
+    }
+
+    pub(crate) fn next_pending_id(&self) -> u64 {
+        self.next_pending_id
+    }
+
+    pub(crate) fn has_waitable_pending_since(
+        &self,
+        min_pending_id: u64,
+        excluded_streams: &HashSet<u64>,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
+    ) -> bool {
+        self.pending.iter().any(|entry| {
+            entry.id >= min_pending_id
+                && Self::is_entry_waitable(&self.slabs, entry, excluded_streams, &is_nccl_pinned)
+        })
+    }
+
     /// **Rung 4 (step A, under lock)**: select pending retirements covering up to `target_bytes`
-    /// (excluding capturing/deferred streams, failed entries, and NCCL-pinned ranges) and mark
-    /// every selected retirement with `waiters_in_flight += 1` BEFORE releasing the pool lock.
+    /// of guaranteed-releasable physical backing (excluding capturing/deferred streams, failed
+    /// entries, NCCL-pinned ranges, and `skip_ids`) and mark every selected retirement with
+    /// `waiters_in_flight += 1` BEFORE releasing the pool lock.
     ///
     /// Callers MUST reconcile every returned entry via [`Self::reconcile_pending_waits`] or
     /// fail/quarantine them via [`Self::abort_pending_waits`] on unwind so `waiters_in_flight`
@@ -779,34 +813,58 @@ impl PersistentPool {
         &mut self,
         target_bytes: usize,
         excluded_streams: &HashSet<u64>,
+        skip_ids: &HashSet<u64>,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> Vec<PendingWaitEntry> {
         if target_bytes == 0 {
             return Vec::new();
         }
-        let mut selected = Vec::new();
-        let mut approx_selected_bytes = 0usize;
-
-        for entry in &mut self.pending {
-            if approx_selected_bytes >= target_bytes {
-                break;
-            }
-            if entry.failed || !entry.deferred_streams.is_empty() || entry.events.is_empty() {
-                continue;
-            }
-            if !excluded_streams.is_empty()
-                && entry.streams.iter().any(|s| excluded_streams.contains(s))
+        // Only count guaranteed-releasable physical bytes (`Large` ranges and small slabs whose
+        // *all* outstanding slots are waitable pending) toward `approx_selected_bytes` so a
+        // pending slot on a partially-live small slab never starves large pending buffers behind it.
+        let mut eligible_slots_per_slab: HashMap<u64, usize> = HashMap::new();
+        for entry in &self.pending {
+            if skip_ids.contains(&entry.id)
+                || !Self::is_entry_waitable(&self.slabs, entry, excluded_streams, &is_nccl_pinned)
             {
                 continue;
             }
-            if Self::is_kind_nccl_pinned(&self.slabs, &entry.kind, &is_nccl_pinned) {
+            if let PendingKind::Small { slab_id, .. } = &entry.kind {
+                *eligible_slots_per_slab.entry(*slab_id).or_insert(0) += 1;
+            }
+        }
+
+        let mut selected = Vec::new();
+        let mut selected_slots_per_slab: HashMap<u64, usize> = HashMap::new();
+        let mut approx_selected_bytes = 0usize;
+
+        for entry in &mut self.pending {
+            if target_bytes != usize::MAX && approx_selected_bytes >= target_bytes {
+                break;
+            }
+            if skip_ids.contains(&entry.id)
+                || !Self::is_entry_waitable(&self.slabs, entry, excluded_streams, &is_nccl_pinned)
+            {
                 continue;
             }
-            let approx_bytes = match &entry.kind {
-                PendingKind::Small { slab_id, .. } => self
-                    .slabs
-                    .get(slab_id)
-                    .map_or(self.granularity, |s| s.slot_size),
+            let guaranteed_bytes = match &entry.kind {
+                PendingKind::Small { slab_id, .. } => {
+                    if let Some(slab) = self.slabs.get(slab_id)
+                        && slab.outstanding_slots > 0
+                        && eligible_slots_per_slab.get(slab_id).copied().unwrap_or(0)
+                            >= slab.outstanding_slots
+                    {
+                        let count = selected_slots_per_slab.entry(*slab_id).or_insert(0);
+                        *count += 1;
+                        if *count == slab.outstanding_slots {
+                            slab.physical_bytes
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                }
                 PendingKind::Large { physical_bytes, .. } => *physical_bytes,
             };
             entry.waiters_in_flight = entry.waiters_in_flight.saturating_add(1);
@@ -814,7 +872,7 @@ impl PersistentPool {
                 pending_id: entry.id,
                 events: entry.events.clone(),
             });
-            approx_selected_bytes = approx_selected_bytes.saturating_add(approx_bytes);
+            approx_selected_bytes = approx_selected_bytes.saturating_add(guaranteed_bytes);
         }
         selected
     }
