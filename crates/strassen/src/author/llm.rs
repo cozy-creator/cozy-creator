@@ -2814,7 +2814,7 @@ pub(crate) fn render_chat_template(
         flat.extend_from_slice(&mrope_t);
         flat.extend_from_slice(&mrope_h);
         flat.extend_from_slice(&mrope_w);
-        flat.resize(4 * n, 0);
+        flat.extend_from_slice(&mrope_t);
         Some(flat)
     } else {
         None
@@ -4389,7 +4389,7 @@ fn build_raw_tokens_with_media(
     mrope_flat.extend_from_slice(&mrope_t);
     mrope_flat.extend_from_slice(&mrope_h);
     mrope_flat.extend_from_slice(&mrope_w);
-    mrope_flat.resize(4 * n, 0);
+    mrope_flat.extend_from_slice(&mrope_t);
 
     Ok(Tokens::from_parts(
         ids,
@@ -4431,6 +4431,7 @@ pub(crate) fn execute_encode_text<'r, FWrap>(
     host: &mut (dyn RequestHost + '_),
     role: &str,
     spec: &TextEncode<'_>,
+    reusable: bool,
     wrap_tensor: FWrap,
 ) -> AuthorResult<(Encoded<'r>, Option<(ReusableResultKey, Vec<u64>)>)>
 where
@@ -4563,7 +4564,12 @@ where
         adapter_digest: weight_ctx.2,
     };
     let expected_outs = 1 + spec.taps.ordered.len();
-    let hit_outs = match host.lookup_reusable_handles(&cache_key)? {
+    let cached = if reusable {
+        host.lookup_reusable_handles(&cache_key)?
+    } else {
+        None
+    };
+    let hit_outs = match cached {
         Some(outs) if outs.len() == expected_outs => Some(outs),
         Some(stale) => {
             for rec in stale {

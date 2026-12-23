@@ -179,15 +179,29 @@
 //! }
 //! ```
 
+//! 13. `unrepresentable_fallback_record_rejected` — plain `#[derive(Serialize, Deserialize)]`
+//! structs without `ModelInputs` or `WireSchema` fail at compile time (`Codex #5423` item 1):
+//! ```compile_fail
+//! use strassen::prelude::*;
+//! #[derive(serde::Serialize, serde::Deserialize)]
+//! struct Opaque { x: u32 }
+//! #[entrypoint(package = "probe")]
+//! async fn bad(_req: &mut Request<'_>, x: u32) -> Result<Opaque> {
+//!     Ok(Opaque { x })
+//! }
+//! ```
+
 #![forbid(unsafe_code)]
 
-pub use cozy_inputs_derive::{Bindings, ModelInputs, entrypoint};
+pub use cozy_inputs_derive::{
+    Bindings, StrassenModelInputs as ModelInputs, WireSchema, entrypoint,
+};
 
 pub use crate::author::child::{
     CancelToken, Child, ChildByteGrant, ChildEvent, ChildEvents, Children, Operation,
 };
 pub use crate::author::facade::{
-    Bindings, Conditioning, Request, Seed, State, StateBindings, Steps, Tensor,
+    Bindings, Conditioning, Request, Reusable, Seed, State, StateBindings, Steps, Tensor,
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::llm::{
@@ -214,7 +228,9 @@ pub use crate::author::ops::{
     SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use crate::author::pending::{Pending, PendingFuture};
-pub use crate::author::registry::{MediaRoleSpec, OperationDescriptor, OperationOutputKind};
+pub use crate::author::registry::{
+    MediaRoleSpec, OperationDescriptor, OperationOutputKind, WireSchema,
+};
 pub use crate::author::rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
 pub use crate::author::sampler::{
     Branches, Grid, Guidance, Guided, Interval, Prediction, PredictionKind, Preds, Sampler,

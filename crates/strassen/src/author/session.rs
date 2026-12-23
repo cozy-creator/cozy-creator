@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::HostTensor;
 use crate::author::llm::{CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery};
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for};
@@ -62,7 +63,26 @@ impl TargetInfo {
 pub struct CompiledForward {
     pub(crate) graph: OpGraph,
     pub(crate) ladder: PlanLadder,
+    pub(crate) used_slots: BTreeSet<String>,
     target: TargetInfo,
+}
+
+fn graph_used_slots(graph: &OpGraph) -> BTreeSet<String> {
+    let mut slots = BTreeSet::new();
+    for w in &graph.pinned_weights {
+        slots.insert(w.slot.clone());
+    }
+    for b in &graph.blocks {
+        for w in &b.weights {
+            slots.insert(w.slot.clone());
+        }
+    }
+    for n in &graph.nodes {
+        for w in n.op.weight_refs() {
+            slots.insert(w.slot.clone());
+        }
+    }
+    slots
 }
 
 impl CompiledForward {
@@ -279,6 +299,28 @@ impl BoundedPlanCache {
         self.lru.clear();
         self.current_bytes = 0;
     }
+
+    /// Evict ONLY compiled plans whose `used_slots` intersect `changed_slots` (`AUDIT.md` #3:
+    /// mounting a VAE or vocoder must not invalidate an unchanged DiT plan!).
+    fn invalidate_slots(&mut self, changed_slots: &BTreeSet<String>) {
+        if changed_slots.is_empty() {
+            return;
+        }
+        let keys_to_remove: Vec<ExecutableKey> = self
+            .entries
+            .iter()
+            .filter_map(|(k, (compiled, _, _))| {
+                compiled
+                    .used_slots
+                    .iter()
+                    .any(|s| changed_slots.contains(s))
+                    .then_some(*k)
+            })
+            .collect();
+        for k in keys_to_remove {
+            self.remove_key(&k);
+        }
+    }
 }
 
 /// Default maximum materialized LLM prefixes retained in [`AuthorSession`]'s bounded LRU cache.
@@ -430,6 +472,7 @@ pub struct AuthorSession {
     spec: RequestSpec,
     weights: Option<Arc<CheckpointWeightStore>>,
     bound_store_revision: u64,
+    bound_slot_revisions: BTreeMap<String, u64>,
     bound_adapter_digest: u64,
     plan_cache: BoundedPlanCache,
     plan_cache_hits: u64,
@@ -461,6 +504,7 @@ impl AuthorSession {
             spec,
             weights: None,
             bound_store_revision: 0,
+            bound_slot_revisions: BTreeMap::new(),
             bound_adapter_digest: 0,
             plan_cache: BoundedPlanCache::new(
                 DEFAULT_PLAN_CACHE_MAX_ENTRIES,
@@ -753,15 +797,35 @@ impl AuthorSession {
     }
 
     /// Bind or rebind a [`CheckpointWeightStore`], honoring `#5332` weight invalidation on
-    /// [`CudaExecBackend::bind_weight_source`] so updated weights/adapters reload cleanly.
+    /// [`CudaExecBackend::bind_weight_source`] with slot-local plan invalidation (`AUDIT.md` #3)
+    /// so mounting a VAE does not invalidate an unchanged DiT plan.
     pub fn rebind_weights(&mut self, store: Arc<CheckpointWeightStore>) {
         let same = self
             .weights
             .as_ref()
             .is_some_and(|p| Arc::ptr_eq(p, &store));
-        let (rev, digest) = (store.revision(), store.adapter_digest());
-        if !same || rev != self.bound_store_revision {
+        let (rev, digest, new_slot_revs) =
+            (store.revision(), store.adapter_digest(), store.slot_revisions());
+        if !same {
             self.plan_cache.clear();
+            self.clear_llm_prefix_cache();
+        } else if rev != self.bound_store_revision {
+            let mut changed_slots = BTreeSet::new();
+            for (slot, &r) in &new_slot_revs {
+                if self.bound_slot_revisions.get(slot).copied() != Some(r) {
+                    changed_slots.insert(slot.clone());
+                }
+            }
+            for slot in self.bound_slot_revisions.keys() {
+                if !new_slot_revs.contains_key(slot) {
+                    changed_slots.insert(slot.clone());
+                }
+            }
+            if changed_slots.is_empty() {
+                self.plan_cache.clear();
+            } else {
+                self.plan_cache.invalidate_slots(&changed_slots);
+            }
             self.clear_llm_prefix_cache();
         }
         if !same || rev != self.bound_store_revision || digest != self.bound_adapter_digest {
@@ -770,6 +834,7 @@ impl AuthorSession {
         let cloned = Arc::clone(&store);
         self.backend.bind_weight_source(cloned);
         self.bound_store_revision = rev;
+        self.bound_slot_revisions = new_slot_revs;
         self.bound_adapter_digest = digest;
         self.weights = Some(store);
     }
@@ -779,6 +844,29 @@ impl AuthorSession {
         let digest = store.set_adapters(overlay)?;
         self.rebind_weights(store);
         Ok(digest)
+    }
+
+    /// Atomically replace the entire named adapter stack (`CheckpointWeightStore::set_adapter_stack`).
+    /// On validation or prebake failure, rolls back to the exact previous stack and keeps backend
+    /// bindings synchronized with the restored store state.
+    pub fn set_adapter_stack(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+    ) -> AuthorResult<u64> {
+        self.set_adapter_stack_with_dim0_slices(stack, None)
+    }
+
+    /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on a
+    /// companion weight slot (`CheckpointWeightStore::set_adapter_stack_with_dim0_slices`).
+    pub fn set_adapter_stack_with_dim0_slices(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    ) -> AuthorResult<u64> {
+        let store = self.require_store("set_adapter_stack_with_dim0_slices")?;
+        let res = store.set_adapter_stack_with_dim0_slices(stack, slot_slices);
+        self.rebind_weights(store);
+        res
     }
 
     pub fn push_adapter(
@@ -852,6 +940,7 @@ impl AuthorSession {
         } else {
             let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;
             let c = Arc::new(CompiledForward {
+                used_slots: graph_used_slots(graph),
                 graph: graph.clone(),
                 ladder,
                 target,

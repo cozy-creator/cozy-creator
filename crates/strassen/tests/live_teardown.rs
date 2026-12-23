@@ -2,8 +2,9 @@
 #![cfg(feature = "cuda")]
 #![forbid(unsafe_code)]
 
+use strassen::author::pipeline::Request;
 use strassen::author::{
-    LocalComputeHost, MemoryWeightResolver, OperationId, Request, RequestSpec, decode_f32_slice,
+    LocalComputeHost, MemoryWeightResolver, OperationId, RequestSpec, decode_f32_slice,
     encode_f32_slice,
 };
 use strassen::engine::{Engine, EngineConfig};

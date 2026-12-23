@@ -32,8 +32,12 @@ use crate::exec::graph::{
     BlockId, ElementwiseOp, GraphFingerprint, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
     TensorDesc, ValId, WeightRef,
 };
+use crate::exec::graphlets::{ScheduleSegment, partition_schedule_slice_into_segments};
 use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
+};
+use crate::exec::schedule_opt::{
+    ScheduleOptPlan, SegmentOptEntry, plan_schedule_opt_range, required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
 
@@ -606,6 +610,9 @@ pub enum VmmHandleRole {
     RingSlot(SlotId),
     /// Per-rank NCCL All-to-All staging & head-sharded scratch buffers for Ulysses SP (`world_size > 1`).
     UlyssesCommScratch,
+    /// Optional planner-owned quantized-activation scratch (`q`, `scales`) for fused INT8/FP8
+    /// activation quantization reuse (`GEMINI-NEXT-9` §3.3).
+    QuantActScratch,
 }
 
 /// One coarse contiguous physical VMM reservation declared by a [`CompiledPlan`].
@@ -633,10 +640,26 @@ pub struct CompiledPlan {
     /// Per-rank Ulysses SP collective & comm-scratch accounting (`None` when `world_size == 1` or no SP ops).
     #[serde(default)]
     pub ulysses_plan: Option<UlyssesGraphPlan>,
+    /// Planner-accounted quantized-activation scratch capacity (`0` when absent or CPU).
+    #[serde(default)]
+    pub quant_act_scratch_bytes: u64,
+    /// Planner-owned CUDA schedule fusion & aliasing plans computed BEFORE `verify_schedule`
+    /// (`GEMINI-NEXT-9` §3.3), keyed by contiguous `ComputeRun` range `(start_op, end_op)`.
+    #[serde(default)]
+    pub segment_opts: Vec<SegmentOptEntry>,
     pub schedule: Vec<ScheduleOp>,
 }
 
 impl CompiledPlan {
+    /// Look up the planner-verified [`ScheduleOptPlan`] for a contiguous `ComputeRun` range
+    /// `[start_op..end_op)`.
+    pub fn segment_opt(&self, start_op: usize, end_op: usize) -> Option<&ScheduleOptPlan> {
+        self.segment_opts
+            .iter()
+            .find(|e| e.start_op == start_op && e.end_op == end_op)
+            .map(|e| &e.plan)
+    }
+
     /// Total device bytes needed to retain the requested unique `device_outputs` outside the
     /// activation arena (each non-empty CUDA `DeviceBuf` rounds up to at least 256 B).
     pub fn surviving_output_bytes(
@@ -1299,7 +1322,7 @@ pub fn plan_residency_ladder_with_policy(
         } else {
             0
         };
-        let peak_total = compute_tier_peak_vram(
+        let base_peak = compute_tier_peak_vram(
             tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
             fixed_extra_vmm,
@@ -1307,9 +1330,33 @@ pub fn plan_residency_ladder_with_policy(
             pinned_prefix,
             effective_ring_slots,
         )?;
-        if peak_total > cap {
+        if base_peak > cap {
             return Ok(None);
         }
+        // Optional planner-owned `QuantActScratch` (`GEMINI-NEXT-9` §3.3): reserve it inside the
+        // tier's VMM budget whenever it fits cleanly under `cap` and maintains the strictly
+        // decreasing ladder invariant. Never inflates `min_floor_bytes`.
+        let raw_quant_scratch = if tiles.is_none() {
+            required_quant_act_scratch_bytes(graph, tier_arena)
+        } else {
+            0
+        };
+        let quant_scratch_vmm = round_vmm_window(raw_quant_scratch)?;
+        let (tier_quant_scratch_bytes, tier_quant_scratch_vmm, peak_total) =
+            if quant_scratch_vmm > 0 {
+                let with_scratch =
+                    checked_add_u64(base_peak, quant_scratch_vmm, "peak + quant_act_scratch")?;
+                let strictly_smaller = plans
+                    .last()
+                    .is_none_or(|prev| with_scratch < prev.peak_total_vram_bytes);
+                if with_scratch <= cap && strictly_smaller {
+                    (raw_quant_scratch, quant_scratch_vmm, with_scratch)
+                } else {
+                    (0, 0, base_peak)
+                }
+            } else {
+                (0, 0, base_peak)
+            };
         // Strictly decreasing ladder invariant: a higher- or equal-VRAM alternative must NEVER
         // be emitted as a lower-memory retry below an earlier tier!
         if let Some(prev) = plans.last()
@@ -1331,6 +1378,8 @@ pub fn plan_residency_ladder_with_policy(
             &block_vmm_bytes,
             max_tail_vmm,
             peak_total,
+            tier_quant_scratch_bytes,
+            tier_quant_scratch_vmm,
             &ulysses_plan,
             tiles,
         )?;
@@ -1514,6 +1563,8 @@ fn build_compiled_plan(
     block_vmm_bytes: &[u64],
     max_tail_vmm: u64,
     peak_total_vram_bytes: u64,
+    quant_act_scratch_bytes: u64,
+    quant_act_scratch_vmm: u64,
     ulysses_plan: &UlyssesGraphPlan,
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
@@ -1661,6 +1712,14 @@ fn build_compiled_plan(
             role: VmmHandleRole::UlyssesCommScratch,
             aligned_bytes: ulysses_plan.comm_scratch_vmm_bytes,
         });
+        next_handle += 1;
+    }
+    if quant_act_scratch_vmm > 0 {
+        vmm_reservations.push(VmmReservation {
+            handle_id: next_handle,
+            role: VmmHandleRole::QuantActScratch,
+            aligned_bytes: quant_act_scratch_vmm,
+        });
     }
 
     // 3. Emit explicit two-stream schedule (Compute + Copy with ready/free events & generations).
@@ -1684,6 +1743,31 @@ fn build_compiled_plan(
         )?,
     };
 
+    // 4. Plan CUDA schedule optimizations BEFORE `verify_schedule` (`GEMINI-NEXT-9` §3.3) so the
+    //    verified `CompiledPlan` equals the executed program.
+    let mut segment_opts = Vec::new();
+    if arena.target != ExecTarget::CpuRef && tiles.is_none() {
+        for seg in partition_schedule_slice_into_segments(graph, &schedule, &arena.kernel_choices) {
+            if let ScheduleSegment::ComputeRun {
+                start_op, end_op, ..
+            } = seg
+            {
+                let opt = plan_schedule_opt_range(
+                    graph,
+                    &schedule,
+                    start_op,
+                    end_op,
+                    quant_act_scratch_bytes,
+                );
+                segment_opts.push(SegmentOptEntry {
+                    start_op,
+                    end_op,
+                    plan: opt,
+                });
+            }
+        }
+    }
+
     Ok(CompiledPlan {
         graph_fingerprint: graph.fingerprint,
         target: arena.target,
@@ -1697,6 +1781,8 @@ fn build_compiled_plan(
         pinned_prefix_blocks,
         ring_slots,
         ulysses_plan: (!ulysses_plan.is_empty()).then_some(ulysses_plan.clone()),
+        quant_act_scratch_bytes,
+        segment_opts,
         schedule,
     })
 }

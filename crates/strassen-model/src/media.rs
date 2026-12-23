@@ -202,7 +202,7 @@ pub fn rgb8_video_tensor(
     frames: usize,
     width: u32,
     height: u32,
-) -> Result<strassen::Tensor> {
+) -> Result<strassen::tensor::Tensor> {
     let bad = || ModelError::InvalidInput("invalid RGB8 clip size or frame count".into());
     let (w, h) = (width as usize, height as usize);
     let plane = w.checked_mul(h).filter(|&p| p > 0).ok_or_else(bad)?;

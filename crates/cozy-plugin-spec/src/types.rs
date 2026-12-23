@@ -784,6 +784,28 @@ impl FlattenInputs for CanvasInput {
         })
     }
 
+    fn write_to_wire_map(
+        &self,
+        map: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), SchemaError> {
+        if let Some(w) = self.width {
+            map.insert("width".into(), serde_json::json!(w));
+        }
+        if let Some(h) = self.height {
+            map.insert("height".into(), serde_json::json!(h));
+        }
+        if let Some(ref ar) = self.aspect_ratio {
+            map.insert(
+                "aspect_ratio".into(),
+                serde_json::Value::String(ar.as_str().to_owned()),
+            );
+        }
+        if let Some(mp) = self.megapixels {
+            map.insert("megapixels".into(), serde_json::json!(mp));
+        }
+        Ok(())
+    }
+
     fn validate_flattened(&self) -> Result<(), SchemaError> {
         if let Some(w) = self.width
             && (w == 0 || w > 16384)

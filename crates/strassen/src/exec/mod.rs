@@ -20,6 +20,7 @@ pub mod graphlets;
 pub mod kernels;
 pub mod metric;
 pub mod planner;
+pub mod schedule_opt;
 pub mod tensor_store;
 pub mod ulysses;
 
@@ -89,6 +90,10 @@ pub use planner::{
     aligned_offset_from_base, allocate_arena, allocate_arena_with_base, compile_plan_ladder,
     compile_plan_ladder_prepared, plan_persistent_tensor_host_ram_tier, plan_residency_ladder,
     round_vmm_window,
+};
+pub use schedule_opt::{
+    FusedActPrologueKind, FusedActPrologueSpec, ScheduleOptPlan, SegmentOptEntry, SegmentedSlice,
+    act_quant_layout, plan_schedule_opt_range, required_quant_act_scratch_bytes,
 };
 pub use tensor_store::{
     BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,

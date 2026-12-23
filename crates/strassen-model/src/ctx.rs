@@ -1,4 +1,4 @@
-//! Execution context (`RunCtx<'a>`) passed into every [`crate::ModelPlugin::run`].
+//! Execution context (`RunCtx<'a>`) passed into host `#[entrypoint]` execution (`HostAuthorSession`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
 
@@ -25,7 +25,6 @@ use strassen::{Engine, StepCtx, StepYieldGate};
 
 use crate::error::{ModelError, Result};
 use crate::oracle::{OracleReport, TapRecorder, TapSample};
-use crate::plugin::ModelSession;
 use crate::preview::PreviewFrame;
 use crate::text_encoder::{NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncoderService};
 use crate::weights::WeightSlots;
@@ -332,8 +331,6 @@ pub struct RunCtx<'a> {
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     next_child_index: AtomicU64,
-    session: Option<&'a mut dyn ModelSession>,
-    local_session: Option<Box<dyn ModelSession>>,
     profile: InferenceProfile,
     attention_backend: Option<AttentionBackend>,
     quant_policy: QuantPolicy,
@@ -345,6 +342,7 @@ pub struct RunCtx<'a> {
     emitted_sidecars: Vec<EmittedSidecar>,
     work_dir: Option<PathBuf>,
     vram_reliever: Option<&'a dyn VramReliever>,
+    vram_monitor: Option<&'a crate::author_host::VramHighWaterMonitor>,
     ulysses: Option<UlyssesContext>,
     lora_loader: Option<&'a dyn LoraLoader>,
     invoke_meta: InvokeMeta,
@@ -380,8 +378,6 @@ impl<'a> RunCtx<'a> {
             child_dispatcher: None,
             wait_permit: None,
             next_child_index: AtomicU64::new(0),
-            session: None,
-            local_session: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
             quant_policy: QuantPolicy::auto(),
@@ -393,6 +389,7 @@ impl<'a> RunCtx<'a> {
             emitted_sidecars: Vec::new(),
             work_dir: None,
             vram_reliever: None,
+            vram_monitor: None,
             ulysses: None,
             lora_loader: None,
             invoke_meta: InvokeMeta::default(),
@@ -406,16 +403,25 @@ impl<'a> RunCtx<'a> {
         self
     }
 
+    /// Attach a single host-scoped high-water VRAM monitor spanning this invocation (`cr-449`).
+    pub fn with_vram_monitor(
+        mut self,
+        monitor: &'a crate::author_host::VramHighWaterMonitor,
+    ) -> Self {
+        self.vram_monitor = Some(monitor);
+        self
+    }
+
+    /// Borrow the invocation-scoped high-water VRAM monitor, if attached.
+    #[inline]
+    pub fn vram_monitor(&self) -> Option<&'a crate::author_host::VramHighWaterMonitor> {
+        self.vram_monitor
+    }
+
     /// Borrow the host-managed scratch working directory, if attached.
     #[inline]
     pub fn work_dir(&self) -> Option<&Path> {
         self.work_dir.as_deref()
-    }
-
-    /// Attach a warm host-managed [`ModelSession`].
-    pub fn with_session(mut self, session: &'a mut dyn ModelSession) -> Self {
-        self.session = Some(session);
-        self
     }
 
     /// Configure execution precision/attention/quantization policies.
@@ -590,96 +596,6 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn into_step_ctx(self) -> StepCtx {
         self.step_ctx
-    }
-
-    /// Attach a cold/local owned [`ModelSession`] when running outside a warm host cache.
-    pub fn set_local_session(&mut self, session: Box<dyn ModelSession>) {
-        self.local_session = Some(session);
-    }
-
-    /// Mutably borrow the attached warm [`ModelSession`] (or local fallback session).
-    #[inline]
-    pub fn session_mut(&mut self) -> Option<&mut dyn ModelSession> {
-        if let Some(s) = self.session.as_deref_mut() {
-            Some(s)
-        } else {
-            self.local_session.as_deref_mut()
-        }
-    }
-
-    /// Mutably borrow BOTH `step_ctx` and `session` disjointly (avoids split-borrow boilerplate).
-    #[inline]
-    pub fn step_ctx_and_session_mut(&mut self) -> (&mut StepCtx, Option<&mut dyn ModelSession>) {
-        let sess = if let Some(s) = self.session.as_deref_mut() {
-            Some(s)
-        } else {
-            self.local_session.as_deref_mut()
-        };
-        (&mut self.step_ctx, sess)
-    }
-
-    /// Disjointly borrow the active [`ModelSession`], live [`RunProgressSink`], and
-    /// [`TapRecorder`] so multi-stage video pipelines stream progress, previews, and parity taps
-    /// in real time while mutably driving their warm session.
-    #[inline]
-    pub fn split_session_sink_and_taps_mut(
-        &mut self,
-    ) -> (
-        Option<&mut dyn ModelSession>,
-        &mut dyn RunProgressSink,
-        &mut TapRecorder,
-    ) {
-        let sess = if let Some(s) = self.session.as_deref_mut() {
-            Some(s)
-        } else {
-            self.local_session.as_deref_mut()
-        };
-        (sess, self.sink, &mut self.tap_recorder)
-    }
-
-    /// Mutably borrow `step_ctx`, `session`, and the progress `sink` disjointly so pipelines
-    /// with step callbacks can stream live progress without holding `&mut RunCtx`.
-    #[inline]
-    pub fn run_parts_mut(
-        &mut self,
-    ) -> (
-        &mut StepCtx,
-        Option<&mut dyn ModelSession>,
-        &mut dyn RunProgressSink,
-    ) {
-        let sess = if let Some(s) = self.session.as_deref_mut() {
-            Some(s)
-        } else {
-            self.local_session.as_deref_mut()
-        };
-        (&mut self.step_ctx, sess, self.sink)
-    }
-
-    /// Temporarily detach the active [`ModelSession`] so a plugin can pass `&mut dyn ModelSession`
-    /// and `&mut RunCtx` side-by-side to execution helpers, restoring the session unconditionally
-    /// even if `f` returns an error or unwinds.
-    pub fn with_session_split<R>(
-        &mut self,
-        f: impl FnOnce(&mut dyn ModelSession, &mut RunCtx<'_>) -> R,
-    ) -> Option<R> {
-        if let Some(sess) = self.session.take() {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *sess, self)));
-            self.session = Some(sess);
-            match res {
-                Ok(v) => Some(v),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        } else if let Some(mut sess) = self.local_session.take() {
-            let res =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *sess, self)));
-            self.local_session = Some(sess);
-            match res {
-                Ok(v) => Some(v),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        } else {
-            None
-        }
     }
 
     /// Named weight slots & shared sub-model resources bound for this invocation.
@@ -1022,7 +938,6 @@ pub struct LocalRunHarness {
     pub cancel: Arc<AtomicBool>,
     pub child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     pub wait_permit: Option<Arc<dyn ChildWaitPermit>>,
-    pub session: Option<Box<dyn ModelSession>>,
     pub ulysses: Option<UlyssesContext>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
@@ -1047,7 +962,6 @@ impl LocalRunHarness {
             cancel: Arc::new(AtomicBool::new(false)),
             child_dispatcher: None,
             wait_permit: None,
-            session: None,
             ulysses: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
@@ -1082,11 +996,6 @@ impl LocalRunHarness {
         self
     }
 
-    pub fn with_session(mut self, session: Box<dyn ModelSession>) -> Self {
-        self.session = Some(session);
-        self
-    }
-
     pub fn with_ulysses(mut self, ulysses: UlyssesContext) -> Self {
         self.ulysses = Some(ulysses);
         self
@@ -1115,9 +1024,6 @@ impl LocalRunHarness {
         }
         if let Some(ref ulysses) = self.ulysses {
             ctx = ctx.with_ulysses(ulysses.clone());
-        }
-        if let Some(ref mut sess) = self.session {
-            ctx = ctx.with_session(sess.as_mut());
         }
         Ok(ctx)
     }

@@ -1,0 +1,1899 @@
+//! Planner-owned CUDA schedule fusion & aliasing analysis (`strassen::exec::schedule_opt`,
+//! `GEMINI-NEXT-9` §3.3–§3.4).
+//!
+//! Runs inside [`crate::exec::planner`] **before** [`crate::exec::check::verify_schedule`] so the
+//! verified [`crate::exec::planner::CompiledPlan`] equals the executed program and the optional
+//! `QuantActScratch` device buffer is accounted for in `vmm_reservations` and
+//! `peak_total_vram_bytes`. Strictly `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::exec::graph::{
+    CanonicalF32, DType, ElementwiseOp, GateMode, NormKind, OpGraph, OpKind, OpNode,
+    QUANT_PART_ALIGN, ValId, WeightEncoding,
+};
+use crate::exec::kernels::ExecTarget;
+use crate::exec::planner::{ArenaLayout, ArenaSlice, ScheduleOp};
+
+/// An int8 or fp8 linear's activation quantization workspace: quantized `[m, k]` (1 B/elem)
+/// aligned up to [`QUANT_PART_ALIGN`], followed by `m` F32 row scales.
+/// Returns `(scale_offset_bytes, total_bytes)`.
+pub fn act_quant_layout(m: usize, k: usize) -> Option<(u64, u64)> {
+    let q = (m as u64)
+        .checked_mul(k as u64)?
+        .checked_next_multiple_of(QUANT_PART_ALIGN)?;
+    Some((q, q.checked_add((m as u64).checked_mul(4)?)?))
+}
+
+/// True when two non-empty byte ranges `[a_off, a_off + a_len)` and `[b_off, b_off + b_len)`
+/// overlap.
+#[inline]
+pub fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a_end = a_off.saturating_add(a_len);
+    let b_end = b_off.saturating_add(b_len);
+    a_off < b_end && b_off < a_end
+}
+
+/// Compute the maximum non-arena `QuantActScratch` byte capacity needed across all CUDA
+/// `gemm_int8_mma` / `gemm_fp8_tma` `Linear` nodes in `graph` (`0` on `CpuRef` or when none exist).
+pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) -> u64 {
+    if arena.target == ExecTarget::CpuRef {
+        return 0;
+    }
+    let mut max_need: u64 = 0;
+    for (node, choice) in graph.nodes.iter().zip(arena.kernel_choices.iter()) {
+        if !matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") {
+            continue;
+        }
+        let OpKind::Linear { in_features, .. } = &node.op else {
+            continue;
+        };
+        if *in_features == 0 {
+            continue;
+        }
+        if let Some(in_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v))
+            && let Ok(numel) = in_desc.numel()
+            && numel.is_multiple_of(*in_features)
+            && let Some((_, need)) = act_quant_layout(numel / *in_features, *in_features)
+        {
+            max_need = max_need.max(need);
+        }
+    }
+    max_need
+}
+
+/// Kind of deferred activation prologue fused directly into immediately following quantized
+/// `Linear` consumers (Pass B2, replacing runtime `try_fuse_act_prologue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FusedActPrologueKind {
+    Modulate {
+        norm_kind: NormKind,
+        eps: CanonicalF32,
+        has_shift: bool,
+        rows_per_entry: i32,
+        scale_stride: i64,
+        shift_stride: i64,
+    },
+    SiluMul,
+}
+
+/// Planner-verified deferred activation prologue fused into a contiguous run of quantized
+/// `Linear` consumers (`gemm_int8_mma` or `gemm_fp8_tma`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FusedActPrologueSpec {
+    pub kind: FusedActPrologueKind,
+    pub out_val: ValId,
+    pub out_slice: ArenaSlice,
+    /// Ordered input `(ValId, ArenaSlice)` pairs (`[x, scale]` or `[x, shift, scale]` for
+    /// `Modulate`; `[gate, up]` for `SiluMul`). At runtime the CUDA backend resolves every
+    /// `ValId` through `direct_device_input_ptrs` before falling back to `arena + slice.offset`.
+    pub input_vals: Vec<(ValId, ArenaSlice)>,
+    pub m: usize,
+    pub k: usize,
+    pub consumer_ops: Vec<usize>,
+}
+
+/// One `[1, D]` segment parameter streamed directly from L1 cache by Pass E segmented broadcast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentedSlice {
+    pub src_val: ValId,
+    pub src_slice: ArenaSlice,
+    pub rows: usize,
+}
+
+/// Planner-owned schedule optimization decisions for one contiguous `ComputeRun` segment
+/// `[start_op..end_op)`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleOptPlan {
+    pub skip_ops: BTreeSet<usize>,
+    pub alias_slice: BTreeMap<ValId, ArenaSlice>,
+    pub fused_mod_quant: BTreeMap<usize, ValId>,
+    pub fused_act_prologues: BTreeMap<usize, FusedActPrologueSpec>,
+    pub fused_gn_silu: BTreeMap<usize, ArenaSlice>,
+    pub split_linear_in: BTreeMap<usize, usize>,
+    pub swiglu_linear_out: BTreeMap<usize, (ArenaSlice, usize, usize)>,
+    pub segmented_broadcast: BTreeMap<ValId, Vec<SegmentedSlice>>,
+}
+
+impl ScheduleOptPlan {
+    pub fn is_empty(&self) -> bool {
+        self.skip_ops.is_empty()
+            && self.alias_slice.is_empty()
+            && self.fused_mod_quant.is_empty()
+            && self.fused_act_prologues.is_empty()
+            && self.fused_gn_silu.is_empty()
+            && self.split_linear_in.is_empty()
+            && self.swiglu_linear_out.is_empty()
+            && self.segmented_broadcast.is_empty()
+    }
+
+    /// Shift all recorded activation arena offsets by `delta` (used when shifting a plan's
+    /// activation slices in conformance tests).
+    pub fn shift_slices(&mut self, delta: u64) {
+        for s in self.alias_slice.values_mut() {
+            s.offset = s.offset.saturating_add(delta);
+        }
+        for spec in self.fused_act_prologues.values_mut() {
+            spec.out_slice.offset = spec.out_slice.offset.saturating_add(delta);
+            for (_, s) in &mut spec.input_vals {
+                s.offset = s.offset.saturating_add(delta);
+            }
+        }
+        for s in self.fused_gn_silu.values_mut() {
+            s.offset = s.offset.saturating_add(delta);
+        }
+        for (s, _, _) in self.swiglu_linear_out.values_mut() {
+            s.offset = s.offset.saturating_add(delta);
+        }
+        for segs in self.segmented_broadcast.values_mut() {
+            for seg in segs {
+                seg.src_slice.offset = seg.src_slice.offset.saturating_add(delta);
+            }
+        }
+    }
+}
+
+/// One segment's planner-verified [`ScheduleOptPlan`] stored in [`crate::exec::planner::CompiledPlan`]
+/// as a JSON-friendly sorted list keyed by `(start_op, end_op)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentOptEntry {
+    pub start_op: usize,
+    pub end_op: usize,
+    pub plan: ScheduleOptPlan,
+}
+
+/// Compute the planner-owned [`ScheduleOptPlan`] for the contiguous schedule range
+/// `[start_op..end_op)`.
+///
+/// Covers Passes A, B, C, D, B2 (`fused_act_prologues`), and E with full soundness guards for:
+/// 1. Request (`graph.inputs`) tensors passed directly to `Modulate` or any fused op;
+/// 2. Scale-only (`inputs.len() == 2`) `Modulate` feeding a merged SwiGLU (`split_linear_in`);
+/// 3. Pass E when segment rows and `x` rows differ;
+/// 4. Non-concat `Expand` whose consumer is a Pass-D-aliased `Reshape`/`Slice` (never skipped);
+/// 5. In-place `QkNormRope` when the input is also a graph output, graph input, or overlaps
+///    any live graph output / peer input.
+pub fn plan_schedule_opt_range(
+    graph: &OpGraph,
+    schedule: &[ScheduleOp],
+    start_op: usize,
+    end_op: usize,
+    quant_scratch_bytes: u64,
+) -> ScheduleOptPlan {
+    let mut opt = ScheduleOptPlan::default();
+    if start_op >= end_op || end_op > schedule.len() {
+        return opt;
+    }
+
+    let graph_inputs: BTreeSet<ValId> = graph.inputs.iter().copied().collect();
+    let graph_outputs: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
+
+    let mut producer: BTreeMap<ValId, usize> = BTreeMap::new();
+    let mut consumers: BTreeMap<ValId, Vec<usize>> = BTreeMap::new();
+    let mut last_use: BTreeMap<ValId, usize> = BTreeMap::new();
+
+    // Scan the FULL schedule so cross-segment consumers (streaming graphlets under tight VRAM
+    // caps) are always accounted for and values live across segment boundaries are never skipped.
+    for (idx, op) in schedule.iter().enumerate() {
+        if let ScheduleOp::ComputeNode { node_id, .. } = op
+            && let Some(node) = graph.node(*node_id)
+        {
+            for &v in &node.inputs {
+                consumers.entry(v).or_default().push(idx);
+                last_use
+                    .entry(v)
+                    .and_modify(|e| *e = (*e).max(idx))
+                    .or_insert(idx);
+            }
+            for &v in &node.outputs {
+                producer.insert(v, idx);
+                if graph_outputs.contains(&v) {
+                    last_use.insert(v, schedule.len());
+                }
+            }
+        }
+    }
+    for &inp in &graph_inputs {
+        if graph_outputs.contains(&inp) {
+            last_use.insert(inp, schedule.len());
+        }
+    }
+
+    let in_range = |op_i: usize| op_i >= start_op && op_i < end_op;
+
+    #[allow(clippy::type_complexity)]
+    let get_compute = |idx: usize| -> Option<(
+        &OpNode,
+        &str,
+        &[(ValId, ArenaSlice)],
+        &[(ValId, ArenaSlice)],
+        Option<&ArenaSlice>,
+    )> {
+        let ScheduleOp::ComputeNode {
+            node_id,
+            kernel_id,
+            input_slices,
+            output_slices,
+            workspace_slice,
+            ..
+        } = schedule.get(idx)?
+        else {
+            return None;
+        };
+        let node = graph.node(*node_id)?;
+        Some((
+            node,
+            kernel_id.as_str(),
+            input_slices.as_slice(),
+            output_slices.as_slice(),
+            workspace_slice.as_ref(),
+        ))
+    };
+
+    let slice_overlaps_op_writes = |slice: ArenaSlice,
+                                    op_idx: usize,
+                                    skip: &BTreeSet<usize>,
+                                    gn_silu: &BTreeMap<usize, ArenaSlice>,
+                                    mod_quant: &BTreeMap<usize, ValId>,
+                                    prologues: &BTreeMap<usize, FusedActPrologueSpec>|
+     -> bool {
+        if skip.contains(&op_idx)
+            || mod_quant.contains_key(&op_idx)
+            || prologues.contains_key(&op_idx)
+        {
+            return false;
+        }
+        let Some((_, _, _, outs, ws)) = get_compute(op_idx) else {
+            return false;
+        };
+        if let Some(&gn_out) = gn_silu.get(&op_idx) {
+            return ranges_overlap(slice.offset, slice.len, gn_out.offset, gn_out.len);
+        }
+        if outs
+            .iter()
+            .any(|(_, os)| ranges_overlap(slice.offset, slice.len, os.offset, os.len))
+        {
+            return true;
+        }
+        ws.is_some_and(|w| ranges_overlap(slice.offset, slice.len, w.offset, w.len))
+    };
+
+    // Pass A: Fused `linear_in(Int8) -> Slice(0..ff) + Slice(ff..2*ff) -> SiluMul -> linear_out(Int8)`.
+    for idx in start_op..end_op {
+        let Some((node_out, k_out, _, outs_out, ws_out)) = get_compute(idx) else {
+            continue;
+        };
+        if k_out != "gemm_int8_mma" {
+            continue;
+        }
+        let OpKind::Linear {
+            in_features: ff, ..
+        } = &node_out.op
+        else {
+            continue;
+        };
+        let ff = *ff;
+        if ff == 0 || !ff.is_multiple_of(256) || ff > 32_768 {
+            continue;
+        }
+        let act_val = node_out.inputs[0];
+        if graph_outputs.contains(&act_val) || consumers.get(&act_val).map_or(0, Vec::len) != 1 {
+            continue;
+        }
+        let Some(&op_silu) = producer.get(&act_val) else {
+            continue;
+        };
+        if !in_range(op_silu) {
+            continue;
+        }
+        let Some((node_silu, _, _, _, _)) = get_compute(op_silu) else {
+            continue;
+        };
+        if !matches!(node_silu.op, OpKind::SiluMul) || node_silu.inputs.len() != 2 {
+            continue;
+        }
+        let (gate_val, up_val) = (node_silu.inputs[0], node_silu.inputs[1]);
+        if graph_outputs.contains(&gate_val)
+            || graph_outputs.contains(&up_val)
+            || consumers.get(&gate_val).map_or(0, Vec::len) != 1
+            || consumers.get(&up_val).map_or(0, Vec::len) != 1
+        {
+            continue;
+        }
+        let (Some(&op_s0), Some(&op_s1)) = (producer.get(&gate_val), producer.get(&up_val)) else {
+            continue;
+        };
+        if !in_range(op_s0) || !in_range(op_s1) {
+            continue;
+        }
+        let (Some((n0, _, _, _, _)), Some((n1, _, _, _, _))) =
+            (get_compute(op_s0), get_compute(op_s1))
+        else {
+            continue;
+        };
+        let (
+            OpKind::Slice {
+                axis: 1,
+                start: 0,
+                len: l0,
+            },
+            OpKind::Slice {
+                axis: 1,
+                start: s1,
+                len: l1,
+            },
+        ) = (&n0.op, &n1.op)
+        else {
+            continue;
+        };
+        if *l0 != ff || *s1 != ff || *l1 != ff || n0.inputs[0] != n1.inputs[0] {
+            continue;
+        }
+        let h_val = n0.inputs[0];
+        if graph_outputs.contains(&h_val) || consumers.get(&h_val).map_or(0, Vec::len) != 2 {
+            continue;
+        }
+        let Some(h_desc) = graph.value_desc(h_val) else {
+            continue;
+        };
+        if h_desc.dtype != DType::Bf16 || h_desc.shape.len() != 2 || h_desc.shape[1] != 2 * ff {
+            continue;
+        }
+        let rows = h_desc.shape[0];
+        let Some((_, need)) = act_quant_layout(rows, ff) else {
+            continue;
+        };
+        let Some(&op_lin_in) = producer.get(&h_val) else {
+            continue;
+        };
+        if !in_range(op_lin_in) {
+            continue;
+        }
+        let Some((node_in, k_in, _, outs_in, _)) = get_compute(op_lin_in) else {
+            continue;
+        };
+        if k_in != "gemm_int8_mma" {
+            continue;
+        }
+        let OpKind::Linear {
+            out_features: out_in,
+            weight: w_in,
+            bias: None,
+            ..
+        } = &node_in.op
+        else {
+            continue;
+        };
+        if *out_in != 2 * ff || w_in.encoding != WeightEncoding::Int8 {
+            continue;
+        }
+        let h_slice = outs_in[0].1;
+        let use_scratch = quant_scratch_bytes >= need;
+        let has_safe_ws = use_scratch
+            || ws_out.is_some_and(|w| {
+                w.len >= need && !ranges_overlap(h_slice.offset, h_slice.len, w.offset, w.len)
+            });
+        let out_overlaps_h = outs_out
+            .iter()
+            .any(|(_, os)| ranges_overlap(h_slice.offset, h_slice.len, os.offset, os.len));
+        if !has_safe_ws || out_overlaps_h {
+            continue;
+        }
+        let mut safe = true;
+        for mid in (op_lin_in + 1)..idx {
+            if mid == op_s0 || mid == op_s1 || mid == op_silu {
+                continue;
+            }
+            if slice_overlaps_op_writes(
+                h_slice,
+                mid,
+                &opt.skip_ops,
+                &opt.fused_gn_silu,
+                &opt.fused_mod_quant,
+                &opt.fused_act_prologues,
+            ) {
+                safe = false;
+                break;
+            }
+        }
+        if !safe {
+            continue;
+        }
+        opt.split_linear_in.insert(op_lin_in, ff);
+        opt.skip_ops.insert(op_s0);
+        opt.skip_ops.insert(op_s1);
+        opt.skip_ops.insert(op_silu);
+        opt.swiglu_linear_out.insert(idx, (h_slice, rows, ff));
+    }
+
+    // Pass B: Fused `Modulate(LayerNorm|RmsNorm, no weight/bias, 2 or 3 inputs) -> [Reshape] -> gemm_int8_mma+`.
+    // Handles both shift+scale (`inputs.len() == 3`) AND scale-only (`inputs.len() == 2`) Modulate
+    // (including feeding Pass A `split_linear_in` via `cached_quant_act`).
+    if quant_scratch_bytes > 0 {
+        for idx in start_op..end_op {
+            if opt.skip_ops.contains(&idx) {
+                continue;
+            }
+            let Some((node_mod, _, _, _, _)) = get_compute(idx) else {
+                continue;
+            };
+            let OpKind::Modulate {
+                norm_kind: NormKind::LayerNorm | NormKind::RmsNorm,
+                zero_centered: false,
+                weight: None,
+                bias: None,
+                ..
+            } = &node_mod.op
+            else {
+                continue;
+            };
+            let has_shift = match node_mod.inputs.len() {
+                3 => true,
+                2 => false,
+                _ => continue,
+            };
+            let scale_idx = if has_shift { 2 } else { 1 };
+            let (Some(x_d), Some(sc_d)) = (
+                graph.value_desc(node_mod.inputs[0]),
+                graph.value_desc(node_mod.inputs[scale_idx]),
+            ) else {
+                continue;
+            };
+            if x_d.dtype != DType::Bf16 || sc_d.dtype != DType::Bf16 {
+                continue;
+            }
+            let Some(&dim) = x_d.shape.last() else {
+                continue;
+            };
+            if dim == 0 || !dim.is_multiple_of(256) || dim > 32_768 {
+                continue;
+            }
+            let (Ok(x_n), Ok(sc_n)) = (x_d.numel(), sc_d.numel()) else {
+                continue;
+            };
+            if x_n == 0 || sc_n == 0 || !x_n.is_multiple_of(dim) || !sc_n.is_multiple_of(dim) {
+                continue;
+            }
+            let (rows, sc_rows) = (x_n / dim, sc_n / dim);
+            if sc_rows == 0 || !rows.is_multiple_of(sc_rows) {
+                continue;
+            }
+            if has_shift {
+                let Some(sh_d) = graph.value_desc(node_mod.inputs[1]) else {
+                    continue;
+                };
+                if sh_d.dtype != DType::Bf16 || sh_d.numel().ok() != Some(sc_n) {
+                    continue;
+                }
+            }
+            let Some((_, need)) = act_quant_layout(rows, dim) else {
+                continue;
+            };
+            if quant_scratch_bytes < need {
+                continue;
+            }
+            let mod_out = node_mod.outputs[0];
+            if graph_outputs.contains(&mod_out) {
+                continue;
+            }
+            let (effective_val, skip_r) = match consumers.get(&mod_out).map(Vec::as_slice) {
+                Some(&[op_r]) if in_range(op_r) => {
+                    if let Some((nr, _, _, _, _)) = get_compute(op_r)
+                        && matches!(nr.op, OpKind::Reshape { .. })
+                        && !graph_outputs.contains(&nr.outputs[0])
+                    {
+                        (nr.outputs[0], Some(op_r))
+                    } else {
+                        (mod_out, None)
+                    }
+                }
+                _ => (mod_out, None),
+            };
+            let Some(eff_cons) = consumers.get(&effective_val) else {
+                continue;
+            };
+            if eff_cons.is_empty() || !eff_cons.iter().all(|&c| in_range(c)) {
+                continue;
+            }
+            let all_int8_lin = eff_cons.iter().all(|&c| {
+                get_compute(c).is_some_and(|(cn, ck, _, _, _)| {
+                    ck == "gemm_int8_mma"
+                        && cn.inputs.first() == Some(&effective_val)
+                        && !cn.inputs[1..].contains(&effective_val)
+                        && !opt.swiglu_linear_out.contains_key(&c)
+                        && matches!(cn.op, OpKind::Linear { in_features, .. } if in_features == dim)
+                        && graph
+                            .value_desc(effective_val)
+                            .and_then(|d| d.numel().ok())
+                            .is_some_and(|n| n.is_multiple_of(dim) && n / dim == rows)
+                })
+            });
+            if !all_int8_lin {
+                continue;
+            }
+            let max_c = *eff_cons.iter().max().unwrap_or(&idx);
+            let mut scratch_clean = true;
+            for mid in (idx + 1)..=max_c {
+                if Some(mid) == skip_r || eff_cons.contains(&mid) || opt.skip_ops.contains(&mid) {
+                    continue;
+                }
+                if opt.fused_mod_quant.contains_key(&mid) || opt.swiglu_linear_out.contains_key(&mid)
+                {
+                    scratch_clean = false;
+                    break;
+                }
+                if let Some((_, ck, _, _, _)) = get_compute(mid)
+                    && matches!(ck, "gemm_int8_mma" | "gemm_fp8_tma")
+                {
+                    scratch_clean = false;
+                    break;
+                }
+            }
+            if !scratch_clean {
+                continue;
+            }
+            opt.fused_mod_quant.insert(idx, effective_val);
+            if let Some(r) = skip_r {
+                opt.skip_ops.insert(r);
+            }
+        }
+    }
+
+    // Pass C: Fused `GroupNorm -> Silu` (`apply_silu = true`).
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx) {
+            continue;
+        }
+        let Some((node_gn, _, _, _, _)) = get_compute(idx) else {
+            continue;
+        };
+        if !matches!(node_gn.op, OpKind::GroupNorm { .. }) {
+            continue;
+        }
+        let Some(in_d) = graph.value_desc(node_gn.inputs[0]) else {
+            continue;
+        };
+        if !matches!(in_d.dtype, DType::Bf16 | DType::Fp16) {
+            continue;
+        }
+        let gn_out = node_gn.outputs[0];
+        if graph_outputs.contains(&gn_out) {
+            continue;
+        }
+        let Some(&[op_silu]) = consumers.get(&gn_out).map(Vec::as_slice) else {
+            continue;
+        };
+        if !in_range(op_silu) || opt.skip_ops.contains(&op_silu) {
+            continue;
+        }
+        let Some((node_silu, _, _, outs_silu, _)) = get_compute(op_silu) else {
+            continue;
+        };
+        if !matches!(node_silu.op, OpKind::Elementwise(ElementwiseOp::Silu))
+            || node_silu.inputs.first() != Some(&gn_out)
+        {
+            continue;
+        }
+        let silu_out_slice = outs_silu[0].1;
+        let mut safe = true;
+        for mid in (idx + 1)..op_silu {
+            if slice_overlaps_op_writes(
+                silu_out_slice,
+                mid,
+                &opt.skip_ops,
+                &opt.fused_gn_silu,
+                &opt.fused_mod_quant,
+                &opt.fused_act_prologues,
+            ) {
+                safe = false;
+                break;
+            }
+            if let Some((_, _, ins_m, _, _)) = get_compute(mid)
+                && !opt.skip_ops.contains(&mid)
+                && ins_m
+                    .iter()
+                    .any(|(_, s)| ranges_overlap(silu_out_slice.offset, silu_out_slice.len, s.offset, s.len))
+            {
+                safe = false;
+                break;
+            }
+        }
+        if !safe {
+            continue;
+        }
+        opt.fused_gn_silu.insert(idx, silu_out_slice);
+        opt.skip_ops.insert(op_silu);
+    }
+
+    // Pass D: Zero-copy `Reshape` / contiguous `outer == 1` `Slice` + In-place `QkNormRope`.
+    // Track every ValId's active arena slice so in-place QkNormRope checks live readers &
+    // graph outputs soundly. Never alias or mutate a `graph.inputs` value (it may be bound via
+    // `ExecInput::DeviceDirect` outside the activation arena).
+    let mut active_slice_of: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
+    for op in schedule {
+        if let ScheduleOp::ComputeNode {
+            input_slices,
+            output_slices,
+            ..
+        } = op
+        {
+            for &(v, s) in input_slices {
+                active_slice_of.entry(v).or_insert(s);
+            }
+            for &(v, s) in output_slices {
+                active_slice_of.entry(v).or_insert(s);
+            }
+        }
+    }
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx)
+            || opt.fused_mod_quant.contains_key(&idx)
+            || opt.fused_gn_silu.contains_key(&idx)
+            || opt.split_linear_in.contains_key(&idx)
+            || opt.swiglu_linear_out.contains_key(&idx)
+        {
+            continue;
+        }
+        let Some((node, _, ins, outs, _)) = get_compute(idx) else {
+            continue;
+        };
+        match &node.op {
+            OpKind::Reshape { .. } => {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
+                    continue;
+                }
+                let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                if lu >= end_op {
+                    continue;
+                }
+                let clobbered = ((idx + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(
+                        src,
+                        mid,
+                        &opt.skip_ops,
+                        &opt.fused_gn_silu,
+                        &opt.fused_mod_quant,
+                        &opt.fused_act_prologues,
+                    )
+                });
+                if !clobbered {
+                    opt.alias_slice.insert(out_val, src);
+                    active_slice_of.insert(out_val, src);
+                    opt.skip_ops.insert(idx);
+                }
+            }
+            OpKind::Slice { axis, start, len } => {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
+                    continue;
+                }
+                let Some(in_d) = graph.value_desc(in_val) else {
+                    continue;
+                };
+                let outer: usize = in_d.shape[..*axis].iter().product();
+                if outer != 1 {
+                    continue;
+                }
+                let inner: usize = in_d.shape[*axis + 1..].iter().product();
+                let eb = in_d.dtype.byte_size();
+                let x_off = (*start * inner * eb) as u64;
+                let width = (*len * inner * eb) as u64;
+                if !x_off.is_multiple_of(256) {
+                    continue;
+                }
+                let base = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let src = ArenaSlice {
+                    offset: base.offset + x_off,
+                    len: width,
+                    align: base.align,
+                    first_def: outs[0].1.first_def,
+                    last_use: outs[0].1.last_use,
+                };
+                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                if lu >= end_op {
+                    continue;
+                }
+                let clobbered = ((idx + 1)..=lu).any(|mid| {
+                    slice_overlaps_op_writes(
+                        src,
+                        mid,
+                        &opt.skip_ops,
+                        &opt.fused_gn_silu,
+                        &opt.fused_mod_quant,
+                        &opt.fused_act_prologues,
+                    )
+                });
+                if !clobbered {
+                    opt.alias_slice.insert(out_val, src);
+                    active_slice_of.insert(out_val, src);
+                    opt.skip_ops.insert(idx);
+                }
+            }
+            OpKind::QkNormRope { .. } => {
+                for slot in 0..2 {
+                    let (in_val, out_val) = (ins[slot].0, outs[slot].0);
+                    // Guard #5: never mutate a graph output, a graph input, or any slice
+                    // overlapping an already-defined graph output or peer input of this op.
+                    if graph_outputs.contains(&out_val)
+                        || graph_outputs.contains(&in_val)
+                        || graph_inputs.contains(&in_val)
+                    {
+                        continue;
+                    }
+                    let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[slot].1);
+                    let lu = last_use.get(&out_val).copied().unwrap_or(idx);
+                    if lu >= end_op {
+                        continue;
+                    }
+                    // Reject if `src` overlaps any live graph output (e.g. an upstream value
+                    // aliased to `in_val` via Reshape/Slice).
+                    let overlaps_graph_output = graph_outputs.iter().any(|&go| {
+                        let defined_at_or_before = graph_inputs.contains(&go)
+                            || producer.get(&go).is_some_and(|&p| p <= idx);
+                        defined_at_or_before
+                            && active_slice_of.get(&go).is_some_and(|gs| {
+                                ranges_overlap(src.offset, src.len, gs.offset, gs.len)
+                            })
+                    });
+                    if overlaps_graph_output {
+                        continue;
+                    }
+                    // Reject if `src` overlaps any other input (or the peer output) of this node.
+                    let overlaps_peer = ins.iter().enumerate().any(|(j, &(jv, js))| {
+                        if j == slot {
+                            return false;
+                        }
+                        let eff = active_slice_of.get(&jv).copied().unwrap_or(js);
+                        ranges_overlap(src.offset, src.len, eff.offset, eff.len)
+                    }) || (slot == 1 && {
+                        let eff0 = active_slice_of.get(&outs[0].0).copied().unwrap_or(outs[0].1);
+                        ranges_overlap(src.offset, src.len, eff0.offset, eff0.len)
+                    });
+                    if overlaps_peer {
+                        continue;
+                    }
+                    // Safe to mutate `src` in-place iff no later non-skipped op (or Pass A
+                    // `swiglu_linear_out` reading `h_slice`) reads any other value overlapping
+                    // `src` and no op in `(idx+1..=lu)` writes over `src`.
+                    let other_reader = ((idx + 1)..schedule.len()).any(|mid| {
+                        if opt.skip_ops.contains(&mid) {
+                            return false;
+                        }
+                        if let Some(&(h_sl, _, _)) = opt.swiglu_linear_out.get(&mid)
+                            && ranges_overlap(src.offset, src.len, h_sl.offset, h_sl.len)
+                        {
+                            return true;
+                        }
+                        let Some((_, _, m_ins, _, _)) = get_compute(mid) else {
+                            return false;
+                        };
+                        m_ins.iter().any(|&(mv, ms)| {
+                            if mv == out_val || producer.get(&mv).is_some_and(|&p| p > idx) {
+                                return false;
+                            }
+                            let eff = active_slice_of.get(&mv).copied().unwrap_or(ms);
+                            ranges_overlap(src.offset, src.len, eff.offset, eff.len)
+                        })
+                    });
+                    if other_reader {
+                        continue;
+                    }
+                    let clobbered = ((idx + 1)..=lu).any(|mid| {
+                        slice_overlaps_op_writes(
+                            src,
+                            mid,
+                            &opt.skip_ops,
+                            &opt.fused_gn_silu,
+                            &opt.fused_mod_quant,
+                            &opt.fused_act_prologues,
+                        )
+                    });
+                    if !clobbered {
+                        opt.alias_slice.insert(out_val, src);
+                        active_slice_of.insert(out_val, src);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass B2 (`fused_act_prologues`, replaces runtime `try_fuse_act_prologue`):
+    // General `Modulate` (2- or 3-input, e.g. FP8 or no `quant_act_scratch`) / standalone
+    // `SiluMul` prologue fused directly into an immediately following contiguous run of
+    // `gemm_int8_mma` / `gemm_fp8_tma` `Linear` ops.
+    // Guard #2: NEVER fuse into any op claimed by Pass A (`split_linear_in` / `swiglu_linear_out`),
+    // Pass B (`fused_mod_quant`), Pass C (`fused_gn_silu`), or `skip_ops`!
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx)
+            || opt.fused_mod_quant.contains_key(&idx)
+            || opt.fused_gn_silu.contains_key(&idx)
+            || opt.split_linear_in.contains_key(&idx)
+            || opt.swiglu_linear_out.contains_key(&idx)
+        {
+            continue;
+        }
+        let Some((node, _, ins, outs, _)) = get_compute(idx) else {
+            continue;
+        };
+        if node.outputs.len() != 1 || outs.len() != 1 {
+            continue;
+        }
+        let out_val = node.outputs[0];
+        if graph_outputs.contains(&out_val) {
+            continue;
+        }
+        let Some(all_uses) = consumers.get(&out_val) else {
+            continue;
+        };
+        let total_uses = all_uses.len();
+        if total_uses == 0 {
+            continue;
+        }
+
+        let resolved_in = |i: usize| -> (ValId, ArenaSlice) {
+            let (v, s) = ins[i];
+            (v, opt.alias_slice.get(&v).copied().unwrap_or(s))
+        };
+
+        let (kind, input_vals, m, k) = match &node.op {
+            OpKind::Modulate {
+                eps,
+                norm_kind,
+                zero_centered: false,
+                weight: None,
+                bias: None,
+            } => {
+                let Some(in_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v)) else {
+                    continue;
+                };
+                if in_desc.dtype != DType::Bf16 {
+                    continue;
+                }
+                let Some(&k) = in_desc.shape.last() else {
+                    continue;
+                };
+                if k == 0 || !k.is_multiple_of(8) {
+                    continue;
+                }
+                let Ok(numel) = in_desc.numel() else {
+                    continue;
+                };
+                if numel == 0 || !numel.is_multiple_of(k) {
+                    continue;
+                }
+                let m = numel / k;
+                let has_shift = match node.inputs.len() {
+                    3 => true,
+                    2 => false,
+                    _ => continue,
+                };
+                let scale_idx = if has_shift { 2 } else { 1 };
+                let Some(scale_desc) = graph.value_desc(node.inputs[scale_idx]) else {
+                    continue;
+                };
+                if scale_desc.dtype != DType::Bf16 {
+                    continue;
+                }
+                let Ok(scale_numel) = scale_desc.numel() else {
+                    continue;
+                };
+                if scale_numel == 0 || !scale_numel.is_multiple_of(k) {
+                    continue;
+                }
+                let scale_rows = scale_numel / k;
+                if !m.is_multiple_of(scale_rows) {
+                    continue;
+                }
+                let Ok(rows_per_entry) = i32::try_from(m / scale_rows) else {
+                    continue;
+                };
+                if rows_per_entry <= 0 {
+                    continue;
+                }
+                let scale_stride = if scale_rows > 1 { k as i64 } else { 0 };
+                let (shift_stride, ivals) = if has_shift {
+                    let Some(sh_desc) = graph.value_desc(node.inputs[1]) else {
+                        continue;
+                    };
+                    if sh_desc.dtype != DType::Bf16 || sh_desc.numel().ok() != Some(scale_numel) {
+                        continue;
+                    }
+                    let ss = if scale_rows > 1 { k as i64 } else { 0 };
+                    (ss, vec![resolved_in(0), resolved_in(1), resolved_in(2)])
+                } else {
+                    (0, vec![resolved_in(0), resolved_in(1)])
+                };
+                (
+                    FusedActPrologueKind::Modulate {
+                        norm_kind: *norm_kind,
+                        eps: *eps,
+                        has_shift,
+                        rows_per_entry,
+                        scale_stride,
+                        shift_stride,
+                    },
+                    ivals,
+                    m,
+                    k,
+                )
+            }
+            OpKind::SiluMul => {
+                if node.inputs.len() != 2 {
+                    continue;
+                }
+                let (Some(d0), Some(d1)) = (
+                    graph.value_desc(node.inputs[0]),
+                    graph.value_desc(node.inputs[1]),
+                ) else {
+                    continue;
+                };
+                if d0.dtype != DType::Bf16 || d1.dtype != DType::Bf16 || d0.shape != d1.shape {
+                    continue;
+                }
+                let Some(&k) = d0.shape.last() else {
+                    continue;
+                };
+                if k == 0 || !k.is_multiple_of(8) {
+                    continue;
+                }
+                let Ok(numel) = d0.numel() else {
+                    continue;
+                };
+                if numel == 0 || !numel.is_multiple_of(k) {
+                    continue;
+                }
+                let m = numel / k;
+                (
+                    FusedActPrologueKind::SiluMul,
+                    vec![resolved_in(0), resolved_in(1)],
+                    m,
+                    k,
+                )
+            }
+            _ => continue,
+        };
+
+        let Some((_, need_ws)) = act_quant_layout(m, k) else {
+            continue;
+        };
+        let mut consumer_ops = Vec::new();
+        let mut common_kernel: Option<&str> = None;
+        let mut valid_run = true;
+        for next_idx in (idx + 1)..end_op {
+            // Never fuse into an op claimed by another pass (especially Pass A `split_linear_in`,
+            // which does NOT consume `pending_act_prologue`!).
+            if opt.skip_ops.contains(&next_idx)
+                || opt.split_linear_in.contains_key(&next_idx)
+                || opt.swiglu_linear_out.contains_key(&next_idx)
+                || opt.fused_mod_quant.contains_key(&next_idx)
+                || opt.fused_gn_silu.contains_key(&next_idx)
+            {
+                break;
+            }
+            let Some((next_node, next_kid, next_in, next_out, next_ws)) = get_compute(next_idx)
+            else {
+                break;
+            };
+            if next_node.inputs.first().copied() != Some(out_val) {
+                break;
+            }
+            if next_node.inputs[1..].contains(&out_val) {
+                valid_run = false;
+                break;
+            }
+            let OpKind::Linear { in_features, .. } = &next_node.op else {
+                valid_run = false;
+                break;
+            };
+            if !matches!(next_kid, "gemm_int8_mma" | "gemm_fp8_tma") || *in_features != k {
+                valid_run = false;
+                break;
+            }
+            if let Some(ck) = common_kernel {
+                if ck != next_kid {
+                    valid_run = false;
+                    break;
+                }
+            } else {
+                common_kernel = Some(next_kid);
+            }
+            let Some(next_in_desc) = graph.value_desc(out_val) else {
+                valid_run = false;
+                break;
+            };
+            if next_in_desc.dtype != DType::Bf16 || next_in_desc.numel().ok() != Some(m * k) {
+                valid_run = false;
+                break;
+            }
+            if next_in.first().map(|&(v, _)| v) != Some(out_val) {
+                valid_run = false;
+                break;
+            }
+            // Workspace check: either dedicated `quant_act_scratch` suffices, or `next_ws`
+            // suffices AND does not overlap any prologue input arena slice.
+            let uses_scratch = quant_scratch_bytes >= need_ws;
+            if !uses_scratch {
+                let Some(ws_s) = next_ws else {
+                    valid_run = false;
+                    break;
+                };
+                if ws_s.len < need_ws
+                    || input_vals
+                        .iter()
+                        .any(|(_, s)| ranges_overlap(ws_s.offset, ws_s.len, s.offset, s.len))
+                {
+                    valid_run = false;
+                    break;
+                }
+            }
+            let Some((_, raw_out_s)) = next_out.first() else {
+                valid_run = false;
+                break;
+            };
+            let out_s = opt
+                .alias_slice
+                .get(&next_out[0].0)
+                .copied()
+                .unwrap_or(*raw_out_s);
+            if input_vals
+                .iter()
+                .any(|(_, s)| ranges_overlap(out_s.offset, out_s.len, s.offset, s.len))
+            {
+                valid_run = false;
+                break;
+            }
+            consumer_ops.push(next_idx);
+            if consumer_ops.len() == total_uses {
+                break;
+            }
+        }
+        if !valid_run || consumer_ops.len() != total_uses {
+            continue;
+        }
+        let out_slice = opt.alias_slice.get(&out_val).copied().unwrap_or(outs[0].1);
+        opt.fused_act_prologues.insert(
+            idx,
+            FusedActPrologueSpec {
+                kind,
+                out_val,
+                out_slice,
+                input_vals,
+                m,
+                k,
+                consumer_ops,
+            },
+        );
+    }
+
+    // Pass E: Segmented row-broadcast elimination for `Concat(axis=0)` of `Expand([1, D] -> [N, D])`
+    // (including nested `Concat` for B=2 CFG). Skips materializing `[S, D]` modulation buffers and
+    // streams `[1, D]` segment parameters directly from L1 cache in fused Modulate & GateResidual.
+    struct SegCand {
+        op_idx: usize,
+        dim: usize,
+        // `(src_producer_op_opt, src_val, src_slice_1xD, seg_rows)`
+        segs: Vec<(Option<usize>, ValId, ArenaSlice, usize)>,
+        is_concat: bool,
+    }
+    let mut seg_cands: BTreeMap<ValId, SegCand> = BTreeMap::new();
+    for idx in start_op..end_op {
+        if opt.skip_ops.contains(&idx) {
+            continue;
+        }
+        let Some((node, _, ins, outs, _)) = get_compute(idx) else {
+            continue;
+        };
+        match &node.op {
+            OpKind::Expand {
+                target_shape: shape,
+            } if shape.len() == 2 && ins.len() == 1 && outs.len() == 1 => {
+                let (in_val, out_val) = (ins[0].0, outs[0].0);
+                if graph_outputs.contains(&out_val) {
+                    continue;
+                }
+                let Some(in_d) = graph.value_desc(in_val) else {
+                    continue;
+                };
+                if in_d.dtype != DType::Bf16
+                    || in_d.shape.len() != 2
+                    || in_d.shape[0] != 1
+                    || in_d.shape[1] != shape[1]
+                    || shape[0] == 0
+                {
+                    continue;
+                }
+                let src_sl = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
+                let src_prod = producer.get(&in_val).copied();
+                seg_cands.insert(
+                    out_val,
+                    SegCand {
+                        op_idx: idx,
+                        dim: shape[1],
+                        segs: vec![(src_prod, in_val, src_sl, shape[0])],
+                        is_concat: false,
+                    },
+                );
+            }
+            OpKind::Concat { axis: 0 } if !ins.is_empty() && outs.len() == 1 => {
+                let out_val = outs[0].0;
+                if graph_outputs.contains(&out_val) {
+                    continue;
+                }
+                let Some(out_d) = graph.value_desc(out_val) else {
+                    continue;
+                };
+                if out_d.dtype != DType::Bf16 || out_d.shape.len() != 2 {
+                    continue;
+                }
+                let dim = out_d.shape[1];
+                let mut flat = Vec::new();
+                let mut all_ok = true;
+                for &(in_val, _) in ins {
+                    let Some(c) = seg_cands.get(&in_val) else {
+                        all_ok = false;
+                        break;
+                    };
+                    if c.dim != dim {
+                        all_ok = false;
+                        break;
+                    }
+                    flat.extend_from_slice(&c.segs);
+                }
+                let total_rows: usize = flat.iter().map(|s| s.3).sum();
+                if all_ok && total_rows == out_d.shape[0] {
+                    seg_cands.insert(
+                        out_val,
+                        SegCand {
+                            op_idx: idx,
+                            dim,
+                            segs: flat,
+                            is_concat: true,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seg_cands.is_empty() {
+        let mut valid_seg: BTreeSet<ValId> = seg_cands
+            .iter()
+            .filter_map(|(&v, c)| c.is_concat.then_some(v))
+            .collect();
+        // Check base slice non-clobbering up to each candidate's last use.
+        valid_seg.retain(|&v| {
+            let c = &seg_cands[&v];
+            let lu = last_use.get(&v).copied().unwrap_or(c.op_idx);
+            if lu >= end_op {
+                return false;
+            }
+            let all_cons_in_range = consumers
+                .get(&v)
+                .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|&op| in_range(op)));
+            if !all_cons_in_range {
+                return false;
+            }
+            c.segs.iter().all(|&(src_prod, _, src_sl, _)| {
+                let start_check = src_prod.map_or(start_op, |p| p + 1);
+                !(start_check..=lu).any(|mid| {
+                    slice_overlaps_op_writes(
+                        src_sl,
+                        mid,
+                        &opt.skip_ops,
+                        &opt.fused_gn_silu,
+                        &opt.fused_mod_quant,
+                        &opt.fused_act_prologues,
+                    )
+                })
+            })
+        });
+        // Fixpoint: keep only candidates whose EVERY consumer explicitly supports segmented
+        // broadcast AND matches exact `(x_rows == seg_total_rows, x_dim == seg_dim)` (Guard #3).
+        // Never blindly accept generic `opt.skip_ops.contains(&op_c)` (e.g. a Pass-D aliased
+        // `Reshape` still relies on this Concat's arena buffer!).
+        loop {
+            let prev_len = valid_seg.len();
+            let snapshot = valid_seg.clone();
+            valid_seg.retain(|&v| {
+                let cand = &seg_cands[&v];
+                let my_segs = &cand.segs;
+                let seg_dim = cand.dim;
+                let seg_total_rows: usize = my_segs.iter().map(|s| s.3).sum();
+                let Some(cs) = consumers.get(&v) else {
+                    return false;
+                };
+                cs.iter().all(|&op_c| {
+                    if opt.skip_ops.contains(&op_c) {
+                        return false;
+                    }
+                    let Some((cn, _, _, c_outs, _)) = get_compute(op_c) else {
+                        return false;
+                    };
+                    if opt.fused_mod_quant.contains_key(&op_c) {
+                        // Guard #3: `x` must not be `v`, and `x_rows` MUST equal `seg_total_rows`!
+                        if cn.inputs.first() == Some(&v) {
+                            return false;
+                        }
+                        let Some(x_d) = cn.inputs.first().and_then(|&xv| graph.value_desc(xv))
+                        else {
+                            return false;
+                        };
+                        let Ok(x_n) = x_d.numel() else {
+                            return false;
+                        };
+                        if x_d.dtype != DType::Bf16
+                            || x_d.shape.last() != Some(&seg_dim)
+                            || !x_n.is_multiple_of(seg_dim)
+                            || x_n / seg_dim != seg_total_rows
+                        {
+                            return false;
+                        }
+                        match cn.inputs.len() {
+                            3 => {
+                                if cn.inputs[1] != v && cn.inputs[2] != v {
+                                    return false;
+                                }
+                                let other = if cn.inputs[1] == v {
+                                    cn.inputs[2]
+                                } else {
+                                    cn.inputs[1]
+                                };
+                                snapshot.contains(&other)
+                                    && seg_cands[&other].dim == seg_dim
+                                    && seg_cands[&other].segs.len() == my_segs.len()
+                                    && seg_cands[&other]
+                                        .segs
+                                        .iter()
+                                        .zip(my_segs.iter())
+                                        .all(|(a, b)| a.3 == b.3)
+                            }
+                            2 => cn.inputs[1] == v,
+                            _ => false,
+                        }
+                    } else if matches!(
+                        cn.op,
+                        OpKind::GateResidual {
+                            mode: GateMode::Linear
+                        }
+                    ) && cn.inputs.len() >= 3
+                        && cn.inputs[2] == v
+                        && cn.inputs[0] != v
+                        && cn.inputs[1] != v
+                    {
+                        // Guard #3: require exact `(x_rows == seg_total_rows, x_dim == seg_dim)`
+                        // and matching `y` shape/dtype.
+                        let (Some(x_d), Some(y_d)) = (
+                            graph.value_desc(cn.inputs[0]),
+                            graph.value_desc(cn.inputs[1]),
+                        ) else {
+                            return false;
+                        };
+                        let Ok(x_n) = x_d.numel() else {
+                            return false;
+                        };
+                        x_d.dtype == DType::Bf16
+                            && y_d.dtype == DType::Bf16
+                            && x_d.shape == y_d.shape
+                            && x_d.shape.last() == Some(&seg_dim)
+                            && x_n.is_multiple_of(seg_dim)
+                            && x_n / seg_dim == seg_total_rows
+                    } else if matches!(cn.op, OpKind::Concat { axis: 0 })
+                        && c_outs.first().is_some_and(|(ov, _)| snapshot.contains(ov))
+                    {
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+            if valid_seg.len() == prev_len {
+                break;
+            }
+        }
+        // Commit validated segmented broadcasts & skip their Concat producers.
+        for &v in &valid_seg {
+            let c = &seg_cands[&v];
+            opt.segmented_broadcast.insert(
+                v,
+                c.segs
+                    .iter()
+                    .map(|&(_, src_val, src_slice, rows)| SegmentedSlice {
+                        src_val,
+                        src_slice,
+                        rows,
+                    })
+                    .collect(),
+            );
+            opt.skip_ops.insert(c.op_idx);
+        }
+        // Guard #4: skip a non-concat `Expand` ONLY if every consumer is specifically a `Concat`
+        // whose output `ValId` was absorbed into `valid_seg` (NEVER skip an `Expand` whose
+        // consumer is a Pass-D-aliased `Reshape`/`Slice`!).
+        for (&v, c) in &seg_cands {
+            if !c.is_concat
+                && !graph_outputs.contains(&v)
+                && consumers.get(&v).is_some_and(|cs| {
+                    !cs.is_empty()
+                        && cs.iter().all(|&op_c| {
+                            get_compute(op_c).is_some_and(|(cn, _, _, c_outs, _)| {
+                                matches!(cn.op, OpKind::Concat { axis: 0 })
+                                    && c_outs
+                                        .first()
+                                        .is_some_and(|(ov, _)| valid_seg.contains(ov))
+                            })
+                        })
+                })
+            {
+                opt.skip_ops.insert(c.op_idx);
+            }
+        }
+    }
+
+    opt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::check::{CheckError, verify_schedule};
+    use crate::exec::graph::{GraphBuilder, PrecisionReq, TensorDesc, WeightRef};
+    use crate::exec::kernels::{ExecTarget, KernelChoice};
+    use crate::exec::planner::{HardwareBudget, VmmHandleRole, compile_plan_ladder_prepared};
+
+    fn cuda_target() -> ExecTarget {
+        ExecTarget::Sm90
+    }
+
+    fn int8_weight(slot: &str, key: &str, out_f: usize, in_f: usize) -> WeightRef {
+        let bytes = WeightEncoding::Int8
+            .quant_layout(&[out_f, in_f])
+            .expect("int8 layout")
+            .bytes;
+        WeightRef::new(slot, key, bytes, WeightEncoding::Int8)
+    }
+
+    fn bf16_weight(slot: &str, key: &str, elems: usize) -> WeightRef {
+        WeightRef::new(slot, key, (elems * 2) as u64, WeightEncoding::Bf16)
+    }
+
+    fn big_budget() -> HardwareBudget {
+        HardwareBudget {
+            usable_vram_bytes: 8 * 1024 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 24.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        }
+    }
+
+    fn compile_cuda_plan(graph: &OpGraph) -> crate::exec::planner::CompiledPlan {
+        let ladder = compile_plan_ladder_prepared(
+            graph,
+            cuda_target(),
+            &big_budget(),
+            |node: &OpNode, choice: &KernelChoice| {
+                if matches!(
+                    choice.workspace_query.as_deref(),
+                    Some("quantize_int8_hadamard" | "quantize_fp8_rowwise")
+                ) && let OpKind::Linear { in_features, .. } = &node.op
+                    && let Some(d) = node.inputs.first().and_then(|&v| graph.value_desc(v))
+                    && let Ok(n) = d.numel()
+                    && let Some((_, need)) = act_quant_layout(n / (*in_features).max(1), *in_features)
+                {
+                    return Ok(need);
+                }
+                Ok(0)
+            },
+        )
+        .expect("compile CUDA plan ladder");
+        ladder.primary().expect("primary plan").clone()
+    }
+
+    fn push_scale_only_modulate(
+        gb: &mut GraphBuilder,
+        name: &str,
+        x: ValId,
+        scale: ValId,
+        desc: TensorDesc,
+    ) -> ValId {
+        gb.push_op(
+            name,
+            OpKind::Modulate {
+                eps: CanonicalF32::new(1e-6),
+                norm_kind: NormKind::LayerNorm,
+                weight: None,
+                bias: None,
+                zero_centered: false,
+            },
+            vec![x, scale],
+            vec![(format!("{name}.out"), desc)],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0]
+    }
+
+    fn push_reshape(gb: &mut GraphBuilder, name: &str, x: ValId, shape: Vec<usize>) -> ValId {
+        let desc = TensorDesc::contiguous(shape.clone(), DType::Bf16);
+        gb.push_op(
+            name,
+            OpKind::Reshape {
+                target_shape: shape,
+            },
+            vec![x],
+            vec![(format!("{name}.out"), desc)],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0]
+    }
+
+    fn push_slice(
+        gb: &mut GraphBuilder,
+        name: &str,
+        x: ValId,
+        axis: usize,
+        start: usize,
+        len: usize,
+        out_shape: Vec<usize>,
+    ) -> ValId {
+        let desc = TensorDesc::contiguous(out_shape, DType::Bf16);
+        gb.push_op(
+            name,
+            OpKind::Slice { axis, start, len },
+            vec![x],
+            vec![(format!("{name}.out"), desc)],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0]
+    }
+
+    fn push_expand(gb: &mut GraphBuilder, name: &str, x: ValId, shape: Vec<usize>) -> ValId {
+        let desc = TensorDesc::contiguous(shape.clone(), DType::Bf16);
+        gb.push_op(
+            name,
+            OpKind::Expand {
+                target_shape: shape,
+            },
+            vec![x],
+            vec![(format!("{name}.out"), desc)],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0]
+    }
+
+    fn push_concat(
+        gb: &mut GraphBuilder,
+        name: &str,
+        xs: Vec<ValId>,
+        axis: usize,
+        out_shape: Vec<usize>,
+    ) -> ValId {
+        let desc = TensorDesc::contiguous(out_shape, DType::Bf16);
+        gb.push_op(
+            name,
+            OpKind::Concat { axis },
+            xs,
+            vec![(format!("{name}.out"), desc)],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0]
+    }
+
+    fn push_add(gb: &mut GraphBuilder, name: &str, a: ValId, b: ValId, shape: Vec<usize>) -> ValId {
+        let desc = TensorDesc::contiguous(shape, DType::Bf16);
+        gb.push_op(
+            name,
+            OpKind::Elementwise(ElementwiseOp::Add),
+            vec![a, b],
+            vec![(format!("{name}.out"), desc)],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        )[0]
+    }
+
+    /// Edge Case #1 (`GEMINI-NEXT-9` §3.4):
+    /// A request tensor (`graph.inputs`) passed directly to `Modulate` -> `gemm_int8_mma`.
+    /// Also verifies Pass D never aliases a `graph.inputs` value (`Reshape` / `Slice`).
+    #[test]
+    fn edge_case_1_request_tensor_passed_directly_to_modulate_and_reshape() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x_req", TensorDesc::contiguous(vec![4, 256], DType::Bf16));
+        let shift = gb.input("shift_req", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let scale = gb.input("scale_req", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+
+        let m = gb.modulate(
+            "mod_direct",
+            x,
+            shift,
+            scale,
+            1e-6,
+            NormKind::LayerNorm,
+            None,
+            None,
+            PrecisionReq::default(),
+        );
+        let w = int8_weight("dit", "proj.weight", 256, 256);
+        let y = gb.linear(
+            "proj",
+            m,
+            256,
+            256,
+            w,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+        );
+        // Also reshape a direct graph input -> must NOT be skipped/aliased by Pass D!
+        let xr = push_reshape(&mut gb, "reshape_direct", x, vec![1, 4, 256]);
+        let xr2 = push_reshape(&mut gb, "reshape_back", xr, vec![4, 256]);
+        let out = push_add(&mut gb, "add", y, xr2, vec![4, 256]);
+        gb.mark_output(out);
+        let graph = gb.finish().expect("finish graph");
+
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("verify_schedule must pass");
+
+        // QuantActScratch must be reserved inside the plan and counted in peak VRAM.
+        assert!(plan.quant_act_scratch_bytes > 0);
+        assert!(plan.vmm_reservations.iter().any(|r| {
+            r.role == VmmHandleRole::QuantActScratch
+                && r.aligned_bytes >= plan.quant_act_scratch_bytes
+        }));
+        assert_eq!(plan.segment_opts.len(), 1);
+        let opt = &plan.segment_opts[0].plan;
+        // Pass B fused Modulate (op 0) even though inputs are direct graph.inputs.
+        assert!(opt.fused_mod_quant.contains_key(&0));
+        // Pass D must NOT alias `xr` (whose input `x` is a direct graph input!).
+        assert!(
+            !opt.alias_slice.contains_key(&xr),
+            "Pass D must never alias a direct graph.inputs tensor"
+        );
+        assert!(
+            !opt.skip_ops.contains(&2),
+            "Reshape consuming a direct graph.inputs tensor must not be skipped"
+        );
+    }
+
+    /// Edge Case #2 (`GEMINI-NEXT-9` §3.4):
+    /// A scale-only `Modulate` (`inputs.len() == 2`) feeding a merged SwiGLU
+    /// (`linear_in(2*ff) -> Slice(0..ff) + Slice(ff..2*ff) -> SiluMul -> linear_out(ff)`).
+    /// Must stay sound BOTH when `quant_act_scratch > 0` (Pass B fuses it -> `cached_quant_act`)
+    /// AND when `quant_act_scratch == 0` (Pass B2 refuses to fuse into `split_linear_in`!).
+    #[test]
+    fn edge_case_2_scale_only_modulate_feeding_merged_swiglu() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![4, 256], DType::Bf16));
+        let scale = gb.input("scale", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+
+        let m = push_scale_only_modulate(
+            &mut gb,
+            "mod_scale_only",
+            x,
+            scale,
+            TensorDesc::contiguous(vec![4, 256], DType::Bf16),
+        );
+        let w_in = int8_weight("dit", "mlp.in.weight", 512, 256);
+        let h = gb.linear(
+            "mlp_in",
+            m,
+            256,
+            512,
+            w_in,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+        );
+        let gate = push_slice(&mut gb, "gate", h, 1, 0, 256, vec![4, 256]);
+        let up = push_slice(&mut gb, "up", h, 1, 256, 256, vec![4, 256]);
+        let act = gb.silu_mul("swiglu", gate, up, PrecisionReq::default());
+        let w_out = int8_weight("dit", "mlp.out.weight", 256, 256);
+        let out = gb.linear(
+            "mlp_out",
+            act,
+            256,
+            256,
+            w_out,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+        );
+        gb.mark_output(out);
+        let graph = gb.finish().expect("finish graph");
+
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("verify_schedule");
+
+        // Regime A: `quant_act_scratch > 0` — Pass A merges SwiGLU, Pass B fuses scale-only
+        // Modulate cleanly into `fused_mod_quant`, and Pass B2 does NOT collide!
+        let opt_with_scratch = &plan.segment_opts[0].plan;
+        assert!(opt_with_scratch.split_linear_in.contains_key(&1));
+        assert!(opt_with_scratch.swiglu_linear_out.contains_key(&5));
+        assert!(
+            opt_with_scratch.fused_mod_quant.contains_key(&0),
+            "Pass B should fuse scale-only Modulate cleanly via cached_quant_act"
+        );
+        assert!(
+            !opt_with_scratch.fused_act_prologues.contains_key(&0),
+            "Pass B2 must never claim an op already handled by Pass B"
+        );
+
+        // Regime B: `quant_scratch_bytes == 0` — Pass B cannot run; Pass A may still merge SwiGLU
+        // via workspace, and Pass B2 MUST NOT fuse scale-only Modulate into `split_linear_in`!
+        let end_compute = plan.schedule.len() - 1;
+        let opt_no_scratch =
+            plan_schedule_opt_range(&graph, &plan.schedule, 0, end_compute, 0);
+        assert!(
+            !opt_no_scratch.fused_mod_quant.contains_key(&0),
+            "Pass B requires quant_act_scratch"
+        );
+        if opt_no_scratch.split_linear_in.contains_key(&1) {
+            assert!(
+                !opt_no_scratch.fused_act_prologues.contains_key(&0),
+                "Pass B2 MUST refuse to fuse Modulate into Pass A split_linear_in!"
+            );
+        }
+    }
+
+    /// Edge Case #3 (`GEMINI-NEXT-9` §3.4):
+    /// Pass E when segment rows (`4`) and `x` rows (`8`) differ on BOTH `Modulate` (fused in
+    /// Pass B) and `GateResidual(Linear)` — Pass E MUST refuse to eliminate the `Concat`.
+    #[test]
+    fn edge_case_3_pass_e_refuses_when_segment_rows_differ_from_x_rows() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![8, 256], DType::Bf16));
+        let y = gb.input("y", TensorDesc::contiguous(vec![8, 256], DType::Bf16));
+        let sh0 = gb.input("sh0", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let sh1 = gb.input("sh1", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let sc0 = gb.input("sc0", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let sc1 = gb.input("sc1", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let g0 = gb.input("g0", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let g1 = gb.input("g1", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+
+        // 2 + 2 = 4 segment rows, whereas x has 8 rows (broadcast factor 2).
+        let sh_e0 = push_expand(&mut gb, "sh_e0", sh0, vec![2, 256]);
+        let sh_e1 = push_expand(&mut gb, "sh_e1", sh1, vec![2, 256]);
+        let sh_cat = push_concat(&mut gb, "sh_cat", vec![sh_e0, sh_e1], 0, vec![4, 256]);
+
+        let sc_e0 = push_expand(&mut gb, "sc_e0", sc0, vec![2, 256]);
+        let sc_e1 = push_expand(&mut gb, "sc_e1", sc1, vec![2, 256]);
+        let sc_cat = push_concat(&mut gb, "sc_cat", vec![sc_e0, sc_e1], 0, vec![4, 256]);
+
+        let m = gb.modulate(
+            "mod_bcast",
+            x,
+            sh_cat,
+            sc_cat,
+            1e-6,
+            NormKind::LayerNorm,
+            None,
+            None,
+            PrecisionReq::default(),
+        );
+        let w = int8_weight("dit", "w.weight", 256, 256);
+        let lin = gb.linear(
+            "lin",
+            m,
+            256,
+            256,
+            w,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+        );
+
+        // Also GateResidual(Linear) with 4-row gate vs 8-row x/y.
+        let g_e0 = push_expand(&mut gb, "g_e0", g0, vec![2, 256]);
+        let g_e1 = push_expand(&mut gb, "g_e1", g1, vec![2, 256]);
+        let g_cat = push_concat(&mut gb, "g_cat", vec![g_e0, g_e1], 0, vec![4, 256]);
+        let out = gb.gate_residual(
+            "gate_res",
+            y,
+            lin,
+            g_cat,
+            GateMode::Linear,
+            PrecisionReq::default(),
+        );
+        gb.mark_output(out);
+        let graph = gb.finish().expect("finish graph");
+
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("verify_schedule");
+
+        let opt = &plan.segment_opts[0].plan;
+        assert!(
+            !opt.segmented_broadcast.contains_key(&sh_cat),
+            "Pass E must refuse sh_cat when seg rows (4) != x rows (8)"
+        );
+        assert!(
+            !opt.segmented_broadcast.contains_key(&sc_cat),
+            "Pass E must refuse sc_cat when seg rows (4) != x rows (8)"
+        );
+        assert!(
+            !opt.segmented_broadcast.contains_key(&g_cat),
+            "Pass E must refuse g_cat on GateResidual when seg rows (4) != x rows (8)"
+        );
+    }
+
+    /// Edge Case #4 (`GEMINI-NEXT-9` §3.4):
+    /// A non-concat `Expand` whose only consumer is a Pass-D-aliased `Reshape` must NOT be
+    /// skipped by Pass E! Also verifies a `Concat` whose consumer is an aliased `Reshape` is not
+    /// skipped by Pass E.
+    #[test]
+    fn edge_case_4_expand_and_concat_feeding_aliased_reshape_are_not_skipped() {
+        let mut gb = GraphBuilder::new();
+        let a = gb.input("a", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let b = gb.input("b", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 4, 256], DType::Bf16));
+
+        // Expand -> Reshape (aliased & skipped by Pass D) -> Add
+        let exp = push_expand(&mut gb, "exp_solo", a, vec![4, 256]);
+        let reshaped_exp = push_reshape(&mut gb, "reshape_exp", exp, vec![1, 4, 256]);
+        let sum1 = push_add(&mut gb, "add1", x, reshaped_exp, vec![1, 4, 256]);
+
+        // Expand + Expand -> Concat -> Reshape (aliased & skipped by Pass D) -> Add
+        let e0 = push_expand(&mut gb, "e0", a, vec![2, 256]);
+        let e1 = push_expand(&mut gb, "e1", b, vec![2, 256]);
+        let cat = push_concat(&mut gb, "cat", vec![e0, e1], 0, vec![4, 256]);
+        let reshaped_cat = push_reshape(&mut gb, "reshape_cat", cat, vec![1, 4, 256]);
+        let out = push_add(&mut gb, "add2", sum1, reshaped_cat, vec![1, 4, 256]);
+        gb.mark_output(out);
+        let graph = gb.finish().expect("finish graph");
+
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("verify_schedule");
+
+        let opt = &plan.segment_opts[0].plan;
+        // Pass D skipped both Reshapes (op 1 and op 6).
+        assert!(opt.skip_ops.contains(&1), "reshape_exp should be aliased by Pass D");
+        assert!(opt.skip_ops.contains(&6), "reshape_cat should be aliased by Pass D");
+        // Pass E MUST NOT skip `exp_solo` (op 0) or `cat` (op 5) or `e0`/`e1` (ops 3/4)!
+        assert!(
+            !opt.skip_ops.contains(&0),
+            "Expand whose only consumer is an aliased Reshape must NOT be skipped!"
+        );
+        assert!(
+            !opt.skip_ops.contains(&5),
+            "Concat whose consumer is an aliased Reshape must NOT be skipped!"
+        );
+        assert!(!opt.skip_ops.contains(&3) && !opt.skip_ops.contains(&4));
+    }
+
+    /// Edge Case #5 (`GEMINI-NEXT-9` §3.4):
+    /// In-place `QkNormRope` when its input `q_proj` is also a `graph.outputs` value must NOT
+    /// alias `q_rope` onto `q_proj`'s slice (which would overwrite the graph output in-place!).
+    #[test]
+    fn edge_case_5_inplace_qknorm_rope_refuses_when_input_is_graph_output() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 4, 2, 64], DType::Bf16));
+        let cos = gb.input("cos", TensorDesc::contiguous(vec![4, 32], DType::F32));
+        let sin = gb.input("sin", TensorDesc::contiguous(vec![4, 32], DType::F32));
+
+        // Create internal q_proj and k_proj (not graph.inputs), then mark q_proj as a graph output!
+        let q_proj = push_add(&mut gb, "q_proj", x, x, vec![1, 4, 2, 64]);
+        let k_proj = push_add(&mut gb, "k_proj", x, x, vec![1, 4, 2, 64]);
+        let qw = bf16_weight("dit", "q_norm.weight", 64);
+        let kw = bf16_weight("dit", "k_norm.weight", 64);
+        let qk_outs = gb.push_op(
+            "qk_rope",
+            OpKind::QkNormRope {
+                heads: 2,
+                kv_heads: 2,
+                head_dim: 64,
+                eps: CanonicalF32::new(1e-6),
+                interleaved: false,
+                q_weight: qw,
+                k_weight: kw,
+            },
+            vec![q_proj, k_proj, cos, sin],
+            vec![
+                (
+                    "q_rope".to_owned(),
+                    TensorDesc::contiguous(vec![1, 4, 2, 64], DType::Bf16),
+                ),
+                (
+                    "k_rope".to_owned(),
+                    TensorDesc::contiguous(vec![1, 4, 2, 64], DType::Bf16),
+                ),
+            ],
+            PrecisionReq::default(),
+            &[],
+            &[],
+        );
+        let (q_rope, k_rope) = (qk_outs[0], qk_outs[1]);
+        let out = push_add(&mut gb, "out", q_rope, k_rope, vec![1, 4, 2, 64]);
+        // Mark BOTH `q_proj` (input to QkNormRope) AND `out` as graph outputs!
+        gb.mark_output(q_proj);
+        gb.mark_output(out);
+        let graph = gb.finish().expect("finish graph");
+
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("verify_schedule");
+
+        let opt = &plan.segment_opts[0].plan;
+        assert!(
+            !opt.alias_slice.contains_key(&q_rope),
+            "QkNormRope must NOT overwrite q_proj in-place when q_proj is a graph output!"
+        );
+        // Meanwhile k_proj is NOT a graph output and has no other readers, so k_rope CAN run in-place.
+        assert!(
+            opt.alias_slice.contains_key(&k_rope),
+            "k_rope should still safely run in-place when k_proj is internal and dead"
+        );
+    }
+
+    /// Negative control (`§3.3`): tampering with `QuantActScratch` reservation or `segment_opts`
+    /// MUST be caught by `verify_schedule` before execution.
+    #[test]
+    fn verify_schedule_rejects_unbacked_quant_scratch_and_tampered_segment_opts() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![4, 256], DType::Bf16));
+        let sc = gb.input("sc", TensorDesc::contiguous(vec![1, 256], DType::Bf16));
+        let m = push_scale_only_modulate(
+            &mut gb,
+            "m",
+            x,
+            sc,
+            TensorDesc::contiguous(vec![4, 256], DType::Bf16),
+        );
+        let w = int8_weight("dit", "proj.weight", 256, 256);
+        let y = gb.linear(
+            "proj",
+            m,
+            256,
+            256,
+            w,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+        );
+        gb.mark_output(y);
+        let graph = gb.finish().expect("finish graph");
+
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("untampered plan passes");
+
+        // 1. Strip QuantActScratch VMM reservation -> must fail with BackingOutOfBounds.
+        let mut no_scratch_res = plan.clone();
+        no_scratch_res
+            .vmm_reservations
+            .retain(|r| r.role != VmmHandleRole::QuantActScratch);
+        let err1 = verify_schedule(&graph, &no_scratch_res).expect_err("missing scratch res");
+        assert!(matches!(err1, CheckError::BackingOutOfBounds { .. }), "got {err1:?}");
+
+        // 2. Tamper segment_opts to skip a live non-skippable Linear op -> must fail.
+        let mut bad_skip = plan.clone();
+        bad_skip.segment_opts[0].plan.skip_ops.insert(1);
+        let err2 = verify_schedule(&graph, &bad_skip).expect_err("illegal skip_op");
+        assert!(matches!(err2, CheckError::InvalidScheduleOpt { .. }), "got {err2:?}");
+    }
+}

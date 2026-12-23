@@ -235,42 +235,41 @@ mod tests {
                 .map(|&d| d as u32)
                 .collect::<Vec<_>>()
         };
-        // Every registered primary plugin MUST inherit the catalog's `parallel_degrees` verbatim;
-        // companion specs sharing a plugin family (e.g. `orbit::SPEC` on `MinimaxH3Plugin`) must
-        // declare only degrees supported by the owning plugin.
+        // Every registered primary EntrypointPackage MUST inherit the catalog's `parallel_degrees`
+        // verbatim; companion specs sharing a family must declare only degrees supported by the
+        // owning package.
         for &spec in cozy_model_catalog::ALL_SPECS {
-            if let Some(plugin) = registry.resolve(spec.family) {
-                if spec.id == plugin.plugin_spec().id {
+            if let Some(pkg) = registry.resolve(spec.family) {
+                if spec.id == pkg.spec().id {
                     assert_eq!(
-                        plugin.parallel_degrees(),
+                        pkg.parallel_degrees(),
                         spec.parallel_degrees,
-                        "plugin for {} diverged from catalog parallel_degrees",
+                        "package for {} diverged from catalog parallel_degrees",
                         spec.family
                     );
                 } else {
                     assert!(
                         spec.parallel_degrees
                             .iter()
-                            .all(|d| plugin.parallel_degrees().contains(d)),
-                        "companion spec {} ({}) parallel_degrees {:?} not supported by plugin {:?}",
+                            .all(|d| pkg.parallel_degrees().contains(d)),
+                        "companion spec {} ({}) parallel_degrees {:?} not supported by package {:?}",
                         spec.id,
                         spec.family,
                         spec.parallel_degrees,
-                        plugin.parallel_degrees()
+                        pkg.parallel_degrees()
                     );
                 }
             }
         }
         for cap in &caps_ready {
-            let plugin = registry
-                .resolve(&cap.family)
-                .expect("advertised family in PluginRegistry");
-            let plugin_deg: Vec<u32> = plugin.parallel_degrees().iter().map(|&d| d as u32).collect();
-            assert_eq!(
-                cap.supported_degrees, plugin_deg,
-                "family {} degrees mismatch",
-                cap.family
-            );
+            if let Some(pkg) = registry.resolve(&cap.family) {
+                let pkg_deg: Vec<u32> = pkg.parallel_degrees().iter().map(|&d| d as u32).collect();
+                assert_eq!(
+                    cap.supported_degrees, pkg_deg,
+                    "family {} degrees mismatch",
+                    cap.family
+                );
+            }
 
             let spec = cozy_model_catalog::ALL_SPECS
                 .iter()

@@ -22,6 +22,7 @@ pub mod wit {
         path: "../cozy-wasm-host/wit",
         world: "cozy:workflow/workflow@0.2.0",
         pub_export_macro: true,
+        generate_all,
         default_bindings_module: "cozy_sdk::wasm::wit",
     });
 }

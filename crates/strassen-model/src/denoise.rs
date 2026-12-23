@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use strassen::diffusion::TimestepSchedule;
-use strassen::{DType, StepCtx, Tensor};
+use strassen::tensor::Tensor;
+use strassen::{DType, StepCtx};
 
 use crate::ctx::RunCtx;
 use crate::error::{ModelError, Result};

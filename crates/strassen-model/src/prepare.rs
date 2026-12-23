@@ -2,7 +2,7 @@
 use cozy_plugin_spec::{ModelInputs, ModelSpec};
 use serde_json::Value;
 
-use crate::{ModelError, ModelPlugin, PreparedInvocation, Result};
+use crate::{ModelError, Result};
 
 pub fn check_retired_fields(spec: &ModelSpec, entrypoint: &str, payload: &Value) -> Result<()> {
     if let Some(fields) = payload.as_object() {
@@ -26,54 +26,25 @@ pub fn normalize_reference_maps(payload: &mut Value) {
     }
 }
 
-/// Extension methods shared by single- and multi-entrypoint plugins. The caller
-/// resolves aliases first, so retired fields use the canonical entrypoint.
-pub trait NormalizedModelPlugin: ModelPlugin {
-    fn normalize_request(&self, entrypoint: &str, mut payload: Value) -> Result<Value> {
-        check_retired_fields(self.spec(), entrypoint, &payload)?;
-        if payload.is_null() {
-            payload = Value::Object(Default::default());
-        }
-        normalize_reference_maps(&mut payload);
-        Ok(payload)
+/// Normalize a raw wire payload against `spec` for `entrypoint`: refuse retired fields, turn
+/// `null` into `{}`, and canonicalize reference maps deterministically.
+pub fn normalize_request_for_spec(
+    spec: &ModelSpec,
+    entrypoint: &str,
+    mut payload: Value,
+) -> Result<Value> {
+    check_retired_fields(spec, entrypoint, &payload)?;
+    if payload.is_null() {
+        payload = Value::Object(Default::default());
     }
-
-    fn parse_inputs<I: ModelInputs>(&self, payload: Value) -> Result<I> {
-        let payload = self.normalize_request(I::ENTRYPOINT, payload)?;
-        Ok(I::from_wire_value(payload)?)
-    }
+    normalize_reference_maps(&mut payload);
+    Ok(payload)
 }
 
-impl<P: ModelPlugin + ?Sized> NormalizedModelPlugin for P {}
-
-impl PreparedInvocation {
-    pub fn new(entrypoint: impl Into<String>, request: impl Send + 'static) -> Self {
-        Self {
-            entrypoint: entrypoint.into(),
-            request: Box::new(request),
-            features: Default::default(),
-            geometry: None,
-            adjustments: Vec::new(),
-            text_pre_encode: None,
-            turbo: false,
-            variant_override: None,
-            lora_activations: Default::default(),
-            session_key_tags: Default::default(),
-        }
-    }
-
-    pub fn request_mut<T: 'static>(&mut self) -> Result<&mut T> {
-        self.request
-            .downcast_mut::<T>()
-            .ok_or_else(|| mismatch(&self.entrypoint))
-    }
-
-    pub fn into_request<T: 'static>(self) -> Result<T> {
-        self.request
-            .downcast::<T>()
-            .map(|r| *r)
-            .map_err(|_| mismatch(&self.entrypoint))
-    }
+/// Normalize and parse typed `#[derive(ModelInputs)]` against `spec`.
+pub fn parse_inputs_for_spec<I: ModelInputs>(spec: &ModelSpec, payload: Value) -> Result<I> {
+    let payload = normalize_request_for_spec(spec, I::ENTRYPOINT, payload)?;
+    Ok(I::from_wire_value(payload)?)
 }
 
 pub fn positive_steps(steps: Option<i64>, default: usize) -> Result<usize> {
@@ -82,10 +53,6 @@ pub fn positive_steps(steps: Option<i64>, default: usize) -> Result<usize> {
         Some(s) if s > 0 => Ok(s as usize),
         Some(s) => Err(ModelError::InvalidInput(format!("`steps` must be >= 1, got {s}"))),
     }
-}
-
-fn mismatch(ep: &str) -> ModelError {
-    ModelError::InvalidInput(format!("mismatched prepared request type for `{ep}`"))
 }
 
 /// Validate an optional image-to-image strength before applying the endpoint default.
