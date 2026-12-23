@@ -30,9 +30,10 @@ pub mod weights;
 
 pub use crate::adapters::{
     AdapterStackCache, ComposedCheckpointLora, LoadedComposedPddAdapters, LoadedPddOverlay,
-    PDD_HEADS_KEY, PDD_SLOT, PddPlan, checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32,
-    load_checkpoint_lora_component, load_composed_checkpoint_loras, load_composed_pdd_adapters,
-    load_pdd_overlay_from_checkpoint, load_peft_lora_from_checkpoint, read_pdd_plan,
+    PDD_HEADS_KEY, PDD_SLOT, PddPlan, PeftParseOptions, checkpoint_has_pdd_markers,
+    decode_checkpoint_tensor_f32, load_checkpoint_lora_component, load_composed_checkpoint_loras,
+    load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint, load_peft_lora_from_checkpoint,
+    parse_checkpoint_peft_lora, read_pdd_plan,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,

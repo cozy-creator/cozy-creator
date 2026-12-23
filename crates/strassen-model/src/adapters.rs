@@ -113,170 +113,323 @@ fn floats(dtype: &str, raw: &[u8]) -> Result<Vec<f32>> {
     }
 }
 
+/// Options controlling how [`parse_checkpoint_peft_lora`] scans a TensorFS [`Checkpoint`].
+#[derive(Debug, Clone, Copy)]
+pub struct PeftParseOptions<'a> {
+    pub component: Option<&'a str>,
+    pub exclude_targets: &'a [&'a str],
+    pub qualify_text_encoders: bool,
+    pub checkpoint_wide_alpha_only: bool,
+    pub label: &'a str,
+}
+
+impl Default for PeftParseOptions<'_> {
+    fn default() -> Self {
+        Self {
+            component: None,
+            exclude_targets: &[],
+            qualify_text_encoders: false,
+            checkpoint_wide_alpha_only: false,
+            label: "LoRA",
+        }
+    }
+}
+
 #[derive(Default)]
-struct Pair {
-    down: Option<(Vec<u64>, Vec<f32>)>,
-    up: Option<(Vec<u64>, Vec<f32>)>,
+struct PeftPair {
+    down: Option<(Vec<usize>, Vec<f32>)>,
+    up: Option<(Vec<usize>, Vec<f32>)>,
     alpha: Option<f32>,
     config_alpha: Option<f32>,
     dora_mag: Option<Vec<f32>>,
+    format: Option<LoraFormat>,
+    adapter_slot: Option<Option<String>>,
 }
 
-fn component_config_alpha(ck: &Checkpoint, comp: &tensorfs::format::Component) -> Option<f32> {
-    comp.config
-        .get("lora_alpha")
-        .and_then(|v| v.as_f64())
-        .map(|a| a as f32)
-        .or_else(|| {
-            for asset_name in [
-                "adapter_config.json",
-                "transformer/adapter_config.json",
-                "model/adapter_config.json",
-            ] {
-                if let Ok(bytes) = ck.asset(&comp.name, asset_name)
-                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                    && let Some(a) = val.get("lora_alpha").and_then(Value::as_f64)
-                {
-                    return Some(a as f32);
-                }
+const ADAPTER_CONFIG_ASSETS: &[&str] = &[
+    "adapter_config.json",
+    "transformer/adapter_config.json",
+    "unet/adapter_config.json",
+    "model/adapter_config.json",
+];
+
+fn merge_lora_format(cur: LoraFormat, next: LoraFormat) -> LoraFormat {
+    match (cur, next) {
+        (LoraFormat::Dora, _) | (_, LoraFormat::Dora) => LoraFormat::Dora,
+        (LoraFormat::MiniMaxPlate, _) | (_, LoraFormat::MiniMaxPlate) => LoraFormat::MiniMaxPlate,
+        (LoraFormat::StandardLora, other) => other,
+        (other, _) => other,
+    }
+}
+
+fn parse_json_alpha(val: &Value, context: &str) -> Result<Option<f32>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let alpha = val
+        .as_f64()
+        .ok_or_else(|| Error::Weights(format!("{context}: expected numeric alpha, got {val}")))?
+        as f32;
+    if !alpha.is_finite() {
+        return Err(Error::Weights(format!("{context}: non-finite alpha {val}")));
+    }
+    Ok(Some(alpha))
+}
+
+fn component_config_alpha(ck: &Checkpoint, comp: &tensorfs::format::Component) -> Result<Option<f32>> {
+    if let Some(val) = comp.config.get("lora_alpha")
+        && let Some(alpha) = parse_json_alpha(val, &format!("{}.config.lora_alpha", comp.name))?
+    {
+        return Ok(Some(alpha));
+    }
+    for asset_name in ADAPTER_CONFIG_ASSETS {
+        if !comp.assets.contains_key(*asset_name) {
+            continue;
+        }
+        let bytes = ck
+            .asset(&comp.name, asset_name)
+            .map_err(|e| Error::Weights(format!("read {}/{asset_name}: {e}", comp.name)))?;
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Weights(format!("invalid JSON in {}/{asset_name}: {e}", comp.name)))?;
+        if let Some(raw) = val.get("lora_alpha")
+            && let Some(alpha) = parse_json_alpha(raw, &format!("{}/{asset_name} lora_alpha", comp.name))?
+        {
+            return Ok(Some(alpha));
+        }
+    }
+    Ok(None)
+}
+
+fn collect_component_module_alphas(
+    comp: &tensorfs::format::Component,
+    normalize: &impl Fn(&str, &str) -> String,
+    per_comp: &mut BTreeMap<String, f32>,
+    fallback: &mut BTreeMap<String, f32>,
+) -> Result<()> {
+    let Some(mods) = comp.config.get("modules").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let obj = mods.as_object().ok_or_else(|| {
+        Error::Weights(format!("{}.config.modules: expected object, got {mods}", comp.name))
+    })?;
+    for (mod_name, mod_cfg) in obj {
+        if mod_cfg.is_null() {
+            continue;
+        }
+        let cfg_obj = mod_cfg.as_object().ok_or_else(|| {
+            Error::Weights(format!(
+                "{}.config.modules.{mod_name}: expected object, got {mod_cfg}",
+                comp.name
+            ))
+        })?;
+        if let Some(raw) = cfg_obj.get("alpha")
+            && let Some(alpha) =
+                parse_json_alpha(raw, &format!("{}.config.modules.{mod_name}.alpha", comp.name))?
+        {
+            let norm = normalize(&comp.name, &canonicalize_module_key(mod_name));
+            per_comp.entry(norm.clone()).or_insert(alpha);
+            if mod_name != &norm {
+                per_comp.entry(mod_name.clone()).or_insert(alpha);
             }
-            None
-        })
+            fallback.entry(norm).or_insert(alpha);
+        }
+    }
+    Ok(())
 }
 
-/// Load one standard PEFT adapter. Specialized overlays (e.g. modules_to_save)
-/// are left to the model. Reject incomplete or ambiguous low-rank pairs.
-pub fn load_peft_lora_from_checkpoint(
+/// Parse one PEFT / Diffusers / Kohya / DoRA adapter from a TensorFS [`Checkpoint`].
+///
+/// Enforces `adapter_slot` consistency across factor roles, refuses duplicate
+/// `Down`/`Up`/`Alpha`/`DoraMagnitude` tensors, validates scalar finite `.alpha` tensors, and
+/// requires finite numeric `lora_alpha` / `modules.<target>.alpha` JSON config entries.
+pub fn parse_checkpoint_peft_lora(
     name: &str,
     ck: &Checkpoint,
     strength: f32,
+    opts: &PeftParseOptions<'_>,
     normalize_target: impl Fn(&str) -> String,
-) -> Result<Option<LoraAdapter>> {
-    load_peft(name, ck, strength, normalize_target, None)
-}
-
-/// Some ordered overlays use the first checkpoint-wide lora_alpha, even if
-/// the matrices are in later components. Scalar tensors override that value.
-/// Preserve their last-wins ordering and allow additional non-LoRA tensors.
-pub fn load_peft_overlay(
-    name: &str,
-    ck: &Checkpoint,
-    strength: f32,
-    normalize_target: impl Fn(&str) -> String,
-    label: &str,
-) -> Result<Option<LoraAdapter>> {
-    load_peft(name, ck, strength, normalize_target, Some(label))
-}
-
-fn load_peft(
-    name: &str,
-    ck: &Checkpoint,
-    strength: f32,
-    normalize_target: impl Fn(&str) -> String,
-    overlay: Option<&str>,
 ) -> Result<Option<LoraAdapter>> {
     if !strength.is_finite() {
-        return Err(Error::Weights("non-finite LoRA strength".into()));
+        return Err(Error::Weights(format!(
+            "{} {name:?}: non-finite LoRA strength {strength}",
+            opts.label
+        )));
     }
-    let shared_alpha = overlay.and_then(|_| {
-        ck.components()
-            .iter()
-            .find_map(|comp| component_config_alpha(ck, comp))
+    let components: Vec<&tensorfs::format::Component> = match opts.component {
+        Some(comp_name) => vec![ck.component(comp_name).map_err(|e| {
+            Error::Weights(format!("checkpoint missing `{comp_name}` component: {e}"))
+        })?],
+        None => ck.components().iter().collect(),
+    };
+    let normalize_for_comp = |comp_name: &str, raw_target: &str| -> String {
+        let target = canonicalize_module_key(&normalize_target(raw_target));
+        if opts.qualify_text_encoders && matches!(comp_name, "text_encoder" | "text_encoder_2") {
+            let prefix = format!("{comp_name}.");
+            if !target.starts_with(&prefix) {
+                return format!("{prefix}{target}");
+            }
+        }
+        target
+    };
+
+    let has_any_lora = components.iter().any(|comp| {
+        comp.tensors.iter().any(|t| {
+            parse_lora_key(&t.key).is_some_and(|p| {
+                !opts
+                    .exclude_targets
+                    .contains(&normalize_for_comp(&comp.name, &p.target_module).as_str())
+            })
+        })
     });
-    let mut pairs = BTreeMap::<String, Pair>::new();
-    for comp in ck.components() {
-        let comp_alpha = if overlay.is_some() {
-            shared_alpha
-        } else {
-            component_config_alpha(ck, comp)
-        };
+    if !has_any_lora {
+        return Ok(None);
+    }
+
+    let mut comp_alphas = Vec::with_capacity(components.len());
+    let mut comp_module_alphas = Vec::with_capacity(components.len());
+    let mut shared_alpha = None;
+    let mut fallback_module_alphas = BTreeMap::new();
+    for comp in &components {
+        let alpha = component_config_alpha(ck, comp)?;
+        shared_alpha = shared_alpha.or(alpha);
+        comp_alphas.push(alpha);
+        let mut per_comp = BTreeMap::new();
+        collect_component_module_alphas(
+            comp,
+            &normalize_for_comp,
+            &mut per_comp,
+            &mut fallback_module_alphas,
+        )?;
+        comp_module_alphas.push(per_comp);
+    }
+
+    let mut pairs = BTreeMap::<String, PeftPair>::new();
+    for ((comp, comp_alpha), per_comp_mods) in components
+        .iter()
+        .zip(comp_alphas)
+        .zip(comp_module_alphas.iter())
+    {
         for tensor in &comp.tensors {
-            let Some(key) = parse_lora_key(&tensor.key) else {
+            let Some(parsed) = parse_lora_key(&tensor.key) else {
                 continue;
             };
-            let target = normalize_target(&key.target_module);
+            let target = normalize_for_comp(&comp.name, &parsed.target_module);
+            if opts.exclude_targets.contains(&target.as_str()) {
+                continue;
+            }
             let pair = pairs.entry(target.clone()).or_default();
-            pair.config_alpha = if overlay.is_some() {
+            let is_dup = match parsed.role {
+                LoraTensorRole::Down => pair.down.is_some(),
+                LoraTensorRole::Up => pair.up.is_some(),
+                LoraTensorRole::Alpha => pair.alpha.is_some(),
+                LoraTensorRole::DoraMagnitude => pair.dora_mag.is_some(),
+                other => {
+                    return Err(Error::Weights(format!(
+                        "{} {name:?} tensor {:?}: unsupported PEFT role {other:?}",
+                        opts.label, tensor.key
+                    )));
+                }
+            };
+            if parsed.role != LoraTensorRole::Alpha {
+                match &pair.adapter_slot {
+                    None => pair.adapter_slot = Some(parsed.adapter_slot.clone()),
+                    Some(prev) if prev != &parsed.adapter_slot => {
+                        return Err(Error::Weights(format!(
+                            "{} {name:?} target {target:?} has conflicting adapter slots {prev:?} vs {:?} (tensor {:?})",
+                            opts.label, parsed.adapter_slot, tensor.key
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if is_dup {
+                return Err(Error::Weights(format!(
+                    "{} {name:?} target {target:?} has duplicate {:?} tensor {:?}",
+                    opts.label, parsed.role, tensor.key
+                )));
+            }
+
+            let cfg_alpha = if opts.checkpoint_wide_alpha_only {
                 shared_alpha
             } else {
-                comp.config
-                    .get("modules")
-                    .and_then(|mods| mods.get(&target))
-                    .and_then(|cfg| cfg.get("alpha"))
-                    .and_then(|v| v.as_f64())
-                    .map(|a| a as f32)
+                per_comp_mods
+                    .get(&target)
+                    .or_else(|| fallback_module_alphas.get(&target))
+                    .copied()
                     .or(comp_alpha)
-                    .or(pair.config_alpha)
+                    .or(shared_alpha)
             };
-            let data = ck.read(&comp.name, &tensor.key).map_err(|e| {
+            pair.config_alpha = pair.config_alpha.or(cfg_alpha);
+            pair.format = Some(
+                pair.format
+                    .map_or(parsed.format, |cur| merge_lora_format(cur, parsed.format)),
+            );
+
+            let raw = ck.read(&comp.name, &tensor.key).map_err(|e| {
                 strassen::weights::describe_checkpoint_read_error(
                     ck,
                     &comp.name,
-                    Some(&format!("{} {name}", overlay.unwrap_or("LoRA"))),
+                    Some(&format!("{} {name}", opts.label)),
                     Some(&tensor.key),
                     None,
                     e,
                 )
             })?;
-            let vals = floats(tensor.dtype.name(), &data)
-                .map_err(|e| Error::Weights(format!("decode {name} {}: {e}", tensor.key)))?;
-            let invalid = || {
-                Error::Weights(format!(
-                    "duplicate or unsupported PEFT tensor {}",
-                    tensor.key
-                ))
-            };
-            match key.role {
-                LoraTensorRole::Down if overlay.is_some() || pair.down.is_none() => {
-                    pair.down = Some((tensor.shape.clone(), vals))
+            let (shape, vals) =
+                decode_checkpoint_tensor_f32(&tensor.key, &tensor.dtype, &tensor.shape, &raw)?;
+            match parsed.role {
+                LoraTensorRole::Down => pair.down = Some((shape, vals)),
+                LoraTensorRole::Up => pair.up = Some((shape, vals)),
+                LoraTensorRole::Alpha => {
+                    if vals.len() != 1 || !vals[0].is_finite() {
+                        return Err(Error::Weights(format!(
+                            "{} {name:?} tensor {:?}: expected finite scalar alpha, got len={} val={:?}",
+                            opts.label,
+                            tensor.key,
+                            vals.len(),
+                            vals.first()
+                        )));
+                    }
+                    pair.alpha = Some(vals[0]);
                 }
-                LoraTensorRole::Up if overlay.is_some() || pair.up.is_none() => {
-                    pair.up = Some((tensor.shape.clone(), vals))
-                }
-                LoraTensorRole::Alpha
-                    if vals.len() == 1 && (overlay.is_some() || pair.alpha.is_none()) =>
-                {
-                    pair.alpha = Some(vals[0])
-                }
-                LoraTensorRole::DoraMagnitude if overlay.is_some() || pair.dora_mag.is_none() => {
-                    pair.dora_mag = Some(vals)
-                }
-                _ if overlay.is_some() => {}
-                _ => return Err(invalid()),
+                LoraTensorRole::DoraMagnitude => pair.dora_mag = Some(vals),
+                _ => unreachable!(),
             }
         }
     }
+
     if pairs.is_empty() {
         return Ok(None);
     }
     let mut layers = Vec::with_capacity(pairs.len());
-    let mut adapter_format = LoraFormat::DiffusersLora;
+    let mut adapter_format: Option<LoraFormat> = None;
     for (target, pair) in pairs {
-        let invalid = || {
-            Error::Weights(format!(
-                "expected matching PEFT A/B matrices for {name} {target}"
-            ))
-        };
-        let (ds, down) = pair.down.ok_or_else(invalid)?;
-        let (us, up) = pair.up.ok_or_else(invalid)?;
+        let (ds, down) = pair.down.ok_or_else(|| {
+            Error::Weights(format!("{} {name:?} target {target:?} missing down matrix", opts.label))
+        })?;
+        let (us, up) = pair.up.ok_or_else(|| {
+            Error::Weights(format!("{} {name:?} target {target:?} missing up matrix", opts.label))
+        })?;
         if ds.len() != 2 || us.len() != 2 || ds[0] != us[1] || ds.contains(&0) || us.contains(&0) {
-            return Err(invalid());
+            return Err(Error::Weights(format!(
+                "{} {name:?} target {target:?} invalid shapes down={ds:?} up={us:?}",
+                opts.label
+            )));
         }
-        let rank = ds[0] as usize;
+        let rank = ds[0];
         let alpha = pair.alpha.or(pair.config_alpha).unwrap_or(rank as f32);
-        if !alpha.is_finite() {
-            return Err(invalid());
-        }
         let layer_format = if pair.dora_mag.is_some() {
-            adapter_format = LoraFormat::Dora;
             LoraFormat::Dora
         } else {
-            LoraFormat::DiffusersLora
+            pair.format.unwrap_or(LoraFormat::DiffusersLora)
         };
+        adapter_format = Some(
+            adapter_format.map_or(layer_format, |cur| merge_lora_format(cur, layer_format)),
+        );
         layers.push(LoraLayerDelta::new(
             target,
-            ds[1] as usize,
-            us[0] as usize,
+            ds[1],
+            us[0],
             rank,
             alpha,
             down,
@@ -287,13 +440,42 @@ fn load_peft(
     }
     Ok(Some(LoraAdapter::from_layers(
         name,
-        adapter_format,
+        adapter_format.unwrap_or(LoraFormat::DiffusersLora),
         strength,
         layers,
     )))
 }
 
-/// Decode raw TensorFS tensor bytes (`F32` / `BF16` / `F16`) into `(shape, f32_values)`.
+/// Load one standard PEFT adapter. Specialized overlays (e.g. `modules_to_save`)
+/// are left to the model. Reject incomplete, duplicate, or ambiguous low-rank pairs.
+pub fn load_peft_lora_from_checkpoint(
+    name: &str,
+    ck: &Checkpoint,
+    strength: f32,
+    normalize_target: impl Fn(&str) -> String,
+) -> Result<Option<LoraAdapter>> {
+    parse_checkpoint_peft_lora(name, ck, strength, &PeftParseOptions::default(), normalize_target)
+}
+
+/// Load a PEFT overlay that resolves a single checkpoint-wide `lora_alpha` (overridden by scalar
+/// `.alpha` tensors) while ignoring non-LoRA tensors such as `modules_to_save`.
+pub fn load_peft_overlay(
+    name: &str,
+    ck: &Checkpoint,
+    strength: f32,
+    normalize_target: impl Fn(&str) -> String,
+    label: &str,
+) -> Result<Option<LoraAdapter>> {
+    let opts = PeftParseOptions {
+        checkpoint_wide_alpha_only: true,
+        label,
+        ..Default::default()
+    };
+    parse_checkpoint_peft_lora(name, ck, strength, &opts, normalize_target)
+}
+
+/// Decode raw TensorFS tensor bytes (`F32` / `BF16` / `F16` / `F64` / `I32` / `I64`) into
+/// `(shape, f32_values)`.
 pub fn decode_checkpoint_tensor_f32(
     key: &str,
     dtype: &TensorFsDtype,
@@ -334,115 +516,17 @@ pub fn load_checkpoint_lora_component(
     strength: f32,
     exclude_targets: &[&str],
 ) -> Result<LoraAdapter> {
-    if !strength.is_finite() {
-        return Err(Error::Weights("non-finite LoRA strength".into()));
-    }
     let name = name.into();
-    let comp = ck
-        .component(component)
-        .map_err(|e| Error::Weights(format!("checkpoint missing `{component}` component: {e}")))?;
-    let default_alpha = comp
-        .config
-        .get("lora_alpha")
-        .and_then(|v| v.as_f64())
-        .map(|a| a as f32);
-
-    #[derive(Default)]
-    struct ComponentPair {
-        down: Option<(Vec<usize>, Vec<f32>)>,
-        up: Option<(Vec<usize>, Vec<f32>)>,
-        alpha: Option<f32>,
-        dora_mag: Option<Vec<f32>>,
-        format: Option<LoraFormat>,
-    }
-
-    let mut pairs: BTreeMap<String, ComponentPair> = BTreeMap::new();
-    for tensor in &comp.tensors {
-        let Some(parsed) = parse_lora_key(&tensor.key) else {
-            continue;
-        };
-        let target = canonicalize_module_key(&parsed.target_module);
-        if exclude_targets.iter().any(|&ex| ex == target) {
-            continue;
-        }
-        let raw = ck.read(component, &tensor.key).map_err(|e| {
-            strassen::weights::describe_checkpoint_read_error(
-                ck,
-                component,
-                Some(&format!("LoRA {name}")),
-                Some(&tensor.key),
-                None,
-                e,
-            )
-        })?;
-        let (shape, vals) =
-            decode_checkpoint_tensor_f32(&tensor.key, &tensor.dtype, &tensor.shape, &raw)?;
-        let entry = pairs.entry(target).or_default();
-        entry.format.get_or_insert(parsed.format);
-        match parsed.role {
-            LoraTensorRole::Down => entry.down = Some((shape, vals)),
-            LoraTensorRole::Up => entry.up = Some((shape, vals)),
-            LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
-            LoraTensorRole::DoraMagnitude => entry.dora_mag = Some(vals),
-            _ => {}
-        }
-    }
-
-    if pairs.is_empty() {
-        return Err(Error::Weights(format!(
+    let opts = PeftParseOptions {
+        component: Some(component),
+        exclude_targets,
+        ..Default::default()
+    };
+    parse_checkpoint_peft_lora(&name, ck, strength, &opts, str::to_owned)?.ok_or_else(|| {
+        Error::Weights(format!(
             "LoRA {name:?} in `{component}` contained zero valid A/B pairs"
-        )));
-    }
-    let mut layers = Vec::with_capacity(pairs.len());
-    let mut adapter_fmt = LoraFormat::StandardLora;
-    for (target, pair) in pairs {
-        let (ds, down) = pair.down.ok_or_else(|| {
-            Error::Weights(format!(
-                "LoRA {name:?} target {target:?} missing down matrix"
-            ))
-        })?;
-        let (us, up) = pair.up.ok_or_else(|| {
-            Error::Weights(format!("LoRA {name:?} target {target:?} missing up matrix"))
-        })?;
-        if ds.len() != 2 || us.len() != 2 || ds[0] != us[1] || ds.contains(&0) || us.contains(&0) {
-            return Err(Error::Weights(format!(
-                "LoRA {name:?} target {target:?} invalid shapes down={ds:?} up={us:?}"
-            )));
-        }
-        let rank = ds[0];
-        let cfg_alpha = comp
-            .config
-            .get("modules")
-            .and_then(|m| m.get(&target))
-            .and_then(|c| c.get("alpha"))
-            .and_then(|v| v.as_f64())
-            .map(|a| a as f32)
-            .or(default_alpha);
-        let alpha = pair.alpha.or(cfg_alpha).unwrap_or(rank as f32);
-        let fmt = if pair.dora_mag.is_some() {
-            LoraFormat::Dora
-        } else {
-            pair.format.unwrap_or(LoraFormat::StandardLora)
-        };
-        adapter_fmt = fmt;
-        layers.push(LoraLayerDelta::new(
-            target,
-            ds[1],
-            us[0],
-            rank,
-            alpha,
-            down,
-            up,
-            pair.dora_mag,
-            fmt,
-        )?);
-    }
-    Ok(LoraAdapter::from_layers(
-        name,
-        adapter_fmt,
-        strength,
-        layers,
-    ))
+        ))
+    })
 }
 
 /// Load ordered LoRA/DoRA adapters (and optional PDD Turbo adapter) grafted into a composed
@@ -1077,5 +1161,148 @@ mod tests {
             err.to_string().contains("strength"),
             "missing `strength` must fail loudly, got: {err}"
         );
+    }
+
+    fn build_peft_ck(
+        store: &tensorfs::store::Store,
+        config: Config,
+        assets: &[(&str, &[u8])],
+        tensors: &[(&str, &[u64], &[f32])],
+    ) -> Arc<Checkpoint> {
+        let mut chunk = Vec::new();
+        let mut tf_tensors = Vec::with_capacity(tensors.len());
+        for &(key, shape, vals) in tensors {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let offset = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            tf_tensors.push(Tensor {
+                key: key.into(),
+                shape: shape.to_vec(),
+                dtype: Dtype::F32,
+                body: Body::Data(Location { chunk: 0, offset, length: (vals.len() * 4) as u64 }),
+            });
+        }
+        let bytes: &[u8] = if chunk.is_empty() { &[0; 4] } else { &chunk };
+        let obj = store.put_bytes(bytes).unwrap();
+        let asset_map = assets
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), store.put_bytes(v).unwrap()))
+            .collect();
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("peft", "1", "Adapter"),
+            config,
+            tensors: tf_tensors,
+            assets: asset_map,
+            ..Default::default()
+        };
+        let header = Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap();
+        let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        Arc::new(store.checkpoint_by_digest(&id.sha256).unwrap())
+    }
+
+    fn assert_rejected_in_all_modes(ck: &Checkpoint) {
+        assert!(matches!(load_peft_lora_from_checkpoint("t", ck, 1.0, str::to_owned), Err(Error::Weights(_))));
+        assert!(matches!(load_peft_overlay("t", ck, 1.0, str::to_owned, "ov"), Err(Error::Weights(_))));
+        assert!(matches!(load_checkpoint_lora_component(ck, "transformer", "t", 1.0, &[]), Err(Error::Weights(_))));
+        let multi = PeftParseOptions { qualify_text_encoders: true, ..Default::default() };
+        assert!(matches!(parse_checkpoint_peft_lora("t", ck, 1.0, &multi, str::to_owned), Err(Error::Weights(_))));
+    }
+
+    #[test]
+    fn peft_parser_enforces_adapter_slot_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let (a, b, mag) = (&[1.0f32; 2][..], &[1.0f32; 2][..], &[0.5f32, 1.5][..]);
+
+        for bad in [
+            vec![("foo.lora_A.slot_a.weight", &[1, 2][..], a), ("foo.lora_B.slot_b.weight", &[2, 1][..], b)],
+            vec![("foo.lora_A.weight", &[1, 2][..], a), ("foo.lora_B.default.weight", &[2, 1][..], b)],
+            vec![
+                ("foo.lora_A.default.weight", &[1, 2][..], a),
+                ("foo.lora_B.default.weight", &[2, 1][..], b),
+                ("foo.lora_magnitude_vector.other.weight", &[2][..], mag),
+            ],
+        ] {
+            assert_rejected_in_all_modes(&build_peft_ck(&store, Config::new(), &[], &bad));
+        }
+
+        let good_ck = build_peft_ck(&store, Config::new(), &[], &[
+            ("foo.lora_A.default.weight", &[1, 2][..], a),
+            ("foo.lora_B.default.weight", &[2, 1][..], b),
+            ("foo.lora_magnitude_vector.default.weight", &[2][..], mag),
+            ("foo.alpha", &[1][..], &[8.0][..]),
+        ]);
+        let lora = load_peft_lora_from_checkpoint("good", &good_ck, 0.5, str::to_owned).unwrap().unwrap();
+        assert_eq!(lora.format, LoraFormat::Dora);
+        let set = LoraSet::empty().with_adapter(lora);
+        let d = &set.deltas_for("foo")[0];
+        assert_eq!(d.effective_scale, 4.0);
+        assert_eq!(d.dora_magnitude, Some(mag));
+    }
+
+    #[test]
+    fn peft_parser_refuses_duplicate_roles_across_all_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let (a, b, mag) = (&[1.0f32; 2][..], &[1.0f32; 2][..], &[1.0f32; 2][..]);
+
+        for bad in [
+            vec![("transformer.foo.lora_A.weight", &[1, 2][..], a), ("foo.lora_down.weight", &[1, 2][..], a), ("foo.lora_B.weight", &[2, 1][..], b)],
+            vec![("foo.lora_A.weight", &[1, 2][..], a), ("foo.lora_B.weight", &[2, 1][..], b), ("foo.lora_up.weight", &[2, 1][..], b)],
+            vec![("foo.lora_A.weight", &[1, 2][..], a), ("foo.lora_B.weight", &[2, 1][..], b), ("foo.alpha", &[1][..], &[4.0][..]), ("foo.lora_alpha", &[1][..], &[8.0][..])],
+            vec![("foo.lora_A.weight", &[1, 2][..], a), ("foo.lora_B.weight", &[2, 1][..], b), ("foo.lora_magnitude_vector", &[2][..], mag), ("foo.dora_scale", &[2][..], mag)],
+        ] {
+            assert_rejected_in_all_modes(&build_peft_ck(&store, Config::new(), &[], &bad));
+        }
+    }
+
+    #[test]
+    fn peft_parser_validates_scalar_alpha_and_strict_config_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let ab = [("foo.lora_A.weight", &[2u64, 2][..], &[1.0f32; 4][..]), ("foo.lora_B.weight", &[2, 2][..], &[1.0; 4][..])];
+
+        for bad_alpha in [
+            ("foo.alpha", &[2u64][..], &[4.0f32, 8.0][..]),
+            ("foo.alpha", &[0][..], &[][..]),
+            ("foo.alpha", &[1][..], &[f32::NAN][..]),
+            ("foo.alpha", &[1][..], &[f32::INFINITY][..]),
+        ] {
+            let mut tensors = ab.to_vec();
+            tensors.push(bad_alpha);
+            assert_rejected_in_all_modes(&build_peft_ck(&store, Config::new(), &[], &tensors));
+        }
+
+        let cfg = |entries: &[(&str, Value)]| {
+            let mut c = Config::new();
+            for (k, v) in entries {
+                c.insert((*k).into(), v.clone());
+            }
+            c
+        };
+        for (c, assets) in [
+            (cfg(&[("lora_alpha", serde_json::json!("16"))]), &[][..]),
+            (cfg(&[("lora_alpha", serde_json::json!(true))]), &[][..]),
+            (cfg(&[("modules", serde_json::json!({"foo": {"alpha": "16"}}))]), &[][..]),
+            (cfg(&[("modules", serde_json::json!({"foo": {"alpha": true}}))]), &[][..]),
+            (Config::new(), &[("adapter_config.json", &br#"{"lora_alpha": "16"}"#[..])][..]),
+        ] {
+            assert_rejected_in_all_modes(&build_peft_ck(&store, c, assets, &ab));
+        }
+
+        // Omitted or null `lora_alpha` / `modules.<target>.alpha` falls back cleanly to `rank as f32`.
+        let null_cfg = cfg(&[
+            ("lora_alpha", Value::Null),
+            ("modules", serde_json::json!({"foo": {"alpha": null}})),
+        ]);
+        let null_ck = build_peft_ck(&store, null_cfg, &[("adapter_config.json", &br#"{"lora_alpha": null}"#[..])], &ab);
+        let lora = load_peft_lora_from_checkpoint("null", &null_ck, 1.0, str::to_owned).unwrap().unwrap();
+        assert_eq!(LoraSet::empty().with_adapter(lora).deltas_for("foo")[0].effective_scale, 1.0);
     }
 }
