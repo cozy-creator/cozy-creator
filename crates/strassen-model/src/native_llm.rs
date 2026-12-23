@@ -26,16 +26,18 @@ use strassen_llm::qwen3_vl::{
     self, DEFAULT_IMAGE_PAD_ID, DEFAULT_VIDEO_PAD_ID, DEFAULT_VIDEO_SAMPLE_FPS,
     DEFAULT_VISION_END_ID, DEFAULT_VISION_START_ID, Qwen3VlConfig, Qwen3VlVisionConfig,
 };
+use strassen_llm::qwen4::{self, Qwen4Config};
 use tensorfs::format::{Body, Component as CozyComponent, Dtype as CozyDtype, config_json};
 use tensorfs::store::Checkpoint;
 use tensorfs::{ExecLayout, GgmlQuant};
 
-/// Real-GPU-qualified native `strassen-llm` text-encoder architectures (`cr-445`).
+/// Real-GPU-qualified native `strassen-llm` text-encoder & generative LLM architectures (`cr-445`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NativeLlmArch {
     Qwen3,
     Qwen3Vl,
     Qwen35,
+    Qwen4,
 }
 
 impl NativeLlmArch {
@@ -45,6 +47,7 @@ impl NativeLlmArch {
             Self::Qwen3 => "qwen3",
             Self::Qwen3Vl => "qwen3_vl",
             Self::Qwen35 => "qwen3_5",
+            Self::Qwen4 => "qwen4",
         }
     }
 
@@ -54,6 +57,7 @@ impl NativeLlmArch {
             Self::Qwen3 => &qwen3::MODEL,
             Self::Qwen3Vl => &qwen3_vl::MODEL,
             Self::Qwen35 => &qwen3_5::MODEL,
+            Self::Qwen4 => &qwen4::MODEL,
         }
     }
 
@@ -63,6 +67,7 @@ impl NativeLlmArch {
             Self::Qwen3 => DetectedTeArch::Qwen3,
             Self::Qwen3Vl => DetectedTeArch::Qwen3Vl,
             Self::Qwen35 => DetectedTeArch::Qwen35,
+            Self::Qwen4 => DetectedTeArch::Qwen4Exp,
         }
     }
 }
@@ -106,6 +111,7 @@ impl DetectedTeArch {
             Self::Qwen3 => Some(NativeLlmArch::Qwen3),
             Self::Qwen3Vl => Some(NativeLlmArch::Qwen3Vl),
             Self::Qwen35 => Some(NativeLlmArch::Qwen35),
+            Self::Qwen4Exp => Some(NativeLlmArch::Qwen4),
             _ => None,
         }
     }
@@ -238,7 +244,7 @@ impl MountedNativeLlm {
                 NativeLlmArch::Qwen3 | NativeLlmArch::Qwen3Vl => {
                     obj.insert("layers".into(), Json::from(clamped));
                 }
-                NativeLlmArch::Qwen35 => {
+                NativeLlmArch::Qwen35 | NativeLlmArch::Qwen4 => {
                     obj.insert("trunk_layers".into(), Json::from(clamped));
                     if let Some(arr) = obj.get_mut("layer_is_recurrent").and_then(Json::as_array_mut)
                         && arr.len() > clamped
@@ -336,7 +342,14 @@ fn validate_cozytensors_component_encodings(comp: &CozyComponent, headless: bool
                     ExecLayout::Int8ConvRot
                     | ExecLayout::Fp8Rowwise
                     | ExecLayout::Nvfp4
-                    | ExecLayout::Ggml(GgmlQuant::Q8_0 | GgmlQuant::Q4K) => {}
+                    | ExecLayout::Ggml(
+                        GgmlQuant::Q8_0
+                            | GgmlQuant::Q5_0
+                            | GgmlQuant::Q5_1
+                            | GgmlQuant::Q4K
+                            | GgmlQuant::Q5K
+                            | GgmlQuant::Q6K,
+                    ) => {}
                     other => {
                         return Err(Error::Unsupported(format!(
                             "cozytensors tensor '{}' uses encoded layout {:?} ({}) which has no native strassen-llm exec kernel",
@@ -482,10 +495,27 @@ fn gguf_kv_json_to_hf_json(raw: &Json) -> Result<Json> {
         obj.get(&format!("{arch}.{suffix}"))
             .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok())))
     };
+    let get_u64_or_first_pos = |suffix: &str| -> Option<u64> {
+        obj.get(&format!("{arch}.{suffix}")).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+                .or_else(|| {
+                    v.as_array().and_then(|arr| {
+                        arr.iter()
+                            .filter_map(|e| {
+                                e.as_u64()
+                                    .or_else(|| e.as_i64().and_then(|i| u64::try_from(i).ok()))
+                            })
+                            .find(|&n| n > 0)
+                    })
+                })
+        })
+    };
     let get_f64 = |suffix: &str| -> Option<f64> {
         obj.get(&format!("{arch}.{suffix}")).and_then(Json::as_f64)
     };
     let mut out = serde_json::Map::new();
+    out.insert("cozy_gguf_canonical".into(), Json::Bool(true));
     out.insert("model_type".into(), Json::String(arch.to_owned()));
     if let Some(v) = get_u64("block_count") {
         out.insert("num_hidden_layers".into(), Json::from(v));
@@ -496,13 +526,15 @@ fn gguf_kv_json_to_hf_json(raw: &Json) -> Result<Json> {
     if let Some(v) = get_u64("attention.head_count") {
         out.insert("num_attention_heads".into(), Json::from(v));
     }
-    if let Some(v) = get_u64("attention.head_count_kv").or_else(|| get_u64("attention.head_count")) {
+    if let Some(v) = get_u64_or_first_pos("attention.head_count_kv")
+        .or_else(|| get_u64("attention.head_count"))
+    {
         out.insert("num_key_value_heads".into(), Json::from(v));
     }
     if let Some(v) = get_u64("attention.key_length") {
         out.insert("head_dim".into(), Json::from(v));
     }
-    if let Some(v) = get_u64("feed_forward_length") {
+    if let Some(v) = get_u64_or_first_pos("feed_forward_length") {
         out.insert("intermediate_size".into(), Json::from(v));
     }
     if let Some(v) = get_u64("context_length") {
@@ -551,6 +583,115 @@ fn gguf_kv_json_to_hf_json(raw: &Json) -> Result<Json> {
             "partial_rotary_factor".into(),
             Json::from((rot_dim as f64) / (hd as f64)),
         );
+        out.insert("partial_rotary_dim".into(), Json::from(rot_dim));
+    }
+    // MoE + Hyper-Connections + QSA + PLE fields (Qwen4Exp `qwen4exp.*`).
+    if let Some(v) = get_u64("expert_count") {
+        out.insert("num_experts".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("expert_used_count") {
+        out.insert("num_experts_per_tok".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64_or_first_pos("expert_feed_forward_length") {
+        out.insert("moe_intermediate_size".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("expert_shared_feed_forward_length") {
+        out.insert("shared_expert_intermediate_size".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("hyper_connection.count") {
+        out.insert("hc_count".into(), Json::from(v));
+    }
+    if let Some(v) = get_u64("hyper_connection.low_rank")
+        .or_else(|| get_u64("hyper_connection.lowrank"))
+    {
+        out.insert("hc_lowrank".into(), Json::from(v));
+    }
+    let expected_layers = out
+        .get("num_hidden_layers")
+        .and_then(Json::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let compress_kpool = obj
+        .get(&format!("{arch}.attention.compress_ratios"))
+        .and_then(Json::as_array)
+        .map(|arr| {
+            let mut kpool: Option<u64> = None;
+            let mut rec = Vec::with_capacity(arr.len());
+            for v in arr {
+                let r = v.as_u64().unwrap_or(0);
+                rec.push(Json::Bool(r == 0));
+                if r > 0 && kpool.is_none() {
+                    kpool = Some(r);
+                }
+            }
+            if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
+                out.insert("layer_is_recurrent".into(), Json::Array(rec));
+            }
+            kpool
+        })
+        .flatten();
+    if compress_kpool.is_some()
+        || get_u64("attention.indexer.head_count").is_some()
+        || get_u64("attention.indexer.top_k").is_some()
+    {
+        let mut qsa = serde_json::Map::new();
+        if let Some(v) = get_u64("attention.indexer.head_count") {
+            qsa.insert("indexer_heads".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("attention.indexer.key_length") {
+            qsa.insert("indexer_dim".into(), Json::from(v));
+        }
+        if let Some(v) = compress_kpool.or_else(|| get_u64("qsa.pool_size")) {
+            qsa.insert("kpool".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("attention.indexer.top_k") {
+            qsa.insert("top_k_tokens".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("attention.indexer.rotary_dim")
+            .or_else(|| get_u64("rope.dimension_count"))
+        {
+            qsa.insert("rotary_dim".into(), Json::from(v));
+        }
+        out.insert("qsa".into(), Json::Object(qsa));
+    }
+    if obj.contains_key(&format!("{arch}.ple.layers"))
+        || obj.contains_key(&format!("{arch}.ple.layer_multipliers"))
+    {
+        let mut ple = serde_json::Map::new();
+        if let Some(v) = obj.get(&format!("{arch}.ple.layers")) {
+            ple.insert("layers".into(), v.clone());
+        }
+        if let Some(v) = get_u64("ple.ngram_size") {
+            ple.insert("ngram_size".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("ple.heads_per_ngram") {
+            ple.insert("heads_per_ngram".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("embedding_length_per_layer_input")
+            .or_else(|| get_u64("ple.embd_dim"))
+        {
+            ple.insert("embd_dim".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("ple.conv_kernel") {
+            ple.insert("conv_kernel".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("ple.eos_token_id")
+            .or_else(|| obj.get("tokenizer.ggml.eos_token_id").and_then(Json::as_u64))
+        {
+            ple.insert("eos_token_id".into(), Json::from(v));
+        }
+        if let Some(v) = get_u64("ple.image_token_id") {
+            ple.insert("image_token_id".into(), Json::from(v));
+        }
+        if let Some(v) = obj.get(&format!("{arch}.ple.layer_multipliers")) {
+            ple.insert("layer_multipliers".into(), v.clone());
+        }
+        if let Some(v) = obj.get(&format!("{arch}.ple.head_offsets")) {
+            ple.insert("head_offsets".into(), v.clone());
+        }
+        if let Some(v) = obj.get(&format!("{arch}.ple.head_vocab_sizes")) {
+            ple.insert("head_vocab_sizes".into(), v.clone());
+        }
+        out.insert("ple".into(), Json::Object(ple));
     }
     Ok(Json::Object(out))
 }
@@ -916,7 +1057,9 @@ fn sync_vision_token_ids_from_tokenizer(vision: &mut Qwen3VlVisionConfig, tok: &
 fn count_retained_layers(store: &CheckpointWeightStore, slot: &str, declared: usize) -> usize {
     let mut n = 0usize;
     while n < declared {
-        if store.contains(slot, &format!("blk.{n}.attn_norm.weight")) {
+        if store.contains(slot, &format!("blk.{n}.attn_norm.weight"))
+            || store.contains(slot, &format!("blk.{n}.hc_attn_norm.weight"))
+        {
             n += 1;
         } else {
             break;
@@ -934,6 +1077,94 @@ fn has_mtp_draft_weights(store: &CheckpointWeightStore, slot: &str, retained: us
         && store.contains(slot, &format!("blk.{retained}.nextn.eh_proj.weight")))
         || (store.contains(slot, "mtp.enorm.weight")
             && store.contains(slot, "mtp.eh_proj.weight"))
+}
+
+fn build_qwen3vl_vision_config_from_mmproj_json(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    raw: &Json,
+    text_hidden_size: usize,
+) -> Option<Qwen3VlVisionConfig> {
+    let obj = raw.as_object()?;
+    let get_usize = |key: &str| -> Option<usize> {
+        obj.get(key)
+            .and_then(|v| v.as_u64().or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok())))
+            .and_then(|u| usize::try_from(u).ok())
+    };
+    let depth = get_usize("clip.vision.block_count")?;
+    let hidden_size = get_usize("clip.vision.embedding_length")?;
+    let out_hidden_size = get_usize("clip.vision.projection_dim").unwrap_or(text_hidden_size);
+    let num_heads = get_usize("clip.vision.attention.head_count")?;
+    let intermediate_size = get_usize("clip.vision.feed_forward_length")?;
+    let patch_size = get_usize("clip.vision.patch_size").unwrap_or(16);
+    let spatial_merge_size = get_usize("clip.vision.spatial_merge_size").unwrap_or(2);
+    let layer_norm_eps = obj
+        .get("clip.vision.attention.layer_norm_epsilon")
+        .and_then(Json::as_f64)
+        .unwrap_or(1e-6) as f32;
+    let num_position_embeddings = store
+        .resolve(slot, "v.position_embd.weight")
+        .ok()
+        .and_then(|m| m.shape.as_deref().and_then(|s| s.first().copied()))
+        .unwrap_or(2304);
+    let mut deepstack_visual_indexes = Vec::new();
+    for i in 0..depth {
+        if store.contains(slot, &format!("v.deepstack.{i}.fc1.weight"))
+            || store.contains(slot, &format!("v.deepstack.{i}.norm.weight"))
+        {
+            deepstack_visual_indexes.push(i);
+        }
+    }
+    let parse_rgb3 = |key: &str, fallback: [f32; 3]| -> [f32; 3] {
+        obj.get(key)
+            .and_then(Json::as_array)
+            .filter(|a| a.len() == 3)
+            .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32]))
+            .unwrap_or(fallback)
+    };
+    let min_pixels = obj
+        .get("clip.vision.image_min_pixels")
+        .and_then(Json::as_u64)
+        .unwrap_or(65_536);
+    let max_pixels = obj
+        .get("clip.vision.image_max_pixels")
+        .and_then(Json::as_u64)
+        .unwrap_or(16_777_216)
+        .max(min_pixels);
+    let use_gelu_erf = obj
+        .get("clip.use_gelu")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let cfg = Qwen3VlVisionConfig {
+        in_channels: 3,
+        patch_size,
+        temporal_patch_size: 2,
+        spatial_merge_size,
+        hidden_size,
+        out_hidden_size,
+        depth,
+        num_heads,
+        intermediate_size,
+        num_position_embeddings,
+        layer_norm_eps,
+        rope_theta: 10_000.0,
+        rope_sections: None,
+        deepstack_visual_indexes,
+        min_pixels,
+        max_pixels,
+        image_mean: parse_rgb3("clip.vision.image_mean", [0.5, 0.5, 0.5]),
+        image_std: parse_rgb3("clip.vision.image_std", [0.5, 0.5, 0.5]),
+        vision_start_token_id: DEFAULT_VISION_START_ID,
+        vision_end_token_id: DEFAULT_VISION_END_ID,
+        image_pad_token_id: DEFAULT_IMAGE_PAD_ID,
+        video_pad_token_id: DEFAULT_VIDEO_PAD_ID,
+        video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
+        use_gelu_erf,
+        has_pre_ln: store.contains(slot, "v.pre_ln.weight"),
+        has_post_ln: store.contains(slot, "v.post_ln.weight"),
+    };
+    cfg.validate().ok()?;
+    Some(cfg)
 }
 
 /// Mount a TensorFS `.cozytensors` text-encoder checkpoint into `store` under `slot` with
@@ -985,7 +1216,10 @@ pub fn mount_cozytensors_llm_into_store(
     let approx_weight_bytes: u64 = comp
         .tensors
         .iter()
-        .filter(|t| !headless || !is_lm_head_key(&t.key))
+        .filter(|t| {
+            (!headless || !is_lm_head_key(&t.key))
+                && !tensorfs::precision::is_cpu_resident_tensor(&t.key)
+        })
         .map(|t| match &t.body {
             Body::Data(loc) => loc.length,
             Body::Encoded { parts, .. } => parts.iter().map(|p| p.length).sum(),
@@ -1000,10 +1234,11 @@ pub fn mount_cozytensors_llm_into_store(
         .mount(mount)
         .map_err(|e| Error::Weights(format!("mount native TE slot '{slot}': {e}")))?;
 
-    // If the checkpoint splits vision weights into a sibling `visual` / `vision` component and
-    // `comp` itself does not already carry vision patch weights, mount it into the same slot so
-    // `qwen3_vl::vision_tower` finds `v.*` and `mm.*` seamlessly without overwriting `comp`'s
-    // own vision tower in multi-component diffusion bundles.
+    // If the checkpoint splits vision weights into a sibling `visual` / `vision` / `mmproj`
+    // component and `comp` itself does not already carry vision patch weights, mount it into the
+    // same slot so `qwen3_vl::vision_tower` finds `v.*` & `mm.*` seamlessly without overwriting
+    // `comp`'s own vision tower in multi-component diffusion bundles.
+    let mut sibling_mmproj_json: Option<Json> = None;
     let already_has_vision =
         store.contains(slot, "v.patch_embd.weight") || store.contains(slot, "v.patch_embd.0.weight");
     if !already_has_vision {
@@ -1012,12 +1247,18 @@ pub fn mount_cozytensors_llm_into_store(
                 continue;
             }
             let n = sibling.name.to_ascii_lowercase();
-            if (n == "visual" || n == "vision" || n == "vision_tower")
+            if (n == "visual" || n == "vision" || n == "vision_tower" || n == "mmproj")
                 && validate_cozytensors_component_encodings(sibling, false).is_ok()
             {
                 let _ = store.mount(
                     CheckpointMount::new(slot, Arc::clone(ckpt), &sibling.name).with_hf_llm_aliases(),
                 );
+                if sibling_mmproj_json.is_none()
+                    && let Ok(mm_raw) = resolve_cozytensors_raw_config(ckpt, sibling)
+                    && mm_raw.get("clip.vision.block_count").is_some()
+                {
+                    sibling_mmproj_json = Some(mm_raw);
+                }
             }
         }
     }
@@ -1100,9 +1341,49 @@ pub fn mount_cozytensors_llm_into_store(
                 .map_err(|e| Error::Config(format!("serialize Qwen35Config: {e}")))?;
             (json, declared, retained, hidden, has_vis)
         }
+        NativeLlmArch::Qwen4 => {
+            let mut cfg = Qwen4Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            if uses_gguf_keys {
+                cfg.zero_centered_rmsnorm = false;
+                cfg.gdn_repeat_interleave = false;
+            }
+            let declared = cfg.trunk_layers;
+            let mut retained = count_retained_layers(store, slot, declared);
+            if let Some(hint) = retained_hint {
+                retained = retained.min(hint.max(1));
+            }
+            cfg.trunk_layers = retained;
+            if cfg.layer_is_recurrent.len() > retained {
+                cfg.layer_is_recurrent.truncate(retained);
+            }
+            cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(store, slot, retained);
+            if cfg.vision.is_none()
+                && let Some(ref mm_json) = sibling_mmproj_json
+            {
+                cfg.vision = build_qwen3vl_vision_config_from_mmproj_json(
+                    store,
+                    slot,
+                    mm_json,
+                    cfg.hidden_size,
+                );
+            }
+            if let Some(ref mut v) = cfg.vision {
+                apply_qwen3vl_preprocessor_overrides(ckpt, comp, v);
+                sync_vision_token_ids_from_tokenizer(v, &tokenizer);
+            }
+            let has_vis = cfg.vision.is_some()
+                && (store.contains(slot, "v.patch_embd.weight")
+                    || store.contains(slot, "v.patch_embd.0.weight"));
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen4Config: {e}")))?;
+            (json, declared, retained, hidden, has_vis)
+        }
     };
 
-    let has_output_norm = store.contains(slot, "output_norm.weight");
+    let has_output_norm =
+        store.contains(slot, "output_norm.weight") || store.contains(slot, "output_hc_norm.weight");
 
     Ok(MountedNativeLlm {
         arch,
@@ -1330,6 +1611,148 @@ pub fn mount_gguf_llm_into_store(
                         "partial_rotary_factor".into(),
                         Json::from((rot_dim as f64) / (hd as f64)),
                     );
+                    obj.insert("partial_rotary_dim".into(), Json::from(rot_dim));
+                }
+                obj.insert("cozy_gguf_canonical".into(), Json::Bool(true));
+                if let Some(v) = meta.arch_get("expert_count").and_then(GgufValue::as_u64) {
+                    obj.insert("num_experts".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("expert_used_count").and_then(GgufValue::as_u64) {
+                    obj.insert("num_experts_per_tok".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("expert_feed_forward_length").and_then(|val| {
+                    val.as_u64().or_else(|| {
+                        val.as_i32_slice()
+                            .and_then(|s| s.iter().copied().find(|&x| x > 0).map(|x| x as u64))
+                    })
+                }) {
+                    obj.insert("moe_intermediate_size".into(), Json::from(v));
+                }
+                if let Some(v) = meta
+                    .arch_get("expert_shared_feed_forward_length")
+                    .and_then(GgufValue::as_u64)
+                {
+                    obj.insert("shared_expert_intermediate_size".into(), Json::from(v));
+                }
+                if let Some(v) = meta.arch_get("hyper_connection.count").and_then(GgufValue::as_u64) {
+                    obj.insert("hc_count".into(), Json::from(v));
+                }
+                if let Some(v) = meta
+                    .arch_get("hyper_connection.low_rank")
+                    .or_else(|| meta.arch_get("hyper_connection.lowrank"))
+                    .and_then(GgufValue::as_u64)
+                {
+                    obj.insert("hc_lowrank".into(), Json::from(v));
+                }
+                let expected_layers = obj
+                    .get("num_hidden_layers")
+                    .and_then(Json::as_u64)
+                    .and_then(|v| usize::try_from(v).ok());
+                let compress_kpool = meta
+                    .arch_get("attention.compress_ratios")
+                    .and_then(|v| {
+                        v.as_i32_slice()
+                            .map(|s| s.iter().map(|&x| x.max(0) as u64).collect::<Vec<_>>())
+                            .or_else(|| v.as_u64_slice().map(<[u64]>::to_vec))
+                    })
+                    .and_then(|arr| {
+                        let rec: Vec<Json> = arr.iter().map(|&r| Json::Bool(r == 0)).collect();
+                        if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
+                            obj.insert("layer_is_recurrent".into(), Json::Array(rec));
+                        }
+                        arr.into_iter().find(|&r| r > 0)
+                    });
+                if compress_kpool.is_some()
+                    || meta.arch_get("attention.indexer.head_count").is_some()
+                    || meta.arch_get("attention.indexer.top_k").is_some()
+                {
+                    let mut qsa = serde_json::Map::new();
+                    if let Some(v) = meta
+                        .arch_get("attention.indexer.head_count")
+                        .and_then(GgufValue::as_u64)
+                    {
+                        qsa.insert("indexer_heads".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta
+                        .arch_get("attention.indexer.key_length")
+                        .and_then(GgufValue::as_u64)
+                    {
+                        qsa.insert("indexer_dim".into(), Json::from(v));
+                    }
+                    if let Some(v) = compress_kpool
+                        .or_else(|| meta.arch_get("qsa.pool_size").and_then(GgufValue::as_u64))
+                    {
+                        qsa.insert("kpool".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta
+                        .arch_get("attention.indexer.top_k")
+                        .and_then(GgufValue::as_u64)
+                    {
+                        qsa.insert("top_k_tokens".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta
+                        .arch_get("attention.indexer.rotary_dim")
+                        .or_else(|| meta.arch_get("rope.dimension_count"))
+                        .and_then(GgufValue::as_u64)
+                    {
+                        qsa.insert("rotary_dim".into(), Json::from(v));
+                    }
+                    obj.insert("qsa".into(), Json::Object(qsa));
+                }
+                if meta.arch_get("ple.layers").is_some()
+                    || meta.arch_get("ple.layer_multipliers").is_some()
+                {
+                    let mut ple = serde_json::Map::new();
+                    let u64_arr_json = |val: &GgufValue| -> Option<Json> {
+                        val.as_u64_slice()
+                            .map(|s| Json::Array(s.iter().map(|&x| Json::from(x)).collect()))
+                            .or_else(|| {
+                                val.as_i32_slice().map(|s| {
+                                    Json::Array(s.iter().map(|&x| Json::from(x.max(0) as u64)).collect())
+                                })
+                            })
+                    };
+                    if let Some(v) = meta.arch_get("ple.layers").and_then(u64_arr_json) {
+                        ple.insert("layers".into(), v);
+                    }
+                    if let Some(v) = meta.arch_get("ple.ngram_size").and_then(GgufValue::as_u64) {
+                        ple.insert("ngram_size".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta.arch_get("ple.heads_per_ngram").and_then(GgufValue::as_u64)
+                    {
+                        ple.insert("heads_per_ngram".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta
+                        .arch_get("embedding_length_per_layer_input")
+                        .or_else(|| meta.arch_get("ple.embd_dim"))
+                        .and_then(GgufValue::as_u64)
+                    {
+                        ple.insert("embd_dim".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta.arch_get("ple.conv_kernel").and_then(GgufValue::as_u64) {
+                        ple.insert("conv_kernel".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta
+                        .arch_get("ple.eos_token_id")
+                        .or_else(|| meta.get("tokenizer.ggml.eos_token_id"))
+                        .and_then(GgufValue::as_u64)
+                    {
+                        ple.insert("eos_token_id".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta.arch_get("ple.image_token_id").and_then(GgufValue::as_u64)
+                    {
+                        ple.insert("image_token_id".into(), Json::from(v));
+                    }
+                    if let Some(v) = meta.arch_get("ple.layer_multipliers").and_then(u64_arr_json) {
+                        ple.insert("layer_multipliers".into(), v);
+                    }
+                    if let Some(v) = meta.arch_get("ple.head_offsets").and_then(u64_arr_json) {
+                        ple.insert("head_offsets".into(), v);
+                    }
+                    if let Some(v) = meta.arch_get("ple.head_vocab_sizes").and_then(u64_arr_json) {
+                        ple.insert("head_vocab_sizes".into(), v);
+                    }
+                    obj.insert("ple".into(), Json::Object(ple));
                 }
             }
             serde_json::to_vec(&val)
@@ -1436,6 +1859,40 @@ pub fn mount_gguf_llm_into_store(
                 .map_err(|e| Error::Config(format!("serialize Qwen35Config: {e}")))?;
             (json, declared, retained, hidden, has_vis)
         }
+        NativeLlmArch::Qwen4 => {
+            let mut cfg = Qwen4Config::from_hf_config_json(&hf_cfg_bytes)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            cfg.zero_centered_rmsnorm = false;
+            cfg.gdn_repeat_interleave = false;
+            let declared = cfg.trunk_layers;
+            let retained = count_retained_layers(store, slot, declared);
+            cfg.trunk_layers = retained;
+            if cfg.layer_is_recurrent.len() > retained {
+                cfg.layer_is_recurrent.truncate(retained);
+            }
+            cfg.has_mtp_draft = cfg.has_mtp_draft && has_mtp_draft_weights(store, slot, retained);
+            if cfg.vision.is_none()
+                && let Some(ref mm) = mm_meta
+            {
+                let vcfg = build_qwen3vl_vision_config_from_mmproj(
+                    store,
+                    slot,
+                    mm,
+                    cfg.hidden_size,
+                )?;
+                cfg.vision = Some(vcfg);
+            }
+            if let Some(ref mut v) = cfg.vision {
+                sync_vision_token_ids_from_tokenizer(v, &tokenizer);
+            }
+            let has_vis = cfg.vision.is_some()
+                && (store.contains(slot, "v.patch_embd.weight")
+                    || store.contains(slot, "v.patch_embd.0.weight"));
+            let hidden = cfg.hidden_size;
+            let json = serde_json::to_value(&cfg)
+                .map_err(|e| Error::Config(format!("serialize Qwen4Config: {e}")))?;
+            (json, declared, retained, hidden, has_vis)
+        }
     };
 
     let mut approx_weight_bytes = std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0);
@@ -1453,7 +1910,8 @@ pub fn mount_gguf_llm_into_store(
         retained_layers,
         hidden_size,
         has_vision,
-        has_output_norm: store.contains(slot, "output_norm.weight"),
+        has_output_norm: store.contains(slot, "output_norm.weight")
+            || store.contains(slot, "output_hc_norm.weight"),
         uses_gguf_keys: true,
         approx_weight_bytes,
     })
@@ -1747,6 +2205,9 @@ pub fn extract_llm_block_layout(
     let mut pinned: u64 = 0;
     let mut total: u64 = 0;
     for t in &comp.tensors {
+        if tensorfs::precision::is_cpu_resident_tensor(&t.key) {
+            continue;
+        }
         let bytes = tensor_stored_bytes(t);
         total = total.saturating_add(bytes);
         if let Some(layer_idx) = parse_llm_layer_index(&t.key) {
@@ -2201,5 +2662,117 @@ mod tests {
         );
         assert!(has_mtp_draft_weights(&ws_gguf_mtp, "model", 2));
         assert!(!has_mtp_draft_weights(&ws_gguf_mtp, "model", 3));
+    }
+
+    #[test]
+    fn qwen4exp_gguf_kv_json_and_mmproj_parse_shipped_checkpoint_metadata() {
+        // Exact metadata schema shipped in `openuncensored/qwen4-35b-a3b-uncensored@0.2.0`
+        // (`Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf.json` + `mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf.json`).
+        let kv = json!({
+            "general.architecture": "qwen4exp",
+            "qwen4exp.vocab_size": 248320,
+            "qwen4exp.embedding_length": 2048,
+            "qwen4exp.block_count": 40,
+            "qwen4exp.full_attention_interval": 4,
+            "qwen4exp.attention.head_count": 16,
+            "qwen4exp.attention.head_count_kv": 2,
+            "qwen4exp.attention.key_length": 256,
+            "qwen4exp.rope.dimension_count": 64,
+            "qwen4exp.rope.dimension_sections": [11, 11, 10, 0],
+            "qwen4exp.rope.freq_base": 10000000.0,
+            "qwen4exp.attention.layer_norm_rms_epsilon": 1e-6,
+            "qwen4exp.ssm.conv_kernel": 4,
+            "qwen4exp.ssm.state_size": 128,
+            "qwen4exp.ssm.group_count": 16,
+            "qwen4exp.ssm.time_step_rank": 32,
+            "qwen4exp.hyper_connection.count": 4,
+            "qwen4exp.hyper_connection.low_rank": 256,
+            "qwen4exp.expert_count": 256,
+            "qwen4exp.expert_used_count": 8,
+            "qwen4exp.expert_feed_forward_length": 512,
+            "qwen4exp.expert_shared_feed_forward_length": 512,
+            "qwen4exp.attention.indexer.head_count": 4,
+            "qwen4exp.attention.indexer.key_length": 128,
+            "qwen4exp.attention.compress_ratios": [
+                0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4,
+                0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4
+            ],
+            "qwen4exp.attention.indexer.top_k": 2048,
+            "qwen4exp.attention.indexer.rotary_dim": 64,
+            "qwen4exp.ple.layers": [1],
+            "qwen4exp.ple.ngram_size": 3,
+            "qwen4exp.ple.heads_per_ngram": 8,
+            "qwen4exp.embedding_length_per_layer_input": 128,
+            "qwen4exp.ple.conv_kernel": 4,
+            "qwen4exp.ple.layer_multipliers": [1, 2, 3],
+            "qwen4exp.ple.head_offsets": [0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500],
+            "qwen4exp.ple.head_vocab_sizes": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100],
+            "tokenizer.ggml.eos_token_id": 248044,
+            "qwen4exp.context_length": 262144
+        });
+        let hf_json = gguf_kv_json_to_hf_json(&kv).expect("gguf_kv_json_to_hf_json succeeds");
+        assert_eq!(hf_json["model_type"], json!("qwen4exp"));
+        assert_eq!(DetectedTeArch::from_config_json(&hf_json), Some(DetectedTeArch::Qwen4Exp));
+        assert_eq!(DetectedTeArch::Qwen4Exp.to_native_llm(), Some(NativeLlmArch::Qwen4));
+        assert_eq!(NativeLlmArch::Qwen4.as_str(), "qwen4");
+
+        let cfg = strassen_llm::qwen4::Qwen4Config::from_hf_config_json(
+            serde_json::to_vec(&hf_json).unwrap().as_slice(),
+        )
+        .expect("Qwen4Config parses exact shipped qwen4exp GGUF metadata");
+        assert_eq!(cfg.vocab_size, 248_320);
+        assert_eq!(cfg.hidden_size, 2048);
+        assert_eq!(cfg.trunk_layers, 40);
+        assert_eq!(cfg.heads, 16);
+        assert_eq!(cfg.kv_heads, 2);
+        assert_eq!(cfg.head_dim, 256);
+        assert_eq!(cfg.partial_rotary_dim, 64);
+        assert_eq!(cfg.hc_count, 4);
+        assert_eq!(cfg.hc_lowrank, 256);
+        assert_eq!(cfg.num_experts, 256);
+        assert_eq!(cfg.num_experts_per_tok, 8);
+        assert_eq!(cfg.moe_intermediate_size, 512);
+        assert_eq!(cfg.shared_expert_intermediate_size, 512);
+        assert!(!cfg.zero_centered_rmsnorm);
+        assert!(!cfg.gdn_repeat_interleave);
+        let qsa = cfg.qsa.expect("QSA parsed");
+        assert_eq!((qsa.indexer_heads, qsa.indexer_dim, qsa.kpool, qsa.top_k_tokens, qsa.rotary_dim), (4, 128, 4, 2048, 64));
+        assert_eq!(qsa.top_k_blocks(), 512);
+        let ple = cfg.ple.expect("PLE parsed");
+        assert_eq!(ple.layers, vec![1]);
+        assert_eq!((ple.ngram_size, ple.heads_per_ngram, ple.embd_dim, ple.conv_kernel), (3, 8, 128, 4));
+        assert_eq!(ple.eos_token_id, 248_044);
+
+        // Verify mmproj clip.vision.* GGUF metadata parses into Qwen3VlVisionConfig.
+        let mm_kv = json!({
+            "clip.projector_type": "qwen3vl_merger",
+            "clip.vision.block_count": 27,
+            "clip.vision.embedding_length": 1152,
+            "clip.vision.attention.head_count": 16,
+            "clip.vision.feed_forward_length": 4304,
+            "clip.vision.projection_dim": 2048,
+            "clip.vision.patch_size": 16,
+            "clip.vision.spatial_merge_size": 2,
+            "clip.vision.image_mean": [0.5, 0.5, 0.5],
+            "clip.vision.image_std": [0.5, 0.5, 0.5]
+        });
+        let store = CheckpointWeightStore::new();
+        let vis = build_qwen3vl_vision_config_from_mmproj_json(&store, "model", &mm_kv, 2048)
+            .expect("mmproj clip.vision.* parses cleanly");
+        assert_eq!(vis.depth, 27);
+        assert_eq!(vis.hidden_size, 1152);
+        assert_eq!(vis.num_heads, 16);
+        assert_eq!(vis.intermediate_size, 4304);
+        assert_eq!(vis.out_hidden_size, 2048);
+        assert_eq!(vis.patch_size, 16);
+        assert_eq!(vis.spatial_merge_size, 2);
+        assert!(vis.deepstack_visual_indexes.is_empty());
+    }
+
+    #[test]
+    fn extract_llm_block_layout_excludes_cpu_resident_ple_table() {
+        assert!(tensorfs::precision::is_cpu_resident_tensor("per_layer_token_embd.weight"));
+        assert!(!tensorfs::precision::is_cpu_resident_tensor("token_embd.weight"));
+        assert!(!tensorfs::precision::is_cpu_resident_tensor("blk.0.ffn_up_exps.weight"));
     }
 }

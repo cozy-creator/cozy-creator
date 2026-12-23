@@ -85,7 +85,8 @@ use crate::v1::engine::{Engine, ProcessGroup};
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     CozyInt8Prologue, CuDevicePtr, DeviceBuf, DeviceMemView, GgmlFattnVecLaunch, GgmlMmqLaunch,
-    GgmlMmvqLaunch, GgmlRopeLaunch, GgmlSsmConvStateLaunch, PinnedHostBuf, SyncEvent,
+    GgmlMmvqLaunch, GgmlRopeLaunch, GgmlSsmConvStateLaunch, GgmlTopkMoeLaunch, PinnedHostBuf,
+    SyncEvent,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::delta_net::DeltaNetCudaPlan;
@@ -100,7 +101,8 @@ use crate::v1::engine::GraphSlotKey;
 use crate::v1::graph::CaptureSegmentError;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ggml::{
-    GGML_BLOCK_Q8_1_BYTES, GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1, GgmlGluOp, GgmlRopeMode, GgmlType,
+    GGML_BLOCK_Q8_1_BYTES, GGML_MMID_TILE_SPEC_BYTES, GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1,
+    GgmlGluOp, GgmlRopeMode, GgmlType,
 };
 
 mod residency;
@@ -8442,16 +8444,13 @@ impl ExecBackend for LiveExecBackend {
             return Ok(());
         };
         let check = |w: &WeightRef| -> Result<(), PlanError> {
-            if matches!(
+            if (matches!(
                 w.encoding,
-                WeightEncoding::Int8
-                    | WeightEncoding::Fp8
-                    | WeightEncoding::NvFp4
-                    | WeightEncoding::GgmlQ8_0
-                    | WeightEncoding::GgmlQ4K
-            ) && !self
-                .host_weights
-                .contains_key(&(w.slot.clone(), w.key.clone()))
+                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+            ) || w.encoding.is_ggml())
+                && !self
+                    .host_weights
+                    .contains_key(&(w.slot.clone(), w.key.clone()))
                 && !src.serves_packed_encoding(w.encoding)
             {
                 return Err(PlanError::InvalidGraph(format!(
@@ -8601,14 +8600,11 @@ impl ExecBackend for LiveExecBackend {
             if !seen_plan_keys.insert(scoped_key) {
                 return Ok(());
             }
-            if matches!(
+            if (matches!(
                 w.encoding,
-                WeightEncoding::Int8
-                    | WeightEncoding::Fp8
-                    | WeightEncoding::NvFp4
-                    | WeightEncoding::GgmlQ8_0
-                    | WeightEncoding::GgmlQ4K
-            ) && (w.adapter_subset.is_some() || !self.host_weights.contains_key(&raw_key))
+                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+            ) || w.encoding.is_ggml())
+                && (w.adapter_subset.is_some() || !self.host_weights.contains_key(&raw_key))
                 && let Some(src) = self.weight_source.as_deref()
                 && !src.serves_packed_encoding(w.encoding)
             {
@@ -10655,16 +10651,51 @@ impl LiveExecBackend {
                 "moe_workspace_bytes",
                 OpKind::Moe {
                     experts,
+                    top_k,
                     in_features,
                     hidden,
+                    act,
+                    packed_experts,
+                    shared_weights,
                     ..
                 },
             ) => {
                 let x = input(0, 1)?;
                 let numel = x.numel().map_err(|e| refuse(e.to_string()))?;
                 let tokens = numel / (*in_features).max(1);
-                moe_cuda_workspace_bytes(tokens, *experts, *in_features, *hidden, x.dtype)
-                    .map_err(Error::Config)
+                if let Some(pe) = packed_experts
+                    && pe.up_proj.encoding.is_ggml()
+                {
+                    let packed_ws = moe_packed_ggml_cuda_workspace_bytes(
+                        cuda,
+                        tokens,
+                        *experts,
+                        *top_k,
+                        *in_features,
+                        *hidden,
+                        *act,
+                        pe,
+                        !shared_weights.is_empty(),
+                        x.dtype,
+                    )
+                    .map_err(|e| refuse(e.to_string()))?;
+                    if shared_weights.is_empty() {
+                        Ok(packed_ws)
+                    } else {
+                        let dense_ws = moe_cuda_workspace_bytes(
+                            tokens,
+                            *experts,
+                            *in_features,
+                            *hidden,
+                            x.dtype,
+                        )
+                        .map_err(refuse)?;
+                        Ok(packed_ws.max(dense_ws))
+                    }
+                } else {
+                    moe_cuda_workspace_bytes(tokens, *experts, *in_features, *hidden, x.dtype)
+                        .map_err(Error::Config)
+                }
             }
             ("masked_sdpa_workspace_bytes", OpKind::MaskedAttention { params: p, .. }) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
@@ -10744,6 +10775,7 @@ impl LiveExecBackend {
                     has_kv_len,
                     scatter_into_prefix,
                     has_scatter_pos,
+                    has_mask_bias,
                     ..
                 },
             ) => {
@@ -10905,8 +10937,106 @@ impl LiveExecBackend {
                         )
                         .unwrap_or(0)
                 };
+                let masked_bias_ws = if *has_mask_bias {
+                    let base = masked_sdpa_workspace_bytes_for(seq_q, max_sk, *head_dim, q.dtype)
+                        .map_err(refuse)?;
+                    let bq = seq_q.min(512).max(1);
+                    let mb_raw = ((bq * max_sk * 4) as u64).next_multiple_of(256);
+                    base.saturating_add(mb_raw)
+                } else {
+                    0
+                };
                 Ok(cat_bytes
-                    .saturating_add(sdpa_ws.next_multiple_of(256).max(fattn_decode_ws))
+                    .saturating_add(
+                        sdpa_ws
+                            .next_multiple_of(256)
+                            .max(fattn_decode_ws)
+                            .max(masked_bias_ws),
+                    )
+                    .max(256))
+            }
+            (
+                "conv1d_workspace_bytes",
+                OpKind::Conv1d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    groups,
+                    weight,
+                    ..
+                },
+            ) => {
+                if weight.encoding == WeightEncoding::F32 {
+                    Ok(0)
+                } else {
+                    let elems = (*out_channels) * (*in_channels / (*groups).max(1)) * (*kernel);
+                    Ok(((elems * 4) as u64).next_multiple_of(256))
+                }
+            }
+            ("ple_gate_value_workspace_bytes", OpKind::PleGateValue) => {
+                let key = input(0, 3)?;
+                if key.dtype == DType::F32 {
+                    Ok(256)
+                } else {
+                    let [t, hc, d] = [key.shape[0], key.shape[1], key.shape[2]];
+                    let kq_b = ((t * hc * d * 4) as u64).next_multiple_of(256);
+                    let v_b = ((t * d * 4) as u64).next_multiple_of(256);
+                    Ok(kq_b.saturating_mul(3).saturating_add(v_b).max(256))
+                }
+            }
+            (
+                "qsa_index_mask_workspace_bytes",
+                OpKind::QsaIndexMask {
+                    n_idx_heads,
+                    idx_dim,
+                    kpool,
+                    has_cache,
+                    has_scatter_pos,
+                    ..
+                },
+            ) => {
+                let iq = input(0, 3)?;
+                let seq_q = if iq.shape.len() == 4 {
+                    iq.shape[1]
+                } else {
+                    iq.shape[0]
+                };
+                let kv_cap = if *has_cache { input(5, 2)?.shape[0] } else { seq_q };
+                let max_pools = (kv_cap / (*kpool).max(1)).max(1);
+                let align = |n: usize, mul: usize| -> u64 {
+                    ((n as u64).saturating_mul(mul as u64)).next_multiple_of(256)
+                };
+                let iq_b = if iq.dtype == DType::F32 {
+                    0
+                } else {
+                    align(seq_q * (*n_idx_heads) * (*idx_dim), 4)
+                };
+                let ik_b = if iq.dtype == DType::F32 {
+                    0
+                } else {
+                    align(seq_q * (*idx_dim), 4)
+                };
+                let dpos_b = if *has_scatter_pos { 0 } else { align(seq_q, 4) };
+                let temp_cache_b = if *has_cache {
+                    0
+                } else {
+                    align(kv_cap * (*idx_dim), 4).saturating_add(align(max_pools * (*idx_dim), 4))
+                };
+                let scratch_b = align(seq_q * (*idx_dim), 4);
+                let ids_b = align(seq_q, 4);
+                let pos4_b = align(4 * seq_q, 4);
+                let tile_q = seq_q.min(512).max(1);
+                let scores_b = align(tile_q * max_pools, 4);
+                let topk_b = align(tile_q * max_pools, 4);
+                Ok(iq_b
+                    .saturating_add(ik_b)
+                    .saturating_add(dpos_b)
+                    .saturating_add(temp_cache_b)
+                    .saturating_add(scratch_b)
+                    .saturating_add(ids_b)
+                    .saturating_add(pos4_b)
+                    .saturating_add(scores_b)
+                    .saturating_add(topk_b)
                     .max(256))
             }
             (
@@ -11566,13 +11696,10 @@ impl LiveExecBackend {
                                 if rows == 1
                                     && bias.is_none()
                                     && matches!(in_desc.dtype, DType::Bf16 | DType::Fp16)
-                                    && matches!(
+                                    && (matches!(
                                         weight.encoding,
-                                        WeightEncoding::Bf16
-                                            | WeightEncoding::F16
-                                            | WeightEncoding::GgmlQ8_0
-                                            | WeightEncoding::GgmlQ4K
-                                    )
+                                        WeightEncoding::Bf16 | WeightEncoding::F16
+                                    ) || weight.encoding.is_ggml())
                                 {
                                     let entry = sibling_out_bytes
                                         .entry((node.inputs[0], weight.encoding))
@@ -12060,13 +12187,10 @@ impl LiveExecBackend {
                     bias: None,
                     ..
                 } = &node.op
-                    && matches!(
+                    && (matches!(
                         weight.encoding,
-                        WeightEncoding::Bf16
-                            | WeightEncoding::F16
-                            | WeightEncoding::GgmlQ8_0
-                            | WeightEncoding::GgmlQ4K
-                    )
+                        WeightEncoding::Bf16 | WeightEncoding::F16
+                    ) || weight.encoding.is_ggml())
                     && let Some(&in_val) = node.inputs.first()
                     && let Some(&out_val) = node.outputs.first()
                 {
@@ -16358,6 +16482,7 @@ impl LiveExecBackend {
                 router_weight,
                 router_bias,
                 expert_weights,
+                packed_experts,
                 shared_weights,
                 ..
             } => {
@@ -16377,6 +16502,36 @@ impl LiveExecBackend {
                     detail: "CUDA Moe requires workspace slice".to_owned(),
                 })?;
                 let ws_base = ptr_of(ws)?;
+                if let Some(pe) = packed_experts
+                    && pe.up_proj.encoding.is_ggml()
+                {
+                    return launch_cuda_moe_packed_ggml(
+                        cuda,
+                        arena,
+                        state,
+                        &node.name,
+                        in_desc.dtype,
+                        out_desc.dtype,
+                        tokens,
+                        *experts,
+                        *top_k,
+                        *in_features,
+                        *hidden,
+                        *act,
+                        *router_score,
+                        *renormalize,
+                        router_weight,
+                        router_bias.as_ref(),
+                        pe,
+                        shared_weights,
+                        weight_slot,
+                        x_ptr,
+                        out_ptr,
+                        ws,
+                        ws_base,
+                        stream,
+                    );
+                }
                 let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
                     context: node.name.clone(),
                     detail: "CUDA Moe requires conv_vae sidecar ops".to_owned(),
@@ -16560,14 +16715,19 @@ impl LiveExecBackend {
                         )
                         .map_err(|err| map_strassen_err(&node.name, 0, err))?;
                     }
-                    launch_cuda_moe_expert_ffn(
+                    let (ew_ref, exp_idx) = match packed_experts {
+                        Some(pe) => (pe, e),
+                        None => (&expert_weights[e], 0),
+                    };
+                    launch_cuda_moe_expert_ffn_offset(
                         cuda,
                         cv,
                         state,
                         &node.name,
                         in_desc.dtype,
                         *act,
-                        &expert_weights[e],
+                        ew_ref,
+                        exp_idx,
                         weight_slot,
                         gather_x,
                         exp_out,
@@ -17658,7 +17818,26 @@ impl LiveExecBackend {
                 let in_desc = input_descs[0];
                 let x_ptr = ptr_of(&input_slices[0].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
-                let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+                let w_raw_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
+                let w_ptr = if weight.encoding == WeightEncoding::F32 {
+                    w_raw_ptr
+                } else {
+                    let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "CUDA Conv1d with {} weight requires workspace",
+                            weight.encoding
+                        ),
+                    })?;
+                    let w_f32 = ptr_of(ws)?;
+                    let w_elems =
+                        (*out_channels) * (*in_channels / (*groups).max(1)) * (*kernel);
+                    let w_code = dtype_to_cast_code(weight_dtype(weight)?)?;
+                    cuda.ops()
+                        .cast_dtype(w_raw_ptr, w_f32, w_elems as i64, w_code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    w_f32
+                };
                 let b_ptr = match bias {
                     Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
                     None => None,
@@ -17818,7 +17997,11 @@ impl LiveExecBackend {
                     WeightEncoding::F16 => GgmlType::F16,
                     WeightEncoding::Bf16 => GgmlType::Bf16,
                     WeightEncoding::GgmlQ8_0 => GgmlType::Q8_0,
+                    WeightEncoding::GgmlQ5_0 => GgmlType::Q5_0,
+                    WeightEncoding::GgmlQ5_1 => GgmlType::Q5_1,
                     WeightEncoding::GgmlQ4K => GgmlType::Q4K,
+                    WeightEncoding::GgmlQ5K => GgmlType::Q5K,
+                    WeightEncoding::GgmlQ6K => GgmlType::Q6K,
                     other => {
                         return Err(ExecError::Backend {
                             context: node.name.clone(),
@@ -18226,6 +18409,8 @@ impl LiveExecBackend {
                 has_kv_len,
                 scatter_into_prefix,
                 has_scatter_pos,
+                has_mask_bias,
+                mask_dense_up_to,
             } => {
                 if sliding_window.is_some() {
                     return Err(ExecError::Backend {
@@ -18241,12 +18426,30 @@ impl LiveExecBackend {
                 let out_ptr = ptr_of(&output_slices[0].1)?;
                 let eff_scale =
                     scale.map_or_else(|| 1.0_f32 / (*head_dim as f32).sqrt(), |s| s.to_f32());
+                let base_ins = match (*has_prefix, *has_new_kv) {
+                    (false, true) => 4,
+                    (true, true) => 7,
+                    (true, false) => 5,
+                    (false, false) => {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "kv_attention has neither prefix nor new KV".to_owned(),
+                        });
+                    }
+                };
+                let mask_bias_info = if *has_mask_bias {
+                    let mb_idx =
+                        base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
+                    Some((in_ptr(mb_idx)?, input_descs[mb_idx]))
+                } else {
+                    None
+                };
 
                 // Capture-safe single-token decode & short speculative-verify (`1..=8`) fast path:
                 // ZERO host scalar readbacks, ZERO full-KV copies, ZERO baked `prefix_len`!
                 // Scatters `(k_new, v_new)` directly into `(k_pre, v_pre)` at device-side `d_pos`,
-                // updates `kv_max` + causal `mask_f16` on device from `d_kv_len`, and runs
-                // `ggml_fattn_vec`.
+                // updates `kv_max` + causal (or external QSA) `mask_f16` on device from `d_kv_len`,
+                // and runs `ggml_fattn_vec`.
                 if batch == 1
                     && (seq_q == 1 || (*has_scatter_pos && (1..=8).contains(&seq_q)))
                     && *has_prefix
@@ -18341,29 +18544,17 @@ impl LiveExecBackend {
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
 
-                    // 2. Compute `kv_max` & `mask_f16` purely on device from `d_kv_len`, deduplicated
-                    //    across all layers via dedicated `kv_meta_scratch` when resident (`cr-445`).
+                    // 2. Compute `kv_max` (& causal `mask_f16` when no external mask bias)
+                    //    purely on device from `d_kv_len`.
                     let ncols = if seq_q == 1 { 1 } else { 2 };
                     let ntiles_x = seq_q.div_ceil(ncols);
-                    let (mask_f16_ptr, kv_max_ptr, skip_set_kv_max) = if let Some(meta_buf) =
-                        state.kv_meta_scratch.as_ref()
-                        && meta_buf.bytes() >= mask_f16_b + meta_b
+                    let (mask_f16_ptr, kv_max_ptr) = if let Some((mb_ptr, mb_desc)) = mask_bias_info
                     {
-                        let m_ptr = meta_buf.ptr();
-                        let km_ptr = m_ptr + mask_f16_b as u64;
-                        let hit = state.cached_kv_max.lock().ok().is_some_and(|g| {
-                            *g == Some((d_kv_len_ptr, p_cap, seq_q, km_ptr, m_ptr))
-                        });
-                        (m_ptr, km_ptr, hit)
-                    } else {
-                        (arena_mask_f16_ptr, arena_kv_max_ptr, false)
-                    };
-                    if !skip_set_kv_max {
                         cuda.ops()
                             .ggml_set_kv_max(
                                 d_kv_len_ptr,
-                                kv_max_ptr,
-                                Some(mask_f16_ptr),
+                                arena_kv_max_ptr,
+                                None,
                                 1,
                                 ntiles_x as i32,
                                 seq_q as i32,
@@ -18371,13 +18562,68 @@ impl LiveExecBackend {
                                 stream,
                             )
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        if state.kv_meta_scratch.as_ref().is_some_and(|b| {
-                            b.ptr() == mask_f16_ptr && b.bytes() >= mask_f16_b + meta_b
-                        }) && let Ok(mut g) = state.cached_kv_max.lock()
+                        let eff_mask_ptr =
+                            if mb_desc.dtype == DType::Fp16 && mb_desc.shape[1] == p_cap {
+                                mb_ptr
+                            } else if mb_desc.shape[1] == p_cap {
+                                let mb_code = dtype_to_cast_code(mb_desc.dtype)?;
+                                cuda.ops()
+                                    .cast_dtype(
+                                        mb_ptr,
+                                        arena_mask_f16_ptr,
+                                        (seq_q * p_cap) as i64,
+                                        mb_code,
+                                        2,
+                                        stream,
+                                    )
+                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                arena_mask_f16_ptr
+                            } else {
+                                return Err(ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: format!(
+                                        "CUDA capture-safe KvAttention mask_bias stride {} != p_cap {p_cap}",
+                                        mb_desc.shape[1]
+                                    ),
+                                });
+                            };
+                        (eff_mask_ptr, arena_kv_max_ptr)
+                    } else {
+                        let (m_ptr, km_ptr, skip_set_kv_max) = if let Some(meta_buf) =
+                            state.kv_meta_scratch.as_ref()
+                            && meta_buf.bytes() >= mask_f16_b + meta_b
                         {
-                            *g = Some((d_kv_len_ptr, p_cap, seq_q, kv_max_ptr, mask_f16_ptr));
+                            let m_ptr = meta_buf.ptr();
+                            let km_ptr = m_ptr + mask_f16_b as u64;
+                            let hit = state.cached_kv_max.lock().ok().is_some_and(|g| {
+                                *g == Some((d_kv_len_ptr, p_cap, seq_q, km_ptr, m_ptr))
+                            });
+                            (m_ptr, km_ptr, hit)
+                        } else {
+                            (arena_mask_f16_ptr, arena_kv_max_ptr, false)
+                        };
+                        if !skip_set_kv_max {
+                            cuda.ops()
+                                .ggml_set_kv_max(
+                                    d_kv_len_ptr,
+                                    km_ptr,
+                                    Some(m_ptr),
+                                    1,
+                                    ntiles_x as i32,
+                                    seq_q as i32,
+                                    p_cap as i32,
+                                    stream,
+                                )
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                            if state.kv_meta_scratch.as_ref().is_some_and(|b| {
+                                b.ptr() == m_ptr && b.bytes() >= mask_f16_b + meta_b
+                            }) && let Ok(mut g) = state.cached_kv_max.lock()
+                            {
+                                *g = Some((d_kv_len_ptr, p_cap, seq_q, km_ptr, m_ptr));
+                            }
                         }
-                    }
+                        (m_ptr, km_ptr)
+                    };
 
                     // 3. Cast `q` -> F32 (skipped when already F32!), launch `ggml_fattn_vec`
                     //    directly over `(k_pre, v_pre)`, and cast `dst_f32` -> `out_ptr` (skipped
@@ -18649,12 +18895,15 @@ impl LiveExecBackend {
                 };
                 let _ = prefix_len;
                 let causal = *mask == AttentionMask::Causal && valid_sq > 1;
+                let need_explicit_mask_bias = mask_bias_info.is_some()
+                    && !(*mask == AttentionMask::Causal && sk_final <= *mask_dense_up_to);
                 if valid_sq > 0 && sk_final > 0 {
                     // Fast single-token decode via vendored GGML `fattn-vec` (ZERO cuDNN plan
                     // recompilations across dynamic `seq_k = 1, 2, ...`, native BSHD strides!).
                     let mut ran_fattn = false;
                     if batch == 1
                         && valid_sq == 1
+                        && !need_explicit_mask_bias
                         && kv_phys_cap.is_multiple_of(128)
                         && kv_phys_cap >= sk_final
                         && matches!(*head_dim, 64 | 128 | 256)
@@ -18766,7 +19015,32 @@ impl LiveExecBackend {
                             }
                         }
                     }
-                    if !ran_fattn {
+                    if !ran_fattn && let Some((mb_ptr, mb_desc)) = mask_bias_info
+                        && need_explicit_mask_bias
+                    {
+                        launch_cuda_kv_attention_masked_prefill(
+                            cuda,
+                            &node.name,
+                            q_desc.dtype,
+                            q_ptr,
+                            k_ptr_final,
+                            v_ptr_final,
+                            out_ptr,
+                            mb_ptr,
+                            mb_desc,
+                            batch,
+                            *heads,
+                            *kv_heads,
+                            *head_dim,
+                            seq_q,
+                            kv_phys_cap,
+                            valid_sq,
+                            sk_final,
+                            eff_scale,
+                            &sdpa_ws_view,
+                            stream,
+                        )?;
+                    } else if !ran_fattn {
                         let qs = (*heads * *head_dim) as i64;
                         let kvs = (*kv_heads * *head_dim) as i64;
                         let q_batch_stride = (seq_q as i64) * qs;
@@ -19196,6 +19470,373 @@ impl LiveExecBackend {
                         .cast_dtype(g_f32, out_ptr, numel as i64, 0, code, stream)
                         .map_err(|e| map_strassen_err(&node.name, 0, e))
                 }
+            }
+            OpKind::PleGateValue => {
+                let k_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [nt, hc, d] = [k_desc.shape[0], k_desc.shape[1], k_desc.shape[2]];
+                let k_ptr = in_ptr(0)?;
+                let q_ptr = in_ptr(1)?;
+                let v_ptr = in_ptr(2)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                if k_desc.dtype == DType::F32 {
+                    cuda.ops()
+                        .ple_gate_value_f32(
+                            k_ptr, q_ptr, v_ptr, out_ptr, nt as i32, hc as i32, d as i32, stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "CUDA PleGateValue requires workspace for non-F32 inputs"
+                            .to_owned(),
+                    })?;
+                    let ws_base = ptr_of(ws)?;
+                    let kq_numel = nt * hc * d;
+                    let v_numel = nt * d;
+                    let kq_b = (kq_numel * 4).next_multiple_of(256) as u64;
+                    let v_b = (v_numel * 4).next_multiple_of(256) as u64;
+                    let need = kq_b * 3 + v_b;
+                    if ws.len < need {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!(
+                                "CUDA PleGateValue workspace {} B < needed {need} B",
+                                ws.len
+                            ),
+                        });
+                    }
+                    let k_f32 = ws_base;
+                    let q_f32 = k_f32 + kq_b;
+                    let o_f32 = q_f32 + kq_b;
+                    let v_f32 = o_f32 + kq_b;
+                    let code = dtype_to_cast_code(k_desc.dtype)?;
+                    cuda.ops()
+                        .cast_dtype(k_ptr, k_f32, kq_numel as i64, code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .cast_dtype(q_ptr, q_f32, kq_numel as i64, code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .cast_dtype(v_ptr, v_f32, v_numel as i64, code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .ple_gate_value_f32(
+                            k_f32, q_f32, v_f32, o_f32, nt as i32, hc as i32, d as i32, stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    let out_code = dtype_to_cast_code(out_desc.dtype)?;
+                    cuda.ops()
+                        .cast_dtype(o_f32, out_ptr, kq_numel as i64, 0, out_code, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                }
+            }
+            OpKind::QsaIndexMask {
+                n_idx_heads,
+                idx_dim,
+                kpool,
+                top_k_blocks,
+                rope_dim,
+                rope_interleaved,
+                rope_theta,
+                mrope_sections,
+                eps,
+                zero_centered_k_norm,
+                k_norm_weight,
+                has_cache,
+                in_place_cache,
+                has_scatter_pos,
+            } => {
+                let iq_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let seq_q = if iq_desc.shape.len() == 4 {
+                    iq_desc.shape[1]
+                } else {
+                    iq_desc.shape[0]
+                };
+                let kv_cap = if *has_cache {
+                    input_descs[5].shape[0]
+                } else {
+                    seq_q
+                };
+                let max_pools = (kv_cap / (*kpool)).max(1);
+                let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA QsaIndexMask requires prepared workspace".to_owned(),
+                })?;
+                let ws_base = ptr_of(ws)?;
+                let mut cursor = 0u64;
+                let mut bump_off = |bytes: usize| -> (usize, u64) {
+                    let off = cursor;
+                    cursor = cursor.saturating_add((bytes as u64).next_multiple_of(256));
+                    (off as usize, ws_base + off)
+                };
+
+                let iq_raw = in_ptr(0)?;
+                let ik_raw = in_ptr(1)?;
+                let (iq_f32, ik_f32) = if iq_desc.dtype == DType::F32 {
+                    (iq_raw, ik_raw)
+                } else {
+                    let code = dtype_to_cast_code(iq_desc.dtype)?;
+                    let (_, iq_dst) = bump_off(seq_q * (*n_idx_heads) * (*idx_dim) * 4);
+                    let (_, ik_dst) = bump_off(seq_q * (*idx_dim) * 4);
+                    cuda.ops()
+                        .cast_dtype(
+                            iq_raw,
+                            iq_dst,
+                            (seq_q * (*n_idx_heads) * (*idx_dim)) as i64,
+                            code,
+                            0,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .cast_dtype(ik_raw, ik_dst, (seq_q * (*idx_dim)) as i64, code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    (iq_dst, ik_dst)
+                };
+
+                let (d_kv_pos_ptr, active_n_pools) = if *has_scatter_pos {
+                    (in_ptr(7)?, max_pools)
+                } else {
+                    let read_i64_scalar = |idx: usize| -> Result<usize, ExecError> {
+                        let val_id = input_slices[idx].0;
+                        if let Ok(guard) = state.cached_i64_scalars.lock()
+                            && let Some(&cached) = guard.get(&val_id)
+                        {
+                            return usize::try_from(cached).map_err(|_| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!("qsa_index_mask negative scalar {cached}"),
+                            });
+                        }
+                        let mut raw = [0u8; 8];
+                        arena
+                            .download_at_sync(input_slices[idx].1.offset as usize, &mut raw, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 8, e))?;
+                        let v = i64::from_le_bytes(raw);
+                        if let Ok(mut guard) = state.cached_i64_scalars.lock() {
+                            guard.insert(val_id, v);
+                        }
+                        usize::try_from(v).map_err(|_| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!("qsa_index_mask negative scalar {v}"),
+                        })
+                    };
+                    let (prefix_len, valid_q_len) = if *has_cache {
+                        (read_i64_scalar(3)?.min(kv_cap), read_i64_scalar(4)?.min(seq_q))
+                    } else {
+                        (0usize, read_i64_scalar(3)?.min(seq_q))
+                    };
+                    let (dpos_off, dpos_ptr) = bump_off(seq_q * 4);
+                    let mut pos_bytes = Vec::with_capacity(seq_q * 4);
+                    for t in 0..seq_q {
+                        let p: i32 = if t < valid_q_len {
+                            (prefix_len + t) as i32
+                        } else {
+                            -1
+                        };
+                        pos_bytes.extend_from_slice(&p.to_le_bytes());
+                    }
+                    arena
+                        .upload_at_sync(ws.offset as usize + dpos_off, &pos_bytes, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    let np = ((prefix_len + valid_q_len) / (*kpool)).max(1).min(max_pools);
+                    (dpos_ptr, np)
+                };
+
+                let (kc_ptr, pk_ptr) = if *has_cache {
+                    if *in_place_cache {
+                        (in_ptr(5)?, in_ptr(6)?)
+                    } else {
+                        let kc_in = in_ptr(5)?;
+                        let pk_in = in_ptr(6)?;
+                        let kc_out = ptr_of(&output_slices[1].1)?;
+                        let pk_out = ptr_of(&output_slices[2].1)?;
+                        if kc_out != kc_in {
+                            cuda.dtod_async(kc_out, kc_in, kv_cap * (*idx_dim) * 4)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        }
+                        if pk_out != pk_in {
+                            cuda.dtod_async(pk_out, pk_in, max_pools * (*idx_dim) * 4)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        }
+                        (kc_out, pk_out)
+                    }
+                } else {
+                    let (_, temp_kc) = bump_off(kv_cap * (*idx_dim) * 4);
+                    let (_, temp_pk) = bump_off(max_pools * (*idx_dim) * 4);
+                    cuda.driver_arc()
+                        .memset_d8_on_stream(temp_kc, 0, kv_cap * (*idx_dim) * 4, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.driver_arc()
+                        .memset_d8_on_stream(temp_pk, 0, max_pools * (*idx_dim) * 4, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    (temp_kc, temp_pk)
+                };
+
+                let (_, new_pool_scratch) = bump_off(seq_q * (*idx_dim) * 4);
+                let (_, new_pool_ids) = bump_off(seq_q * 4);
+                let (_, new_pool_pos4) = bump_off(4 * seq_q * 4);
+                let tile_q_max = seq_q.min(512).max(1);
+                let (_, scores_ws) = bump_off(tile_q_max * max_pools * 4);
+                let (_, topk_ids_ws) = bump_off(tile_q_max * max_pools * 4);
+
+                let kw_ptr = resolve_cuda_weight_ptr(state, k_norm_weight, weight_slot)?;
+                let kw_gt = GgmlType::from_dtype(weight_dtype(k_norm_weight)?).ok_or_else(|| {
+                    ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "CUDA QsaIndexMask unsupported k_norm encoding {}",
+                            k_norm_weight.encoding
+                        ),
+                    }
+                })?;
+                cuda.ops()
+                    .ggml_qsa_scatter_and_pool_norm(
+                        ik_f32,
+                        d_kv_pos_ptr,
+                        Some(kw_ptr),
+                        kw_gt.as_raw(),
+                        eps.to_f32(),
+                        *zero_centered_k_norm,
+                        kc_ptr,
+                        new_pool_scratch,
+                        new_pool_ids,
+                        new_pool_pos4,
+                        seq_q as i32,
+                        *idx_dim as i32,
+                        *kpool as i32,
+                        kv_cap as i32,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+
+                if *rope_dim >= 2 {
+                    let has_mrope = *mrope_sections != [0, 0, 0, 0];
+                    let mode = if has_mrope {
+                        if *rope_interleaved {
+                            GgmlRopeMode::IMRope as i32
+                        } else {
+                            GgmlRopeMode::MRope as i32
+                        }
+                    } else if *rope_interleaved {
+                        GgmlRopeMode::Normal as i32
+                    } else {
+                        GgmlRopeMode::Neox as i32
+                    };
+                    let s1 = *idx_dim as i32;
+                    let s2 = s1;
+                    let s3 = (seq_q as i32) * s2;
+                    let launch = GgmlRopeLaunch {
+                        src: new_pool_scratch,
+                        pos: new_pool_pos4,
+                        freq_factors: None,
+                        row_indices: None,
+                        dst: new_pool_scratch,
+                        src_type: GgmlType::F32.as_raw(),
+                        dst_type: GgmlType::F32.as_raw(),
+                        mode,
+                        ne00: *idx_dim as i32,
+                        ne01: 1,
+                        ne02: seq_q as i32,
+                        ne03: 1,
+                        s01: s1,
+                        s02: s2,
+                        s03: s3,
+                        s1,
+                        s2,
+                        s3,
+                        n_dims: *rope_dim as i32,
+                        n_ctx_orig: 4096,
+                        freq_base: rope_theta.to_f32(),
+                        freq_scale: 1.0,
+                        ext_factor: 0.0,
+                        attn_factor: 1.0,
+                        beta_fast: 32.0,
+                        beta_slow: 1.0,
+                        truncate: true,
+                        sections: *mrope_sections,
+                        set_rows_stride: 0,
+                        inplace: true,
+                    };
+                    cuda.ops()
+                        .ggml_rope(&launch, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
+
+                cuda.ops()
+                    .ggml_qsa_scatter_pooled(
+                        new_pool_scratch,
+                        new_pool_ids,
+                        pk_ptr,
+                        seq_q as i32,
+                        *idx_dim as i32,
+                        max_pools as i32,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+
+                let mask_out_ptr = ptr_of(&output_slices[0].1)?;
+                let mask_gt = GgmlType::from_dtype(out_desc.dtype).ok_or_else(|| {
+                    ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "CUDA QsaIndexMask unsupported mask output dtype {}",
+                            out_desc.dtype
+                        ),
+                    }
+                })?;
+                let iq_row_bytes = ((*n_idx_heads) * (*idx_dim) * 4) as u64;
+                let mask_row_bytes = (kv_cap * out_desc.dtype.byte_size()) as u64;
+                let mut q0 = 0usize;
+                while q0 < seq_q {
+                    let tile = (seq_q - q0).min(tile_q_max);
+                    let iq_t = iq_f32 + (q0 as u64) * iq_row_bytes;
+                    let dpos_t = d_kv_pos_ptr + (q0 as u64) * 4;
+                    let mask_t = mask_out_ptr + (q0 as u64) * mask_row_bytes;
+                    cuda.ops()
+                        .ggml_lightning_indexer(
+                            iq_t,
+                            pk_ptr,
+                            dpos_t,
+                            scores_ws,
+                            tile as i32,
+                            *n_idx_heads as i32,
+                            *idx_dim as i32,
+                            active_n_pools as i32,
+                            *kpool as i32,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .ggml_argsort_f32(
+                            scores_ws,
+                            topk_ids_ws,
+                            active_n_pools as i32,
+                            tile as i32,
+                            true,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    cuda.ops()
+                        .ggml_qsa_build_mask_from_topk(
+                            topk_ids_ws,
+                            scores_ws,
+                            dpos_t,
+                            mask_t,
+                            mask_gt.as_raw(),
+                            tile as i32,
+                            active_n_pools as i32,
+                            *top_k_blocks as i32,
+                            active_n_pools as i32,
+                            *kpool as i32,
+                            kv_cap as i32,
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    q0 += tile;
+                }
+                Ok(())
             }
             OpKind::Argmax => {
                 let x_desc = input_descs[0];
@@ -19666,6 +20307,1060 @@ fn modulate_f32_workspace_bytes(
 }
 
 #[cfg(feature = "cuda")]
+const fn is_supported_topk_moe_experts(n: usize) -> bool {
+    matches!(
+        n,
+        1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 288 | 384 | 512 | 576
+    )
+}
+
+#[cfg(feature = "cuda")]
+struct GgmlMoeMmqPlanDimsCuda {
+    ne_get_rows: usize,
+    ids_src1_len: usize,
+    ids_dst_len: usize,
+    ntj: usize,
+    tile_spec_bytes: usize,
+    dedup_bcast: bool,
+}
+
+#[cfg(feature = "cuda")]
+fn ggml_moe_mmq_plan_dims_cuda(
+    n_experts: usize,
+    n_tokens: usize,
+    top_k: usize,
+    nchannels_y: usize,
+    tile_width: usize,
+) -> Result<GgmlMoeMmqPlanDimsCuda, Error> {
+    if n_experts == 0
+        || n_tokens == 0
+        || top_k == 0
+        || top_k > n_experts
+        || nchannels_y == 0
+        || nchannels_y > top_k
+        || tile_width == 0
+        || !tile_width.is_multiple_of(8)
+        || tile_width > 128
+    {
+        return Err(Error::Config(format!(
+            "ggml_moe_mmq_plan_dims invalid args n_experts={n_experts}, n_tokens={n_tokens}, top_k={top_k}, nchannels_y={nchannels_y}, tile_width={tile_width}"
+        )));
+    }
+    let ne_get_rows = n_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| Error::Config("moe mmq ne_get_rows overflow".into()))?;
+    let ids_dst_len = ne_get_rows
+        .checked_add(tile_width - 1)
+        .ok_or_else(|| Error::Config("moe mmq ids_dst_len overflow".into()))?;
+    let ntj = ne_get_rows
+        .div_ceil(tile_width)
+        .checked_add(n_experts)
+        .ok_or_else(|| Error::Config("moe mmq ntj overflow".into()))?;
+    let tile_spec_bytes = ntj
+        .checked_mul(GGML_MMID_TILE_SPEC_BYTES)
+        .ok_or_else(|| Error::Config("moe mmq tile_spec_bytes overflow".into()))?;
+    Ok(GgmlMoeMmqPlanDimsCuda {
+        ne_get_rows,
+        ids_src1_len: ne_get_rows,
+        ids_dst_len,
+        ntj,
+        tile_spec_bytes,
+        dedup_bcast: nchannels_y == 1 && top_k > 1,
+    })
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn moe_packed_ggml_cuda_workspace_bytes(
+    cuda: &CudaEngineInner,
+    tokens: usize,
+    experts: usize,
+    top_k: usize,
+    in_features: usize,
+    hidden: usize,
+    act: FfnAct,
+    pe: &MoeExpertWeights,
+    has_shared: bool,
+    dtype: DType,
+) -> Result<u64, Error> {
+    let align = |n: usize, mul: usize| -> Result<u64, Error> {
+        (n as u64)
+            .checked_mul(mul as u64)
+            .and_then(|v| v.checked_next_multiple_of(256))
+            .ok_or_else(|| Error::Config("packed ggml moe workspace overflow".into()))
+    };
+    let x_f32 = align(tokens.saturating_mul(in_features), 4)?;
+    let rw_f32 = align(experts.saturating_mul(in_features), 4)?;
+    let logits = align(tokens.saturating_mul(experts), 4)?;
+    let topk_w = align(tokens.saturating_mul(top_k), 4)?;
+    let topk_ids = align(tokens.saturating_mul(experts), 4)?;
+    let acc_f32 = x_f32;
+    let mid_a = align(tokens.saturating_mul(top_k).saturating_mul(hidden), 4)?;
+    let needs_mid_b = matches!(act, FfnAct::SwiGlu | FfnAct::GeGlu);
+    let mid_b = if needs_mid_b { mid_a } else { 0 };
+    let exp_out = align(tokens.saturating_mul(top_k).saturating_mul(in_features), 4)?;
+    let base = x_f32
+        .saturating_add(rw_f32)
+        .saturating_add(logits)
+        .saturating_add(topk_w)
+        .saturating_add(topk_ids)
+        .saturating_add(acc_f32)
+        .saturating_add(mid_a)
+        .saturating_add(mid_b)
+        .saturating_add(exp_out);
+
+    let up_wt = ggml_weight_type(pe.up_proj.encoding)?;
+    let dn_wt = ggml_weight_type(pe.down_proj.encoding)?;
+    let ggml_scratch = if tokens <= GGML_MMVQ_MAX_BATCH_SIZE {
+        let q8_in = align(tokens.saturating_mul(GgmlType::q8_1_row_bytes(in_features)), 1)?;
+        let q8_mid = align(
+            tokens
+                .saturating_mul(top_k)
+                .saturating_mul(GgmlType::q8_1_row_bytes(hidden)),
+            1,
+        )?;
+        q8_in.saturating_add(q8_mid)
+    } else {
+        let query_stage =
+            |wt: GgmlType, ncols_x: usize, nrows_x: usize, nchannels_y: usize, fused: bool|
+             -> Result<u64, Error> {
+                let ncols_opt = (tokens * top_k).div_ceil(experts).max(1);
+                let ws0 = cuda.ops().ggml_mmq_workspace_bytes(
+                    wt.as_raw(),
+                    ncols_x as i32,
+                    nrows_x as i32,
+                    ncols_opt as i32,
+                    0,
+                    1,
+                    1,
+                    fused,
+                )?;
+                let tw = usize::try_from(ws0.j_best)
+                    .map_err(|_| Error::Config(format!("invalid j_best {}", ws0.j_best)))?;
+                let dims = ggml_moe_mmq_plan_dims_cuda(experts, tokens, top_k, nchannels_y, tw)?;
+                let fixup_bytes = if !fused {
+                    cuda.ops()
+                        .ggml_mmq_workspace_bytes(
+                            wt.as_raw(),
+                            ncols_x as i32,
+                            nrows_x as i32,
+                            ncols_opt as i32,
+                            dims.ntj as i32,
+                            1,
+                            1,
+                            false,
+                        )?
+                        .fixup_bytes
+                } else {
+                    0
+                };
+                let ids_src1 = align(dims.ids_src1_len, 4)?;
+                let ids_dst = align(dims.ids_dst_len, 4)?;
+                let tile_spec = align(dims.tile_spec_bytes, 1)?;
+                let vy = align(
+                    GgmlType::mmq_q8_1_bytes(ncols_x, dims.ne_get_rows, ws0.src1_pad_bytes),
+                    1,
+                )?;
+                let fixup = align(fixup_bytes, 1)?;
+                Ok(ids_src1
+                    .saturating_add(ids_dst)
+                    .saturating_add(tile_spec)
+                    .saturating_add(vy)
+                    .saturating_add(fixup))
+            };
+        let can_fuse = act == FfnAct::SwiGlu
+            && pe
+                .gate_proj
+                .as_ref()
+                .is_some_and(|g| g.encoding == pe.up_proj.encoding)
+            && up_wt.is_mmq_fusion_supported()
+            && hidden.is_multiple_of(128);
+        let up_s = query_stage(up_wt, in_features, hidden, 1, can_fuse)?;
+        let dn_s = query_stage(dn_wt, hidden, in_features, top_k, false)?;
+        let gate_s = if !can_fuse
+            && let Some(gw) = &pe.gate_proj
+        {
+            query_stage(ggml_weight_type(gw.encoding)?, in_features, hidden, 1, false)?
+        } else {
+            0
+        };
+        up_s.max(dn_s).max(gate_s)
+    };
+    let shared_extra = if has_shared {
+        let eb = dtype.byte_size();
+        align(tokens.saturating_mul(in_features), eb)?
+            .saturating_add(align(tokens.saturating_mul(hidden), eb)?.saturating_mul(2))
+    } else {
+        0
+    };
+    Ok(base
+        .saturating_add(ggml_scratch)
+        .saturating_add(shared_extra)
+        .max(256))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_cuda_moe_packed_ggml(
+    cuda: &CudaEngineInner,
+    arena: &DeviceBuf,
+    state: &CudaExecState,
+    node_name: &str,
+    in_dtype: DType,
+    out_dtype: DType,
+    tokens: usize,
+    experts: usize,
+    top_k: usize,
+    in_features: usize,
+    hidden: usize,
+    act: FfnAct,
+    router_score: RouterScore,
+    renormalize: bool,
+    router_weight: &WeightRef,
+    router_bias: Option<&WeightRef>,
+    pe: &MoeExpertWeights,
+    shared_weights: &[MoeExpertWeights],
+    weight_slot: Option<SlotRef>,
+    x_ptr: CuDevicePtr,
+    out_ptr: CuDevicePtr,
+    ws: &ArenaSlice,
+    ws_base: CuDevicePtr,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), ExecError> {
+    let x_code = dtype_to_cast_code(in_dtype)?;
+    let align_sz = |n: usize, mul: usize| (n * mul).next_multiple_of(256);
+    let x_f32_b = align_sz(tokens * in_features, 4);
+    let rw_f32_b = align_sz(experts * in_features, 4);
+    let logits_b = align_sz(tokens * experts, 4);
+    let topk_w_b = align_sz(tokens * top_k, 4);
+    let topk_ids_b = align_sz(tokens * experts, 4);
+    let acc_b = x_f32_b;
+    let mid_a_b = align_sz(tokens * top_k * hidden, 4);
+    let mid_b_b = if matches!(act, FfnAct::SwiGlu | FfnAct::GeGlu) {
+        mid_a_b
+    } else {
+        0
+    };
+    let exp_out_b = align_sz(tokens * top_k * in_features, 4);
+
+    let x_f32 = ws_base;
+    let rw_f32 = x_f32 + x_f32_b as u64;
+    let logits_off_rel = x_f32_b + rw_f32_b;
+    let logits_f32 = ws_base + logits_off_rel as u64;
+    let topk_w_off_rel = logits_off_rel + logits_b;
+    let topk_w_f32 = ws_base + topk_w_off_rel as u64;
+    let topk_ids_off_rel = topk_w_off_rel + topk_w_b;
+    let topk_ids_i32 = ws_base + topk_ids_off_rel as u64;
+    let acc_f32 = topk_ids_i32 + topk_ids_b as u64;
+    let mid_a_f32 = acc_f32 + acc_b as u64;
+    let mid_b_f32 = mid_a_f32 + mid_a_b as u64;
+    let exp_out_f32 = mid_b_f32 + mid_b_b as u64;
+    let scratch_base = exp_out_f32 + exp_out_b as u64;
+
+    // 1. Router GEMM in F32.
+    if in_dtype == DType::F32 {
+        cuda.dtod_async(x_f32, x_ptr, tokens * in_features * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        cuda.ops()
+            .cast_dtype(
+                x_ptr,
+                x_f32,
+                (tokens * in_features) as i64,
+                x_code,
+                0,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+    let rw_ptr = resolve_cuda_weight_ptr(state, router_weight, weight_slot)?;
+    let rw_dt = weight_dtype(router_weight)?;
+    if rw_dt == DType::F32 {
+        cuda.dtod_async(rw_f32, rw_ptr, experts * in_features * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        cuda.ops()
+            .cast_dtype(
+                rw_ptr,
+                rw_f32,
+                (experts * in_features) as i64,
+                dtype_to_cast_code(rw_dt)?,
+                0,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+    cuda.cublas()
+        .linear_f32(
+            x_f32,
+            rw_f32,
+            logits_f32,
+            tokens,
+            experts,
+            in_features,
+            cuda.cublas_workspace(),
+            stream,
+        )
+        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    if let Some(rb) = router_bias {
+        let rb_ptr = resolve_cuda_weight_ptr(state, rb, weight_slot)?;
+        let rb_dt = weight_dtype(rb)?;
+        let rb_f32 = if rb_dt == DType::F32 {
+            rb_ptr
+        } else {
+            cuda.ops()
+                .cast_dtype(
+                    rb_ptr,
+                    acc_f32,
+                    experts as i64,
+                    dtype_to_cast_code(rb_dt)?,
+                    0,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            acc_f32
+        };
+        add_bias_f32_any(cuda, logits_f32, rb_f32, tokens, experts, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+
+    // 2. Top-K routing (zero-sync GPU kernel for canonical expert counts).
+    if is_supported_topk_moe_experts(experts) {
+        let topk_launch = GgmlTopkMoeLaunch {
+            logits: logits_f32,
+            bias: None,
+            weights_out: topk_w_f32,
+            ids_out: topk_ids_i32,
+            n_rows: tokens as i32,
+            n_experts: experts as i32,
+            n_expert_used: top_k as i32,
+            use_sigmoid: router_score == RouterScore::Sigmoid,
+            use_sqrt_softplus: false,
+            with_norm: renormalize,
+            delayed_softmax: false,
+            n_groups: 0,
+            n_group_used: 0,
+            clamp_val: 0.0,
+            norm_bias: 0.0,
+            scale_val: 1.0,
+        };
+        cuda.ops()
+            .ggml_topk_moe(&topk_launch, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    } else {
+        let mut logits_host = vec![0u8; tokens * experts * 4];
+        arena
+            .download_at_sync(ws.offset as usize + logits_off_rel, &mut logits_host, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        let mut w_host = Vec::with_capacity(tokens * top_k * 4);
+        let mut id_host = vec![0u8; tokens * experts * 4];
+        let mut scores = vec![0.0_f32; experts];
+        for t in 0..tokens {
+            let row = &logits_host[t * experts * 4..(t + 1) * experts * 4];
+            let rl: Vec<f32> = row
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            match router_score {
+                RouterScore::Softmax => {
+                    let max_l = rl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0_f32;
+                    for (e, &l) in rl.iter().enumerate() {
+                        let v = (l - max_l).exp();
+                        scores[e] = v;
+                        sum += v;
+                    }
+                    let inv = if sum > 0.0 { 1.0_f32 / sum } else { 0.0 };
+                    for s in &mut scores {
+                        *s *= inv;
+                    }
+                }
+                RouterScore::Sigmoid => {
+                    for (e, &l) in rl.iter().enumerate() {
+                        scores[e] = 1.0_f32 / (1.0_f32 + (-l).exp());
+                    }
+                }
+            }
+            let mut order: Vec<usize> = (0..experts).collect();
+            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+            let mut chosen: Vec<(usize, f32)> =
+                order.into_iter().take(top_k).map(|e| (e, scores[e])).collect();
+            if renormalize {
+                let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
+                if sum > 0.0 {
+                    for (_, w) in &mut chosen {
+                        *w /= sum;
+                    }
+                }
+            }
+            for (k, &(e, w)) in chosen.iter().enumerate() {
+                w_host.extend_from_slice(&w.to_le_bytes());
+                let off = (t * experts + k) * 4;
+                id_host[off..off + 4].copy_from_slice(&(e as i32).to_le_bytes());
+            }
+        }
+        arena
+            .upload_at_sync(ws.offset as usize + topk_w_off_rel, &w_host, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        arena
+            .upload_at_sync(ws.offset as usize + topk_ids_off_rel, &id_host, stream)
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    }
+
+    let up_w = resolve_cuda_weight_ptr(state, &pe.up_proj, weight_slot)?;
+    let dn_w = resolve_cuda_weight_ptr(state, &pe.down_proj, weight_slot)?;
+    let up_wt = ggml_weight_type(pe.up_proj.encoding).map_err(|e| map_strassen_err(node_name, 0, e))?;
+    let dn_wt = ggml_weight_type(pe.down_proj.encoding).map_err(|e| map_strassen_err(node_name, 0, e))?;
+    let gate_info = match &pe.gate_proj {
+        Some(gw) => Some((
+            resolve_cuda_weight_ptr(state, gw, weight_slot)?,
+            ggml_weight_type(gw.encoding).map_err(|e| map_strassen_err(node_name, 0, e))?,
+        )),
+        None => None,
+    };
+    let mid_numel = tokens * top_k * hidden;
+
+    let apply_f32_act = |has_gate: bool| -> Result<(), ExecError> {
+        let need_cv = || {
+            cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                context: node_name.to_owned(),
+                detail: "CUDA packed GGML Moe unfused activation requires conv_vae ops".to_owned(),
+            })
+        };
+        match act {
+            FfnAct::SwiGlu => {
+                if !has_gate {
+                    return Err(ExecError::Backend {
+                        context: node_name.to_owned(),
+                        detail: "CUDA packed GGML Moe SwiGlu missing gate_proj".to_owned(),
+                    });
+                }
+                cuda.ops()
+                    .silu_f32(mid_b_f32, mid_b_f32, mid_numel as i64, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                need_cv()?
+                    .mul_elementwise(DType::F32, mid_b_f32, mid_a_f32, mid_a_f32, mid_numel, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))
+            }
+            FfnAct::GeGlu => {
+                if !has_gate {
+                    return Err(ExecError::Backend {
+                        context: node_name.to_owned(),
+                        detail: "CUDA packed GGML Moe GeGlu missing gate_proj".to_owned(),
+                    });
+                }
+                let cv = need_cv()?;
+                cv.unary(DType::F32, mid_b_f32, mid_b_f32, 1, 0.0, mid_numel, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cv.mul_elementwise(DType::F32, mid_b_f32, mid_a_f32, mid_a_f32, mid_numel, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))
+            }
+            FfnAct::Silu => cuda
+                .ops()
+                .silu_f32(mid_a_f32, mid_a_f32, mid_numel as i64, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e)),
+            FfnAct::Gelu => need_cv()?
+                .unary(DType::F32, mid_a_f32, mid_a_f32, 6, 0.0, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e)),
+            FfnAct::GeluErf => need_cv()?
+                .unary(DType::F32, mid_a_f32, mid_a_f32, 1, 0.0, mid_numel, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e)),
+            FfnAct::Relu2 => {
+                let cv = need_cv()?;
+                cv.unary(DType::F32, mid_a_f32, mid_a_f32, 0, 0.0, mid_numel, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cv.mul_elementwise(DType::F32, mid_a_f32, mid_a_f32, mid_a_f32, mid_numel, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))
+            }
+        }
+    };
+
+    // 3. Expert FFN projections via vendored GGML `mmvq` (decode/verify `tokens <= 8`) or `mmq` (prefill).
+    if tokens <= GGML_MMVQ_MAX_BATCH_SIZE {
+        let q8_in_b = align_sz(tokens * GgmlType::q8_1_row_bytes(in_features), 1);
+        let q8_in = scratch_base;
+        let q8_mid = q8_in + q8_in_b as u64;
+        let padded_in = GgmlType::padded_k(in_features);
+        cuda.ops()
+            .ggml_quantize_q8_1(
+                x_f32,
+                GgmlType::F32.as_raw(),
+                q8_in,
+                in_features as i64,
+                in_features as i64,
+                (tokens * in_features) as i64,
+                (tokens * in_features) as i64,
+                padded_in as i64,
+                tokens as i64,
+                1,
+                1,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+
+        let launch_mmvq = |w_ptr: CuDevicePtr,
+                           wt: GgmlType,
+                           gate_opt: Option<CuDevicePtr>,
+                           vy_q8: CuDevicePtr,
+                           dst_f32: CuDevicePtr,
+                           nrows_x: usize,
+                           ncols_x: usize,
+                           nchannels_y: usize|
+         -> Result<(), ExecError> {
+            let stride_row_x = ncols_x / wt.block_size();
+            let stride_channel_x = nrows_x * stride_row_x;
+            let q8_row_blocks = GgmlType::padded_k(ncols_x) / GGML_QK8_1;
+            let launch = GgmlMmvqLaunch {
+                vx: w_ptr,
+                vy_q8_1: vy_q8,
+                ids: Some(topk_ids_i32),
+                dst: dst_f32,
+                gate: gate_opt,
+                x_bias: None,
+                gate_bias: None,
+                weight_type: wt.as_raw(),
+                glu_op: GgmlGluOp::Swiglu as i32,
+                glu_limit: 0.0,
+                ncols_x: ncols_x as i32,
+                nrows_x: nrows_x as i32,
+                ncols_dst: tokens as i32,
+                stride_row_x: stride_row_x as i32,
+                stride_col_y: (nchannels_y * q8_row_blocks) as i32,
+                stride_col_dst: (top_k * nrows_x) as i32,
+                nchannels_x: experts as i32,
+                nchannels_y: nchannels_y as i32,
+                nchannels_dst: top_k as i32,
+                stride_channel_x: stride_channel_x as i32,
+                stride_channel_y: q8_row_blocks as i32,
+                stride_channel_dst: nrows_x as i32,
+                nsamples_x: 1,
+                nsamples_dst: 1,
+                stride_sample_x: 0,
+                stride_sample_y: 0,
+                stride_sample_dst: 0,
+                ids_stride: experts as i32,
+            };
+            cuda.ops()
+                .ggml_mmvq(&launch, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))
+        };
+
+        let fused_mmvq = tokens == 1
+            && act == FfnAct::SwiGlu
+            && gate_info.is_some_and(|(_, gwt)| gwt == up_wt);
+        if fused_mmvq {
+            let (gate_w, _) = gate_info.unwrap();
+            launch_mmvq(up_w, up_wt, Some(gate_w), q8_in, mid_a_f32, hidden, in_features, 1)?;
+        } else {
+            launch_mmvq(up_w, up_wt, None, q8_in, mid_a_f32, hidden, in_features, 1)?;
+            if let Some((gate_w, gate_wt)) = gate_info {
+                launch_mmvq(gate_w, gate_wt, None, q8_in, mid_b_f32, hidden, in_features, 1)?;
+            }
+            apply_f32_act(gate_info.is_some())?;
+        }
+
+        let padded_hid = GgmlType::padded_k(hidden);
+        cuda.ops()
+            .ggml_quantize_q8_1(
+                mid_a_f32,
+                GgmlType::F32.as_raw(),
+                q8_mid,
+                hidden as i64,
+                hidden as i64,
+                (tokens * top_k * hidden) as i64,
+                (tokens * top_k * hidden) as i64,
+                padded_hid as i64,
+                (tokens * top_k) as i64,
+                1,
+                1,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+        launch_mmvq(dn_w, dn_wt, None, q8_mid, exp_out_f32, in_features, hidden, top_k)?;
+    } else {
+        let launch_mmq = |w_ptr: CuDevicePtr,
+                          wt: GgmlType,
+                          gate_opt: Option<CuDevicePtr>,
+                          x_src: CuDevicePtr,
+                          dst_f32: CuDevicePtr,
+                          nrows_x: usize,
+                          ncols_x: usize,
+                          nchannels_y: usize|
+         -> Result<(), ExecError> {
+            let ncols_opt = (tokens * top_k).div_ceil(experts).max(1);
+            let ws0 = cuda
+                .ops()
+                .ggml_mmq_workspace_bytes(
+                    wt.as_raw(),
+                    ncols_x as i32,
+                    nrows_x as i32,
+                    ncols_opt as i32,
+                    0,
+                    1,
+                    1,
+                    gate_opt.is_some(),
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            let tw = usize::try_from(ws0.j_best).map_err(|_| ExecError::Backend {
+                context: node_name.to_owned(),
+                detail: format!("invalid mmq j_best {}", ws0.j_best),
+            })?;
+            let dims = ggml_moe_mmq_plan_dims_cuda(experts, tokens, top_k, nchannels_y, tw)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            let fixup_bytes = if gate_opt.is_none() {
+                cuda.ops()
+                    .ggml_mmq_workspace_bytes(
+                        wt.as_raw(),
+                        ncols_x as i32,
+                        nrows_x as i32,
+                        ncols_opt as i32,
+                        dims.ntj as i32,
+                        1,
+                        1,
+                        false,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?
+                    .fixup_bytes
+            } else {
+                0
+            };
+            let ids_src1 = scratch_base;
+            let ids_dst = ids_src1 + align_sz(dims.ids_src1_len, 4) as u64;
+            let tile_spec = ids_dst + align_sz(dims.ids_dst_len, 4) as u64;
+            let vy = tile_spec + align_sz(dims.tile_spec_bytes, 1) as u64;
+            let vy_b = align_sz(
+                GgmlType::mmq_q8_1_bytes(ncols_x, dims.ne_get_rows, ws0.src1_pad_bytes),
+                1,
+            );
+            let fixup_ptr = if fixup_bytes > 0 {
+                Some(vy + vy_b as u64)
+            } else {
+                None
+            };
+            cuda.ops()
+                .ggml_mmid_plan(
+                    topk_ids_i32,
+                    ids_src1,
+                    ids_dst,
+                    tile_spec,
+                    experts as i32,
+                    tokens as i32,
+                    top_k as i32,
+                    nchannels_y as i32,
+                    ws0.j_best,
+                    experts as i32,
+                    nchannels_y as i32,
+                    dims.dedup_bcast,
+                    Some(dst_f32),
+                    nrows_x as i32,
+                    nrows_x as i64,
+                    (top_k * nrows_x) as i64,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            let ne00 = ncols_x as i64;
+            let ne0_padded = GgmlType::padded_k(ncols_x) as i64;
+            let s12 = (nchannels_y * ncols_x) as i64;
+            let s13 = (tokens * nchannels_y * ncols_x) as i64;
+            cuda.ops()
+                .ggml_quantize_mmq_q8_1(
+                    x_src,
+                    GgmlType::F32.as_raw(),
+                    Some(ids_src1),
+                    vy,
+                    wt.as_raw(),
+                    ne00,
+                    ne00,
+                    s12,
+                    s13,
+                    ne0_padded,
+                    dims.ne_get_rows as i64,
+                    if dims.dedup_bcast { tokens as i64 } else { 1 },
+                    1,
+                    dims.dedup_bcast,
+                    if dims.dedup_bcast { top_k as i32 } else { 0 },
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            let stride_row_x = ncols_x / wt.block_size();
+            let stride_channel_x = nrows_x * stride_row_x;
+            let launch = GgmlMmqLaunch {
+                vx: w_ptr,
+                vy_mmq_q8_1: vy,
+                ids_dst: Some(ids_dst),
+                tile_spec: Some(tile_spec),
+                dst: dst_f32,
+                tmp_fixup: fixup_ptr,
+                tmp_fixup_bytes: fixup_bytes,
+                gate: gate_opt,
+                weight_type: wt.as_raw(),
+                glu_op: GgmlGluOp::Swiglu as i32,
+                glu_limit: 0.0,
+                ncols_x: ncols_x as i32,
+                nrows_x: nrows_x as i32,
+                ncols_dst: dims.ne_get_rows as i32,
+                stride_row_x: stride_row_x as i32,
+                ncols_y: dims.ne_get_rows as i32,
+                nrows_dst: nrows_x as i32,
+                nchannels_x: experts as i32,
+                nchannels_y: 1,
+                stride_channel_x: stride_channel_x as i32,
+                stride_channel_y: 0,
+                stride_channel_dst: 0,
+                nsamples_x: 1,
+                nsamples_y: 1,
+                stride_sample_x: 0,
+                stride_sample_y: 0,
+                stride_sample_dst: 0,
+                ntj: dims.ntj as i32,
+                j_best: ws0.j_best,
+            };
+            cuda.ops()
+                .ggml_mmq(&launch, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))
+        };
+
+        let fused_mmq = act == FfnAct::SwiGlu
+            && gate_info.is_some_and(|(_, gwt)| gwt == up_wt)
+            && up_wt.is_mmq_fusion_supported()
+            && hidden.is_multiple_of(128);
+        if fused_mmq {
+            let (gate_w, _) = gate_info.unwrap();
+            launch_mmq(up_w, up_wt, Some(gate_w), x_f32, mid_a_f32, hidden, in_features, 1)?;
+        } else {
+            launch_mmq(up_w, up_wt, None, x_f32, mid_a_f32, hidden, in_features, 1)?;
+            if let Some((gate_w, gate_wt)) = gate_info {
+                launch_mmq(gate_w, gate_wt, None, x_f32, mid_b_f32, hidden, in_features, 1)?;
+            }
+            apply_f32_act(gate_info.is_some())?;
+        }
+        launch_mmq(dn_w, dn_wt, None, mid_a_f32, exp_out_f32, in_features, hidden, top_k)?;
+    }
+
+    // 4. Weighted expert combine (`acc_f32[t, c] = sum_k exp_out_f32[t, k, c] * topk_w_f32[t, k]`).
+    cuda.ops()
+        .moe_weighted_sum_f32(
+            exp_out_f32,
+            topk_w_f32,
+            acc_f32,
+            tokens as i32,
+            top_k as i32,
+            in_features as i32,
+            false,
+            stream,
+        )
+        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+
+    // 5. Optional dense shared experts.
+    if !shared_weights.is_empty() {
+        let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+            context: node_name.to_owned(),
+            detail: "CUDA packed GGML Moe shared experts require conv_vae ops".to_owned(),
+        })?;
+        let eb = in_dtype.byte_size();
+        let sh_out = scratch_base;
+        let sh_mid_a = sh_out + align_sz(tokens * in_features, eb) as u64;
+        let sh_mid_b = sh_mid_a + align_sz(tokens * hidden, eb) as u64;
+        for sw in shared_weights {
+            launch_cuda_moe_expert_ffn_offset(
+                cuda,
+                cv,
+                state,
+                node_name,
+                in_dtype,
+                act,
+                sw,
+                0,
+                weight_slot,
+                x_ptr,
+                sh_out,
+                sh_mid_a,
+                sh_mid_b,
+                tokens,
+                in_features,
+                hidden,
+                stream,
+            )?;
+            if in_dtype == DType::F32 {
+                cuda.ops()
+                    .add_f32_inplace(acc_f32, sh_out, (tokens * in_features) as i64, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            } else {
+                cuda.ops()
+                    .cast_dtype(
+                        sh_out,
+                        exp_out_f32,
+                        (tokens * in_features) as i64,
+                        x_code,
+                        0,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cuda.ops()
+                    .add_f32_inplace(acc_f32, exp_out_f32, (tokens * in_features) as i64, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            }
+        }
+    }
+
+    if out_dtype == DType::F32 {
+        cuda.dtod_async(out_ptr, acc_f32, tokens * in_features * 4)
+            .map_err(|e| map_strassen_err(node_name, 0, e))
+    } else {
+        cuda.ops()
+            .cast_dtype(
+                acc_f32,
+                out_ptr,
+                (tokens * in_features) as i64,
+                0,
+                dtype_to_cast_code(out_dtype)?,
+                stream,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_cuda_kv_attention_masked_prefill(
+    cuda: &CudaEngineInner,
+    node_name: &str,
+    q_dtype: DType,
+    q_ptr: CuDevicePtr,
+    k_ptr: CuDevicePtr,
+    v_ptr: CuDevicePtr,
+    out_ptr: CuDevicePtr,
+    mb_ptr: CuDevicePtr,
+    mb_desc: &TensorDesc,
+    batch: usize,
+    heads: usize,
+    kv_heads: usize,
+    hd: usize,
+    phys_sq: usize,
+    phys_sk: usize,
+    valid_sq: usize,
+    valid_sk: usize,
+    scale: f32,
+    ws_view: &ArenaSliceMemView,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), ExecError> {
+    let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+        context: node_name.to_owned(),
+        detail: "CUDA masked KvAttention prefill requires conv_vae ops".to_owned(),
+    })?;
+    let eb = q_dtype.byte_size();
+    let bq = valid_sq.min(512).max(1);
+    let q_raw_b = (bq * hd * eb).next_multiple_of(256);
+    let k_raw_b = (valid_sk * hd * eb).next_multiple_of(256);
+    let v_raw_b = k_raw_b;
+    let q_f32_b = (bq * hd * 4).next_multiple_of(256);
+    let k_f32_b = (valid_sk * hd * 4).next_multiple_of(256);
+    let v_f32_b = k_f32_b;
+    let scores_b = (bq * valid_sk * 4).next_multiple_of(256);
+    let mask_f32_b = scores_b;
+    let mask_raw_b = scores_b;
+    let out_f32_b = q_f32_b;
+    let out_raw_b = q_raw_b;
+    let need = q_raw_b
+        + k_raw_b
+        + v_raw_b
+        + q_f32_b
+        + k_f32_b
+        + v_f32_b
+        + scores_b
+        + mask_f32_b
+        + mask_raw_b
+        + out_f32_b
+        + out_raw_b;
+    if ws_view.bytes < need {
+        return Err(ExecError::Backend {
+            context: node_name.to_owned(),
+            detail: format!(
+                "CUDA masked KvAttention workspace {} B < needed {need} B",
+                ws_view.bytes
+            ),
+        });
+    }
+    let q_raw = ws_view.ptr;
+    let k_raw = q_raw + q_raw_b as u64;
+    let v_raw = k_raw + k_raw_b as u64;
+    let q_f32 = v_raw + v_raw_b as u64;
+    let k_f32 = q_f32 + q_f32_b as u64;
+    let v_f32 = k_f32 + k_f32_b as u64;
+    let scores_f32 = v_f32 + v_f32_b as u64;
+    let mask_f32 = scores_f32 + scores_b as u64;
+    let mask_raw = mask_f32 + mask_f32_b as u64;
+    let out_f32 = mask_raw + mask_raw_b as u64;
+    let out_raw = out_f32 + out_f32_b as u64;
+
+    let cast_code = match q_dtype {
+        DType::F32 => None,
+        DType::Bf16 => Some(1i32),
+        DType::Fp16 => Some(2i32),
+        dt => {
+            return Err(ExecError::Backend {
+                context: node_name.to_owned(),
+                detail: format!("CUDA masked KvAttention unsupported dtype {dt}"),
+            });
+        }
+    };
+    let mb_eb = mb_desc.dtype.byte_size();
+    let mb_stride = mb_desc.shape[1];
+    let mb_pitch = mb_stride * mb_eb;
+    let mb_cast = match mb_desc.dtype {
+        DType::F32 => None,
+        DType::Bf16 => Some(1i32),
+        DType::Fp16 => Some(2i32),
+        dt => {
+            return Err(ExecError::Backend {
+                context: node_name.to_owned(),
+                detail: format!("CUDA masked KvAttention unsupported mask_bias dtype {dt}"),
+            });
+        }
+    };
+    let heads_per_kv = heads / kv_heads.max(1);
+    let q_pitch = heads * hd * eb;
+    let kv_pitch = kv_heads * hd * eb;
+    let head_width = hd * eb;
+
+    for bi in 0..batch {
+        let qb_base = q_ptr + (bi * phys_sq * q_pitch) as u64;
+        let kb_base = k_ptr + (bi * phys_sk * kv_pitch) as u64;
+        let vb_base = v_ptr + (bi * phys_sk * kv_pitch) as u64;
+        let ob_base = out_ptr + (bi * phys_sq * q_pitch) as u64;
+        for hi in 0..heads {
+            let kvh = hi / heads_per_kv.max(1);
+            let kv_dst_k = if cast_code.is_some() { k_raw } else { k_f32 };
+            let kv_dst_v = if cast_code.is_some() { v_raw } else { v_f32 };
+            cuda.memcpy_2d_dtod_async(
+                kv_dst_k,
+                head_width,
+                0,
+                kb_base,
+                kv_pitch,
+                kvh * head_width,
+                head_width,
+                valid_sk,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            cuda.memcpy_2d_dtod_async(
+                kv_dst_v,
+                head_width,
+                0,
+                vb_base,
+                kv_pitch,
+                kvh * head_width,
+                head_width,
+                valid_sk,
+            )
+            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            if let Some(code) = cast_code {
+                cuda.ops()
+                    .cast_dtype(k_raw, k_f32, (valid_sk * hd) as i64, code, 0, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cuda.ops()
+                    .cast_dtype(v_raw, v_f32, (valid_sk * hd) as i64, code, 0, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            }
+            for q0 in (0..valid_sq).step_by(bq) {
+                let tile_q = (valid_sq - q0).min(bq);
+                let qt_src = qb_base + (q0 * q_pitch) as u64;
+                let ot_dst = ob_base + (q0 * q_pitch) as u64;
+                let q_dst = if cast_code.is_some() { q_raw } else { q_f32 };
+                cuda.memcpy_2d_dtod_async(
+                    q_dst,
+                    head_width,
+                    0,
+                    qt_src,
+                    q_pitch,
+                    hi * head_width,
+                    head_width,
+                    tile_q,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                if let Some(code) = cast_code {
+                    cuda.ops()
+                        .cast_dtype(q_raw, q_f32, (tile_q * hd) as i64, code, 0, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+                cuda.cublas()
+                    .linear_f32(
+                        q_f32,
+                        k_f32,
+                        scores_f32,
+                        tile_q,
+                        valid_sk,
+                        hd,
+                        cuda.cublas_workspace(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cuda.ops()
+                    .scale_f32_inplace(scores_f32, scale, (tile_q * valid_sk) as i64, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+
+                // Copy `[tile_q, valid_sk]` slice of `mask_bias` on GPU and cast to F32 if needed.
+                let mb_tile_src = mb_ptr + (q0 * mb_pitch) as u64;
+                let mb_dst_raw = if mb_cast.is_some() { mask_raw } else { mask_f32 };
+                cuda.memcpy_2d_dtod_async(
+                    mb_dst_raw,
+                    valid_sk * mb_eb,
+                    0,
+                    mb_tile_src,
+                    mb_pitch,
+                    0,
+                    valid_sk * mb_eb,
+                    tile_q,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                if let Some(mc) = mb_cast {
+                    cuda.ops()
+                        .cast_dtype(mask_raw, mask_f32, (tile_q * valid_sk) as i64, mc, 0, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+                cuda.ops()
+                    .add_f32_inplace(scores_f32, mask_f32, (tile_q * valid_sk) as i64, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cv.scale_softmax_rows_f32(scores_f32, None, 1, 1, tile_q, valid_sk, stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                cuda.cublas()
+                    .matmul_nn_f32(
+                        scores_f32,
+                        v_f32,
+                        out_f32,
+                        tile_q,
+                        hd,
+                        valid_sk,
+                        cuda.cublas_workspace(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                let o_src = if let Some(code) = cast_code {
+                    cuda.ops()
+                        .cast_dtype(out_f32, out_raw, (tile_q * hd) as i64, 0, code, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    out_raw
+                } else {
+                    out_f32
+                };
+                cuda.memcpy_2d_dtod_async(
+                    ot_dst,
+                    q_pitch,
+                    hi * head_width,
+                    o_src,
+                    head_width,
+                    0,
+                    head_width,
+                    tile_q,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 fn moe_cuda_workspace_bytes(
     tokens: usize,
     experts: usize,
@@ -20079,8 +21774,55 @@ fn launch_cuda_moe_expert_ffn(
     hidden: usize,
     stream: crate::cuda_ffi::StreamHandle,
 ) -> Result<(), ExecError> {
-    let up_w = resolve_cuda_weight_ptr(state, &ew.up_proj, weight_slot)?;
-    let dn_w = resolve_cuda_weight_ptr(state, &ew.down_proj, weight_slot)?;
+    launch_cuda_moe_expert_ffn_offset(
+        cuda,
+        cv,
+        state,
+        node_name,
+        dtype,
+        act,
+        ew,
+        0,
+        weight_slot,
+        x_ptr,
+        out_ptr,
+        mid_a,
+        mid_b,
+        rows,
+        in_features,
+        hidden,
+        stream,
+    )
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_cuda_moe_expert_ffn_offset(
+    cuda: &CudaEngineInner,
+    cv: &crate::cuda_ffi::StrassenConvVaeOps,
+    state: &CudaExecState,
+    node_name: &str,
+    dtype: DType,
+    act: FfnAct,
+    ew: &MoeExpertWeights,
+    expert_offset: usize,
+    weight_slot: Option<SlotRef>,
+    x_ptr: CuDevicePtr,
+    out_ptr: CuDevicePtr,
+    mid_a: CuDevicePtr,
+    mid_b: CuDevicePtr,
+    rows: usize,
+    in_features: usize,
+    hidden: usize,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), ExecError> {
+    let eb = dtype.byte_size() as u64;
+    let up_stride = (hidden as u64) * (in_features as u64) * eb;
+    let dn_stride = (in_features as u64) * (hidden as u64) * eb;
+    let up_w =
+        resolve_cuda_weight_ptr(state, &ew.up_proj, weight_slot)? + (expert_offset as u64) * up_stride;
+    let dn_w = resolve_cuda_weight_ptr(state, &ew.down_proj, weight_slot)?
+        + (expert_offset as u64) * dn_stride;
     let mid_numel = rows * hidden;
     dispatch_cuda_linear(
         cuda,
@@ -20101,7 +21843,8 @@ fn launch_cuda_moe_expert_ffn(
                 context: node_name.to_owned(),
                 detail: "CUDA Moe SwiGlu expert missing gate_proj".to_owned(),
             })?;
-            let gate_w = resolve_cuda_weight_ptr(state, gw, weight_slot)?;
+            let gate_w =
+                resolve_cuda_weight_ptr(state, gw, weight_slot)? + (expert_offset as u64) * up_stride;
             dispatch_cuda_linear(
                 cuda,
                 dtype,
@@ -20157,7 +21900,8 @@ fn launch_cuda_moe_expert_ffn(
                 context: node_name.to_owned(),
                 detail: "CUDA Moe GeGlu expert missing gate_proj".to_owned(),
             })?;
-            let gate_w = resolve_cuda_weight_ptr(state, gw, weight_slot)?;
+            let gate_w =
+                resolve_cuda_weight_ptr(state, gw, weight_slot)? + (expert_offset as u64) * up_stride;
             dispatch_cuda_linear(
                 cuda,
                 dtype,
@@ -20286,9 +22030,13 @@ struct GgmlLinearWsLayout {
 fn ggml_weight_type(encoding: WeightEncoding) -> Result<GgmlType, Error> {
     match encoding {
         WeightEncoding::GgmlQ8_0 => Ok(GgmlType::Q8_0),
+        WeightEncoding::GgmlQ5_0 => Ok(GgmlType::Q5_0),
+        WeightEncoding::GgmlQ5_1 => Ok(GgmlType::Q5_1),
         WeightEncoding::GgmlQ4K => Ok(GgmlType::Q4K),
+        WeightEncoding::GgmlQ5K => Ok(GgmlType::Q5K),
+        WeightEncoding::GgmlQ6K => Ok(GgmlType::Q6K),
         other => Err(Error::Unsupported(format!(
-            "expected GGML Q8_0 or Q4_K weight encoding, got {other}"
+            "expected GGML Q8_0/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K weight encoding, got {other}"
         ))),
     }
 }
@@ -20665,11 +22413,32 @@ fn dispatch_cuda_ggml_linear(
     }
 }
 
-/// Exact row byte size for a GGML block-quantized encoding (`GgmlQ8_0` or `GgmlQ4K`).
+/// Exact row byte size for canonical GGML block-quantized encodings.
+pub(crate) fn ggml_cpu_row_bytes_pub(enc: WeightEncoding, cols: usize) -> Result<usize, ExecError> {
+    ggml_cpu_row_bytes(enc, cols)
+}
+
+/// Public crate wrapper around [`dequantize_ggml_row_f32`] for host-resident table lookups
+/// (e.g., Qwen4 PLE `per_layer_token_embd.weight` `Q5_0`) and `CpuRefBackend`.
+pub(crate) fn dequantize_ggml_row_f32_pub(
+    enc: WeightEncoding,
+    src: &[u8],
+    cols: usize,
+    out: &mut [f32],
+) -> Result<(), ExecError> {
+    dequantize_ggml_row_f32(enc, src, cols, out)
+}
+
+/// Exact row byte size for canonical GGML block-quantized encodings
+/// (`Q8_0`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`).
 fn ggml_cpu_row_bytes(enc: WeightEncoding, cols: usize) -> Result<usize, ExecError> {
     let (block, bytes_per_block) = match enc {
         WeightEncoding::GgmlQ8_0 => (32usize, 34usize),
+        WeightEncoding::GgmlQ5_0 => (32usize, 22usize),
+        WeightEncoding::GgmlQ5_1 => (32usize, 24usize),
         WeightEncoding::GgmlQ4K => (256usize, 144usize),
+        WeightEncoding::GgmlQ5K => (256usize, 176usize),
+        WeightEncoding::GgmlQ6K => (256usize, 210usize),
         other => {
             return Err(ExecError::Backend {
                 context: "ggml_cpu_row_bytes".to_owned(),
@@ -20691,7 +22460,7 @@ fn ggml_cpu_row_bytes(enc: WeightEncoding, cols: usize) -> Result<usize, ExecErr
         })
 }
 
-/// Exact `llama.cpp` `dequantize_row_q8_0` / `dequantize_row_q4_K` CPU reference mirror.
+/// Exact `llama.cpp` `dequantize_row_{q8_0,q5_0,q5_1,q4_K,q5_K,q6_K}` CPU reference mirror.
 fn dequantize_ggml_row_f32(
     enc: WeightEncoding,
     src: &[u8],
@@ -20716,6 +22485,37 @@ fn dequantize_ggml_row_f32(
                 let dst = &mut out[b * 32..b * 32 + 32];
                 for (j, &q) in blk[2..34].iter().enumerate() {
                     dst[j] = (q as i8) as f32 * d;
+                }
+            }
+            Ok(())
+        }
+        WeightEncoding::GgmlQ5_0 => {
+            for (b, blk) in src.chunks_exact(22).enumerate() {
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for (j, &q) in qs.iter().enumerate() {
+                    let lo = ((q & 15) as u32) | (((qh >> j) << 4) & 0x10);
+                    let hi = ((q >> 4) as u32) | ((qh >> (j + 12)) & 0x10);
+                    dst[j] = (lo as i32 - 16) as f32 * d;
+                    dst[j + 16] = (hi as i32 - 16) as f32 * d;
+                }
+            }
+            Ok(())
+        }
+        WeightEncoding::GgmlQ5_1 => {
+            for (b, blk) in src.chunks_exact(24).enumerate() {
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                let qs = &blk[8..24];
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for (j, &q) in qs.iter().enumerate() {
+                    let lo = ((q & 15) as u32) | (((qh >> j) << 4) & 0x10);
+                    let hi = ((q >> 4) as u32) | ((qh >> (j + 12)) & 0x10);
+                    dst[j] = (lo as f32) * d + m;
+                    dst[j + 16] = (hi as f32) * d + m;
                 }
             }
             Ok(())
@@ -20747,6 +22547,62 @@ fn dequantize_ggml_row_f32(
                     } else {
                         for l in 0..32 {
                             dst[l] = dl * ((q[l] >> 4) as f32) - ml;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        WeightEncoding::GgmlQ5K => {
+            for (b, blk) in src.chunks_exact(176).enumerate() {
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_bits_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let scales = &blk[4..16];
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                let base = b * 256;
+                for a in 0..8 {
+                    let (sc, m) = if a < 4 {
+                        ((scales[a] & 63) as f32, (scales[a + 4] & 63) as f32)
+                    } else {
+                        (
+                            ((scales[a + 4] & 15) | ((scales[a - 4] >> 6) << 4)) as f32,
+                            ((scales[a + 4] >> 4) | ((scales[a] >> 6) << 4)) as f32,
+                        )
+                    };
+                    let dl = d * sc;
+                    let ml = dmin * m;
+                    let q = &qs[32 * (a / 2)..32 * (a / 2) + 32];
+                    let dst = &mut out[base + a * 32..base + a * 32 + 32];
+                    for l in 0..32 {
+                        let low = if a % 2 == 0 { q[l] & 15 } else { q[l] >> 4 };
+                        let high = ((qh[l] >> a) & 1) << 4;
+                        dst[l] = dl * ((low + high) as f32) - ml;
+                    }
+                }
+            }
+            Ok(())
+        }
+        WeightEncoding::GgmlQ6K => {
+            for (b, blk) in src.chunks_exact(210).enumerate() {
+                let ql_all = &blk[0..128];
+                let qh_all = &blk[128..192];
+                let d = f16_bits_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                let base = b * 256;
+                for h in 0..2 {
+                    let ql = &ql_all[64 * h..];
+                    let qh = &qh_all[32 * h..];
+                    let sc = &blk[192 + 8 * h..];
+                    for l in 0..32 {
+                        for j in 0..4 {
+                            let low = if j < 2 {
+                                ql[l + 32 * j] & 15
+                            } else {
+                                ql[l + 32 * (j - 2)] >> 4
+                            };
+                            let q = (low | (((qh[l] >> (2 * j)) & 3) << 4)) as i32 - 32;
+                            out[base + 128 * h + 32 * j + l] =
+                                d * (sc[l / 16 + 2 * j] as i8 as f32) * (q as f32);
                         }
                     }
                 }
@@ -22835,6 +24691,7 @@ impl LiveExecBackend {
                 router_weight,
                 router_bias,
                 expert_weights,
+                packed_experts,
                 shared_weights,
                 ..
             } => {
@@ -22870,7 +24727,39 @@ impl LiveExecBackend {
                     )),
                     None => None,
                 };
+                let dot_row = |w_ref: &WeightRef,
+                               w_bytes: &[u8],
+                               row_idx: usize,
+                               cols: usize,
+                               x_vec: &[f32]|
+                 -> Result<f32, ExecError> {
+                    if w_ref.encoding.is_ggml() {
+                        let rb = ggml_cpu_row_bytes(w_ref.encoding, cols)?;
+                        let start = row_idx * rb;
+                        let mut row_f32 = vec![0.0_f32; cols];
+                        dequantize_ggml_row_f32(
+                            w_ref.encoding,
+                            &w_bytes[start..start + rb],
+                            cols,
+                            &mut row_f32,
+                        )?;
+                        let mut acc = 0.0_f32;
+                        for (k, &xv) in x_vec.iter().enumerate() {
+                            acc += xv * row_f32[k];
+                        }
+                        Ok(acc)
+                    } else {
+                        let w_dt = weight_dtype(w_ref)?;
+                        let w_row = row_idx * cols;
+                        let mut acc = 0.0_f32;
+                        for (k, &xv) in x_vec.iter().enumerate() {
+                            acc += xv * read_elem_f32(w_bytes, 0, w_row + k, w_dt)?;
+                        }
+                        Ok(acc)
+                    }
+                };
                 let run_ffn = |ew: &MoeExpertWeights,
+                               expert_offset: usize,
                                x_tok: &[f32]|
                  -> Result<Vec<f32>, ExecError> {
                     let up_b = resolve_cpu_weight_slice(
@@ -22879,54 +24768,44 @@ impl LiveExecBackend {
                         &ew.up_proj,
                         weight_slot,
                     )?;
-                    let up_dt = weight_dtype(&ew.up_proj)?;
                     let dn_b = resolve_cpu_weight_slice(
                         &self.cpu_pinned,
                         &self.cpu_staged,
                         &ew.down_proj,
                         weight_slot,
                     )?;
-                    let dn_dt = weight_dtype(&ew.down_proj)?;
                     let gate_pair = match &ew.gate_proj {
                         Some(gw) => Some((
+                            gw,
                             resolve_cpu_weight_slice(
                                 &self.cpu_pinned,
                                 &self.cpu_staged,
                                 gw,
                                 weight_slot,
                             )?,
-                            weight_dtype(gw)?,
                         )),
                         None => None,
                     };
                     let mut mid = vec![0.0_f32; *hidden];
+                    let up_row_base = expert_offset * (*hidden);
                     for h in 0..*hidden {
-                        let w_row = h * *in_features;
-                        let mut up_v = 0.0_f32;
-                        for (k, &xv) in x_tok.iter().enumerate() {
-                            up_v += xv * read_elem_f32(up_b, 0, w_row + k, up_dt)?;
-                        }
+                        let up_v =
+                            dot_row(&ew.up_proj, up_b, up_row_base + h, *in_features, x_tok)?;
                         mid[h] = match act {
                             FfnAct::SwiGlu => {
-                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                let (gw, gb) = gate_pair.ok_or_else(|| ExecError::Backend {
                                     context: node.name.clone(),
                                     detail: "SwiGlu expert missing gate_proj".to_owned(),
                                 })?;
-                                let mut gv = 0.0_f32;
-                                for (k, &xv) in x_tok.iter().enumerate() {
-                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
-                                }
+                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
                                 (gv / (1.0_f32 + (-gv).exp())) * up_v
                             }
                             FfnAct::GeGlu => {
-                                let (gb, gdt) = gate_pair.ok_or_else(|| ExecError::Backend {
+                                let (gw, gb) = gate_pair.ok_or_else(|| ExecError::Backend {
                                     context: node.name.clone(),
                                     detail: "GeGlu expert missing gate_proj".to_owned(),
                                 })?;
-                                let mut gv = 0.0_f32;
-                                for (k, &xv) in x_tok.iter().enumerate() {
-                                    gv += xv * read_elem_f32(gb, 0, w_row + k, gdt)?;
-                                }
+                                let gv = dot_row(gw, gb, up_row_base + h, *in_features, x_tok)?;
                                 gelu_erf(gv) * up_v
                             }
                             FfnAct::Silu => up_v / (1.0_f32 + (-up_v).exp()),
@@ -22945,13 +24824,9 @@ impl LiveExecBackend {
                         };
                     }
                     let mut out_tok = vec![0.0_f32; *in_features];
+                    let dn_row_base = expert_offset * (*in_features);
                     for (o, dst) in out_tok.iter_mut().enumerate() {
-                        let w_row = o * *hidden;
-                        let mut acc = 0.0_f32;
-                        for (h, &mv) in mid.iter().enumerate() {
-                            acc += mv * read_elem_f32(dn_b, 0, w_row + h, dn_dt)?;
-                        }
-                        *dst = acc;
+                        *dst = dot_row(&ew.down_proj, dn_b, dn_row_base + o, *hidden, &mid)?;
                     }
                     Ok(out_tok)
                 };
@@ -23013,13 +24888,16 @@ impl LiveExecBackend {
                     }
                     let acc_slice = &mut out_all[base..base + *in_features];
                     for &(e, w) in &chosen {
-                        let e_out = run_ffn(&expert_weights[e], &x_tok)?;
+                        let e_out = match packed_experts {
+                            Some(pe) => run_ffn(pe, e, &x_tok)?,
+                            None => run_ffn(&expert_weights[e], 0, &x_tok)?,
+                        };
                         for (dst, &v) in acc_slice.iter_mut().zip(e_out.iter()) {
                             *dst += w * v;
                         }
                     }
                     for sw in shared_weights {
-                        let s_out = run_ffn(sw, &x_tok)?;
+                        let s_out = run_ffn(sw, 0, &x_tok)?;
                         for (dst, &v) in acc_slice.iter_mut().zip(s_out.iter()) {
                             *dst += v;
                         }
@@ -24388,6 +26266,7 @@ impl LiveExecBackend {
                 let l_out = out_desc.shape[2];
                 let in_off = input_slices[0].1.offset as usize;
                 let out_off = output_slices[0].1.offset as usize;
+                let w_dt = weight_dtype(weight)?;
                 let w_bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, weight, weight_slot)?.to_vec();
                 let b_bytes = match bias {
                     Some(b) => Some(resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, b, weight_slot)?.to_vec()),
@@ -24431,7 +26310,7 @@ impl LiveExecBackend {
                                     for k in 0..*kernel {
                                         if let Some(ti) = pad_sample(base_t + (k * (*dilation)) as isize) {
                                             let xv = read_elem_f32(&self.cpu_arena, in_off, x_base + ti, DType::F32)?;
-                                            let wv = read_elem_f32(&w_bytes, 0, w_base + k, DType::F32)?;
+                                            let wv = read_elem_f32(&w_bytes, 0, w_base + k, w_dt)?;
                                             acc += f64::from(xv) * f64::from(wv);
                                         }
                                     }
@@ -24978,12 +26857,37 @@ impl LiveExecBackend {
                 sliding_window,
                 has_prefix,
                 has_new_kv,
+                has_kv_len,
+                has_scatter_pos,
+                has_mask_bias,
                 ..
             } => {
                 let q_desc = input_descs[0];
                 let out_desc = output_descs[0];
                 let batch = q_desc.shape[0];
                 let seq_q = q_desc.shape[1];
+                let base_ins = match (*has_prefix, *has_new_kv) {
+                    (false, true) => 4,
+                    (true, true) => 7,
+                    (true, false) => 5,
+                    (false, false) => {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "kv_attention requires prefix or new KV".to_owned(),
+                        });
+                    }
+                };
+                let mask_bias_cpu = if *has_mask_bias {
+                    let mb_idx =
+                        base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
+                    Some((
+                        input_slices[mb_idx].1.offset as usize,
+                        input_descs[mb_idx].shape[1],
+                        input_descs[mb_idx].dtype,
+                    ))
+                } else {
+                    None
+                };
                 let read_i64 = |idx: usize| -> Result<usize, ExecError> {
                     let off = input_slices[idx].1.offset as usize;
                     let raw: [u8; 8] = self
@@ -25143,7 +27047,20 @@ impl LiveExecBackend {
                                         read_elem_f32(&self.cpu_arena, k_off, k_base + d, k_dt)?;
                                     dot += qv * kv;
                                 }
-                                let s = dot * eff_scale;
+                                let mut s = dot * eff_scale;
+                                if let Some((mb_off, mb_stride, mb_dt)) = mask_bias_cpu {
+                                    let b_val = read_elem_f32(
+                                        &self.cpu_arena,
+                                        mb_off,
+                                        qi * mb_stride + ki,
+                                        mb_dt,
+                                    )?;
+                                    if !b_val.is_finite() {
+                                        *score_slot = f32::NEG_INFINITY;
+                                        continue;
+                                    }
+                                    s += b_val;
+                                }
                                 *score_slot = s;
                                 if s > max_score {
                                     max_score = s;
@@ -25325,6 +27242,309 @@ impl LiveExecBackend {
                     let decay = -a_log_v[h].clamp(-20.0, 20.0).exp();
                     let g = decay * stable_softplus_f32(alpha + dt_bias_v[h]);
                     write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, g)?;
+                }
+                Ok(())
+            }
+            OpKind::PleGateValue => {
+                let k_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [nt, hc, d] = [k_desc.shape[0], k_desc.shape[1], k_desc.shape[2]];
+                let k_off = input_slices[0].1.offset as usize;
+                let q_off = input_slices[1].1.offset as usize;
+                let v_off = input_slices[2].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let inv_sd = 1.0_f32 / (d as f32).sqrt();
+                for t in 0..nt {
+                    for h in 0..hc {
+                        let b = (t * hc + h) * d;
+                        let mut dot = 0.0_f32;
+                        for c in 0..d {
+                            let kv = read_elem_f32(&self.cpu_arena, k_off, b + c, k_desc.dtype)?;
+                            let qv = read_elem_f32(&self.cpu_arena, q_off, b + c, k_desc.dtype)?;
+                            dot = kv.mul_add(qv, dot);
+                        }
+                        let s = dot * inv_sd;
+                        let sgn = if s > 0.0 {
+                            1.0_f32
+                        } else if s < 0.0 {
+                            -1.0_f32
+                        } else {
+                            0.0_f32
+                        };
+                        let gate =
+                            1.0_f32 / (1.0_f32 + (-(sgn * s.abs().max(1e-6_f32).sqrt())).exp());
+                        for c in 0..d {
+                            let vv =
+                                read_elem_f32(&self.cpu_arena, v_off, t * d + c, k_desc.dtype)?;
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                b + c,
+                                out_desc.dtype,
+                                vv * gate,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::QsaIndexMask {
+                n_idx_heads,
+                idx_dim,
+                kpool,
+                top_k_blocks,
+                rope_dim,
+                rope_interleaved,
+                rope_theta,
+                mrope_sections,
+                eps,
+                zero_centered_k_norm,
+                k_norm_weight,
+                has_cache,
+                in_place_cache,
+                has_scatter_pos,
+            } => {
+                let iq_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let seq_q = if iq_desc.shape.len() == 4 {
+                    iq_desc.shape[1]
+                } else {
+                    iq_desc.shape[0]
+                };
+                let kv_cap = if *has_cache {
+                    input_descs[5].shape[0]
+                } else {
+                    seq_q
+                };
+                let max_pools = (kv_cap / (*kpool)).max(1);
+                let iq_off = input_slices[0].1.offset as usize;
+                let ik_off = input_slices[1].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+
+                let read_i64 = |idx: usize| -> Result<usize, ExecError> {
+                    let off = input_slices[idx].1.offset as usize;
+                    let raw: [u8; 8] = self
+                        .cpu_arena
+                        .get(off..off + 8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "qsa_index_mask i64 scalar out of bounds".to_owned(),
+                        })?;
+                    usize::try_from(i64::from_le_bytes(raw)).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "qsa_index_mask negative scalar".to_owned(),
+                    })
+                };
+
+                let positions: Vec<i32> = if *has_scatter_pos {
+                    let sp_off = input_slices[7].1.offset as usize;
+                    (0..seq_q)
+                        .map(|t| {
+                            let b = sp_off + t * 4;
+                            i32::from_le_bytes(self.cpu_arena[b..b + 4].try_into().unwrap())
+                        })
+                        .collect()
+                } else if *has_cache {
+                    let prefix_len = read_i64(3)?.min(kv_cap);
+                    let valid_q_len = read_i64(4)?.min(seq_q);
+                    (0..seq_q)
+                        .map(|t| {
+                            if t < valid_q_len {
+                                (prefix_len + t) as i32
+                            } else {
+                                -1
+                            }
+                        })
+                        .collect()
+                } else {
+                    let valid_q_len = read_i64(3)?.min(seq_q);
+                    (0..seq_q)
+                        .map(|t| if t < valid_q_len { t as i32 } else { -1 })
+                        .collect()
+                };
+
+                let mut iq_v = vec![0.0_f32; seq_q * (*n_idx_heads) * (*idx_dim)];
+                for (i, dst) in iq_v.iter_mut().enumerate() {
+                    *dst = read_elem_f32(&self.cpu_arena, iq_off, i, iq_desc.dtype)?;
+                }
+                let mut ik_v = vec![0.0_f32; seq_q * (*idx_dim)];
+                for (i, dst) in ik_v.iter_mut().enumerate() {
+                    *dst = read_elem_f32(&self.cpu_arena, ik_off, i, iq_desc.dtype)?;
+                }
+                let kw_bytes = resolve_cpu_weight_slice(
+                    &self.cpu_pinned,
+                    &self.cpu_staged,
+                    k_norm_weight,
+                    weight_slot,
+                )?
+                .to_vec();
+                let kw_dt = weight_dtype(k_norm_weight)?;
+                let mut kw_v = vec![0.0_f32; *idx_dim];
+                for (c, dst) in kw_v.iter_mut().enumerate() {
+                    let raw = read_elem_f32(&kw_bytes, 0, c, kw_dt)?;
+                    *dst = if *zero_centered_k_norm { raw + 1.0 } else { raw };
+                }
+
+                let mut kc = vec![0.0_f32; kv_cap * (*idx_dim)];
+                let mut pk = vec![0.0_f32; max_pools * (*idx_dim)];
+                if *has_cache {
+                    let kc_in_off = input_slices[5].1.offset as usize;
+                    let pk_in_off = input_slices[6].1.offset as usize;
+                    for (i, dst) in kc.iter_mut().enumerate() {
+                        *dst = read_elem_f32(&self.cpu_arena, kc_in_off, i, DType::F32)?;
+                    }
+                    for (i, dst) in pk.iter_mut().enumerate() {
+                        *dst = read_elem_f32(&self.cpu_arena, pk_in_off, i, DType::F32)?;
+                    }
+                }
+
+                // 1. Scatter raw unnormed/unrotated K into `kc`.
+                for (t, &pos) in positions.iter().enumerate() {
+                    if pos >= 0 && (pos as usize) < kv_cap {
+                        let p = pos as usize;
+                        kc[p * (*idx_dim)..(p + 1) * (*idx_dim)]
+                            .copy_from_slice(&ik_v[t * (*idx_dim)..(t + 1) * (*idx_dim)]);
+                    }
+                }
+
+                // 2. Complete pools where `(pos + 1) % kpool == 0`: mean -> k_norm -> RoPE(p*kpool).
+                let inv_kp = 1.0_f32 / (*kpool as f32);
+                let has_mrope = *mrope_sections != [0, 0, 0, 0];
+                let half = *rope_dim / 2;
+                let theta_f64 = f64::from(rope_theta.to_f32());
+                let mut pool_vec = vec![0.0_f32; *idx_dim];
+                for &pos in &positions {
+                    if pos >= 0
+                        && (pos as usize) < kv_cap
+                        && ((pos as usize) + 1).is_multiple_of(*kpool)
+                    {
+                        let p = (pos as usize) / (*kpool);
+                        if p >= max_pools {
+                            continue;
+                        }
+                        let start = p * (*kpool);
+                        let mut sum_sq = 0.0_f32;
+                        for c in 0..*idx_dim {
+                            let mut s = 0.0_f32;
+                            for j in 0..*kpool {
+                                s += kc[(start + j) * (*idx_dim) + c];
+                            }
+                            let mv = s * inv_kp;
+                            pool_vec[c] = mv;
+                            sum_sq = mv.mul_add(mv, sum_sq);
+                        }
+                        let inv_rms = 1.0_f32 / (sum_sq / (*idx_dim as f32) + eps.to_f32()).sqrt();
+                        for c in 0..*idx_dim {
+                            pool_vec[c] *= inv_rms * kw_v[c];
+                        }
+                        if *rope_dim >= 2 {
+                            for i in 0..half {
+                                let freq =
+                                    1.0 / theta_f64.powf((2 * i) as f64 / (*rope_dim as f64));
+                                let angle = (start as f64) * freq;
+                                let (cos_v, sin_v) = (angle.cos() as f32, angle.sin() as f32);
+                                let (idx0, idx1) = if *rope_interleaved && !has_mrope {
+                                    (2 * i, 2 * i + 1)
+                                } else {
+                                    (i, half + i)
+                                };
+                                let x0 = pool_vec[idx0];
+                                let x1 = pool_vec[idx1];
+                                pool_vec[idx0] = x0 * cos_v - x1 * sin_v;
+                                pool_vec[idx1] = x0 * sin_v + x1 * cos_v;
+                            }
+                        }
+                        pk[p * (*idx_dim)..(p + 1) * (*idx_dim)].copy_from_slice(&pool_vec);
+                    }
+                }
+
+                // Write updated caches back to arena.
+                if *has_cache {
+                    let (kc_dst_off, pk_dst_off) = if *in_place_cache {
+                        (
+                            input_slices[5].1.offset as usize,
+                            input_slices[6].1.offset as usize,
+                        )
+                    } else {
+                        (
+                            output_slices[1].1.offset as usize,
+                            output_slices[2].1.offset as usize,
+                        )
+                    };
+                    for (i, &v) in kc.iter().enumerate() {
+                        write_elem_f32(&mut self.cpu_arena, kc_dst_off, i, DType::F32, v)?;
+                    }
+                    for (i, &v) in pk.iter().enumerate() {
+                        write_elem_f32(&mut self.cpu_arena, pk_dst_off, i, DType::F32, v)?;
+                    }
+                }
+
+                // 3. Lightning indexer scores + descending top-k pool selection + tail mask.
+                let inv_sd = 1.0_f32 / (*idx_dim as f32).sqrt();
+                let mut scores_row = vec![f32::NEG_INFINITY; max_pools];
+                let mut order: Vec<usize> = (0..max_pools).collect();
+                let mut mask_row = vec![f32::NEG_INFINITY; kv_cap];
+                let n_take = (*top_k_blocks).min(max_pools);
+                for (t, &pos) in positions.iter().enumerate() {
+                    mask_row.fill(f32::NEG_INFINITY);
+                    if pos >= 0 {
+                        let vis = ((pos as usize) + 1) / (*kpool);
+                        scores_row.fill(f32::NEG_INFINITY);
+                        for p in 0..max_pools.min(vis) {
+                            let kp = &pk[p * (*idx_dim)..(p + 1) * (*idx_dim)];
+                            let mut acc = 0.0_f32;
+                            for h in 0..*n_idx_heads {
+                                let qb = (t * (*n_idx_heads) + h) * (*idx_dim);
+                                let qh = &iq_v[qb..qb + (*idx_dim)];
+                                let dot =
+                                    qh.iter().zip(kp).fold(0.0_f32, |s, (&a, &b)| a.mul_add(b, s));
+                                if dot > 0.0 {
+                                    acc = dot.mul_add(inv_sd, acc);
+                                }
+                            }
+                            scores_row[p] = acc;
+                        }
+                        for (i, slot) in order.iter_mut().enumerate() {
+                            *slot = i;
+                        }
+                        order.sort_by(|&a, &b| {
+                            let va = scores_row[a];
+                            let vb = scores_row[b];
+                            match (va.is_nan(), vb.is_nan()) {
+                                (true, true) => a.cmp(&b),
+                                (true, false) => std::cmp::Ordering::Greater,
+                                (false, true) => std::cmp::Ordering::Less,
+                                (false, false) => vb
+                                    .partial_cmp(&va)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                    .then_with(|| a.cmp(&b)),
+                            }
+                        });
+                        for &p in order.iter().take(n_take) {
+                            if scores_row[p] > f32::NEG_INFINITY {
+                                for j in 0..*kpool {
+                                    if let Some(slot) = mask_row.get_mut(p * (*kpool) + j) {
+                                        *slot = 0.0;
+                                    }
+                                }
+                            }
+                        }
+                        for k in 0..(((pos as usize) + 1) % (*kpool)) {
+                            if let Some(slot) = mask_row.get_mut((pos as usize) - k) {
+                                *slot = 0.0;
+                            }
+                        }
+                    }
+                    for (ki, &mv) in mask_row.iter().enumerate() {
+                        write_elem_f32(
+                            &mut self.cpu_arena,
+                            out_off,
+                            t * kv_cap + ki,
+                            out_desc.dtype,
+                            mv,
+                        )?;
+                    }
                 }
                 Ok(())
             }
@@ -28383,5 +30603,450 @@ mod cr444_runtime_safety_tests {
             .expect("unpublished copy HostRamTier -> CudaDevice must succeed");
         assert_eq!(be.readback_tensor(&dst_small_dev).unwrap(), row_bytes);
         eprintln!("[pass] HostRamTier <-> CudaDevice KV copy + transactional undo verified on live CUDA");
+    }
+}
+
+#[cfg(test)]
+mod qwen4_primitives_tests {
+    use super::*;
+    use crate::SmArch;
+    use crate::author::{CheckpointWeightStore, Net};
+    use crate::exec::graph::{Moe, MoeKeys, Router};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+
+    #[test]
+    fn ggml_q5_0_q5_1_q5_k_q6_k_cpu_dequant_matches_reference() {
+        // 1. Q5_0: 32 elems, 22 bytes: [d:f16 (2), qh:u32 (4), qs:[u8;16]].
+        let mut q5_0_blk = [0u8; 22];
+        let d50 = f16_bits_to_f32(f32_to_f16_bits(0.25));
+        q5_0_blk[0..2].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+        let qh: u32 = 0xA55A_3C0F;
+        q5_0_blk[2..6].copy_from_slice(&qh.to_le_bytes());
+        for j in 0..16 {
+            q5_0_blk[6 + j] = ((j as u8) & 0x0F) | (((15 - j as u8) & 0x0F) << 4);
+        }
+        let mut out50 = [0.0_f32; 32];
+        dequantize_ggml_row_f32(WeightEncoding::GgmlQ5_0, &q5_0_blk, 32, &mut out50).unwrap();
+        for j in 0..16 {
+            let xh0 = (((qh >> j) & 1) << 4) as i32;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as i32;
+            let exp0 = (((q5_0_blk[6 + j] & 0x0F) as i32 | xh0) - 16) as f32 * d50;
+            let exp1 = (((q5_0_blk[6 + j] >> 4) as i32 | xh1) - 16) as f32 * d50;
+            assert!((out50[j] - exp0).abs() < 1e-6);
+            assert!((out50[j + 16] - exp1).abs() < 1e-6);
+        }
+
+        // 2. Q5_1: 32 elems, 24 bytes: [d:f16 (2), m:f16 (2), qh:u32 (4), qs:[u8;16]].
+        let mut q5_1_blk = [0u8; 24];
+        let d51 = f16_bits_to_f32(f32_to_f16_bits(0.125));
+        let m51 = f16_bits_to_f32(f32_to_f16_bits(-0.5));
+        q5_1_blk[0..2].copy_from_slice(&f32_to_f16_bits(0.125).to_le_bytes());
+        q5_1_blk[2..4].copy_from_slice(&f32_to_f16_bits(-0.5).to_le_bytes());
+        q5_1_blk[4..8].copy_from_slice(&qh.to_le_bytes());
+        for j in 0..16 {
+            q5_1_blk[8 + j] = (((j * 3) as u8) & 0x0F) | ((((j * 5 + 1) as u8) & 0x0F) << 4);
+        }
+        let mut out51 = [0.0_f32; 32];
+        dequantize_ggml_row_f32(WeightEncoding::GgmlQ5_1, &q5_1_blk, 32, &mut out51).unwrap();
+        for j in 0..16 {
+            let xh0 = (((qh >> j) & 1) << 4) as i32;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as i32;
+            let exp0 = ((q5_1_blk[8 + j] & 0x0F) as i32 | xh0) as f32 * d51 + m51;
+            let exp1 = ((q5_1_blk[8 + j] >> 4) as i32 | xh1) as f32 * d51 + m51;
+            assert!((out51[j] - exp0).abs() < 1e-6);
+            assert!((out51[j + 16] - exp1).abs() < 1e-6);
+        }
+
+        // 3. Q5_K: 256 elems, 176 bytes — constant sub-block scales (sc=2, mn=1), all quants=3 + high-bit=1 -> 19*2*d - 1*dmin.
+        let mut q5k_blk = [0u8; 176];
+        let d5k = f16_bits_to_f32(f32_to_f16_bits(0.5));
+        let dmin5k = f16_bits_to_f32(f32_to_f16_bits(0.25));
+        q5k_blk[0..2].copy_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        q5k_blk[2..4].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+        for i in 0..4 {
+            q5k_blk[4 + i] = 2; // sc[0..4] = 2
+            q5k_blk[8 + i] = 1; // mn[0..4] = 1
+            q5k_blk[12 + i] = 2 | (1 << 4); // sc[4..8] = 2, mn[4..8] = 1
+        }
+        q5k_blk[16..48].fill(0xFF); // all high bits set (+16)
+        q5k_blk[48..176].fill(0x33); // low nibble = 3, high nibble = 3
+        let mut out5k = [0.0_f32; 256];
+        dequantize_ggml_row_f32(WeightEncoding::GgmlQ5K, &q5k_blk, 256, &mut out5k).unwrap();
+        let exp5k = (d5k * 2.0) * 19.0 - (dmin5k * 1.0);
+        for &v in &out5k {
+            assert!((v - exp5k).abs() < 1e-5, "Q5_K got {v}, expected {exp5k}");
+        }
+
+        // 4. Q6_K: 256 elems, 210 bytes — constant ql=0x22, qh=0x55 (2-bit=1 -> +16 => q=18 -> 18-32=-14), scales=3, d=0.5.
+        let mut q6k_blk = [0u8; 210];
+        q6k_blk[0..128].fill(0x22);
+        q6k_blk[128..192].fill(0x55);
+        q6k_blk[192..208].fill(3u8);
+        let d6k = f16_bits_to_f32(f32_to_f16_bits(0.5));
+        q6k_blk[208..210].copy_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        let mut out6k = [0.0_f32; 256];
+        dequantize_ggml_row_f32(WeightEncoding::GgmlQ6K, &q6k_blk, 256, &mut out6k).unwrap();
+        let exp6k = d6k * 3.0 * (18.0 - 32.0);
+        for &v in &out6k {
+            assert!((v - exp6k).abs() < 1e-5, "Q6_K got {v}, expected {exp6k}");
+        }
+        assert_eq!(ggml_cpu_row_bytes_pub(WeightEncoding::GgmlQ5_0, 128).unwrap(), 88);
+        assert_eq!(ggml_cpu_row_bytes_pub(WeightEncoding::GgmlQ5_1, 128).unwrap(), 96);
+        assert_eq!(ggml_cpu_row_bytes_pub(WeightEncoding::GgmlQ5K, 256).unwrap(), 176);
+        assert_eq!(ggml_cpu_row_bytes_pub(WeightEncoding::GgmlQ6K, 256).unwrap(), 210);
+    }
+
+    #[test]
+    fn packed_ggml_moe_q4k_q6k_cpu_matches_reference() {
+        // Exercises the exact shipped Qwen4 quant mix: F32 router + packed-3D Q4_K gate/up + Q6_K down.
+        let (tokens, experts, top_k, d, hid) = (2usize, 4usize, 2usize, 256usize, 256usize);
+        let make_q4k_row = |seed: u8| -> (Vec<u8>, Vec<f32>) {
+            let mut blk = vec![0u8; 144];
+            blk[0..2].copy_from_slice(&f32_to_f16_bits(0.02).to_le_bytes());
+            blk[2..4].copy_from_slice(&f32_to_f16_bits(0.01).to_le_bytes());
+            for i in 0..12 {
+                blk[4 + i] = ((i as u8).wrapping_mul(5).wrapping_add(seed)) & 0x3F;
+            }
+            for i in 0..128 {
+                let lo = ((i as u8).wrapping_add(seed)) & 0x0F;
+                let hi = ((i as u8).wrapping_mul(3).wrapping_add(seed + 2)) & 0x0F;
+                blk[16 + i] = lo | (hi << 4);
+            }
+            let mut f = vec![0.0_f32; 256];
+            dequantize_ggml_row_f32(WeightEncoding::GgmlQ4K, &blk, 256, &mut f).unwrap();
+            (blk, f)
+        };
+        let make_q6k_row = |seed: u8| -> (Vec<u8>, Vec<f32>) {
+            let mut blk = vec![0u8; 210];
+            for i in 0..128 {
+                blk[i] = ((i as u8).wrapping_mul(7).wrapping_add(seed)) & 0xFF;
+            }
+            for i in 0..64 {
+                blk[128 + i] = ((i as u8).wrapping_mul(11).wrapping_add(seed)) & 0xFF;
+            }
+            for i in 0..16 {
+                blk[192 + i] = ((((i as u8).wrapping_add(seed)) % 7) as i8 - 3) as u8;
+            }
+            blk[208..210].copy_from_slice(&f32_to_f16_bits(0.015).to_le_bytes());
+            let mut f = vec![0.0_f32; 256];
+            dequantize_ggml_row_f32(WeightEncoding::GgmlQ6K, &blk, 256, &mut f).unwrap();
+            (blk, f)
+        };
+
+        let router_w: Vec<f32> = (0..experts * d)
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.03)
+            .collect();
+        let (mut gate_bytes, mut up_bytes, mut dn_bytes) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut gate_f, mut up_f, mut dn_f) = (Vec::new(), Vec::new(), Vec::new());
+        for e in 0..experts {
+            for r in 0..hid {
+                let (gb, gf) = make_q4k_row(((e * 31 + r) % 251) as u8);
+                let (ub, uf) = make_q4k_row(((e * 53 + r + 7) % 251) as u8);
+                gate_bytes.extend_from_slice(&gb);
+                up_bytes.extend_from_slice(&ub);
+                gate_f.extend_from_slice(&gf);
+                up_f.extend_from_slice(&uf);
+            }
+            for r in 0..d {
+                let (db, df) = make_q6k_row(((e * 71 + r + 13) % 251) as u8);
+                dn_bytes.extend_from_slice(&db);
+                dn_f.extend_from_slice(&df);
+            }
+        }
+
+        let store = Arc::new(CheckpointWeightStore::new());
+        store
+            .insert_f32("model", "ffn_gate_inp.weight", [experts, d], &router_w)
+            .unwrap();
+        store
+            .insert_bytes(
+                "model",
+                "ffn_gate_exps.weight",
+                vec![experts, hid, d],
+                WeightEncoding::GgmlQ4K,
+                gate_bytes,
+            )
+            .unwrap();
+        store
+            .insert_bytes(
+                "model",
+                "ffn_up_exps.weight",
+                vec![experts, hid, d],
+                WeightEncoding::GgmlQ4K,
+                up_bytes,
+            )
+            .unwrap();
+        store
+            .insert_bytes(
+                "model",
+                "ffn_down_exps.weight",
+                vec![experts, d, hid],
+                WeightEncoding::GgmlQ6K,
+                dn_bytes,
+            )
+            .unwrap();
+
+        let x_desc = TensorDesc::contiguous(vec![1, tokens, d], DType::F32);
+        let g = Net::record(&[("x", x_desc)], store.as_ref(), |net, xs| {
+            net.moe(
+                "",
+                xs[0],
+                &Moe {
+                    experts,
+                    top_k,
+                    shared: 0,
+                    hidden: hid,
+                    act: FfnAct::SwiGlu,
+                    router: Router {
+                        dtype: DType::F32,
+                        score: RouterScore::Softmax,
+                        renorm: true,
+                        combine: DType::F32,
+                    },
+                    keys: MoeKeys {
+                        router: "ffn_gate_inp".to_owned(),
+                        expert_prefix: "experts".to_owned(),
+                        shared_prefix: None,
+                        gate_proj: "ffn_gate_exps".to_owned(),
+                        up_proj: "ffn_up_exps".to_owned(),
+                        down_proj: "ffn_down_exps".to_owned(),
+                        packed_experts: true,
+                    },
+                },
+            )
+        })
+        .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 128 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        assert_eq!(plan.arena.kernel_choices[0].kernel_id, "cpu_ref_ggml_q4k_moe");
+
+        let x_vals: Vec<f32> = (0..tokens * d)
+            .map(|i| (((i * 23 + 5) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be.bind_weight_source(store);
+        let out = execute_plan(&g, &plan, &mut be, &BTreeMap::from([(g.inputs[0], x_bytes)])).unwrap();
+        let got: Vec<f32> = out.outputs[&g.outputs[0]]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        // Explicit independent F32 reference for router softmax top-k renorm + SwiGLU experts.
+        let mut ref_out = vec![0.0_f32; tokens * d];
+        for t in 0..tokens {
+            let xt = &x_vals[t * d..(t + 1) * d];
+            let mut logits = vec![0.0_f32; experts];
+            for e in 0..experts {
+                logits[e] = router_w[e * d..(e + 1) * d]
+                    .iter()
+                    .zip(xt)
+                    .map(|(w, x)| w * x)
+                    .sum();
+            }
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs: Vec<f32> = logits.iter().map(|l| (l - max_l).exp()).collect();
+            let psum: f32 = probs.iter().sum();
+            for p in &mut probs {
+                *p /= psum;
+            }
+            let mut ord: Vec<usize> = (0..experts).collect();
+            ord.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then_with(|| a.cmp(&b)));
+            let chosen: Vec<(usize, f32)> = ord.into_iter().take(top_k).map(|e| (e, probs[e])).collect();
+            let csum: f32 = chosen.iter().map(|(_, w)| *w).sum();
+            for (e, w_raw) in chosen {
+                let w = w_raw / csum;
+                let mut h_act = vec![0.0_f32; hid];
+                for r in 0..hid {
+                    let g_row = &gate_f[(e * hid + r) * d..(e * hid + r + 1) * d];
+                    let u_row = &up_f[(e * hid + r) * d..(e * hid + r + 1) * d];
+                    let gv: f32 = g_row.iter().zip(xt).map(|(a, b)| a * b).sum();
+                    let uv: f32 = u_row.iter().zip(xt).map(|(a, b)| a * b).sum();
+                    let silu_g = gv / (1.0 + (-gv).exp());
+                    h_act[r] = silu_g * uv;
+                }
+                for r in 0..d {
+                    let d_row = &dn_f[(e * d + r) * hid..(e * d + r + 1) * hid];
+                    let dv: f32 = d_row.iter().zip(&h_act).map(|(a, b)| a * b).sum();
+                    ref_out[t * d + r] += w * dv;
+                }
+            }
+        }
+        let max_err = got
+            .iter()
+            .zip(&ref_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "packed Q4_K/Q6_K MoE CPU parity failed: max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn ple_gate_value_and_qsa_index_mask_cpu_match_reference() {
+        let store = Arc::new(CheckpointWeightStore::new());
+        // 1. PleGateValue: [T=2, hc=2, d=4] key/query, [T=2, d=4] value.
+        let (nt, hc, d) = (2usize, 2usize, 4usize);
+        let k_vals: Vec<f32> = (0..nt * hc * d).map(|i| (i as f32 - 7.5) * 0.25).collect();
+        let q_vals: Vec<f32> = (0..nt * hc * d).map(|i| ((i * 3) as f32 - 12.0) * 0.15).collect();
+        let v_vals: Vec<f32> = (0..nt * d).map(|i| (i as f32 + 1.0) * 0.5).collect();
+        let g_ple = Net::record(
+            &[
+                ("k", TensorDesc::contiguous(vec![nt, hc, d], DType::F32)),
+                ("q", TensorDesc::contiguous(vec![nt, hc, d], DType::F32)),
+                ("v", TensorDesc::contiguous(vec![nt, d], DType::F32)),
+            ],
+            store.as_ref(),
+            |net, xs| net.ple_gate_value(xs[0], xs[1], xs[2]),
+        )
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 32 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan_ple = compile_plan_ladder(&g_ple, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be.bind_weight_source(store.clone() as Arc<dyn WeightByteSource>);
+        let out_ple = execute_plan(
+            &g_ple,
+            &plan_ple,
+            &mut be,
+            &BTreeMap::from([
+                (g_ple.inputs[0], to_bytes(&k_vals)),
+                (g_ple.inputs[1], to_bytes(&q_vals)),
+                (g_ple.inputs[2], to_bytes(&v_vals)),
+            ]),
+        )
+        .unwrap();
+        let got_ple: Vec<f32> = out_ple.outputs[&g_ple.outputs[0]]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        for t in 0..nt {
+            for h in 0..hc {
+                let b = (t * hc + h) * d;
+                let dot: f32 = (0..d).map(|c| k_vals[b + c] * q_vals[b + c]).sum();
+                let s = dot / (d as f32).sqrt();
+                let gate = 1.0 / (1.0 + (-(s.signum() * s.abs().max(1e-6).sqrt())).exp());
+                for c in 0..d {
+                    let exp = v_vals[t * d + c] * gate;
+                    assert!((got_ple[b + c] - exp).abs() < 1e-6);
+                }
+            }
+        }
+
+        // 2. QsaIndexMask: kpool=2, top_k_blocks=1, kv_cap=8, seq_q=5 -> pools 0 (0..2) and 1 (2..4) complete,
+        //    tail at pos=4 is token 4. Construct pool 1 to score strictly higher than pool 0 for token 4!
+        let (seq_q, kv_cap, n_ih, idx_dim, kpool, top_k_blocks) = (5usize, 8usize, 1usize, 4usize, 2usize, 1usize);
+        let max_pools = kv_cap / kpool;
+        store
+            .insert_f32("model", "indexer.k_norm.weight", [idx_dim], &[1.0; 4])
+            .unwrap();
+        let g_qsa = Net::record(
+            &[
+                ("iq", TensorDesc::contiguous(vec![1, seq_q, n_ih, idx_dim], DType::F32)),
+                ("ik", TensorDesc::contiguous(vec![seq_q, idx_dim], DType::F32)),
+                ("pos", TensorDesc::contiguous(vec![seq_q], DType::I32)),
+                ("pref", TensorDesc::contiguous(vec![1], DType::I64)),
+                ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
+                ("kc", TensorDesc::contiguous(vec![kv_cap, idx_dim], DType::F32)),
+                ("pk", TensorDesc::contiguous(vec![max_pools, idx_dim], DType::F32)),
+            ],
+            store.as_ref(),
+            |net, xs| {
+                let (mask, _) = net.qsa_index_mask(
+                    "qsa",
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    Some(xs[3]),
+                    xs[4],
+                    Some(xs[5]),
+                    Some(xs[6]),
+                    None,
+                    "indexer.k_norm.weight",
+                    n_ih,
+                    idx_dim,
+                    kpool,
+                    top_k_blocks,
+                    0, // disable RoPE to make pool dot scores analytically obvious
+                    false,
+                    10_000.0,
+                    [0, 0, 0, 0],
+                    1e-6,
+                    false,
+                    false,
+                    DType::F32,
+                )?;
+                Ok(mask)
+            },
+        )
+        .unwrap();
+        let plan_qsa = compile_plan_ladder(&g_qsa, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .plans
+            .remove(0);
+        // Pool 0 keys point along [-1, 0, 0, 0]; pool 1 keys point along [+1, 0, 0, 0]; queries point [+1, 0, 0, 0].
+        let mut iq_v = vec![0.0_f32; seq_q * n_ih * idx_dim];
+        for t in 0..seq_q {
+            iq_v[t * idx_dim] = 1.0;
+        }
+        let mut ik_v = vec![0.0_f32; seq_q * idx_dim];
+        ik_v[0] = -1.0;
+        ik_v[idx_dim] = -1.0;
+        ik_v[2 * idx_dim] = 1.0;
+        ik_v[3 * idx_dim] = 1.0;
+        ik_v[4 * idx_dim] = 0.5;
+        let pos_bytes: Vec<u8> = (0..seq_q as i32).flat_map(|p| p.to_le_bytes()).collect();
+        let out_qsa = execute_plan(
+            &g_qsa,
+            &plan_qsa,
+            &mut be,
+            &BTreeMap::from([
+                (g_qsa.inputs[0], to_bytes(&iq_v)),
+                (g_qsa.inputs[1], to_bytes(&ik_v)),
+                (g_qsa.inputs[2], pos_bytes),
+                (g_qsa.inputs[3], 0i64.to_le_bytes().to_vec()),
+                (g_qsa.inputs[4], (seq_q as i64).to_le_bytes().to_vec()),
+                (g_qsa.inputs[5], vec![0u8; kv_cap * idx_dim * 4]),
+                (g_qsa.inputs[6], vec![0u8; max_pools * idx_dim * 4]),
+            ]),
+        )
+        .unwrap();
+        let mask: Vec<f32> = out_qsa.outputs[&g_qsa.outputs[0]]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // Token 4 (pos=4): top_k_blocks=1 selects ONLY pool 1 (cells 2, 3) + tail cell 4!
+        // Pool 0 (cells 0, 1) must be -inf, future cells 5..8 must be -inf!
+        let row4 = &mask[4 * kv_cap..5 * kv_cap];
+        assert!(row4[0].is_infinite() && row4[0].is_sign_negative());
+        assert!(row4[1].is_infinite() && row4[1].is_sign_negative());
+        assert_eq!(row4[2], 0.0);
+        assert_eq!(row4[3], 0.0);
+        assert_eq!(row4[4], 0.0);
+        assert!(row4[5].is_infinite() && row4[5].is_sign_negative());
+        // Token 0 (pos=0): vis=0 pools, tail cell 0 only!
+        let row0 = &mask[0..kv_cap];
+        assert_eq!(row0[0], 0.0);
+        assert!(row0[1].is_infinite() && row0[1].is_sign_negative());
     }
 }

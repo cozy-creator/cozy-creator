@@ -2378,7 +2378,12 @@ fn verify_decode_fusions(
         };
         if !matches!(
             k_lin,
-            "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+            "cuda_backend::ggml_q8_0_linear"
+                | "cuda_backend::ggml_q5_0_linear"
+                | "cuda_backend::ggml_q5_1_linear"
+                | "cuda_backend::ggml_q4k_linear"
+                | "cuda_backend::ggml_q5k_linear"
+                | "cuda_backend::ggml_q6k_linear"
         ) {
             return Err(err(&sub, format!("anchor kernel {k_lin} is not GGML")));
         }
@@ -2524,7 +2529,12 @@ fn verify_decode_fusions(
         };
         if !matches!(
             k_g,
-            "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+            "cuda_backend::ggml_q8_0_linear"
+                | "cuda_backend::ggml_q5_0_linear"
+                | "cuda_backend::ggml_q5_1_linear"
+                | "cuda_backend::ggml_q4k_linear"
+                | "cuda_backend::ggml_q5k_linear"
+                | "cuda_backend::ggml_q6k_linear"
         ) || k_g != k_u
             || *kg != sw.k
             || *ku != sw.k
@@ -2631,7 +2641,12 @@ fn verify_decode_fusions(
             let (n_dn, k_dn, _, _, _, _) = compute_at(op_dn, &sub)?;
             if !matches!(
                 k_dn,
-                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+                "cuda_backend::ggml_q8_0_linear"
+                | "cuda_backend::ggml_q5_0_linear"
+                | "cuda_backend::ggml_q5_1_linear"
+                | "cuda_backend::ggml_q4k_linear"
+                | "cuda_backend::ggml_q5k_linear"
+                | "cuda_backend::ggml_q6k_linear"
             ) || !matches!(&n_dn.op, OpKind::Linear { in_features, .. } if *in_features == sw.n)
             {
                 return Err(err(
@@ -2714,7 +2729,11 @@ fn verify_decode_fusions(
                 "cublaslt_matmul_bf16"
                     | "cublaslt_matmul_f16"
                     | "cuda_backend::ggml_q8_0_linear"
+                    | "cuda_backend::ggml_q5_0_linear"
+                    | "cuda_backend::ggml_q5_1_linear"
                     | "cuda_backend::ggml_q4k_linear"
+                    | "cuda_backend::ggml_q5k_linear"
+                    | "cuda_backend::ggml_q6k_linear"
             ) || w_slot.is_some()
                 || weight.bytes == 0
                 || !weight.bytes.is_multiple_of(256)
@@ -3008,7 +3027,12 @@ fn verify_decode_fusions(
                 let (cn, ck, _, _, _, _) = compute_at(c_op, &sub)?;
                 if matches!(
                     ck,
-                    "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+                    "cuda_backend::ggml_q8_0_linear"
+                | "cuda_backend::ggml_q5_0_linear"
+                | "cuda_backend::ggml_q5_1_linear"
+                | "cuda_backend::ggml_q4k_linear"
+                | "cuda_backend::ggml_q5k_linear"
+                | "cuda_backend::ggml_q6k_linear"
                 ) && cn.inputs.first() == Some(&rn.norm_out_val)
                     && matches!(&cn.op, OpKind::Linear { in_features, .. } if *in_features == dim)
                 {
@@ -3047,7 +3071,11 @@ fn verify_decode_fusions(
                         "gemm_int8_mma"
                             | "gemm_fp8_tma"
                             | "cuda_backend::ggml_q8_0_linear"
+                            | "cuda_backend::ggml_q5_0_linear"
+                            | "cuda_backend::ggml_q5_1_linear"
                             | "cuda_backend::ggml_q4k_linear"
+                            | "cuda_backend::ggml_q5k_linear"
+                            | "cuda_backend::ggml_q6k_linear"
                     )
                 })
             {
@@ -3307,12 +3335,18 @@ fn verify_decode_fusions(
                     has_new_kv: true,
                     has_kv_len: true,
                     scatter_into_prefix: true,
+                    has_mask_bias: false,
                     ..
                 }
             )
             || !matches!(
                 k_o,
-                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+                "cuda_backend::ggml_q8_0_linear"
+                | "cuda_backend::ggml_q5_0_linear"
+                | "cuda_backend::ggml_q5_1_linear"
+                | "cuda_backend::ggml_q4k_linear"
+                | "cuda_backend::ggml_q5k_linear"
+                | "cuda_backend::ggml_q6k_linear"
             )
             || !matches!(n_o.op, OpKind::Linear { bias: None, .. })
         {
@@ -3619,7 +3653,12 @@ fn verify_decode_fusions(
             let (n_norm, _, _, _, _, _) = compute_at(st.op_norm, &step_sub)?;
             if !matches!(
                 k_sub,
-                "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q4k_linear"
+                "cuda_backend::ggml_q8_0_linear"
+                | "cuda_backend::ggml_q5_0_linear"
+                | "cuda_backend::ggml_q5_1_linear"
+                | "cuda_backend::ggml_q4k_linear"
+                | "cuda_backend::ggml_q5k_linear"
+                | "cuda_backend::ggml_q6k_linear"
             ) || !matches!(
                 &n_sub.op,
                 OpKind::Linear { out_features, bias: None, .. } if *out_features == chain.hidden_dim
@@ -3772,6 +3811,7 @@ fn verify_decode_fusions(
                 has_new_kv: true,
                 has_kv_len: true,
                 scatter_into_prefix: true,
+                has_mask_bias: false,
                 ..
             }
         ) {

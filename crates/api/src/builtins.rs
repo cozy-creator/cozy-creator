@@ -61,12 +61,13 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
 pub const SERVABLE_LLM_PACKAGES: &[&str] = &[
     "_/qwen3.5",
     "_/qwen3",
+    "_/qwen4",
 ];
 
 /// Why a built-in package in [`BUILTINS`] cannot run in this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinUnavailable {
-    /// Native LLM/VLM package without a runtime implementation yet (e.g. `_/qwen4`, `_/qwen3.6`).
+    /// Native LLM/VLM package without a runtime implementation yet (e.g. `_/qwen3.6`).
     Llm(LlmUnavailable),
     /// Built-in Strassen model not yet migrated onto the `#[entrypoint]` runtime (`cr-446` / `#5423`).
     Unmigrated { package: &'static str },
@@ -180,7 +181,7 @@ impl BuiltinPackage {
     /// `PluginRegistry::default_builtin()`: migrated `#[entrypoint]` Strassen models in
     /// [`SERVABLE_STRASSEN_PACKAGES`] and native LLMs in [`SERVABLE_LLM_PACKAGES`]. Unmigrated
     /// Strassen models refuse early with `model_unmigrated` and unimplemented LLM families
-    /// (`_/qwen3.6`, `_/qwen4`) refuse early with `llm_unavailable` before any download or GPU
+    /// (`_/qwen3.6`) refuse early with `llm_unavailable` before any download or GPU
     /// rental.
     pub const fn servable(&self) -> Result<(), BuiltinUnavailable> {
         match self.runtime {
@@ -1648,7 +1649,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 9);
+        assert_eq!(actual_servable.len(), 10);
 
         for target in [
             "_/birefnet",
@@ -1670,6 +1671,9 @@ mod tests {
             "qwen3.5/ask",
             "_/qwen3",
             "qwen3/ask",
+            "_/qwen4",
+            "qwen4/ask",
+            "qwen-4/caption",
             // Non-builtin / third-party packages are left for Engine to judge.
             "acme/custom-wasm/run",
         ] {
@@ -1699,7 +1703,7 @@ mod tests {
         }
 
         // Unimplemented native LLMs keep refusing upfront with `llm_unavailable`.
-        for target in ["_/qwen4", "qwen4/ask", "_/qwen3.6", "qwen3.6/ask"] {
+        for target in ["_/qwen3.6", "qwen3.6/ask"] {
             let err = servable(target).expect_err(&format!("expected `{target}` to refuse"));
             assert_eq!(err, BuiltinUnavailable::Llm(LlmUnavailable));
             assert_eq!(err.code(), LlmUnavailable::CODE);

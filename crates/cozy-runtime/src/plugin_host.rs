@@ -2982,6 +2982,7 @@ mod tests {
         assert!(host.registry().contains("_/flux.3-klein"));
         assert!(host.registry().contains("_/qwen3.5"));
         assert!(host.registry().contains("_/qwen3"));
+        assert!(host.registry().contains("_/qwen4"));
         assert!(host.registry().contains("llm"));
         for op in ["generate", "generate_turbo", "image", "upscale"] {
             assert!(
@@ -3036,7 +3037,7 @@ mod tests {
                 "missing built-in #[entrypoint] {pkg}.{op}"
             );
         }
-        for pkg in ["_/qwen3.5", "_/qwen3"] {
+        for pkg in ["_/qwen3.5", "_/qwen3", "_/qwen4"] {
             for op in ["ask", "caption", "write"] {
                 assert!(
                     host.registry().operations().get(pkg, op).is_some(),

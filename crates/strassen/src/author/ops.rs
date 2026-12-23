@@ -1109,6 +1109,8 @@ impl<'g> Ops<'g> {
         mask: AttentionMask,
         scale: Option<CanonicalF32>,
         sliding_window: Option<u32>,
+        mask_bias: Option<Value<'g>>,
+        mask_dense_up_to: usize,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'g>> {
         self.net.kv_attention(
@@ -1129,6 +1131,8 @@ impl<'g> Ops<'g> {
             mask,
             scale,
             sliding_window,
+            mask_bias,
+            mask_dense_up_to,
             precision_override,
         )
     }
@@ -1169,6 +1173,68 @@ impl<'g> Ops<'g> {
             valid_rows,
             in_place_state,
             state_snap,
+        )
+    }
+
+    /// Qwen4Exp PLE signed-sqrt dot gate applied to broadcast value (`out = value * sigmoid(sign(s)*sqrt(max(|s|, 1e-6)))`).
+    pub fn ple_gate_value(
+        &self,
+        key: Value<'g>,
+        query: Value<'g>,
+        value: Value<'g>,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.ple_gate_value(key, query, value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_index_mask(
+        &self,
+        name: &str,
+        idx_q: Value<'g>,
+        idx_k_raw: Value<'g>,
+        pos_ids: Value<'g>,
+        prefix_len: Option<Value<'g>>,
+        valid_q_len: Value<'g>,
+        key_cache: Option<Value<'g>>,
+        pooled_keys: Option<Value<'g>>,
+        scatter_pos: Option<Value<'g>>,
+        k_norm_key: &str,
+        n_idx_heads: usize,
+        idx_dim: usize,
+        kpool: usize,
+        top_k_blocks: usize,
+        rope_dim: usize,
+        rope_interleaved: bool,
+        rope_theta: f32,
+        mrope_sections: [i32; 4],
+        eps: f32,
+        zero_centered_k_norm: bool,
+        in_place_cache: bool,
+        mask_dtype: DType,
+    ) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
+        self.net.qsa_index_mask(
+            name,
+            idx_q,
+            idx_k_raw,
+            pos_ids,
+            prefix_len,
+            valid_q_len,
+            key_cache,
+            pooled_keys,
+            scatter_pos,
+            k_norm_key,
+            n_idx_heads,
+            idx_dim,
+            kpool,
+            top_k_blocks,
+            rope_dim,
+            rope_interleaved,
+            rope_theta,
+            mrope_sections,
+            eps,
+            zero_centered_k_norm,
+            in_place_cache,
+            mask_dtype,
         )
     }
 

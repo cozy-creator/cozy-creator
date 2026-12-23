@@ -545,7 +545,11 @@ impl DenseWeightSpec {
             | WeightEncoding::Fp8
             | WeightEncoding::NvFp4
             | WeightEncoding::GgmlQ8_0
-            | WeightEncoding::GgmlQ4K => None,
+            | WeightEncoding::GgmlQ5_0
+            | WeightEncoding::GgmlQ5_1
+            | WeightEncoding::GgmlQ4K
+            | WeightEncoding::GgmlQ5K
+            | WeightEncoding::GgmlQ6K => None,
         }
     }
 }

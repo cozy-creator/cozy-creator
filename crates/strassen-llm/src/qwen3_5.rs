@@ -472,8 +472,8 @@ impl Qwen35Config {
 // ============================================================================
 
 /// Weighted RMSNorm supporting both standard `w * rms(x)` (llama.cpp-canonical weights) and
-/// zero-centered `(1 + w) * rms(x)` (raw HF Qwen3.5 weights) natively via `OpKind::RmsNorm`.
-fn qwen35_rms_norm<'g>(
+/// zero-centered `(1 + w) * rms(x)` (raw HF Qwen3.5/Qwen4 weights) natively via `OpKind::RmsNorm`.
+pub(crate) fn qwen35_rms_norm<'g>(
     o: &Ops<'g>,
     name: &str,
     x: Value<'g>,
@@ -523,6 +523,19 @@ fn gdn_body<'g>(
     kv: &mut Kv<'g>,
     c: &Qwen35Config,
 ) -> AuthorResult<Value<'g>> {
+    gdn_body_with_gate(b, layer, n, kv, c, false)
+}
+
+/// Shared Gated DeltaNet recurrent layer body for Qwen3.5 (`use_sigmoid_gate = false`: `silu(z)`)
+/// and Qwen4Exp (`use_sigmoid_gate = true`: `sigmoid(z)`, `qwen4exp.cpp:723-733`).
+pub(crate) fn gdn_body_with_gate<'g>(
+    b: &Ops<'g>,
+    layer: usize,
+    n: Value<'g>,
+    kv: &mut Kv<'g>,
+    c: &Qwen35Config,
+    use_sigmoid_gate: bool,
+) -> AuthorResult<Value<'g>> {
     let n_shape = b.shape(n)?;
     let n_dtype = b.dtype(n)?;
     let is_3d = n_shape.len() == 3;
@@ -539,9 +552,14 @@ fn gdn_body<'g>(
     let val_dim = c.gdn_value_dim();
     let qkv_dim = c.gdn_qkv_dim();
 
-    // 1. `qkvz` projection (fused or separate `qkv` + `z` gate).
-    let (raw, z) = if b.has_weight("attn_qkvz.weight") {
-        let qkvz = b.linear("attn_qkvz", n, qkv_dim + val_dim)?;
+    // 1. `qkvz` projection (fused `attn_qkvz` / `attn_qkv_gate` or separate `qkv` + `z` gate).
+    let (raw, z) = if b.has_weight("attn_qkvz.weight") || b.has_weight("attn_qkv_gate.weight") {
+        let fused_key = if b.has_weight("attn_qkvz.weight") {
+            "attn_qkvz"
+        } else {
+            "attn_qkv_gate"
+        };
+        let qkvz = b.linear(fused_key, n, qkv_dim + val_dim)?;
         let raw = b.slice(qkvz, last_ax, 0, qkv_dim)?;
         let z = b.slice(qkvz, last_ax, qkv_dim, val_dim)?;
         (raw, z)
@@ -561,27 +579,33 @@ fn gdn_body<'g>(
         (raw, z)
     };
 
-    // 2. `beta` and `alpha` projections -> `beta = sigmoid(beta_raw)`, `gate = ssm_a * softplus(alpha + ssm_dt.bias)`.
-    let (beta_raw, alpha) = if b.has_weight("ssm_ba.weight") {
-        let ba = b.linear("ssm_ba", n, 2 * hv)?;
-        let beta_raw = b.slice(ba, last_ax, 0, hv)?;
-        let alpha = b.slice(ba, last_ax, hv, hv)?;
-        (beta_raw, alpha)
-    } else {
-        let beta_key = if b.has_weight("ssm_beta.weight") {
-            "ssm_beta"
+    // 2. `beta` and `alpha` projections (fused `ssm_ba` / `ssm_beta_alpha` or separate `beta` + `alpha`).
+    let (beta_raw, alpha) =
+        if b.has_weight("ssm_ba.weight") || b.has_weight("ssm_beta_alpha.weight") {
+            let ba_key = if b.has_weight("ssm_ba.weight") {
+                "ssm_ba"
+            } else {
+                "ssm_beta_alpha"
+            };
+            let ba = b.linear(ba_key, n, 2 * hv)?;
+            let beta_raw = b.slice(ba, last_ax, 0, hv)?;
+            let alpha = b.slice(ba, last_ax, hv, hv)?;
+            (beta_raw, alpha)
         } else {
-            "in_proj_b"
+            let beta_key = if b.has_weight("ssm_beta.weight") {
+                "ssm_beta"
+            } else {
+                "in_proj_b"
+            };
+            let alpha_key = if b.has_weight("ssm_alpha.weight") {
+                "ssm_alpha"
+            } else {
+                "in_proj_a"
+            };
+            let beta_raw = b.linear(beta_key, n, hv)?;
+            let alpha = b.linear(alpha_key, n, hv)?;
+            (beta_raw, alpha)
         };
-        let alpha_key = if b.has_weight("ssm_alpha.weight") {
-            "ssm_alpha"
-        } else {
-            "in_proj_a"
-        };
-        let beta_raw = b.linear(beta_key, n, hv)?;
-        let alpha = b.linear(alpha_key, n, hv)?;
-        (beta_raw, alpha)
-    };
 
     let beta = b.sigmoid(beta_raw)?;
     let gate = if b.has_weight("ssm_a_log") {
@@ -689,7 +713,12 @@ fn gdn_body<'g>(
         b.rms_norm_weighted("ssm_norm", y, c.rms_norm_eps)?
     };
     let z_heads = b.reshape(z, [batch, seq_len, hv, d])?;
-    let gated = b.mul(y_norm, b.silu(z_heads)?)?;
+    let z_gate = if use_sigmoid_gate {
+        b.sigmoid(z_heads)?
+    } else {
+        b.silu(z_heads)?
+    };
+    let gated = b.mul(y_norm, z_gate)?;
     let flat = if is_3d {
         b.reshape(gated, [batch, seq_len, val_dim])?
     } else {
@@ -711,6 +740,21 @@ fn gated_full_attn<'g>(
     p: &Pos<'g>,
     kv: &mut Kv<'g>,
     c: &Qwen35Config,
+) -> AuthorResult<Value<'g>> {
+    gated_full_attn_with_bias(b, kv_layer, n, p, kv, c, None, 0)
+}
+
+/// Shared output-gated full attention with optional additive sparse mask bias (Qwen4Exp QSA).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_full_attn_with_bias<'g>(
+    b: &Ops<'g>,
+    kv_layer: usize,
+    n: Value<'g>,
+    p: &Pos<'g>,
+    kv: &mut Kv<'g>,
+    c: &Qwen35Config,
+    mask_bias: Option<Value<'g>>,
+    mask_dense_up_to: usize,
 ) -> AuthorResult<Value<'g>> {
     let n_shape = b.shape(n)?;
     let is_3d = n_shape.len() == 3;
@@ -770,8 +814,19 @@ fn gated_full_attn<'g>(
     attn.scale = Some(1.0_f32 / (c.head_dim as f32).sqrt());
     attn.causal = Causal::BottomRight;
     attn.segments = Some((causal_seq, causal_seq));
+    if let Some(mb) = mask_bias {
+        attn.bias = Some(Bias::Key(mb));
+    }
 
-    let y = kv.attend(b, kv_layer, Cache::Full, q, Some((k, v)), &attn)?;
+    let y = kv.attend_with_dense_threshold(
+        b,
+        kv_layer,
+        Cache::Full,
+        q,
+        Some((k, v)),
+        &attn,
+        mask_dense_up_to,
+    )?;
     let gated_y = b.mul(y, b.sigmoid(gate)?)?;
     let flat = if is_3d {
         b.reshape(gated_y, [batch, seq_len, q_dim])?
