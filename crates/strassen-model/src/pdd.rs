@@ -724,9 +724,14 @@ impl PddOutputHeadBank {
     }
 
     pub fn from_safetensors_bytes(name: &str, bytes: &[u8], weight_key: &str, bias_key: &str) -> Result<Self> {
-        let parsed = SafetensorsF32Reader::parse(name, bytes)?;
-        let (w_shape, w) = parsed.read_f32(weight_key)?;
-        let (b_shape, b) = parsed.read_f32(bias_key)?;
+        let parsed = SafetensorsArchive::from_bytes(bytes)
+            .map_err(|e| ModelError::Weights(format!("safetensors {name:?}: {e}")))?;
+        let (w_shape, w) = parsed
+            .read_f32(weight_key)
+            .map_err(|e| ModelError::Weights(format!("safetensors {name:?}: {e}")))?;
+        let (b_shape, b) = parsed
+            .read_f32(bias_key)
+            .map_err(|e| ModelError::Weights(format!("safetensors {name:?}: {e}")))?;
         if w_shape.len() != 3 || b_shape.len() != 2 || b_shape[0] != w_shape[0] || b_shape[1] != w_shape[1] {
             return Err(ModelError::InvalidInput(format!(
                 "PddOutputHeadBank {name:?}: incompatible weight {w_shape:?} / bias {b_shape:?}"

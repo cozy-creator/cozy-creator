@@ -358,7 +358,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         req.tap_host_f32(TAP_H3_IMAGE_TEXT_HIDDEN, None, hidden.shape().to_vec(), &text_f32);
     }
     let text_2d = if hidden.shape().len() == 3 {
-        req.compute(&hidden, |ops, x| ops.reshape(x, &[text_tokens, text_dim])).await?
+        req.compute(&hidden, |ops, x| ops.reshape(x, [text_tokens, text_dim])).await?
     } else {
         hidden
     };
