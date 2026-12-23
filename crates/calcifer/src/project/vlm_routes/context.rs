@@ -344,7 +344,10 @@ fn context(
         .unwrap_or(crate::rewrite_policy::EnhancementChoice::Auto);
     let resolved_enh = crate::rewrite_policy::resolve_enhancer(&choice, &tool_id, schema, None)
         .unwrap_or_else(|refused| match refused.code.as_str() {
-            ::api::error::LlmUnavailable::CODE => crate::rewrite_policy::ResolvedEnhancer::Unavailable,
+            ::api::error::LlmUnavailable::CODE
+            | ::api::builtins::BuiltinUnavailable::UNMIGRATED_CODE => {
+                crate::rewrite_policy::ResolvedEnhancer::Unavailable
+            }
             _ => crate::rewrite_policy::ResolvedEnhancer::Ineligible,
         });
     let (resolved_mode, resolved_id, resolved_label) =

@@ -3107,7 +3107,7 @@ async fn auto_placing(host: &Host, hub: &str, kind: &str, folder: &FsPath) -> Op
     let default_target = match kind {
         "video" => "minimax-h3/generate",
         "audio" => return Some(Placing::default()),
-        _ => "flux-2/image",
+        _ => "flux.3-klein/image",
     };
     match host.placing(hub, default_target, folder).await {
         Ok(Some(placing)) => Some(placing),
@@ -6317,6 +6317,12 @@ impl Walk {
                 self.say(Told::Warning { message: no_function(&name, &package.name), name: None });
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             };
+            let maker_named = format!("{}/{}", package.name, maker.function);
+            if !package.is_wasm
+                && let Err(why) = ::api::builtins::servable(&maker_named)
+            {
+                return Err(crate::runs::unservable_builtin_error(&maker_named, why));
+            }
             let now = self.folder().lock()?;
             let explicit_seed = next.take.as_ref().and_then(|take| take.seed);
             let pickup = next.take.as_ref().and_then(|take| take.pickup.clone());

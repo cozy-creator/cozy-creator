@@ -25,8 +25,7 @@ use crate::{
 pub enum BuiltinRuntime {
     /// Native Strassen diffusion / video DiT / vision worker (`cozy-runtime`).
     Strassen,
-    /// Language / vision-language package; no runtime serves it until the native LLM path lands
-    /// (Engine refuses it with `llm_unavailable`).
+    /// Language / vision-language package (`strassen-llm` / `qwen-lm`).
     Llm,
 }
 
@@ -37,16 +36,64 @@ impl BuiltinRuntime {
             Self::Llm => "llm",
         }
     }
+}
 
-    /// Whether this build can run packages of this runtime: the one answer behind Engine's
-    /// `llm_unavailable` refusal and Calcifer's prompt-enhancer availability.
-    pub const fn servable(self) -> Result<(), LlmUnavailable> {
+/// Canonical Strassen package IDs compiled and registered in `cozy-runtime`'s
+/// `PluginRegistry::default_builtin()`.
+///
+/// Unmigrated Strassen models removed from the workspace build during `#5423` (`cr-446`) are
+/// omitted so Calcifer and Engine refuse them upfront before renting a GPU or downloading weights.
+/// Re-add each model here as its `#[entrypoint]` port lands.
+pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
+    "_/flux.3-klein",
+    "_/qwen-image-2",
+    "_/minimax-h3",
+    "_/orbit",
+    "_/minimax-h3-image",
+    "_/p-h3-image",
+];
+
+/// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.
+pub const SERVABLE_LLM_PACKAGES: &[&str] = &[
+    "_/qwen3.5",
+    "_/qwen3",
+];
+
+/// Why a built-in package in [`BUILTINS`] cannot run in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinUnavailable {
+    /// Native LLM/VLM package without a runtime implementation yet (e.g. `_/qwen4`, `_/qwen3.6`).
+    Llm(LlmUnavailable),
+    /// Built-in Strassen model not yet migrated onto the `#[entrypoint]` runtime (`cr-446` / `#5423`).
+    Unmigrated { package: &'static str },
+}
+
+impl BuiltinUnavailable {
+    /// Stable refusal code on the wire for unmigrated Strassen models.
+    pub const UNMIGRATED_CODE: &'static str = "model_unmigrated";
+
+    /// Stable refusal code on the wire (`llm_unavailable` or `model_unmigrated`).
+    pub const fn code(self) -> &'static str {
         match self {
-            Self::Strassen => Ok(()),
-            Self::Llm => Err(LlmUnavailable),
+            Self::Llm(_) => LlmUnavailable::CODE,
+            Self::Unmigrated { .. } => Self::UNMIGRATED_CODE,
         }
     }
 }
+
+impl std::fmt::Display for BuiltinUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Llm(err) => err.fmt(f),
+            Self::Unmigrated { package } => write!(
+                f,
+                "built-in package `{package}` is not yet enabled in this build (pending migration to the native #[entrypoint] runtime)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BuiltinUnavailable {}
 
 /// One built-in package shipped natively with Cozy, projected from a [`ModelSpec`].
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +135,17 @@ const fn eq_str_const(a: &str, b: &str) -> bool {
     true
 }
 
+const fn contains_str_const(list: &[&str], needle: &str) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if eq_str_const(list[i], needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
     let runtime = match spec.runtime {
         RuntimeKind::Strassen => BuiltinRuntime::Strassen,
@@ -112,19 +170,30 @@ const fn project_spec(spec: &'static ModelSpec) -> BuiltinPackage {
 }
 
 impl BuiltinPackage {
-    /// Whether this build can run this specific built-in package natively (`_/qwen3.5` and
-    /// `_/qwen3` are served by the native `strassen-llm` `#[entrypoint]` host; unimplemented MoE /
-    /// experimental LLM families such as `_/qwen3.6` and `_/qwen4` refuse early with
-    /// `llm_unavailable` before any download or GPU rental).
-    pub const fn servable(&self) -> Result<(), LlmUnavailable> {
+    /// Whether this build can run this specific built-in package natively.
+    ///
+    /// Matches the exact packages compiled and registered in `cozy-runtime`'s
+    /// `PluginRegistry::default_builtin()`: migrated `#[entrypoint]` Strassen models in
+    /// [`SERVABLE_STRASSEN_PACKAGES`] and native LLMs in [`SERVABLE_LLM_PACKAGES`]. Unmigrated
+    /// Strassen models refuse early with `model_unmigrated` and unimplemented LLM families
+    /// (`_/qwen3.6`, `_/qwen4`) refuse early with `llm_unavailable` before any download or GPU
+    /// rental.
+    pub const fn servable(&self) -> Result<(), BuiltinUnavailable> {
         match self.runtime {
-            BuiltinRuntime::Strassen => Ok(()),
-            BuiltinRuntime::Llm => {
-                // `const` byte-slice equality against the packages served by native `strassen-llm`.
-                if eq_str_const(self.package, "_/qwen3.5") || eq_str_const(self.package, "_/qwen3") {
+            BuiltinRuntime::Strassen => {
+                if contains_str_const(SERVABLE_STRASSEN_PACKAGES, self.package) {
                     Ok(())
                 } else {
-                    Err(LlmUnavailable)
+                    Err(BuiltinUnavailable::Unmigrated {
+                        package: self.package,
+                    })
+                }
+            }
+            BuiltinRuntime::Llm => {
+                if contains_str_const(SERVABLE_LLM_PACKAGES, self.package) {
+                    Ok(())
+                } else {
+                    Err(BuiltinUnavailable::Llm(LlmUnavailable))
                 }
             }
         }
@@ -251,9 +320,10 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
     }
 }
 
-/// Whether this build can run the built-in callable `tool_id` (`qwen3.5/ask`, `qwen4/ask`); a
-/// package that isn't built in is Engine's to judge.
-pub fn servable(tool_id: &str) -> Result<(), LlmUnavailable> {
+/// Whether this build can run the built-in callable `tool_id` (`flux.3-klein/image`,
+/// `qwen3.5/ask`, `birefnet/remove_background`, `qwen4/ask`); a package that isn't built in is
+/// Engine's to judge.
+pub fn servable(tool_id: &str) -> Result<(), BuiltinUnavailable> {
     let plain = node::plain(tool_id.trim());
     let package = Published::parse(plain).map_or_else(|_| plain.to_owned(), |parsed| parsed.package);
     find(&package).map_or(Ok(()), BuiltinPackage::servable)
@@ -1326,6 +1396,79 @@ mod tests {
                     "retired_field_reason must refuse `{retired}` on minimax-h3/{ep}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn servable_matches_migrated_runtime_packages_and_refuses_unmigrated_upfront() {
+        let mut expected_servable: Vec<&str> = SERVABLE_STRASSEN_PACKAGES
+            .iter()
+            .chain(SERVABLE_LLM_PACKAGES)
+            .copied()
+            .collect();
+        expected_servable.sort_unstable();
+        let mut actual_servable: Vec<&str> = BUILTINS
+            .iter()
+            .filter(|b| b.servable().is_ok())
+            .map(|b| b.package)
+            .collect();
+        actual_servable.sort_unstable();
+        assert_eq!(actual_servable, expected_servable);
+        assert_eq!(actual_servable.len(), 8);
+
+        for target in [
+            "_/flux.3-klein",
+            "flux.3-klein/image",
+            "flux-3-klein/generate",
+            "_/qwen-image-2",
+            "qwen-image-2/image",
+            "_/minimax-h3",
+            "minimax-h3/generate",
+            "_/orbit",
+            "orbit/orbit",
+            "_/minimax-h3-image",
+            "minimax-h3-image/generate",
+            "_/p-h3-image",
+            "p-h3-image/generate",
+            "_/qwen3.5",
+            "qwen3.5/ask",
+            "_/qwen3",
+            "qwen3/ask",
+            // Non-builtin / third-party packages are left for Engine to judge.
+            "acme/custom-wasm/run",
+        ] {
+            assert_eq!(servable(target), Ok(()), "expected `{target}` to be servable");
+        }
+
+        // Unmigrated Strassen models removed during `#5423` (`cr-446` / GEMINI-NEXT-11) must
+        // refuse upfront with `model_unmigrated` before renting a GPU or downloading weights.
+        for (target, expected_pkg) in [
+            ("_/birefnet", "_/birefnet"),
+            ("birefnet/remove_background", "_/birefnet"),
+            ("_/sdxl", "_/sdxl"),
+            ("sdxl/image", "_/sdxl"),
+            ("_/flux-2", "_/flux-2"),
+            ("flux-2/image", "_/flux-2"),
+            ("_/ltx-2.5", "_/ltx-2.5"),
+            ("ltx-2.5/generate", "_/ltx-2.5"),
+            ("upscale-dat2/upscale", "_/upscale-models"),
+            ("rmbg3/remove_background", "_/rmbg-3"),
+        ] {
+            let err = servable(target).expect_err(&format!("expected `{target}` to refuse"));
+            assert_eq!(
+                err,
+                BuiltinUnavailable::Unmigrated {
+                    package: expected_pkg,
+                }
+            );
+            assert_eq!(err.code(), BuiltinUnavailable::UNMIGRATED_CODE);
+        }
+
+        // Unimplemented native LLMs keep refusing upfront with `llm_unavailable`.
+        for target in ["_/qwen4", "qwen4/ask", "_/qwen3.6", "qwen3.6/ask"] {
+            let err = servable(target).expect_err(&format!("expected `{target}` to refuse"));
+            assert_eq!(err, BuiltinUnavailable::Llm(LlmUnavailable));
+            assert_eq!(err.code(), LlmUnavailable::CODE);
         }
     }
 }

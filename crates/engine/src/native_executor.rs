@@ -286,6 +286,18 @@ impl NativeDiscovery {
         package: &str,
         interface: &serde_json::Value,
     ) -> Result<NativeExecutor, NativeRefusal> {
+        self.select_for_manifest_entrypoint(package, interface, "")
+    }
+
+    /// Like [`Self::select_for_manifest`], while allowing host-owned `quantize` recipes
+    /// (`api::interface::RECIPES`) to run through `cozy_runtime::quantize::execute` for any
+    /// catalog model even when its inference plugin is not yet migrated onto `#[entrypoint]`.
+    pub(crate) fn select_for_manifest_entrypoint(
+        &self,
+        package: &str,
+        interface: &serde_json::Value,
+        entrypoint: &str,
+    ) -> Result<NativeExecutor, NativeRefusal> {
         if let Some(req) = api::interface::cozy_req(interface) {
             if let Err(detail) =
                 api::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION"))
@@ -297,27 +309,31 @@ impl NativeDiscovery {
             }
         }
         let family = classify_from_manifest(package, interface)?;
-        self.select_family(package, family)
+        let check_servable = entrypoint != api::interface::RECIPES;
+        self.select_family_with_policy(package, family, check_servable)
     }
 
     /// Select the native Rust executor binary for a resolved [`NativeFamily`] (`#4734`).
     ///
-    /// Servable native LLM packages (`_/qwen3.5`, `_/qwen3`) dispatch through the unified embedded
-    /// Strassen runtime (`cozy __cozy_runtime`), while unimplemented LLM packages (`_/qwen3.6`,
-    /// `_/qwen4`) refuse early with `llm_unavailable` before any download or GPU work.
-    pub(crate) fn select_family(
+    /// Servable built-in packages (migrated `#[entrypoint]` Strassen models plus native LLM
+    /// packages `_/qwen3.5` and `_/qwen3`) dispatch through the unified embedded Strassen runtime
+    /// (`cozy __cozy_runtime`), while unmigrated Strassen models (`model_unmigrated`) and
+    /// unimplemented LLM packages (`llm_unavailable`) refuse early before any download or GPU work.
+    fn select_family_with_policy(
         &self,
         package: &str,
         family: NativeFamily,
+        check_servable: bool,
     ) -> Result<NativeExecutor, NativeRefusal> {
-        let servable = match family {
-            NativeFamily::Strassen => Ok(()),
-            NativeFamily::Llm => api::builtins::servable(package),
-        };
-        servable.map_err(|why| NativeRefusal {
-            code: api::error::LlmUnavailable::CODE,
-            detail: why.to_string(),
-        })?;
+        if check_servable {
+            let servable = match family {
+                NativeFamily::Strassen | NativeFamily::Llm => api::builtins::servable(package),
+            };
+            servable.map_err(|why| NativeRefusal {
+                code: why.code(),
+                detail: why.to_string(),
+            })?;
+        }
         match self.runtime_bin.clone()? {
             Some(resolved) => Ok(resolved.into_strassen_executor()),
             None => Err(missing_embedded_runtime_refusal(
@@ -670,6 +686,10 @@ mod tests {
     fn discovery_always_selects_native_or_refuses_loudly() {
         let cozy = PathBuf::from("/opt/cozy/bin/cozy");
 
+        let klein_manifest = api::builtins::find("_/flux.3-klein").unwrap().interface_value();
+        let qwen_img_manifest = api::builtins::find("_/qwen-image-2").unwrap().interface_value();
+        let h3_manifest = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let birefnet_manifest = api::builtins::find("_/birefnet").unwrap().interface_value();
         let flux2_manifest = api::builtins::find("_/flux-2").unwrap().interface_value();
         let anima_manifest = api::builtins::find("_/anima").unwrap().interface_value();
         let ltx_manifest = api::builtins::find("_/ltx-2.5").unwrap().interface_value();
@@ -679,26 +699,28 @@ mod tests {
         let legacy_manifest = serde_json::json!({"format": "cozy.package.interface/1", "entrypoints": []});
         let future_cozy = serde_json::json!({
             "format": "cozy.package/1",
-            "family": "flux2",
+            "family": "flux3-klein",
             "cozy": ">=99.0.0"
         });
 
-        // 1. Unified multi-call `cozy` routes by manifest `family`; servable native LLM packages
-        //    (`_/qwen3`, `_/qwen3.5`) route to Strassen while unimplemented LLM packages (`_/qwen4`)
-        //    refuse early with `llm_unavailable`.
+        // 1. Unified multi-call `cozy` routes migrated Strassen models (`_/flux.3-klein`,
+        //    `_/qwen-image-2`, `_/minimax-h3`) and servable native LLMs (`_/qwen3`, `_/qwen3.5`)
+        //    to Strassen, while unmigrated Strassen models removed during `#5423` (`cr-446` /
+        //    GEMINI-NEXT-11: `_/birefnet`, `_/flux-2`, `_/anima`, `_/ltx-2.5`) refuse early with
+        //    `model_unmigrated` and unimplemented LLMs (`_/qwen4`) refuse with `llm_unavailable`.
         let unified = NativeDiscovery {
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
         };
         assert_eq!(
-            unified.select_for_manifest("_/flux-2", &flux2_manifest).unwrap(),
+            unified.select_for_manifest("_/flux.3-klein", &klein_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select_for_manifest("_/anima", &anima_manifest).unwrap(),
+            unified.select_for_manifest("_/qwen-image-2", &qwen_img_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select_for_manifest("_/ltx-2.5", &ltx_manifest).unwrap(),
+            unified.select_for_manifest("_/minimax-h3", &h3_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
@@ -707,6 +729,25 @@ mod tests {
         );
         assert_eq!(
             unified.select_for_manifest("_/qwen3.5", &qwen35_manifest).unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        for (pkg, manifest) in [
+            ("_/birefnet", &birefnet_manifest),
+            ("_/flux-2", &flux2_manifest),
+            ("_/anima", &anima_manifest),
+            ("_/ltx-2.5", &ltx_manifest),
+        ] {
+            assert_eq!(
+                unified.select_for_manifest(pkg, manifest).unwrap_err().code,
+                api::builtins::BuiltinUnavailable::UNMIGRATED_CODE,
+                "unmigrated package {pkg} must refuse upfront"
+            );
+        }
+        // Host-owned `quantize` recipes remain runnable on unmigrated catalog models.
+        assert_eq!(
+            unified
+                .select_for_manifest_entrypoint("_/flux-2", &flux2_manifest, api::interface::RECIPES)
+                .unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
@@ -718,7 +759,7 @@ mod tests {
             "package_not_runnable"
         );
         assert_eq!(
-            unified.select_for_manifest("_/flux-2", &future_cozy).unwrap_err().code,
+            unified.select_for_manifest("_/flux.3-klein", &future_cozy).unwrap_err().code,
             "cozy_version_incompatible"
         );
         assert_eq!(
@@ -726,15 +767,20 @@ mod tests {
             ResolvedRuntime::multi_call(cozy)
         );
 
-        // 2. Missing native binaries refuse loudly (never fall back to Python/uv).
+        // 2. Missing native binaries refuse loudly (never fall back to Python/uv); unmigrated and
+        //    unimplemented built-ins refuse before checking runtime binaries.
         let missing = NativeDiscovery { runtime_bin: Ok(None) };
         assert_eq!(
-            missing.select_for_manifest("_/flux-2", &flux2_manifest).unwrap_err().code,
+            missing.select_for_manifest("_/flux.3-klein", &klein_manifest).unwrap_err().code,
             "native_executor_missing"
         );
         assert_eq!(
             missing.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
             "native_executor_missing"
+        );
+        assert_eq!(
+            missing.select_for_manifest("_/birefnet", &birefnet_manifest).unwrap_err().code,
+            api::builtins::BuiltinUnavailable::UNMIGRATED_CODE
         );
         assert_eq!(
             missing.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap_err().code,

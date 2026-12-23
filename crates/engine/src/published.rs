@@ -1071,7 +1071,7 @@ impl Publisher {
             .map(|c| &c.interface)
             .unwrap_or(&Value::Null);
         let Ok(expected_native) = crate::native_executor::NativeDiscovery::from_env()
-            .select_for_manifest(&request.package, iface_ref)
+            .select_for_manifest_entrypoint(&request.package, iface_ref, &request.entrypoint)
         else {
             return Ok(None);
         };
@@ -1409,7 +1409,7 @@ impl Publisher {
             return self.install_wasm(service, actor, request, &release, card, job);
         }
         let native = crate::native_executor::NativeDiscovery::from_env()
-            .select_for_manifest(&request.package, &card.interface)
+            .select_for_manifest_entrypoint(&request.package, &card.interface, &request.entrypoint)
             .map_err(|refusal| (refusal.code, refusal.detail))?;
         self.install_native(service, actor, request, &release, card, native, job)
     }
@@ -1828,7 +1828,7 @@ impl Publisher {
         let card = self.card(service, actor, request, &release, &catalog)?;
         let native = card.wasm.is_none().then(|| {
             crate::native_executor::NativeDiscovery::from_env()
-                .select_for_manifest(&request.package, &card.interface).ok()
+                .select_for_manifest_entrypoint(&request.package, &card.interface, &request.entrypoint).ok()
         }).flatten();
         let raw_interface = execution_interface(&request.package, &card.interface, native.as_ref())?;
         let interface = serde_json::to_vec(&raw_interface).map_err(|e| io_failure(io::Error::other(e)))?;
