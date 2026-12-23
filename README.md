@@ -20,7 +20,7 @@ irm https://tensorhub.com/install.ps1 | iex
 
 The installer then runs `cozy doctor --fix`, which installs what cozy needs on the computer: FUSE on Linux and WinFsp on Windows
 (encrypted projects), git, and a C compiler where there's an NVIDIA GPU. It asks once before using sudo; with no terminal it prints the
-command instead. It also fetches ffmpeg and uv, so first use downloads nothing.
+command instead. It also fetches ffmpeg, so first use downloads nothing.
 
 Both put `cozy` in `~/.cozy/bin` and on your PATH for new terminals: open a new one, or run the line
 the installer prints. `cozy update` moves to the newest release (`cozy update 0.12.0` to a given one): it checks the
@@ -66,8 +66,7 @@ cozy run sdxl/generate --describe                       # the fields a function 
 Inline `key=value` inputs are the quick form: `cozy run sdxl/generate prompt='a fox in fresh snow'`.
 Use `--describe` to list model slots, then `--model SLOT=REF` to override one. Repeat it for multiple
 slots; the last flag for a slot wins over earlier flags, `model.<slot>=` inputs and the request file.
-Files go in with `--file` (or by path inside the YAML, relative to it), and local code as `./dir/function`
-or `./script.py/function`: each is sent by content, so Calcifer, here or on another computer, reads no folder
+Files go in with `--file` (or by path inside the YAML, relative to it), and local `cozy.package/1` packages as `./dir/function`: each is sent by content, so Calcifer, here or on another computer, reads no folder
 of yours. A run is followed to its end; Ctrl-C stops following, never the run, and `cozy run watch <N>` picks
 it up again. `-o <dir>` downloads its outputs, on `cozy run` and `cozy run watch`. A video's frames are a box
 of the project mentioned with them, `clip='<match:48-144>'`, cut before it's sent.
@@ -188,16 +187,16 @@ Homebrew: `brew uninstall cozy`, then the same steps.
 cargo build --release -p cozy
 ```
 
-The workspace's crates live in `crates/`: `cozy` (the binary), `cli`, `calcifer`, `engine`,
-`tensorfs`, `varena`, `tensorfs-py`, `api` and `platform`.
-`crates/tensorfs` is the Rust library and `tfs` CLI; `crates/tensorfs-py` contains its PyO3 bindings,
-Python package and wheel configuration together. The browser player is `web/player`.
+The workspace's crates live in `crates/`: `cozy` (the unified binary), `cli`, `calcifer`, `engine`,
+`cozy-runtime`, `strassen`, `strassen-kernels`, `strassen-model`, `models/*`, `cozytensors`,
+`tensorfs`, `tensorfs-tools` (the `tfs` CLI and offline converters), `varena`, `api`, and `platform`.
+The browser player is `web/player`.
 
 ### Local development
 
 On Linux, `scripts/dev-local.sh` watches the checkout with Watchexec, builds incrementally, installs
 successful builds into `~/.cozy/bin/cozy`, and restarts `cozy-calcifer.service`. It needs Watchexec,
-pnpm, Python 3, binutils, and the pinned Rust toolchain. `scripts/dev-local.sh --once` runs one update.
+pnpm, jq, curl, and the pinned Rust toolchain. `scripts/dev-local.sh --once` runs one update.
 
 For browser hot reload, put `dev = true` at the top of `~/.cozy/config.toml` and
 `development_web = "127.0.0.1:5173"` under `[calcifer]`, restart Calcifer, run `pnpm --dir web/app dev`,

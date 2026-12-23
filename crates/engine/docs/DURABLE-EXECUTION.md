@@ -59,7 +59,7 @@ let file = engine.open_result(&record.id, 0)?;  // the held file; its length is 
    one outcome. No extra daemon or postprocessing queue is created.
 
 - Only explicit `cancel` cancels. Disconnect, EOF and submission closure never do. No time-based
-  kill: the executor's cooperative cancel is the meter (see device executor).
+  kill: the executor's cooperative cancel is the meter (via the executor control seam in `device_executor.rs`).
 - An attempt that stops without a durable `cancel_actor` is `failed`.
 - A launch failure or an executor that ends mid-call is `failed` with the reason (and stderr tail).
 - Every run ends completed or failed: a queued run this machine cannot start (its environment not
@@ -101,7 +101,7 @@ the machine-owned staging spool directly. Returning an executor does not copy or
 files: the existing CPU postprocessing validates them and takes durable custody before terminal
 commit. A crash before that custody remains an owner-loss failure, with no replay.
 The reusable codec retains its generation and an open stderr handle before session return,
-so idle executor shutdown cannot invalidate its interpreter, log or input files.
+so idle executor shutdown cannot invalidate its runtime handles, log or input files.
 
 `gpu_returned`, `output_cancelled` and `output_finished` are machine journal log phases in the
 same transactions as process detachment, accepted cancellation and terminal commit. Each has a
@@ -130,21 +130,18 @@ Reclamation: the postprocessing owner releases its spool (`staging/<id>`)
 after encoding/custody and terminal handling. Crash leftovers of settled runs are swept. `results/<id>` is removed when the client releases
 retention and the store holds the public products. The caches manage themselves (`reclaim.rs`, at
 start and every 10 minutes; no purge verb): crash-leftover spools of settled runs go at once;
-logs, collected results, generations (last use: `.hold` mtime), compiled kernels (last read or
-write), cached models and the uv cache's unpacked wheels no environment links (last use: the
-last link or unlink, ctime) go 7 days after their last use. A disk is low when no more than
-TensorFS's reserve is free (2% of the filesystem within 1 to 10 GiB; `ensure::Disk`). A low disk
+logs, collected results, update downloads, generations (last use: `.hold` mtime), compiled kernels
+(last read or write), and cached models expire after `TTL` when reclaiming space. A disk is low when no more than
+TensorFS's reserve is free (2% of the filesystem within 1 to 10 GiB; `reclaim::Disk`). A low disk
 drops a plan that lifts it back above the reserve, or only the store's garbage when nothing
-covers that: collected results, settled logs, memoized stages, unpacked wheels no environment
-links, generations idle for a sweep period, then the fewest least recently used cached models,
-compiled kernels last and only if they alone cover what is still missing. Only bytes an unlink frees count: single-link files this
+covers that: collected results, settled logs, memoized stages, update downloads, generations idle
+for a sweep period, then the fewest least recently used cached models, and compiled kernels last
+only if they alone cover what is still missing. Only bytes an unlink frees count: single-link files this
 process does not hold open, on the measured filesystem. Never evicted: uncollected results,
 journal rows, a generation any run or executor holds (its `.hold` lock) or an installation,
 unfinished run or configured package names, a model a live executor, unfinished run or
-preparation names, a kernel namespace a live executor or kernel boot holds (`kernels/.u<uid>.hold`,
-shared; the sweep takes it exclusively), anything in the uv cache while an install holds its
-`.lock` (uv per command, the publisher per environment build). An image's seeded uv cache is never
-touched: environments symlink into it. On a low disk an executor's compiled kernels go to its
+preparation names, or a kernel namespace a live executor or kernel boot holds (`kernels/.u<uid>.hold`,
+shared; the sweep takes it exclusively). On a low disk an executor's compiled kernels go to its
 run-scoped JIT directory instead of the persistent store, and a download the disk cannot fit
 fails as `machine_disk_full`.
 

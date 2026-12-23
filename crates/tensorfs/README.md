@@ -104,53 +104,44 @@ instead of leaving that agreement implicit.
 For a quantized matrix named `proj.weight`, inspect and retain its stored encoding when your
 runtime has a matching compute kernel:
 
-```python
-import tensorfs
+```rust
+use tensorfs::{Client, Config, Open, Read};
 
-checkpoint = tensorfs.open("owner/model", lane="int8")
-tensors = checkpoint.components["unet"].tensors
-stored = tensors.read("proj.weight", device="cuda:0", decode=False)
-print(stored.scheme, stored.params)
-# stored.parts contains the GPU arrays for that encoding's compute kernel.
+let client = Client::new(Config::from_env())?;
+let checkpoint = client.open("owner/model", &Open {
+    lane: Some("int8".into()),
+    lazy: false,
+    ..Default::default()
+}).await?;
+let unet = checkpoint.component("unet")?;
+match unet.read("proj.weight")? {
+    Read::Encoded { dtype, shape, encoding, parts } => {
+        // `parts` holds the stored encoded arrays for a matching compute kernel.
+        println!("{} {:?} {:?}", encoding.scheme, dtype, shape);
+    }
+    Read::Plain(bytes) => println!("plain {} bytes", bytes.len()),
+}
 ```
 
 A runtime that expects ordinary floating-point weights can instead request decoding:
 
-```python
-import torch
-
-dense = tensors.read("proj.weight", device="cuda:0", decode=True)
-weight = torch.from_dlpack(dense)  # ordinary values; no input-format-specific unpacker
-weight = weight.to(torch.bfloat16)  # only if this runtime requires BF16
+```rust
+let dense: Vec<u8> = unet.read_decoded("proj.weight")?;
+// Decoded into the tensor's declared logical dtype; no input-format-specific unpacker needed.
 ```
 
-`decode=True` reconstructs the header's declared logical dtype; it does not always mean BF16.
-The same call can decode supported ConvRot, GPTQ, NF4 or other stored schemes. Selecting CUDA
-chooses the destination, not a different quantization.
+`read_decoded` reconstructs the header's declared logical dtype; it does not always mean BF16.
+The same call decodes supported ConvRot, GPTQ, NF4 or other stored schemes, and `read_into`
+supports offset/partial reads into caller-owned buffers.
 
 #### Convert to another quantization at load time
 
-Changing from one quantization to another means decoding the stored values, then applying
-the target encoder. For example, a runtime that expects symmetric, per-row INT8 can prepare
-weights decoded from ConvRot or another supported encoding as follows:
-
-```python
-values = torch.from_dlpack(
-    tensors.read("proj.weight", device="cuda:0", decode=True)
-).float()
-scales = values.abs().amax(dim=1, keepdim=True) / 127
-scales = torch.where(scales == 0, torch.ones_like(scales), scales)
-weights_i8 = (values / scales).round().clamp(-127, 127).to(torch.int8)
-row_scales = scales.squeeze(1)
-# weights_i8 and row_scales are ready for a matching rowwise-INT8 kernel.
-```
-
-This target representation is `int8.rowwise` with `axis=0` and `scale_dtype="F32"`.
-TensorFS handles the source encoding; the target quantizer above is ordinary PyTorch code.
-The current Python API does not yet expose a general re-encoding call.
-`ComponentWriter.put_encoded(...)` can store already-encoded arrays, but does not quantize them.
-Prepare this once when loading, rather than on every forward pass. Re-quantizing can add error;
-methods requiring calibration need their own calibration step, not merely a dtype cast.
+Changing from one quantization to another means decoding the stored values (`read_decoded`),
+then applying the target encoder (for example via the offline quantizers in `crates/tensorfs-tools`
+or `cozy model quantize`). `ComponentWriter::put_encoded(...)` stores already-encoded arrays
+with their explicit scheme and parameters, without quantizing them implicitly. Prepare target
+quantizations offline or once at load time rather than on every forward pass; methods requiring
+calibration need their own calibration step, not merely a dtype cast.
 
 ### Problem 2: A weights file is not a self-contained model package
 
@@ -253,12 +244,14 @@ framework-specific shard index or numbered shard filenames to locate each tensor
 Each downloaded chunk is verified independently before use, so a selected component can be
 fetched and checked without downloading the whole checkpoint.
 
-TensorFS combines that format with a local store, fetcher and Rust/Python readers. It packs small
+TensorFS combines that format with a local store, fetcher and pure-Rust readers (`crates/cozytensors`
+for zero-network format/runtime reading, `crates/tensorfs` for the CAS store and network client,
+and `crates/tensorfs-tools` for offline import/export/quantization and the `tfs` CLI). It packs small
 parts into aligned chunks and preserves construction order for efficient reads. Safetensors remains
 an import/export format, so existing Diffusers and Transformers workflows can use the same weights.
 
-Use TensorFS through its Rust API, Python library or `tfs` command-line tool. It works with local
-files, static origins and Tensorhub, without requiring Cozy, a Tensorhub account or PyTorch.
+Use TensorFS through its Rust API or the `tfs` command-line tool. It works with local
+files, static origins and TensorHub, without requiring Cozy or a TensorHub account.
 The [cozytensors specification](spec/cozytensors.md) defines the format and exact decoding rules.
 
 ## Timing versus safetensors
@@ -280,44 +273,42 @@ loads and cold blocks; `safetensors 0.8.0`'s `safe_open` CPU→CUDA path for war
 payload-cache eviction with `POSIX_FADV_DONTNEED`; warm is the immediate second read. Chunk boundaries
 make the selected-block reads 211 MB and 227 MB respectively.
 
-These receipts predate the 0.13 API. They are separate runs and reader revisions: the full-load run predates the final CBOR header
-and lazy window registration; the block run includes them. They measure serialized-byte loading,
-excluding dequantization, model construction and inference. Hardware and cache conditions affect
-results. [Measurements and provenance](https://github.com/cozy-creator/cozy-creator/blob/373dfa4af5b4bd56070515d767a4ddb9c958304c/crates/tensorfs-py/gates/speed/measurements.json) include the earlier failed
-window cell; [the recorded harness](https://github.com/cozy-creator/cozy-creator/blob/0a6e71ee2c919db3e6e9b5844c8234ca9749cedb/crates/tensorfs/gates/speed/speedgate.py)
-defines the workloads. Download projections are separate from these measured timings.
+These receipts are historical pre-0.13 measurements across separate runs and reader revisions: the
+full-load run predates the final CBOR header and lazy window registration; the block run includes
+them. They measure serialized-byte loading, excluding dequantization, model construction and
+inference (archived in git history at commits `373dfa4af5b4` and `0a6e71ee2c91`). Hardware and
+cache conditions affect results. Download projections are separate from these measured timings.
 
 ## Get started
 
-The target TensorFS 0.13 interface uses the component API and hard-cut header/tree format. Python 3.12 or later is
-required; the current master implementation is still being integrated. The wheel includes the Python module and `tfs`:
+Use the `tfs` CLI from `crates/tensorfs-tools` for local import, inspection, and export:
 
 ```bash
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install tensorfs
-
-tfs import hf://hf-internal-testing/tiny-sdxl-pipe --name local/example
-tfs inspect local/example
-tfs export local/example ./example --safetensors
+cargo run -p tensorfs-tools --bin tfs -- import hf://hf-internal-testing/tiny-sdxl-pipe --name local/example
+cargo run -p tensorfs-tools --bin tfs -- inspect local/example
+cargo run -p tensorfs-tools --bin tfs -- export local/example ./example --safetensors
 ```
 
-```python
-import tensorfs
+In Rust, open checkpoints with `tensorfs::Client` (see the [Rust API guide](docs/rust-api.md)):
 
-checkpoint = tensorfs.open("local/example", local_files_only=True)
-unet = checkpoint.components["unet"]
-info = unet.tensors["conv_in.weight"]
-value = unet.tensors.read("conv_in.weight", decode=True)
-print(unet.cls, info.dtype, info.shape, value.nbytes)
+```rust
+use tensorfs::{Client, Config, Open};
+
+let client = Client::new(Config::from_env())?;
+let checkpoint = client.open("local/example", &Open {
+    local_files_only: true,
+    lazy: false,
+    ..Default::default()
+}).await?;
+let unet = checkpoint.component("unet")?;
+let value = unet.read_decoded("conv_in.weight")?;
+println!("{:?} {} bytes", unet.cls(), value.len());
 ```
 
-`read` accepts one name, a list of names, or no selection for the whole component.
-It preserves the stored representation by default: plain tensors return TensorFS `Array` objects,
-and quantized tensors return their encoded arrays and parameters. Use `decode=True`, as
-above, when the consumer needs ordinary floating-point weights. Frameworks wrap arrays
-through their DLPack entry point. DLPack is the memory-sharing protocol, not a separate
-array library to install. `component.config` is structured JSON and `component.asset(name)` reads an asset.
+`Component::read` preserves the stored representation (`Read::Plain` or `Read::Encoded` with
+its encoding metadata and stored parts). Use `Component::read_decoded` when the consumer needs
+ordinary floating-point weights, `Component::config()` for structured JSON configuration, and
+`Component::asset(name)` to read supporting assets.
 
 ## Models and checkpoints
 
@@ -333,69 +324,73 @@ model → release → lane → checkpoint (a cozytensors.tree/1)
                           └─ README.md, LICENSE, …
 ```
 
-A commit holds one header and one lane label; a release names one commit per lane. `lane=` picks one, else the
+A commit holds one header and one lane label; a release names one commit per lane. `Open.lane` picks one, else the
 endpoint picks what the GPUs run best; `"owner/model@sha256:…"` names an unreleased commit. Opening downloads
-metadata by default; each tensor read fetches only the objects it needs. Set `lazy=False` to wait for the whole
-checkpoint in the shared store, or call `checkpoint.download(components=["unet"])` to preload a selection.
+metadata by default; each tensor read fetches only the objects it needs. Set `Open { lazy: false, .. }` to wait for the whole
+checkpoint in the shared store, or call `checkpoint.download(&Download { selection: Selection::Components(vec!["unet".into()]), .. })` to preload a selection.
 `materialize` returns a plain folder, while `download_file` returns one repository file. These folder/file
 operations are optional compatibility tools.
 
 ## Convert, write and share
 
-`convert_to_cozytensors` accepts files, directories, `hf://`, `civitai://` and HTTPS sources. It pins upstream revisions and records
+`convert_to_cozytensors` (in `crates/tensorfs-tools`) accepts files, directories, `hf://`, `civitai://` and HTTPS sources. It pins upstream revisions and records
 source metadata. Recognized source layouts use converter tables. A table whose layout headers cannot tell from
 another's (H3's fused Q/K/V LoRA rows) is chosen only for a file that declares a producer the table lists, by the
-keys and `__metadata__` that producer's code writes; `converter=` names it for any other. A layout no table
-recognizes keeps its keys unconverted, for code that reads them raw, and the import warns (`converter="as-is"`
-asks for this on any source). A checkpoint's `source_format` says what was detected (`detected h3.lora (musubi-tuner)`). A component whose own weights are mostly BF16 stores its stray F32 tensors as BF16 unless the class it loads into keeps them at F32 by its own rule (Diffusers' `_keep_in_fp32_modules`, Transformers' `_keep_in_fp32_modules_strict`; `keeps.json`, generated by `scripts/keeps.py`); a component stored in F32 stays F32, and a class with no known rule keeps its tensors as stored. `materialize(checkpoint, local_dir=directory, format="safetensors")` writes ordinary Hugging Face filenames, configs and assets.
-Encoded tensors retain their parts unless `dequantize=` requests ordinary values.
+keys and `__metadata__` that producer's code writes; `Convert.converter` names it for any other. A layout no table
+recognizes keeps its keys unconverted, for code that reads them raw, and the import warns (`converter: Some("as-is".into())`
+asks for this on any source). A checkpoint's `source_format` says what was detected (`detected h3.lora (musubi-tuner)`). A component whose own weights are mostly BF16 stores its stray F32 tensors as BF16 unless the class it loads into keeps them at F32 by its own rule (embedded in `crates/tensorfs-tools/src/import/keep.rs`); a component stored in F32 stays F32, and a class with no known rule keeps its tensors as stored. `checkpoint.materialize(directory, Format::Safetensors, decode)` writes ordinary Hugging Face filenames, configs and assets.
+Encoded tensors retain their parts unless `decode = true` requests ordinary values.
 
-```python
-from array import array
-from pathlib import Path
-import tensorfs
+```rust
+use std::path::Path;
+use tensorfs::{format::{ClassRef, Dtype}, Client, Config, Format, Ref, WriterOptions};
 
-with tensorfs.Writer("./model.cozytensors") as writer:
-    component = writer.component("model", cls="", config={"width": 2})
-    component.put("weight", array("f", [1, 2]), dtype="F32", shape=[2])
-    component.asset("tokenizer.json", b"{}")
-checkpoint = writer.commit()
-tensorfs.materialize(checkpoint, local_dir="./portable", format="cozytensors")
+let client = Client::new(Config::from_env())?;
+let mut writer = client.writer(WriterOptions {
+    dest: Some(Path::new("./model.cozytensors").into()),
+    ..Default::default()
+})?;
+let bytes: Vec<u8> = [1.0_f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+let mut input = bytes.as_slice();
+{
+    let mut component = writer.component("model", ClassRef::default(), Default::default(), None)?;
+    component.put("weight", Dtype::F32, &[2], &mut input)?;
+    component.asset("tokenizer.json", b"{}")?;
+}
+let checkpoint = writer.commit().await?;
+checkpoint.materialize(Path::new("./portable"), Format::Cozytensors, false).await?;
 
-tensorfs.upload_folder(model_id="local/example", folder_path="./portable", lane="f32")
-tensorfs.upload_folder(
-    model_id="acme/example", folder_path="./portable", lane="f32", endpoint=Path("./origin").resolve().as_uri(),
-)
+let destination: Ref = "local/example".parse()?;
+client.upload_folder(&destination, Path::new("./portable"), "f32", None).await?;
 ```
 
 A file destination writes one complete `.cozytensors` checkpoint, including tensors and component assets.
 `checkpoint.write_file(path)` exports the same portable form from an open checkpoint. Admission verifies
 embedded objects into the shared CAS; internal snapshots can retain thin headers and deduplicated chunks.
-`Writer()` without a destination keeps the checkpoint in the store. `base=` reuses unchanged
-tensors and `resume=` journals local work. `Writer(model_id=…, lane=…, endpoint=…, token=…)` streams new objects
-and records an unreleased checkpoint. Its successful checkpoint carries the exact published tree; an upload failure keeps
-`writer.local_checkpoint` and remains an error.
+`WriterOptions` without `dest` keeps the checkpoint in the store. `WriterOptions::base` reuses unchanged
+tensors and `WriterOptions::resume` journals local work. Supplying `model_id`, `lane`, `endpoint`, and `token`
+streams new objects and records an unreleased checkpoint. Its successful checkpoint carries the exact published
+tree; an upload failure keeps `writer.committed()` locally and remains an error.
 
-The default endpoint is `https://tensorhub.com`; `configure(endpoint=…)` or `TENSORFS_ENDPOINT` changes it.
-`token=` accepts a string, a native DPoP provider, a callable, or an object with `headers(method, url, headers,
-payload)` and optional `retry(method, url, headers, payload, status, response_headers)`. The payload is its SHA-256
-hex digest when known. Credentials are presented afresh per request and removed on redirects to another origin.
-Public data needs no account. [Distribution](spec/distribution.md) defines endpoint routes and publication.
+The default endpoint is `https://tensorhub.com`; `Config::endpoint` or `TENSORFS_ENDPOINT` changes it.
+`Config::token` accepts a `TokenProvider` (`bearer(token)` or a custom implementation supplying `headers`
+and optional `retry`, e.g. for DPoP proofs). The payload is its SHA-256 hex digest when known. Credentials
+are presented afresh per request and removed on redirects to another origin. Public data needs no account.
+[Distribution](spec/distribution.md) defines endpoint routes and publication.
 
 ## Storage and ownership
 
-The shared local store is internal. Its default root is `~/.cache/tensorfs`; `cache_dir=` and `TENSORFS_HOME` override it. Processes
+The shared local store is internal. Its default root is `~/.cache/tensorfs`; `Config::cache_dir` and `TENSORFS_HOME` override it. Processes
 share immutable objects and coordinated records. Admission hashes bytes before installing them by rename; a download
 cut or killed resumes from the bytes it left, which the object's digest still judges; ordinary opens check lengths. Saved local roots are retained separately from evictable download-cache entries; deleting a header file only removes that handle. Explicit verification rehashes on demand. TensorFS is a library and has no daemon.
 
-Runtime and Engine use this same public API. Callers read and write the shared store and upload with a supplied
-credential. TensorFS owns I/O and decoding; Runtime manages residency of framework-owned buffers. Installing the wheel does
-not grant access to private data or managed executions.
+Engine (`StoreWriter`) owns local store writes, downloads, and durable read-only worker leases; native Rust `cozy-runtime`
+executors open verified checkpoints read-only and manage GPU residency through `varena::GpuMemoryManager`.
 
-The [Rust](docs/rust-api.md) and [Python](../tensorfs-py/API.md) guides summarize the target public calls. The
-[native type declarations](../tensorfs-py/python/tensorfs/_ext.pyi) describe the checked-in implementation while the 0.13 bindings are integrated. Every format, storage and transport failure derives from `tensorfs.Error`; `.code` identifies one of
-thirteen families, including `denied` and `conflict`. Unknown encodings remain inspectable and transferable; decoding
-requires that scheme's implementation.
+The [Rust API guide](docs/rust-api.md) and [type declarations](docs/rust-api-types.md) summarize the public calls.
+Every format, storage and transport failure returns `tensorfs::Failure`; `Kind::code()` identifies its stable family
+(including `denied` and `conflict`). Unknown encodings remain inspectable and transferable; decoding requires that
+scheme's implementation.
 
 ## Format and development
 
@@ -406,8 +401,8 @@ trees and repository documents are canonical JSON. Construction order contribute
 ## Developer documentation
 
 - [Rust API and examples](docs/rust-api.md) and [type declarations](docs/rust-api-types.md).
-- [Python API and examples](../tensorfs-py/API.md) and [type declarations](../tensorfs-py/API-TYPES.md).
 - [Format specification](spec/cozytensors.md), [distribution protocol](spec/distribution.md) and [readable examples](spec/examples).
 
 Generate Rust reference documentation with `cargo doc -p tensorfs --no-deps --open`.
-The Python binding code, package and wheel configuration live in [tensorfs-py](../tensorfs-py).
+Pure zero-network format and runtime reading lives in [`crates/cozytensors`](../cozytensors); offline converters,
+quantizers, export, and the `tfs` CLI live in [`crates/tensorfs-tools`](../tensorfs-tools).

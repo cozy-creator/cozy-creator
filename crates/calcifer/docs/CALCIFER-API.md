@@ -211,7 +211,7 @@ interface, cuts and stages its files and builds the machine's spec (`crates/calc
 a spec.
 
 - `POST /v1/runs` (`Idempotency-Key`): a `RunRequest`. A run needs a `project`, its id or name, or the folder on this computer holding one: without it `400 not_in_a_project` ("Run this from inside a project folder, or create a project first.", next `cozy new <directory>`), before anything else is done, an unknown one `404 project_unknown`, and its outputs land in that project's `files/`, listed as its runs'; a file it's given joins `files/` at submit, so it can be asked again once what held it is gone. Answers `202` (`200` when the key had made it) with
-  `Submitted {run, replay, notes, preparing, lock?}`:
+  `Submitted {run, replay, notes, preparing}`:
   - `target`: one of Calcifer's jobs, `cozy/…` ("Jobs"), which is no project's run; else `[org/]pkg/fn[@release]` (no `@`: the newest release its machine holds that isn't yanked, else the
     Hub's newest, which it installs; a yanked one moves to the newest with a warning; `x/y` is root package x's function y, else account x's package y).
     With `code`, local code by content (Local code), `target` is the function of it, empty for none named. A target written as a path is `400 target_by_path`.
@@ -232,8 +232,7 @@ a spec.
   - A value over a limit is no refusal: Runtime clamps a number and cuts text or a list, each in the run's
     `adjustments`, and a list of files is cut here, before they go, with a warning.
   - `notes` are what binding said, in order (`info`: a clip cut; `warning`: fields dropped, a list of files cut,
-    a machine with no GPU). `preparing`: the run is local code's install; follow it, then send the same request under the same key.
-    `lock`: the uv.lock Calcifer made for its local code (Local code), for the client to write into the package's folder.
+    a machine with no GPU). `preparing`: the run is local package preparation; follow it, then send the same request under the same key.
   - A package of one public function runs it when the request gives it something to run with. Refusals name
     the field: `function_unnamed` (with the commands that name one), `callable_unknown`,
     `callable_recipe`, `request_payload_invalid`, `asset_media_type`, `input_segment_invalid`, …. `local_unavailable`
@@ -248,7 +247,7 @@ a spec.
   (1 to 32, default 1) sent at once: `{machine, job, fits, refusal?, width, start_ms?, finish_ms?, prepare_ms, queue_position, basis, ready_ms?}`,
   ms from the answer, `job` the copy; one that can't run there (`fits: false`) says why in `refusal` and has no times. `soonest` is where the run would go, absent when no machine it may go to can run it. A machine on another minor than this cozy quotes nothing
   (a note says so). Nothing is sent, reserved, installed or updated: local code is read as a quote reads it (cl-1115).
-- `GET /v1/tools?q=&hub=&project=`: `{tools: [{id, package, function, release, name, label, package_title, makes, description?, local?, fields, pickup?, model?: {slot, default?, family?}}]}`: installed tools only — `cozy/edit` (Video Timeline, rendered locally with no machine), project local code (when `project` is specified), dev-home checkout overrides (when configured), embedded built-in Strassen and native LLM packages (`api::builtins`), and locally installed `.wasm` packages from `~/.cozy/packages/<sha256>/`. Uninstalled TensorHub catalog packages are never merged here (browse them separately via `GET /v1/tools/browse`). Each tool is a public function declared `@app.tool` (never `quantize`). With `q`, filters installed tools by package name, title, or label.
+- `GET /v1/tools?q=&hub=&project=`: `{tools: [{id, package, function, release, name, label, package_title, makes, description?, local?, fields, pickup?, model?: {slot, default?, family?}}]}`: installed tools only — `cozy/edit` (Video Timeline, rendered locally with no machine), project local code (when `project` is specified), dev-home checkout overrides (when configured), embedded built-in Strassen and native LLM packages (`api::builtins`), and locally installed `.wasm` packages from `~/.cozy/packages/<sha256>/`. Uninstalled TensorHub catalog packages are never merged here (browse them separately via `GET /v1/tools/browse`). Each tool is a public entrypoint declared in a package's `cozy.package/1` interface (never `quantize`). With `q`, filters installed tools by package name, title, or label.
 - `POST /v1/tools/list`: retired (`410 tool_list_retired`); use `POST /v1/packages/install` and `DELETE /v1/packages/installed/{org}/{name}` instead.
 - `GET /v1/tools/browse?q=&limit=&hub=` (1–200, 50): `{packages: [{package, release?, summary?, tools, installed?, builtin?, wasm?}], older}`: TensorHub packages that make media, for the separate Browse & Install menu.
 - `GET /v1/packages/installed`: `{packages: [{package, name, title, summary?, source: "builtin"|"wasm", runtime?, version, sha256?, size_bytes?, wit_version?, installed_at_ms?, tools, removable}]}`: lists all embedded built-in Strassen/LLM packages and locally installed `.wasm` packages.
@@ -256,7 +255,7 @@ a spec.
 - `DELETE /v1/packages/installed/{org}/{name}`: uninstalls a `.wasm` package, garbage-collects `<sha256>/` when unreferenced, and emits `tools.changed`. Loudly refuses built-in packages (`409 builtin_package_cannot_uninstall`).
 - `GET /v1/targets?target=&hub=&on=&tree=&at=`: what a run of `target` on that machine calls, resolved as `POST /v1/runs` resolves it; with `tree` and `at`, local code's `code`, `target` its function:
   `{package, function?, release, release_from: asked|installed|latest|local, summary, interface, functions, contract?, request?, next?}`:
-  `interface` is the package's interface document. Local code's is what its machine's Runtime said installing this very source, else read from its source by the Runtime release its uv.lock holds, the newest within its unconditional `cozy-runtime` version bounds, or PyPI's newest when neither is specified. No package code runs: `400 describe_failed` when that Runtime can't read it, with `next` the run that reads it with the machine's own; `functions` `[{function, description}]` is what a
+  `interface` is the package's `cozy.package/1` interface document. For a local `cozy.package/1` directory, it is read directly from `manifest.json` without executing package code (legacy Python `pyproject.toml`/`uv.lock` sources are refused with `legacy_python_local_code_retired`); `functions` `[{function, description}]` is what a
   person runs of it, with no internal function or recipe. A named function is checked as a run checks it, and `contract` is its contract as people
   read it, `request` its schema. `next` names the functions to describe.
 - `PUT /v1/files/sha256:<hex>`: the one way a client's file reaches Calcifer, for a run, an import, a model or a machine update to name by its digest. Its
@@ -453,12 +452,9 @@ A machine is this computer's (`local`, started when used), a rental, or another 
     has not answered for an hour.
 - `POST /v1/machines/{name}/keepalive`: `Keepalive`. It restarts a rental's 15-minute idle clock once the
   machine acknowledges.
-- `POST /v1/machines/{name}/update` (`MachineUpdate`), with an `Idempotency-Key`: the machine's Runtime,
-  TensorFS and Engine (its `cozy`) in one update, a job of the machine's (cl-1028), and one restart. Any other run for that machine waits here for its end, saying `getting <name> ready`, and goes to what it became.
-  - Each component is `{"version": "0.33.1"}` or `{"file": {sha256, name, version?}}`, a dev build sent first (`PUT /v1/files`): a wheel
-    `name`d `<distribution>-<version>-….whl`, or a `cozy` binary and the release it says it is (`cozy --version`), when it says one.
-  - A wheel version that PyPI lacks is fetched from its GitHub prerelease, matched to the machine's platform.
-  - With nothing named, each component moves to the Hub's target: always when the target is pinned, else only
+- `POST /v1/machines/{name}/update` (`MachineUpdate`), with an `Idempotency-Key`: updates the machine's Engine (the unified `cozy` binary embedding `cozy-runtime` and TensorFS), Strassen kernel sidecars (`strassen`), or machine settings (`gpu_memory_limit`, `mode`) in one update, a job of the machine's (cl-1028), and one restart. Any other run for that machine waits here for its end, saying `getting <name> ready`, and goes to what it became.
+  - `engine` is `{"version": "0.30.0"}`, `{"file": {sha256, name, version?}}` (a dev `cozy` binary sent first via `PUT /v1/files`), or a remote source build on a development rental. `strassen` is a staged dev sidecar file or `.tar.gz`/`.zip` bundle (`PUT /v1/files`).
+  - With nothing named, `engine` moves to the Hub's target: always when the target is pinned, else only
     forward.
   - On `local`, a `cozy` that `cozy update` installed goes along with the update.
   - It answers `Updating {machine, run?, target, warnings}`: `202` with the job (`run`), followed by its id as a run is; `200` with
@@ -583,7 +579,7 @@ sends it back. A code lives 10 minutes, and a wrong answer leaves it waiting.
 fields as `input` and `on`, `hub`, `code` and `agreed` the request's own, `202` with the job as a run record (`Submitted`); quoted by `POST
 /v1/run-quotes`; shown, followed and canceled by its id as a run is (`/v1/runs/{id}`). A job is no project's run (cl-1028): it has no name,
 is listed by no run list, and is kept only while it goes and as its machine's last ended of its job type (install, download,
-upload, quantize, warm, remove, update, lock, publish) and outcome (completed, failed, canceled; `GET /v1/machines`, `jobs`; Calcifer's
+upload, quantize, warm, remove, update, publish) and outcome (completed, failed, canceled; `GET /v1/machines`, `jobs`; Calcifer's
 own count as `local`'s); a newer one of that type and outcome ending once it is a minute old, or the machine going 90 days after its
 end, deletes it with its log. Asked inside a project
 of that project's own code or outputs (its local code, `run:KEY-N`), it is that project's run. `terms`, `files` and the like are `400 job_input`. With no `on` it goes
@@ -625,20 +621,13 @@ hand), and one a Calcifer stopped under fails `calcifer_stopped`: asking again i
   remove run per package and Hub the machine holds it from, every release, and sums them: `PackagesRemoved {machine, removed,
   reclaimed_bytes, retained?}`. A name the machine does not hold is refused before anything is recorded; a remove run that
   does not complete fails it `package_remove_incomplete`, saying what went.
-- `cozy/package_lock` `{root, upgrade}`, of `code`: Calcifer's own run. It locks local code a client sent (Local code) with uv
-  (fetched when missing), in its copy, never running its code, for the Hub and account it publishes to (`root`: the root
-  namespace), and writes nothing into the client's folder. Each `{ index = "tensorhub" }` source takes the namespace its lock
-  names, else the signed-in account's when its index serves that package, else the root's (signed out: the root's); its copy leaves Torch to the machine (`exclude-dependencies`: torch,
-  torchvision, torchaudio, triton; a cap or exact pin on one is a notice). Its result is `Locked {lock, account_index, changed}`,
-  `lock` the new `uv.lock`'s text, which the client writes into the package's folder (`changed`: it differs from the one sent).
-- `cozy/package_publish` `{root, yanked}`, of `code`: Calcifer's own run. It locks first when it has no `uv.lock`, answering that
-  one as `lock` for the client to write; stages, relocks for this Hub's account
-  index, builds, carries its git dependencies' wheels, describes, uploads what the Hub lacks and
-  finalizes (`yanked`: committed yanked, never the newest release). Its `benchmarks.json`, beside its pyproject.toml when it has
-  one, goes with the release as its benchmarks (cl-1024): every row whole and naming one of its functions, refused by row
-  (`benchmarks_invalid`) before anything uploads. A field this cozy doesn't read is left out of its rows, which publish, and
-  warned of once, naming its rows (cl-1279). Its result is `Published` (`status: already published` for a version the Hub
-  holds).
+- `cozy/package_publish` `{root, yanked}`, of `code`: Calcifer's own run (`xs-247`). Legacy Python package authoring
+  (`pyproject.toml`/`uv.lock` and `cozy/package_lock`) is retired. Publishing a `cozy.package/1` directory validates
+  `manifest.json` (plus `needs`/`estimate`/`when` static checks and `.wasm` / kernel bundle digests), attaches
+  `benchmarks.json` when present (every row whole and naming one of its functions, refused by row with
+  `benchmarks_invalid` before anything uploads; unknown fields are warned once and omitted, cl-1279), uploads
+  missing content-addressed blobs, and finalizes the release on the Hub (`yanked`: committed yanked, never the newest
+  release). Its result is `Published` (`status: already published` for a version the Hub holds).
 
 **Packages.**
 - `GET /v1/packages?q=&limit=&offset=` (limit 1–200, 20; offset 0): `PackageSearch {packages, total, older}`. Rows retain `created_at`; optional `updated_at` is the Hub's update timestamp, never inferred from creation.
@@ -649,28 +638,20 @@ hand), and one a Calcifer stopped under fails `calcifer_stopped`: asking again i
 - `DELETE /v1/packages/{org}/{name}?hub=`: `PackageDeleted`, every release, its name free again.
 
 ### Local code
-Local code is a package folder or a PEP 723 script nobody published. It comes by content (cl-819), as `code` `{tree, at}`
-on a run, `GET /v1/targets`, and the jobs that install, quantize, lock and publish it: `tree` is a tree document (`api::tree`, each
-file's `executable` kept) of the package and the path dependencies its sources name, under their common folder, each file
-and then the document sent first by `PUT /v1/files`; `at` is the package's folder or script in it (empty: the tree itself).
-What goes is `api::code`'s rule: no VCS, caches, virtualenvs, credentials, keys, weights or links; the CLI says what it
-left out. Calcifer copies the tree once from what it holds, into `~/.cozy/calcifer/code/<digest>/` (a script's package
-written beside it), keeps the newest 64 a day, and works from that copy: it reads no client's folder. A project's own
-`with: ./dir/fn` is a folder of Calcifer's computer, read into a copy the same way. Calcifer keeps its manifest under
-`~/.cozy/calcifer/local/` and makes it ready on the machine a call goes to: an install run first when that machine lacks it,
-then the call with its files. A project whose sources name the `tensorhub` index is locked first, as `cargo run` locks (cl-871):
-uv makes its lock, or brings the one it sent up to date keeping its pins, in the copy, once per copy and Hub, as
-`cozy/package_lock` binds it; a run's `Submitted.lock` is that lock when it differs from the one sent, and the CLI writes it into
-the package's folder. Every machine, `local` too, is sent the files by content (only what it lacks); none reads a
-host path. Its interface comes from Runtime's static describer on the project's Python: the exact cozy-runtime its lock holds,
-else the newest within its unconditional version bounds, else PyPI's newest. Only plain PEP 440 bounds on the normalized
-`cozy-runtime` name select that SDK; extras stay package dependencies. Conditional requirements, direct URLs and unspecified
-versions retain the newest-SDK fallback. Project URLs, paths, git sources and indexes are never forwarded as the SDK requirement.
-Invalid plain bounds return `400 runtime_requirement_invalid` before the static reader command runs. The static reader executes no package code.
+Local code is an unpublished `cozy.package/1` package directory (`manifest.json` plus its `.wasm` component or
+supporting assets; legacy Python `pyproject.toml`/`uv.lock` and PEP 723 local-code execution is retired and refused
+with `legacy_python_local_code_retired`). It comes by content (cl-819), as `code` `{tree, at}` on a run,
+`GET /v1/targets`, and the jobs that install, quantize and publish it: `tree` is a tree document (`api::tree`, each
+file's `executable` kept) sent first via `PUT /v1/files`; `at` is the package's subdirectory in it (empty: the tree
+itself). What goes is `api::code`'s rule: no VCS, caches, virtualenvs, credentials, keys, weights or links; the CLI
+says what it left out. Calcifer copies the tree once from what it holds into `~/.cozy/calcifer/code/<digest>/`,
+keeps the newest 64 a day, and works from that copy: it reads no client's folder. Every machine, `local` too, is sent
+files by content (only what it lacks); none reads a host path. Its interface is validated directly from
+`manifest.json` without executing any package code.
 
 The source bundle includes project files, including Git-ignored runtime resources. Known credential
 names (`.env`, `.env.*`, `.envrc`, `.direnv/`, `.aws/`, `.ssh/`, and named key/credential files),
-known key/weight suffixes, bytecode and symlinks are excluded and listed as left out. This filter does not
+known key/weight suffixes, build caches and symlinks are excluded and listed as left out. This filter does not
 detect secrets stored under other names; keep those outside the package source folder.
 
 ### Projects
@@ -832,8 +813,9 @@ directory and are only usable while that view is available. Use short clips for 
 presentation timestamps and limits analysis to 30 minutes and 60,000 video frames.
 
 ### Tools and Calcifer
-Calcifer fetches the tools it runs on first need, pinned builds held to their sha256, into `~/.cozy/tools`:
-ffmpeg (cuts, frames, clips) and uv (local code). No route asks for them.
+Calcifer fetches the external media tool it runs into `~/.cozy/tools` (pinned builds held to their sha256):
+ffmpeg (thumbnails, measures, cuts, clips), fetched by the installers (`cozy doctor --fix`) or at Calcifer start.
+No route asks for it.
 
 - `GET|PUT /v1/appearance` `{theme, options?}` (cl-1097): how the page looks everywhere, in `state.db`, for every page of this Calcifer: a
   theme and that theme's own options by name (Paper's `landscape`: `shown` or `hidden`); a project's own (`PUT
@@ -916,7 +898,7 @@ The CLI resolves the current directory to an existing project and sends its abso
 | `cozy package uninstall` | `POST /v1/runs` of `cozy/package_remove`; `GET /v1/runs/{id}/events` |
 | `cozy package benchmarks [package] [--out FILE]` | `GET /v1/projects/{id}/benchmarks?package=`; writes `benchmarks.json` here (else `--out`) |
 | `cozy package yank [--undo]` | `POST` (`DELETE`) `/v1/packages/{org}/{name}/releases/{release}/yank` |
-| `cozy package publish` | the package's tree `PUT`, `POST /v1/runs` of `cozy/package_publish`, `GET /v1/runs/{id}/events`; a `lock` its result holds, the CLI writes |
+| `cozy package publish` | the package's tree `PUT`, `POST /v1/runs` of `cozy/package_publish`, `GET /v1/runs/{id}/events` |
 | `cozy get` | `GET /v1/projects/{id}`: one line per node |
 | `cozy get NAME…\|NAME.N\|--all [--takes]` | `GET /v1/projects/{id}/nodes?names=&takes=`, printed as YAML |
 | `cozy explain [KIND\|TOOL[.FIELD]] [--schema]` | `GET /v1/tools?project=`, and with `q` its package for a tool not listed; words or JSON Schema 2020-12 made here from each tool's fields |
@@ -936,7 +918,7 @@ The CLI resolves the current directory to an existing project and sends its abso
 | `machine rent <sku>` | `POST /v1/rental-quotes`, `POST /v1/machines` (rent), then `GET /v1/events` until ready or ended |
 | `machine end <name> [--force]` | `DELETE /v1/machines/{name}`, then `GET /v1/events` until ended |
 | `machine keepalive <name>` | `POST /v1/machines/{name}/keepalive` |
-| `machine update <name> [--runtime\|--tensorfs\|--engine V\|PATH]` | a file `HEAD`/`PUT /v1/files/sha256:<hex>`, `POST /v1/machines/{name}/update`, then its job's events. A project directory is built here first |
+| `machine update <name> [--engine V\|PATH] [--strassen PATH] [--source DIR]` | a file or source archive `HEAD`/`PUT /v1/files/sha256:<hex>`, `POST /v1/machines/{name}/update`, then its job's events |
 | `machine add <name> <address>` | `POST /v1/machines` (add) |
 | `machine authorize <key> [--remove]` | `PUT` or `DELETE /v1/machines/local/authorized-keys/{key}` |
 | `machine ssh <name>` | `GET /v1/machines/{name}` for its address, then `ssh` here |
