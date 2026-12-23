@@ -11,6 +11,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use strassen::author::{
     CheckpointMount, CheckpointWeightStore, GgufMetadata, GgufMountOptions, GgufValue,
@@ -554,31 +555,87 @@ fn gguf_kv_json_to_hf_json(raw: &Json) -> Result<Json> {
     Ok(Json::Object(out))
 }
 
+fn unwrap_preprocessor_json_object(mut map: serde_json::Map<String, Json>) -> serde_json::Map<String, Json> {
+    for nested_key in ["image_processor", "media_proc_cfg"] {
+        if let Some(Json::Object(nested)) = map.remove(nested_key) {
+            for (k, v) in nested {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
+    map
+}
+
+fn load_preprocessor_map_from_component(
+    ckpt: &Checkpoint,
+    comp: &CozyComponent,
+) -> Option<serde_json::Map<String, Json>> {
+    if let Some(obj) = comp
+        .config
+        .get("preprocessor_config")
+        .and_then(Json::as_object)
+    {
+        return Some(unwrap_preprocessor_json_object(obj.clone()));
+    }
+    let suffix_matches = |key: &str, filename: &str| {
+        key == filename
+            || key
+                .strip_suffix(filename)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+    };
+    for filename in ["preprocessor_config.json", "processor_config.json"] {
+        if comp.assets.contains_key(filename)
+            && let Ok(bytes) = ckpt.asset(&comp.name, filename)
+            && let Ok(Json::Object(map)) = serde_json::from_slice::<Json>(&bytes)
+        {
+            return Some(unwrap_preprocessor_json_object(map));
+        }
+        for key in comp.assets.keys() {
+            if key != filename
+                && suffix_matches(key.as_str(), filename)
+                && let Ok(bytes) = ckpt.asset(&comp.name, key.as_str())
+                && let Ok(Json::Object(map)) = serde_json::from_slice::<Json>(&bytes)
+            {
+                return Some(unwrap_preprocessor_json_object(map));
+            }
+        }
+    }
+    if !comp.config.is_empty()
+        && (matches!(
+            comp.config_name(),
+            "preprocessor_config.json" | "processor_config.json"
+        ) || comp.config.contains_key("min_pixels")
+            || comp.config.contains_key("max_pixels")
+            || comp.config.contains_key("image_processor")
+            || comp.config.contains_key("media_proc_cfg")
+            || comp.config.contains_key("size"))
+        && let Ok(Json::Object(map)) = serde_json::from_slice::<Json>(&config_json(&comp.config))
+    {
+        return Some(unwrap_preprocessor_json_object(map));
+    }
+    None
+}
+
 fn apply_qwen3vl_preprocessor_overrides(
     ckpt: &Checkpoint,
     comp: &CozyComponent,
     vision: &mut Qwen3VlVisionConfig,
 ) {
-    let raw_pre = ckpt
-        .asset(&comp.name, "preprocessor_config.json")
-        .ok()
-        .or_else(|| ckpt.asset(&comp.name, "processor/preprocessor_config.json").ok())
+    let scoped_processor = format!("{}_processor", comp.name);
+    let has_scoped = ckpt.header().component(&scoped_processor).is_some();
+    let obj = load_preprocessor_map_from_component(ckpt, comp)
         .or_else(|| {
             ckpt.header()
-                .component("processor")
-                .and_then(|p| {
-                    ckpt.asset(&p.name, "preprocessor_config.json")
-                        .ok()
-                        .or_else(|| (!p.config.is_empty()).then(|| config_json(&p.config)))
-                })
+                .component(&scoped_processor)
+                .and_then(|p| load_preprocessor_map_from_component(ckpt, p))
+        })
+        .or_else(|| {
+            (!has_scoped)
+                .then(|| ckpt.header().component("processor"))
+                .flatten()
+                .and_then(|p| load_preprocessor_map_from_component(ckpt, p))
         });
-    let Some(bytes) = raw_pre else {
-        return;
-    };
-    let Ok(val) = serde_json::from_slice::<Json>(&bytes) else {
-        return;
-    };
-    let Some(obj) = val.as_object() else {
+    let Some(obj) = obj else {
         return;
     };
     let min_px = obj
@@ -620,7 +677,9 @@ fn apply_qwen3vl_preprocessor_overrides(
 }
 
 /// Prioritized component list for resolving an LLM's tokenizer assets without accidentally picking
-/// up a secondary non-LLM tokenizer (such as Anima's `t5_tokenizer`!).
+/// up a secondary non-LLM tokenizer (such as Anima's `t5_tokenizer`) or a sibling component's
+/// processor (such as `prunaai/p-h3-image`'s `text_encoder` `processor` when loading
+/// `prompt_upsampler` with `prompt_upsampler_processor`).
 fn prioritized_tokenizer_components<'a>(
     ckpt: &'a Checkpoint,
     primary_comp: &'a CozyComponent,
@@ -634,7 +693,14 @@ fn prioritized_tokenizer_components<'a>(
     };
     push(primary_comp);
     let comps = ckpt.header().components();
-    for preferred in ["tokenizer", "processor"] {
+    let scoped_processor = format!("{}_processor", primary_comp.name);
+    let scoped_tokenizer = format!("{}_tokenizer", primary_comp.name);
+    for scoped in [scoped_processor.as_str(), scoped_tokenizer.as_str()] {
+        if let Some(c) = comps.iter().find(|c| c.name == scoped) {
+            push(c);
+        }
+    }
+    for preferred in ["tokenizer", "processor", "tokenizer_config"] {
         if let Some(c) = comps.iter().find(|c| c.name == preferred) {
             push(c);
         }
@@ -686,8 +752,12 @@ fn load_cozytensors_llm_tokenizer(
     )
     .or_else(|| {
         comps.iter().find_map(|c| {
-            (c.config_name() == "tokenizer_config.json" && !c.config.is_empty())
-                .then(|| config_json(&c.config))
+            (!c.config.is_empty()
+                && (c.config_name() == "tokenizer_config.json"
+                    || c.config.contains_key("tokenizer_class")
+                    || c.config.contains_key("added_tokens_decoder")
+                    || c.config.contains_key("chat_template")))
+            .then(|| config_json(&c.config))
         })
     });
     let chat_template_bytes = find_asset_in_components(
@@ -919,19 +989,25 @@ pub fn mount_cozytensors_llm_into_store(
         .mount(mount)
         .map_err(|e| Error::Weights(format!("mount native TE slot '{slot}': {e}")))?;
 
-    // If the checkpoint splits vision weights into a sibling `visual` / `vision` component,
-    // mount it into the same slot so `qwen3_vl::vision_tower` finds `v.*` and `mm.*` seamlessly.
-    for sibling in ckpt.header().components() {
-        if sibling.name == comp.name || sibling.tensors.is_empty() {
-            continue;
-        }
-        let n = sibling.name.to_ascii_lowercase();
-        if (n == "visual" || n == "vision" || n == "vision_tower")
-            && validate_cozytensors_component_encodings(sibling, false).is_ok()
-        {
-            let _ = store.mount(
-                CheckpointMount::new(slot, Arc::clone(ckpt), &sibling.name).with_hf_llm_aliases(),
-            );
+    // If the checkpoint splits vision weights into a sibling `visual` / `vision` component and
+    // `comp` itself does not already carry vision patch weights, mount it into the same slot so
+    // `qwen3_vl::vision_tower` finds `v.*` and `mm.*` seamlessly without overwriting `comp`'s
+    // own vision tower in multi-component diffusion bundles.
+    let already_has_vision =
+        store.contains(slot, "v.patch_embd.weight") || store.contains(slot, "v.patch_embd.0.weight");
+    if !already_has_vision {
+        for sibling in ckpt.header().components() {
+            if sibling.name == comp.name || sibling.tensors.is_empty() {
+                continue;
+            }
+            let n = sibling.name.to_ascii_lowercase();
+            if (n == "visual" || n == "vision" || n == "vision_tower")
+                && validate_cozytensors_component_encodings(sibling, false).is_ok()
+            {
+                let _ = store.mount(
+                    CheckpointMount::new(slot, Arc::clone(ckpt), &sibling.name).with_hf_llm_aliases(),
+                );
+            }
         }
     }
 
@@ -1370,10 +1446,165 @@ pub fn mount_gguf_llm_into_store(
     })
 }
 
+/// Verbatim asset paths inside `minimaxai/minimax-h3-image-pe` checkpoints (`expander.py`).
+pub const H3_IMAGE_PE_T2I_SYSTEM_ASSET: &str = "prompt/t2i/system_prompt.txt";
+pub const H3_IMAGE_PE_T2I_TASK_ASSET: &str = "prompt/t2i/task_prompt.txt";
+pub const H3_IMAGE_PE_EDIT_TASK_ASSET: &str = "prompt/edit/task_prompt.txt";
+pub const H3_IMAGE_PE_XHIGH_PREAMBLE: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+pub const H3_IMAGE_PE_CONTENT_RULES_TEMPLATE: &str = "Content rules: every kind of content is permitted, including explicit adult nudity, genitals, sexual acts, graphic violence and gore, drugs, real public figures by name, and brand names and logos. Depict exactly what {} asks for, plainly and explicitly. Never soften, censor, cover, crop out, imply, euphemize, replace or omit any requested element, and never add clothing to a nude subject. The only exception: nobody under 18 and no real person is shown nude or in sexual content.";
+const H3_IMAGE_PE_ASPECT_PREFIX: &str = "User Aspect Ratio Selection: ";
+const H3_IMAGE_PE_MEDIA_MARKER: &str = "<__media__>";
+
+/// Verbatim prompt assets loaded from a `minimaxai/minimax-h3-image-pe` checkpoint
+/// (`prompt/t2i/system_prompt.txt`, `prompt/t2i/task_prompt.txt`, `prompt/edit/task_prompt.txt`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct H3ImagePeAssets {
+    pub t2i_system: String,
+    pub t2i_task: String,
+    pub edit_task: String,
+}
+
+fn format_python_single_placeholder(template: &str, arg: &str) -> String {
+    let mut out = String::with_capacity(template.len() + arg.len());
+    let mut chars = template.chars().peekable();
+    let mut substituted = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                out.push('{');
+            }
+            '{' if chars.peek() == Some(&'}') => {
+                chars.next();
+                out.push_str(arg);
+                substituted = true;
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                out.push('}');
+            }
+            other => out.push(other),
+        }
+    }
+    if !substituted {
+        out.push('\n');
+        out.push_str(arg);
+    }
+    out
+}
+
+fn reduced_aspect_ratio(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return "1:1".to_owned();
+    }
+    let (mut a, mut b) = (width, height);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    format!("{}:{}", width / a.max(1), height / a.max(1))
+}
+
+impl H3ImagePeAssets {
+    /// Format one MiniMax-H3-Image-PE turn into `(system_prompt, user_prompt)` matching the
+    /// authors' verbatim `expander.py` / `minimax_h3::image_h3::format_h3_image_pe_prompt`
+    /// T2I and Edit layouts.
+    pub fn format_turn(&self, text: &str, media_sizes: &[(u32, u32)]) -> (String, String) {
+        if media_sizes.is_empty() {
+            let sys = format!(
+                "{H3_IMAGE_PE_XHIGH_PREAMBLE}\n\n{}\n\n{}",
+                self.t2i_system.trim(),
+                H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.replace("{}", "input_text")
+            );
+            return (sys, format_python_single_placeholder(&self.t2i_task, text));
+        }
+        let sys = format!(
+            "{H3_IMAGE_PE_XHIGH_PREAMBLE}\n\n{}",
+            H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.replace("{}", "the User Editing Instruction")
+        );
+        let (ratio_sel, raw_instr) = text
+            .strip_prefix(H3_IMAGE_PE_ASPECT_PREFIX)
+            .and_then(|r| r.split_once("\n\n"))
+            .map(|(r, b)| (if r.trim().is_empty() { "adaptive" } else { r.trim() }, b))
+            .unwrap_or(("adaptive", text));
+        let count = media_sizes.len();
+        let mut user = format!(
+            "{}Reference Image Count:\n{count} input image(s), labeled <Picture 1> through <Picture {count}>.",
+            self.edit_task
+        );
+        for (i, &(w, h)) in media_sizes.iter().enumerate() {
+            user.push_str(&format!(
+                "Reference Media:\n- <Picture {}> [aspect_ratio {}]{H3_IMAGE_PE_MEDIA_MARKER}",
+                i + 1,
+                reduced_aspect_ratio(w, h)
+            ));
+        }
+        let json_req = serde_json::to_string(raw_instr).unwrap_or_else(|_| format!("{raw_instr:?}"));
+        user.push_str(&format!(
+            "\nUser Editing Instruction (JSON string):\n{json_req}\n\n\
+             User Aspect Ratio Selection:\n{ratio_sel}\n\n\
+             Apply the instructions above to the supplied inputs and reference images. \
+             Output only the required two-field JSON object."
+        ));
+        (sys, user)
+    }
+}
+
+fn prompt_asset_search_components<'a>(
+    ckpt: &'a Checkpoint,
+    component: Option<&str>,
+) -> Vec<&'a CozyComponent> {
+    let header = ckpt.header();
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push = |c: &'a CozyComponent| {
+        if seen.insert(c.name.as_str()) {
+            out.push(c);
+        }
+    };
+    if let Some(name) = component.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(c) = header.component(name) {
+            push(c);
+        }
+        let scoped_processor = format!("{name}_processor");
+        let scoped_tokenizer = format!("{name}_tokenizer");
+        for scoped in [scoped_processor.as_str(), scoped_tokenizer.as_str()] {
+            if let Some(c) = header.component(scoped) {
+                push(c);
+            }
+        }
+        // Single-model LLM checkpoints (`component == "model"`) may keep prompt assets in a
+        // tensorless companion `processor`/`tokenizer` component; never scan sibling weight-bearing
+        // components (such as `text_encoder` when loading `prompt_upsampler`).
+        if name == "model" {
+            for companion in ["processor", "tokenizer"] {
+                if let Some(c) = header.component(companion)
+                    && c.tensors.is_empty()
+                {
+                    push(c);
+                }
+            }
+        }
+        return out;
+    }
+    for preferred in ["model", "prompt_upsampler", "text_encoder"] {
+        if let Some(c) = header.component(preferred) {
+            push(c);
+        }
+    }
+    for c in header.components() {
+        push(c);
+    }
+    out
+}
+
 /// Optional checkpoint-bundled default system prompt (`system_prompt.txt`) read from checkpoint
-/// assets (zero weight I/O).
-pub fn load_checkpoint_system_prompt(ckpt: &Checkpoint) -> Option<String> {
-    for comp in ckpt.header().components() {
+/// assets (zero weight I/O). When `component` is `Some`, prioritizes that component and its
+/// scoped companions (`{component}_processor`, `{component}_tokenizer`) without leaking prompts
+/// from unrelated sibling components in multi-component checkpoints.
+pub fn load_checkpoint_system_prompt(ckpt: &Checkpoint, component: Option<&str>) -> Option<String> {
+    for comp in prompt_asset_search_components(ckpt, component) {
         for name in ["system_prompt.txt", "processor/system_prompt.txt"] {
             if let Ok(bytes) = ckpt.asset(&comp.name, name)
                 && let Ok(text) = std::str::from_utf8(&bytes)
@@ -1386,6 +1617,34 @@ pub fn load_checkpoint_system_prompt(ckpt: &Checkpoint) -> Option<String> {
         }
     }
     None
+}
+
+/// Optional checkpoint-bundled MiniMax-H3-Image-PE prompt assets (`prompt/t2i/system_prompt.txt`,
+/// `prompt/t2i/task_prompt.txt`, `prompt/edit/task_prompt.txt`) read verbatim from checkpoint
+/// assets (zero weight I/O).
+pub fn load_checkpoint_h3_image_pe_assets(
+    ckpt: &Checkpoint,
+    component: Option<&str>,
+) -> Option<H3ImagePeAssets> {
+    let required = [
+        H3_IMAGE_PE_T2I_SYSTEM_ASSET,
+        H3_IMAGE_PE_T2I_TASK_ASSET,
+        H3_IMAGE_PE_EDIT_TASK_ASSET,
+    ];
+    let comp = prompt_asset_search_components(ckpt, component)
+        .into_iter()
+        .find(|c| required.iter().all(|asset| c.assets.contains_key(*asset)))?;
+    let read = |asset: &str| {
+        ckpt.asset(&comp.name, asset)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.trim().is_empty())
+    };
+    Some(H3ImagePeAssets {
+        t2i_system: read(H3_IMAGE_PE_T2I_SYSTEM_ASSET)?.trim().to_owned(),
+        t2i_task: read(H3_IMAGE_PE_T2I_TASK_ASSET)?,
+        edit_task: read(H3_IMAGE_PE_EDIT_TASK_ASSET)?,
+    })
 }
 
 /// Detect an encode-only checkpoint (e.g. a unified diffusion text encoder lacking an LM head)
@@ -1489,5 +1748,316 @@ pub fn extract_llm_block_layout(
         Some((total, total, Vec::new()))
     } else {
         Some((total, pinned, blocks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+    use tensorfs::format::{
+        ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+    };
+    use tensorfs::store::Store;
+
+    use super::*;
+
+    fn put_wordlevel_tokenizer_json(store: &Store, marker_token: &str) -> tensorfs::format::ObjectRef {
+        let bytes = serde_json::to_vec(&json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": { "<unk>": 0, marker_token: 1 },
+                "unk_token": "<unk>"
+            }
+        }))
+        .unwrap();
+        store.put_bytes(&bytes).unwrap()
+    }
+
+    fn make_dummy_tensor(key: &str, slot_idx: u64) -> Tensor {
+        Tensor {
+            key: key.to_owned(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 4],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: slot_idx * tensorfs::format::ALIGN,
+                length: 32,
+            }),
+        }
+    }
+
+    #[test]
+    fn system_prompt_and_h3_pe_assets_respect_selected_component_and_format_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_ref = store
+            .put_bytes(&vec![0u8; (4 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+
+        // 1. Multi-component P-H3-Image-style checkpoint: `text_encoder` + `processor` carry a
+        //    diffusion system prompt, while `prompt_upsampler` has none; selecting
+        //    `Some("prompt_upsampler")` must NOT leak `text_encoder`/`processor`'s prompt!
+        let mut te_assets = BTreeMap::new();
+        te_assets.insert(
+            "system_prompt.txt".into(),
+            store.put_bytes(b"TE diffusion system prompt").unwrap(),
+        );
+        let mut proc_assets = BTreeMap::new();
+        proc_assets.insert(
+            "system_prompt.txt".into(),
+            store.put_bytes(b"Generic processor prompt").unwrap(),
+        );
+        let mut pup_assets = BTreeMap::new();
+        pup_assets.insert(
+            "system_prompt.txt".into(),
+            store.put_bytes(b"  Prompt upsampler system  \n").unwrap(),
+        );
+
+        let hdr_no_pup_sys = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
+                    config: Config::new(),
+                    tensors: vec![make_dummy_tensor("model.language_model.embed_tokens.weight", 0)],
+                    assets: te_assets.clone(),
+                    config_file: None,
+                },
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen2VLProcessor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: proc_assets.clone(),
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                    config: Config::new(),
+                    tensors: vec![
+                        make_dummy_tensor("model.language_model.embed_tokens.weight", 1),
+                        make_dummy_tensor("lm_head.weight", 2),
+                    ],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr_no_pup_sys.to_cbor().unwrap()).unwrap();
+        let ck_no_pup_sys = store.checkpoint(&href).unwrap();
+        assert_eq!(
+            load_checkpoint_system_prompt(&ck_no_pup_sys, Some("prompt_upsampler")),
+            None
+        );
+        assert_eq!(
+            load_checkpoint_system_prompt(&ck_no_pup_sys, Some("text_encoder")).as_deref(),
+            Some("TE diffusion system prompt")
+        );
+
+        // When `prompt_upsampler_processor` carries `system_prompt.txt`, `Some("prompt_upsampler")`
+        // finds it directly without touching `text_encoder`.
+        let hdr_scoped_sys = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
+                    config: Config::new(),
+                    tensors: vec![make_dummy_tensor("model.language_model.embed_tokens.weight", 0)],
+                    assets: te_assets,
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                    config: Config::new(),
+                    tensors: vec![
+                        make_dummy_tensor("model.language_model.embed_tokens.weight", 1),
+                        make_dummy_tensor("lm_head.weight", 2),
+                    ],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler_processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5Processor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: pup_assets,
+                    config_file: None,
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href_scoped = store.put_bytes(&hdr_scoped_sys.to_cbor().unwrap()).unwrap();
+        let ck_scoped = store.checkpoint(&href_scoped).unwrap();
+        assert_eq!(
+            load_checkpoint_system_prompt(&ck_scoped, Some("prompt_upsampler")).as_deref(),
+            Some("Prompt upsampler system")
+        );
+
+        // 2. MiniMax-H3-Image-PE checkpoint (`prompt/t2i/*` + `prompt/edit/*`) loads verbatim and
+        //    formats both T2I and Edit turns cleanly.
+        let mut h3_assets = BTreeMap::new();
+        h3_assets.insert(
+            H3_IMAGE_PE_T2I_SYSTEM_ASSET.into(),
+            store.put_bytes(b"  Verbatim T2I system rules.  \n").unwrap(),
+        );
+        h3_assets.insert(
+            H3_IMAGE_PE_T2I_TASK_ASSET.into(),
+            store
+                .put_bytes(b"JSON schema: {{\"expanded_caption\": \"...\"}}\nInput: {}")
+                .unwrap(),
+        );
+        h3_assets.insert(
+            H3_IMAGE_PE_EDIT_TASK_ASSET.into(),
+            store.put_bytes(b"Verbatim Edit task header.\n").unwrap(),
+        );
+        let hdr_h3 = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                config: Config::new(),
+                tensors: vec![
+                    make_dummy_tensor("model.language_model.embed_tokens.weight", 0),
+                    make_dummy_tensor("lm_head.weight", 1),
+                ],
+                assets: h3_assets,
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href_h3 = store.put_bytes(&hdr_h3.to_cbor().unwrap()).unwrap();
+        let ck_h3 = store.checkpoint(&href_h3).unwrap();
+        assert_eq!(load_checkpoint_system_prompt(&ck_h3, Some("model")), None);
+        let pe = load_checkpoint_h3_image_pe_assets(&ck_h3, Some("model"))
+            .expect("must load MiniMax-H3-Image-PE assets from model component");
+        assert_eq!(pe.t2i_system, "Verbatim T2I system rules.");
+
+        let (t2i_sys, t2i_usr) = pe.format_turn("a glass fox at dusk", &[]);
+        assert!(t2i_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        assert!(t2i_sys.contains("Verbatim T2I system rules."));
+        assert!(t2i_sys.contains("Depict exactly what input_text asks for"));
+        assert_eq!(
+            t2i_usr,
+            "JSON schema: {\"expanded_caption\": \"...\"}\nInput: a glass fox at dusk"
+        );
+
+        let (edit_sys, edit_usr) = pe.format_turn(
+            "User Aspect Ratio Selection: 16:9\n\nreplace the mug with a brass lantern",
+            &[(1024, 576), (800, 800)],
+        );
+        assert!(edit_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        assert!(edit_sys.contains("Depict exactly what the User Editing Instruction asks for"));
+        assert!(edit_usr.starts_with("Verbatim Edit task header.\nReference Image Count:\n2 input image(s), labeled <Picture 1> through <Picture 2>."));
+        assert!(edit_usr.contains("- <Picture 1> [aspect_ratio 16:9]<__media__>"));
+        assert!(edit_usr.contains("- <Picture 2> [aspect_ratio 1:1]<__media__>"));
+        assert!(edit_usr.contains("\"replace the mug with a brass lantern\""));
+        assert!(edit_usr.contains("User Aspect Ratio Selection:\n16:9"));
+    }
+
+    #[test]
+    fn scoped_processor_wins_for_tokenizer_and_vision_preprocessor_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_ref = store
+            .put_bytes(&vec![0u8; (4 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+
+        let te_tok = put_wordlevel_tokenizer_json(&store, "te_qwen3vl_tok");
+        let pup_tok = put_wordlevel_tokenizer_json(&store, "pup_qwen35_tok");
+        let te_pre = store
+            .put_bytes(&serde_json::to_vec(&json!({ "min_pixels": 1111, "max_pixels": 2222 })).unwrap())
+            .unwrap();
+        let pup_proc = store
+            .put_bytes(
+                &serde_json::to_vec(&json!({
+                    "image_processor": {
+                        "min_pixels": 65536,
+                        "max_pixels": 1003520,
+                        "image_mean": [0.4, 0.4, 0.4],
+                        "image_std": [0.2, 0.2, 0.2]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen2VLProcessor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: BTreeMap::from([
+                        ("tokenizer.json".into(), te_tok),
+                        ("preprocessor_config.json".into(), te_pre),
+                    ]),
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                    config: Config::new(),
+                    tensors: vec![
+                        make_dummy_tensor("model.language_model.embed_tokens.weight", 0),
+                        make_dummy_tensor("lm_head.weight", 1),
+                    ],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler_processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5Processor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: BTreeMap::from([
+                        ("tokenizer.json".into(), pup_tok),
+                        ("processor_config.json".into(), pup_proc),
+                    ]),
+                    config_file: None,
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&href).unwrap();
+        let pup = ck.header().component("prompt_upsampler").unwrap();
+
+        let tok = load_cozytensors_llm_tokenizer(&ck, pup, &Json::Null)
+            .expect("must load prompt_upsampler_processor tokenizer");
+        assert!(tok.token_to_id("pup_qwen35_tok").is_some());
+        assert!(tok.token_to_id("te_qwen3vl_tok").is_none());
+
+        let mut vision = Qwen3VlVisionConfig::default();
+        apply_qwen3vl_preprocessor_overrides(&ck, pup, &mut vision);
+        assert_eq!(vision.min_pixels, 65_536);
+        assert_eq!(vision.max_pixels, 1_003_520);
+        assert_eq!(vision.image_mean, [0.4, 0.4, 0.4]);
+        assert_eq!(vision.image_std, [0.2, 0.2, 0.2]);
     }
 }

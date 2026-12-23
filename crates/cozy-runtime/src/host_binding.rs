@@ -93,6 +93,9 @@ pub struct AppBinding<'a> {
     pub family: &'static str,
     pub variant_name: &'a str,
     pub primary_checkpoint: Arc<Checkpoint>,
+    /// Primary resolved component name for `primary_checkpoint` (e.g. `"prompt_upsampler"` when
+    /// binding `prunaai/p-h3-image@0.2.1:prompt_upsampler` into `qwen3.5/ask`, or `"transformer"`).
+    pub primary_component: Option<&'a str>,
     pub vae_checkpoint: Option<Arc<Checkpoint>>,
     pub vae_explicit: bool,
     pub text_connector_checkpoint: Option<Arc<Checkpoint>>,
@@ -104,6 +107,8 @@ pub struct AppBinding<'a> {
     pub regenerate_lora_checkpoint: Option<Arc<Checkpoint>>,
     pub flash_vsr_checkpoint: Option<Arc<Checkpoint>>,
     pub slots: Vec<(&'a str, Arc<Checkpoint>)>,
+    /// Optional explicit per-slot component names matching `LoadedSlot.component`.
+    pub slot_components: BTreeMap<&'a str, Option<&'a str>>,
     /// Optional per-slot TensorFS store paths matching `LoadedSlot.store_path`.
     pub slot_store_paths: BTreeMap<&'a str, Option<&'a Path>>,
     /// Slot names explicitly unbound on this `Invoke` (`invoke.sources.get(k) == Some("")`).
@@ -143,6 +148,30 @@ impl AppBinding<'_> {
             .iter()
             .filter(|(k, _)| !self.is_slot_unbound(k))
             .map(|(k, ck)| (*k, ck))
+    }
+
+    /// Return the explicit component name bound to `slot_name`, if any.
+    pub fn slot_component(&self, slot_name: &str) -> Option<&str> {
+        self.slot_components.get(slot_name).copied().flatten()
+    }
+
+    /// Select the explicit component name corresponding to the active DiT/LLM primary checkpoint.
+    pub fn active_primary_component(&self, active_dit: &Arc<Checkpoint>, turbo: bool) -> Option<&str> {
+        let find_comp = |leaf: &str| -> Option<&str> {
+            self.active_slots()
+                .find(|(k, _)| slot_leaf_name(k) == leaf)
+                .and_then(|(k, _)| self.slot_component(k))
+        };
+        let slot_comp = if turbo {
+            find_comp("model").or_else(|| find_comp("full"))
+        } else {
+            find_comp("full").or_else(|| find_comp("model"))
+        };
+        slot_comp.or_else(|| {
+            Arc::ptr_eq(active_dit, &self.primary_checkpoint)
+                .then_some(self.primary_component)
+                .flatten()
+        })
     }
 
     /// Select active `(dit, vae)` checkpoints (`"model"` when `turbo == true`, `"full"` when
@@ -570,6 +599,7 @@ mod tests {
             family: "bi-ref-net",
             variant_name: "test",
             primary_checkpoint: Arc::clone(&full_ck),
+            primary_component: None,
             vae_checkpoint: Some(Arc::clone(&full_ck)),
             vae_explicit: false,
             text_connector_checkpoint: None,
@@ -581,6 +611,7 @@ mod tests {
             regenerate_lora_checkpoint: None,
             flash_vsr_checkpoint: None,
             slots: slots.clone(),
+            slot_components: BTreeMap::new(),
             slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
             invoke_unbound: &empty_unbound,
@@ -627,6 +658,7 @@ mod tests {
                 family: "bi-ref-net",
                 variant_name: "test",
                 primary_checkpoint: Arc::clone(&model_ck),
+                primary_component: None,
                 vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
                 vae_explicit: true,
                 text_connector_checkpoint: None,
@@ -638,6 +670,7 @@ mod tests {
                 regenerate_lora_checkpoint: None,
                 flash_vsr_checkpoint: None,
                 slots: slots_with_vae.clone(),
+                slot_components: BTreeMap::new(),
                 slot_store_paths: BTreeMap::new(),
                 unbound_slots: BTreeSet::from([unbound_key.to_owned()]),
                 invoke_unbound: &empty_unbound,

@@ -20,7 +20,7 @@ use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPackage, EntrypointPrepareHints, EntrypointSlotMount,
     PrepareMeta, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
 };
-use strassen_model::native_llm::check_generative_llm_checkpoint_header;
+use strassen_model::native_llm::{H3ImagePeAssets, check_generative_llm_checkpoint_header};
 use strassen_model::{ModelError, WeightSlots};
 
 /// Default captioning question matching the built-in `qwen3` / `qwen3.5` packages.
@@ -70,6 +70,8 @@ struct LlmSlotMeta {
     has_vision: bool,
     #[serde(default)]
     default_system_prompt: Option<String>,
+    #[serde(default)]
+    h3_pe_assets: Option<H3ImagePeAssets>,
     #[serde(default = "default_vision_fps")]
     vision_sample_fps: f64,
 }
@@ -388,15 +390,32 @@ fn interleave_media_parts<'a, T, Out>(
     parts
 }
 
+fn resolve_turn_system_and_text(
+    plan_system: &str,
+    default_system_prompt: Option<&str>,
+    h3_pe_assets: Option<&H3ImagePeAssets>,
+    turn: &ResolvedTurnPlan,
+    media_sizes: &[(u32, u32)],
+) -> (String, String) {
+    if let Some(h3_pe) = h3_pe_assets
+        && plan_system.trim().is_empty()
+        && turn.history.is_empty()
+        && !turn.text.contains(MEDIA_MARKER)
+    {
+        return h3_pe.format_turn(&turn.text, media_sizes);
+    }
+    let effective_system = if !plan_system.trim().is_empty() {
+        plan_system
+    } else {
+        default_system_prompt.unwrap_or("")
+    };
+    (effective_system.to_owned(), turn.text.clone())
+}
+
 async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<Vec<String>> {
     let meta: LlmSlotMeta = req.config(LLM_META_SLOT)?;
     let model = select_lm_model(&meta.arch)?;
     let slot = meta.slot.as_str();
-    let effective_system = if !plan.system.trim().is_empty() {
-        plan.system.as_str()
-    } else {
-        meta.default_system_prompt.as_deref().unwrap_or("")
-    };
     let reasoning = resolve_reasoning(&meta.arch, plan.thinking, plan.reasoning_effort.as_deref());
 
     let sampling = if plan.temperature <= 0.0 {
@@ -443,6 +462,7 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
 
         // Resolve staged images & timestamped videos through the author API (`ArtifactStore`).
         let mut media_handles: Vec<Media> = Vec::with_capacity(turn.media.len());
+        let mut media_sizes: Vec<(u32, u32)> = Vec::with_capacity(turn.media.len());
         for m in &turn.media {
             if !meta.has_vision {
                 return Err(AuthorError::Unsupported {
@@ -456,12 +476,14 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
             match m {
                 ResolvedMediaItem::Image { artifact_id } => {
                     let img = req.staged_image(artifact_id)?;
+                    media_sizes.push((img.width(), img.height()));
                     media_handles.push(Media::Image(img));
                 }
                 ResolvedMediaItem::Video { artifact_id, fps } => {
                     let video = req.staged_video(artifact_id)?;
                     let sample_fps = fps.unwrap_or(meta.vision_sample_fps) as f32;
                     let frame_times = video.frame_times_secs();
+                    media_sizes.push((video.width(), video.height()));
                     media_handles.push(Media::Video {
                         video,
                         fps: sample_fps,
@@ -471,9 +493,17 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
             }
         }
 
+        let (turn_system, turn_text) = resolve_turn_system_and_text(
+            &plan.system,
+            meta.default_system_prompt.as_deref(),
+            meta.h3_pe_assets.as_ref(),
+            turn,
+            &media_sizes,
+        );
+
         // Build ordered multimodal `UserPart` segments preserving exact `<__media__>` positions.
         let user_parts = interleave_media_parts(
-            turn.text.as_str(),
+            turn_text.as_str(),
             media_handles.as_slice(),
             UserPart::Text,
             UserPart::Media,
@@ -498,8 +528,8 @@ async fn run_llm_plan(req: &mut Request<'_>, plan: &LlmResolvedPlan) -> Result<V
             .collect();
 
         let mut turns: Vec<Turn<'_>> = Vec::with_capacity(turn.history.len() + 2);
-        if !effective_system.is_empty() {
-            turns.push(Turn::System(effective_system));
+        if !turn_system.is_empty() {
+            turns.push(Turn::System(turn_system.as_str()));
         }
         for i in 0..turn.history.len() {
             if let Some(ref up) = hist_user_parts[i] {
@@ -1558,12 +1588,11 @@ fn validate_llm_before_load(
     _hints: &EntrypointPrepareHints,
     weights: &WeightSlots,
 ) -> std::result::Result<(), ModelError> {
-    let ckpt = weights
-        .checkpoint("model")
-        .or_else(|| weights.checkpoint("primary"))
-        .or_else(|| weights.checkpoint("transformer"))
+    let (ckpt, comp) = weights
+        .checkpoint_and_component_by_leaf("model")
+        .or_else(|| weights.checkpoint_and_component_by_leaf("primary"))
+        .or_else(|| weights.checkpoint_and_component_by_leaf("transformer"))
         .ok_or_else(|| ModelError::Weights("missing required LLM model checkpoint".into()))?;
-    let comp = weights.component_name("model");
     check_generative_llm_checkpoint_header(ckpt, comp).map_err(|e| match e {
         strassen::Error::Unsupported(_) => ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable),
         other => ModelError::Strassen(other),
@@ -2148,5 +2177,204 @@ mod tests {
                 "expected invalid draft_policy refusal for {bad:?}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn official_upsamplers_format_system_task_prompts_and_interleave_media_cleanly() {
+        use strassen_model::native_llm::H3_IMAGE_PE_XHIGH_PREAMBLE;
+
+        let pkg = package();
+        let meta_35 = PrepareMeta {
+            application: "qwen3_5:app".into(),
+            ..Default::default()
+        };
+        let staged = test_staged_images();
+
+        // 1. MiniMax-H3-Image PE: T2I & Edit format verbatim checkpoint assets when system is empty.
+        let h3_pe = H3ImagePeAssets {
+            t2i_system: "MiniMax T2I system.".into(),
+            t2i_task: "Schema {{\"expanded_caption\": \"...\"}}\nDraft: {}".into(),
+            edit_task: "MiniMax Edit task.\n".into(),
+        };
+        let h3_t2i_hints = pkg
+            .prepare_invocation(
+                "ask",
+                json!({
+                    "prompt": "a red barn in winter",
+                    "thinking": true,
+                    "max_tokens": 4096,
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "presence_penalty": 0.0,
+                    "stop": ["<|im_end|>", "<|endoftext|>"]
+                }),
+                &meta_35,
+                None,
+            )
+            .expect("MiniMax-H3-Image PE T2I payload must pass strict AskInput validation");
+        let h3_t2i_plan: LlmResolvedPlan =
+            serde_json::from_value(h3_t2i_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
+                .unwrap();
+        let (t2i_sys, t2i_usr) = resolve_turn_system_and_text(
+            &h3_t2i_plan.system,
+            None,
+            Some(&h3_pe),
+            &h3_t2i_plan.turns[0],
+            &[],
+        );
+        assert!(t2i_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        assert!(t2i_sys.contains("MiniMax T2I system."));
+        assert_eq!(
+            t2i_usr,
+            "Schema {\"expanded_caption\": \"...\"}\nDraft: a red barn in winter"
+        );
+
+        let h3_edit_hints = pkg
+            .prepare_invocation(
+                "ask",
+                json!({
+                    "prompt": "User Aspect Ratio Selection: 16:9\n\nchange sky to sunset",
+                    "images": ["img_a", "img_b"],
+                    "thinking": true,
+                    "max_tokens": 4096,
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "presence_penalty": 0.0,
+                    "stop": ["<|im_end|>", "<|endoftext|>"]
+                }),
+                &meta_35,
+                Some(&staged),
+            )
+            .expect("MiniMax-H3-Image PE Edit payload must pass strict AskInput validation");
+        let h3_edit_plan: LlmResolvedPlan =
+            serde_json::from_value(h3_edit_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
+                .unwrap();
+        let (edit_sys, edit_usr) = resolve_turn_system_and_text(
+            &h3_edit_plan.system,
+            None,
+            Some(&h3_pe),
+            &h3_edit_plan.turns[0],
+            &[(1024, 576), (800, 800)],
+        );
+        assert!(edit_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        assert!(edit_usr.contains("- <Picture 1> [aspect_ratio 16:9]<__media__>"));
+        assert!(edit_usr.contains("- <Picture 2> [aspect_ratio 1:1]<__media__>"));
+        let media_pair = ["a.png", "b.png"];
+        let edit_parts = interleave_media_parts(
+            &edit_usr,
+            media_pair.as_slice(),
+            TestPart::Text,
+            |m| TestPart::Media(*m),
+        );
+        assert_eq!(
+            edit_parts.iter().filter(|p| matches!(p, TestPart::Media(_))).count(),
+            2
+        );
+
+        // Explicit system prompt overrides H3ImagePeAssets cleanly.
+        let (override_sys, override_usr) = resolve_turn_system_and_text(
+            "Explicit system override.",
+            Some("Default sys"),
+            Some(&h3_pe),
+            &h3_t2i_plan.turns[0],
+            &[],
+        );
+        assert_eq!(override_sys, "Explicit system override.");
+        assert_eq!(override_usr, "a red barn in winter");
+
+        // 2. Qwen-Image 2.1 enhancer: empty caller system falls back to checkpoint `system_prompt.txt`.
+        let qwen21_hints = pkg
+            .prepare_invocation(
+                "ask",
+                json!({
+                    "prompt": "a red barn in winter",
+                    "thinking": true,
+                    "max_tokens": 16256,
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "presence_penalty": 1.5
+                }),
+                &meta_35,
+                None,
+            )
+            .expect("Qwen-Image 2.1 enhancer payload passes strict AskInput validation");
+        let qwen21_plan: LlmResolvedPlan =
+            serde_json::from_value(qwen21_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
+                .unwrap();
+        let (q21_sys, q21_usr) = resolve_turn_system_and_text(
+            &qwen21_plan.system,
+            Some("Verbatim Qwen-Image 2.1 system_prompt.txt"),
+            None,
+            &qwen21_plan.turns[0],
+            &[],
+        );
+        assert_eq!(q21_sys, "Verbatim Qwen-Image 2.1 system_prompt.txt");
+        assert_eq!(q21_usr, "a red barn in winter");
+
+        // 3. P-H3-Image upsampler: empty system with inline `<Picture N>: <__media__>` markers.
+        let ph3_hints = pkg
+            .prepare_invocation(
+                "ask",
+                json!({
+                    "prompt": "<Picture 1>: <__media__><Picture 2>: <__media__>Edit Image 1: swap mug",
+                    "images": ["img_a", "img_b"],
+                    "thinking": true,
+                    "max_tokens": 1536,
+                    "temperature": 0.0,
+                    "top_p": 1.0
+                }),
+                &meta_35,
+                Some(&staged),
+            )
+            .expect("P-H3-Image upsampler payload passes strict AskInput validation");
+        let ph3_plan: LlmResolvedPlan =
+            serde_json::from_value(ph3_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone()).unwrap();
+        let (ph3_sys, ph3_usr) =
+            resolve_turn_system_and_text(&ph3_plan.system, None, None, &ph3_plan.turns[0], &[(512, 512), (512, 512)]);
+        assert!(ph3_sys.is_empty());
+        assert_eq!(
+            interleave_media_parts(&ph3_usr, media_pair.as_slice(), TestPart::Text, |m| TestPart::Media(*m)),
+            vec![
+                TestPart::Text("<Picture 1>: "),
+                TestPart::Media("a.png"),
+                TestPart::Text("<Picture 2>: "),
+                TestPart::Media("b.png"),
+                TestPart::Text("Edit Image 1: swap mug"),
+            ]
+        );
+
+        // 4. FLUX.3 Klein upsampler: explicit static system prompt + thinking=false.
+        let flux3_hints = pkg
+            .prepare_invocation(
+                "ask",
+                json!({
+                    "system": "You are the prompt upsampler of a text-to-image model.",
+                    "prompt": "TARGET CANVAS: 16:9\na sunlit conservatory",
+                    "thinking": false,
+                    "max_tokens": 3584,
+                    "temperature": 0.0,
+                    "top_p": 0.95,
+                    "presence_penalty": 1.5
+                }),
+                &meta_35,
+                None,
+            )
+            .expect("FLUX.3 Klein upsampler payload passes strict AskInput validation");
+        let flux3_plan: LlmResolvedPlan =
+            serde_json::from_value(flux3_hints.resolved_slot_configs[LLM_PLAN_SLOT].clone())
+                .unwrap();
+        let (f3_sys, f3_usr) = resolve_turn_system_and_text(
+            &flux3_plan.system,
+            Some("Ignored default"),
+            None,
+            &flux3_plan.turns[0],
+            &[],
+        );
+        assert_eq!(f3_sys, "You are the prompt upsampler of a text-to-image model.");
+        assert_eq!(f3_usr, "TARGET CANVAS: 16:9\na sunlit conservatory");
+        assert!(!flux3_plan.thinking);
     }
 }

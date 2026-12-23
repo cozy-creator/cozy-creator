@@ -39,7 +39,7 @@ use crate::host_binding::{
 use crate::media_io::ImageFormat;
 use crate::plugin_host::{
     LLM_TEXT_ENCODER_FAMILIES, ResolvedCheckpoint, TeBinding, check_te_binding_servable,
-    resolve_checkpoint, resolve_checkpoint_for_ckpt,
+    resolve_checkpoint, resolve_checkpoint_for_binding,
 };
 use crate::model_need::{
     AnswerDemux, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
@@ -212,6 +212,8 @@ struct LoadedSlot {
     slot_name: String,
     #[allow(dead_code)]
     checkpoint: Arc<Checkpoint>,
+    #[allow(dead_code)]
+    component: Option<String>,
     #[allow(dead_code)]
     snapshot_path: Option<PathBuf>,
     #[allow(dead_code)]
@@ -1440,7 +1442,14 @@ impl BackgroundPrewarmCoordinator {
                     Ok(None) => {}
                     Err(_) => return,
                 }
-            } else if declared.is_empty() && primary.is_none() && let Ok(resolved) = resolve_checkpoint_for_ckpt(&ck) {
+            } else if declared.is_empty()
+                && primary.is_none()
+                && let Ok(resolved) = resolve_checkpoint_for_binding(
+                    &ck,
+                    is_llm_application(&binding.application),
+                    &binding.components,
+                )
+            {
                 primary = Some((ck, resolved));
             }
         }
@@ -2200,10 +2209,18 @@ impl ExecutorSession {
         };
 
         let primary_checkpoint = Arc::clone(&loaded.primary_checkpoint);
-        let owned_slots: Vec<(String, Arc<Checkpoint>, Option<PathBuf>)> = loaded
+        let primary_component = Some(loaded.model.component_name().to_owned());
+        let owned_slots: Vec<(String, Arc<Checkpoint>, Option<String>, Option<PathBuf>)> = loaded
             .slots
             .iter()
-            .map(|(k, s)| (k.clone(), Arc::clone(&s.checkpoint), s.store_path.clone()))
+            .map(|(k, s)| {
+                (
+                    k.clone(),
+                    Arc::clone(&s.checkpoint),
+                    s.component.clone(),
+                    s.store_path.clone(),
+                )
+            })
             .collect();
         let tokenizer = loaded.tokenizer.clone();
         let tokenizer_2 = loaded.tokenizer_2.clone();
@@ -2248,16 +2265,21 @@ impl ExecutorSession {
             let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
             let slots_view: Vec<(&str, Arc<Checkpoint>)> = owned_slots
                 .iter()
-                .map(|(k, ck, _)| (k.as_str(), Arc::clone(ck)))
+                .map(|(k, ck, _, _)| (k.as_str(), Arc::clone(ck)))
+                .collect();
+            let slot_components: BTreeMap<&str, Option<&str>> = owned_slots
+                .iter()
+                .map(|(k, _, comp, _)| (k.as_str(), comp.as_deref()))
                 .collect();
             let slot_store_paths: BTreeMap<&str, Option<&Path>> = owned_slots
                 .iter()
-                .map(|(k, _, p)| (k.as_str(), p.as_deref()))
+                .map(|(k, _, _, p)| (k.as_str(), p.as_deref()))
                 .collect();
             let binding = AppBinding {
                 family,
                 variant_name: &variant_name,
                 primary_checkpoint,
+                primary_component: primary_component.as_deref(),
                 vae_checkpoint: None,
                 vae_explicit: false,
                 audio_vae_checkpoint: None,
@@ -2269,6 +2291,7 @@ impl ExecutorSession {
                 flash_vsr_checkpoint: None,
                 text_connector_checkpoint: None,
                 slots: slots_view,
+                slot_components,
                 slot_store_paths,
                 unbound_slots,
                 invoke_unbound: &invoke.unbound,
@@ -3934,7 +3957,12 @@ impl ExecutorSession {
                 }
             }
 
-            let is_llm_app = is_llm_application(&construction_application);
+            let is_llm_app = is_llm_application(&construction_application)
+                || construction_interface
+                    .as_ref()
+                    .and_then(|doc| doc.get("family"))
+                    .and_then(Value::as_str)
+                    == Some("llm");
             let is_explicit_te_for_non_llm = !is_llm_app
                 && (slot_lower == "text_encoder"
                     || slot_lower == "text_encoder_2"
@@ -3947,9 +3975,13 @@ impl ExecutorSession {
             let primary_is_llm = primary
                 .as_ref()
                 .is_some_and(|(_, m)| m.family() == "llm");
+            let mut slot_component: Option<String> = None;
             if let Some(selection) = declared.get(&idx) {
                 match selection.bind(ck.header(), &binding.components, primary.is_some()) {
-                    Ok(Some(model)) => primary = Some((Arc::clone(&ck), model)),
+                    Ok(Some(model)) => {
+                        slot_component = Some(model.component_name().to_owned());
+                        primary = Some((Arc::clone(&ck), model));
+                    }
                     Ok(None) => {}
                     Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
                 }
@@ -3958,17 +3990,18 @@ impl ExecutorSession {
                 && !is_explicit_te_for_non_llm
                 && (primary.is_none() || primary_is_face_identity || primary_is_llm)
             {
-                match resolve_checkpoint_for_ckpt(&ck) {
+                match resolve_checkpoint_for_binding(&ck, is_llm_app, &binding.components) {
                     Ok(model) => {
                         let should_replace = match primary.as_ref().map(|(_, m)| m.family()) {
                             None => true,
-                            Some("llm") => model.family() != "llm",
+                            Some("llm") => !is_llm_app && model.family() != "llm",
                             Some("face-identity") => {
                                 model.family() != "face-identity" && model.family() != "llm"
                             }
                             Some(_) => false,
                         };
                         if should_replace {
+                            slot_component = Some(model.component_name().to_owned());
                             primary = Some((Arc::clone(&ck), model));
                         }
                     }
@@ -3979,12 +4012,35 @@ impl ExecutorSession {
                     }
                 }
             }
+            if slot_component.is_none() {
+                let non_empty: Vec<&str> = binding
+                    .components
+                    .iter()
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if non_empty.len() == 1 {
+                    slot_component = Some(non_empty[0].to_owned());
+                } else if !non_empty.is_empty() {
+                    slot_component = non_empty
+                        .iter()
+                        .copied()
+                        .find(|&c| {
+                            ck.header()
+                                .component(c)
+                                .is_some_and(|comp| !comp.tensors.is_empty())
+                        })
+                        .map(str::to_owned);
+                }
+            }
 
             slots.insert(
                 slot_name.clone(),
                 LoadedSlot {
                     slot_name,
                     checkpoint: ck,
+                    component: slot_component,
                     snapshot_path: (!binding.snapshot.is_empty())
                         .then(|| PathBuf::from(&binding.snapshot)),
                     store_path,
@@ -6999,6 +7055,11 @@ impl ExecutorSession {
             .iter()
             .map(|(k, s)| (k.as_str(), Arc::clone(&s.checkpoint)))
             .collect();
+        let slot_components: BTreeMap<&str, Option<&str>> = loaded
+            .slots
+            .iter()
+            .map(|(k, s)| (k.as_str(), s.component.as_deref()))
+            .collect();
         let slot_store_paths: BTreeMap<&str, Option<&Path>> = loaded
             .slots
             .iter()
@@ -7008,6 +7069,7 @@ impl ExecutorSession {
             family,
             variant_name: &variant_name,
             primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
+            primary_component: Some(loaded.model.component_name()),
             vae_checkpoint: loaded.vae_checkpoint.clone(),
             vae_explicit: loaded.vae_explicit,
             audio_vae_checkpoint: loaded.audio_vae_checkpoint.clone(),
@@ -7019,6 +7081,7 @@ impl ExecutorSession {
             flash_vsr_checkpoint: loaded.flash_vsr_checkpoint.clone(),
             text_connector_checkpoint: loaded.text_connector_checkpoint.clone(),
             slots: slots_view,
+            slot_components,
             slot_store_paths,
             unbound_slots,
             invoke_unbound: &invoke.unbound,
@@ -11154,8 +11217,37 @@ fn load_tokenizer_from_checkpoint(
     checkpoint: &Checkpoint,
     binding: &executor_api::Binding,
 ) -> Option<Tokenizer> {
-    // 1. Check embedded `tokenizer.json` asset in any component of the TensorFS checkpoint.
+    // 1. Check embedded `tokenizer.json` asset in the TensorFS checkpoint, prioritizing components
+    //    explicitly selected by `binding.components` and their scoped `{comp}_processor` /
+    //    `{comp}_tokenizer` companions before falling back to other components.
+    let mut ordered_comps = Vec::with_capacity(checkpoint.components().len());
+    let mut seen_comps = BTreeSet::new();
+    for raw in &binding.components {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(comp) = checkpoint.header().component(name)
+            && seen_comps.insert(comp.name.as_str())
+        {
+            ordered_comps.push(comp);
+        }
+        let scoped_proc = format!("{name}_processor");
+        let scoped_tok = format!("{name}_tokenizer");
+        for scoped in [scoped_proc.as_str(), scoped_tok.as_str()] {
+            if let Some(comp) = checkpoint.header().component(scoped)
+                && seen_comps.insert(comp.name.as_str())
+            {
+                ordered_comps.push(comp);
+            }
+        }
+    }
     for comp in checkpoint.components() {
+        if seen_comps.insert(comp.name.as_str()) {
+            ordered_comps.push(comp);
+        }
+    }
+    for comp in ordered_comps {
         for (asset_name, obj_ref) in &comp.assets {
             if asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json") {
                 // Never fire a multi-GB `ModelNeed` download for an unfetched weight-bearing
@@ -13278,6 +13370,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.full".into(),
                 checkpoint: Arc::clone(&full_ck),
+                component: None,
                 snapshot_path: None,
                 store_path: None,
             },
@@ -13287,6 +13380,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.model".into(),
                 checkpoint: Arc::clone(&model_ck),
+                component: None,
                 snapshot_path: None,
                 store_path: None,
             },
@@ -13379,6 +13473,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.vae".into(),
                 checkpoint: Arc::clone(&explicit_vae_ck),
+                component: None,
                 snapshot_path: None,
                 store_path: None,
             },
@@ -14609,6 +14704,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "generate.models.model".into(),
                 checkpoint: Arc::clone(&primary_ck),
+                component: None,
                 snapshot_path: None,
                 store_path: Some(dir.path().to_path_buf()),
             },
@@ -14808,6 +14904,7 @@ mod tests {
                 LoadedSlot {
                     slot_name: name.to_owned(),
                     checkpoint: ck,
+                    component: None,
                     snapshot_path: None,
                     store_path: None,
                 },
@@ -14865,6 +14962,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "prepare.models.vae".to_owned(),
                 checkpoint: prepare_vae_ck,
+                component: None,
                 snapshot_path: None,
                 store_path: None,
             },
@@ -16667,6 +16765,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             family: "minimax-h3",
             variant_name: "minimax-h3-fl2va",
             primary_checkpoint: Arc::clone(&primary_ck),
+            primary_component: None,
             vae_checkpoint: None,
             vae_explicit: false,
             text_connector_checkpoint: None,
@@ -16678,6 +16777,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             regenerate_lora_checkpoint: None,
             flash_vsr_checkpoint: None,
             slots: Vec::new(),
+            slot_components: BTreeMap::new(),
             slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
             invoke_unbound: &empty_unbound,
@@ -17918,5 +18018,246 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let err = prepare_gpu_park_release(&ws, 0, &dyn_sink)
             .expect_err("poisoned CUDA context must fail park release hook");
         assert!(err.contains("poisoned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn load_qwen35_accepts_ph3_prompt_upsampler_component_and_refuses_unscoped_or_foreign() {
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
+            Tensor as TfsTensor,
+        };
+
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let align = tensorfs::format::ALIGN;
+        let mut cursor = 0u64;
+        let mut alloc_tensor = |key: &str, dtype: Dtype, shape: Vec<u64>| {
+            cursor = (cursor + align - 1) & !(align - 1);
+            let length = dtype.byte_len(&shape).unwrap();
+            let offset = cursor;
+            cursor += length;
+            TfsTensor {
+                key: key.to_owned(),
+                dtype,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length,
+                }),
+            }
+        };
+
+        let transformer_tensors = vec![
+            alloc_tensor("audio_proj_in.weight", Dtype::BF16, vec![64, 32]),
+            alloc_tensor("token_refiner.final_norm.weight", Dtype::BF16, vec![64]),
+            alloc_tensor(
+                "transformer_blocks.0.adaln_proj.table",
+                Dtype::BF16,
+                vec![1, 6, 64],
+            ),
+        ];
+        let connector_tensors = vec![
+            alloc_tensor("input_mean", Dtype::F32, vec![4]),
+            alloc_tensor("input_std", Dtype::F32, vec![4]),
+            alloc_tensor("proj.weight", Dtype::F32, vec![4, 4]),
+            alloc_tensor("output_mean", Dtype::F32, vec![4]),
+            alloc_tensor("output_std", Dtype::F32, vec![4]),
+            alloc_tensor("sink_embedding", Dtype::F32, vec![4]),
+        ];
+        let te_tensors = vec![alloc_tensor(
+            "model.language_model.embed_tokens.weight",
+            Dtype::BF16,
+            vec![16, 16],
+        )];
+        let pup_tensors = vec![
+            alloc_tensor(
+                "model.language_model.embed_tokens.weight",
+                Dtype::BF16,
+                vec![16, 16],
+            ),
+            alloc_tensor(
+                "model.language_model.layers.0.mlp.gate_proj.weight",
+                Dtype::BF16,
+                vec![16, 16],
+            ),
+            alloc_tensor("lm_head.weight", Dtype::BF16, vec![16, 16]),
+        ];
+        cursor = (cursor + align - 1) & !(align - 1);
+        let chunk_ref = store.put_bytes(&vec![0u8; cursor as usize]).unwrap();
+
+        let mk_tok = |marker: &str| {
+            let bytes = serde_json::to_vec(&json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": { "type": "Whitespace" },
+                "post_processor": null,
+                "decoder": null,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": { "<unk>": 0, marker: 1 },
+                    "unk_token": "<unk>"
+                }
+            }))
+            .unwrap();
+            store.put_bytes(&bytes).unwrap()
+        };
+        let te_tok_ref = mk_tok("te_qwen3vl_tok");
+        let pup_tok_ref = mk_tok("pup_qwen35_tok");
+
+        let te_cfg = json!({ "model_type": "qwen3_vl", "tie_word_embeddings": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        let pup_cfg = json!({ "model_type": "qwen3_5", "tie_word_embeddings": false })
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "PH3Image"),
+                    config: Config::new(),
+                    tensors: transformer_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "text_connector".into(),
+                    class: ClassRef::new("cozy", "0.30.0", "TextConnector"),
+                    config: Config::new(),
+                    tensors: connector_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3VLModel"),
+                    config: te_cfg,
+                    tensors: te_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen2VLProcessor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: BTreeMap::from([("tokenizer.json".into(), te_tok_ref)]),
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                    config: pup_cfg,
+                    tensors: pup_tensors,
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "prompt_upsampler_processor".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3_5Processor"),
+                    config: Config::new(),
+                    tensors: vec![],
+                    assets: BTreeMap::from([("tokenizer.json".into(), pup_tok_ref)]),
+                    config_file: None,
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let snapshot = format!("sha256:{}", href.sha256);
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            root: Some(dir.path().to_path_buf()),
+            ..ServerConfig::default()
+        })
+        .with_simulated_device_total_mem(Some(24 * GIB));
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "qwen3_5:app".into();
+        start.gpu_memory_limit = Some(24 * GIB);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+
+        let mk_load = |construction: &str, components: Vec<String>| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![Binding {
+                    model_binding_path: "ask.models.model".into(),
+                    model_parameter_name: "model".into(),
+                    application: "qwen3_5:app".into(),
+                    store: dir.path().to_string_lossy().into_owned(),
+                    snapshot: snapshot.clone(),
+                    components,
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            }))
+        };
+
+        // 1. Explicit `components: ["prompt_upsampler"]` succeeds, binds `"prompt_upsampler"`, and
+        //    loads the scoped `prompt_upsampler_processor` tokenizer (NOT `processor`).
+        let ok_frame = session
+            .handle_command(mk_load("ph3-pup-ok", vec!["prompt_upsampler".into()]))
+            .unwrap();
+        assert!(
+            ok_frame.ok,
+            "qwen3.5/ask must load p-h3-image:prompt_upsampler cleanly: {} ({})",
+            ok_frame.code, ok_frame.detail
+        );
+        let loaded = &session.constructions["ph3-pup-ok"];
+        assert_eq!(loaded.family(), "llm");
+        assert_eq!(loaded.model.component_name(), "prompt_upsampler");
+        assert_eq!(
+            loaded.slots["ask.models.model"].component.as_deref(),
+            Some("prompt_upsampler")
+        );
+        let tok = loaded.tokenizer.as_ref().expect("tokenizer loaded");
+        assert!(tok.token_to_id("pup_qwen35_tok").is_some());
+        assert!(tok.token_to_id("te_qwen3vl_tok").is_none());
+
+        // 2. Unscoped `components: []` refuses cleanly with `weight_validation_failed`.
+        let unscoped = session
+            .handle_command(mk_load("ph3-unscoped", vec![]))
+            .unwrap();
+        assert!(!unscoped.ok);
+        assert_eq!(unscoped.code, "weight_validation_failed");
+        assert!(
+            unscoped.detail.contains("p-h3-image"),
+            "unexpected detail: {}",
+            unscoped.detail
+        );
+
+        // 3. Explicit `components: ["transformer"]` refuses cleanly with `weight_validation_failed`.
+        let foreign_dit = session
+            .handle_command(mk_load("ph3-dit", vec!["transformer".into()]))
+            .unwrap();
+        assert!(!foreign_dit.ok);
+        assert_eq!(foreign_dit.code, "weight_validation_failed");
+
+        // 4. Explicit `components: ["text_encoder"]` refuses loudly as encode-only.
+        let encode_only = session
+            .handle_command(mk_load("ph3-te", vec!["text_encoder".into()]))
+            .unwrap();
+        assert!(!encode_only.ok);
+        assert!(
+            encode_only.detail.contains("encode-only"),
+            "unexpected detail: {}",
+            encode_only.detail
+        );
     }
 }

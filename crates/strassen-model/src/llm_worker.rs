@@ -351,19 +351,16 @@ impl WorkerLlmHost {
         let mut native_llm_slot: Option<(String, MountedNativeLlm)> = None;
 
         for slot in &plan.slots {
-            let ckpt_opt = weights
-                .checkpoint(&slot.weight_slot)
-                .or_else(|| weights.checkpoint_by_leaf(&slot.weight_slot))
+            let ckpt_and_comp = weights
+                .checkpoint_and_component_by_leaf(&slot.weight_slot)
                 .or_else(|| {
-                    slot.fallback_weight_slots.iter().find_map(|s| {
-                        weights
-                            .checkpoint(s)
-                            .or_else(|| weights.checkpoint_by_leaf(s))
-                    })
+                    slot.fallback_weight_slots
+                        .iter()
+                        .find_map(|s| weights.checkpoint_and_component_by_leaf(s))
                 });
             match &slot.kind {
                 SlotMountKind::NativeLlm => {
-                    let Some(ckpt) = ckpt_opt else {
+                    let Some((ckpt, comp)) = ckpt_and_comp else {
                         if slot.required {
                             return Err(ModelError::Weights(format!(
                                 "missing required native LLM checkpoint slot `{}`",
@@ -372,7 +369,6 @@ impl WorkerLlmHost {
                         }
                         continue;
                     };
-                    let comp = weights.component_name(&slot.weight_slot);
                     let (mounted, llm_meta) = mount_native_llm_checkpoint_slot(
                         &store,
                         &slot.slot_name,

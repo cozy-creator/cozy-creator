@@ -51,8 +51,8 @@ use crate::entrypoint_pkg::{
 use crate::error::{ModelError, Result};
 use crate::native_llm::{
     MountedNativeLlm, check_generative_llm_checkpoint_header, find_sibling_mmproj_gguf,
-    inspect_cozytensors_te_arch, inspect_gguf_te_arch, load_checkpoint_system_prompt,
-    mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
+    inspect_cozytensors_te_arch, inspect_gguf_te_arch, load_checkpoint_h3_image_pe_assets,
+    load_checkpoint_system_prompt, mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
 };
 use crate::text_encoder::{
     TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
@@ -356,7 +356,8 @@ pub(crate) fn mount_native_llm_checkpoint_slot(
             }
             other => ModelError::Strassen(other),
         })?;
-    let default_system_prompt = load_checkpoint_system_prompt(ckpt);
+    let default_system_prompt = load_checkpoint_system_prompt(ckpt, Some(&comp_name));
+    let h3_pe_assets = load_checkpoint_h3_image_pe_assets(ckpt, Some(&comp_name));
     let vision_sample_fps = mounted
         .config_json
         .get("vision")
@@ -369,6 +370,7 @@ pub(crate) fn mount_native_llm_checkpoint_slot(
         "slot": slot_name,
         "has_vision": mounted.has_vision,
         "default_system_prompt": default_system_prompt,
+        "h3_pe_assets": h3_pe_assets,
         "vision_sample_fps": vision_sample_fps,
         "retained_layers": mounted.retained_layers,
     });
@@ -1715,7 +1717,14 @@ impl HostAuthorSession {
                     self.declared_roles.insert(slot.slot_name.clone());
                 }
                 SlotMountKind::NativeLlm => {
-                    let Some(ckpt) = resolve_ckpt() else {
+                    let ckpt_and_comp = weights
+                        .checkpoint_and_component_by_leaf(&slot.weight_slot)
+                        .or_else(|| {
+                            slot.fallback_weight_slots
+                                .iter()
+                                .find_map(|s| weights.checkpoint_and_component_by_leaf(s))
+                        });
+                    let Some((ckpt, comp)) = ckpt_and_comp else {
                         if slot.required {
                             return Err(ModelError::Weights(format!(
                                 "missing required native LLM checkpoint slot `{}`",
@@ -1724,7 +1733,6 @@ impl HostAuthorSession {
                         }
                         continue;
                     };
-                    let comp = weights.component_name(&slot.weight_slot);
                     let (mounted, llm_meta) = mount_native_llm_checkpoint_slot(
                         &self.store,
                         &slot.slot_name,
