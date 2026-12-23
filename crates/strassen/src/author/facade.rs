@@ -5414,9 +5414,7 @@ impl RequestHost for SessionRequestHost<'_> {
         recurrent_in_handles: &[u64],
         recurrent_out_handles: &[u64],
     ) -> AuthorResult<Option<Vec<u8>>> {
-        if let Some(err) = self.wait_permit_error() {
-            return Err(err);
-        }
+        self.ensure_device_ready()?;
         let mut dev_refs = Vec::with_capacity(direct_handles.len());
         for &hid in direct_handles {
             let Some(dev) = self.handles.get(&hid) else {
