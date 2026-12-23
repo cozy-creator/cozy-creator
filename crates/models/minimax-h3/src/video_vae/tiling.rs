@@ -673,18 +673,26 @@ pub fn normalize_rgb8_frames_to_ncthw(
     let thw = frames * height * width;
     let hw = height * width;
     let mut out = vec![0.0f32; 3 * thw];
-    for t in 0..frames {
-        for y in 0..height {
-            for x in 0..width {
-                let src = ((t * height + y) * width + x) * 3;
-                let dst_spatial = t * hw + y * width + x;
-                for c in 0..3 {
-                    let v = f32::from(rgb8[src + c]) / 255.0;
-                    out[c * thw + dst_spatial] = (v - PIXEL_MEAN[c]) / PIXEL_STD[c];
-                }
-            }
-        }
+    if expected == 0 {
+        return Ok(out);
     }
+    let (r_plane, gb_planes) = out.split_at_mut(thw);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(thw);
+    let inv_std = [1.0 / PIXEL_STD[0], 1.0 / PIXEL_STD[1], 1.0 / PIXEL_STD[2]];
+    r_plane
+        .par_chunks_mut(hw)
+        .zip(g_plane.par_chunks_mut(hw))
+        .zip(b_plane.par_chunks_mut(hw))
+        .enumerate()
+        .for_each(|(t, ((rf, gf), bf))| {
+            let src_frame = &rgb8[t * hw * 3..(t + 1) * hw * 3];
+            for p in 0..hw {
+                let s = p * 3;
+                rf[p] = (f32::from(src_frame[s]) / 255.0 - PIXEL_MEAN[0]) * inv_std[0];
+                gf[p] = (f32::from(src_frame[s + 1]) / 255.0 - PIXEL_MEAN[1]) * inv_std[1];
+                bf[p] = (f32::from(src_frame[s + 2]) / 255.0 - PIXEL_MEAN[2]) * inv_std[2];
+            }
+        });
     Ok(out)
 }
 

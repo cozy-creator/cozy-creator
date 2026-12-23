@@ -13128,6 +13128,29 @@ fn conv2d_im2col_halves(len: usize) -> ((usize, usize), (usize, usize)) {
     ((0, half), (half, len - half))
 }
 
+/// Total planned workspace slice bytes for a cuDNN 9 5D NCDHW Conv3d (`ndhwc_scratch` aligned to
+/// 256 bytes, followed by `workspace`), or `0` when cuDNN is absent / declines the shape and
+/// execution falls back to the zero-workspace `conv3d_*` kernel.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn conv3d_cudnn_workspace_bytes(cudnn: Option<(usize, usize)>) -> usize {
+    cudnn.map_or(0, |(scratch, ws)| {
+        scratch
+            .checked_next_multiple_of(256)
+            .and_then(|at| at.checked_add(ws))
+            .unwrap_or(0)
+    })
+}
+
+/// `(offset, bytes)` of cuDNN's NDHWC scratch and workspace inside a planned slice of `len` bytes.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn conv3d_cudnn_spans(
+    (scratch, ws): (usize, usize),
+    len: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    let at = scratch.checked_next_multiple_of(256)?;
+    (at.checked_add(ws)? <= len).then_some(((0, at), (at, len - at)))
+}
+
 #[cfg(test)]
 mod workspace_query_tests {
     use super::*;
@@ -13189,6 +13212,19 @@ mod workspace_query_tests {
             }
         }
         assert_eq!(bf16_conv2d_cudnn_spans((300, 1000), 1279), None);
+    }
+
+    #[test]
+    fn conv3d_cudnn_workspace_and_spans_align_and_bound() {
+        assert_eq!(conv3d_cudnn_workspace_bytes(None), 0);
+        for need in [(0, 4096), (300, 1000), (3000, 1 << 20), (1 << 22, 0)] {
+            let len = conv3d_cudnn_workspace_bytes(Some(need));
+            let ((s_at, s), (ws_at, ws)) = conv3d_cudnn_spans(need, len).unwrap();
+            assert_eq!(s_at, 0);
+            assert!(s >= need.0 && ws >= need.1 && ws_at == s && ws_at + ws == len);
+            assert_eq!(ws_at % 256, 0);
+        }
+        assert_eq!(conv3d_cudnn_spans((300, 1000), 1511), None);
     }
 }
 
@@ -13995,6 +14031,51 @@ impl LiveExecBackend {
                     .and_then(|b| {
                         b.ok_or_else(|| Error::Unsupported("cuDNN conv2d declined".into()))
                     })
+            }
+            (
+                "cudnn_conv3d_workspace_bytes",
+                OpKind::Conv3d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    stride,
+                    padding,
+                    groups,
+                    bias,
+                    ..
+                },
+            ) => {
+                if *groups != 1 {
+                    return Ok(0);
+                }
+                let x = input(0, 5)?;
+                let bias_ok = bias.is_none()
+                    || match x.dtype {
+                        DType::Bf16 => cuda
+                            .conv_vae_ops()
+                            .is_some_and(|cv| cv.has_add_nchw_bias_bf16()),
+                        DType::Fp16 => cuda
+                            .conv_vae_ops()
+                            .is_some_and(|cv| cv.has_add_nchw_bias_f16()),
+                        DType::F32 => cuda.ops().has_add_nchw_bias_f32(),
+                        _ => false,
+                    };
+                if !bias_ok {
+                    return Ok(0);
+                }
+                let cudnn = cuda.ops().conv3d_cudnn_bytes(
+                    x.dtype,
+                    x.shape[0],
+                    *in_channels,
+                    x.shape[2],
+                    x.shape[3],
+                    x.shape[4],
+                    *out_channels,
+                    *kernel,
+                    *stride,
+                    *padding,
+                );
+                Ok(conv3d_cudnn_workspace_bytes(cudnn) as u64)
             }
             // The arm splits the slice into 256-aligned im2col and output halves; each holds at
             // least one output row strip.
@@ -18512,15 +18593,16 @@ impl LiveExecBackend {
                 kernel,
                 stride,
                 padding,
+                groups,
                 weight,
                 bias,
-                ..
             } => {
                 let in_desc = input_descs[0];
-                let batch = in_desc.shape[0] as i32;
-                let t_in = in_desc.shape[2] as i32;
-                let h_in = in_desc.shape[3] as i32;
-                let w_in = in_desc.shape[4] as i32;
+                let out_desc = output_descs[0];
+                let batch_u = in_desc.shape[0];
+                let t_in_u = in_desc.shape[2];
+                let h_in_u = in_desc.shape[3];
+                let w_in_u = in_desc.shape[4];
                 let x_ptr = ptr_of(&input_slices[0].1)?;
                 let out_ptr = ptr_of(&output_slices[0].1)?;
                 let w_ptr = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
@@ -18528,6 +18610,116 @@ impl LiveExecBackend {
                     Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
                     None => None,
                 };
+                if *groups == 1
+                    && let Some(ws) = workspace_slice
+                    && ws.len > 0
+                {
+                    let bias_ok = b_ptr.is_none()
+                        || match in_desc.dtype {
+                            DType::Bf16 => cuda
+                                .conv_vae_ops()
+                                .is_some_and(|cv| cv.has_add_nchw_bias_bf16()),
+                            DType::Fp16 => cuda
+                                .conv_vae_ops()
+                                .is_some_and(|cv| cv.has_add_nchw_bias_f16()),
+                            DType::F32 => cuda.ops().has_add_nchw_bias_f32(),
+                            _ => false,
+                        };
+                    if bias_ok {
+                        let (base, len) = (ptr_of(ws)?, ws.len as usize);
+                        let spans = cuda
+                            .ops()
+                            .conv3d_cudnn_bytes(
+                                in_desc.dtype,
+                                batch_u,
+                                *in_channels,
+                                t_in_u,
+                                h_in_u,
+                                w_in_u,
+                                *out_channels,
+                                *kernel,
+                                *stride,
+                                *padding,
+                            )
+                            .and_then(|need| conv3d_cudnn_spans(need, len));
+                        if let Some((scratch_span, ws_span)) = spans {
+                            let view = |(at, bytes): (usize, usize)| ArenaSliceMemView {
+                                ptr: base + at as u64,
+                                bytes,
+                            };
+                            let ran = cuda
+                                .ops()
+                                .conv3d_cudnn_planned(
+                                    in_desc.dtype,
+                                    x_ptr,
+                                    w_ptr,
+                                    out_ptr,
+                                    batch_u,
+                                    *in_channels,
+                                    t_in_u,
+                                    h_in_u,
+                                    w_in_u,
+                                    *out_channels,
+                                    *kernel,
+                                    *stride,
+                                    *padding,
+                                    &view(scratch_span),
+                                    &view(ws_span),
+                                    stream,
+                                )
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                            if ran {
+                                if let Some(bp) = b_ptr {
+                                    let spatial_out =
+                                        out_desc.shape[2] * out_desc.shape[3] * out_desc.shape[4];
+                                    match in_desc.dtype {
+                                        DType::Bf16 => cuda
+                                            .conv_vae_ops()
+                                            .expect("checked has_add_nchw_bias_bf16")
+                                            .add_nchw_bias_bf16(
+                                                out_ptr,
+                                                bp,
+                                                batch_u,
+                                                *out_channels,
+                                                spatial_out,
+                                                stream,
+                                            )
+                                            .map_err(|e| map_strassen_err(&node.name, 0, e))?,
+                                        DType::Fp16 => cuda
+                                            .conv_vae_ops()
+                                            .expect("checked has_add_nchw_bias_f16")
+                                            .add_nchw_bias_f16(
+                                                out_ptr,
+                                                bp,
+                                                batch_u,
+                                                *out_channels,
+                                                spatial_out,
+                                                stream,
+                                            )
+                                            .map_err(|e| map_strassen_err(&node.name, 0, e))?,
+                                        DType::F32 => cuda
+                                            .ops()
+                                            .add_nchw_bias_f32(
+                                                out_ptr,
+                                                bp,
+                                                batch_u as i32,
+                                                *out_channels as i32,
+                                                spatial_out as i64,
+                                                stream,
+                                            )
+                                            .map_err(|e| map_strassen_err(&node.name, 0, e))?,
+                                        _ => {}
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let batch = batch_u as i32;
+                let t_in = t_in_u as i32;
+                let h_in = h_in_u as i32;
+                let w_in = w_in_u as i32;
                 let res = match in_desc.dtype {
                     DType::Bf16 => cuda.ops().conv3d_bf16(
                         x_ptr,

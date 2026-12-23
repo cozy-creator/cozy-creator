@@ -7208,6 +7208,134 @@ impl StrassenKernelOps {
         Ok((ws >= 0).then_some((ws as u64).saturating_add(scratch as u64)))
     }
 
+    /// `(ndhwc_scratch, workspace)` bytes cuDNN 9 needs for this 5D NCDHW Conv3d (`BF16`, `FP16`,
+    /// or `F32`), or `None` when cuDNN is not loaded or declines the shape. Builds (then reuses)
+    /// the cached cuDNN plan with zero GPU allocation, so preparation can size a planned workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_cudnn_bytes(
+        &self,
+        dtype: crate::DType,
+        n: usize,
+        c_in: usize,
+        d_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        pad: [usize; 3],
+    ) -> Option<(usize, usize)> {
+        let (dtype_code, has_sym) = match dtype {
+            crate::DType::Bf16 => (0, self.sidecar.has_cudnn_conv3d()),
+            crate::DType::F32 => (1, self.sidecar.has_cudnn_conv3d()),
+            crate::DType::Fp16 => (2, self.sidecar.has_cudnn_conv3d_f16()),
+            _ => return None,
+        };
+        if !has_sym {
+            return None;
+        }
+        let cudnn = self.sidecar.cudnn()?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        let i = |v: usize| c_int::try_from(v).ok();
+        let (ws, scratch) = query_cudnn_conv3d_ws_bytes(
+            cudnn,
+            i(n)?,
+            i(c_in)?,
+            i(d_in)?,
+            i(h_in)?,
+            i(w_in)?,
+            i(c_out)?,
+            i(kernel[0])?,
+            i(kernel[1])?,
+            i(kernel[2])?,
+            i(stride[0])?,
+            i(stride[1])?,
+            i(stride[2])?,
+            i(pad[0])?,
+            i(pad[0])?,
+            i(pad[1])?,
+            i(pad[2])?,
+            1,
+            1,
+            1,
+            dtype_code,
+            false,
+        )?;
+        Some((scratch, ws))
+    }
+
+    /// One cuDNN 9 5D NCDHW Conv3d launch on caller-planned NDHWC scratch and workspace (sized by
+    /// [`Self::conv3d_cudnn_bytes`]); never allocates. `Ok(false)` when cuDNN is absent or
+    /// declines the shape, so the caller can fall back; buffers found too small are an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_cudnn_planned(
+        &self,
+        dtype: crate::DType,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        out: CuDevicePtr,
+        n: usize,
+        c_in: usize,
+        d_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        pad: [usize; 3],
+        scratch: &impl DeviceMemView,
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        let Some(cudnn) = self.sidecar.cudnn() else {
+            return Ok(false);
+        };
+        let (op_name, func_ex) = match dtype {
+            crate::DType::Bf16 => ("cudnn_conv3d_bf16_ex", cudnn.conv3d_bf16_ex),
+            crate::DType::Fp16 => ("cudnn_conv3d_f16_ex", cudnn.conv3d_f16_ex),
+            crate::DType::F32 => ("cudnn_conv3d_f32_ex", cudnn.conv3d_f32_ex),
+            _ => return Ok(false),
+        };
+        let Some(func_ex) = func_ex else {
+            return Ok(false);
+        };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        // SAFETY: Caller supplies valid NCDHW buffers matching `dtype` and live, disjoint
+        // scratch and workspace slices on `stream`; the sidecar checks both sizes before launching.
+        let rc = unsafe {
+            func_ex(
+                x as *const c_void,
+                weight as *const c_void,
+                out as *mut c_void,
+                n as c_int,
+                c_in as c_int,
+                d_in as c_int,
+                h_in as c_int,
+                w_in as c_int,
+                c_out as c_int,
+                kernel[0] as c_int,
+                kernel[1] as c_int,
+                kernel[2] as c_int,
+                stride[0] as c_int,
+                stride[1] as c_int,
+                stride[2] as c_int,
+                pad[0] as c_int,
+                pad[0] as c_int,
+                pad[1] as c_int,
+                pad[2] as c_int,
+                1,
+                1,
+                1,
+                scratch.ptr() as *mut c_void,
+                scratch.bytes(),
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        classify_cudnn_try_outcome(op_name, CudnnLaunchResult::Status(rc))
+    }
+
     /// Run cuDNN 9 Flash SDPA (`sm_90` WGMMA FA3 / `sm_100`/`sm_103` `tcgen05` UMMA) using an
     /// explicit caller-owned workspace (falling back to a per-call `varena` scratch when eager,
     /// or to `flash_attention_d128` whenever cuDNN 9 is unavailable or declines the shape).
@@ -11692,6 +11820,12 @@ impl StrassenKernelOps {
         })
     }
 
+    pub fn has_add_nchw_bias_f32(&self) -> bool {
+        self.sidecar
+            .audio_f32()
+            .is_some_and(|a| a.add_nchw_bias_f32.is_some())
+    }
+
     pub fn add_nchw_bias_f32(
         &self,
         y: CuDevicePtr,
@@ -15505,6 +15639,16 @@ impl StrassenConvVaeOps {
                 stream.raw(),
             )
         })
+    }
+
+    #[inline]
+    pub fn has_add_nchw_bias_bf16(&self) -> bool {
+        self.cv().add_nchw_bias_bf16.is_some()
+    }
+
+    #[inline]
+    pub fn has_add_nchw_bias_f16(&self) -> bool {
+        self.cv().add_nchw_bias_f16.is_some()
     }
 
     pub fn add_nchw_bias_bf16(
