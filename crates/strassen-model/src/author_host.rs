@@ -2592,7 +2592,9 @@ mod tests {
         )));
         assert!(!host.keeps_host_ram());
         host.push_adapter("boost", loras).unwrap();
-        assert!(host.keeps_host_ram());
+        host.baked_cache.invalidate_source(host.store.source_id());
+        assert_eq!(host.baked_cache_stats().current_bytes, 0);
+        assert!(host.keeps_host_ram(), "the LoRA itself is in RAM too");
         let boosted = host
             .run_request(&mut env, 4, |req| {
                 Box::pin(async move {
