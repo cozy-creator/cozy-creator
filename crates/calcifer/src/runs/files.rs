@@ -232,14 +232,28 @@ type Ranges = Vec<(u64, u64)>;
 static UPLOADS: LazyLock<Mutex<HashMap<(PathBuf, Digest), Begun>>> = LazyLock::new(Mutex::default);
 type Begun = (u64, Weak<Upload>);
 
-/// This computer's TensorFS store. A test process has its own beside its binary: this computer's is the user's, and one process has it at a time.
+/// This computer's TensorFS store.
 #[cfg(not(test))]
 fn store_root() -> tensorfs::err::Result<PathBuf> {
     tensorfs::home::resolve(None)
 }
+/// This computer's store is the user's, and one process has it at a time. So a test process uses the one in its own home if it was given
+/// one, else an empty one beside its binary, kept from other test processes by a lock.
 #[cfg(test)]
 fn store_root() -> tensorfs::err::Result<PathBuf> {
-    Ok(std::env::current_exe().unwrap().with_extension(format!("store-{}", std::process::id())))
+    static OWN: LazyLock<(std::fs::File, PathBuf)> = LazyLock::new(|| {
+        let binary = std::env::current_exe().unwrap();
+        (0..).find_map(|n| {
+            let dir = binary.with_extension(format!("store-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let lock = std::fs::File::create(dir.join("lock")).unwrap();
+            lock.try_lock().ok()?;
+            let _ = std::fs::remove_dir_all(dir.join("store"));
+            Some((lock, dir.join("store")))
+        }).unwrap()
+    });
+    let root = tensorfs::home::resolve(None)?;
+    Ok(if root.starts_with(std::env::temp_dir()) { root } else { OWN.1.clone() })
 }
 
 /// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active,
