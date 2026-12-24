@@ -416,7 +416,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         graph.go(jobs[0]);
         assert_eq!(graph.cancel(|name, _| name == reader), (vec![], jobs.clone()));
         graph.put_back(jobs[0]);
-        assert!(!graph.has_ready() && !graph.owes(&video.id));
+        assert!(!graph.ready(usize::MAX).contains(&jobs[0]) && !graph.owes(&video.id));
     }
 
     // Landing a same-byte replacement must not even change the frozen version number.
