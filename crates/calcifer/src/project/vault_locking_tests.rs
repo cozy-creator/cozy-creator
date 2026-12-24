@@ -426,6 +426,30 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
     assert_eq!(status(&vault.root).state, "locked");
 }
 
+/// A run that settled just before a lock is none the lock ends, and its driver still writes a moment: the lock waits for it (cl-1481).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_lock_waits_for_the_driver_of_a_run_already_settled() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "lock-after-settle", "secret-passphrase-settle");
+    let (run_id, _number, driving) = insert_active_here_run(&api, &vault);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    let outcome = api::machine::Outcome { status: "succeeded".into(), ..Default::default() };
+    super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().settle(run_id.as_str(), &outcome, 1).unwrap();
+    drop(project);
+    let driver = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(driving);
+    });
+
+    let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+    let changed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut Progress::quiet())).expect("a lock waits for a driver that's ending");
+    driver.await.unwrap();
+    assert!(changed.ended.is_empty());
+    assert_eq!(changed.vault.state, "locked");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unlock_preempts_lock_lapsed_while_gate_reader_held() {
     let _serial = VAULT_TEST_SERIAL.lock().await;

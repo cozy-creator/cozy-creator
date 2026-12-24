@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-use crate::storage::Store;
+use crate::{project_objects::Records, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
 use sha2::{Digest, Sha256};
 
@@ -21,7 +21,20 @@ struct Verified {
     actor: String,
     token_hash: [u8; 32],
     store: Mutex<Option<Arc<Store>>>,
+    records: Mutex<Option<Arc<Records>>>,
     roots: Mutex<crate::storage::Roots>,
+}
+
+impl Verified {
+    fn records(&self) -> io::Result<Arc<Records>> {
+        let mut held = self.records.lock().unwrap();
+        if let Some(records) = held.as_ref() {
+            return Ok(records.clone());
+        }
+        let records = Arc::new(Records::open(&area(&self.descriptor)?)?);
+        *held = Some(records.clone());
+        Ok(records)
+    }
 }
 
 static VERIFIED: LazyLock<Mutex<HashMap<String, Arc<Verified>>>> = LazyLock::new(Mutex::default);
@@ -214,6 +227,7 @@ pub(crate) fn register(
             actor: actor.to_owned(),
             token_hash,
             store: Mutex::new(None),
+            records: Mutex::new(None),
             roots: Mutex::default(),
         }),
     );
@@ -253,10 +267,14 @@ pub(crate) fn is_private_path(path: &std::path::Path) -> bool {
 }
 
 pub(crate) fn root(descriptor: &LocalPrivateStorage) -> io::Result<PathBuf> {
-    let root = resolve(descriptor)?.view_root.join(AREA);
-    fs::create_dir_all(&root)?;
-    platform::durable::set_mode(&root, 0o700)?;
-    Ok(root)
+    area(&resolve(descriptor)?)
+}
+
+fn area(verified: &LocalPrivateStorage) -> io::Result<PathBuf> {
+    let area = verified.view_root.join(AREA);
+    fs::create_dir_all(&area)?;
+    platform::durable::set_mode(&area, 0o700)?;
+    Ok(area)
 }
 
 /// Only private run media/trees/results use this store. Public model weights retain the
@@ -271,6 +289,22 @@ pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> 
     let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
     *held = Some(store.clone());
     Ok(store)
+}
+
+/// The project's own database, opened once a scope and closed with it.
+pub(crate) fn records(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Records>> {
+    verified_scope(descriptor)?.records()
+}
+
+/// `register`, with the project's records open once it returns, here where no lock of the machine's journal is held: an earlier
+/// build's files move into them now (`private_journal::adopt_files`). If they can't be opened, the run that needs them says why.
+pub(crate) fn admit(descriptor: &LocalPrivateStorage, token: &str, actor: &str) -> io::Result<bool> {
+    let fresh = register(descriptor, token, actor)?;
+    let scope = VERIFIED.lock().unwrap().get(&descriptor.project_id).cloned();
+    if let Some(Err(error)) = scope.map(|scope| scope.records()) {
+        tracing::warn!("a project's records couldn't be opened: {error}");
+    }
+    Ok(fresh)
 }
 
 pub(crate) fn retain(
@@ -295,17 +329,14 @@ pub(crate) fn forget(project_id: &str) {
 
 pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result<()> {
     let mut all = VERIFIED.lock().unwrap();
-    let Some(scope) = all.get(&descriptor.project_id) else {
+    let Some(scope) = all.get(&descriptor.project_id).cloned() else {
         return Ok(());
     };
     if scope.actor != actor || scope.descriptor.generation != descriptor.generation {
         return Err(denied());
     }
     let mut store = scope.store.lock().unwrap();
-    if store
-        .as_ref()
-        .is_some_and(|store| Arc::strong_count(store) > 1)
-    {
+    if store.as_ref().is_some_and(|store| Arc::strong_count(store) > 1) {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
             "private input/output handles are still in use",
@@ -317,7 +348,9 @@ pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result
     all.remove(&descriptor.project_id);
     drop(all);
     forget_births(&descriptor.view_root);
-    Ok(())
+    // Kept in its scope, closed, so that whoever still holds the scope opens no other.
+    let records = scope.records.lock().unwrap().clone();
+    records.map_or(Ok(()), |records| records.close())
 }
 
 /// HTTP blocking work carries the verified scope. Background work reads its immutable

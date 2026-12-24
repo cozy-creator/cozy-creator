@@ -3938,7 +3938,6 @@ mod model_need_tests {
                         spec: &[],
                     },
                 ],
-                false,
             )
             .unwrap();
         assert_eq!(accepted.len(), 2);
@@ -3959,7 +3958,6 @@ mod model_need_tests {
                     objects: &[],
                     spec: &[],
                 }],
-                true,
             )
             .unwrap();
         assert!(!real[0].as_ref().unwrap().0.invocation.background);

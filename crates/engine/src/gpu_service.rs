@@ -10080,6 +10080,31 @@ mod option_b_pool_tests {
         assert!(machine.service.engine.get(&run).unwrap().state.terminal());
     }
 
+    /// cl-1474: a run whose end is written and can't be flushed is told of once it can.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_end_was_not_flushed_is_told_of_once_it_is() {
+        let machine = OneGpu::new();
+        let (tell, told) = std::sync::mpsc::channel();
+        machine.service.engine.on_settled(Box::new(move |run| { let _ = tell.send(run.id.clone()); }));
+        // Flushed, wherever this test's folder is.
+        machine.service.engine.with_journal(|journal| { journal.committed().0.set_wal(true); Ok(()) }).unwrap();
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        let run = machine.asks("ended", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Running);
+        let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
+        let away = log.with_extension("away");
+        fs::rename(&log, &away).unwrap();
+        fs::create_dir(&log).unwrap();
+        drop(answer);
+        machine.comes_to(&run, State::Completed);
+        assert!(told.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "told of before its end was on disk");
+        fs::remove_dir(&log).unwrap();
+        fs::rename(&away, &log).unwrap();
+        assert_eq!(told.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), run);
+    }
+
     /// cl-1474: a run whose record can't be written holds up no other run.
     #[cfg(unix)]
     #[test]

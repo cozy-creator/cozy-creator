@@ -176,7 +176,7 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
     let (descriptor, token, actor) = match proof { Ok(value) => value, Err(error) => return Refusal::from(error).into_response() };
     let selected = async {
         let checked = descriptor.clone();
-        let fresh = tokio::task::spawn_blocking(move || crate::private_io::register(&checked, &token, &actor)).await
+        let fresh = tokio::task::spawn_blocking(move || crate::private_io::admit(&checked, &token, &actor)).await
             .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
             .map_err(|_| Error::forbidden("private_storage_proof", "the private workspace is locked or its proof is invalid"))?;
         if fresh {

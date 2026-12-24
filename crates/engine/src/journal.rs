@@ -12,6 +12,9 @@ use std::{
 
 // Status observation cursor allocation, not a duration or liveness policy.
 const REVISION_WINDOW: u64 = 1 << 32;
+/// How far past its last kept revision a run goes on once its journal is opened again: a power loss may have cost it routine
+/// revisions its observers had read, each a window (`Engine::with_journal_coalesced`).
+const REOPENED: u64 = REVISION_WINDOW << 16;
 /// A root run's log keeps package log lines while it holds fewer lines than this and its
 /// records fit in the bytes (`Journal::append_package_log`).
 pub(crate) const PACKAGE_LOG_LINES: u64 = 512;
@@ -639,10 +642,9 @@ impl ProgressSnapshot {
 pub(crate) struct Journal {
     connection: Connection,
     workspace_id: String,
-    /// Its commits' wait for the disk (`synchronous`): `FULL` on a durable disk; `OFF` on an ephemeral one (a pod's overlay, which
-    /// no host crash outlives), as its store flushes nothing there (tfs-122). A commit there waited behind the whole download's
-    /// writeback while it held the journal every request reads (cl-1202: 46 s on an A40, 44219244039).
-    synchronous: &'static str,
+    /// Which of its commits are on disk: SQLite syncs none itself (`Engine::with_journal` waits for those that count). On an
+    /// ephemeral disk (a pod's overlay, which ends with the pod) and in memory none need be.
+    durable: std::sync::Arc<platform::durable::Durable>,
     /// True in zero-trace mode where the journal lives exclusively in shared in-memory SQLite.
     in_memory: bool,
 }
@@ -697,7 +699,7 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
         .collect()
 }
 
-fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
+pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
     use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, SystemIoFailure};
     let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
     match code {
@@ -724,9 +726,13 @@ pub(crate) fn not_written(error: &io::Error) -> io::Error {
 /// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
 pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
     if first.as_ref().is_none_or(|kept| unwritten(error) && !unwritten(kept)) {
-        let said = format!("run {id}: {error}");
-        *first = Some(if unwritten(error) { io::Error::other(Unwritten(said)) } else { io::Error::other(said) });
+        *first = Some(said_of(format_args!("run {id}"), error));
     }
+}
+/// `error`, said of `what`: [`Unwritten`] still, if it was.
+pub(crate) fn said_of(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
+    let said = format!("{what}: {error}");
+    if unwritten(error) { io::Error::other(Unwritten(said)) } else { io::Error::other(said) }
 }
 fn encoded(value: &impl Serialize) -> io::Result<String> {
     serde_json::to_string(value).map_err(db_error)
@@ -757,7 +763,7 @@ fn encoded_execution(record: &Execution) -> io::Result<String> {
     encoded(&serde_json::json!({
         "id": record.id, "state": record.state, "invocation": serde_json::from_str::<Value>(&invocation_index(&record.invocation)?).map_err(db_error)?,
         "waiting_reason": record.waiting_reason, "process": record.process,
-        "finished_at_ms": record.finished_at_ms,
+        "finished_at_ms": record.finished_at_ms, "accepted_at_ms": record.accepted_at_ms, "revision_ceiling": record.revision_ceiling,
         "_private_payload": String::from_utf8(pointer).map_err(db_error)?,
     }))
 }
@@ -766,12 +772,14 @@ fn decoded_execution(value: &str) -> io::Result<Execution> {
     if let Some(pointer) = projection.get("_private_payload") {
         let id = projection.get("id").and_then(Value::as_str).ok_or_else(|| db_error("private execution index has no id"))?;
         let pointer = pointer.as_str().ok_or_else(|| db_error("private execution reference is invalid"))?;
-        let bytes = private_journal::read(&execution_context(id), pointer.as_bytes(), true)?;
-        let record: Execution = serde_json::from_slice(&bytes).map_err(|_| db_error("private execution payload cannot be decoded"))?;
+        let (bytes, named) = private_journal::newest(&execution_context(id), pointer.as_bytes())?;
+        let mut record: Execution = serde_json::from_slice(&bytes).map_err(|_| db_error("private execution payload cannot be decoded"))?;
         let indexed: Option<api::machine::LocalPrivateStorage> = serde_json::from_value(projection["invocation"]["local_private"].clone()).map_err(|_| db_error("private execution scope index is invalid"))?;
         if record.id != id || record.invocation.local_private.is_none() || record.invocation.local_private != indexed {
             return Err(db_error("private execution scope or identity differs from its index"));
         }
+        record.revision_ceiling = record.revision_ceiling.max(projection["revision_ceiling"].as_u64().unwrap_or(0));
+        if !named { restore(&mut record, &projection)?; }
         return Ok(record);
     }
     let record: Execution = serde_json::from_value(projection).map_err(db_error)?;
@@ -779,6 +787,19 @@ fn decoded_execution(value: &str) -> io::Result<Execution> {
         return Err(db_error("a private execution has an unprotected global record"));
     }
     Ok(record)
+}
+
+/// A power loss took `record`'s last routine revisions but not the row they were indexed in: where the run stood is the row's. A
+/// revision that accepts, prepares, starts or ends a run is never lost this way.
+fn restore(record: &mut Execution, row: &Value) -> io::Result<()> {
+    let of = |field: &str| row.get(field).cloned().unwrap_or(Value::Null);
+    if of("accepted_at_ms") != record.accepted_at_ms {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "private execution payload was lost with the power"));
+    }
+    record.state = serde_json::from_value(of("state")).map_err(db_error)?;
+    record.waiting_reason = serde_json::from_value(of("waiting_reason")).map_err(db_error)?;
+    record.process = serde_json::from_value(of("process")).map_err(db_error)?;
+    Ok(())
 }
 
 /// Whether a completed execution is an internal/ephemeral run (VLM `_/qwen4/ask`, `_/qwen4/caption`,
@@ -804,6 +825,39 @@ fn write_payload(conn: &Connection, id: &str, slot: &str, body: &[u8]) -> io::Re
 }
 fn read_payload(conn: &Connection, id: &str, slot: &str, body: &[u8]) -> io::Result<Vec<u8>> {
     private_journal::read(&payload_context(id, slot), body, private_scope(conn, id)?.is_some())
+}
+
+/// What an actor has installed, as the journal's rows: reading them is quick, and decoding them needs no journal, so no other
+/// reader waits for that.
+pub(crate) struct InstallationRows {
+    actor: String,
+    scoped: String,
+    /// Owner, alias and record.
+    rows: Vec<(String, String, String)>,
+}
+
+impl InstallationRows {
+    pub(crate) fn decoded(self) -> Vec<Installation> {
+        let Self { actor, scoped, rows } = self;
+        let mut found = std::collections::BTreeMap::new();
+        for (owner, alias, body) in rows {
+            let body: Installation = match decoded_metadata(&body, &format!("installation:{actor}:{alias}")) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(
+                        actor = %actor,
+                        alias = %alias,
+                        %error,
+                        "skipping undecodable cached installation row"
+                    );
+                    continue;
+                }
+            };
+            if scoped != actor && owner == actor && body.package.starts_with("local/") { continue; }
+            found.insert(alias, body);
+        }
+        found.into_values().collect()
+    }
 }
 
 fn metadata_actor(actor: &str) -> String {
@@ -946,26 +1000,46 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)
 }
 
+/// Every unfinished run's next revision passes each cursor an observer may hold (`REOPENED`): its end is never one already read.
+fn reopened(connection: &Connection) -> io::Result<()> {
+    connection
+        .execute(
+            "UPDATE executions SET record=json_set(record,'$.revision_ceiling',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1)
+             WHERE state NOT IN ('completed','failed','canceled')",
+            [REOPENED],
+        )
+        .map(drop)
+        .map_err(db_error)
+}
+
+/// A journal in memory, or one only read, whose commits need no flush.
+fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
+    std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
+}
+
 impl Journal {
+    /// What its writes so far wait on to be on disk (`Durable::wait`).
+    pub(crate) fn committed(&self) -> (std::sync::Arc<platform::durable::Durable>, u64) {
+        (self.durable.clone(), self.durable.committed())
+    }
+
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
         // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
         platform::durable::set_mode(&root.join(FILE), 0o600)?;
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(db_error)?;
         let workspace_id = init_schema(&connection)?;
+        reopened(&connection)?;
         platform::durable::sync_dir(root)?;
-        let synchronous = match platform::durable::DiskClass::of(root) {
-            platform::durable::DiskClass::Ephemeral => "OFF",
-            _ => "FULL",
-        };
-        connection.pragma_update(None, "synchronous", synchronous).map_err(db_error)?;
+        let durable = platform::durable::Durable::on_disk(root.join(FILE));
+        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(db_error)?;
         Ok(Self {
             connection,
             workspace_id,
-            synchronous,
+            durable: std::sync::Arc::new(durable),
             in_memory: false,
         })
     }
@@ -1009,7 +1083,7 @@ impl Journal {
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1032,10 +1106,11 @@ impl Journal {
             )
             .map_err(db_error)?;
         let workspace_id = init_schema(&connection)?;
+        reopened(&connection)?;
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1390,7 +1465,7 @@ impl Journal {
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1418,7 +1493,7 @@ impl Journal {
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1442,7 +1517,7 @@ impl Journal {
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, synchronous: "OFF", in_memory: false })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -1603,29 +1678,12 @@ impl Journal {
             .collect()
     }
 
-    pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<Installation>> {
+    pub(crate) fn installations(&self, actor: &str) -> io::Result<InstallationRows> {
         let scoped = metadata_actor(actor);
         let mut statement = self.connection.prepare("SELECT actor,alias,record FROM installations WHERE actor IN (?1,?2) ORDER BY alias").map_err(db_error)?;
-        let rows = statement.query_map(params![actor, scoped], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).map_err(db_error)?;
-        let mut found = std::collections::BTreeMap::new();
-        for row in rows {
-            let (owner,alias,body) = row.map_err(db_error)?;
-            let body: Installation = match decoded_metadata(&body, &format!("installation:{actor}:{alias}")) {
-                Ok(body) => body,
-                Err(error) => {
-                    tracing::warn!(
-                        actor = %actor,
-                        alias = %alias,
-                        %error,
-                        "skipping undecodable cached installation row"
-                    );
-                    continue;
-                }
-            };
-            if scoped != actor && owner == actor && body.package.starts_with("local/") { continue; }
-            found.insert(alias,body);
-        }
-        Ok(found.into_values().collect())
+        let rows = statement.query_map(params![actor, scoped], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db_error)?;
+        let rows = rows.collect::<Result<_, _>>().map_err(db_error)?;
+        Ok(InstallationRows { actor: actor.to_owned(), scoped, rows })
     }
     pub(crate) fn bind_installation(&mut self, record: Installation) -> io::Result<Installation> {
         validate_scope(&record.actor, &record.alias, &record.generation)?;
@@ -1778,7 +1836,7 @@ impl Journal {
     /// The record held for `actor`'s `computation`, its use recorded now: a write, so the writer's (cl-1225).
     pub(crate) fn held_memo(&self, actor: &str, computation: &str) -> io::Result<Option<Vec<u8>>> {
         if let Some(scope) = crate::private_io::current() {
-            return crate::project_objects::held(&crate::project_objects::open(&scope)?, actor, computation);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::held(project, actor, computation));
         }
         let record = crate::project_objects::held(&self.connection, actor, computation)?;
         record.map(|body| private_journal::read_scoped(&format!("memo:{actor}:{computation}"), &body)).transpose()
@@ -1786,7 +1844,7 @@ impl Journal {
     /// Every held memo naming `sha256` goes with it (its file is no longer this machine's).
     pub(crate) fn drop_held_memos(&mut self, sha256: &str) -> io::Result<usize> {
         if let Some(scope) = crate::private_io::current() {
-            return crate::project_objects::drop_naming(&crate::project_objects::open(&scope)?, sha256);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::drop_naming(project, sha256));
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         let dropped = crate::project_objects::drop_naming(&tx, sha256)?;
@@ -1795,7 +1853,7 @@ impl Journal {
     }
     pub(crate) fn object_meta(&self, actor: &str, sha256: &str) -> io::Result<Option<(u64, bool)>> {
         match crate::private_io::current() {
-            Some(scope) => crate::project_objects::object_meta(&crate::project_objects::open(&scope)?, actor, sha256),
+            Some(scope) => crate::project_objects::on(&scope, |project| crate::project_objects::object_meta(project, actor, sha256)),
             None => crate::project_objects::object_meta(&self.connection, actor, sha256),
         }
     }
@@ -1823,9 +1881,10 @@ impl Journal {
         client_sealed: bool,
     ) -> io::Result<()> {
         if let Some(scope) = crate::private_io::current() {
-            let project = crate::project_objects::open(&scope)?;
-            crate::project_objects::bind_with_sealed(&project, actor, object, client_sealed)?;
-            return crate::project_objects::touch(&project, object);
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::bind_with_sealed(project, actor, object, client_sealed)?;
+                crate::project_objects::touch(project, object)
+            });
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         crate::project_objects::bind_with_sealed(&tx, actor, object, client_sealed)?;
@@ -1869,14 +1928,9 @@ impl Journal {
             }
         }
         if let Some(scope) = crate::private_io::current() {
-            let mut project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::delete_object(
-                &mut project,
-                actor,
-                sha256,
-                &live_runs,
-                &actor_terminal_runs,
-            );
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::delete_object(project, actor, sha256, &live_runs, &actor_terminal_runs)
+            });
         }
         crate::project_objects::delete_object(
             &mut self.connection,
@@ -1893,9 +1947,10 @@ impl Journal {
         let scope = private_scope(&tx, parent)?;
         let actor = crate::private_io::within(scope.clone(), || metadata_actor(actor));
         if let Some(scope) = scope {
-            let project = crate::project_objects::open(&scope)?;
-            crate::project_objects::bind(&project, &actor, object)?;
-            return crate::project_objects::reference(&project, parent, std::slice::from_ref(object));
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::bind(project, &actor, object)?;
+                crate::project_objects::reference(project, parent, std::slice::from_ref(object))
+            });
         }
         crate::project_objects::bind(&tx, &actor, object)?;
         reference_objects(&tx, parent, std::slice::from_ref(object))?;
@@ -1915,7 +1970,7 @@ impl Journal {
     pub(crate) fn needed_objects(&self, since_ms: i64) -> io::Result<Vec<tensorfs::format::ObjectRef>> {
         if let Some(scope) = crate::private_io::current() {
             let live = self.live_runs(&scope.project_id, since_ms)?;
-            return crate::project_objects::needed(&crate::project_objects::open(&scope)?, since_ms, &live);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::needed(project, since_ms, &live));
         }
         let mut statement = self.connection.prepare("SELECT sha256,length FROM object_uses WHERE used_ms>=?1
             UNION SELECT r.sha256,r.length FROM run_objects r JOIN executions e ON e.id=r.execution
@@ -1947,7 +2002,7 @@ impl Journal {
     pub(crate) fn object_releasable(&self, sha256: &str, before_ms: i64) -> io::Result<bool> {
         if let Some(scope) = crate::private_io::current() {
             let live = self.live_runs(&scope.project_id, before_ms)?;
-            return crate::project_objects::releasable(&crate::project_objects::open(&scope)?, sha256, before_ms, &live);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::releasable(project, sha256, before_ms, &live));
         }
         let active_lease: bool = self
             .connection
@@ -2265,15 +2320,7 @@ impl Journal {
         now_ms: i64,
     ) -> io::Result<ArtifactLeaseRow> {
         if let Some(scope) = crate::private_io::current() {
-            let mut project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::create_lease(
-                &mut project,
-                id,
-                actor,
-                object,
-                expires_at_ms,
-                now_ms,
-            );
+            return crate::project_objects::on(&scope, |project| crate::project_objects::create_lease(project, id, actor, object, expires_at_ms, now_ms));
         }
         let tx = self
             .connection
@@ -2299,8 +2346,7 @@ impl Journal {
     /// Looks up a lease row by `id` in the active scope.
     pub(crate) fn get_artifact_lease(&self, id: &str) -> io::Result<Option<ArtifactLeaseRow>> {
         if let Some(scope) = crate::private_io::current() {
-            let project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::get_lease(&project, id);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::get_lease(project, id));
         }
         self.connection
             .query_row(
@@ -2329,14 +2375,7 @@ impl Journal {
         now_ms: i64,
     ) -> io::Result<Option<ArtifactLeaseRow>> {
         if let Some(scope) = crate::private_io::current() {
-            let mut project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::extend_lease(
-                &mut project,
-                id,
-                actor,
-                expires_at_ms,
-                now_ms,
-            );
+            return crate::project_objects::on(&scope, |project| crate::project_objects::extend_lease(project, id, actor, expires_at_ms, now_ms));
         }
         let tx = self
             .connection
@@ -2437,15 +2476,8 @@ impl Journal {
         if let Some(scope) = crate::private_io::current() {
             let live_runs = self.unfinished_project_runs(&scope.project_id)?;
             let terminal_by_actor = self.terminal_project_runs_by_actor(&scope.project_id)?;
-            let mut project = crate::project_objects::open(&scope)?;
-            return match crate::project_objects::delete_lease(
-                &mut project,
-                id,
-                actor,
-                now_ms,
-                &live_runs,
-                &terminal_by_actor,
-            )? {
+            let deleted = crate::project_objects::on(&scope, |project| crate::project_objects::delete_lease(project, id, actor, now_ms, &live_runs, &terminal_by_actor))?;
+            return match deleted {
                 crate::project_objects::ProjectLeaseDelete::NotFound => {
                     Ok(DeleteLeaseOutcome::NotFound)
                 }
@@ -2574,42 +2606,31 @@ impl Journal {
     /// `objects` (tree members, a local source) and keeping its `spec` (empty: none) until its
     /// preparation ends, for a restart to prepare it again. Each answers the run, and whether it
     /// is new; an id that names another spec or an update, or is invalid, is refused alone.
-    /// Unless `synced`, its commit uses WAL `NORMAL` instead of `FULL` (never `OFF` on a durable DB),
-    /// skipping per-commit fsync without risking OS-crash DB corruption (cl-1123).
-    pub(crate) fn accept_runs(&mut self, actor: &str, runs: Vec<Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
-        if !synced && self.synchronous != "OFF" {
-            let guard = SynchronousGuard::set(&mut self.connection, "NORMAL", self.synchronous)?;
-            let accepted = Self::accept_now(guard.connection, actor, runs, synced);
-            guard.restore()?;
-            accepted
-        } else {
-            Self::accept_now(&mut self.connection, actor, runs, synced)
-        }
-    }
-
-    fn accept_now(connection: &mut Connection, actor: &str, runs: Vec<Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
+    pub(crate) fn accept_runs(&mut self, actor: &str, runs: Vec<Accepting<'_>>) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
         let began = std::time::Instant::now();
-        let tx = connection
+        let tx = self
+            .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let (begun, count) = (began.elapsed(), runs.len());
-        let mut accepted = vec![];
-        for run in runs {
-            accepted.push(match accepting(&tx, actor, run) {
-                Err(error) if matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput) => Err(error),
-                accepted => Ok(accepted?),
-            });
-        }
-        let committing = std::time::Instant::now();
+        let (accepted, payloads) = crate::project_objects::together(|| {
+            runs.into_iter()
+                .map(|run| match accepting(&tx, actor, run) {
+                    Err(error) if matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput) => Ok(Err(error)),
+                    accepted => accepted.map(Ok),
+                })
+                .collect::<io::Result<Vec<_>>>()
+        });
+        let (accepted, committing) = (accepted?, std::time::Instant::now());
+        payloads.wait()?;
         tx.commit().map_err(db_error)?;
-        // A slow acceptance, said by its parts (cl-1123): the database's write lock, its writes, or its commit's wait for the disk.
+        // A slow acceptance, said by its parts (cl-1123): the database's write lock, its writes, or its payloads' wait for the disk.
         if began.elapsed() > std::time::Duration::from_millis(100) {
             tracing::info!(
-                "accepting {count} runs took {} ms: {} ms for the write lock, {} ms to commit ({})",
+                "accepting {count} runs took {} ms: {} ms for the write lock, {} ms to commit",
                 began.elapsed().as_millis(),
                 begun.as_millis(),
                 committing.elapsed().as_millis(),
-                if synced { "synced" } else { "not synced" }
             );
         }
         Ok(accepted)
@@ -2777,17 +2798,19 @@ impl Journal {
 
     /// A restarted machine holds no preparation. A preparing run it kept the spec of prepares
     /// again, or waits for its access (`interrupted`). A child keeps none: its parent ended with
-    /// this restart, and it ends FAILED with its parent.
-    pub(crate) fn interrupt_preparations(&mut self) -> io::Result<()> {
+    /// this restart, and it ends FAILED with its parent: a project's (`project_id`) once the project opens, as nothing reads its
+    /// records before. Those `held` are this incarnation's.
+    pub(crate) fn interrupt_preparations(&mut self, project_id: Option<&str>, held: impl Fn(&str) -> bool) -> io::Result<()> {
         let preparing: Vec<i64> = {
             let mut statement = self
                 .connection
-                .prepare("SELECT id FROM executions WHERE state='queued' AND json_extract(record,'$.waiting_reason')=?1 AND id NOT IN (SELECT execution FROM run_specs)")
+                .prepare("SELECT id FROM executions WHERE state='queued' AND json_extract(record,'$.waiting_reason')=?1 AND id NOT IN (SELECT execution FROM run_specs)
+                    AND json_extract(invocation,'$.local_private.project_id') IS ?2")
                 .map_err(db_error)?;
-            let rows = statement.query_map([PREPARING], |row| row.get(0)).map_err(db_error)?;
+            let rows = statement.query_map(params![PREPARING, project_id], |row| row.get(0)).map_err(db_error)?;
             rows.collect::<Result<_, _>>().map_err(db_error)?
         };
-        for id in preparing {
+        for id in preparing.into_iter().map(|id| id.to_string()).filter(|id| !held(id)) {
             let failure = Failure {
                 status: 3,
                 cause: 7,
@@ -2795,7 +2818,9 @@ impl Journal {
                 code: "preparation_interrupted".into(),
                 message: "the machine restarted while this run was preparing; run it again".into(),
             };
-            self.end_preparation(&id.to_string(), Outcome::Failed(failure))?;
+            if let Err(error) = self.end_preparation(&id, Outcome::Failed(failure)) {
+                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {error}");
+            }
         }
         Ok(())
     }
@@ -3135,16 +3160,17 @@ fn release_unleased_objects(
 /// A run's held memo, in its project's bookkeeping when it has one.
 fn hold_memo(tx: &rusqlite::Transaction<'_>, scope: Option<&api::machine::LocalPrivateStorage>, held: &HeldMemo) -> io::Result<()> {
     let Some(scope) = scope else { return crate::project_objects::hold(tx, held, MAX_HELD_MEMOS) };
-    let project = crate::project_objects::open(scope)?;
-    let tx = project.unchecked_transaction().map_err(db_error)?;
-    crate::project_objects::hold(&tx, held, MAX_HELD_MEMOS)?;
-    tx.commit().map_err(db_error)
+    crate::project_objects::on(scope, |project| {
+        let tx = project.transaction().map_err(db_error)?;
+        crate::project_objects::hold(&tx, held, MAX_HELD_MEMOS)?;
+        tx.commit().map_err(db_error)
+    })
 }
 
 /// `execution` names `objects`: in its project's bookkeeping when it has one.
 fn reference_objects(tx: &rusqlite::Transaction<'_>, execution: &str, objects: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
     match private_scope(tx, execution)? {
-        Some(scope) => crate::project_objects::reference(&crate::project_objects::open(&scope)?, execution, objects),
+        Some(scope) => crate::project_objects::on(&scope, |project| crate::project_objects::reference(project, execution, objects)),
         None => crate::project_objects::reference(tx, execution, objects),
     }
 }
@@ -3591,6 +3617,19 @@ impl Journal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        let (record, payloads) = crate::project_objects::together(|| Self::transition(&tx, id, progress, change, also));
+        let record = record?;
+        payloads.wait()?;
+        tx.commit().map_err(db_error)?;
+        Ok(record)
+    }
+    fn transition(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        progress: Option<&ProgressSnapshot>,
+        change: impl FnOnce(&mut Execution) -> io::Result<bool>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &Execution) -> io::Result<()>,
+    ) -> io::Result<Execution> {
         let record: Option<String> = tx
             .query_row("SELECT record FROM executions WHERE id=?1", [id], |row| {
                 row.get(0)
@@ -3645,13 +3684,12 @@ impl Journal {
             }
             // Its time is for later quotes: one that can't be kept never fails the run.
             if !was_terminal && record.state == State::Completed {
-                if let Err(error) = Self::timed(&tx, &record) {
+                if let Err(error) = Self::timed(tx, &record) {
                     tracing::warn!(run = %record.id, "its time for later estimates isn't kept: {error}");
                 }
             }
-            also(&tx, &record)?;
+            also(tx, &record)?;
         }
-        tx.commit().map_err(db_error)?;
         Ok(record)
     }
 
@@ -3856,7 +3894,10 @@ impl Journal {
     }
     pub(crate) fn measurements(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         let body: Option<Vec<u8>> = self.connection.query_row("SELECT measurements FROM run_measurements WHERE execution=?1", [id], |row| row.get(0)).optional().map_err(db_error)?;
-        body.map(|body| read_payload(&self.connection, id, "measurements", &body)).transpose()
+        match body.map(|body| read_payload(&self.connection, id, "measurements", &body)).transpose() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            read => read,
+        }
     }
 
     /// The execution's output log, oldest first.
@@ -3870,9 +3911,12 @@ impl Journal {
         let mut statement = self.connection.prepare(query).map_err(db_error)?;
         let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
         let rows = statement.query_map([id], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
-        rows.map(|row| {
-            let (sequence, at_ms, body) = row.map_err(db_error)?;
-            Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
+        rows.filter_map(|row| {
+            let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
+                Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
+            });
+            // Lost with the power, as its row might have been.
+            (!matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound)).then_some(read)
         }).collect()
     }
 
@@ -4399,64 +4443,50 @@ fn ensure_root_times_memory_limit_column(conn: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-/// Temporarily adjusts `PRAGMA synchronous` on a live connection and unconditionally restores it on
-/// drop (even if the body panics).
-struct SynchronousGuard<'a> {
-    connection: &'a mut Connection,
-    restore: Option<&'static str>,
-}
-
-impl<'a> SynchronousGuard<'a> {
-    fn set(connection: &'a mut Connection, temporary: &'static str, restore: &'static str) -> io::Result<Self> {
-        connection.pragma_update(None, "synchronous", temporary).map_err(db_error)?;
-        Ok(Self { connection, restore: Some(restore) })
-    }
-
-    fn restore(mut self) -> io::Result<()> {
-        if let Some(level) = self.restore.take() {
-            self.connection.pragma_update(None, "synchronous", level).map_err(db_error)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SynchronousGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(level) = self.restore.take() {
-            let _ = self.connection.pragma_update(None, "synchronous", level);
-        }
-    }
-}
-
 #[cfg(test)]
-mod synchronous_guard_tests {
+mod tests {
     use super::*;
 
-    fn synchronous_level(conn: &Connection) -> i64 {
-        conn.pragma_query_value(None, "synchronous", |row| row.get(0)).unwrap()
-    }
-
+    /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
+    /// revision or its row says, and its next revision passes every one its observers had read.
     #[test]
-    fn unsynced_guard_uses_normal_and_restores_on_panic() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "synchronous", "FULL").unwrap();
-        // SQLite PRAGMA synchronous: 0 = OFF, 1 = NORMAL, 2 = FULL.
-        assert_eq!(synchronous_level(&conn), 2);
+    fn a_power_loss_costs_a_run_only_its_routine_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let view = platform::durable::canonical(dir.path()).unwrap();
+        let scope = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: scope.clone(), token: "a".repeat(64) };
+        fs::write(view.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        crate::private_io::register(&scope, &marker.token, "actor").unwrap();
+        let project = |sql: &str| crate::project_objects::on(&scope, |project| project.query_row(sql, [], |row| row.get::<_, i64>(0)).map_err(db_error)).unwrap();
 
-        {
-            let guard = SynchronousGuard::set(&mut conn, "NORMAL", "FULL").unwrap();
-            assert_eq!(synchronous_level(guard.connection), 1);
-            guard.restore().unwrap();
-        }
-        assert_eq!(synchronous_level(&conn), 2);
+        let (root, behind) = (view.join("engine"), view.join("behind"));
+        fs::create_dir_all(&behind).unwrap();
+        let mut journal = Journal::open(&root).unwrap();
+        let invocation = || Invocation { local_private: Some(scope.clone()), ..Default::default() };
+        let run = Accepting { id: "run-1", digest: "sha256:a", invocation: invocation(), objects: &[], spec: b"spec" };
+        let id = journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap().0.id;
+        journal.bind_prepared(&id, invocation(), "prepared", CallMemo::default(), None).unwrap();
+        let flushed = project("SELECT MAX(sequence) FROM payloads");
+        journal.connection.execute("VACUUM INTO ?1", [behind.join(FILE).to_str().unwrap()]).unwrap();
+        assert!(journal.claim(&id, 1).unwrap());
+        let told = journal.append_log(&id, None, b"{}").unwrap();
+        drop(journal);
 
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = SynchronousGuard::set(&mut conn, "NORMAL", "FULL").unwrap();
-            assert_eq!(synchronous_level(guard.connection), 1);
-            panic!("simulated failure while synchronous = NORMAL");
-        }));
-        assert!(panicked.is_err());
-        assert_eq!(synchronous_level(&conn), 2, "Drop must restore PRAGMA synchronous = FULL after panic");
+        // The machine journal behind its observers.
+        let mut journal = Journal::open(&behind).unwrap();
+        assert_eq!(journal.get(&id).unwrap().state, State::Queued);
+        assert!(journal.cancel_observed(&id, "actor", None).unwrap().revision > told);
+        drop(journal);
+
+        // The project behind the machine journal.
+        project(&format!("DELETE FROM payloads WHERE sequence>{flushed} RETURNING 0"));
+        let mut journal = Journal::open(&root).unwrap();
+        let kept = journal.get(&id).unwrap();
+        assert_eq!((kept.state, kept.submission.unwrap().preparation_id.as_str()), (State::Starting, "prepared"));
+        assert!(journal.logs(&id).unwrap().is_empty());
+        let again = journal.requeue_unstarted(&id).unwrap();
+        assert_eq!(again.state, State::Queued);
+        assert!(again.revision > told);
     }
 
     #[test]
