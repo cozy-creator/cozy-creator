@@ -1,6 +1,6 @@
 //! Shared typed input structs and constants reused across built-in model modules.
 
-use cozy_plugin_spec::{ModelInputs, SlotKind, SlotSpec};
+use cozy_plugin_spec::{ModelInputs, SlotKind, SlotSpec, WeightsOutputSpec};
 use serde::{Deserialize, Serialize};
 
 /// Normalized `[0, 1]` crop rectangle for localized in-place editing (`<edit:name>`).
@@ -10,6 +10,31 @@ pub struct EditFrame {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+impl EditFrame {
+    #[inline]
+    pub const fn to_rect(&self) -> [f64; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+}
+
+/// Canonical `type_json` override for `Option<EditFrame>` fields across image model catalogs.
+pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}";
+
+/// Canonical `type_json` override for `Option<f64>` fields.
+pub const OPT_FLOAT_TYPE_JSON: &str = "{\"union\":[\"float\",\"null\"]}";
+
+/// Canonical `type_json` override for `Option<i64>` fields.
+pub const OPT_INT_TYPE_JSON: &str = "{\"union\":[\"int\",\"null\"]}";
+
+/// Standard manifest [`WeightsOutputSpec`] for a quantized lane output.
+pub const fn weights_output(output_id: &'static str) -> WeightsOutputSpec {
+    WeightsOutputSpec {
+        output_id,
+        max_bytes: Some(9007199254740991),
+        mime_type: Some("application/vnd.cozy.model-manifest"),
+    }
 }
 
 /// Shared input contract for the built-in `quantize` recipe runner entrypoint.

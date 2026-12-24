@@ -61,7 +61,7 @@ pub use plugin_image::{
 };
 pub use plugin_p_h3::{
     NormalizedPH3ImageRequest, PH3_IMAGE_OUTPAINT_BLEND, PH3_IMAGE_OUTPAINT_STRATEGY,
-    PH3ImageGenerateInputs, p_h3_image_encode, p_h3_image_package, p_h3_image_taps,
+    PH3ImageGenerateInputs, p_h3_image_package, p_h3_image_taps,
 };
 pub use plugin_video_exec::MinimaxH3Checkpoints;
 pub use plugin_video_req::{
