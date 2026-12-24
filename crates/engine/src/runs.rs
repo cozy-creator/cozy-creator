@@ -4628,7 +4628,6 @@ mod model_need_tests {
                             objects: &[],
                             spec: &[],
                         }],
-                        true,
                     )
                 })
                 .unwrap();

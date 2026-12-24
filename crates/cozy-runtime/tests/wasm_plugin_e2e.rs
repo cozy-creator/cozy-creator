@@ -875,7 +875,7 @@ fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash(
 
     assert!(invoke_reply.ok);
     let outcome = invoke_reply.outcome.expect("outcome");
-    assert_eq!(outcome.terminal, "completed", "outcome={outcome:?}");
+    assert_eq!(outcome.terminal, "succeeded", "outcome={outcome:?}");
     let doc: Value = serde_json::from_slice(&fs::read(spool.join(RESULT_DOCUMENT)).unwrap()).unwrap();
     assert_eq!(doc["from"], "acme/child-wasm");
     assert_eq!(doc["ok"], true);
