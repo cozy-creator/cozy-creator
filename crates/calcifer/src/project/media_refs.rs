@@ -24,6 +24,7 @@ fn visit(character: Option<&Value>, board: Option<&Value>, mut pin: impl FnMut(S
             add(&raw["sha256"]);
         }
         for take in items(character, "looks").flat_map(|look| items(look, "takes")) {
+            add(&take["identity"]);
             add(&take["face"]);
             add(&take["body"]);
             for source in items(take, "sources") {
