@@ -55,6 +55,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/relayvsr",
     "_/upscale-models",
 ];
 
@@ -1628,11 +1629,14 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 11);
+        assert_eq!(actual_servable.len(), 12);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/relayvsr",
+            "relayvsr/upscale",
+            "relay-vsr/upscale",
             "_/upscale-models",
             "upscale-dat2/upscale",
             "upscale-models/upscale_image",

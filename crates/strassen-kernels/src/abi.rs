@@ -1168,21 +1168,6 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
-    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
-        self.quant.lora_bake_fp8_rowwise.is_some()
-    }
-
-    #[inline]
-    pub fn has_lora_bake_int8_convrot(&self) -> bool {
-        self.quant.lora_bake_int8_convrot.is_some()
-    }
-
-    #[inline]
-    pub fn has_lora_bake_nvfp4(&self) -> bool {
-        self.quant.lora_bake_nvfp4.is_some()
-    }
-
-    #[inline]
     pub fn has_lokr_expand_chunk(&self) -> bool {
         self.quant.lokr_expand_chunk.is_some()
     }

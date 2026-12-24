@@ -646,8 +646,6 @@ impl Doc {
             asset_type(body.get(ASSET_TYPE))?;
             enhanced_map(body.get(ENHANCED))?;
         }
-        // A name holds no `.` (decision 4): one written with one reads as its `_` form, said.
-        let read_as = |name: &String| if name.contains('.') { name.replace('.', "_") } else { name.clone() };
         for name in &listed {
             named(&read_as(name))?;
         }
@@ -1709,6 +1707,11 @@ fn text_of(value: Option<&Value>) -> String {
         Some(Value::Number(number)) => number.to_string(),
         _ => String::new(),
     }
+}
+
+/// Stored `name` as a project reads it. A name holds no `.` (decision 4): one written with one, from before that, reads as its `_` form.
+pub(super) fn read_as(name: &str) -> String {
+    name.replace('.', "_")
 }
 
 /// `name`, refused unless it can be a name: the project is wrong, and nothing is rendered from it.

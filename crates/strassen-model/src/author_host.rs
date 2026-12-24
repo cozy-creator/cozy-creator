@@ -1254,7 +1254,7 @@ impl HostAuthorSession {
         backend.set_retain_pinned_within_budget(true);
         store.clear_adapters();
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
         let usable = cap.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES);
         let budget = HardwareBudget {
             usable_vram_bytes: usable,
@@ -1286,7 +1286,7 @@ impl HostAuthorSession {
 
         store.clear_adapters();
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
 
         let budget = build_engine_budget(&engine, cap, 1)?;
         let spec = RequestSpec::new(1, OperationId::new("strassen", "session"), budget);
@@ -1643,7 +1643,7 @@ impl HostAuthorSession {
         }
 
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
 
         let budget = build_real_budget(ctx, &engine, vram_cap_bytes, 1)?;
         let request_id = derive_request_id(ctx.invoke_meta().request_id.as_deref(), 1);
@@ -1919,7 +1919,7 @@ impl HostAuthorSession {
     }
 
     /// Atomically replace the entire named adapter stack on this session's weight store.
-    /// If validation or GPU prebake fails, rolls back to the exact previous stack (`§1.5`).
+    /// If validation fails, the previous stack stays.
     pub fn set_adapter_stack(
         &mut self,
         stack: Vec<(String, AdapterOverlay)>,
@@ -2923,18 +2923,25 @@ mod tests {
         fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput> {
             // Encode prompt + ordered reference digests/widths deterministically so swapping
             // reference[0] and reference[1] changes both hidden states and image_pad_mask!
-            let ref_sig: f32 = req
-                .images
+            let images: Vec<_> = req
+                .references
+                .iter()
+                .map(|r| match r {
+                    TextEncodeRefMedia::Image(img) => img,
+                    other => panic!("unexpected reference {other:?}"),
+                })
+                .collect();
+            let ref_sig: f32 = images
                 .iter()
                 .enumerate()
                 .map(|(idx, img)| ((idx + 1) as f32) * (f32::from(img.rgb[0]) + 1.0))
                 .sum();
             let hidden = vec![1.0 + ref_sig, 2.0, 3.0, 4.0];
-            let image_pad_mask = if req.images.is_empty() {
+            let image_pad_mask = if images.is_empty() {
                 None
             } else {
                 let mut m = vec![false];
-                for _ in &req.images {
+                for _ in &images {
                     m.push(true);
                     m.push(true);
                     m.push(false);

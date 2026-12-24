@@ -1340,8 +1340,10 @@ pub enum OpTag {
     BatchNorm2d,
     AdaptiveAvgPool2d,
     Interpolate2dBilinear,
+    Interpolate2dBicubic,
     WindowPartitionShift,
     WindowAttention,
+    WindowAttention3d,
     WindowUnpartitionUnshift,
     DeformConv2d,
     MulSpatialGate,
@@ -1410,8 +1412,10 @@ impl OpTag {
         Self::BatchNorm2d,
         Self::AdaptiveAvgPool2d,
         Self::Interpolate2dBilinear,
+        Self::Interpolate2dBicubic,
         Self::WindowPartitionShift,
         Self::WindowAttention,
+        Self::WindowAttention3d,
         Self::WindowUnpartitionUnshift,
         Self::DeformConv2d,
         Self::MulSpatialGate,
@@ -1480,8 +1484,10 @@ impl OpTag {
             Self::BatchNorm2d => "batch_norm_2d",
             Self::AdaptiveAvgPool2d => "adaptive_avg_pool_2d",
             Self::Interpolate2dBilinear => "interpolate_2d_bilinear",
+            Self::Interpolate2dBicubic => "interpolate_2d_bicubic",
             Self::WindowPartitionShift => "window_partition_shift",
             Self::WindowAttention => "window_attention",
+            Self::WindowAttention3d => "window_attention_3d",
             Self::WindowUnpartitionUnshift => "window_unpartition_unshift",
             Self::DeformConv2d => "deform_conv_2d",
             Self::MulSpatialGate => "mul_spatial_gate",
@@ -1716,6 +1722,13 @@ pub enum OpKind {
         out_w: usize,
         align_corners: bool,
     },
+    /// PyTorch-exact Keys (`a = -0.75`) 2D bicubic spatial interpolation on NCHW
+    /// `[B, C, H, W] -> [B, C, out_h, out_w]`.
+    Interpolate2dBicubic {
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+    },
     /// Fused zero-pad, cyclic shift, and 2D window partition `[B, H*W, C] -> [B*nW, h_sp*w_sp, C]`.
     WindowPartitionShift {
         h: usize,
@@ -1737,6 +1750,23 @@ pub enum OpKind {
         wp: usize,
         shift_h: usize,
         shift_w: usize,
+        scale: CanonicalF32,
+    },
+    /// Fused 3D windowed / local grouped-query attention over stacked key planes (`comfy-kitchen`
+    /// `window_attention_3d`):
+    /// - `inputs[0]` (`q`): `[B, tq * height * width, num_heads, head_dim]`
+    /// - `inputs[1]` (`k`): `[B, tk * height * width, kv_heads, head_dim]`
+    /// - `inputs[2]` (`v`): `[B, tk * height * width, kv_heads, head_dim]`
+    /// - `windows`: 1 shared `[kh, kw]` or `tk` per-plane `[kh, kw]` pairs (`1..=8`)
+    /// - `clamp`: `true` = shifted-inward (`WanVSR`), `false` = half-open truncated (`FlashVSR`)
+    WindowAttention3d {
+        tq: usize,
+        tk: usize,
+        height: usize,
+        width: usize,
+        windows: Vec<[usize; 2]>,
+        temporal_window: usize,
+        clamp: bool,
         scale: CanonicalF32,
     },
     /// Fused 2D window unpartition, reverse cyclic shift, and crop `[B*nW, h_sp*w_sp, C] -> [B, H*W, C]`.
@@ -2005,8 +2035,10 @@ impl OpKind {
             Self::BatchNorm2d { .. } => OpTag::BatchNorm2d,
             Self::AdaptiveAvgPool2d => OpTag::AdaptiveAvgPool2d,
             Self::Interpolate2dBilinear { .. } => OpTag::Interpolate2dBilinear,
+            Self::Interpolate2dBicubic { .. } => OpTag::Interpolate2dBicubic,
             Self::WindowPartitionShift { .. } => OpTag::WindowPartitionShift,
             Self::WindowAttention { .. } => OpTag::WindowAttention,
+            Self::WindowAttention3d { .. } => OpTag::WindowAttention3d,
             Self::WindowUnpartitionUnshift { .. } => OpTag::WindowUnpartitionUnshift,
             Self::DeformConv2d { .. } => OpTag::DeformConv2d,
             Self::MulSpatialGate => OpTag::MulSpatialGate,
@@ -2097,8 +2129,10 @@ impl OpKind {
             | Self::Pad2d { .. }
             | Self::AdaptiveAvgPool2d
             | Self::Interpolate2dBilinear { .. }
+            | Self::Interpolate2dBicubic { .. }
             | Self::WindowPartitionShift { .. }
             | Self::WindowAttention { .. }
+            | Self::WindowAttention3d { .. }
             | Self::WindowUnpartitionUnshift { .. }
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
@@ -2255,8 +2289,10 @@ impl OpKind {
             | Self::Pad2d { .. }
             | Self::AdaptiveAvgPool2d
             | Self::Interpolate2dBilinear { .. }
+            | Self::Interpolate2dBicubic { .. }
             | Self::WindowPartitionShift { .. }
             | Self::WindowAttention { .. }
+            | Self::WindowAttention3d { .. }
             | Self::WindowUnpartitionUnshift { .. }
             | Self::MulSpatialGate
             | Self::L2NormalizeRows { .. }
@@ -2333,8 +2369,10 @@ impl OpKind {
             | Self::BatchNorm2d { .. }
             | Self::AdaptiveAvgPool2d
             | Self::Interpolate2dBilinear { .. }
+            | Self::Interpolate2dBicubic { .. }
             | Self::WindowPartitionShift { .. }
             | Self::WindowAttention { .. }
+            | Self::WindowAttention3d { .. }
             | Self::WindowUnpartitionUnshift { .. }
             | Self::DeformConv2d { .. }
             | Self::MulSpatialGate
@@ -2967,6 +3005,11 @@ impl CanonicalHasher {
                 out_h,
                 out_w,
                 align_corners,
+            }
+            | OpKind::Interpolate2dBicubic {
+                out_h,
+                out_w,
+                align_corners,
             } => {
                 self.write_usize(*out_h);
                 self.write_usize(*out_w);
@@ -2999,6 +3042,26 @@ impl CanonicalHasher {
                 for &v in &[*num_heads, *h_sp, *w_sp, *hp, *wp, *shift_h, *shift_w] {
                     self.write_usize(v);
                 }
+                self.write_u32(scale.to_bits());
+            }
+            OpKind::WindowAttention3d {
+                tq,
+                tk,
+                height,
+                width,
+                windows,
+                temporal_window,
+                clamp,
+                scale,
+            } => {
+                for &v in &[*tq, *tk, *height, *width, *temporal_window, windows.len()] {
+                    self.write_usize(v);
+                }
+                for &[wh, ww] in windows {
+                    self.write_usize(wh);
+                    self.write_usize(ww);
+                }
+                self.write_u8(u8::from(*clamp));
                 self.write_u32(scale.to_bits());
             }
             OpKind::WindowUnpartitionUnshift {

@@ -78,7 +78,7 @@ pub fn phrase(ty: &Type) -> String {
         Type::Seed => "seed".into(),
         Type::Tree => "tree-ref".into(),
         Type::Model => "model".into(),
-        Type::Unknown => "json".into(),
+        Type::Json | Type::Unknown => "json".into(),
     }
 }
 

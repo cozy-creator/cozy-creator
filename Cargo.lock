@@ -903,6 +903,7 @@ dependencies = [
  "platform",
  "qwen-image-2",
  "qwen-lm",
+ "relayvsr",
  "serde",
  "serde_json",
  "strassen",
@@ -3302,6 +3303,22 @@ dependencies = [
  "rustc-hash",
  "serde",
  "smallvec",
+]
+
+[[package]]
+name = "relayvsr"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "rayon",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
 ]
 
 [[package]]
