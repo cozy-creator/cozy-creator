@@ -380,7 +380,7 @@ impl Engine {
             platform::durable::sync_dir(root)?;
             let mut journal = Journal::open(root)?;
             journal.forget_lists()?;
-            journal.interrupt_preparations()?;
+            journal.interrupt_preparations(None, |_| false)?;
             let reader = Journal::open_reader(root)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
             journal.empty_wal();
@@ -1221,6 +1221,16 @@ impl Engine {
         runs.retain(|(id, _, _)| !owned.contains(&RunKey::new(scope.clone(), id)));
         owned.extend(runs.iter().map(|(id, _, _)| RunKey::new(scope.clone(), id)));
         Ok(runs)
+    }
+
+    /// The child preparations a restart interrupted in `project_id`, which just opened, end (`Journal::interrupt_preparations`).
+    pub(crate) fn interrupt_preparations(&self, project_id: &str) -> io::Result<()> {
+        let scope = self.current_vault_scope();
+        let owned = self.owned.lock();
+        self.with_journal(|j| j.interrupt_preparations(Some(project_id), |id| owned.contains(&RunKey::new(scope.clone(), id))))?;
+        drop(owned);
+        self.notify_activity();
+        Ok(())
     }
 
     /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
