@@ -31,6 +31,10 @@ export interface Turn {
   /** None: a version made before the box held a conversation. */
   asked?: Question
   after?: string
+  /** The summary the model reads from here in place of the messages before it, when it no longer reads all of them (cl-1543). */
+  summary?: string
+  /** That's being written: the question waits for it. */
+  summing?: boolean
   /** Once it landed. */
   number?: number
   answer?: string
@@ -78,6 +82,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
         id: version.id,
         asked: version.asked ?? undefined,
         after: version.after ?? undefined,
+        summary: version.summary ?? undefined,
         number: version.number,
         answer: version.main?.text ?? undefined,
         calls: version.calls?.length ? version.calls : undefined,
@@ -97,7 +102,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
     const asked = take.asked?.cut && own ? { ...take.asked, text: own.asked.text, cut: false } : (take.asked ?? own?.asked)
     if (held.has(take.id) || !asked) continue
     held.add(take.id)
-    placed.push({ at: last, turn: { id: take.id, asked, after: (take.asked ? take.after : own?.after) ?? undefined, run: take.run ?? undefined, live: true } })
+    placed.push({ at: last, turn: { id: take.id, asked, after: (take.asked ? take.after : own?.after) ?? undefined, run: take.run ?? undefined, summary: take.summary ?? undefined, summing: take.summing, live: true } })
   }
   const waits = view.ui.waiting?.take
   const going = view.render.kind === "queued" || view.render.kind === "streaming" ? view.render.takes : []
