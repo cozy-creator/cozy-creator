@@ -37,6 +37,8 @@ impl Chat {
             make(&api, &project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": prompt}})).await;
         }
         let at = serve(&api, &project).await;
+        // Its first request takes up what it owes: before a test lands an answer itself, or the project's own walk may take that away.
+        drop(api.projects.store(&api, &project.id).await.unwrap());
         Self { root, api, project, at, http: reqwest::Client::new(), n: 0 }
     }
 
@@ -212,6 +214,46 @@ fn a_restart_goes_on_after_the_last_call_done() {
         assert_eq!((chat.field("note_1", "text"), chat.field("note_2", "text")), (json!("Mine now"), json!("Two")));
         let made: Vec<_> = chat.history().await.entries.into_iter().filter(|entry| entry.by.via == "chat").flat_map(|entry| entry.names).collect();
         assert_eq!(made, ["note_2", "note_1"]);
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Its folder is moved by hand while the calls of an answer are done, no run going: they're done where it was opened, so it's refused in
+/// its new place, as during a render. While a person's yes is waited for nothing is: a copy opens and asks nothing, and moved, it opens and
+/// still asks.
+#[test]
+fn a_project_moved_as_its_chat_works_is_put_back() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        super::bind_calcifer(chat.root.path()).unwrap();
+        let (was, moved) = (chat.root.path().join("project"), chat.root.path().join("elsewhere"));
+        let answer = id_of(1);
+        chat.project.working.lock().unwrap().insert(answer.clone(), false);
+        chat.answers("Two more, please", &[
+            ("write_box", json!({"name": "note_1", "text": "One"})),
+            ("write_box", json!({"name": "note_2", "text": "Two"})),
+        ]);
+        assert!(chat_work::step(&chat.api, &chat.project, &answer).await.unwrap());
+        std::fs::rename(&was, &moved).unwrap();
+        let refused = chat.api.projects.open(&chat.api, &moved).map(drop).unwrap_err();
+        assert_eq!((refused.code.as_str(), refused.next.as_slice()), ("project_busy", ["cozy restart".to_owned()].as_slice()));
+        std::fs::rename(&moved, &was).unwrap();
+        chat.project.working.lock().unwrap().clear();
+        chat_work::go_on(&chat.api, &chat.project);
+        chat.till(|chat| chat.went_on(&answer)).await;
+        assert_eq!((chat.field("note_1", "text"), chat.field("note_2", "text")), (json!("One"), json!("Two")));
+        chat.api.down().await.unwrap();
+
+        let mut chat = Chat::new().await;
+        let (was, moved) = (chat.root.path().join("project"), chat.root.path().join("elsewhere"));
+        chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+        chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some()) && chat.project.working.lock().unwrap().is_empty()).await;
+        assert!(std::process::Command::new("cp").arg("-a").args([&was, &was.with_file_name("copy")]).status().unwrap().success());
+        let copy = chat.api.projects.open(&chat.api, &was.with_file_name("copy")).unwrap();
+        assert!(copy.id != chat.project.id && copy.folder.walk_now().unwrap().walk.works.is_empty());
+        std::fs::rename(&was, &moved).unwrap();
+        chat.project = chat.api.projects.open(&chat.api, &moved).unwrap();
+        assert!(chat.project.folder.dir.ends_with("elsewhere") && chat.work().iter().any(|work| work.asks.is_some()));
         chat.api.down().await.unwrap();
     });
 }
@@ -656,10 +698,8 @@ fn stop_ends_all_of_it() {
         let (status, said) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["chat"]})).await;
         assert_eq!(status, 200, "{said}");
         // The machine had finished it by then.
-        if chat.project.folder.walk_now().unwrap().pending.contains_key(&key) {
-            Walk::new(&chat.api, &chat.project).land(&key, &calling(&[("write_box", json!({"name": "after", "text": "Never"}))])).unwrap();
-            assert!(chat.turn(&id_of(9)).did.values().all(|did| did.failed));
-        }
+        Walk::new(&chat.api, &chat.project).land(&key, &calling(&[("write_box", json!({"name": "after", "text": "Never"}))])).unwrap();
+        assert_eq!(chat.turn(&id_of(9)).did["call_0"].output, "Not done: the person stopped it.");
         assert_eq!(chat.work(), []);
         let turn = chat.turn(&id_of(1));
         assert!(turn.undone().is_none() && turn.did.values().all(|did| did.output == "Not done: the person stopped it."), "{turn:?}");
