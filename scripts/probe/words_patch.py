@@ -3,12 +3,18 @@ p = "crates/cozy-runtime/src/server.rs"; s = open(p).read()
 def sub(a, b):
     global s; assert s.count(a) == 1, (a, s.count(a)); s = s.replace(a, b)
 sub("        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n",
-    "        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n        let mut said = String::new();\n")
+    "        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n        let mut said = String::new();\n        let mut faulted = false;\n")
 sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {\n", '''                    HostBridgeMsg::Event(WasmHostEvent::Log { msg, .. }) if msg.contains("SAY ") => {
                         let at = msg.rfind("SAY ").unwrap_or_default();
                         let mut numbers = msg[at + 4..].split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u64>().ok());
                         let (pieces, ms) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+                        // "FAULT <k>": the first attempt that says this ends at its k-th word as its machine's GPU failing does; the next says it all.
+                        let fault = msg.rfind("FAULT ").and_then(|at| msg[at + 6..].split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).unwrap_or(u64::MAX);
+                        static FAULTED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+                        let mark = std::path::PathBuf::from(format!("/tmp/faulted-{fault}"));
+                        let first = { let mut had = FAULTED.lock().unwrap(); let first = !had.contains(&fault) && !mark.exists(); had.push(fault); first };
                         for i in 0..pieces {
+                            if i == fault && first { let _ = std::fs::write(&mark, ""); faulted = true; break; }
                             if cancel_flag.load(Ordering::Acquire) { break; }
                             let word = format!("w{i:05} ");
                             if let Err(err) = send_committed_text_delta(&mut *writer, &request_id, "text", 0, 0, "text", i + 1, said.len() as u64, &word) {
@@ -22,6 +28,27 @@ sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg })
                         if io_err.is_some() { break; }
                     }
                     HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {
+''')
+sub('''            Ok(outcome) => {
+                let max_result_bytes = MAX_RESULT_JSON_BYTES;
+''', '''            Ok(_) if faulted => Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: true,
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "machine".into(),
+                    code: "gpu_fault".into(),
+                    message: "a fault made up for a test".into(),
+                    traceback: String::new(),
+                    paused_checkpoint: None,
+                }),
+                metrics: Some(Metrics { handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0), ..Default::default() }),
+                ..Frame::default()
+            }),
+            Ok(outcome) => {
+                let max_result_bytes = MAX_RESULT_JSON_BYTES;
 ''')
 sub('''                    Err(_) => json!({ "text": outcome.response_json }),
                 };
