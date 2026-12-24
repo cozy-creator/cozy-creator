@@ -239,8 +239,16 @@ def half(p, tag):
                 c = (x, y); n, whole = struct.unpack(">2I", b[at:at + 8]); cut[n] = b[at + 24:at + 24 + page]; at += 24 + page
                 if whole: seen.update(cut); cut = {}; commits += 1; end = at
             there = lambda n: db[(n - 1) * page:n * page]; copied = [n for n, was in cut.items() if there(n) == was and seen.get(n) != was]; mixed = [n for n in copied if n not in seen]
+            made = "the log ends there"
+            if at + 24 + page <= len(b) and b[at + 8:at + 16] == b[16:24]:
+                n, whole = struct.unpack(">2I", b[at:at + 8]); live = Path(str(p.view() / name) + "-wal"); live = live.read_bytes() if live.exists() else b""; older = [b[k + 24:k + 24 + page] for k in range(32, at, 24 + page) if struct.unpack(">I", b[k:k + 4])[0] == n] + [live[k + 24:k + 24 + page] for k in range(32, len(live) - 23 - page, 24 + page)] + [there(n)]; made = f"the broken frame is page {n}, last of its save: {bool(whole)}, and can't be made whole"
+                for old in older:
+                    if len(old) < page: continue
+                    x, y = c
+                    for u, v in struct.iter_unpack(fmt + "2I", b[at:at + 8] + old): x = (x + u + y) & 0xffffffff; y = (y + v + x) & 0xffffffff
+                    if (x, y) == struct.unpack(">2I", b[at + 16:at + 24]): made = f"the broken frame is page {n}, last of its save: {bool(whole)}, and is whole again"; break
             zeros = [k for k in range(len(b) // 4096) if not any(b[k * 4096:k * 4096 + 4096])]
-            say(f"  {tag}: {name}: {commits} whole saves to {end}, then {len(cut)} pages of one cut away; of those {len(copied)} are in the database, {len(mixed)} with nothing in the log over them: {mixed[:8]}; blocks of zeros {zeros[:3]} of {len(b) // 4096}"); HALF.setdefault(name, []).append((len(cut), len(copied), len(mixed)))
+            say(f"  {tag}: {name}: {commits} whole saves to {end}, then {len(cut)} pages of one cut away; of those {len(copied)} are in the database, {len(mixed)} with nothing in the log over them: {mixed[:8]}; blocks of zeros {zeros[:3]} of {len(b) // 4096}; {made}"); HALF.setdefault(name, []).append((len(cut), len(copied), len(mixed)))
 def change(p, side, kind, i, saved):
     """A new key, then decrypted: both read every file of the project. Is each saved edit still there, and does it run?"""
     r = {}; p.unlock(); s0 = [f.name for f in (p.view() or p.dir).rglob("*.damaged-*")]
