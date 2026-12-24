@@ -127,6 +127,9 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await expect(turns(page).last().locator(".chat-answer .md")).toBeVisible()
     await expect(turns(page)).toHaveCount(5)
 
+    // An answer read as it came isn't announced over the box it's in.
+    await expect(page.locator(".notes-bell")).toHaveAttribute("aria-label", "Notifications")
+
     // 8. A new conversation knows nothing of the first, and a reload brings the newest back.
     await chat(page).getByRole("button", { name: "New conversation" }).click()
     await expect(turns(page)).toHaveCount(0)

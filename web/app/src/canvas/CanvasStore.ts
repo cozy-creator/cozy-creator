@@ -51,7 +51,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
-import { chatField, type Turn, turnsOf } from "./chat"
+import { branch, chatField, endOf, type Turn, turnsOf } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -3909,7 +3909,10 @@ export class CanvasStore {
 
   private lookedAt(name: string, number: number): boolean {
     const rec = this.get(name)
-    return Boolean(rec && this.focusedName.get() === rec.localName && shownOf(rec)?.number === number)
+    if (!rec || this.focusedName.get() !== rec.localName) return false
+    if (!this.chatOf(name)) return shownOf(rec)?.number === number
+    const turns = turnsOf(rec)
+    return branch(turns, endOf(turns, rec.ui.chat)).turns.some((turn) => turn.number === number)
   }
 
   private sayLanded() {
