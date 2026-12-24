@@ -1,0 +1,153 @@
+//! A Character is a tool-less image box. Only one approved take of the referenced
+//! Look contributes inputs. Its draft, other Looks and raw sources stay private.
+use super::{Asset, Files, Value, graph, json, name_key};
+use serde::Deserialize;
+use std::collections::HashSet;
+
+/// Captured as one selection so a body, face and caption cannot come from
+/// different attempts. The stable IDs distinguish equal-looking approvals.
+pub(in crate::project) struct Selected<'a> {
+    pub look: &'a str,
+    pub take: &'a str,
+    pub face: String,
+    pub body: String,
+    pub description: String,
+}
+
+impl Selected<'_> {
+    pub(super) fn files(&self) -> Files {
+        Files::from([
+            ("image".into(), self.face.clone()),
+            ("body".into(), self.body.clone()),
+        ])
+    }
+
+    pub(super) fn signature(&self, asset: &Asset) -> Value {
+        json!({
+            "character": asset.id, "look": self.look, "take": self.take,
+            "face": self.face, "body": self.body, "description": self.description
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Look<'a> {
+    id: &'a str,
+    name: &'a str,
+    #[serde(default, borrow)]
+    aliases: Vec<&'a str>,
+    approved: Option<&'a str>,
+    #[serde(borrow)]
+    takes: Vec<Take<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Take<'a> {
+    id: &'a str,
+    face: Option<&'a str>,
+    body: Option<&'a str>,
+    description: Option<&'a str>,
+}
+
+fn image(value: Option<&str>) -> Result<String, &'static str> {
+    let text = value.unwrap_or_default();
+    let hash = text.strip_prefix("sha256:").unwrap_or(text);
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("an approved sheet is missing its full image digest");
+    }
+    Ok(format!("sha256:{hash}"))
+}
+
+fn description(value: Option<&str>) -> Result<String, &'static str> {
+    let text = value.ok_or("the approved description must be text")?;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // This field is evidence, never a prompt template or a source of dependencies.
+    let lower = line.to_ascii_lowercase();
+    if line.contains(['<', '>', '[', ']'])
+        || [
+            "subject_definitions",
+            "summary",
+            "retention_analysis",
+            "detailed_description",
+            "integrated_multimodal_description",
+            "overall_soundscape",
+            "non_diegetic_music",
+        ]
+        .iter()
+        .any(|header| lower.contains(&format!("{header}:")))
+    {
+        return Err("remove model labels or section headers from the Look description");
+    }
+    Ok(line)
+}
+
+impl Asset {
+    /// A semantic tag on an ordinary file never changes how its mentions work.
+    pub(in crate::project) fn character(&self) -> Option<&Value> {
+        if self.tool.is_none() && self.kind == "image" {
+            self.inputs.get("character")
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::project) fn select_look(
+        &self,
+        selector: Option<&str>,
+    ) -> Result<Selected<'_>, &'static str> {
+        let data = self.character().ok_or("this box is not a Character")?;
+        let looks =
+            Vec::<Look<'_>>::deserialize(&data["looks"]).map_err(|_| "invalid Character Looks")?;
+        let wanted = name_key(selector.unwrap_or("Default"));
+        let mut names = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut selected = None;
+        for look in looks {
+            if look.id.is_empty()
+                || !ids.insert(look.id)
+                || (look.id == "default") != (name_key(look.name) == "default")
+            {
+                return Err("ambiguous Look identity or missing Default name");
+            }
+            for &name in std::iter::once(&look.name).chain(&look.aliases) {
+                let key = name_key(name);
+                if !graph::is_name(name)
+                    || !name.chars().any(char::is_alphabetic)
+                    || matches!(
+                        key.as_str(),
+                        "cleaned" | "image" | "video" | "audio" | "file"
+                    )
+                    || !names.insert(key)
+                {
+                    return Err("invalid, reserved or ambiguous Look name");
+                }
+            }
+            if name_key(look.name) == wanted
+                || look.aliases.iter().any(|name| name_key(name) == wanted)
+            {
+                selected = Some(look);
+            }
+        }
+        let look = selected.ok_or("this Look does not exist")?;
+        let id = look
+            .approved
+            .filter(|s| !s.is_empty())
+            .ok_or("approve a take for this Look first")?;
+        let mut matches = look.takes.iter().filter(|take| take.id == id);
+        let take = matches.next().ok_or("the approved take is missing")?;
+        if matches.next().is_some() {
+            return Err("the approved take ID is ambiguous");
+        }
+        Ok(Selected {
+            look: look.id,
+            take: id,
+            face: image(take.face)?,
+            body: image(take.body)?,
+            description: description(take.description)?,
+        })
+    }
+}
