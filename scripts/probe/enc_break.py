@@ -208,6 +208,14 @@ for side in os.environ.get("SIDES", "rc mine").split():
         if broken(p, "project.db-wal"):
             tries = [note(p, f"t{n}", 2000) for n in range(4)]; say(f"  {side} {i}: four edits after it:", [c for c, _ in tries], next((why for c, why in tries if c), "")); saved += [f"t{n}" for n, (c, _) in enumerate(tries) if c == 0]
             SEEN.setdefault((side, "break", "project.db, the same Calcifer"), {}).setdefault("the second edit is saved", []).append(tries[1][0] == 0); judge(p, side, "break", i, 0, saved, False)
+        HOLD = "import sqlite3, sys; d = sqlite3.connect(sys.argv[1]); d.execute('SELECT COUNT(*) FROM sqlite_master').fetchall(); print('held', flush=True); sys.stdin.read()"
+        other = subprocess.Popen([sys.executable, "-c", HOLD, str(p.view() / "project.db")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); other.stdout.readline(); c, _ = note(p, "held", 2000); c == 0 and saved.append("held")
+        if broken(p, "project.db-wal"):
+            names = lambda: sorted((f.name, f.stat().st_ino) for f in p.view().glob("project.db*")); was = names(); tries = [note(p, f"h{n}", 2000) for n in range(3)]; now = names(); other.stdin.close(); other.wait(); after = [note(p, f"r{n}", 2000) for n in range(2)]
+            saved += [f"h{n}" for n, (c, _) in enumerate(tries) if c == 0] + [f"r{n}" for n, (c, _) in enumerate(after) if c == 0]
+            say(f"  {side} {i}: another program has it open: three edits", [c for c, _ in tries], next((why for c, why in tries if c), ""), "| files", was, now, "| once it's closed:", [c for c, _ in after], next((why for c, why in after if c), ""), names())
+            row = SEEN.setdefault((side, "break", "project.db, another program has it open"), {}); row.setdefault("nothing is touched meanwhile", []).append(was == now); row.setdefault("the second edit after it's closed is saved", []).append(after[1][0] == 0)
+        else: other.stdin.close(); other.wait()
         if broken(p, ".vault-machine/objects.sqlite3-wal"):
             runs = [run(p, f"{side} {i}: run {n} after it", 40) for n in range(3)]; SEEN.setdefault((side, "break", "objects.sqlite3, the same Calcifer"), {}).setdefault("the second run works", []).append(runs[1] == 0); say(f"  {side} {i}: three runs after it:", runs)
         judge(p, side, "break", i, 0, saved, False); h.kill(signal.SIGTERM); h.start(); judge(p, side, "break", i, 0, saved, True); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
