@@ -185,7 +185,7 @@ def change(side, name, kind, p):
     except Exception as e: say(f"  {name}: {kind}: {e!r}"[:300]); return p, False
 for side in os.environ.get("SIDES", "rc mine").split():
     h = HOMES[side]; h.start(); installed(h, Project(h, f"plain-{side}", True))
-    for i in range(int(os.environ.get("REPEATS", 6))):
+    for i in range(int(os.environ.get("REPEATS", 10))):
         h.start(); todo = [(kind, f"{side}-{i}-{n}-{k}") for n in range(3) for k, kind in enumerate(KINDS)]; first = {name: ready(side, name, kind) for kind, name in todo}; subprocess.run(["sync"]); ends = {}
         def do(kind, name): began = time.time(); r = change(side, name, kind, first[name]); ends[name] = (began, time.time(), *r)
         for kind, name in todo[:2 * len(KINDS)]: do(kind, name); time.sleep(random.uniform(0, 3))
