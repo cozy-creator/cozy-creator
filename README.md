@@ -1,159 +1,211 @@
-# Cozy
+# Cozy Creator
 
-Cozy runs generative-media packages on your own machines and on rented GPUs. One `cozy` binary
-carries the command line, Calcifer (the local controller), Engine (the machine) and TensorFS
-(the weight store). How it compares with ComfyUI: [BENCHMARKS.md](BENCHMARKS.md).
+Cozy Creator is a single native Rust binary (`cozy`) for running generative-media models, multi-step
+workflows, and visual studio projects across your own Linux NVIDIA GPUs and on-demand rented GPUs —
+with **zero Python, zero PyTorch, and zero host CUDA Toolkit install required**.
+
+One `cozy` binary carries:
+
+- **CLI (`cozy`)** — scriptable runs, model/LoRA discovery, GPU rentals, and agent-friendly YAML project authoring.
+- **Calcifer** — local loopback controller (`127.0.0.1:8818`), encrypted SQLite + CRDT project store, embedded **React + PixiJS Canvas Web UI**, and a project-scoped **OpenAI Responses API**.
+- **Engine** — deterministic multi-GPU scheduler (`High`/`Regular`/`Flex` priority tiers, gang resizing, step-boundary checkpoints), peer machine pairing, and on-demand GPU rentals.
+- **Strassen & `varena`** — native Rust inference engine (`strassen::author` + `strassen::exec`), per-GPU VMM VRAM manager targeting a 6 GiB floor, precompiled per-SM CUDA sidecars, and sandboxed `.wasm` workflow packages.
+- **TensorFS & `cozytensors/2`** — pure-Rust content-addressed weight store with single-writer leases and execution-ready quantized checkpoints.
+
+For the full `v0.30` architecture and current performance measurements, see [docs/DESIGN.md](docs/DESIGN.md)
+(the earlier `v0.29` baseline comparison against ComfyUI is preserved in [BENCHMARKS.md](BENCHMARKS.md)).
+
+---
 
 ## Install
 
-Linux and macOS (Apple Silicon; Intel Macs aren't supported):
+Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon `aarch64`; Intel Macs aren't supported):
 
 ```sh
 curl -LsSf https://tensorhub.com/install.sh | sh
 ```
 
-Windows (PowerShell):
+Windows (PowerShell, `x86_64` and `aarch64`):
 
 ```powershell
 irm https://tensorhub.com/install.ps1 | iex
 ```
 
-The installer then runs `cozy doctor --fix`, which installs what cozy needs on the computer: FUSE on Linux and WinFsp on Windows
-(encrypted projects), git, and a C compiler where there's an NVIDIA GPU. It asks once before using sudo; with no terminal it prints the
-command instead. It also fetches ffmpeg, so first use downloads nothing.
+The installer places `cozy` in `~/.local/bin` (state in `~/.cozy`, caches in `~/.cache/cozy` on Linux,
+`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy` on Windows) and runs `cozy doctor --fix` to set
+up encrypted-project support (FUSE on Linux, WinFsp on Windows; macOS uses native encrypted APFS
+sparsebundles), `git`, and `ffmpeg`.
 
-Both put `cozy` in `~/.cozy/bin` and on your PATH for new terminals: open a new one, or run the line
-the installer prints. `cozy update` moves to the newest release (`cozy update 0.12.0` to a given one): it checks the
-release's signature, restarts Calcifer on it, and the local machine follows once idle. Homebrew's cozy updates with
-`brew upgrade cozy`.
+| Platform | CLI, Calcifer, Canvas Web UI & Encrypted Projects | Local GPU Inference | Rented (`--on new`) & Paired Linux GPUs |
+|---|---|---|---|
+| **Linux (NVIDIA CUDA `sm_80`–`sm_121`)** | Supported | Supported (driver only — prebuilt per-SM sidecars + bundled CUDA runtime/cuDNN) | Supported |
+| **macOS (Apple Silicon)** | Supported | Not enabled yet (`local_unavailable`) | Supported |
+| **Windows (`x86_64` / `aarch64`)** | Supported | Not enabled yet (`local_unavailable`) | Supported |
 
-## Use
+`cozy update` updates to the newest release (`cozy update 0.30.0` for a specific version, `cozy update --sidecars`
+to refresh kernel sidecars): it verifies the release's Sigstore attestation, restarts Calcifer, and updates
+the local machine once idle. Homebrew installs update with `brew upgrade cozy`.
 
-Choose a directory for the project. New projects are encrypted by default and need a new or empty directory. Enter a
-passphrase locally and save the recovery secret on another device, in a password manager or on paper.
+---
+
+## Quick Start
 
 ```sh
 cozy login you@example.com
 cozy new garden
-```
-
-The path can be relative to your current directory or absolute. Use `cozy new .` to select the current directory.
-
-For local source/request files, use the reported readable view as your working directory so those
-files are encrypted too. The WebUI resolves that view automatically. `cozy new --unencrypted garden`
-explicitly opts out. It can initialize a directory that already has files, leaving them in place.
-Ordinary projects need no filesystem driver. Existing projects keep their storage.
-Noninteractive creation uses `--passphrase-file FILE|-` and `--recovery-out NEWFILE` outside the project,
-or the explicit opt-out. [Platform requirements and recovery](crates/calcifer/docs/PROJECT-ENCRYPTION.md).
-
-Write the request in that working directory as `request.yaml`:
-
-```yaml
-prompt: a lighthouse on a basalt cliff at dusk, oil painting
-aspect_ratio: "16:9"
-steps: 30
-seed: 7
-```
-
-```sh
-cozy run sdxl/generate --input request.yaml
-cozy run sdxl/generate --input request.yaml seed=8      # an inline input overrides the file
-cozy run sdxl/generate --input request.yaml --model model=stabilityai/sdxl@1.0.0
-cozy run birefnet/remove_background --file image=./character.png
-cozy run sdxl/generate --describe                       # the fields a function takes
-```
-
-Inline `key=value` inputs are the quick form: `cozy run sdxl/generate prompt='a fox in fresh snow'`.
-Use `--describe` to list model slots, then `--model SLOT=REF` to override one. Repeat it for multiple
-slots; the last flag for a slot wins over earlier flags, `model.<slot>=` inputs and the request file.
-Files go in with `--file` (or by path inside the YAML, relative to it), and local `cozy.package/1` packages as `./dir/function`: each is sent by content, so Calcifer, here or on another computer, reads no folder
-of yours. A run is followed to its end; Ctrl-C stops following, never the run, and `cozy run watch <N>` picks
-it up again. `-o <dir>` downloads its outputs, on `cozy run` and `cozy run watch`. A video's frames are a box
-of the project mentioned with them, `clip='<match:48-144>'`, cut before it's sent.
-`cozy run qwen3.5/ask prompt='Why is the sky blue?'` asks a language model, and its answer is printed as it is written; for a conversation, send every turn so far as `messages`.
-With no `--on`, a run goes to the machine that quotes the soonest finish, and that machine chooses how many
-GPUs it uses.
-
-```sh
-cozy machine rent            # what is for rent; then cozy machine rent <sku>
-cozy model ls sdxl
-```
-
-On a terminal, `cozy model ls` opens a keyboard browser. Use ↑/↓ to select, Enter for a short
-preview, and PgUp/PgDn (or p/n) for pages. `cozy lora ls` browses adapters separately.
-The list shows local availability and stored size. Local is yes only for a complete checkpoint, partial for an incomplete download, and cached when an older worker has not reported completeness.
-Press i in a preview, then choose a machine and confirm with Enter to install. Esc or q goes back.
-For a cached model, u opens a local-uninstall confirmation. This removes its cached lanes
-and releases from this machine, while protecting active/shared data and leaving the Hub unchanged.
-The default view always includes all matching local copies, including external installs absent from the Hub page.
-Unclassified copies have a separate section. Hub rows already shown locally appear once.
-Use `--on local` for a local-only paginated view.
-After an action, the browser refreshes and returns to the same page and selection.
-`--limit` and `--offset` select the Hub page in the default view; local copies are not capped.
-The name query filters local copies; family and tag filters apply only to Hub rows.
-JSON keeps `models`, `total` and `older` as the Hub page and adds `local_models` and `unclassified_local`.
-A null local inventory means it was unavailable, rather than empty.
-
-First-party packages have no owner (`sdxl/generate`); everyone else's are `owner/name`
-(`you/my-pack/generate`). Models live in their authors' orgs (`stabilityai/sdxl`).
-
-`cozy login` signs you up on first use, with a code it emails. On Linux, runs go to this computer's
-machine, which starts when used and stops after 15 minutes idle; without an NVIDIA GPU here, add
-`--on new` to run on a rented one. macOS and Windows don't run models locally yet: add `--on new` to
-rent a Linux GPU, or `--on <machine>` for one you have. Run project commands from the project directory. `cozy new <directory>` creates a project.
-`cozy run` and `cozy status` use an existing project. `cozy open` opens it; outside a project folder, it opens Cozy Creator, where you can pick one. Outputs land in its `files/` directory.
-
-`cozy` lists the main commands. `cozy <verb> --help` shows a command's options.
-`cozy open` uses local port 8818 by default. `cozy open --port 9000` selects and remembers another loopback port. Project links use `/p/` followed by a stable nine-character uppercase code.
-`cozy open` launches your browser and prints the project name and local URL as a fallback.
-Project synchronization is planned as an optional per-project Calcifer setting.
-
-`cozy doctor` diagnoses this computer's cozy (Calcifer, its service, the machine, tools, GPUs) and
-restarts a Calcifer that is stuck or runs an older cozy. `cozy doctor --fix` also installs what it finds missing.
-
-## Projects
-
-A project has a name and an id, and lives in a folder on Calcifer's computer: `project.db`, what it says and has made, `files/`
-and the cuts. Everything in the film is an asset, a package's function makes it, and a run happens only when an asset has no
-state. Putting old text back returns the old take with no run, and approving pins a take.
-
-```sh
-cozy new garden
 cd garden
-cozy open                                  # edit assets in the browser
-cozy status                                # project health and warnings
+cozy open                      # open the Canvas Web UI at http://127.0.0.1:8818
 ```
 
-An agent edits the same project as a file of nodes: `cozy get` lists them, `cozy get NAME` prints each whole as YAML, `cozy apply -f
-FILE` merges each back against the rev it was read at, `cozy diff -f FILE` shows that merge and writes nothing, and `cozy delete NAME`
-removes one. What a person changed on the page meanwhile stands, a value both changed is a conflict, and the page's Undo takes an
-apply back. `cozy explain [TOOL]` says what a file holds, `--schema` as JSON Schema. `cozy render NAME` is the page's Render: a new
-take of that node alone, from what it reads now, joining a render of it already going, so running it again never pays twice.
+New projects are **encrypted by default** (enter a passphrase locally and keep the recovery secret in a
+password manager or on paper). Pass `--unencrypted` to opt out (`cozy new --unencrypted garden`), or use
+`--passphrase-file FILE|-` and `--recovery-out NEWFILE` for non-interactive creation. See
+[PROJECT-ENCRYPTION.md](crates/calcifer/docs/PROJECT-ENCRYPTION.md).
+
+### Run Models from the CLI
+
+First-party native packages omit the `_/` namespace prefix on the CLI (`cozy run <package>/<function>`):
 
 ```sh
-cozy get shot_2 > shot_2.yaml              # edit it with any editor
-cozy apply -f shot_2.yaml                  # the file is rewritten as it now stands
-cozy render shot_2 film --on local         # shot_2, then film from its new take
+# Image generation & multi-reference editing
+cozy run flux.3-klein/image prompt='a lighthouse on a basalt cliff at dusk, oil painting' aspect_ratio=16:9 seed=7
+cozy run qwen-image-2/image --input request.yaml seed=8
+cozy run flux.3-klein/image --describe                    # inspect all fields & model slots
+
+# Video generation (joint audio-video)
+cozy run minimax-h3/generate prompt='ocean waves breaking against coastal basalt cliffs, slow tracking shot' duration_s=5
+
+# Native LLM / VLM (streams tokens as generated)
+cozy run qwen3.5/ask prompt='Why is the sky blue?'
+
+# Background removal (RGBA alpha) & 4x super-resolution
+cozy run birefnet/remove_background --file image=./character.png
+cozy run upscale-models/upscale_image --file image=./photo.png
 ```
 
-The project model and every command: [PROJECT.md](crates/calcifer/docs/PROJECT.md).
+Useful flags:
 
-## Remove cozy
+- `--input request.yaml` with inline `key=value` overrides.
+- `--model SLOT=REF` (repeatable) and `--lora ...` to override model/adapter slots.
+- `--file key=./path` to pass local media by content (Calcifer never reads arbitrary directories on remote machines).
+- `--on <machine>` or `--on new` (auto-rent a Linux GPU); omit `--on` to let Cozy route to the fastest available machine.
+- `-o <dir>` downloads outputs; `--json` emits machine-readable JSON/NDJSON; Ctrl-C stops following without canceling the run (`cozy run watch <N>` reattaches).
+- Local `.wasm` / `cozy.package/1` packages run as `./dir/function`.
 
-End your rentals first (`cozy machine ls`, `cozy machine end <name>`).
-If you enabled local development services, stop them first:
+### Machines, Models & LoRAs
 
 ```sh
-systemctl --user disable --now cozy-dev-local cozy-dev-web
+cozy machine ls                # local, paired, and active rented GPUs
+cozy machine rent              # list available GPU SKUs, then: cozy machine rent <sku>
+cozy machine end <name>        # terminate a rental
+cozy model ls                  # interactive keyboard browser for Hub & local models
+cozy lora ls                   # browse LoRA adapters
+cozy doctor                    # check Calcifer, machine daemon, GPUs, and tools (`--fix` repairs)
 ```
 
-Then remove Cozy:
+---
+
+## Built-In Native Models (`v0.30`)
+
+All active built-in packages run natively in Rust on Strassen (no Python workers):
+
+| Package (`_/` optional on CLI) | Entrypoints | Capabilities |
+|---|---|---|
+| `flux.3-klein` | `image`, `generate`, `generate_turbo`, `upscale` | FLUX.3 Klein T2I, multi-reference editing, dynamic 3-ch / 4-ch AlphaVAE RGBA pipeline |
+| `qwen-image-2` | `image`, `generate`, `generate_turbo`, `upscale` | Qwen-Image 2.1 4 MP generation, multi-reference editing & restoration |
+| `minimax-h3` | `generate`, `edit`, `retake`, `upscale`, `regenerate_shot`, `fl2va_segment`, `ref2va_segment` | MiniMax H3 joint audio-video (5–15 s) with multi-GPU Ulysses sequence parallelism |
+| `orbit` | `orbit` | 360° camera orbit synthesis (MiniMax H3 + ORB360) |
+| `minimax-h3-image` | `generate` | MiniMax-H3-Image 6-step 4–20 MP T2I & up to 16-reference editing |
+| `p-h3-image` | `generate`, `upscale` | P-H3-Image 8-step 4–8 MP T2I & up to 8-reference editing |
+| `birefnet` | `remove_background` | Foreground matting (transparent RGBA PNG/WebP, white backdrop, or alpha mask) |
+| `upscale-models` (`upscale-dat2`) | `upscale_image` (`upscale`) | DAT2 tiled 4× RGBA-preserving super-resolution |
+| `qwen3` / `qwen3.5` / `qwen4` | `ask`, `caption`, `write`, `quantize` | Native Rust Qwen3, Qwen3-VL, Qwen3.5 & Qwen4-35B-A3B MoE/GDN LLMs & VLMs (JSON schema constraints, reasoning budgets, MTP drafting) |
+
+Zero-GPU project tools built into Calcifer: `cozy/edit` (timeline video cutting & `.otio` export) and `cozy/frame` (frame extraction).
+
+---
+
+## Projects, Canvas, Peer Sync & OpenAI Responses API
+
+A project lives in a directory (`project.db` + `files/`) that humans edit in the browser Canvas (`cozy open`)
+and agents edit as declarative YAML nodes over the exact same CRDT-backed store:
+
+```sh
+cozy get                                   # list nodes in the project
+cozy get shot_2 > shot_2.yaml              # export node YAML with rev
+cozy diff -f shot_2.yaml                   # preview merge without writing
+cozy apply -f shot_2.yaml                  # merge edits back (conflicts detected, browser Undo works)
+cozy render shot_2 film --on local         # render a node (joins an in-flight run so you never pay twice)
+cozy explain --guide                       # inspect schema & authoring rules (`--schema`, `--catalog`)
+```
+
+- **Zero-knowledge peer sync:** Pair machines for encrypted project sync (`cozy machine share --tier vault`,
+  `cozy machine join`, `cozy vault sync`, `cozy vault clone`) — peers replicate only ciphertext CRDT deltas
+  and encrypted media blobs without exposing plaintext keys.
+- **OpenAI Responses API:** Every open project exposes `POST /v1/projects/{id}/openai/responses` and
+  `GET /v1/projects/{id}/openai/models` on Calcifer's loopback address (`http://127.0.0.1:8818/v1/projects/<id>/openai`)
+  under OS-user socket auth, letting OpenAI-compatible SDKs and apps converse directly against project chat
+  nodes and local/rented Qwen models.
+
+Detailed references:
+[PROJECT.md](crates/calcifer/docs/PROJECT.md) ·
+[PROJECT-ENCRYPTION.md](crates/calcifer/docs/PROJECT-ENCRYPTION.md) ·
+[CALCIFER-API.md](crates/calcifer/docs/CALCIFER-API.md) ·
+[cozytensors spec](crates/tensorfs/spec/cozytensors.md).
+
+---
+
+## Sandboxed `.wasm` Packages & Workflow SDKs
+
+Custom multi-step workflows run inside Cozy's `#![forbid(unsafe_code)]` Wasmtime Component Model sandbox
+(`crates/cozy-wasm-host`, WIT worlds `cozy:plugin@0.2.0`, `cozy:workflow@0.2.0`, `cozy:media@0.2.0`) with
+no ambient filesystem, network, or process access:
+
+- **Rust SDK (`crates/cozy-sdk`):** Dual-target native HTTP/2 and `wasm32-wasip2` — see [examples/hero-shot-workflow](examples/hero-shot-workflow).
+- **TypeScript SDK (`sdk/ts`):** `@cozy-creator/sdk` zero-dependency HTTP/SSE workflow client.
+- **Python SDK (`sdk/python`):** `cozy-sdk` zero-dependency pure-Python HTTP/SSE workflow client.
+
+---
+
+## Build & Local Development
+
+Requires the pinned Rust toolchain in `rust-toolchain.toml` (`1.99`, edition 2024) and `pnpm` (`11.x`) for `web/app`:
+
+```sh
+# Local unpinned release build (official release builds supply Sigstore-attested COZY_KERNEL_PINS_FILE)
+cargo build --release -p cozy --features dev-unpinned-kernels
+```
+
+### Workspace Layout
+
+- **Product & Control Plane:** `crates/cozy`, `crates/cli`, `crates/calcifer`, `crates/engine`, `crates/api`, `crates/executor-api`, `crates/needs`, `crates/platform`
+- **Encrypted Projects:** `crates/project-vault`, `crates/project-mount`
+- **Storage:** `crates/cozytensors`, `crates/tensorfs`, `crates/tensorfs-tools` (`tfs` CLI & offline converters)
+- **Native Inference (Strassen):** `crates/varena`, `crates/strassen-kernels` (+ `codegen/`), `crates/strassen`, `crates/strassen-components`, `crates/strassen-media`, `crates/strassen-model`, `crates/cozy-runtime`
+- **Schemas, Plugins & SDKs:** `crates/cozy-plugin-spec`, `crates/cozy-inputs-derive`, `crates/cozy-model-catalog`, `crates/cozy-codegen`, `crates/cozy-package`, `crates/cozy-wasm-host`, `crates/cozy-sdk`
+- **Active Model Crates:** `crates/models/{birefnet,flux-3-klein,minimax-h3,qwen-image-2,qwen-lm,upscale-dat2}` (plus `face-detailer` & `face-swap` used by `cozy-eval`)
+- **Web, SDKs & Verification:** `web/app` (React 19 + PixiJS 8 Canvas UI), `web/journeys` (Playwright UI tests), `web/player` (WebRTC player), `sdk/{ts,python}`, `crates/cozy-eval`, `crates/cozy-journeys`, `examples/hero-shot-workflow`
+
+### Local & Remote Dev Loops
+
+- **Local Linux watch loop:** `scripts/dev-local.sh` (requires `watchexec`, `pnpm`, `jq`, `curl`) builds incrementally, installs into `~/.local/bin/cozy`, and restarts `cozy-calcifer.service` once idle (`--once` for a single build).
+- **Browser HMR:** Put `dev = true` at the top of `~/.cozy/config.toml` and `development_web = "127.0.0.1:5173"` under `[calcifer]`, restart Calcifer, run `pnpm --dir web/app dev`, and open via `cozy open`. Calcifer proxies Vite + HMR on its own origin; Vite serves no `/v1`.
+- **Remote GPU hot-swap:** `cozy machine update <pod> --source .` or `scripts/dev-remote.sh <pod> [--with-engine] [--watch] [--ssh]` builds and atomically swaps binaries on a warm rented GPU pod.
+
+See [crates/cli/DEV.md](crates/cli/DEV.md) for more development details.
+
+---
+
+## Remove Cozy
+
+End active rentals first (`cozy machine ls`, `cozy machine end <name>`). If you enabled local dev services,
+stop them first (`systemctl --user disable --now cozy-dev-local cozy-dev-web`).
 
 Linux:
 
 ```sh
 systemctl --user disable --now cozy-calcifer
-pkill -f 'cozy (calcifer|machine)'   # what they started (a machine, its executors)
+pkill -f 'cozy (calcifer|machine)'
 rm -rf ~/.local/bin/cozy ~/.cozy ~/.cache/cozy "${XDG_RUNTIME_DIR:-/tmp}/cozy" ~/.config/cozy \
   ~/.local/share/bash-completion/completions/cozy ~/.config/fish/completions/cozy.fish
 ```
@@ -176,32 +228,10 @@ $path = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -ne "
 [Environment]::SetEnvironmentVariable('Path', $path -join ';', 'User')
 ```
 
-On Linux and macOS, if an older installer added a line sourcing `~/.config/cozy/env.sh` (or `env.fish`)
-to `.profile`, `.bashrc`, `.zshrc` or fish's `conf.d`, remove that line too. `~/.cozy` holds the machine's
-model store, which can be large; a store set elsewhere in `~/.cozy/config.toml` stays until you delete it.
-Homebrew: `brew uninstall cozy`, then the same steps.
+If an older installer added a line sourcing `~/.config/cozy/env.sh` (or `env.fish`) to your shell rc, remove
+that line too. Homebrew installs: `brew uninstall cozy`, then the steps above.
 
-## Build
-
-```sh
-cargo build --release -p cozy
-```
-
-The workspace's crates live in `crates/`: `cozy` (the unified binary), `cli`, `calcifer`, `engine`,
-`cozy-runtime`, `strassen`, `strassen-kernels`, `strassen-model`, `models/*`, `cozytensors`,
-`tensorfs`, `tensorfs-tools` (the `tfs` CLI and offline converters), `varena`, `api`, and `platform`.
-The browser player is `web/player`.
-
-### Local development
-
-On Linux, `scripts/dev-local.sh` watches the checkout with Watchexec, builds incrementally, installs
-successful builds into `~/.cozy/bin/cozy`, and restarts `cozy-calcifer.service`. It needs Watchexec,
-pnpm, jq, curl, and the pinned Rust toolchain. `scripts/dev-local.sh --once` runs one update.
-
-For browser hot reload, put `dev = true` at the top of `~/.cozy/config.toml` and
-`development_web = "127.0.0.1:5173"` under `[calcifer]`, restart Calcifer, run `pnpm --dir web/app dev`,
-and open Calcifer's own address (`cozy open`). Calcifer fetches the page's code and HMR from Vite; the
-browser talks to Calcifer alone, and Vite answers no `/v1`. Remove the setting to use the embedded page.
+---
 
 ## Why "Strassen"
 
@@ -211,10 +241,13 @@ Cozy's native Rust inference library (`crates/strassen`) is named **Strassen** f
    proved that matrix multiplication can beat the textbook $O(n^3)$ bound — a fitting namesake for an
    inference runtime built around fast matrix multiplication and architecture-specific GPU kernels.
 2. ***Straßen*** — the German word for "roads." Strassen is the road network underneath Cozy's models,
-   routing weights streamed through `varena`, deterministic scratch arenas, CUDA graphs, and multi-GPU
-   collectives so individual model crates stay small and free of low-level GPU plumbing.
+   routing weights streamed through `varena`, deterministic scratch arenas, segmented CUDA graphlets, and
+   multi-GPU collectives so individual model crates stay thin and free of low-level GPU plumbing.
 
-For Cozy Creator's complete Strassen v1 architecture — single-declaration model schemas, GPU kernel ABI and precision isolation (`crates/strassen-kernels/`), unified `varena` VRAM management, single-writer TensorFS, Option B multi-GPU scheduling, native LLM runtime, verification journeys, and release operations — see [docs/DESIGN.md](docs/DESIGN.md).
+For the complete architecture — `strassen::author` & `strassen::exec`, C-ABI kernel sidecars
+(`csrc/include/strassen_kernels_abi.h`), unified `varena` VRAM management, single-writer TensorFS &
+`cozytensors/2`, unified `Engine::NodeScheduler`, native `qwen-lm`, `.wasm` sandboxing, and verification
+journeys — see [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Research & Acknowledgments
 
@@ -224,9 +257,10 @@ Strassen, `varena`, and Cozy's native models draw on ideas from the following re
   [*Gaussian Elimination is not Optimal*](https://doi.org/10.1007/BF02165411), *Numerische Mathematik* 13, 354–356.
 - **Breakable CUDA graphs:** Frederik Gossen (Meta, 2026), *Breakable CUDA Graphs*, PyTorch Conference
   North America 2026 ([`meta-pytorch/breakable-cuda-graphs`](https://github.com/meta-pytorch/breakable-cuda-graphs),
-  building on SGLang's breakable CUDA graphs) — inspired `StepCtx::no_graph` and Strassen's segmented
-  `StepGraph` replay tape, allowing eager ops (multi-GPU collectives, dynamic planning, host syncs) to
-  interleave with captured CUDA graph segments over a shared memory pool.
+  building on SGLang's breakable CUDA graphs) — informed Strassen's segmented CUDA graphlet engine
+  (`exec/graphlets.rs`), partitioning compiled schedules into captured compute segments that interleave
+  cleanly with async H2D weight transfers, host syncs, and multi-GPU Ulysses NCCL collectives over
+  fixed-VA `varena` slabs.
 - **CUDA graph memory safety & NCCL resilience:** Frank Lin (NVIDIA, 2026), *Memory Management in CUDA Graphs*,
   and Bruce Chang (NVIDIA, 2026), *Resilient PyTorch Distributed with NCCL Shrink and Revoke*, PyTorch
   Conference North America 2026 — informed Strassen's cross-stream lifetime rules, graph-aware pinned host
@@ -258,14 +292,21 @@ Strassen, `varena`, and Cozy's native models draw on ideas from the following re
   - Xingchao Liu, Chengyue Gong, and Qiang Liu (2022),
     [*Flow Straight and Fast: Learning to Generate and Transfer Data with Rectified Flow*](https://arxiv.org/abs/2209.03003) (ICLR 2023).
 
+---
+
 ## License
 
-Licensed under either of:
+Cozy Creator is dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
+- **MIT license** ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
 
 at your option.
+
+Third-party attributions and upstream kernel/helper notices are preserved in
+[`crates/strassen-kernels/NOTICE`](crates/strassen-kernels/NOTICE),
+[`crates/project-mount/helper/NOTICE.md`](crates/project-mount/helper/NOTICE.md), and
+[`web/app/public/assets/NOTICES.txt`](web/app/public/assets/NOTICES.txt).
 
 ### Contribution
 
