@@ -1164,7 +1164,9 @@ pub(crate) trait RunJournal {
                     new.project.as_deref().unwrap_or_default(),
                 ],
             )?;
-            if self.journal_owner_id().is_none() && new.task != Task::None {
+            if self.journal_owner_id().is_some() {
+                crate::project::sent_here(tx)?;
+            } else if new.task != Task::None {
                 tx.execute("UPDATE runs SET task = ?2 WHERE id = ?1", params![new.id.as_str(), new.task.as_str()])?;
             }
             Ok((new.id.to_string(), true))
@@ -3447,6 +3449,19 @@ fn keep_unfinished(tx: &Transaction, id: &str, status: &str) -> Result<()> {
         tx.execute("UPDATE runs SET outcome = ?2 WHERE id = ?1", params![id, sealed])?;
     }
     Ok(())
+}
+
+/// The unended runs in `project`'s journal that came with a copy of its folder: another project's, or all when they're another
+/// Calcifer's (`moved`).
+pub(crate) fn copied_runs(conn: &Connection, project: &str, moved: bool) -> Result<Vec<String>> {
+    let mut statement = conn.prepare("SELECT id FROM runs WHERE state <> 'settled' AND (?2 OR owner <> ?1)")?;
+    Ok(statement.query_map(params![project, moved], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Ends a run its project's folder was copied in the middle of. Where it was copied from goes on with it.
+pub(crate) fn end_copied(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let message = "It was still going when this project was copied, so its result isn't in this copy. Run it again to make it here.";
+    end(tx, id, Status::Failed, Some(Reason { code: "project_copied".into(), message: message.into(), ..Default::default() })).map(drop)
 }
 
 /// Settles the run: its outputs can no longer change, and its terminal event is the last.

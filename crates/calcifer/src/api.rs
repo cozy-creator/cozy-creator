@@ -844,7 +844,6 @@ pub(crate) async fn cancel(
     if row.state == RunState::Settled {
         return Ok((StatusCode::OK, Json(api.calcifer.record(&row)?)));
     }
-    if api.calcifer.row_owner(&row)?.as_ref().is_some_and(|owner|owner.project_id()!=row.owner) { return Err(refuse(Kind::Conflict,"copied_run_inert","This run was copied from another project's history, so canceling it here can't stop the original.")); }
     let run = api.calcifer.cancel(&row.id)?;
     let run =
         run.ok_or_else(|| refuse(Kind::NotFound, "run_not_found", format!("There's no run {key}.")))?;

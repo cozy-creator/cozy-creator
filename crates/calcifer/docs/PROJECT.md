@@ -169,6 +169,20 @@ A box is a call of its tool, by one binder, the same for the browser's Render an
 
 `@app.tool(label=, named=, reserved=)` says the rest: its name in the tool list, what a box of it is called (`shot_1`), and its model's own tags. A box is always drawn from its declared fields. Markers on a field (`Range`, `Count`, `Total`, `Ratios`, `Snap`, `Spans`, `Label`, `Placeholder`, `Advanced`) tell the box how to draw it.
 
+## A chat that works on its project
+
+A chat box can be given Cozy's functions, by name, and then its model reads, changes, looks at and renders the project's boxes (cl-1486):
+
+```yaml
+helper:
+  kind: text
+  qwen3.5/write:
+    tools:
+      functions: [list_boxes, read_box, look_at, write_box, render]
+```
+
+The switch in its Settings gives it all of them; a shorter list is a chat that can do less. It has none until someone says so. One that has `list_boxes` is also told the names and kinds of the boxes with a question, whenever they have changed since the last. Every render waits for its person's yes, and every edit is undone like any other. An app's own functions can stand in the same list, written out, and wait for that app. The same functions are open to any program at `/v1/projects/<id>/functions` (`CALCIFER-API.md`).
+
 ## Edits and frames
 
 The package `cozy` is reserved: Calcifer runs it itself, free, with no machine, when it is rendered by name. An edit reads what each asset stands on, and leaves out one with no version yet. Approving one of its versions puts that film at the root. The same edit isn't rendered again: it says `(unchanged)`, and a deleted `.mp4` or `.otio` comes back at the next render. Each different edit is a version, holding its film, its timeline and the clips that made it.

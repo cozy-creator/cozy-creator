@@ -31,6 +31,8 @@ use super::{
 
 /// The board the last render ended on.
 const BOARD: &str = "board";
+/// The Calcifer that sent the project's runs last.
+const RUNS_OF: &str = "runs_calcifer";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
@@ -332,9 +334,9 @@ impl Version {
         self.failure.is_some()
     }
 
-    /// Every file it needs: its own, and what its question mentions.
+    /// Every file it needs: its own, and a chat's turn's.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
-        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::files))
+        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::kept))
     }
 
     /// Whether it's a chat's answer, which the chat can go on from: one that failed partway too, with the words it had got to.
@@ -436,6 +438,9 @@ pub(crate) struct Pending {
     pub words: Option<String>,
     /// Where it goes.
     pub target: Target,
+    /// Someone stopped it. Landing all the same, as it had ended by then, it does nothing its answer calls for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -686,6 +691,9 @@ pub(crate) struct Owed {
     /// What those landed so far, each output's newest: what its next revision takes the place of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landing: Vec<RunFile>,
+    /// The chats' answers whose calls of Cozy's own functions are being done (cl-1486), by the answer's id, until their model is asked on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub works: BTreeMap<String, super::chat_work::Work>,
 }
 
 /// What a walk owes: what it sent and what its renders asked. Kept apart from the project, so it changes as often as it likes.
@@ -733,6 +741,10 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     let path = dir.join("id");
     let id = match std::fs::read_to_string(&path) {
         Ok(id) if !id.trim().is_empty() => id.trim().to_owned(),
+        // A new id ends every run still going in every project.
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Error::new(Kind::Unavailable, "calcifer_id", format!("Cozy couldn't read {}: {why}.", path.display())));
+        }
         _ => {
             let id = super::new_key();
             durable::replace(&path, id.as_bytes(), 0o600).map_err(io)?;
@@ -741,6 +753,12 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     };
     let _ = CALCIFER.set(id);
     Ok(())
+}
+
+/// A project's run is recorded in `tx`, for this Calcifer to go on with.
+pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let Some(calcifer) = CALCIFER.get() else { return Ok(()) };
+    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [RUNS_OF, calcifer]).map(drop)
 }
 
 impl WalkFile {
@@ -755,14 +773,14 @@ impl WalkFile {
         self.walk.runs.insert(number, None);
     }
 
-    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number.
+    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
     pub(crate) fn owe_again(&mut self, key: &str) {
         let Some(pending) = self.pending.remove(key) else { return };
         let name = name_key(&pending.asset);
         if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
             *last -= 1;
         }
-        if let (Some(take), Some(ask)) = (pending.take, self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
+        if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
             ask.sent.remove(&name);
             ask.takes.push(Take { asset: pending.asset, ..*take });
         }
@@ -811,7 +829,7 @@ fn is_zero_f(n: &f64) -> bool {
 
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty()
+        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty()
     }
 }
 
@@ -1796,6 +1814,22 @@ impl Folder {
         })
     }
 
+    /// What becomes of job `id` is kept from here (`keep_action_job`), past its render's board.
+    pub(super) fn track_job(&self, id: &str) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((format!("render-job:{id}"), Some(String::new())));
+            Ok(())
+        })
+    }
+
+    /// What became of job `id` has been read, and is kept no more.
+    pub(super) fn untrack_job(&self, id: &str) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((format!("render-job:{id}"), None));
+            Ok(())
+        })
+    }
+
     /// The machines its runs go to (cl-873), each by name; none: any machine. A local setting, as its route code is: not the
     /// project's document, so no history step or export carries it.
     pub(crate) fn machines(&self) -> Vec<String> {
@@ -2582,9 +2616,26 @@ impl Folder {
         Some(Bound { project, calcifer: calcifer.clone() })
     }
 
-    /// A walk of another project (this is a copy) or another Calcifer's doesn't go on here: what it owes is dropped.
+    /// What another project (this is a copy) or another Calcifer was doing doesn't go on here: its unended runs end, and what its walk owes
+    /// is dropped.
     fn unbind_elsewhere(&self) -> Result<(), Error> {
         let Some(here) = self.bound() else { return Ok(()) };
+        // The runs to end, and whether an earlier build left some to go on without saying whose they are.
+        let runs = |conn: &rusqlite::Connection| {
+            let sent = db::meta(conn, RUNS_OF);
+            let copied = crate::store::copied_runs(conn, &here.project, sent.as_ref().is_some_and(|sent| *sent != here.calcifer))?;
+            let unsaid = sent.is_none() && crate::store::copied_runs(conn, &here.project, true)?.len() > copied.len();
+            Ok((copied, unsaid))
+        };
+        let failed = |e: crate::store::StoreError| Error::new(Kind::Unavailable, "project_db", e.to_string());
+        let (copied, unsaid) = self.journal_read(runs).map_err(failed)?;
+        if unsaid || !copied.is_empty() {
+            self.journal_write(|tx| {
+                let (copied, unsaid) = runs(tx)?;
+                if unsaid { sent_here(tx)?; }
+                copied.iter().try_for_each(|id| crate::store::end_copied(tx, id))
+            }).map_err(failed)?;
+        }
         let elsewhere = self.reading_walk(|walk| walk.bound.as_ref().is_some_and(|bound| bound.elsewhere(&here)))?;
         if !elsewhere {
             return Ok(());

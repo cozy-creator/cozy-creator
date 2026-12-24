@@ -34,13 +34,15 @@ export interface Turn {
   /** Once it landed. */
   number?: number
   answer?: string
-  /** The functions its answer calls. Who asked runs them. */
+  /** The functions its answer calls. Calcifer does Cozy's own; who asked does any other. */
   calls?: readonly Called[]
   /** Its answer isn't on this computer. */
   absent?: boolean
   /** Why its answer ends early: `stopped`, `length` or `capacity`. */
   cut?: string
   failure?: ErrorBody
+  /** Why the chat stopped working on the project here. */
+  ended?: string
   run?: number
   /** Being answered, or waiting to be. */
   live?: boolean
@@ -50,6 +52,13 @@ export interface Turn {
 
 /** Whether something can be said after `turn`: it answered, or failed partway with some of its answer. */
 export const answered = (turn: Turn): boolean => turn.number !== undefined && (!turn.failure || Boolean(turn.answer)) && turn.asked !== undefined
+
+/** Whether the chat went on to `turn` by itself, from what its last answer's calls did (cl-1486): no one asked it. */
+export const wentOn = (turn: Turn): boolean => turn.after !== undefined && !turn.asked?.text.trim() && !turn.asked?.files?.length && !turn.asked?.returned?.length
+
+/** The functions of Cozy's a chat's `tools` lists, by name; the others in it are its app's, written out. */
+export const ownFunctions = (tools: unknown): string[] =>
+  ((tools as { functions?: unknown[] } | null | undefined)?.functions ?? []).filter((one): one is string => typeof one === "string")
 
 /** The question field of a tool that holds a conversation. */
 export const chatField = (tool: Tool | undefined): ToolField | undefined =>
@@ -75,6 +84,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
         absent: version.main?.absent,
         cut: typeof cut === "string" ? cut : undefined,
         failure: version.failure ?? undefined,
+        ended: version.ended || undefined,
         run: version.run ?? undefined,
       },
     })
