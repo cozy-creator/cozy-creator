@@ -700,10 +700,10 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
 }
 
 pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
-    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, SystemIoFailure};
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
     let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
     match code {
-        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | SystemIoFailure) => io::Error::other(Unwritten(error.to_string())),
+        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => io::Error::other(Unwritten(error.to_string())),
         _ => io::Error::other(error.to_string()),
     }
 }

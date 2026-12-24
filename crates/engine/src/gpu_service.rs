@@ -10164,6 +10164,61 @@ mod option_b_pool_tests {
         assert_eq!(machine.service.engine.get(&stuck).unwrap().state, State::Queued);
     }
 
+    /// cl-1474: a project whose disk is full holds no other run off the GPU, and its own run ends as it did once there's room.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_project_is_full_holds_up_no_other() {
+        use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
+        let machine = OneGpu::new();
+        let view = machine.dir.path().join("project");
+        fs::create_dir(&view).unwrap();
+        let storage = LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: platform::durable::canonical(&view).unwrap(), ordinary: true };
+        let marker = LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+        fs::write(view.join(LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(crate::private_io::register(&storage, &marker.token, "u").unwrap());
+        let engine = &machine.service.engine;
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        // Its record takes several pages, so writing its end needs new ones.
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, local_private: Some(storage.clone()), lane: "l".repeat(60_000), ..Default::default() };
+        let run = engine.accept_runs("u", vec![crate::journal::Accepting { id: "private", digest: "sha256:private", invocation, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
+        let run = engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id;
+        machine.comes_to(&run, State::Running);
+        let records = crate::private_io::records(&storage).unwrap();
+        records.full(true);
+        drop(answer);
+        let next = machine.asks("next", OneGpu::GENERATION);
+        machine.comes_to(&next, State::Completed);
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        records.full(false);
+        machine.comes_to(&run, State::Completed);
+    }
+
+    /// cl-1474: a run on a CPU executor that lives on ends without waiting for that process to exit.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_on_a_living_executor_ends_once_its_end_is_written() {
+        let machine = OneGpu::new();
+        machine.service.hold_while(|| true);
+        let engine = &machine.service.engine;
+        let run = machine.asks("cpu", OneGpu::GENERATION);
+        let mut executor = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let birth = Birth::of(executor.id()).unwrap();
+        engine.with_journal(|journal| { assert!(journal.claim(&run, 1)?); journal.register_process(&run, birth)?; journal.running(&run, None) }).unwrap();
+        let locked = machine.journal();
+        locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let result = crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+        let error = engine.finish(&run, Outcome::Completed(result)).unwrap_err();
+        settle(&machine.service.pool().unwrap(), engine, &run, &error).unwrap();
+        engine.notify_activity();
+        assert_eq!(engine.get(&run).unwrap().state, State::Running);
+        locked.execute_batch("ROLLBACK").unwrap();
+        machine.comes_to(&run, State::Completed);
+        assert!(executor.try_wait().unwrap().is_none());
+        executor.kill().unwrap();
+        executor.wait().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn surgical_eviction_preserves_warm_aba_unrelated_gpu_and_unconfirmed_accounting() {

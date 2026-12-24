@@ -65,6 +65,16 @@ impl Records {
         Ok(Self { connection: Mutex::new(Some(connection)), durable })
     }
 
+    /// Leaves its file no room to grow, or gives it room again.
+    #[cfg(test)]
+    pub(crate) fn full(&self, full: bool) {
+        let held = self.connection.lock().unwrap();
+        let connection = held.as_ref().unwrap();
+        let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        let most = if full { pages } else { 1 << 30 };
+        let _: i64 = connection.query_row(&format!("PRAGMA max_page_count={most}"), [], |row| row.get(0)).unwrap();
+    }
+
     /// After the work in hand: everything on disk and the file let go, so its folder can be unmounted, copied or moved.
     pub(crate) fn close(&self) -> io::Result<()> {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
