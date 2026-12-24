@@ -202,6 +202,19 @@ for i in range(12): ask(p, "under a reader", 60); sizes.append(size())
 n = sent(p, f"prompt=SAY {N2} {MS}"); ended(p, n, 60); sizes.append(size()); drop(q); after = [size()]
 for i in range(12): ask(p, "after the reader", 60); after.append(size())
 say(f"{kind}, the log's KiB: under a reader", [x >> 10 for x in sizes], "after it", [x >> 10 for x in after]); check(f"{kind}, once the reader is gone the log doesn't grow on", after[-1] <= sizes[-1] + (1 << 20), (sizes, after))
+# A program that writes whenever it's let in, a second each time, through many runs: it comes between them, never into one.
+GREEDY = """
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0); n = 0; go = time.time() + float(sys.argv[2])
+while time.time() < go:
+    try: c.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError: time.sleep(0.004); continue
+    n += 1; time.sleep(1); c.execute("ROLLBACK"); time.sleep(0.3)
+print(n)
+"""
+q = subprocess.Popen([sys.executable, "-c", GREEDY, str(f), "60"], stdout=subprocess.PIPE, text=True); did = []
+while q.poll() is None: a = ask(p, "beside one that writes whenever it can", 60); did.append((a[1] or {}).get("status"))
+n = int(q.stdout.read()); check(f"{kind}, a program that writes whenever it can: every run completes, and it gets in too", n > 3 and len(did) > 3 and set(did) == {"completed"}, (n, did)); health(h, since)
 # Another program checks, repairs and empties the log of the records of an open project without a run.
 c = sqlite3.connect(f, isolation_level=None, timeout=5); did = [c.execute(x).fetchall() for x in ("PRAGMA integrity_check", "REINDEX", "VACUUM", "PRAGMA wal_checkpoint(TRUNCATE)")]; c.close(); a = ask(p, "after another program's repair", 60)
 check(f"{kind}, open and without a run: another program checks, repairs and packs the file, and the next run completes", did[0] == [("ok",)] and (a[1] or {}).get("status") == "completed", (did, a[1]))
