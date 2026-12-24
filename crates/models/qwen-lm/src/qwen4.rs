@@ -283,13 +283,14 @@ impl Qwen4Config {
             let layer_multipliers = opt_u64_vec(ple_obj, "layer_multipliers");
             let head_offsets = opt_u64_vec(ple_obj, "head_offsets");
             (!layer_multipliers.is_empty() && !head_offsets.is_empty()).then(|| Qwen4PleConfig {
-                layers: {
-                    let v = opt_usize_vec(ple_obj, "layers");
-                    if v.is_empty() && !ple_obj.contains_key("layers") {
-                        default_ple_layers()
-                    } else {
-                        v
-                    }
+                layers: if ple_obj
+                    .get("layers")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none()
+                {
+                    default_ple_layers()
+                } else {
+                    opt_usize_vec(ple_obj, "layers")
                 },
                 ngram_size: opt_usize(ple_obj, "ngram_size").unwrap_or(default_ple_ngram_size()),
                 heads_per_ngram: opt_usize(ple_obj, "heads_per_ngram")
@@ -307,13 +308,14 @@ impl Qwen4Config {
             let layer_multipliers = opt_u64_vec(text_obj, "ple_layer_multipliers");
             let head_offsets = opt_u64_vec(text_obj, "ple_head_offsets");
             (!layer_multipliers.is_empty() && !head_offsets.is_empty()).then(|| Qwen4PleConfig {
-                layers: {
-                    let v = opt_usize_vec(text_obj, "ple_layer_ids");
-                    if v.is_empty() && !text_obj.contains_key("ple_layer_ids") {
-                        default_ple_layers()
-                    } else {
-                        v
-                    }
+                layers: if text_obj
+                    .get("ple_layer_ids")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none()
+                {
+                    default_ple_layers()
+                } else {
+                    opt_usize_vec(text_obj, "ple_layer_ids")
                 },
                 ngram_size: opt_usize(text_obj, "ple_ngram_size").unwrap_or(default_ple_ngram_size()),
                 heads_per_ngram: opt_usize(text_obj, "ple_heads_per_ngram")

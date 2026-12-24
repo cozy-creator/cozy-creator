@@ -665,7 +665,12 @@ where
         let target_enc = match dst_dt {
             DType::Bf16 => WeightEncoding::Bf16,
             DType::F32 => WeightEncoding::F32,
-            _ => continue,
+            DType::I64 | DType::I32 | DType::I8 | DType::U8 => continue,
+            other => {
+                return Err(strassen::Error::Config(format!(
+                    "unsupported target weight dtype for {key}: {other}"
+                )));
+            }
         };
         let &(full_key, src_dt) = src_tensors.get(key.as_str()).ok_or_else(|| {
             strassen::Error::Weights(format!(

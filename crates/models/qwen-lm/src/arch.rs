@@ -184,8 +184,8 @@ fn apply_qwen3vl_preprocessor_overrides(
             vision.min_pixels = lo;
             vision.max_pixels = hi;
         }
-        (Some(lo), None) if lo > 0 && lo <= vision.max_pixels => vision.min_pixels = lo,
-        (None, Some(hi)) if hi >= vision.min_pixels => vision.max_pixels = hi,
+        (Some(lo), _) if lo > 0 && lo <= vision.max_pixels => vision.min_pixels = lo,
+        (_, Some(hi)) if hi >= vision.min_pixels => vision.max_pixels = hi,
         _ => {}
     }
     let parse_rgb3 = |key: &str| {
