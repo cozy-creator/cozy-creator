@@ -4,7 +4,7 @@ use cozy_plugin_spec::{
     AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind,
     PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec,
     RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec,
-    StagedMedia, WeightsOutputSpec, entrypoint_spec,
+    StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -13,7 +13,7 @@ use crate::shared::{
     RATIO_4_EXTRA_JSON, RETIRED_INSTRUCTIONS, quantize_entrypoint, weights_output,
 };
 
-const SDXL_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}";
+const SDXL_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true,\"supports_edit\":false}}";
 const SDXL_CONTROL_TYPE_JSON: &str = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"canny\",\"depth\",\"inpaint\",\"lineart\",\"pose\",\"sketch\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -148,13 +148,16 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("sdxl")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
+        .with_supports_edit(false)
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
         .with_slots(GENERATE_SLOTS)
         .with_module("sdxl")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
+        .with_supports_edit(false)
         .with_tool("Image", "image")
+        .with_router_priority(70)
         .with_result_json(IMAGE_RESULT_JSON),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
@@ -163,6 +166,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];
 

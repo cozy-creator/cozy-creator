@@ -155,7 +155,7 @@ export const carrying = (found: FoundModel, tools: Map<string, Tool>): Carried =
     const models = store.valueOf(name, "models")
     if (addOnsOf(lora, models).some((addOn) => addOn.ref === found.model)) return void say(`${wordOf(found.model)} is already on ${name}`)
     // The slot the picker offers it in, as the picker writes it (H3's segments' base_model as one), its one model replaced.
-    const slot = pickerSlots(store.tools.get().get(store.get(name)?.asset?.tool ?? "")).find((model) => model.kind !== "lora" && fitsSlot(found, found.model, model, "weights", false))
+    const slot = pickerSlots(store.tools.get().get(store.get(name)?.asset?.tool ?? "")).find((model) => model.kind !== "lora" && fitsSlot(found, found.model, model, "weights"))
     if (found.kind === "lora") {
       // Its first trigger goes after the box's prompt, in the same step (cl-968, cl-1287).
       void store.modelDetail(found.model).then((detail) => detail.triggers ?? [], () => []).then((triggers) => {

@@ -19,15 +19,13 @@ use cozy_model_catalog::models::minimax_h3::{
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
 use cozy_plugin_spec::{AspectRatio, MediaKind, PromptReference, StagedMedia};
-use strassen::adapter::{
-    AttentionBackend, AttentionPolicy, InferenceProfile, SparseAttentionSchedule,
-};
-use strassen::{DenoiseGeometry, Error, Result, SmArch};
+use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSchedule};
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::Mp4Reader;
 use strassen_model::{
     EntrypointPrepareHints, ModelError, Result as ModelResult, parse_positive_canvas_pair,
-    parse_quality_profile, resolve_sparse_attention_policy_with_override, validate_time_range,
+    parse_quality_profile, validate_time_range,
 };
 use tensorfs::sha256::hex_digest;
 
@@ -1243,20 +1241,6 @@ impl MinimaxH3Request {
         })
     }
 
-    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let schedule = if self.turbo {
-            h3_turbo_sparse_schedule(self.profile)
-        } else {
-            h3_regular_sparse_schedule(self.profile)
-        };
-        resolve_sparse_attention_policy_with_override(
-            schedule,
-            self.profile,
-            arch,
-            self.attention_backend,
-        )
-    }
-
     pub fn execution_mode(&self) -> H3ExecutionMode {
         H3ExecutionMode::resolve(
             !self.references.is_empty(),
@@ -1515,15 +1499,6 @@ pub fn prepare_regenerate_shot_request(
 }
 
 impl MinimaxH3UpscaleRequest {
-    pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        resolve_sparse_attention_policy_with_override(
-            h3_regenerate_sparse_schedule(self.profile),
-            self.profile,
-            arch,
-            self.attention_backend,
-        )
-    }
-
     pub fn populate_hints_features(&self, hints: &mut EntrypointPrepareHints) {
         let (comp_h, comp_w, kept_h) = self.resolution.canonical_16_9();
         hints.set_feature("entrypoint", "upscale");

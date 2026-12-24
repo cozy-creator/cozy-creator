@@ -39,6 +39,7 @@ mod inspect;
 mod jobs;
 pub(crate) mod journal;
 pub(crate) mod key;
+pub(crate) use db::BusyTimeoutGuard;
 pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod view;
@@ -2628,7 +2629,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
-                    main: if version.is_failed() { None } else { main_file(folder, lock, version) },
+                    main: main_file(folder, lock, version),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),
@@ -6767,7 +6768,7 @@ impl Walk {
             let mut enhance_note: Option<String> = None;
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
-                && !crate::enhance::is_llm_package(&package.name)
+                && callable.allows_prompt_enhancement()
             {
                 let iface = package.interface();
                 let eligible = ::api::builtins::find(&package.name).is_some()
@@ -7510,8 +7511,9 @@ impl Walk {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         }
-        // A chat's answer stopped partway stays as far as it got, so the chat can go on from it.
-        let stopped = run.status == RunStatus::Canceled && pending.version.turn.is_some() && pending.words.as_deref().zip(run.result.as_ref()).is_some_and(|(field, result)| api::calcifer::tool::text_in(result, field).is_some());
+        // A chat's answer that ends partway stays as far as it got, so the chat can go on from it: stopped, or failed with its reason beside it.
+        let partway = pending.version.turn.as_ref().and(pending.words.as_deref()).zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
+        let stopped = run.status == RunStatus::Canceled && partway.is_some();
         if run.status != RunStatus::Completed && !stopped {
             // Canceled because its machine stopped: not sent, as far as anyone paid for it.
             if run.status == RunStatus::Canceled && run.started_at_ms.is_none() && run.machine.as_deref().is_some_and(|machine| self.stopped.lock().expect("stopped lock").contains_key(machine)) {
@@ -7524,9 +7526,10 @@ impl Walk {
             let err = failed_run_error(&name, run, lost);
             // Made again with what it asked, its seed too; and its number stays taken, so the next try is the next.
             let tried = pending.version.seed.map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
+            let words = partway.map(|words| folder.keep_words(&words)).transpose()?;
             let failed_version = (run.status == RunStatus::Failed && pending.version.number > 0).then(|| {
                 let mut version = pending.version.clone();
-                version.files.clear();
+                version.files = words.clone().map(|sha256| (format::TEXT.to_owned(), sha256)).into_iter().collect();
                 version.metadata.clear();
                 version.run = Some(run.number);
                 version.run_id = Some(run.id.clone());
