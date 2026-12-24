@@ -350,7 +350,6 @@ impl Store {
                 Arc::new(AtomicBool::new(false)),
                 Arc::clone(&owner),
             )?;
-            owner.mark_registered();
             open.insert(
                 real,
                 OpenStore {
@@ -359,6 +358,8 @@ impl Store {
                     released: owner.release_signal(),
                 },
             );
+            owner.mark_registered();
+            drop(open);
             return Ok(store);
         }
     }

@@ -415,7 +415,6 @@ impl StoreWriter {
             let gate = Arc::new(Mutex::new(LeaseGate::reconciling(persisted)));
             let reconciling = Arc::new(AtomicBool::new(true));
             let store = Store::open_with_gate(&real, Arc::clone(&gate), reconciling, Arc::clone(&owner_lock))?;
-            owner_lock.mark_registered();
             open.insert(
                 real,
                 super::OpenStore {
@@ -424,6 +423,7 @@ impl StoreWriter {
                     released: owner_lock.release_signal(),
                 },
             );
+            owner_lock.mark_registered();
             drop(open);
             return Ok(Self { store, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Arc::new(Mutex::new(Vec::new())), _owner_lock: owner_lock });
         }

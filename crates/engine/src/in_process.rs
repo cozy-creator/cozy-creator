@@ -2938,6 +2938,30 @@ mod tests {
             );
         }
 
+        // An immediate reboot while `shared` is still live must fail closed with StoreBusy
+        // and clean up `agent.lock` / `engine/owner.lock`.
+        let busy = InProcessMachine::boot_local(opts(home.clone(), config.clone()))
+            .await
+            .err()
+            .expect("boot_local must fail closed with StoreBusy while in-process Store is still live");
+        assert_eq!(
+            busy.kind(),
+            io::ErrorKind::AlreadyExists,
+            "expected StoreBusy -> AlreadyExists, got: {busy}"
+        );
+        assert!(
+            busy.to_string().contains("STORE_BUSY"),
+            "expected STORE_BUSY detail, got: {busy}"
+        );
+        assert!(
+            LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "failed boot_local must release agent.lock"
+        );
+        assert!(
+            LockFile::new(&engine_owner_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "failed boot_local must release engine/owner.lock"
+        );
+
         // Once the last in-process Store drops, `<store>/owner.lock` unlocks immediately and a
         // fresh boot succeeds cleanly.
         drop(shared);
