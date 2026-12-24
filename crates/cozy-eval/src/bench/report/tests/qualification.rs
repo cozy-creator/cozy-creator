@@ -433,7 +433,7 @@ fn ev027_verbatim_copy_of_any_input_role_cannot_win_fresh_and_cached() {
                 cache.put_record(&rec).unwrap();
             }
         }
-        let payload = build_cozy_bench_payload(&model, &case, "raw", &case.prompt);
+        let payload = build_cozy_bench_payload(&model, &case, &case.prompt);
         assert_eq!(payload["prompt"]["references"][1]["role"], wire_role);
         let cfg = BenchReportConfig {
             current_version: Some(version.into()),

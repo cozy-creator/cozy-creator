@@ -37,9 +37,6 @@ pub(crate) struct PromptExpanderArgs {
     /// Target Cozy machine (`cozy run --on <machine>`) for rendering (and default for the rewriter).
     #[arg(long)]
     machine: Option<String>,
-    /// Optional target model precision lane (`bf16`, `fp8`, `int8`).
-    #[arg(long)]
-    lane: Option<String>,
     /// Optional global seed override (by default each corpus item uses its deterministic fixed seed).
     #[arg(long)]
     seed_override: Option<u64>,
@@ -76,25 +73,25 @@ pub(crate) struct PromptExpanderArgs {
     /// Optional Calcifer loopback bearer token (auto-matched from `calcifer.lock.holder` or `COZY_CALCIFER_TOKEN` when omitted).
     #[arg(long)]
     calcifer_token: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_machine: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_target: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_model: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_lane: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_url: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_api_key: Option<String>,
-    /// Retired bypass flag (fails loudly: prompt rules live exclusively in Calcifer `crates/calcifer/src/rewrite.rs`).
+    /// Retired bypass flag (fails loudly: prompt rules live in each model's `PROMPT_GUIDE.md`).
     #[arg(long, hide = true)]
     profile_overrides: Option<PathBuf>,
     #[command(flatten)]
@@ -171,7 +168,7 @@ impl PromptExpanderArgs {
         ] {
             if is_set {
                 return Err(EvalError::Config(format!(
-                    "`{flag}` has been retired: `cozy-eval prompt-expander` Arm 3 now exercises Calcifer's real `POST /v1/projects/{{id}}/rewrite` and project-box pipeline (`--calcifer-url` / `--calcifer-project` / `--calcifer-token` or local `calcifer.lock`) instead of bypassing Calcifer."
+                    "`{flag}` has been retired: `cozy-eval prompt-expander` Arm 3 now exercises Calcifer's own rewriter and project-box pipeline (`--calcifer-url` / `--calcifer-project` / `--calcifer-token` or local `calcifer.lock`) instead of bypassing Calcifer."
                 )));
             }
         }
@@ -250,7 +247,7 @@ impl PromptExpanderArgs {
         let clamped_vlm_batch = self.vlm.clamped_batch_size();
 
         // Connect to live Calcifer (`--calcifer-url` or local `calcifer.lock.holder`) and resolve/open
-        // the project before any Arm 1 / Arm 2 GPU renders run.
+        // the project before any GPU render runs.
         let calcifer_client: Option<CalciferRewriteHttpClient> = if self.dry_run || self.score_only
         {
             None
@@ -284,7 +281,6 @@ impl PromptExpanderArgs {
             results_dir: self.results_dir,
             out_dir: self.out_dir.clone(),
             machine: self.machine,
-            lane: self.lane,
             seed_override: self.seed_override,
             megapixels_override: self.megapixels,
             timeout_secs: self.timeout,
@@ -302,7 +298,7 @@ impl PromptExpanderArgs {
                 keyframe_count: self.video_keyframes.clamp(1, 32),
                 ..VideoEvalConfig::default()
             },
-            calcifer_client: calcifer_client.clone(),
+            calcifer_client,
             git_sha: self.git_sha,
             gpu_model: self.gpu,
         };
@@ -311,7 +307,6 @@ impl PromptExpanderArgs {
             &selected_models,
             &filtered_items,
             &loaded_corpus.corpus_name,
-            calcifer_client.as_ref(),
             vlm_backend.as_ref(),
             &scorers,
             &pe_cfg,

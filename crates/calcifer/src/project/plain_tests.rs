@@ -101,6 +101,24 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
     });
 }
 
+/// A box's rewrite runs on the machine its request names, and nowhere else.
+#[test]
+fn a_rewrite_runs_on_the_machine_it_is_asked_for() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let asked = super::vlm_routes::enhance_asset(
+            State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"]}).to_string())),
+        );
+        sent(&api, &project, async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
+        assert_eq!((rows[0].machine.as_deref(), rows[0].pinned), (Some("rental"), true));
+    });
+}
+
 /// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
 #[test]
 fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {
