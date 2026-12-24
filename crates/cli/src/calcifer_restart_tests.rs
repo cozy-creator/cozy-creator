@@ -414,39 +414,68 @@ async fn vault_failed_event_preserves_the_typed_refusal_without_retry() {
     assert_eq!(methods, ["PUT", "DELETE"]);
 }
 
-/// Calcifer is told a new recovery secret was read once it's shown here, or saved where it was asked for, and not before.
-#[tokio::test]
-async fn a_new_recovery_secret_is_kept_until_it_was_shown_or_saved() {
+/// `cozy vault recovery`, with `more` on its line, against `fixture`'s Calcifer: what it comes to, and what it asked for but to read.
+async fn recovery(fixture: &Fixture, json: bool, more: &[&str]) -> (Result<std::process::ExitCode, Error>, Vec<String>) {
     #[derive(clap::Parser)]
     struct Vault { #[command(flatten)] args: crate::project::vault::Args }
+    let home = tempfile::tempdir().unwrap();
+    let loaded = api::config::Loaded { config: Default::default(), home: Home::under(home.path()), user_home: home.path().into(), warnings: vec![] };
+    let ctx = Context::new(json, false, false, loaded, output::Term::detect()).with_calcifer(fixture.client.clone());
+    let line = ["vault", "--directory", "/project", "recovery"].iter().chain(more);
+    let answer = crate::project::vault::exec(&ctx, <Vault as clap::Parser>::parse_from(line).args).await;
+    let asked: Vec<_> = fixture.requests().into_iter().filter(|request| request.method != "GET").collect();
+    assert!(asked.iter().all(|request| request.path == asked[0].path));
+    (answer, asked.into_iter().map(|request| request.method).collect())
+}
+
+/// Calcifer is told a new recovery secret was read once it's shown here, or saved where it was asked for, and not before. It's told once,
+/// whether it hears it or not.
+#[tokio::test]
+async fn a_new_recovery_secret_is_kept_until_it_was_shown_or_saved() {
     let out = tempfile::tempdir().unwrap();
-    for (case, json, taken, kept) in [("shown", false, false, false), ("json", true, false, false), ("saved", false, false, false), ("not saved", false, true, true)] {
-        let (file, saves) = (out.path().join(case), case.contains("saved"));
+    for case in ["shown", "json", "unheard", "saved", "not saved"] {
+        let (file, saves, kept) = (out.path().join(case), case.contains("saved"), case == "not saved");
         let saved = Arc::new(Mutex::new(None));
         let (at, seen) = (file.clone(), saved.clone());
-        let fixture = Fixture::new(move |request, _, _| Some(match request.method.as_str() {
-            "GET" => Reply::json(vault_changed()["vault"].clone()),
+        let fixture = Fixture::new(move |request, _, _| match request.method.as_str() {
+            "GET" => Some(Reply::json(vault_changed()["vault"].clone())),
             "PUT" => {
                 // Another file takes its name meanwhile.
-                if taken { std::fs::write(&at, "other").unwrap(); }
-                Reply::event(serde_json::json!({"type":"completed", "changed":vault_changed()}))
+                if kept { std::fs::write(&at, "other").unwrap(); }
+                Some(Reply::event(serde_json::json!({"type":"completed", "changed":vault_changed()})))
             }
             _ => {
                 *seen.lock().unwrap() = std::fs::read_to_string(&at).ok();
-                Reply { status: "204 No Content", body: String::new(), content_type: "text/plain", headers: vec![] }
+                (case != "unheard").then(|| Reply { status: "204 No Content", body: String::new(), content_type: "text/plain", headers: vec![] })
             }
-        }));
-        let loaded = api::config::Loaded { config: Default::default(), home: Home::under(out.path()), user_home: out.path().into(), warnings: vec![] };
-        let ctx = Context::new(json, false, false, loaded, output::Term::detect()).with_calcifer(fixture.client.clone());
-        let mut line = vec!["vault", "--directory", "/project", "recovery"];
-        if saves { line.extend(["--recovery-out", file.to_str().unwrap()]); }
-        let answer = crate::project::vault::exec(&ctx, <Vault as clap::Parser>::parse_from(line).args).await;
+        });
+        let more = if saves { vec!["--recovery-out", file.to_str().unwrap()] } else { vec![] };
+        let (answer, asked) = recovery(&fixture, case == "json", &more).await;
         assert_eq!(answer.is_err(), kept, "{case}");
-        let asked: Vec<_> = fixture.requests().into_iter().filter(|request| request.method != "GET").collect();
-        assert_eq!(asked.iter().map(|request| request.method.as_str()).collect::<Vec<_>>(), if kept { vec!["PUT"] } else { vec!["PUT", "DELETE"] }, "{case}");
-        assert!(asked.iter().all(|request| request.path == asked[0].path), "{case}");
+        assert_eq!(asked, if kept { vec!["PUT"] } else { vec!["PUT", "DELETE"] }, "{case}");
         assert_eq!(saved.lock().unwrap().as_deref(), (saves && !kept).then_some("terminal-secret\n"), "{case}");
     }
+}
+
+/// Nor is it told once the command's output is closed, which is said. In a process of its own, whose output closes as it runs.
+#[tokio::test]
+async fn a_new_recovery_secret_is_kept_when_the_output_closed() {
+    use std::io::{BufRead as _, Write as _};
+    let Some(said) = std::env::var_os("COZY_CLOSED_OUTPUT_FIXTURE") else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "calcifer_client::restart_tests::a_new_recovery_secret_is_kept_when_the_output_closed", "--nocapture"])
+            .env("COZY_CLOSED_OUTPUT_FIXTURE", dir.path().join("said")).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut lines = io::BufReader::new(ran.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap() == "closes"));
+        drop(lines);
+        ran.wait().unwrap();
+        return assert_eq!(std::fs::read_to_string(dir.path().join("said")).unwrap(), "vault_recovery_unshown PUT");
+    };
+    while writeln!(io::stdout(), "closes").is_ok() {}
+    let fixture = Fixture::new(|_, _, _| Some(Reply::event(serde_json::json!({"type":"completed", "changed":vault_changed()}))));
+    let (answer, asked) = recovery(&fixture, true, &[]).await;
+    std::fs::write(said, format!("{} {}", answer.map_or_else(|error| error.code.clone(), |_| "done".into()), asked.join(" "))).unwrap();
 }
 
 // Legacy `POST /v1/projects/{id}/vault` fallback (`legacy_vault`) was removed in commit

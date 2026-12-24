@@ -1,7 +1,7 @@
 //! A vault mutation is received once and observed over a reconnectable private SSE stream.
 //! The durable receipt holds only an opaque ID, a binding digest and state. Credentials,
 //! filenames, progress and recovery secrets never enter that receipt or the global stream.
-use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant, SystemTime}};
 use api::{calcifer::project::{VaultAsk, VaultChanged, VaultEvent}, error::{Error, Kind}};
 use axum::{Extension, body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}}};
 use futures_util::StreamExt as _;
@@ -16,7 +16,7 @@ mod tests;
 
 // A client acknowledges its terminal reply. A lost client cannot retain a recovery
 // secret indefinitely.
-const RESULT_LIFETIME_SECONDS: u64 = 15 * 60;
+static RESULT_LIFETIME_SECONDS: AtomicU64 = AtomicU64::new(15 * 60);
 static OPERATIONS: LazyLock<Mutex<HashMap<String, Arc<Operation>>>> = LazyLock::new(Mutex::default);
 
 struct Operation {
@@ -58,7 +58,7 @@ fn binding(named: &str, ask: &VaultAsk) -> String {
 pub(super) fn expire() -> Option<SystemTime> {
     let mut next = None;
     OPERATIONS.lock().expect("vault operations").retain(|_, operation| {
-        let ends = operation.finished.lock().expect("vault result age").and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS));
+        let ends = operation.finished.lock().expect("vault result age").and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS.load(Ordering::Relaxed)));
         let keep = ends.is_none_or(|ends| ends > SystemTime::now());
         if keep { next = next.into_iter().chain(ends).min(); } else { retire(operation); }
         keep

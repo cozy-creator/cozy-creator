@@ -246,7 +246,7 @@ pub(crate) async fn create(ctx: &Context, args: New) -> Result<ExitCode, Error> 
         anstream::println!("{message}");
         let record = new_record(ctx, url.as_deref(), browser.as_deref(), document["view"].as_str());
         record.print(ctx);
-        if let Some(secret) = recovery_secret { vault::show_recovery(ctx, &secret); }
+        if recovery_secret.is_some_and(|secret| !vault::show_recovery(ctx, &secret)) { return Err(vault::recovery_unshown()); }
         output::next(ctx, &[&next_open_hint(&args.directory)]);
     }
     Ok(ExitCode::SUCCESS)

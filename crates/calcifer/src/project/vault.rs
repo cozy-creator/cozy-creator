@@ -1884,6 +1884,20 @@ fn retire_runtime(runtime: &FsPath) -> Result<(), Error> {
 /// owns it exclusively (`supervisor.lock`). Skip live detached supervisors; detach and retire any
 /// genuinely orphaned views left behind by dead providers.
 fn retire_orphaned_views(root: &FsPath) -> Result<(), Error> {
+    retire_views(root, |view| {
+        // Only its owner could look in the runtime folder it leaves.
+        platform::durable::set_mode(view, 0o700).map_err(provider)?;
+        set_aside(root, view, KeptCopy::opened)
+    })
+}
+
+/// The files a copy of a project's folder has where the view was mounted, if it was made while the project was open.
+fn copied_view(runtime: &FsPath) -> Option<PathBuf> {
+    let view = project_mount::view_path(runtime).ok()?;
+    (!project_mount::mounted(&view).unwrap_or(true) && !emptied(&view).unwrap_or(true)).then_some(view)
+}
+
+fn retire_views(root: &FsPath, copied: impl Fn(&FsPath) -> Result<(), Error>) -> Result<(), Error> {
     let base = root.join(RUNTIME_DIR);
     match fs::symlink_metadata(&base) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -1914,6 +1928,7 @@ fn retire_orphaned_views(root: &FsPath) -> Result<(), Error> {
             }
         }
         project_mount::detach_stale(&project_mount::view_path(&entry.path()).map_err(provider)?);
+        if let Some(view) = copied_view(&entry.path()) { copied(&view)?; }
         retire_runtime(&entry.path())?;
     }
     Ok(())
@@ -3856,6 +3871,9 @@ struct Conversion {
     verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plain: Option<PlainConversion>,
+    /// Found in a copy of the project's folder, not the one it was written for ([`own_copy`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    copied: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -4029,12 +4047,15 @@ fn recover_internal(record: &Conversion) -> Result<(), Error> {
             cleaning.plain.as_mut().expect("plaintext conversion").cleanup_started = true;
             save_conversion(&cleaning)?;
         }
-        match crate::private_io::retained_scope(&record.root, &plain.project_id)? {
-            Some(scope) if scope.storage.generation == plain.generation => {},
-            Some(_) => return Err(error("vault_recovery", "the plaintext execution generation changed")),
-            None => { crate::private_io::descriptor_for_mounted(&record.root, &plain.project_id, plain.generation)?; },
+        // A copy's place on this computer's machine is settled as it opens, with the id it has then: this one may still be its original's.
+        if !record.copied {
+            match crate::private_io::retained_scope(&record.root, &plain.project_id)? {
+                Some(scope) if scope.storage.generation == plain.generation => {},
+                Some(_) => return Err(error("vault_recovery", "the plaintext execution generation changed")),
+                None => { crate::private_io::descriptor_for_mounted(&record.root, &plain.project_id, plain.generation)?; },
+            }
+            register_plain_root(&record.root, &plain.project_id)?;
         }
-        register_plain_root(&record.root, &plain.project_id)?;
         step()?;
         if record.saved.exists() { fs::remove_dir_all(&record.saved).map_err(io)?; }
         remove_stage(&record.staged)?;
@@ -4093,12 +4114,15 @@ fn conversion(root: &FsPath) -> Result<Option<Conversion>, Error> {
     if fs::symlink_metadata(&path).map_err(io)?.file_type().is_symlink() { return Err(error("vault_recovery", "conversion receipt cannot be a symlink")); }
     let bytes = fs::read(path).map_err(io)?;
     let mut record: Conversion = serde_json::from_slice(&bytes).map_err(|_| error("vault_recovery", "invalid conversion receipt"))?;
-    // The same folder, renamed since by Cozy or by hand: what the receipt names in it went with it.
-    if record.internal && record.root != root && record.root_id == Some(directory_id(root)?) {
-        // Still where it says too: the folder is mounted at two paths, and a change going on is known by that one.
-        if real(&record.root) != real(root) && directory_id(&record.root).ok() == record.root_id {
+    // Another directory than the change was made in: a copy of the project's folder, or the project put back from one.
+    let elsewhere = record.internal && record.root_id.is_some() && record.root_id != Some(directory_id(root)?);
+    record.copied |= elsewhere;
+    if record.internal && record.root != root {
+        // The same folder, and still where the receipt says too: it is mounted at two paths, and a change going on is known by that one.
+        if !elsewhere && real(&record.root) != real(root) && directory_id(&record.root).ok() == record.root_id {
             return Err(error("vault_recovery", format!("the project's storage was last changed at {}, which is this same folder; open it there", record.root.display())));
         }
+        // Renamed or copied, what the receipt names in the folder went with it.
         for path in [&mut record.staged, &mut record.saved] {
             if let Ok(inside) = path.strip_prefix(&record.root) { *path = root.join(inside); }
         }
@@ -4116,7 +4140,27 @@ fn conversion(root: &FsPath) -> Result<Option<Conversion>, Error> {
         || !record.saved.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".cozy-project-source-")) {
         return Err(error("vault_recovery", "conversion receipt does not describe this project"));
     }
+    if elsewhere { own_copy(&mut record)?; }
     Ok(Some(record))
+}
+
+/// A copy has the original's receipt, whose directory ids say nothing of the copy's own folders. The change is finished or undone
+/// with those, as they are now, and none of it counts as verified: the copying may have missed a file.
+fn own_copy(record: &mut Conversion) -> Result<(), Error> {
+    let id = |path: &FsPath| exists(path)?.then(|| directory_id(path)).transpose();
+    (record.root_id, record.staged_id, record.source_id) = (id(&record.root)?, id(&record.staged)?, id(&record.saved)?);
+    if record.backing_id.is_some() {
+        let staged = record.staged.join(BACKING);
+        record.backing_id = id(&if exists(&staged)? { staged } else { record.root.join(BACKING) })?;
+    }
+    if let Some(plain) = &mut record.plain {
+        plain.source_id = record.root_id.unwrap_or_default();
+        plain.staged_id = record.staged_id.unwrap_or_default();
+        // With no source left to keep, there is nothing to check first.
+        plain.cleanup_started &= record.source_id.is_none();
+    }
+    record.verified = false;
+    Ok(())
 }
 
 pub(super) fn recover_conversion(root: &FsPath) -> Result<(), Error> {
@@ -4198,25 +4242,8 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
     let record = conversion(root)?.filter(|record| internal_target(record).unwrap_or(false))
         .ok_or_else(|| error("vault_recovery", "the project's last storage change can't be read; all copies were preserved"))?;
     if exists(&record.saved)? {
-        let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Err(error("vault_root", "project has no parent")) };
         let unencrypted = record.source_key.is_none();
-        let kind = if unencrypted { "unencrypted" } else { "old-keys" };
-        let mut aside = parent.join(format!("{}-{kind}-copy", name.to_string_lossy()));
-        let mut number = 1;
-        while exists(&aside)? {
-            number += 1;
-            aside = parent.join(format!("{}-{kind}-copy-{number}", name.to_string_lossy()));
-        }
-        // First, so that no stop and no lost reply leaves a copy the person isn't told of.
-        let mut copies = kept(root);
-        copies.retain(|copy| !copy.gone(root));
-        copies.push(KeptCopy { path: aside.clone(), unencrypted, id: Some(directory_id(&record.saved)?) });
-        keep(root, &copies)?;
-        step()?;
-        fs::rename(&record.saved, &aside).map_err(|why| error("vault_cleanup_pending", format!("couldn't move the project's earlier copy out of {}: {why}", record.saved.display())))?;
-        step()?;
-        platform::durable::sync_dir(parent).map_err(provider)?;
-        platform::durable::sync_dir(root).map_err(provider)?;
+        set_aside(root, &record.saved, |path, id| KeptCopy { path, unencrypted, opened: false, id })?;
     }
     remove_stage(&record.staged)?;
     clear_conversion(&record)?;
@@ -4225,17 +4252,49 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
     Ok(())
 }
 
-/// A copy of the project from before a storage change, moved out beside it by [`finish_or_set_aside`].
+/// Moves `from`, a copy of the project inside its folder, out beside it, and records it as the `copy` it is.
+fn set_aside(root: &FsPath, from: &FsPath, copy: impl Fn(PathBuf, Option<[u64; 2]>) -> KeptCopy) -> Result<(), Error> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Err(error("vault_root", "project has no parent")) };
+    let mut copy = copy(PathBuf::new(), Some(directory_id(from)?));
+    let kind = if copy.unencrypted { "unencrypted" } else { "old-keys" };
+    copy.path = parent.join(format!("{}-{kind}-copy", name.to_string_lossy()));
+    let mut number = 1;
+    while exists(&copy.path)? {
+        number += 1;
+        copy.path = parent.join(format!("{}-{kind}-copy-{number}", name.to_string_lossy()));
+    }
+    let aside = copy.path.clone();
+    // First, so that no stop and no lost reply leaves a copy the person isn't told of.
+    let mut copies = kept(root);
+    copies.retain(|copy| !copy.gone(root));
+    copies.push(copy);
+    keep(root, &copies)?;
+    step()?;
+    fs::rename(from, &aside).map_err(|why| error("vault_cleanup_pending", format!("couldn't move the project's earlier copy out of {}: {why}", from.display())))?;
+    step()?;
+    platform::durable::sync_dir(parent).map_err(provider)?;
+    platform::durable::sync_dir(root).map_err(provider)
+}
+
+/// A copy of the project that was inside its folder, moved out beside it by [`set_aside`].
 #[derive(serde::Serialize, serde::Deserialize)]
 struct KeptCopy {
     path: PathBuf,
     unencrypted: bool,
+    /// Of its open files, made with a copy of its folder; else from before a storage change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    opened: bool,
     /// None in a record from before copies were told apart by it: whatever is where that one says is the copy.
     #[serde(default)]
     id: Option<[u64; 2]>,
 }
 
 impl KeptCopy {
+    fn opened(path: PathBuf, id: Option<[u64; 2]>) -> Self { Self { path, unencrypted: true, opened: true, id } }
+
+    /// What it is.
+    fn what(&self) -> &'static str { if self.opened { COPIED_OPEN } else { earlier(self.unencrypted) } }
+
     /// Where it is now: where it was put, or still beside the project if the folder they share has moved. It's the folder moved
     /// there, or, both of them copied to another disk, one that holds this project; any other of its name isn't it.
     fn found(&self, root: &FsPath) -> Option<PathBuf> {
@@ -4268,6 +4327,14 @@ fn keep(root: &FsPath, copies: &[KeptCopy]) -> Result<(), Error> {
     platform::durable::replace(&path, &bytes, 0o600).map_err(provider)
 }
 
+const COPIED_OPEN: &str = "an unencrypted copy of the project's files, copied with its folder while it was open";
+
+/// The files that came with a copy of the project's folder made while it was open, still in it. Opening it moves them out.
+fn copied_open(root: &FsPath) -> Vec<PathBuf> {
+    if held(root).is_some() { return vec![]; }
+    fs::read_dir(root.join(RUNTIME_DIR)).into_iter().flatten().flatten().filter_map(|runtime| copied_view(&runtime.path())).collect()
+}
+
 /// What a copy from before a storage change is.
 fn earlier(unencrypted: bool) -> &'static str {
     if unencrypted { "an unencrypted copy of the project from before it was encrypted" }
@@ -4293,9 +4360,7 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
     }
     let inside = leftover(root).map(|record| {
         let unreadable = || work_view(root).is_ok_and(|view| super::kept_identity(&view).map(|(id, _)| id) != project_id(root));
-        let then = if verify_owned_directories(&record).is_err() {
-            "Cozy can't remove it, because the project's folder was copied or put back since and isn't the one that change was made in. Keep it until you've seen the project open, then delete it."
-        } else if unreadable() {
+        let then = if unreadable() {
             "The project's database can't be read, so keep this copy: it may be the only good one."
         } else if record.verified {
             "Unlock the project and Cozy removes it. If it then says the project's database can't be read, keep the copy."
@@ -4304,16 +4369,18 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
         };
         format!("Cozy hasn't yet removed {}: {}. {then}", earlier(record.source_key.is_none()), record.saved.display())
     });
-    inside.into_iter().chain(copies.iter().filter_map(|copy| copy.found(root).map(|path| {
-        format!("Cozy kept {}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", earlier(copy.unencrypted), path.display())
+    let copied = copied_open(root).into_iter().map(|view| format!("In the project's folder is {COPIED_OPEN}: {}. Unlock the project and Cozy moves it out beside the project.", view.display()));
+    inside.into_iter().chain(copied).chain(copies.iter().filter_map(|copy| copy.found(root).map(|path| {
+        format!("Cozy kept {}: {}. Cozy can't tell whether the project holds everything it does. Check the project, then delete the copy.", copy.what(), path.display())
     }))).collect()
 }
 
 /// What to tell the person of those copies as the project goes to the trash, and the record of them with it.
 pub(super) fn copies_left_by_deleting(root: &FsPath) -> Vec<String> {
     let inside = leftover(root).map(|record| format!("Also in the trash, in the project's folder: {}. Empty the trash to remove it.", earlier(record.source_key.is_none())));
-    inside.into_iter().chain(kept(root).iter().filter_map(|copy| copy.found(root).map(|path| {
-        format!("Not in the trash: {}. Cozy had kept it, {}. Delete it too if you don't want it.", path.display(), earlier(copy.unencrypted))
+    let copied = copied_open(root).into_iter().map(|_| format!("Also in the trash, in the project's folder: {COPIED_OPEN}. Empty the trash to remove it."));
+    inside.into_iter().chain(copied).chain(kept(root).iter().filter_map(|copy| copy.found(root).map(|path| {
+        format!("Not in the trash: {}. Cozy had kept it, {}. Delete it too if you don't want it.", path.display(), copy.what())
     }))).collect()
 }
 
@@ -4350,7 +4417,8 @@ pub(super) fn damaged_logs(view: &FsPath) -> Vec<String> {
 fn remove_stage(staged: &FsPath) -> Result<(), Error> {
     step()?;
     if !exists(staged)? { return Ok(()); }
-    retire_orphaned_views(staged)?;
+    // What was copied of a stage's view goes with the stage: never by its own path, which a view still mounted would refuse.
+    retire_views(staged, |view| fs::rename(view, staged.join(fresh())).map_err(io))?;
     fs::remove_dir_all(staged).map_err(io)
 }
 
@@ -4514,6 +4582,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         key_id: info.key_id, remove_source: true, source_id: Some(directory_id(&saved)?), root_id: Some(directory_id(root)?), staged_id: Some(directory_id(&staged)?), ready: false, internal: true, source_key: None, backing_id: None, verified: false,
         plain: Some(PlainConversion { project_id: info.project_id.clone(), generation: info.generation, ready: false,
             source_id: directory_id(root)?, staged_id: directory_id(&staged)?, cleanup_started: false }),
+        copied: false,
     };
     if let Err(why) = save_conversion(&record) {
         return match fs::remove_dir(&staged) {
@@ -4625,7 +4694,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
         key_id: target_keybag.info().key_id, remove_source: true, source_id: Some(directory_id(&saved)?), root_id: Some(directory_id(root)?),
         staged_id: Some(directory_id(&staged)?), ready: false, internal: true,
         source_key: Keybag::load(&root.join(KEYBAG_FILE)).ok().map(|bag| bag.info().key_id),
-        backing_id: None, verified: false, plain: None };
+        backing_id: None, verified: false, plain: None, copied: false };
     save_conversion(&receipt)?;
     let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
     secret.with_bytes(|bytes| engine.create(&staged.join(BACKING), bytes)).map_err(mounting)?;

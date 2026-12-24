@@ -262,6 +262,10 @@ pub(crate) fn shutdown_ack(ext: &ProviderExt) -> Duration {
 }
 
 pub(crate) fn is_mounted(_provider: &Provider, view: &Path) -> Result<bool> {
+    mounted(view)
+}
+
+pub(crate) fn mounted(view: &Path) -> Result<bool> {
     Ok(macos_source(view)?.is_some())
 }
 
