@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""#5646 (words) and #5660 (records) against the RC, with a real model on this machine's own card. Some ten minutes once the model is there.
+
+    python3 card.py <dir with the builds rc, words and records> <dir for the results>
+
+As an ordinary user of the machine, whose Calcifer it stops and starts; the machine needs /dev/fuse and fusermount3 for the encrypted
+project, so a VM or real hardware, not a container that lacks them. It rents nothing, and removes the projects it makes. Each build has a plain and an encrypted project:
+  1. short answers, two of 400 tokens and one of 1,500: first word, tokens per second, the longest pause, memory (rc, words, records, rc)
+  2. an answer of 400 tokens, Calcifer killed at half of it: what the run kept of what was read (rc, words)
+  3. another program holds the project's records: before a run begins, and in the middle of an answer (rc, records)
+Every number goes to <results>/card.jsonl, the tables to <results>/card.md."""
+import argparse, http.client, json, os, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
+from pathlib import Path
+from urllib.parse import urlparse
+
+a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc words records rc"); a.add_argument("--kinds", default="plain encrypted")
+a.add_argument("--tool", default="_/qwen3.5/write"); a.add_argument("--model", default="qwen/qwen3.5-9b@0.2.2"); a.add_argument("--stand-in", action="store_true", help="no card: a tool that says words, to try this script")
+A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []
+def say(*x): print(f"{time.time() - T0:7.1f}", *x, flush=True)
+def keep(what, **v): print(json.dumps({"what": what, **v}), file=RAW, flush=True); return v
+def check(what, ok, detail=""): keep("check", name=what, ok=bool(ok), detail=str(detail)[:2000]); say("PASS" if ok else "FAIL", what, "" if ok else str(detail)[:900]); ok or BAD.append(what); return ok
+def smi(ask): return subprocess.run(["nvidia-smi", ask, "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.split("\n")[:-1] if not A.stand_in else []
+def cozy(*x, cwd=None, bound=300):
+    p = subprocess.run([COZY, *map(str, x)], cwd=cwd or H, capture_output=True, text=True, timeout=bound); p.json = None
+    try: p.json = json.loads(p.stdout)
+    except ValueError:
+        for l in reversed(p.stdout.splitlines()):
+            try: p.json = json.loads(l); break
+            except ValueError: pass
+    return p
+def must(p, what):
+    if p.returncode: raise SystemExit(f"{what}: exit {p.returncode}\n{p.stdout[-1500:]}\n{p.stderr[-1500:]}")
+    return p
+def mine():
+    """This user's processes of cozy, by their numbers."""
+    out = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,comm="], capture_output=True, text=True).stdout; return [(int(l.split()[0]), l.split()[1]) for l in out.splitlines() if l.split()[1] in ("cozy", "calcifer")]
+def calcifer():
+    try: pid = json.loads((H / ".cozy/run/calcifer.lock.holder").read_text())["pid"]; os.kill(pid, 0); return pid
+    except (OSError, ValueError, KeyError): return None
+def stop(how=signal.SIGTERM):
+    pid = calcifer()
+    if pid: os.kill(pid, how)
+    t = time.time()
+    while time.time() - t < 60 and (calcifer() or how == signal.SIGTERM and mine()): time.sleep(0.1)
+    return time.time() - t
+def build(name):
+    """`name` from here on, started by the next call of it."""
+    stop(); left = mine()
+    if left: raise SystemExit(f"still running as this user, so not touched: {left}")
+    shutil.copy(BINS / name, COZY + ".new"); os.chmod(COZY + ".new", 0o755); os.replace(COZY + ".new", COZY); f = H / ".cozy/installed"; f.exists() and f.write_text(COZY)
+class Project:
+    def __init__(s, name, enc):
+        s.dir, s.enc, s.key = W / name, enc, OUT / f"{name}.pass"; s.key.write_text("only-for-this-check"); more = ["--passphrase-file", s.key, "--recovery-out", OUT / f"{name}.recovery"] if enc else ["--unencrypted"]
+        v = must(cozy("new", s.dir, *more, "--no-open", "--json"), "cozy new").json; s.id = (v.get("project") or v)["id"]; s.up(False)
+    def up(s, unlock=True):
+        """Calcifer runs and has the project open. Its address."""
+        v = must(cozy("open", "--json", cwd=s.dir if not s.enc else H), "cozy open").json; url = v.get("url") or v["project"]["url"]; s.at = urlparse(url)
+        if s.enc and unlock: must(cozy("unlock", "--passphrase-file", s.key, "--json", cwd=s.dir), "cozy unlock")
+        s.view = Path((cozy("vault", "status", "--json", cwd=s.dir).json or {}).get("view") or s.dir) if s.enc else s.dir
+    def args(s, ask, most): return [ask] if A.stand_in else [f"max_tokens={most}", "temperature=0", "thinking=false", "--model", f"model={A.model}", ask]
+    def run(s, ask, most, at=None, then=None, bound=240):
+        """An answer as `cozy run` gives it: its words, their times, what was said before them. `then()` once `at` of them are there."""
+        t = time.time(); q = subprocess.Popen([COZY, "run", A.tool, "--on", "local", "--json", *s.args("prompt=" + ask, most)] if not A.stand_in else [COZY, "run", A.tool, "--json", "prompt=" + ask], cwd=s.dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        late = threading.Timer(bound, q.kill); late.start(); said, times, told, end, rid = "", [], [], {}, None
+        for l in q.stdout:
+            try: v = json.loads(l)
+            except ValueError: continue
+            r = v.get("run")
+            if isinstance(r, dict): rid = rid or r.get("id"); end = r if r.get("status") in ("completed", "failed", "canceled") else end
+            if str(v.get("type")).endswith("output_text.delta"):
+                said += v["delta"]; times.append(time.time() - t)
+                if at and len(times) == at: then()
+            elif not times:
+                m = v.get("reason") or v.get("message") or (isinstance(v.get("log"), dict) and v["log"].get("text")) or (isinstance(r, dict) and r.get("waiting"))
+                if m and (not told or told[-1][1] != m): told.append((round(time.time() - t, 1), m))
+        q.wait(); late.cancel(); gaps = [y - x for x, y in zip(times, times[1:])] or [0]
+        return {"said": said, "first": times[0] if times else None, "pieces": len(times), "longest": max(gaps), "told": told[:12], "status": end.get("status"), "reason": end.get("reason"), "run": rid, "took": time.time() - t, "stderr": q.stderr.read()[-400:], "t": t}
+    def answer(s, ask, most):
+        """The same through the address that apps use, which gives the count of tokens."""
+        body = {"model": A.tool.removeprefix("_/") + ("" if A.stand_in else ":" + A.model), "input": ask, "stream": True, **({} if A.stand_in else {"reasoning": {"effort": "none"}, "max_output_tokens": most, "temperature": 0})}
+        t = time.time(); c = http.client.HTTPConnection(s.at.hostname, s.at.port, timeout=240); c.request("POST", f"/v1/projects/{s.id}/openai/responses", json.dumps(body), {"content-type": "application/json"}); r = c.getresponse(); d, done = [], {}
+        if r.status >= 300: raise SystemExit(f"{r.status} {r.read()[:600]}")
+        for l in r:
+            if l.startswith(b"data:"):
+                v = json.loads(l[5:]); v["type"] == "response.output_text.delta" and d.append(time.time()); done = v.get("response") or done
+        n = (done.get("usage") or {}).get("output_tokens") or len(d); gaps = [y - x for x, y in zip(d, d[1:])] or [0]
+        return {"first_ms": (d[0] - t) * 1e3 if d else None, "tokens": n, "tok_s": (n - 1) / (d[-1] - d[0]) if len(d) > 1 else None, "longest_ms": max(gaps) * 1e3, "tail_ms": (time.time() - d[-1]) * 1e3 if d else None, "status": done.get("status")}
+    def text(s, rid):
+        v = cozy("run", "show", rid, "--json", "--full", cwd=s.dir).json or {}; v = v.get("run", v); return v.get("status"), v.get("reason"), (v.get("result") or {}).get("text") or ""
+    def gone(s): cozy("lock", "--json", cwd=s.dir) if s.enc else None; shutil.rmtree(s.dir, ignore_errors=True)
+N = [time.time_ns() % 800]
+def short(): N[0] += 1; return f"SAY 20 5 {N[0]}" if A.stand_in else f"Name five rivers, one line each. {100 + N[0]}"
+def long(words=400): N[0] += 1; return f"SAY {words} 11 {N[0]}" if A.stand_in else f"Write a long story about a lighthouse keeper and a storm, number {100 + N[0]}." + " Tell it in twenty chapters, each as long as you can." * (words > 400)
+class Peak:
+    """The most memory the card had in use, all programs' together."""
+    def __enter__(s): s.on, s.most = True, 0; s.t = threading.Thread(target=s.look, daemon=True); s.t.start(); return s
+    def look(s):
+        while s.on: s.most = max([s.most, *(int(x) for x in smi("--query-gpu=memory.used") if x.strip().isdigit())]); time.sleep(0.3)
+    def __exit__(s, *_): s.on = False; s.t.join()
+def ram(): return {name: round(int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{pid}/status").read_text())[1]) / 1024) for pid, name in mine() if Path(f"/proc/{pid}/status").exists()}
+P, SPEED = {}, []
+def project(b, kind):
+    if (b, kind) not in P: P[b, kind] = Project(f"{b}-{kind}", kind == "encrypted")
+    else: P[b, kind].up()
+    return P[b, kind]
+def speed(b, turn):
+    build(b); say(f"== {b}, turn {turn}")
+    for kind in A.kinds.split():
+        p = project(b, kind)
+        with Peak() as peak:
+            for _ in range(2): p.run(short(), 60)
+            for name, n, ask, most in (("short", 6, short, 60), ("400 tokens", 2, long, 400), ("1,500 tokens", 1, lambda: long(1500), 1500)):
+                for _ in range(n): v = p.answer(ask(), most); SPEED.append({"build": b, "turn": turn, "kind": kind, "path": name, **v}); keep("speed", **SPEED[-1], load=os.getloadavg()[0]); say(b, kind, name, {k: round(x, 1) if isinstance(x, float) else x for k, x in v.items()})
+        SPEED.append({"build": b, "turn": turn, "kind": kind, "path": "memory", "gpu_mib": peak.most, "ram_mib": ram()}); keep("speed", **SPEED[-1]); say(b, kind, "peak MiB on the card", peak.most, "in memory", SPEED[-1]["ram_mib"])
+def flat(t): return " ".join(t.split())
+CUT, HELD = [], []
+def cut(b):
+    build(b); say(f"== {b}, an answer cut at its half")
+    for kind in A.kinds.split():
+        p = project(b, kind); p.run(short(), 60); back = threading.Thread(target=lambda: (time.sleep(1), p.up()))
+        r = p.run(long(), 400, 150, lambda: (stop(signal.SIGKILL), back.start())); back.is_alive() and back.join(); status, reason, kept = p.text(r["run"]); read, had = flat(r["said"]), flat(kept)
+        v = {"build": b, "kind": kind, "read": len(read), "kept": len(had), "begins_the_same": bool(had) and (read.startswith(had) or had.startswith(read)), "status": status, "reason": reason, "reader_told": r["reason"] or r["stderr"][-200:]}; CUT.append(v); keep("cut", **v, said=r["said"], text=kept); say(v)
+        if b == "words": check(f"{b}, {kind}: the run keeps what was read, less an eighth at most", v["begins_the_same"] and len(read) - len(had) <= max(256, len(had) // 8 + 60), v)
+        after = p.run(short(), 60); check(f"{b}, {kind}: the next run answers", after["status"] == "completed" and after["pieces"], after)
+HOLD = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=5)\ntry: c.execute('BEGIN IMMEDIATE'); print('held', flush=True)\nexcept sqlite3.OperationalError as e: print('refused:', e, flush=True)\nsys.stdin.read()\n"
+def hold(p):
+    q = subprocess.Popen([sys.executable, "-c", HOLD, str(p.view / ".vault-machine/objects.sqlite3")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); return q, q.stdout.readline().strip()
+def drop(q): q.stdin.close(); q.wait()
+def held(b):
+    build(b); say(f"== {b}, its records held by another program")
+    for kind in A.kinds.split():
+        p = project(b, kind); p.run(short(), 60); stop()
+        if p.enc: p.up()  # Its file is only there while it's unlocked.
+        q, got = hold(p)
+        if not p.enc: p.up()
+        let = []; t = time.time(); threading.Timer(12, lambda: (let.append(time.time() - t), drop(q))).start(); r = p.run(short(), 60, bound=120)
+        v = {"build": b, "kind": kind, "how": "a write of 12 s before a run begins", "other_program": got, "told": r["told"], "first_after_release_s": round(r["first"] - let[0], 1) if r["first"] and let else None, "first_s": r["first"], "status": r["status"], "reason": r["reason"]}; HELD.append(v); keep("held", **v); say(v)
+        check(f"{b}, {kind}: a run asked while the file is held completes", r["status"] == "completed", v); let or time.sleep(12)
+        if b == "records": check(f"{b}, {kind}: its reader is told which file", any("objects.sqlite3" in str(m) for _, m in r["told"]), r["told"])
+        q = []
+        def begin(): q.append(hold(p)); threading.Timer(8, lambda: drop(q[0][0])).start()
+        r = p.run(long(), 400, 60, begin); status, _, kept = p.text(r["run"]) if r["run"] else (None, None, ""); time.sleep(max(0, 9 - r["took"]))
+        v = {"build": b, "kind": kind, "how": "a write of 8 s in the middle of an answer", "other_program": q and q[0][1], "longest_ms": round(r["longest"] * 1e3), "status": status, "whole": bool(kept) and flat(kept) == flat(r["said"])}; HELD.append(v); keep("held", **v); say(v)
+        check(f"{b}, {kind}: an answer goes on while the file is held", status == "completed" and v["whole"], v)
+def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
+def told():
+    md = ["RC, #5646 (`words`) and #5660 (`records`), medians; each turn on its own line.\n"]; rows = []
+    for turn, b in enumerate(A.rounds.split(), 1):
+        for kind in A.kinds.split():
+            of = lambda path, k: [x[k] for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, path) and x.get(k)]; mid = lambda v: round(statistics.median(v), 1) if v else "none"; m = [x for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, "memory")]
+            rows.append([turn, b, kind, mid(of("short", "first_ms")), mid(of("400 tokens", "tok_s")), mid(of("1,500 tokens", "tok_s")), mid([max(of(x, "longest_ms")) for x in ("400 tokens", "1,500 tokens") if of(x, "longest_ms")]), m and m[0]["gpu_mib"], m and m[0]["ram_mib"]])
+    md += [table(rows, ["Turn", "Build", "Project", "First word, ms", "Tokens/s, 400", "Tokens/s, 1,500", "Longest pause, ms", "Card, MiB", "Memory, MiB"]), "", table([[v["build"], v["kind"], v["read"], v["kept"], v["status"], v["reason"]] for v in CUT], ["Cut at its half", "Project", "Characters read", "Kept", "Status", "Reason"]), ""]
+    md += [table([[v["build"], v["kind"], v["how"], v["other_program"], v.get("told", ""), v.get("first_after_release_s", ""), v.get("longest_ms", ""), v["status"]] for v in HELD], ["Held", "Project", "How", "The other program", "What the reader was told", "First word after release, s", "Longest pause, ms", "Status"]), "", "Failed: " + ("; ".join(BAD) or "nothing")]
+    (OUT / "card.md").write_text("\n".join(md) + "\n"); print("\n".join(md), flush=True)
+def main():
+    need = sorted({*A.rounds.split(), "rc", "words", "records"}); lacks = [b for b in need if not (BINS / b).is_file()]
+    if lacks: raise SystemExit(f"no build {lacks} in {BINS}")
+    if "encrypted" in A.kinds and not (os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"))): raise SystemExit("this machine can't mount an encrypted project: it lacks /dev/fuse or fusermount3. Use another, or --kinds plain")
+    if not A.stand_in and [p for p in smi("--query-compute-apps=pid") if p.strip()]: raise SystemExit("another program uses the card; nothing was started")
+    if mine(): raise SystemExit(f"this user already runs cozy, and it isn't ours to stop: {mine()}")
+    if os.environ.get("COZY_HOME"): raise SystemExit("COZY_HOME is set; it must not be")
+    say(*[f"{b} {subprocess.run([BINS / b, '--version'], capture_output=True, text=True).stdout.strip()}" for b in need], *smi("--query-gpu=name,driver_version,memory.total"), "cores", os.cpu_count())
+    if not A.stand_in: build("rc"); p = project("rc", "plain"); r = p.run(short(), 60, bound=1500); check("the model is there and answers", r["status"] == "completed", r); say(f"the first answer took {r['took']:.0f} s, with whatever had to be downloaded")
+    t = time.time()
+    try:
+        [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [cut(b) for b in ("rc", "words")]; [held(b) for b in ("rc", "records")]
+    finally:
+        say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")
+    raise SystemExit(1 if BAD else 0)
+if __name__ == "__main__": main()
