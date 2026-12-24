@@ -11,6 +11,7 @@
     "test:gpu": "playwright test --grep @gpu",
     "smoke": "playwright test --config smoke.config.ts",
     "smoke:typing": "playwright test --config typing.config.ts",
+    "smoke:rewrite": "playwright test --config rewrite.config.ts",
     "test:all": "playwright test"
   },
   "devDependencies": {
