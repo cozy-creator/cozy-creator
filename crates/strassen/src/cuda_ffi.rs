@@ -14693,6 +14693,20 @@ impl StrassenKernelOps {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_pre_gated(&self, x: CuDevicePtr, gate: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, scale: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, hc, n_embd]` (x, gate) and `[n_tokens, n_embd]` (dst).
+        check_cu("strassen_ggml_hc_pre_gated", unsafe { (g.hc_pre_gated)(x as _, gate as _, dst as _, dtype, n_embd, hc, n_tokens, scale, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_post_add(&self, block_out: CuDevicePtr, residual: CuDevicePtr, raw_inject: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, gate_scale_out: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, n_embd]`, `[n_tokens, hc, n_embd]`, `[n_tokens, hc]`; `dst` may be `residual`.
+        check_cu("strassen_ggml_hc_post_add", unsafe { (g.hc_post_add)(block_out as _, residual as _, raw_inject as _, dst as _, dtype, n_embd, hc, n_tokens, gate_scale_out, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn ggml_qsa_scatter_and_pool_norm(&self, k_raw: CuDevicePtr, d_pos: CuDevicePtr, k_norm_w: Option<CuDevicePtr>, k_norm_dtype: i32, eps: f32, add_one: bool, key_cache: CuDevicePtr, new_pool_scratch: CuDevicePtr, new_pool_ids_out: CuDevicePtr, new_pool_pos4_out: CuDevicePtr, m: i32, idx_dim: i32, kpool: i32, kv_capacity: i32, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid F32/I32 device buffers matching `[m, idx_dim]`, `[kv_capacity, idx_dim]`, `[4, m]`.

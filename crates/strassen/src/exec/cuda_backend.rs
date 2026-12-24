@@ -4464,7 +4464,7 @@ impl LiveExecBackend {
                         continue;
                     }
 
-                    // Fused path F_GDN_OUT: F32 `rmsnorm(y, ssm_norm) * silu(z)` -> direct F32 into `ssm_out`.
+                    // Fused path F_GDN_OUT: F32 `rmsnorm(y, ssm_norm) * gate(z)` -> direct F32 into `ssm_out`.
                     if let Some(&out_plan) = decode_opt.fused_gdn_out_gate.get(&op_idx) {
                         if let Some(state) = self.cuda_state.as_mut() {
                             state.cached_quant_act = None;
@@ -6986,9 +6986,12 @@ impl LiveExecBackend {
                 stream,
             )
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-        cuda.ops()
-            .silu_f32(z_f32, z_f32, total as i64, stream)
-            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        if plan.gate == ElementwiseOp::Sigmoid {
+            cv.unary(DType::F32, z_f32, z_f32, 2, 0.0, total, stream)
+        } else {
+            cuda.ops().silu_f32(z_f32, z_f32, total as i64, stream)
+        }
+        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         cv.mul_elementwise(DType::F32, y_f32, z_f32, y_f32, total, stream)
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         if plan.cast_to_arena_dtype.is_some() {
@@ -8042,7 +8045,8 @@ impl<'a> ActiveDecodeFusions<'a> {
                 || !has_conv_vae_ops
                 || f32_lin_cap < gdn.required_f32_lin_bytes
                 || f32_attn_cap < gdn.required_f32_attn_bytes
-                || !active.fused_sibling_linear.contains_key(&gdn.op_sib)
+                || (planned.fused_sibling_linear.contains_key(&gdn.op_sib)
+                    && !active.fused_sibling_linear.contains_key(&gdn.op_sib))
                 || !active.fused_ssm_conv.contains_key(&gdn.op_conv_silu)
                 || !active.fused_gdn_decay_beta.contains_key(&gdn.op_decay)
             {
@@ -8380,6 +8384,16 @@ fn map_strassen_err(location: &str, requested_bytes: u64, err: Error) -> ExecErr
             detail: other.to_string(),
         },
     }
+}
+
+#[cfg(feature = "cuda")]
+fn ggml_float_type(context: &str, dtype: DType) -> Result<i32, ExecError> {
+    GgmlType::from_dtype(dtype)
+        .map(GgmlType::as_raw)
+        .ok_or_else(|| ExecError::Backend {
+            context: context.to_owned(),
+            detail: format!("no ggml type for {dtype}"),
+        })
 }
 
 fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f32, ExecError> {
@@ -19682,6 +19696,43 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err(&node.name, 0, e))
                 }
             }
+            OpKind::GatedStreamSum { scale } => {
+                let desc = input_descs[0];
+                let [t, s, d] = [desc.shape[0], desc.shape[1], desc.shape[2]].map(|n| n as i32);
+                let dt = ggml_float_type(&node.name, desc.dtype)?;
+                cuda.ops()
+                    .ggml_hc_pre_gated(
+                        in_ptr(0)?,
+                        in_ptr(1)?,
+                        ptr_of(&output_slices[0].1)?,
+                        dt,
+                        d,
+                        s,
+                        t,
+                        scale.to_f32(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::GatedStreamAdd { scale } => {
+                let desc = input_descs[0];
+                let [t, s, d] = [desc.shape[0], desc.shape[1], desc.shape[2]].map(|n| n as i32);
+                let dt = ggml_float_type(&node.name, desc.dtype)?;
+                cuda.ops()
+                    .ggml_hc_post_add(
+                        in_ptr(1)?,
+                        in_ptr(0)?,
+                        in_ptr(2)?,
+                        ptr_of(&output_slices[0].1)?,
+                        dt,
+                        d,
+                        s,
+                        t,
+                        scale.to_f32(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
             OpKind::PleGateValue => {
                 let k_desc = input_descs[0];
                 let out_desc = output_descs[0];
@@ -20790,9 +20841,8 @@ fn launch_cuda_moe_packed_ggml(
     }
     let rw_ptr = resolve_cuda_weight_ptr(state, router_weight, weight_slot)?;
     let rw_dt = weight_dtype(router_weight)?;
-    if rw_dt == DType::F32 {
-        cuda.dtod_async(rw_f32, rw_ptr, experts * in_features * 4)
-            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    let rw_f32 = if rw_dt == DType::F32 {
+        rw_ptr
     } else {
         cuda.ops()
             .cast_dtype(
@@ -20804,7 +20854,8 @@ fn launch_cuda_moe_packed_ggml(
                 stream,
             )
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
-    }
+        rw_f32
+    };
     cuda.cublas()
         .linear_f32(
             x_f32,
@@ -27714,6 +27765,35 @@ impl LiveExecBackend {
                     write_elem_f32(&mut self.cpu_arena, out_off, i, out_desc.dtype, g)?;
                 }
                 Ok(())
+            }
+            OpKind::GatedStreamSum { scale } => {
+                let desc = input_descs[0];
+                let at = [&input_slices[0], &input_slices[1], &output_slices[0]]
+                    .map(|s| s.1.offset as usize);
+                super::executor::gated_stream_sum_ref(
+                    &mut self.cpu_arena,
+                    at,
+                    &desc.shape,
+                    desc.dtype,
+                    scale.to_f32(),
+                )
+            }
+            OpKind::GatedStreamAdd { scale } => {
+                let desc = input_descs[0];
+                let at = [
+                    &input_slices[0],
+                    &input_slices[1],
+                    &input_slices[2],
+                    &output_slices[0],
+                ]
+                .map(|s| s.1.offset as usize);
+                super::executor::gated_stream_add_ref(
+                    &mut self.cpu_arena,
+                    at,
+                    &desc.shape,
+                    desc.dtype,
+                    scale.to_f32(),
+                )
             }
             OpKind::PleGateValue => {
                 let k_desc = input_descs[0];

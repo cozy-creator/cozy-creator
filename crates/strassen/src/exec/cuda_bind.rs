@@ -99,6 +99,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::delta_net" => (OpTag::DeltaNet, DENSE),
         "cuda_backend::gdn_decay_gate" => (OpTag::GdnDecayGate, DENSE),
         "cuda_backend::ple_gate_value" => (OpTag::PleGateValue, DENSE),
+        "cuda_backend::gated_stream_sum" => (OpTag::GatedStreamSum, BF16_F32),
+        "cuda_backend::gated_stream_add" => (OpTag::GatedStreamAdd, BF16_F32),
         "cuda_backend::qsa_index_mask" => (OpTag::QsaIndexMask, DENSE),
         "cuda_backend::masked_sdpa_dense"
         | "cuda_backend::masked_sdpa_causal"
@@ -2593,6 +2595,35 @@ fn check_operands(
             ensure(has_workspace, || {
                 "ple_gate_value requires prepared workspace".to_owned()
             })
+        }
+        OpKind::GatedStreamSum { .. } => {
+            arity(ins, outs, 2, 1)?;
+            same(ins[0], ins[1], "gated_stream_sum gate")?;
+            let [t, s, d] = dims::<3>(ins[0], "gated_stream_sum input")?;
+            ensure(t > 0 && s > 0 && d > 0, || {
+                format!("gated_stream_sum input is empty: {:?}", ins[0].shape)
+            })?;
+            shaped(
+                outs[0],
+                Some(&[t, d]),
+                ins[0].dtype,
+                "gated_stream_sum output",
+            )
+        }
+        OpKind::GatedStreamAdd { .. } => {
+            arity(ins, outs, 3, 1)?;
+            same(ins[0], outs[0], "gated_stream_add output")?;
+            let [t, s, d] = dims::<3>(ins[0], "gated_stream_add input")?;
+            ensure(t > 0 && s > 0 && d > 0, || {
+                format!("gated_stream_add input is empty: {:?}", ins[0].shape)
+            })?;
+            shaped(
+                ins[1],
+                Some(&[t, d]),
+                ins[0].dtype,
+                "gated_stream_add addend",
+            )?;
+            shaped(ins[2], Some(&[t, s]), ins[0].dtype, "gated_stream_add gate")
         }
         OpKind::QsaIndexMask {
             n_idx_heads,
