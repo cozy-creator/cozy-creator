@@ -1298,7 +1298,8 @@ impl NodeScheduler {
 
     /// Has the idle workers give back `bytes` of the host RAM they keep for later runs, the longest idle first, as
     /// many as it takes by what each last reported. One whose answer is on its way isn't asked again, nor one that
-    /// could give nothing, until it ran or holds something else. Returns those asked, and the bytes nobody idle has.
+    /// could give nothing, until it ran or holds something else. Returns those asked, and the bytes nobody idle has: 0
+    /// until every answer is in.
     pub(crate) fn reclaim_idle_host_ram(&self, bytes: u64) -> (Vec<PhysicalGpuId>, u64) {
         let (reply, rx) = mpsc::channel();
         if self.inbox.send(InboxMsg::ReclaimHostRam { bytes, reply }).is_err() { return (vec![], bytes); }
@@ -1966,13 +1967,14 @@ impl Reactor {
                     }
                 }
                 InboxMsg::ReclaimHostRam { bytes, reply } => {
-                    let (overlays, mut left, mut asked) = (self.core.gpu_status_overlays(), bytes, vec![]);
+                    let (overlays, mut left, mut asked, mut waiting) = (self.core.gpu_status_overlays(), bytes, vec![], false);
                     for (since, gpu) in self.idle_gpus() {
                         let holds = overlays.get(&gpu).map_or(0, |o| o.host_ram_reclaimable_bytes);
                         if left == 0 { break; }
                         let Some(w) = self.workers.get_mut(&gpu).filter(|_| holds > 0) else { continue };
                         match &w.host_ram_ask {
                             Some(ask) if ask.waiting => {
+                                waiting = true;
                                 left = left.saturating_sub(ask.bytes.min(holds));
                                 continue;
                             }
@@ -1986,7 +1988,8 @@ impl Reactor {
                             asked.push(gpu);
                         }
                     }
-                    let _ = reply.send((asked, left));
+                    let nobody_has = if waiting || !asked.is_empty() { 0 } else { left };
+                    let _ = reply.send((asked, nobody_has));
                 }
                 InboxMsg::EvictIdle { why, reply } => {
                     let mut pending = Vec::new();
@@ -5468,7 +5471,10 @@ mod tests {
         (holds(0, 5 * GIB), holds(1, 8 * GIB));
         assert_eq!(ask(GIB), (vec![gpu_id(0)], 0));
         (holds(0, 5 * GIB), holds(1, 6 * GIB));
-        assert_eq!(ask(10 * GIB), (vec![gpu_id(1)], 4 * GIB));
+        assert_eq!(ask(10 * GIB), (vec![gpu_id(1)], 0));
+        assert_eq!(ask(10 * GIB), (vec![], 0), "its answer may bring enough");
+        holds(1, 0);
+        assert_eq!(ask(3 * GIB), (vec![], 3 * GIB), "every answer is in");
         assert_eq!(lease_counts(&writer), (1, 4096), "a host shortage let go of a loaded model");
         sched.stop();
     }

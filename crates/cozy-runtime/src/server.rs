@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 pub use executor_api::{
@@ -1905,6 +1905,10 @@ impl ExecutorSession {
         }
     }
 
+    fn answers_running(&self) -> bool {
+        *self.active_llm_tasks.0.lock().unwrap_or_else(|e| e.into_inner()) > 0
+    }
+
     /// Returns `true` when `invoke` targets a loaded native Strassen LLM construction eligible
     /// for non-blocking multiplexed execution atop the construction's shared [`WorkerLlmHost`].
     fn is_concurrent_llm_invoke(&self, invoke: &executor_api::Invoke) -> bool {
@@ -1922,10 +1926,12 @@ impl ExecutorSession {
     /// executing this LLM `Invoke` concurrently against the construction's shared
     /// `WorkerLlmHost` over `FrameSinkWriter(sink)` so subsequent `PrepareRequest`, concurrent
     /// `Invoke`, `Cancel`, and `ForgetProject` commands stay immediately responsive (`cr-445`).
+    /// The thread calls `ended` last.
     fn spawn_concurrent_llm_invoke(
         &mut self,
         invoke: executor_api::Invoke,
         sink: Arc<dyn FrameSink>,
+        ended: impl FnOnce() + Send + 'static,
     ) -> io::Result<()> {
         let t0 = Instant::now();
         let req_id = invoke.request_id.clone();
@@ -2495,6 +2501,7 @@ impl ExecutorSession {
                 }
                 let _ = write_frame(&mut sink_writer, &frame);
             });
+            ended();
         });
         if let Err(err) = spawn_res {
             clear_cancel_flag(&self.cancelled_ids, &req_id);
@@ -10779,10 +10786,15 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
         CancelCleanup(String),
         DecodeError(String),
         Eof,
+        /// An answer that ran beside this loop ended.
+        AnswerEnded,
         IoError(io::Error),
     }
 
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
+    // The reader's alone to keep: the loop ends with it.
+    let tx = Arc::new(tx);
+    let ended_tx = Arc::downgrade(&tx);
     let cancel_reg = session.cancel_registry();
     let yield_reg = session.yield_registry();
     let prewarm_coord = session.prewarm_coordinator();
@@ -10927,7 +10939,11 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                 if llm_yield_sink.is_some() && session.is_concurrent_llm_invoke(&invoke) =>
             {
                 let sink = Arc::clone(llm_yield_sink.as_ref().expect("checked Some"));
-                if let Err(err) = session.spawn_concurrent_llm_invoke(*invoke, sink) {
+                let ended_tx = Weak::clone(&ended_tx);
+                let ended = move || {
+                    if let Some(tx) = ended_tx.upgrade() { let _ = tx.send(ReaderMsg::AnswerEnded); }
+                };
+                if let Err(err) = session.spawn_concurrent_llm_invoke(*invoke, sink, ended) {
                     result = Err(Error::Io(err));
                     break;
                 }
@@ -10963,6 +10979,13 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
             }
             ReaderMsg::CancelCleanup(request_id) => {
                 session.on_cancel_cleanup(&request_id);
+            }
+            // An answer's own report can't say what host RAM the worker could give back (cr-514).
+            ReaderMsg::AnswerEnded => {
+                if !session.answers_running() && !session.is_cuda_poisoned() {
+                    if let Err(err) = session.emit_residency_report(&mut *writer, true) { result = Err(Error::Io(err)); break; }
+                    let _ = writer.flush();
+                }
             }
             ReaderMsg::DecodeError(err) => {
                 if let Err(io_err) =

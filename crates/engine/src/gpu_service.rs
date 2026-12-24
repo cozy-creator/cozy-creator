@@ -9923,11 +9923,19 @@ mod option_b_pool_tests {
         host_ram.lock().unwrap().look.outside -= 5 * GIB;
         host.nudge();
         wait_pred(Box::new(|| host_ram.lock().unwrap().asked.len() == 3));
+        // Nobody could help during the run, and once the worker has answered nobody has the 2 GiB still missing.
+        let unhelped = || {
+            let log = fs::read_to_string(store.root().join("logs/memory.log")).expect("memory log");
+            let notes = log.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line.split_once(' ')?.1).ok());
+            notes.filter(|note| note["event"] == "host_short" && note["asked"] == serde_json::json!([])).filter_map(|note| note["nobody_has"].as_u64()).collect::<Vec<_>>()
+        };
+        wait_pred(Box::new(|| unhelped() == [1 << 30, 2 << 30]));
         for _ in 0..5 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             host.nudge();
         }
         assert_eq!(host_ram.lock().unwrap().asked, [1 << 30, 4 << 30, 5 << 30], "a worker with nothing left was asked again");
+        assert_eq!(unhelped(), [1 << 30, 2 << 30], "a shortage nobody can relieve is logged once");
         drop(events);
         host.stop();
         assert_eq!((released.lock().unwrap().clone(), lease_counts(&writer)), (vec![], (1, 8192)), "a host shortage took a loaded model off the GPU");
