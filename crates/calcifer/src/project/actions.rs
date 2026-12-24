@@ -114,14 +114,7 @@ pub(super) fn bind(
             && held.takes.len() == ask.takes.len()
             && current.len() == ask.takes.len()
             && held.takes.iter().zip(&ask.takes).all(|(a, b)| {
-                a.asset == b.asset
-                    && a.approve == b.approve
-                    && a.pickup == b.pickup
-                    && a.chat == b.chat
-                    && a.seed == b.seed
-                    && a.rewriter == b.rewriter
-                    && a.no_enhance == b.no_enhance
-                    && a.verify_plan == b.verify_plan
+                same(a, b)
                     && a.target == b.target
                     && current.iter().any(|j| j.id == a.key)
             })
@@ -134,15 +127,65 @@ pub(super) fn bind(
         )
         .next("cozy run ls"));
     };
-    for take in &held.takes {
-        lines.push(Said {
-            level: NoteLevel::Info,
-            names: vec![take.asset.clone()],
-            message: format!("{} is rendering: joined", take.asset),
-        });
-    }
+    lines.extend(held.takes.iter().map(joined));
     ask.takes.clear();
     Ok(held.takes.iter().map(|t| t.key.clone()).collect())
+}
+
+/// Whether two takes of the same project are asked the same way.
+fn same(a: &Take, b: &Take) -> bool {
+    a.asset == b.asset
+        && a.approve == b.approve
+        && a.pickup == b.pickup
+        && a.chat == b.chat
+        && a.seed == b.seed
+        && a.rewriter == b.rewriter
+        && a.no_enhance == b.no_enhance
+        && a.verify_plan == b.verify_plan
+}
+
+fn joined(take: &Take) -> Said {
+    Said { level: NoteLevel::Info, names: vec![take.asset.clone()], message: format!("{} is rendering: joined", take.asset) }
+}
+
+/// Takes out of `ask` each take that one going already answers (`Runs::join`): asked of the same project, the same way, and rendering
+/// where `ask` may go. The ids of those.
+pub(super) fn join(ask: &mut Ask, board: &Board, active: &[Ask], lines: &mut Vec<Said>) -> Vec<String> {
+    let target = ask.target.clone();
+    let mut going: Vec<&Take> = active
+        .iter()
+        .filter(|held| held.digest == ask.digest)
+        .flat_map(|held| &held.takes)
+        .filter(|held| {
+            board.jobs.iter().any(|job| {
+                job.id == held.key
+                    && matches!(job.state, JobState::Waiting | JobState::Running)
+                    && goes(job, &held.target, &target)
+            })
+        })
+        .collect();
+    let mut ids = vec![];
+    ask.takes.retain(|take| {
+        let Some(at) = going.iter().position(|held| same(held, take)) else {
+            return true;
+        };
+        let held = going.remove(at);
+        lines.push(joined(held));
+        ids.push(held.key.clone());
+        false
+    });
+    ids
+}
+
+/// Whether `job`, asked to go to `held`, is where `asked` may go too: on a machine it names, or bound for only those.
+fn goes(job: &Job, held: &Target, asked: &Target) -> bool {
+    let named = |machine: &str| asked.on.iter().any(|on| matches!(on, On::Machine(name) if name.eq_ignore_ascii_case(machine)));
+    held.hub == asked.hub
+        && (asked.any
+            || match job.machine.as_deref() {
+                Some(machine) => named(machine),
+                None => !held.any && held.on.iter().all(|on| matches!(on, On::Machine(name) if named(name))),
+            })
 }
 
 pub(super) fn scope(board: &mut Board, ids: Option<&[String]>) {
@@ -215,6 +258,55 @@ mod tests {
             ["key0", "key1"]
         );
         assert!(same.takes.is_empty());
+    }
+
+    /// `cozy render` joins a take that is what it asks for, where it may go; anything else is a new take.
+    #[test]
+    fn a_render_joins_only_a_take_that_is_what_it_asks_for() {
+        let on = |names: &[&str]| Target { on: names.iter().map(|name| On::Machine((*name).into())).collect(), ..Target::default() };
+        let any = Target { any: true, ..on(&["aresh", "valen"]) };
+        let to = |target: &Target, count: usize| {
+            let mut ask = Ask { target: target.clone(), ..shots(count) };
+            ask.takes.iter_mut().for_each(|take| take.target = target.clone());
+            ask
+        };
+        let going = |machine: Option<&str>| Board {
+            jobs: vec![Job { id: "key0".into(), asset: "shot".into(), state: JobState::Running, machine: machine.map(str::to_owned), ..Job::default() }],
+            ..Board::default()
+        };
+        let asks = |held: &Target, machine: Option<&str>, target: Target, change: &dyn Fn(&mut Ask)| {
+            let (active, mut ask) = (to(held, 1), to(&target, 1));
+            ask.takes[0].key = "new".into();
+            change(&mut ask);
+            let ids = join(&mut ask, &going(machine), std::slice::from_ref(&active), &mut vec![]);
+            (ids, ask.takes.len())
+        };
+        let (joined, alone) = ((vec!["key0".to_owned()], 0), (vec![], 1));
+        let same: &dyn Fn(&mut Ask) = &|_| {};
+
+        assert_eq!(asks(&any, Some("aresh"), any.clone(), same), joined);
+        let changes: [&dyn Fn(&mut Ask); 5] = [
+            &|ask| ask.digest = "the prompt was edited since".into(),
+            &|ask| ask.takes[0].seed = Some(7),
+            &|ask| ask.takes[0].rewriter = Some("native".into()),
+            &|ask| ask.takes[0].no_enhance = true,
+            &|ask| ask.takes[0].asset = "another".into(),
+        ];
+        for change in changes {
+            assert_eq!(asks(&any, Some("aresh"), any.clone(), change), alone);
+        }
+        // `--on`: a take on a machine it names, or bound for only those, and never one to rent.
+        assert_eq!(asks(&any, Some("Aresh"), on(&["aresh"]), same), joined);
+        assert_eq!(asks(&any, Some("valen"), on(&["aresh"]), same), alone);
+        assert_eq!(asks(&on(&["aresh"]), None, on(&["aresh"]), same), joined);
+        assert_eq!(asks(&any, None, on(&["aresh"]), same), alone);
+        assert_eq!(asks(&any, Some("aresh"), Target { on: vec![On::New(None)], ..Target::default() }, same), alone);
+
+        // Two asked and one going: that one, and one more.
+        let mut two = to(&any, 2);
+        (two.takes[0].key, two.takes[1].key) = ("new-0".into(), "new-1".into());
+        assert_eq!(join(&mut two, &going(None), &[to(&any, 1)], &mut vec![]), ["key0"]);
+        assert_eq!(two.takes.len(), 1);
     }
 
     #[test]

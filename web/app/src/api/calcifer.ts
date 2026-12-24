@@ -151,6 +151,10 @@ joined?: boolean,
  */
 added: number,
 /**
+ * The takes that answer it, by id: those it added, and those going already that it joined (`Runs::join`).
+ */
+takes?: Array<string>,
+/**
  * What it added, each with what is ahead of it.
  */
 queued?: Array<QueuedNow>,
@@ -3375,7 +3379,7 @@ agreed?: Agreed | null,
  */
 stays?: boolean,
 /**
- * Prompt enhancer choice (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
+ * Prompt enhancer: only `"off"` so far, as a direct run sends its prompt as written (cl-1425).
  */
 rewriter?: string | null,
 /**
@@ -3407,6 +3411,10 @@ hub?: string,
  */
 approve?: boolean,
 /**
+ * A take already rendering that is what this asks for answers it, in place of a new one (`cozy render`).
+ */
+join?: boolean,
+/**
  * Pick up from here: one box's new take goes on from this take's frame, or a chat's from this answer (its frame is nothing).
  */
 pickup?: Pickup | null,
@@ -3428,7 +3436,7 @@ takes?: Array<string>,
  */
 agreed?: Agreed | null,
 /**
- * Per-render prompt enhancer override (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
+ * This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
  */
 rewriter?: string | null,
 /**

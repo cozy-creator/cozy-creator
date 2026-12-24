@@ -282,6 +282,7 @@ pub(super) fn selected_version_id(value: Option<&Value>) -> Result<Option<String
 }
 
 pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, Error> {
+    let refused = |value: &Value| invalid(REWRITER, format!("rewriter is off, qwen4, native or null, not {value}: off sends the prompt as you wrote it"));
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
@@ -295,15 +296,12 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
                 "off" | "raw" | "none" => Ok(Some("off".to_owned())),
                 "native" => Ok(Some("native".to_owned())),
                 "qwen4" | "qwen-4" => Ok(Some("qwen4".to_owned())),
-                _ => Ok(Some(trimmed.to_owned())),
+                _ => Err(refused(&json!(raw))),
             }
         }
         // How YAML 1.1 reads `rewriter: off`.
         Some(Value::Bool(false)) => Ok(Some("off".to_owned())),
-        Some(_) => Err(invalid(
-            REWRITER,
-            "rewriter must be \"auto\", \"native\", \"qwen4\", \"off\", a model reference, or null.".into(),
-        )),
+        Some(value) => Err(refused(value)),
     }
 }
 
@@ -647,7 +645,6 @@ impl Doc {
             node_kind(body.get(NODE_KIND))?;
             asset_type(body.get(ASSET_TYPE))?;
             enhanced_map(body.get(ENHANCED))?;
-            rewriter_choice(body.get(REWRITER))?;
         }
         // A name holds no `.` (decision 4): one written with one reads as its `_` form, said.
         let read_as = |name: &String| if name.contains('.') { name.replace('.', "_") } else { name.clone() };
@@ -763,7 +760,7 @@ impl Doc {
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
         let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
-        let rewriter = rewriter_choice(body.get(REWRITER)).expect("rewriter was validated");
+        let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
         self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 

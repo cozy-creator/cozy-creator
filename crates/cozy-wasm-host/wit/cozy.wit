@@ -165,6 +165,7 @@ package cozy:workflow@0.2.0 {
         record call-spec {
             target: string,
             input-json: string,
+            /// Keeps the result: the same target and input with this key again are answered from it.
             memo-key: option<string>,
         }
 

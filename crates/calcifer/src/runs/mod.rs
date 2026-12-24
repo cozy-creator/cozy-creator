@@ -16,6 +16,7 @@ use axum::{
 };
 use api::{
     calcifer::{Kind as RunKind, MachineEstimate, MachineKind, MachineState, Note, NoteLevel, On, PrefetchRequest, Prefetched, ReleaseArtifactRequest, RunEstimate, RunQuote, RunRequest, StagedInput, SubmitRun, Submitted},
+    canonical_prompt::EnhancerMode,
     code::LocalCode,
     error::{Error, Kind},
     interface::{Callable, Interface, Slot},
@@ -68,6 +69,7 @@ pub(crate) async fn submit_project(
 ) -> Result<Response, Refusal> {
     let bytes = body?;
     let mut ask: RunRequest = parse(&bytes)?;
+    unrewritten(&ask).map_err(Refusal)?;
     let id = { let store = api.projects.store(&api, &project).await.map_err(Refusal)?; store.project_id().to_owned() };
     if let Some(named) = ask.project.as_deref() {
         let actual = { let store = api.projects.store(&api, named).await.map_err(Refusal)?; store.project_id().to_owned() };
@@ -80,6 +82,15 @@ pub(crate) async fn submit_project(
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
         Ok((status, Json(submitted)))
     }).await
+}
+
+/// Only a node's render rewrites its prompt, so far (cl-1425): a run that names a rewriter is refused, not sent as if it had been used.
+fn unrewritten(ask: &RunRequest) -> Result<(), Error> {
+    match ask.rewriter.as_deref().map(EnhancerMode::parse_lenient) {
+        None | Some(Some(EnhancerMode::Off)) => Ok(()),
+        Some(_) => Err(Error::new(Kind::Usage, "rewriter_needs_a_node", "`cozy run` sends a tool your prompt as you wrote it. Only a node's render has it rewritten.")
+            .remedy("Leave out --rewriter, or put the prompt on a node and render that: `cozy render <node> --rewriter native`.")),
+    }
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent and its price; `null` for one that rents nothing, as Calcifer's own work
@@ -115,6 +126,7 @@ pub(crate) async fn priced(api: &Arc<Api>, ask: RunRequest) -> Result<Option<Run
 
 /// What `ask` would rent, optionally reusing an auto-routing plan already bound to `key`.
 pub(crate) async fn priced_with_key(api: &Arc<Api>, key: Option<&str>, ask: RunRequest) -> Result<Option<RunQuote>, Error> {
+    unrewritten(&ask)?;
     let ask = match crate::hub::jobs::is(&ask.target) {
         true => match Box::pin(crate::hub::jobs::quote(api, ask)).await? {
             Job::Done(quote) => return Ok(quote),

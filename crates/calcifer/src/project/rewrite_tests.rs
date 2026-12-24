@@ -80,6 +80,43 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
     });
 }
 
+/// Asked again while it renders, a render that joins (`cozy render`) is answered by the take that is what it asks for. Another seed is another
+/// take, and so is the same request once its prompt was edited. A rewriter nobody knows is refused, not left to Settings.
+#[test]
+fn a_render_asked_again_joins_only_its_own_take() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let asks = async |more: Value| {
+            let mut ask = json!({"names": ["shot"], "on": ["rental"], "join": true});
+            ask.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.map_err(|refused| refused.0)
+        };
+        let first = asks(json!({})).await.unwrap();
+        assert_eq!((first.added, first.takes.len()), (1, 1));
+        let again = asks(json!({})).await.unwrap();
+        assert_eq!((again.added, &again.takes), (0, &first.takes));
+        assert_eq!(again.said.last().unwrap().message, "shot is rendering: joined");
+        let seeded = asks(json!({"seeds": [7]})).await.unwrap();
+        assert_eq!((seeded.added, seeded.takes.contains(&first.takes[0])), (1, false));
+        let both = asks(json!({"n": 2})).await.unwrap();
+        assert_eq!((both.added, both.takes.len(), &both.takes[0]), (1, 2, &first.takes[0]));
+
+        applied(&api, &project, json!({"rev": node(&api, &project).await["rev"], TOOL: {"prompt": "Another prompt."}})).await;
+        let edited = asks(json!({})).await.unwrap();
+        assert_eq!((edited.added, edited.takes.iter().any(|id| both.takes.contains(id))), (1, false));
+
+        let refused = asks(json!({"rewriter": "qwen/qwen3.5-9b"})).await.unwrap_err();
+        assert!(refused.message.starts_with("rewriter is off, qwen4, native or null, not \"qwen/qwen3.5-9b\""), "{}", refused.message);
+        // A tool run directly rewrites nothing, so it doesn't take a rewriter.
+        let run = Bytes::from(json!({"target": TOOL, "input": {"prompt": WORDS}, "rewriter": "native"}).to_string());
+        let refused = crate::runs::submit_project(State(api.clone()), Path(project.id.clone()), crate::api::IdempotencyKey("direct".into()), Ok(run)).await.unwrap_err();
+        assert_eq!(refused.0.code, "rewriter_needs_a_node");
+        api.down().await.unwrap();
+    });
+}
+
 /// `rewriter: off` is in the file both ways, and its box starts no rewrite as its prompt is typed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_says_which_box_skips_the_rewrite() {

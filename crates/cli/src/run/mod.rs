@@ -103,7 +103,7 @@ struct RunArgs {
     /// Keep all outputs on the executing machine without downloading them locally.
     #[arg(long, conflicts_with = "output")]
     stays: bool,
-    /// Prompt enhancer (`auto`, `native`, `qwen4`, `off`, or a model ref). Default: `auto` (official native enhancer, else Qwen-4).
+    /// Prompt enhancer (`auto`, `native`, `qwen4` or `off`) when you name a node of your project. A tool gets the prompt as you wrote it.
     #[arg(long = "rewriter", value_name = "ENHANCER")]
     rewriter: Option<String>,
     /// Skip automatic prompt enhancement and send the prompt verbatim.

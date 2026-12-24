@@ -458,6 +458,13 @@ fn guess_media_type(path: &Path) -> &'static str {
     }
 }
 
+/// The memo entry of a call with a key: its target's and input's too.
+fn call_memo(key: &str, target: &str, input: &Value) -> Result<String, CozyError> {
+    validate_memo_key(key)?;
+    let call = serde_json::json!([key, target, input]).to_string();
+    Ok(format!("call:{}", hex::encode(Sha256::digest(call.as_bytes()))))
+}
+
 fn new_idempotency_key() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -800,8 +807,8 @@ impl NativeBackend {
 
     pub(crate) async fn call(self: &Arc<Self>, spec: CallSpec) -> Result<CallOutput, CozyError> {
         let target = normalize_target(&spec.target)?;
-        if let Some(ref key) = spec.memo_key {
-            validate_memo_key(key)?;
+        let memo = spec.memo_key.as_deref().map(|key| call_memo(key, &target, &spec.input)).transpose()?;
+        if let Some(ref key) = memo {
             if let Some(cached_bytes) = self.memo_get(key)?
                 && let Ok(cached) = serde_json::from_slice::<CachedCallWire>(&cached_bytes)
             {
@@ -911,7 +918,7 @@ impl NativeBackend {
             .collect();
         let result = final_run.result.unwrap_or(Value::Null);
 
-        if let Some(ref key) = spec.memo_key {
+        if let Some(ref key) = memo {
             let cached = CachedCallWire {
                 result: result.clone(),
                 artifacts: artifact_refs.clone(),

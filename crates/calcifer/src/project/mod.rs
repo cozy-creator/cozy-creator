@@ -3122,10 +3122,10 @@ struct Plan {
     /// The digest of the project it was planned on: its ask's, but for a question of its own.
     stood: String,
     ask: Ask,
-    /// How many takes it adds.
-    added: u32,
     /// Each take it asks was asked already by its id.
     resent: bool,
+    /// A take going already may answer it (`Runs::join`).
+    join: bool,
     lines: Vec<Said>,
 }
 
@@ -3267,6 +3267,7 @@ fn build_auto_effective_fields(
 async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result<Plan, Refusal> {
     let (api, id) = (api.clone(), id.to_owned());
     api::calcifer::machine_set(&asked.on).map_err(Refusal)?;
+    format::rewriter_choice(asked.rewriter.as_deref().map(Value::from).as_ref()).map_err(Refusal)?;
     if asked.approve && asked.n > 1 {
         let said = format!("--approve approves one new version, but -n {} makes {}.", asked.n, asked.n);
         return Err(Refusal(Error::new(Kind::Usage, "approve_one", said).remedy("Leave out --approve or -n.")));
@@ -3432,9 +3433,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
-    let added = if resent { 0 } else { takes.len() as u32 };
     let ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
-    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, added, resent, lines: lines.into_inner() })
+    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join, lines: lines.into_inner() })
 }
 
 /// `question` as the words of the one chat box in `names`, in `written`, a render's own copy of the project (`Runs::question`): what it
@@ -3462,7 +3462,7 @@ async fn put_question(api: &Arc<Api>, folder: &Folder, names: &[String], questio
 
 /// `plan` added to its project's walk, which takes it from here.
 fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
-    let Plan { project, doc, lock, snapshot, stood, mut ask, mut added, resent, mut lines } = plan;
+    let Plan { project, doc, lock, snapshot, stood, mut ask, resent, join, mut lines } = plan;
     let (id, digest) = (project.id.clone(), ask.digest.clone());
     project.unsent.lock().expect("unsent lock").clear();
     // Hold admission through the commit and its board. The previous walk
@@ -3474,15 +3474,16 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     // Bind the receipt to concrete jobs under the admission lock. A new
     // same-name job on a later board must never be silently adopted.
     project.require_view().map_err(Refusal)?;
-    let ids = if receipt {
-        let walk = project.folder.walk_now().map_err(Refusal)?;
-        Some(actions::bind(&mut ask, &project.jobs.board(), &walk.walk.asks, &mut lines).map_err(Refusal)?)
-    } else {
-        None
-    };
-    if receipt {
-        added = ask.takes.len() as u32;
+    let mut takes = vec![];
+    if receipt || join {
+        let (going, board) = (project.folder.walk_now().map_err(Refusal)?.walk.asks, project.jobs.board());
+        takes = match receipt {
+            true => actions::bind(&mut ask, &board, &going, &mut lines).map_err(Refusal)?,
+            false => actions::join(&mut ask, &board, &going, &mut lines),
+        };
     }
+    takes.extend(ask.takes.iter().map(|take| take.key.clone()).filter(|id| !takes.contains(id)).collect::<Vec<_>>());
+    let (added, ids) = (ask.takes.len() as u32, receipt.then_some(takes.as_slice()));
     // One transaction: its snapshot, the ask, and its key, so a retry however late runs nothing twice. What the project has lost is set aside,
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
@@ -3515,11 +3516,11 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
             })
             .collect();
         board.jobs.extend(next);
-        actions::scope(&mut board, ids.as_deref());
+        actions::scope(&mut board, ids);
         let path = project.folder.dir.clone();
         let next = vec!["cozy status".into()];
         let said = lines.clone();
-        keyed::answering(StatusCode::ACCEPTED, &Asked { id: id.clone(), ask: begun.clone(), path, joined, added, queued: vec![], said, next, board });
+        keyed::answering(StatusCode::ACCEPTED, &Asked { id: id.clone(), ask: begun.clone(), path, joined, added, takes: takes.clone(), queued: vec![], said, next, board });
         Ok(())
     }))
     .map_err(Refusal)?;
@@ -3531,9 +3532,9 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     walk_under(api, &project, &mut walking);
     sync_jobs(&project, numbered(api, &project.id)).map_err(Refusal)?;
     let mut board = project.jobs.board();
-    actions::scope(&mut board, ids.as_deref());
+    actions::scope(&mut board, ids);
     drop(walking);
-    Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, queued, said: lines, next: vec!["cozy status".into()], board })
+    Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, takes, queued, said: lines, next: vec!["cozy status".into()], board })
 }
 
 /// `POST /v1/projects/{id}/runs/{run}/retry` (cl-1085): a run that ended without its result asked again, placed as a run naming no machine
@@ -3566,7 +3567,7 @@ async fn retry(
         }).transpose().map_err(Refusal)?;
         let pickup = after.map(|after| api::calcifer::project::Pickup { take: format!("<{}.{}>", held.name, after.number), out_frame: 0 });
         let question = version.and_then(chat::asked).map(|asked| asked.text);
-        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, pickup, question, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {

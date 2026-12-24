@@ -378,6 +378,7 @@ mod tests {
             on: vec![On::New(Some("rtx5090".into()))],
             hub: String::new(),
             approve: false,
+            join: false,
             pickup: None,
             question: None,
             seeds: vec![],
