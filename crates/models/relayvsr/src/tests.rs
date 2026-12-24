@@ -106,7 +106,7 @@ fn end_to_end_wan_and_flash_gpu_resident_matches_host_streamed_across_ring_wrap(
     let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
     populate_synthetic_relayvsr_weights(&store, &cfg, DType::Bf16, 42).unwrap();
 
-    let (w, h) = (16usize, 16usize);
+    let (w, h) = (32usize, 32usize);
     let frames: Vec<RgbFrame> = (0..6usize)
         .map(|f| {
             RgbFrame::new(
@@ -143,7 +143,6 @@ fn end_to_end_wan_and_flash_gpu_resident_matches_host_streamed_across_ring_wrap(
                         .import(frame_rgb8_to_padded_host_tensor(f, DType::Bf16)?)
                         .await?;
                     let up4x = req
-                        .reusable()
                         .compute(&padded, |ops, v| ops.interpolate_2d_bilinear(v, h * 4, w * 4, false))
                         .await?;
                     let noise_vals =
@@ -210,4 +209,66 @@ fn end_to_end_wan_and_flash_gpu_resident_matches_host_streamed_across_ring_wrap(
     assert_eq!(lat_gpu.len(), 6);
     assert_eq!(lat_gpu, lat_host);
     assert_eq!(dec_gpu, dec_host);
+}
+
+#[test]
+fn sm89_and_sm120_plan_and_bind_covers_wan_and_flash_na3d_and_bicubic() {
+    use strassen::exec::{
+        ExecTarget, HardwareBudget, bind_cuda_plan, compile_plan_ladder_prepared,
+    };
+
+    // Verify `sm_89` and `sm_120` planning & kernel binding for BOTH `WanVSR` (shifted-inward
+    // `clamp=true` `window_attention_3d`) and `FlashVSR` (GQA `clamp=false` `window_attention_3d`
+    // + Keys `interpolate_2d_bicubic`), confirming CUDA-graph capture safety.
+    let store = CheckpointWeightStore::new();
+    let g = Ops::record(
+        &[
+            ("frame", TensorDesc::new(vec![1, 3, 32, 32], DType::Bf16, Layout::Nchw)),
+            ("q_wan", TensorDesc::new(vec![1, 16, 2, 16], DType::Bf16, Layout::Bshd)),
+            ("k_wan", TensorDesc::new(vec![1, 64, 2, 16], DType::Bf16, Layout::Bshd)),
+            ("v_wan", TensorDesc::new(vec![1, 64, 2, 16], DType::Bf16, Layout::Bshd)),
+            ("q_fl", TensorDesc::new(vec![1, 64, 4, 16], DType::Bf16, Layout::Bshd)),
+            ("k_fl", TensorDesc::new(vec![1, 256, 2, 16], DType::Bf16, Layout::Bshd)),
+            ("v_fl", TensorDesc::new(vec![1, 256, 2, 16], DType::Bf16, Layout::Bshd)),
+        ],
+        &store,
+        |ops, xs| {
+            let _bic = ops.interpolate_2d_bicubic(xs[0], 128, 128, false)?;
+            let _wan = ops.window_attention_3d(
+                xs[1], xs[2], xs[3], 1, 4, 4, 4, &[[2, 2]], 4, true, None,
+            )?;
+            ops.window_attention_3d(
+                xs[4],
+                xs[5],
+                xs[6],
+                1,
+                4,
+                8,
+                8,
+                &[[4, 4], [4, 4], [2, 2], [2, 2]],
+                4,
+                false,
+                None,
+            )
+        },
+    )
+    .expect("record sm_89/sm_120 RelayVSR kernel graph");
+
+    let budget = HardwareBudget {
+        usable_vram_bytes: 1 << 30,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+        let ladder = compile_plan_ladder_prepared(&g, target, &budget, |_, _| Ok(4 << 20))
+            .unwrap_or_else(|e| panic!("plan RelayVSR NA3D + bicubic graph on {target}: {e}"));
+        assert!(!ladder.plans.is_empty());
+        for plan in &ladder.plans {
+            assert!(plan.arena.kernel_choices.iter().all(|c| c.capture_safe));
+            bind_cuda_plan(&g, plan)
+                .unwrap_or_else(|e| panic!("bind RelayVSR NA3D + bicubic graph on {target}: {e}"));
+        }
+    }
 }

@@ -25931,19 +25931,12 @@ impl LiveExecBackend {
                 let mut scores: Vec<(usize, f64)> = Vec::new();
                 for b in 0..batch {
                     for qt in 0..*tq {
-                        let (t_lo, t_hi) = if *tq == 1 || *temporal_window >= *tk {
-                            (0usize, *tk)
-                        } else if *clamp {
-                            let wt = (*temporal_window).min(*tk);
-                            let lo = qt.saturating_sub(wt / 2).min(*tk - wt);
-                            (lo, lo + wt)
-                        } else {
-                            let half = *temporal_window / 2;
-                            (
-                                qt.saturating_sub(half),
-                                qt.saturating_add(*temporal_window - half).min(*tk),
-                            )
-                        };
+                        // Matches `comfy-kitchen` `ops/na3d.cu`: `causal_t = true`, `t_offset = tk - tq`,
+                        // so query plane `qt` aligns to key plane `last = qt + (tk - tq)` and attends
+                        // causally to `[max(0, last + 1 - temporal_window), last + 1)`.
+                        let last = qt + (*tk - *tq);
+                        let t_lo = (last + 1).saturating_sub(*temporal_window);
+                        let t_hi = last + 1;
                         for qy in 0..*height {
                             for qx in 0..*width {
                                 let q_tok = qt * hw + qy * (*width) + qx;

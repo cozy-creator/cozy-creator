@@ -2247,6 +2247,8 @@ fn synthesize_config_for_arch(
         COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER => Ok(synth_h3_latent_upscaler_config(comp)),
         COZY_ARCH_BIREFNET => Ok(synth_birefnet_config(comp)),
         COZY_ARCH_UPSCALE_DAT2 => synth_dat2_config(comp),
+        COZY_ARCH_RELAYVSR_WAN => synth_relayvsr_wan_config(comp, effective_cfg),
+        COZY_ARCH_RELAYVSR_FLASH => synth_relayvsr_flash_config(comp, effective_cfg),
         COZY_ARCH_QWEN3_LM
         | COZY_ARCH_QWEN3_VL_LM
         | COZY_ARCH_QWEN3_5_LM
@@ -2946,6 +2948,115 @@ fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
     );
     out.insert("temporal_kernel".into(), json!(temporal_kernel));
     out
+}
+
+fn synth_relayvsr_wan_config(comp: &Component, effective_cfg: &Config) -> Result<Config> {
+    let shapes = shape_map(comp);
+    let patch_w = shapes
+        .get("patch_embedding.weight")
+        .filter(|s| s.len() == 5)
+        .ok_or_else(|| bad("RelayVSR Wan component missing 5D patch_embedding.weight"))?;
+    let dim = patch_w[0];
+    let in_channels = patch_w[1];
+    let patch_size = vec![patch_w[2], patch_w[3], patch_w[4]];
+    let head_dim = if dim.is_multiple_of(128) { 128 } else { 64 };
+    let num_heads = dim / head_dim;
+    let num_layers = count_indexed(&shapes, "blocks.")
+        .ok_or_else(|| bad("RelayVSR Wan component missing blocks.<i/> tensors"))?;
+    let ffn_dim = shapes
+        .get("blocks.0.ffn.net.0.proj.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(14336, |s| s[0]);
+    let (text_tokens, text_dim) = shapes
+        .get("prompt_embeds")
+        .filter(|s| s.len() == 3)
+        .map_or((512, 4096), |s| (s[1], s[2]));
+    let freq_dim = shapes
+        .get("condition_embedder.time_embedder.linear_1.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(256, |s| s[1]);
+    let lq_proj_hidden_dim1 = shapes
+        .get("lq_proj.conv1.weight")
+        .filter(|s| s.len() == 4)
+        .map_or(768, |s| s[0]);
+    let lq_proj_hidden_dim2 = shapes
+        .get("lq_proj.conv2.weight")
+        .filter(|s| s.len() == 4)
+        .map_or(3072, |s| s[0]);
+    let patch_prod = patch_w[2] * patch_w[3] * patch_w[4];
+    let out_channels = shapes
+        .get("proj_out.weight")
+        .filter(|s| s.len() == 2 && patch_prod > 0)
+        .map_or(in_channels, |s| s[0] / patch_prod);
+
+    let mut cfg = effective_cfg.clone();
+    cfg.insert("architecture".into(), json!("RelayVSR"));
+    cfg.insert("dim".into(), json!(dim));
+    cfg.insert("num_heads".into(), json!(num_heads));
+    cfg.insert("head_dim".into(), json!(head_dim));
+    cfg.insert("ffn_dim".into(), json!(ffn_dim));
+    cfg.insert("num_layers".into(), json!(num_layers));
+    cfg.insert("in_channels".into(), json!(in_channels));
+    cfg.insert("out_channels".into(), json!(out_channels));
+    cfg.insert("text_dim".into(), json!(text_dim));
+    cfg.insert("text_tokens".into(), json!(text_tokens));
+    cfg.insert("freq_dim".into(), json!(freq_dim));
+    cfg.insert("patch_size".into(), json!(patch_size));
+    cfg.insert("lq_proj_hidden_dim1".into(), json!(lq_proj_hidden_dim1));
+    cfg.insert("lq_proj_hidden_dim2".into(), json!(lq_proj_hidden_dim2));
+    Ok(cfg)
+}
+
+fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Config) -> Result<Config> {
+    let shapes = shape_map(comp);
+    let cond_w = shapes
+        .get("condition_encoder.projection.weight")
+        .filter(|s| s.len() == 4)
+        .ok_or_else(|| bad("RelayVSR Flash component missing 4D condition_encoder.projection.weight"))?;
+    let dim = cond_w[0];
+    let condition_channels = cond_w[1];
+    let depth = count_indexed(&shapes, "backbone.blocks.")
+        .ok_or_else(|| bad("RelayVSR Flash component missing backbone.blocks.<i/> tensors"))?;
+    let head_dim = shapes
+        .get("backbone.blocks.0.attention.key_norm.weight")
+        .filter(|s| s.len() == 1 && s[0] > 0)
+        .map_or(64, |s| s[0]);
+    let heads = if head_dim > 0 { dim / head_dim } else { 8 };
+    let kv_dim = shapes
+        .get("backbone.blocks.0.attention.video_key.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(head_dim * 2, |s| s[0]);
+    let kv_heads = if head_dim > 0 { kv_dim / head_dim } else { 2 };
+    let hidden = shapes
+        .get("backbone.blocks.0.feed_forward.gate.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(1408, |s| s[0]);
+    let enc0 = shapes.get("lr_encoder.layers.0.weight").filter(|s| s.len() == 4).map_or(64, |s| s[0]);
+    let enc1 = shapes.get("lr_encoder.layers.2.weight").filter(|s| s.len() == 4).map_or(128, |s| s[0]);
+    let enc2 = shapes.get("lr_encoder.layers.4.weight").filter(|s| s.len() == 4).map_or(128, |s| s[0]);
+    let spatial_head_dim = shapes
+        .get("spatial_head.layers.0.weight")
+        .filter(|s| s.len() == 4)
+        .map_or(1024, |s| s[0]);
+    let res_out = shapes
+        .get("residual_projection.weight")
+        .filter(|s| s.len() == 4)
+        .map_or(48, |s| s[0]);
+    let upscale_factor = ((res_out / 3) as f64).sqrt().round().max(1.0) as u64;
+
+    let mut cfg = effective_cfg.clone();
+    cfg.insert("architecture".into(), json!("RelayVSR"));
+    cfg.insert("depth".into(), json!(depth));
+    cfg.insert("dim".into(), json!(dim));
+    cfg.insert("heads".into(), json!(heads));
+    cfg.insert("kv_heads".into(), json!(kv_heads));
+    cfg.insert("head_dim".into(), json!(head_dim));
+    cfg.insert("hidden".into(), json!(hidden));
+    cfg.insert("condition_channels".into(), json!(condition_channels));
+    cfg.insert("encoder_channels".into(), json!([enc0, enc1, enc2]));
+    cfg.insert("spatial_head_dim".into(), json!(spatial_head_dim));
+    cfg.insert("upscale_factor".into(), json!(upscale_factor));
+    Ok(cfg)
 }
 
 fn synth_dat2_config(comp: &Component) -> Result<Config> {

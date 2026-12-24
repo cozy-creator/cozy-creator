@@ -94,9 +94,9 @@ impl RelayVsrResolvedRequest {
 
 fn parse_resolution(raw: &str) -> ModelResult<Resolution> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "1080p" | "hd" | "fhd" => Ok(Resolution::Hd1080p),
-        "1440p" | "2k" | "qhd" => Ok(Resolution::Qhd1440p),
-        "2160p" | "4k" | "uhd" => Ok(Resolution::Uhd2160p),
+        "" | "1080p" => Ok(Resolution::Hd1080p),
+        "1440p" => Ok(Resolution::Qhd1440p),
+        "2160p" => Ok(Resolution::Uhd2160p),
         other => Err(ModelError::InvalidInput(format!(
             "unsupported relayvsr `resolution` {other:?} (expected `1080p`, `1440p`, or `2160p`)"
         ))),
@@ -559,7 +559,11 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
             }
         };
 
-        req.check_cancelled()?;
+        if let Err(err) = req.check_cancelled() {
+            drop(tx);
+            let _ = mux_handle.join();
+            return Err(err);
+        }
         req.stage("muxing");
         let _ = tx.send(None);
         drop(tx);
@@ -843,7 +847,17 @@ fn relayvsr_mount_plan(weights: &WeightSlots) -> ModelResult<EntrypointMountPlan
         .ok_or_else(|| {
             ModelError::Weights("relayvsr requires a bound `model` checkpoint".into())
         })?;
-    let warm_key = Some(WarmSessionKeySpec::new().with_primary_sha(primary.id().sha256.clone()));
+    let mut warm_key = WarmSessionKeySpec::new().with_primary_sha(primary.id().sha256.clone());
+    let all_ckpts = weights.all_checkpoints();
+    if let Ok((flash_ck, flash_comp_name)) =
+        resolve_relayvsr_flash_component(primary, weights.checkpoint(FLASH_COMPONENT_NAME), &all_ckpts)
+    {
+        warm_key = warm_key.with_flag(
+            FLASH_COMPONENT_NAME,
+            format!("{}:{flash_comp_name}", flash_ck.id().sha256),
+        );
+    }
+    let warm_key = Some(warm_key);
     Ok(EntrypointMountPlan {
         default_slot: WAN_COMPONENT_NAME.into(),
         slots: vec![EntrypointSlotMount {

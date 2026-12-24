@@ -3229,11 +3229,16 @@ impl<'p> Net<'p> {
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let op_name = self.anon_op_name("interpolate_bicubic");
-        if x_desc.shape.len() != 4 || out_h == 0 || out_w == 0 {
+        if x_desc.shape.len() != 4
+            || x_desc.shape[2] == 0
+            || x_desc.shape[3] == 0
+            || out_h == 0
+            || out_w == 0
+        {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "interpolate_2d_bicubic requires 4D NCHW input and positive target ({out_h},{out_w}), got {:?}",
+                    "interpolate_2d_bicubic requires non-empty 4D NCHW input and positive target ({out_h},{out_w}), got {:?}",
                     x_desc.shape
                 ),
             });

@@ -543,7 +543,6 @@ async fn make_keyframe_condition<'r>(
     let lw = w4 / WAN_LQ_UNSHUFFLE_FACTOR;
 
     let upsampled_4x = req
-        .reusable()
         .compute(padded_frame, move |ops, f_v| {
             ops.interpolate_2d_bilinear(f_v, h4, w4, false)
         })
@@ -734,8 +733,8 @@ where
                 }
             }
 
-            window_idx += 1;
             let _ = req.maybe_yield(window_idx, total_windows)?;
+            window_idx += 1;
             is_first_window = false;
             start_idx = end_idx;
             start_cond = end_cond;

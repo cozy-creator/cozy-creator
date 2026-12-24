@@ -175,7 +175,6 @@ pub async fn flash_condition_forward<'r>(
     let inputs = (latent.clone(), cos, sin);
 
     let kv = req
-        .reusable()
         .compute_many(&inputs, move |ops, (lat_v, cos_v, sin_v)| {
             let fl = ops.slot(FLASH_COMPONENT_NAME)?;
             let dim = cfg_c.dim;
@@ -267,7 +266,7 @@ pub enum FlashDecodeOutputMode {
 
 /// Upscale one low-resolution padded frame `[B, 3, H, W]` (`H, W` positive multiples of 4) by
 /// `upscale_factor` (`4×`), conditioned on endpoint keyframes `(start, end)` and previous frame
-/// `history`, returning `(Option<output_tensor>, next_history)` in ONE reusable graph call.
+/// `history`, returning `(Option<output_tensor>, next_history)` in ONE fused graph call.
 #[allow(clippy::too_many_arguments)]
 pub async fn flash_decode_forward<'r>(
     req: &mut Request<'r>,
@@ -355,7 +354,6 @@ pub async fn flash_decode_forward<'r>(
     );
 
     let outs = req
-        .reusable()
         .compute_many(&inputs, move |ops, vals| {
             let (frame_v, qc, qs, kc, ks, start_vs, end_vs, hist_vs) = vals;
             let fl = ops.slot(FLASH_COMPONENT_NAME)?;

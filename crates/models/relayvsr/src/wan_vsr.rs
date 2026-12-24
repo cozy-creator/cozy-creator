@@ -24,7 +24,7 @@ const WAN_VMM_LARGE_ALLOC_THRESHOLD: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WanKvRingStorageMode {
     /// Retain all `context` ring slots as device [`Tensor<'r>`]s and execute all `num_layers`
-    /// blocks in one reusable graph (`req.reusable().compute_many`).
+    /// blocks in one fused graph (`req.compute_many`).
     GpuResident,
     /// Store prior ring KV slots in host RAM ([`HostTensor`]) and execute `WanVSR` block-by-block,
     /// importing only one block's prior `(K, V)` slots at a time (`0 B` persistent GPU ring KV).
@@ -253,7 +253,11 @@ pub async fn wan_precompute_static_prompt<'r>(
     let text_dim = cfg.text_dim;
     let eps = cfg.eps;
 
+    // `wan_precompute_static_prompt` depends only on the checkpoint's static `prompt_embeds`,
+    // `scale_shift_table`s, and constant `t = 1000.0`, so `.reusable()` caches all 30 blocks'
+    // prompt cross-attention `(K, V)` and AdaLN tables across warm requests.
     let outs = req
+        .reusable()
         .compute_many(&steps_t, move |ops, steps_v| {
             let wan = ops.slot(WAN_COMPONENT_NAME)?;
             let ce = wan.sub("condition_embedder");
@@ -654,7 +658,19 @@ pub async fn wan_keyframe_forward<'r>(
     let write_slot = f % ring.context();
     let origin = f.saturating_sub(cfg.temporal_rope_training_frames.saturating_sub(1));
     let q_rel = f - origin;
-    let k_frames: Vec<usize> = slots.iter().map(|&s| s - origin).collect();
+    let k_frames: Vec<usize> = slots
+        .iter()
+        .map(|&s| {
+            s.checked_sub(origin).ok_or_else(|| AuthorError::InvalidOp {
+                op: "wan_keyframe_forward".into(),
+                detail: format!(
+                    "ring slot frame {s} precedes temporal RoPE origin {origin} (context {} > training_frames {})",
+                    ring.context(),
+                    cfg.temporal_rope_training_frames
+                ),
+            })
+        })
+        .collect::<AuthorResult<Vec<_>>>()?;
 
     let (q_cos, q_sin) = ring
         .get_or_import_rope(req, cfg.rope_spans, ph, pw, &[q_rel])
@@ -696,7 +712,6 @@ pub async fn wan_keyframe_forward<'r>(
                 flat_prior,
             );
             let outs = req
-                .reusable()
                 .compute_many(&inputs, move |ops, vals| {
                     let (up_v, n_v, out_mod_v, (qc, qs), (kc, ks), cross_vs, prior_vs) = vals;
                     let wan = ops.slot(WAN_COMPONENT_NAME)?;
@@ -767,7 +782,6 @@ pub async fn wan_keyframe_forward<'r>(
             let cfg_c = cfg.clone();
             let embed_in = (upsampled.clone(), noise.clone());
             let mut x = req
-                .reusable()
                 .compute(&embed_in, move |ops, (up_v, n_v)| {
                     let wan = ops.slot(WAN_COMPONENT_NAME)?;
                     wan_input_embed_ops(&wan, up_v, n_v, &cfg_c, batch, lh, lw, ph, pw)
@@ -804,7 +818,6 @@ pub async fn wan_keyframe_forward<'r>(
                     prior_dev,
                 );
                 let mut blk_outs = req
-                    .reusable()
                     .compute_many(&blk_in, move |ops, vals| {
                         let (xv, mod6_v, (ck, cv), (qc, qs), (kc, ks), p_vs) = vals;
                         let wan = ops.slot(WAN_COMPONENT_NAME)?;
@@ -854,7 +867,6 @@ pub async fn wan_keyframe_forward<'r>(
             let cfg_out = cfg.clone();
             let head_in = (x, static_state.out_mod2.clone(), noise.clone());
             let latent = req
-                .reusable()
                 .compute(&head_in, move |ops, (xv, out_mod_v, n_v)| {
                     let wan = ops.slot(WAN_COMPONENT_NAME)?;
                     wan_output_head_ops(&wan, xv, out_mod_v, n_v, &cfg_out, batch, lh, lw, ph, pw)
