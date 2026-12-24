@@ -82,6 +82,8 @@ pub(crate) struct Job {
     pub needs: Vec<usize>,
     unmet: usize,
     readers: Vec<usize>,
+    /// Canceled as it went: it never waits for another turn.
+    canceled: bool,
 }
 
 /// One new version a render asked by name.
@@ -190,6 +192,7 @@ impl Graph {
             needs: vec![],
             unmet: 0,
             readers: vec![],
+            canceled: false,
         });
         self.ready.remove(&(0, id));
         id
@@ -231,6 +234,7 @@ impl Graph {
                     needs: take.reads.iter().filter_map(|key| self.id(key)).collect(),
                     unmet: 0,
                     readers: vec![],
+                    canceled: false,
                 }));
             }
         }
@@ -274,10 +278,16 @@ impl Graph {
         }
     }
 
-    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is.
-    pub(crate) fn put_back(&mut self, id: usize) {
+    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. False: canceled meanwhile, it's
+    /// over.
+    pub(crate) fn put_back(&mut self, id: usize) -> bool {
+        if self.jobs[id].canceled || matches!(self.jobs[id].state, State::Ended(_)) {
+            self.end(id, End::Dropped);
+            return false;
+        }
         self.jobs[id].state = State::Waiting;
         self.ready.insert((self.jobs[id].rank, id));
+        true
     }
 
     /// What the jobs not ended of the renders `asks` names are, now their text is read knowing more.
@@ -343,6 +353,7 @@ impl Graph {
         let named: Vec<usize> = (0..self.jobs.len()).filter(|&id| !matches!(self.jobs[id].state, State::Ended(_)) && wanted(&self.jobs[id].asset, &self.jobs[id].key)).collect();
         let (going, dropped): (Vec<usize>, Vec<usize>) = named.into_iter().partition(|&id| self.jobs[id].state == State::Going);
         dropped.iter().for_each(|&id| self.end(id, End::Dropped));
+        going.iter().for_each(|&id| self.jobs[id].canceled = true);
         (dropped, going)
     }
 

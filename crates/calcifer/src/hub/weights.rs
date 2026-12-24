@@ -1,6 +1,6 @@
 //! Models on machines: downloads and uploads are warm runs on the machine `on` names, which
 //! fetches, makes and publishes the bytes itself, so no weight passes through this computer; a
-//! local file goes to the machine as the run's input. A Hub checkpoint uploads nothing: the Hub
+//! local file goes to the machine as the run's input. A Hub checkpoint uploads no weight: the Hub
 //! records it as a checkpoint of another model (`checkpoints`).
 use std::{
     io::Read as _,
@@ -17,10 +17,12 @@ use api::{
     machine::{self as v1, InputFile, ModelChoice},
     model_ref::{self as refs, ModelRef, ModelId},
 };
+use tensorfs::format::ObjectRef;
 
 use super::{
     after::{After, display},
     jobs::{Planned, Work},
+    quantize::distribution,
     refusal, signed_in,
 };
 use crate::api::{Api, Refusal};
@@ -433,7 +435,8 @@ impl Mirror {
     }
 }
 
-/// A checkpoint of another model on the same Hub, to record as a checkpoint of the destination: no machine pulls it and no byte uploads.
+/// A checkpoint of another model on the same Hub, to record as a checkpoint of the destination: no machine pulls it and no weight
+/// uploads. One whose header says where it was made is recorded without that, as a new checkpoint over the same weights.
 /// Read and checked against its lane first (`read`), so a refused record parks and credits nothing.
 pub(super) struct Record {
     ask: ModelUpload,
@@ -470,11 +473,18 @@ impl Record {
         let Self { ask, from, checkpoint, length, said, mirror } = self;
         let to = ModelId::hub(&ask.destination).map_err(Refusal)?;
         let mut warnings: Vec<String> = said.into_iter().collect();
+        let client = signed_in(api, hub)?;
+        let held = ObjectRef { sha256: checkpoint.trim_start_matches("sha256:").to_owned(), length: length.max(0) as u64 };
+        let recorded = (distribution(&client, hub).await?.without_paths(&held).await).map_err(|why| {
+            Refusal(Error::unavailable("model_checkpoint_unreadable", format!("Couldn't read or copy the header of {from}@{checkpoint} ({}).", why.detail)))
+        })?;
+        if recorded != held {
+            warnings.push(format!("{from}@{checkpoint} says where on a computer it was made: it's recorded without that, as another checkpoint"));
+        }
         if let Some(mirror) = mirror {
             warnings.extend(mirror.record(api, hub).await?);
         }
-        let client = signed_in(api, hub)?;
-        let made = (client.create_model_checkpoint(&to.org, &to.name, &checkpoint, length).await).map_err(|e| refusal(hub, e))?;
+        let made = (client.create_model_checkpoint(&to.org, &to.name, &recorded.id(), recorded.length as i64).await).map_err(|e| refusal(hub, e))?;
         let display = display(&api.machines, hub, to.to_string(), ask.triggers, vec![], ask.strength).await;
         Ok(RecordedCheckpoint {
             next: vec![format!("cozy model publish {to} <version> {}", made.id)],
