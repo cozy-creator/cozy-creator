@@ -3148,16 +3148,19 @@ export class CanvasStore {
     else this.cancelTake(name, { id: turn.id, run: turn.run })
   }
 
-  /** Lets chat `name` look at the project and change it, or no longer (cl-1486). */
-  letWork(name: string, on: boolean) {
+  /** Lists these functions of Cozy's in chat `name`, beside those its app wrote out (cl-1486). */
+  giveFunctions(name: string, names: string[]) {
     const rec = this.get(name)
     if (!rec) return
     const key = rec.localName
-    const edit = this.step(on ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
+    const was = (valueIn(rec, "tools") ?? {}) as { functions?: unknown[] }
+    const functions = [...names, ...(was.functions ?? []).filter((one) => typeof one !== "string")]
+    const tools = functions.length ? { ...was, functions } : null
+    const edit = this.step(names.length ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
     this.over(
       key,
-      { works_on_project: on },
-      (served, write) => this.client.patchAsset(this.projectId!, served, { fields: { works_on_project: on || null } }, write),
+      { fields: { ...rec.asset?.fields, tools: tools as JsonValue } },
+      (served, write) => this.client.patchAsset(this.projectId!, served, { fields: { tools: tools as JsonValue } }, write),
       "change that",
       edit,
     )
@@ -3169,7 +3172,7 @@ export class CanvasStore {
     try {
       return await this.client.chatWork(this.projectId, this.servedName(name), said)
     } catch (error) {
-      this.note(said.say === "render" ? "Couldn't render" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+      this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
     }
   }
 

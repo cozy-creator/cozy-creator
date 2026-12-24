@@ -52,7 +52,6 @@ const DISALLOWED_PIN_PARAM_KEYS = new Set([
   "approved",
   "selected_version",
   "starred",
-  "works_on_project",
 ])
 
 export function stripRelease(raw: string): string {

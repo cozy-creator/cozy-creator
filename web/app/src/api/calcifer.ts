@@ -216,10 +216,6 @@ pinned?: boolean,
  */
 starred?: boolean,
 /**
- * A chat box a person lets look at the project and edit it (cl-1486): `works_on_project: true` in its fields. Never part of its key.
- */
-works_on_project?: boolean,
-/**
  * The answers of it whose calls Calcifer is doing there now.
  */
 work?: Array<WorkNow>,
@@ -555,7 +551,7 @@ memo_basis?: string, };
  */
 export type Called = { id: string, name: string, arguments: string,
 /**
- * One of Cozy's own, which a box that `works_on_project` can call (cl-1486).
+ * One of Cozy's functions, which the box lists by name (cl-1486).
  */
 own?: boolean,
 /**
@@ -980,6 +976,20 @@ export type FoundPackage = { package: string, latest_release: string | null, cre
  * Authoritative update time when the Hub provides it.
  */
 updated_at?: string | null, };
+
+/**
+ * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
+ * name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+ */
+export type Function = { name: string, description: string,
+/**
+ * The JSON schema of its arguments.
+ */
+parameters: JsonValue,
+/**
+ * Called by a chat, it waits for its person's yes. A client's call is its own to make.
+ */
+asks: boolean, };
 
 /**
  * A GEMM kernel; one that served below its lane says what it served, what it wanted and why.
@@ -4292,7 +4302,24 @@ export type Warning = { code: string, message: string, };
 export type When = { field: string, values?: Array<JsonValue>, };
 
 /**
- * A chat working on its project (cl-1486): the answer whose calls Calcifer is doing.
+ * What a call of a chat's would do once its person agrees (`Function::asks`).
+ */
+export type WorkAsks = {
+/**
+ * The call that asks (`Called::id`).
+ */
+call: string,
+/**
+ * After `It wants to`: `render shot_1 (2 takes) and shot_2`.
+ */
+what: string,
+/**
+ * Of a render, as Render of those boxes would make it: each box it makes new takes of, and how many.
+ */
+takes?: { [key in string]: number }, };
+
+/**
+ * A chat whose answer called functions (cl-1486): the answer whose calls Calcifer is doing.
  */
 export type WorkNow = {
 /**
@@ -4300,32 +4327,19 @@ export type WorkNow = {
  */
 answer: string,
 /**
- * The render one of them asks a person for. Nothing goes on until they say (`WorkSay`).
+ * What one of them asks a person first. Nothing goes on until they say (`WorkSay`).
  */
-asks?: WorkRender | null,
+asks?: WorkAsks | null,
 /**
  * It waits for a render they agreed to.
  */
 renders?: boolean, };
 
 /**
- * A render a chat asks a person for, as Render of those boxes would make it.
+ * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing
+ * then (`Asset::work`).
  */
-export type WorkRender = {
-/**
- * The call that asks (`Called::id`).
- */
-call: string,
-/**
- * Each box it makes new takes of, and how many.
- */
-takes: { [key in string]: number }, };
-
-/**
- * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as it works on the project, answered with what it's
- * doing then (`Asset::work`).
- */
-export type WorkSay = { "say": "render", asked: WorkRender, on: Array<On>, agreed?: Agreed | null, } | { "say": "refuse", call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
+export type WorkSay = { "say": "agree", asked: WorkAsks, on: Array<On>, agreed?: Agreed | null, } | { "say": "refuse", call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

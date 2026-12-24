@@ -56,6 +56,10 @@ export const answered = (turn: Turn): boolean => turn.number !== undefined && !t
 /** Whether the chat went on to `turn` by itself, from what its last answer's calls did (cl-1486): no one asked it. */
 export const wentOn = (turn: Turn): boolean => turn.after !== undefined && !turn.asked?.text.trim() && !turn.asked?.files?.length && !turn.asked?.returned?.length
 
+/** The functions of Cozy's a chat's `tools` lists, by name; the others in it are its app's, written out. */
+export const ownFunctions = (tools: unknown): string[] =>
+  ((tools as { functions?: unknown[] } | null | undefined)?.functions ?? []).filter((one): one is string => typeof one === "string")
+
 /** The question field of a tool that holds a conversation. */
 export const chatField = (tool: Tool | undefined): ToolField | undefined =>
   tool?.fields.some((field) => field.field === "messages" && field.type === "group" && field.list)

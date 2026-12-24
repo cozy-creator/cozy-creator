@@ -10,7 +10,7 @@ import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
 import { answered, beside, branch, type ChatUi, endOf, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
-import { AsksToRender, canWork, Did, LetsWork } from "./ChatWork"
+import { Asks, canWork, Did, LetsWork } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords } from "./Media"
 import { MentionText } from "./MentionText"
@@ -322,7 +322,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 {thought && <Thoughts text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
                 {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
-                {working?.asks && <AsksToRender key={working.asks.call} name={name} asks={working.asks} />}
+                {working?.asks && <Asks key={working.asks.call} name={name} asks={working.asks} />}
                 {theirs.length > 0 && <Calls calls={theirs} onReturn={turn === last && answered(turn) && !work ? (returned) => {
                   doing.current++
                   atEnd.current = true

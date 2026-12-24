@@ -87,6 +87,7 @@ import type {
   VaultEvent,
   WorkNow,
   WorkSay,
+  Function as CozyFunction,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -683,6 +684,11 @@ export class Client {
   /** What a render of `names` on `new[:sku]` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
   renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
+  }
+
+  /** Cozy's functions, as a model is told of them (cl-1486). */
+  functions(id: string): Promise<CozyFunction[]> {
+    return this.json(`${project(id)}/functions`)
   }
 
   /** What a person says to chat `name` as it works on the project, answered with what it's doing then (cl-1486). */
