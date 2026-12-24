@@ -3389,10 +3389,6 @@ agreed?: Agreed | null,
  */
 stays?: boolean,
 /**
- * Prompt enhancer choice (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
- */
-rewriter?: string | null,
-/**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean,
