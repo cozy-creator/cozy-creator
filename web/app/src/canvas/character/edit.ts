@@ -5,6 +5,7 @@ import type { CanvasStore, NodeRecord } from "../CanvasStore"
 import { valueIn } from "../shown"
 import { characterOf, type Character, type CharacterTake, type Look } from "./model"
 import { prepareCharacter } from "./prepare"
+import { rawPin } from "./references"
 
 type Change = (character: Character) => Character
 
@@ -31,7 +32,24 @@ export function editLook(id: string, change: (look: Look) => Look): Change {
 }
 
 export function addRaw(store: CanvasStore, id: NodeRecord["id"], ref: string) {
-  void update(store, id, (c) => c.raws.includes(ref) ? c : { ...c, raws: [...c.raws, ref] })
+  const name = store.getById(id)?.localName
+  if (!name) return
+  const pin = rawPin(store, name, ref)
+  if (!pin) return void say("Reference unavailable. Choose a saved take.")
+  void update(store, id, (c) => {
+    if (c.raws.includes(ref)) return c
+    const pins = c.raws.map((r, i) => c.rawPins?.[i] ?? rawPin(store, name, r) ?? null)
+    return { ...c, raws: [...c.raws, ref], rawPins: [...pins, pin] }
+  })
+}
+
+export function removeRaw(store: CanvasStore, id: NodeRecord["id"], ref: string) {
+  void update(store, id, (c) => {
+    const index = c.raws.indexOf(ref)
+    if (index < 0) return c
+    const raws = c.raws.filter((_, i) => i !== index)
+    return c.rawPins ? { ...c, raws, rawPins: c.rawPins.filter((_, i) => i !== index) } : { ...c, raws }
+  })
 }
 
 export function importRaws(store: CanvasStore, view: NodeRecord, files: File[]) {
@@ -63,6 +81,23 @@ export function pending(store: CanvasStore) {
 
 export const jobKey = (view: NodeRecord, look: Look) => JSON.stringify([view.id, look.id])
 
+// Compare the inputs that actually generate this Look. A source can change
+// under the same name and take number. A named Look instead uses a saved take.
+function sourceKey(store: CanvasStore, view: NodeRecord, c: Character, look: Look) {
+  if (look.id !== "default") {
+    const parent = c.looks.find((item) => item.id === look.sourceLookId)
+    const from = parent?.takes.find((take) => take.id === (look.fromTakeId ?? parent.approved))
+    if (!from) throw new Error("Approve a source Look first.")
+    return JSON.stringify([look.prompt, parent?.id, from.id, from.face, from.body, from.sources, from.evidence])
+  }
+  const pins = c.raws.map((raw, i) => {
+    const pin = rawPin(store, view.localName, raw, c.rawPins?.[i])
+    if (!pin) throw new Error("Reference missing or replaced. Remove and re-add " + raw)
+    return pin
+  })
+  return JSON.stringify([look.prompt, pins])
+}
+
 export async function generate(store: CanvasStore, view: NodeRecord, character: Character, look: Look, connection: Connection) {
   const jobs = pending(store)
   const key = jobKey(view, look)
@@ -72,16 +107,22 @@ export async function generate(store: CanvasStore, view: NodeRecord, character: 
   const status = (message: string) => jobs.set(new Map(jobs.get()).set(key, { status: message, abort }))
   status("Preparing…")
   try {
+    const expected = sourceKey(store, view, character, look)
+    const check = () => {
+      const live = store.getById(view.id)
+      const current = characterOf(valueIn(live, "character"))
+      const target = current?.looks.find((item) => item.id === look.id)
+      if (!live || !current || !target || expected !== sourceKey(store, live, current, target)) {
+        throw new Error("Character sources or instructions changed. Try again.")
+      }
+      return { live, current, target }
+    }
     if (!(await store.save(view.localName))) return
     cancel.throwIfAborted()
-    const result = await prepareCharacter(store, view.localName, character, look, status, cancel, connection)
+    const { live, current, target } = check()
+    const result = await prepareCharacter(store, live.localName, current, target, status, cancel, connection)
     cancel.throwIfAborted()
-    const current = characterOf(valueIn(store.getById(view.id), "character"))
-    const target = current?.looks.find((item) => item.id === look.id)
-    if (!current || !target || target.prompt !== look.prompt || JSON.stringify(current.raws) !== JSON.stringify(character.raws)) {
-      say("Character sources or instructions changed. The previous result was left out.")
-      return
-    }
+    check()
     if (await appendTake(store, view, look.id, result)) return result.id
   } catch (error) {
     if (!cancel.aborted) say(`Could not prepare ${look.name}`, error)
