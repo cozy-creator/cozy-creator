@@ -85,6 +85,8 @@ import type {
   VaultStatus,
   VaultChanged,
   VaultEvent,
+  WorkNow,
+  WorkSay,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -679,8 +681,13 @@ export class Client {
   }
 
   /** What a render of `names` on `new[:sku]` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
-  renderQuote(id: string, names: string[], on: string, chat: Pick<Runs, "pickup" | "question" | "returned"> = {}): Promise<RunQuote | null> {
-    return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...chat })
+  renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
+    return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
+  }
+
+  /** What a person says to chat `name` as it works on the project, answered with what it's doing then (cl-1486). */
+  chatWork(id: string, name: string, said: WorkSay): Promise<WorkNow[]> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/work`, said)
   }
 
   /** The machines the project's runs and renders go to, each to whichever finishes first; none: any. */

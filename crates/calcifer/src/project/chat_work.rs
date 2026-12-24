@@ -11,8 +11,8 @@ use std::{
 
 use api::{
     calcifer::{
-        On, Run,
-        project::{Agreed, Called, Job, JobState, Pickup, Runs, WorkNow, WorkRender, WorkSay},
+        Agreed, On, Run,
+        project::{Called, Job, JobState, Pickup, Runs, WorkNow, WorkRender, WorkSay},
     },
     error::{Error, Kind},
 };
@@ -267,7 +267,7 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
 /// Does `call`, and says so on its answer, in one transaction.
 async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, call: &Called) -> Result<bool, Error> {
     let name = &now.work.name;
-    let (seen, refused) = project.folder.reading_bare_lock(|lock| {
+    let (seen, refused) = project.folder.reading_lock(|lock| {
         lock.asset(name).and_then(|held| Some(chat_tools::known(held, held.by_id(answer)?))).unwrap_or_default()
     })?;
     let at = At { api, project, chat: name, seen, refused };
@@ -298,10 +298,10 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     Ok(true)
 }
 
-/// Whether answer `answer` still owes call `call`, in the write it's asked in.
+/// Whether answer `answer` still owes call `call`, as the write it's asked in finds it.
 fn owed(project: &Project, answer: &str, call: &str) -> Result<bool, Error> {
+    let Some(work) = project.folder.walk_now()?.walk.works.remove(answer) else { return Ok(false) };
     project.folder.reading_lock(|lock| {
-        let Some(work) = lock.walk.works.get(answer) else { return false };
         let turn = lock.asset(&work.name).and_then(|held| held.by_id(answer)?.turn.as_ref());
         turn.is_some_and(|turn| !turn.did.contains_key(call))
     })
@@ -310,7 +310,8 @@ fn owed(project: &Project, answer: &str, call: &str) -> Result<bool, Error> {
 /// `doing` done, for call `call`: false when it's not owed any more, and nothing was.
 fn write(api: &Arc<Api>, project: &Arc<Project>, answer: &str, call: &str, doing: &Doing, did: &dyn Fn(Did) -> Did) -> Result<bool, Error> {
     project.folder.act(|| {
-        if !owed(project, answer, call)? {
+        let Some(work) = project.folder.walk_now()?.walk.works.remove(answer) else { return Ok(false) };
+        if !owed(project, answer, call)? || !lets(&project.folder, &work.name)? {
             return Ok(false);
         }
         let mut done = doing.did.clone();
@@ -420,12 +421,11 @@ async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, aga
     asked.hub.clone_from(&target.hub);
     asked.pickup = Some(Pickup { take: format!("<{name}.{}>", now.number), out_frame: 0 });
     let with = |_: &Ask| {
-        let free = project.folder.reading_lock(|lock| {
-            let going = lock.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.chat.as_ref().is_some_and(|next| next.after.as_deref() == Some(answer)))
-                || lock.pending.values().any(|pending| pending.version.turn.as_ref().is_some_and(|turn| turn.after.as_deref() == Some(answer)));
-            !going && lock.walk.works.contains_key(answer) != again
-        })?;
-        if free { Ok(()) } else { Err(gone()) }
+        let walk = project.folder.walk_now()?;
+        let going = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.chat.as_ref().is_some_and(|next| next.after.as_deref() == Some(answer)))
+            || walk.pending.values().any(|pending| pending.version.turn.as_ref().is_some_and(|turn| turn.after.as_deref() == Some(answer)));
+        // Its row goes with the answer it goes on from: one a person lets go on has none by then.
+        if going || walk.walk.works.contains_key(answer) == again { Err(gone()) } else { Ok(()) }
     };
     let how = Terms { goes_on: Some(again), with: Some(&with), ..Terms::default() };
     let plan = planned(api, &project.id, asked, &how).await.map_err(|Refusal(why)| why)?;
@@ -441,7 +441,7 @@ pub(super) fn runs(names: Vec<String>, n: u32, on: Vec<On>) -> Runs {
 fn ended(project: &Project, answer: &str, why: &str, said: &str) -> Result<bool, Error> {
     let folder = &project.folder;
     folder.act(|| {
-        let Some(name) = folder.reading_lock(|lock| lock.walk.works.get(answer).map(|work| work.name.clone()))? else { return Ok(()) };
+        let Some(name) = folder.walk_now()?.walk.works.remove(answer).map(|work| work.name) else { return Ok(()) };
         halted(folder, answer, why)?;
         folder.update_lock(|lock| {
             if let Some(turn) = turn_of(lock, &name, answer) {
@@ -536,7 +536,7 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, asked: &WorkR
             Ok(would) => would,
             Err(error) if passes(&error) || vault::admit_work(project).await.is_err() => return Err(error),
             // It can't be rendered any more, as a box of it that was deleted can't: its model hears why.
-            Err(error) => return keep(project, &answer, &asked.call, Did::failed(error.message, "Couldn't render")).map(drop),
+            Err(error) => return keep(project, &answer, &asked.call, Did::failed(&*error.message, "Couldn't render")).map(drop),
         };
         let shown = takes == render.takes && takes == asked.takes;
         let Some((on, agreed)) = on.take().filter(|_| shown) else {

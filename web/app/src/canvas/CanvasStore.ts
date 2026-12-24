@@ -31,6 +31,8 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  WorkNow,
+  WorkSay,
 } from "../api/calcifer"
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
@@ -3144,6 +3146,41 @@ export class CanvasStore {
     }
     if (turn.waits) this.patchUi(name, { waiting: undefined, newOpen: undefined })
     else this.cancelTake(name, { id: turn.id, run: turn.run })
+  }
+
+  /** Lets chat `name` look at the project and change it, or no longer (cl-1486). */
+  letWork(name: string, on: boolean) {
+    const rec = this.get(name)
+    if (!rec) return
+    const key = rec.localName
+    const edit = this.step(on ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
+    this.over(
+      key,
+      { works_on_project: on },
+      (served, write) => this.client.patchAsset(this.projectId!, served, { fields: { works_on_project: on || null } }, write),
+      "change that",
+      edit,
+    )
+  }
+
+  /** Says `said` to chat `name` as it works on the project: what it's doing then, or nothing when it was refused, which is said. */
+  async sayToChat(name: string, said: WorkSay): Promise<WorkNow[] | undefined> {
+    if (!this.projectId) return
+    try {
+      return await this.client.chatWork(this.projectId, this.servedName(name), said)
+    } catch (error) {
+      this.note(said.say === "render" ? "Couldn't render" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+    }
+  }
+
+  /** Stops chat `name` working on the project from its answer `turn`, and whatever it has asked its model since. */
+  async stopWork(turn: string) {
+    if (!this.projectId) return
+    try {
+      await this.client.cancelTakes(this.projectId, [turn])
+    } catch (error) {
+      this.note("Couldn't stop it", error)
+    }
   }
 
   /** Keeps why the question `take` asked wasn't sent, with it. */

@@ -502,11 +502,11 @@ builtin?: boolean,
 wasm?: boolean, };
 
 /**
- * Who made a change to a project: the page (`client` names its tab), the CLI, or another client of the API.
+ * Who made a change to a project: the page (`client` names its tab), the CLI, a chat box of the project (`client` is its name), or another client of the API.
  */
 export type By = {
 /**
- * `page`, `cli` or `api`.
+ * `page`, `cli`, `chat` or `api`.
  */
 via: string, client?: string | null, };
 

@@ -702,7 +702,7 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         return Ok(Doing { did: Did::failed(said, "Not asked again: you said no"), then: Then::Done });
     }
     let (takes, said) = would(at.api, at.project, &boxes, n).await?;
-    Ok(Doing { did: Did::default(), then: Then::Ask(Render { call: String::new(), names: boxes, n, takes, said, jobs: vec![] }) })
+    Ok(Doing { did: Did::default(), then: Then::Ask(Render { names: boxes, n, takes, said, ..Render::default() }) })
 }
 
 /// The takes a render of `names` would make now, `n` new ones each, box by box, and what its model should know of it: planned as Render

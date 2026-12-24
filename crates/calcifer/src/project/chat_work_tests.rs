@@ -1,10 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use api::{calcifer::project::{By, History, WorkNow}, error::Error};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Project, RunStatus, Walk, chat::{Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_tools, chat_work,
+    Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_tools, chat_work,
     folder::Version, made_new, migrate_tests::build_test_api,
 };
 use crate::api::Api;
@@ -76,7 +76,10 @@ impl Chat {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(60), waits).await.unwrap_or_else(|_| panic!("{:?}", self.project.folder.walk_now().unwrap().walk.works));
+        tokio::time::timeout(Duration::from_secs(30), waits).await.unwrap_or_else(|_| {
+            let did: Vec<_> = (1..=self.n).map(|n| self.turn(&id_of(n))).map(|turn| (turn.did, turn.ended)).collect();
+            panic!("{:?}\n{did:#?}", self.project.folder.walk_now().unwrap().walk.works)
+        });
     }
 
     fn turn(&self, answer: &str) -> Turn {
@@ -312,7 +315,7 @@ fn what_a_read_left_out_is_read_before_its_written() {
         assert_eq!((&read["left_out"]["prompt"], read["fields"].get("prompt")), (&json!("12 KB"), None));
         assert!(did[1].output.contains("Read this field first"), "{}", did[1].output);
         assert!(did.iter().all(|did| did.output.len() <= 24 * 1024));
-        assert_eq!((chat.field("shot_1", "prompt"), chat.field("shot_2", "prompt")), (json!("Short"), json!(longer)));
+        assert_eq!((chat.field("shot_1", "prompt"), chat.field("shot_2", "prompt")), (json!("Short"), json!(longer.trim_end())));
         chat.api.down().await.unwrap();
     });
 }
@@ -355,6 +358,49 @@ fn a_render_is_a_persons_to_agree_to() {
         chat.till(|chat| chat.went_on(&answer)).await;
         let did = chat.turn(&answer).did["call_0"].clone();
         assert!(did.failed && did.output.contains("shot_2"), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Its model reads what each call did, in the calls' order: a picture as a file, and a render by the takes it made.
+#[test]
+fn its_model_reads_what_each_call_did() {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    deep(async {
+        let mut chat = Chat::new().await;
+        let bytes = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==").unwrap();
+        let path = chat.root.path().join("sky.png");
+        std::fs::write(&path, &bytes).unwrap();
+        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let kept = chat.project.folder.take_held(&path, &sha256).unwrap();
+        super::element(&chat.project, &chat.project.id, "sky", None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let did = chat.does("What's in shot_1?", &[("look_at", json!({"name": "shot_1"})), ("look_at", json!({"name": "sky", "take": 7}))]).await;
+        assert!(did.iter().all(|did| did.failed && did.file.is_none()), "{did:?}");
+        let id = chat.answers("And in sky?", &[("look_at", json!({"name": "sky"})), ("render", json!({"names": ["shot_2"], "takes": 2})), ("list_boxes", json!({"find": "sky"}))]);
+        chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
+
+        // They said yes, and one take of the two is made as Calcifer stops.
+        Walk::new(&chat.api, &chat.project).record(None, "shot_2", "image", Version { id: id_of(8), number: 1, ..Default::default() }, "take", false, |_, _| {}).unwrap();
+        chat.project.folder.update_walk(|walk| {
+            let render = walk.walk.works.get_mut(&id).unwrap().render.as_mut().unwrap();
+            render.ask = "ended".into();
+            render.jobs = vec![(id_of(8), "shot_2".into()), (id_of(9), "shot_2".into())];
+        }).unwrap();
+        chat_work::go_on(&chat.api, &chat.project);
+        chat.till(|chat| chat.went_on(&id)).await;
+        let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": ""}))]);
+        chat::turn(&chat.project.folder, &chat.project.folder.lock().unwrap(), "chat", "prompt", &mut payload, Some(&id), &[]).unwrap();
+        let said = payload["messages"].as_array().unwrap();
+        let roles: Vec<_> = said.iter().map(|said| said["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "assistant", "tool", "tool", "tool"]);
+        let (looked, rendered, listed) = (&said[6], &said[7], &said[8]);
+        assert_eq!((&looked["call"], &looked["text"]["references"][0]["key"], &looked["text"]["references"][0]["file"]), (&json!("call_0"), &json!("sky"), &json!(sha256)), "{looked}");
+        assert!(looked["text"]["text"].as_str().unwrap().contains("<sky>"));
+        assert!(rendered["text"].as_str().unwrap().contains("shot_2 take 1 is done.") && rendered["text"].as_str().unwrap().contains("shot_2 didn't render"), "{rendered}");
+        assert!(listed["text"].as_str().unwrap().contains("\"sky\""), "{listed}");
+        // Nothing it reads says where a file is.
+        assert!(!json!(said).to_string().contains(&chat.root.path().display().to_string()));
         chat.api.down().await.unwrap();
     });
 }
@@ -416,8 +462,8 @@ fn only_a_box_that_lets_it_and_the_apps_functions_beside() {
         chat.answers("Render it", &[("weather", json!({"city": "Oslo"})), ("render", json!({"names": ["shot_2"]})), ("write_box", json!({"name": "after", "text": "Never"}))]);
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
         chat.edits("chat", json!({"fields": {"works_on_project": false}})).await;
-        assert_eq!(chat.says(json!({"say": "refuse", "call": "call_1"})).await.0, 200);
         chat.till(|chat| chat.work().is_empty()).await;
+        assert_eq!(chat.says(json!({"say": "refuse", "call": "call_1"})).await.0, 409);
         let turn = chat.turn(&id_of(1));
         assert!(turn.did["call_2"].output.contains("no longer lets you") && !turn.did.contains_key("call_0"), "{turn:?}");
         assert!(!turn.ended.is_empty() && !chat.went_on(&id_of(1)));
