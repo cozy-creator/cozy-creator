@@ -1686,6 +1686,8 @@ impl AuthorSession {
             _ => false,
         };
         if should_retry_higher {
+            // The backend refuses a plan by the memory it last knew other programs to hold.
+            self.backend.engine().reread_memory();
             (0, cur_free)
         } else {
             (floor.tier, cur_free)
