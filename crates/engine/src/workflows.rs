@@ -1393,6 +1393,8 @@ pub(crate) struct WorkflowManager {
 struct WorkflowStore {
     order: VecDeque<String>,
     records: HashMap<String, Arc<Mutex<WorkflowRecord>>>,
+    /// The machine stops ([`WorkflowManager::close`]).
+    closed: bool,
 }
 
 impl WorkflowStore {
@@ -1683,6 +1685,9 @@ impl WorkflowManager {
 
         let evicted = {
             let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if store.closed {
+                return Err(Error::new(Kind::Unavailable, "machine_stopping", "This machine is stopping. Start the workflow again once it's back."));
+            }
             if store.records.contains_key(&id) {
                 return Err(Error::conflict(
                     "workflow_id_conflict",
@@ -1965,7 +1970,25 @@ impl WorkflowManager {
 
     /// Cancel workflow `id` and propagate cancellation to every active child run.
     pub(crate) fn cancel(&self, actor: VerifiedActor, id: &str) -> Result<WorkflowState, Error> {
-        let rec = self.lookup(actor, id)?;
+        let record = self.lookup(actor, id)?;
+        Ok(Self::cancel_record(&record))
+    }
+
+    /// Cancels what runs, forgets every workflow and refuses another: the machine stops. A record's dispatcher holds the
+    /// machine's [`Runs`], which holds this, so neither would ever be freed, nor the store they have open.
+    pub(crate) fn close(&self) {
+        let records = {
+            let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            store.closed = true;
+            store.order.clear();
+            std::mem::take(&mut store.records)
+        };
+        for record in records.values() {
+            Self::cancel_record(record);
+        }
+    }
+
+    fn cancel_record(rec: &Mutex<WorkflowRecord>) -> WorkflowState {
         let (state, active_children, dispatcher, cancel) = {
             let mut guard = rec.lock().unwrap_or_else(|e| e.into_inner());
             let cancel = guard.cancel.clone();
@@ -1985,7 +2008,7 @@ impl WorkflowManager {
         for child_id in active_children {
             dispatcher.cancel_child_run(&child_id);
         }
-        Ok(state)
+        state
     }
 
     /// Open emitted output `name` of workflow `id` visible to `actor`, returning its streamable snapshot.

@@ -1017,6 +1017,7 @@ impl InProcessHost {
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         if let Some(live) = self.live() {
+            live.runs.workflows.close();
             live.runs.service.engine.notify_activity();
         }
         crate::activity::status_changed();
@@ -2487,6 +2488,7 @@ mod tests {
         service::Service,
     };
     use ::api::machine::capability::MlDsa65Keypair;
+    use base64::Engine as _;
 
     fn test_machine(dir: &Path) -> InProcessMachine {
         let root = dir.join("root");
@@ -2840,6 +2842,68 @@ mod tests {
         let rebooted = InProcessMachine::boot_local(opts(home, config)).await.unwrap();
         assert_eq!(rebooted.boot_id(), host.boot_id());
         rebooted.shutdown();
+    }
+
+    /// One workflow ended and one still runs; neither may keep the store from the next boot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_machine_that_ran_workflows_stops_and_boots_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(dir.path().join("machine-root"));
+        config.machine.store = Some(dir.path().join("tensorfs-store"));
+        config.machine.visible_devices = Some(String::new());
+        let actor_public_key = MlDsa65Keypair::from_seed(&[14_u8; 32]).unwrap().verifying_key().actor_bytes();
+        let opts = || LocalBootOptions {
+            home: home.clone(),
+            config: config.clone(),
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        };
+        let workflow = |id: &str, body: &str| {
+            let wasm = wat::parse_str(format!(
+                r#"(component
+                  (import "cozy:workflow/host@0.2.0" (instance $wf
+                    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+                    (export "error" (type $err (eq $err_t)))))
+                  (alias export $wf "error" (type $werr))
+                  (core module $m
+                    (memory (export "memory") 1)
+                    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+                    (func (export "run") (param i32 i32) (result i32) {body} (i32.const 0)))
+                  (core instance $i (instantiate $m))
+                  (alias core export $i "memory" (core memory $mem))
+                  (alias core export $i "cabi_realloc" (core func $realloc))
+                  (alias core export $i "run" (core func $run))
+                  (func (export "run") (param "params-json" string) (result (result string (error $werr)))
+                    (canon lift (core func $run) (memory $mem) (realloc $realloc))))"#
+            ))
+            .unwrap();
+            v1::WorkflowRequest { id: id.into(), wasm_base64: base64::engine::general_purpose::STANDARD.encode(wasm), ..Default::default() }
+        };
+
+        let host = InProcessMachine::boot_local(opts()).await.unwrap();
+        let machine = host.machine();
+        machine.create_workflow(workflow("wf-ended", "(unreachable)")).await.unwrap();
+        let mut events = machine.follow_workflow("wf-ended", 0).await.unwrap();
+        while let Some(event) = events.next().await {
+            event.unwrap();
+        }
+        assert!(machine.get_workflow("wf-ended").await.unwrap().status.is_terminal());
+        machine.create_workflow(workflow("wf-running", "(loop $s (br $s))")).await.unwrap();
+
+        // Its own thread: a stop that never ends fails this test instead of hanging it.
+        let (stopped, stop) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            host.shutdown();
+            let _ = stopped.send(());
+        });
+        assert!(stop.recv_timeout(Duration::from_secs(60)).is_ok(), "the stop still waits for the store");
+        InProcessMachine::boot_local(opts()).await.unwrap().shutdown();
     }
 
     #[tokio::test]
