@@ -436,7 +436,7 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
 
     // 2. A rewrite is refused as it is in a workflow on a machine.
     let refused = ctx.rewrite(RewriteRequest::new("cyberpunk cat", targets::flux_3_klein::IMAGE)).await.unwrap_err();
-    assert!(refused.to_string().contains("cl-1454"), "{refused}");
+    assert!(refused.to_string().contains("only a render of a box rewrites a prompt"), "{refused}");
 
     // 3. join_all parallel fan-out preserves input order + handles per-item failure
     let specs: Vec<CallSpec> = vec![
