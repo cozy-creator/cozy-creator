@@ -10,27 +10,8 @@
 
 pub mod entrypoints;
 pub mod model;
-pub mod pdd;
 
-pub use entrypoints::{
-    GENERATE, GENERATE_REGISTRATION, GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE,
-    IMAGE_REGISTRATION, QWEN2_MAX_REFERENCES, QWEN2_OUTPAINT_BLEND, QWEN2_OUTPAINT_STRATEGY,
-    QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, QWEN_IMAGE_2_SYS_PREFIX, Qwen2ResolvedLayout,
-    Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION, calculate_qwen2_reference_dimensions,
-    default_steps, estimate_qwen2_text_tokens, format_qwen_image_2_prompt, package,
-    qwen_image_2_encode, qwen_image_2_raw_encode, qwen_image_2_taps,
-    qwen_image_2_text_encode_request, qwen2_latent_noise_spec,
-    resolve_qwen_image_2_size,
-};
-pub use model::{forward_prefix, forward_step};
-pub use pdd::{
-    LoadedComposedAdapters, LoadedPddOverlay, QWEN2_PDD_HEADS_KEY, QWEN2_PDD_SLOT,
-    load_composed_view_adapters, load_lora_from_checkpoint, load_pdd_overlay_from_checkpoint,
-};
-pub use strassen_components::vae::qwen_image::{
-    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
-};
-pub use strassen_model::{PddPlan, read_pdd_plan};
+pub use entrypoints::package;
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;

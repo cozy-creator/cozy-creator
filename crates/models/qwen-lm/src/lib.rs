@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod aliases;
+mod common;
 pub use aliases::hf_llm_to_gguf_key;
 
 pub mod arch;

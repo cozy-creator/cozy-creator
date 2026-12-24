@@ -249,6 +249,13 @@ impl WeightSlots {
         self.slots.get(slot_name).and_then(|s| s.checkpoint.as_ref())
     }
 
+    /// Return the primary bound model checkpoint (`"model"`, `"primary"`, or `"transformer"`).
+    pub fn primary_model_checkpoint(&self) -> Option<&Arc<Checkpoint>> {
+        self.checkpoint("model")
+            .or_else(|| self.checkpoint("primary"))
+            .or_else(|| self.checkpoint("transformer"))
+    }
+
     /// Require a slot's TensorFS [`Checkpoint`], failing loudly if absent.
     pub fn require_checkpoint(&self, slot_name: &str) -> Result<&Arc<Checkpoint>> {
         self.checkpoint(slot_name).ok_or_else(|| {
@@ -605,6 +612,97 @@ pub fn align_checkpoint_tensors_on_store(
         .map_err(|e| strassen::Error::Weights(e.to_string()))?;
     }
     Ok(batch.len())
+}
+
+/// Mount a TensorFS checkpoint component into `store` under `slot`, stripping an optional
+/// `key_prefix`, applying `key_filter`, and converting only dtype-mismatched float weights
+/// (`F32`/`BF16`/`F16`) to each spec's requested target dtype (`DType::Bf16` or `DType::F32`).
+pub fn mount_typed_checkpoint_component<F>(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    key_prefix: &str,
+    key_filter: F,
+    specs: &[(String, Vec<usize>, strassen::prelude::DType)],
+) -> strassen::Result<()>
+where
+    F: Fn(&str) -> bool + Send + Sync + 'static,
+{
+    use strassen::author::{AuthorError, CheckpointMount, decode_f32_slice, encode_f32_slice};
+    use strassen::exec::WeightEncoding;
+    use strassen::prelude::DType;
+    use tensorfs::format::Dtype as CozyDtype;
+
+    let map_author = |err: AuthorError| match err {
+        AuthorError::Cancelled => strassen::Error::Cancelled,
+        AuthorError::Strassen(e) => e,
+        other => strassen::Error::Runtime(other.to_string()),
+    };
+    let comp = checkpoint.header().component(component).ok_or_else(|| {
+        strassen::Error::Weights(format!("checkpoint missing component {component:?}"))
+    })?;
+
+    let mut mount =
+        CheckpointMount::new(slot, Arc::clone(&checkpoint), component).with_key_filter(key_filter);
+    if !key_prefix.is_empty() {
+        let owned_prefix = key_prefix.to_owned();
+        mount = mount.with_key_map(move |k| k.strip_prefix(&owned_prefix).map(str::to_owned));
+    }
+    store.mount(mount).map_err(map_author)?;
+
+    let mut src_tensors: BTreeMap<&str, (&str, &CozyDtype)> = BTreeMap::new();
+    for t in &comp.tensors {
+        let bare = if key_prefix.is_empty() {
+            t.key.as_str()
+        } else {
+            t.key.strip_prefix(key_prefix).unwrap_or(t.key.as_str())
+        };
+        src_tensors.insert(bare, (t.key.as_str(), &t.dtype));
+    }
+
+    for (key, shape, dst_dt) in specs {
+        let target_enc = match dst_dt {
+            DType::Bf16 => WeightEncoding::Bf16,
+            DType::F32 => WeightEncoding::F32,
+            DType::I64 | DType::I32 | DType::I8 | DType::U8 => continue,
+            other => {
+                return Err(strassen::Error::Config(format!(
+                    "unsupported target weight dtype for {key}: {other}"
+                )));
+            }
+        };
+        let &(full_key, src_dt) = src_tensors.get(key.as_str()).ok_or_else(|| {
+            strassen::Error::Weights(format!(
+                "checkpoint component {component:?} missing required weight {key:?}"
+            ))
+        })?;
+        if matches!(
+            (src_dt, dst_dt),
+            (CozyDtype::BF16, DType::Bf16) | (CozyDtype::F32, DType::F32)
+        ) {
+            continue;
+        }
+        let raw = checkpoint.read(component, full_key).map_err(|e| {
+            strassen::Error::Weights(format!("read weight {component}:{full_key}: {e}"))
+        })?;
+        let src_strassen = match src_dt {
+            CozyDtype::F32 => DType::F32,
+            CozyDtype::BF16 => DType::Bf16,
+            CozyDtype::F16 => DType::Fp16,
+            other => {
+                return Err(strassen::Error::Config(format!(
+                    "unsupported weight dtype conversion for {full_key}: {other:?} -> {dst_dt}"
+                )));
+            }
+        };
+        let vals = decode_f32_slice(&raw, src_strassen).map_err(map_author)?;
+        let converted = encode_f32_slice(&vals, *dst_dt).map_err(map_author)?;
+        store
+            .insert_bytes(slot, key.clone(), shape.clone(), target_enc, converted)
+            .map_err(map_author)?;
+    }
+    Ok(())
 }
 
 /// Default maximum number of host-backed encoded latents retained by [`HostLatentMemo`].

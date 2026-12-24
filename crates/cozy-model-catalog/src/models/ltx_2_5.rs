@@ -1,9 +1,17 @@
 //! Built-in model specification for `_/ltx-2.5`.
 
-use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec,
+    NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec,
+    PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec,
+    RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia,
+    WeightsOutputSpec, entrypoint_spec,
+};
 use serde_json::Value;
 
-use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    GGML_DEFAULT_EXCLUDES, VIDEO_RESULT_JSON, quantize_entrypoint, weights_output,
+};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -49,43 +57,47 @@ pub struct RetakeInput {
     pub seed: Option<u64>,
 }
 
+const LTX_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("canvas", &["audio_vae", "connectors", "transformer", "vae"]),
+    ("decode_audio", &["audio_vae", "vocoder"]),
+    ("decode_video", &["vae"]),
+    ("denoise", &["audio_vae", "connectors", "transformer", "vae"]),
+    ("encode", &["text_encoder"]),
+    ("encode_audio", &["audio_vae"]),
+    ("encode_video", &["vae"]),
+    ("upscale", &["latent_upsampler", "vae"]),
+];
+
+const MODEL_SLOT: SlotSpec = SlotSpec {
+    name: "model",
+    kind: SlotKind::Checkpoint,
+    required: true,
+    default_ref: Some("lightricks/ltx-2.5@0.2.0"),
+    class: Some("Ltx25"),
+    components: &["audio_vae", "connectors", "latent_upsampler", "transformer", "vae", "vocoder"],
+    component_use: LTX_COMPONENT_USE,
+    lora_target: Some("transformer"),
+    loras: Some(&["transformer"]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+};
+
+const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
+    name: "text_encoder",
+    kind: SlotKind::TextEncoder,
+    required: true,
+    default_ref: Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0"),
+    class: Some("Ltx25TextEncoder"),
+    components: &["text_encoder"],
+    component_use: &[("encode", &["text_encoder"])],
+    loras: Some(&[]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+};
+
 const GENERATE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("lightricks/ltx-2.5@0.2.0"),
-        class: Some("Ltx25"),
-        components: &["audio_vae", "connectors", "latent_upsampler", "transformer", "vae", "vocoder"],
-        component_use: &[
-            ("canvas", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("encode", &["text_encoder"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_video", &["vae"]),
-            ("upscale", &["latent_upsampler", "vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0"),
-        class: Some("Ltx25TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    MODEL_SLOT,
+    TEXT_ENCODER_SLOT,
     // Separate generative Gemma-4 instruct checkpoint for prompt enhancement: upstream
     // `Lightricks/LTX-2` fine-tuned `gemma4_unified` (`text_encoder`) strictly for diffusion
     // conditioning (encode-only; autoregressive generation outputs random gibberish).
@@ -96,9 +108,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("google/gemma-4-e2b-it@0.2.0"),
         class: Some("VisionLM"),
         components: &["model"],
-        component_use: &[
-            ("ask", &["model"]),
-        ],
+        component_use: &[("ask", &["model"])],
         loras: Some(&[]),
         needs: Some("false"),
         phase: Some("decode"),
@@ -108,61 +118,12 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
     },
 ];
 
-const RETAKE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("lightricks/ltx-2.5@0.2.0"),
-        class: Some("Ltx25"),
-        components: &["audio_vae", "connectors", "transformer", "vae", "vocoder"],
-        component_use: &[
-            ("canvas", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("encode", &["text_encoder"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_video", &["vae"]),
-            ("upscale", &["latent_upsampler", "vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0"),
-        class: Some("Ltx25TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
+const RETAKE_SLOTS: &[SlotSpec] = &[MODEL_SLOT, TEXT_ENCODER_SLOT];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q8_0",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
+    weights_output("fp8"),
+    weights_output("int8"),
+    weights_output("q8_0"),
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
@@ -172,21 +133,15 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("LTX-2.5", "video")
-        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"}]}"),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+        .with_result_json(VIDEO_RESULT_JSON),
+    quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<RetakeInput>(OutputKind::Video)
         .with_slots(RETAKE_SLOTS)
         .with_module("ltx_2_5")
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("LTX-2.5 Retake", "retake")
-        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"}]}"),
+        .with_result_json(VIDEO_RESULT_JSON),
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -233,6 +188,45 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
+const LTX_INCLUDE: &[&str] = &[
+    "transformer.transformer_blocks.*.to_[qkv].weight",
+    "transformer.transformer_blocks.*.to_out.0.weight",
+    "transformer.transformer_blocks.*ff.net.0.proj.weight",
+    "transformer.transformer_blocks.*ff.net.2.weight",
+    "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
+    "text_encoder.model.language_model.layers.*.mlp.*_proj.weight",
+    "connectors.*_connector.transformer_blocks.*.to_[qkv].weight",
+    "connectors.*_connector.transformer_blocks.*.to_out.0.weight",
+    "connectors.*_connector.transformer_blocks.*.ff.net.*.weight",
+];
+
+const fn ltx_recipe(
+    name: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane: name,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "Ltx25",
+        component_use: LTX_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["transformer", "text_encoder", "connectors"],
+            include: LTX_INCLUDE,
+            exclude: GGML_DEFAULT_EXCLUDES,
+            encodings: &[("text_encoder.*", "ggml.q8_0")],
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
 const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "enhancer_q8_0",
@@ -241,80 +235,23 @@ const RECIPES: &[RecipeSpec] = &[
         fingerprint: "sha256:35fb0517e3db7fa38de1e38ddfb303e2138e3763902e0b2edd40b32d0eb01893",
         calibrate: None,
         model_class: "VisionLM",
-        component_use: &[
-            ("ask", &["model"]),
-        ],
+        component_use: &[("ask", &["model"])],
         plan: QuantizePlanSpec {
             kind: "quantization",
             encoding: "ggml.q8_0",
             components: &["model"],
-            include: &["model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
+            include: &[
+                "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
+                "model.model.language_model.layers.*.mlp.*_proj.weight",
+            ],
             exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[],
             output_precision: Some("preserve"),
             hook: None,
         },
     },
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        export: "FP8",
-        fingerprint: "sha256:05dc1f5134875ecd9283906014d83eec5b26e823a2cb8979863990c2f06b43b6",
-        calibrate: None,
-        model_class: "Ltx25",
-        component_use: &[
-            ("canvas", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("encode", &["text_encoder"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_video", &["vae"]),
-            ("upscale", &["latent_upsampler", "vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder", "connectors"],
-            include: &["transformer.transformer_blocks.*.to_[qkv].weight", "transformer.transformer_blocks.*.to_out.0.weight", "transformer.transformer_blocks.*ff.net.0.proj.weight", "transformer.transformer_blocks.*ff.net.2.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "connectors.*_connector.transformer_blocks.*.to_[qkv].weight", "connectors.*_connector.transformer_blocks.*.to_out.0.weight", "connectors.*_connector.transformer_blocks.*.ff.net.*.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        export: "INT8",
-        fingerprint: "sha256:a4ee5db8f86ee308f3c663d88b52a7d033660293764b6e369a0ea877bb4d0b63",
-        calibrate: None,
-        model_class: "Ltx25",
-        component_use: &[
-            ("canvas", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("encode", &["text_encoder"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_video", &["vae"]),
-            ("upscale", &["latent_upsampler", "vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder", "connectors"],
-            include: &["transformer.transformer_blocks.*.to_[qkv].weight", "transformer.transformer_blocks.*.to_out.0.weight", "transformer.transformer_blocks.*ff.net.0.proj.weight", "transformer.transformer_blocks.*ff.net.2.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "connectors.*_connector.transformer_blocks.*.to_[qkv].weight", "connectors.*_connector.transformer_blocks.*.to_out.0.weight", "connectors.*_connector.transformer_blocks.*.ff.net.*.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+    ltx_recipe("fp8", "FP8", "sha256:05dc1f5134875ecd9283906014d83eec5b26e823a2cb8979863990c2f06b43b6", "fp8.rowwise"),
+    ltx_recipe("int8", "INT8", "sha256:a4ee5db8f86ee308f3c663d88b52a7d033660293764b6e369a0ea877bb4d0b63", "int8.convrot"),
 ];
 
 /// Exact verbatim `gemma4_t2v_system_prompt.txt` from `Lightricks/LTX-2`.
