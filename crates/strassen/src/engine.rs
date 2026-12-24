@@ -1306,14 +1306,6 @@ impl Engine {
         None
     }
 
-    /// Asks the driver again what other programs hold: what they gave back since counts as this engine's to use.
-    pub(crate) fn reread_memory(&self) {
-        #[cfg(feature = "cuda")]
-        if self.is_cuda() && let Some(pool) = varena::GpuMemoryManager::get(self.device_ordinal()) {
-            pool.refresh_device_ceiling();
-        }
-    }
-
     /// Measured fixed CUDA runtime/cuBLAS workspace bytes owned by this engine (`0` on CPU).
     pub fn cuda_workspace_overhead_bytes(&self) -> u64 {
         #[cfg(feature = "cuda")]
