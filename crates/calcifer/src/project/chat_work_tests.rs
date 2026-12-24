@@ -565,7 +565,7 @@ fn a_question_names_the_boxes_there_are() {
         // A picture its model hasn't looked at is said to be one, if it could look.
         let sky = put(&chat, "sky");
         let told = |chosen: &[&str], seen: &[&str]| functions::told(&chat.project.folder, &chosen.iter().map(ToString::to_string).collect(), &seen.iter().map(ToString::to_string).collect()).unwrap();
-        for (chosen, seen, said) in [(&["list_boxes", "look_at"][..], &[][..], "sky (image, not looked at)"), (&["list_boxes", "look_at"], &[sky.as_str()], "sky (image)"), (&["list_boxes"], &[], "sky (image)")] {
+        for (chosen, seen, said) in [(&["list_boxes", "look_at"][..], &[][..], "sky (image, 1 take, not looked at)"), (&["list_boxes", "look_at"], &[sky.as_str()], "sky (image, 1 take)"), (&["list_boxes"], &[], "sky (image, 1 take)")] {
             assert!(told(chosen, seen).contains(said), "{}", told(chosen, seen));
         }
         // The person's own words stay as they wrote them.
