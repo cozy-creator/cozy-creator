@@ -589,7 +589,10 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
 
     // The plan holds what the routing read, so those terms go; the tool uses or refuses the rest (do NOT push plan.prompt into
     // ask.terms, because bind splits terms containing '=' as key=value assignments).
-    ask.terms.retain(|t| named_term(t).is_some_and(|(key, ..)| !["model", "kind", "capability", "prompt"].contains(&key)));
+    ask.terms.retain(|t| named_term(t).is_some_and(|(key, raw, _)| match key {
+        "model" => !raw.trim().eq_ignore_ascii_case("auto"),
+        _ => !["kind", "capability", "prompt"].contains(&key),
+    }));
 
     if let Some(models_obj) = plan
         .models_override
