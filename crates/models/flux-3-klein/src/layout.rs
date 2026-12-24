@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use strassen_media::resize::{
-    PadMode, RoundingMode, center_crop_rgba_u8, pad_rgba8, resize_lanczos_rgba8_premultiplied,
+    PaddedReferenceRgba, fit_crop_rgba8_to_grid, fit_cropped_grid_dims, fit_pad_rgba8_to_grid,
+    fit_padded_grid_dims,
 };
 use strassen_model::ImageCanvasSpec;
 
@@ -31,84 +32,32 @@ pub fn resolve_flux3_klein_size(aspect_w: u32, aspect_h: u32, target_megapixels:
     FLUX3_CANVAS.resolve_aspect_size("FLUX.3 Klein", aspect_w, aspect_h, target_megapixels).map_err(|e| e.to_string())
 }
 
-fn validate_rgba8_buffer(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<()> {
-    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| strassen::Error::Config("reference image dimensions overflow".into()))?;
-    if width == 0 || height == 0 || rgba8.len() != expected {
-        return Err(strassen::Error::Config(format!("RGBA8 buffer length {} != expected {expected} ({width}x{height})", rgba8.len())));
-    }
-    Ok(())
-}
-
 /// `(fitted_size, canvas_size)` of a lone FLUX.3 Klein reference image (never upscaled; canvas
 /// rounded up to 16 px, clamped to `[64, 4096]` per side and `<= 4 MiP`).
 pub fn reference_canvas(width: u32, height: u32) -> strassen::Result<((u32, u32), (u32, u32))> {
-    if width == 0 || height == 0 {
-        return Err(strassen::Error::Config(format!("reference image dimensions must be non-zero, got {width}x{height}")));
-    }
-    let mut scale = 1.0_f64
-        .min((FLUX3_MATCH_MAX_PIXELS as f64 / (f64::from(width) * f64::from(height))).sqrt())
-        .min(f64::from(FLUX3_MAX_SIDE) / f64::from(width.max(height)));
-    loop {
-        let fit_w = (f64::from(width) * scale).round_ties_even().max(1.0) as u32;
-        let fit_h = (f64::from(height) * scale).round_ties_even().max(1.0) as u32;
-        let canvas_w = (fit_w.div_ceil(FLUX3_PATCH_PX) * FLUX3_PATCH_PX).clamp(FLUX3_MIN_SIDE, FLUX3_MAX_SIDE);
-        let canvas_h = (fit_h.div_ceil(FLUX3_PATCH_PX) * FLUX3_PATCH_PX).clamp(FLUX3_MIN_SIDE, FLUX3_MAX_SIDE);
-        if u64::from(canvas_w) * u64::from(canvas_h) <= FLUX3_MATCH_MAX_PIXELS {
-            return Ok(((fit_w, fit_h), (canvas_w, canvas_h)));
-        }
-        scale *= 0.995;
-    }
-}
-
-fn multi_reference_dims(src_w: u32, src_h: u32) -> strassen::Result<((u32, u32), (u32, u32))> {
-    if src_w == 0 || src_h == 0 {
-        return Err(strassen::Error::Config(format!("reference image dimensions must be non-zero, got {src_w}x{src_h}")));
-    }
-    let (mut w, mut h) = (src_w, src_h);
-    if u64::from(w) * u64::from(h) > FLUX3_MULTI_REFERENCE_MAX_PIXELS {
-        let scale = (FLUX3_MULTI_REFERENCE_MAX_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt();
-        (w, h) = (((f64::from(w) * scale) as u32).max(FLUX3_PATCH_PX), ((f64::from(h) * scale) as u32).max(FLUX3_PATCH_PX));
-    }
-    let (cw, ch) = ((w / FLUX3_PATCH_PX) * FLUX3_PATCH_PX, (h / FLUX3_PATCH_PX) * FLUX3_PATCH_PX);
-    if cw == 0 || ch == 0 { return Err(strassen::Error::Config("multi-reference image smaller than patch stride".into())); }
-    Ok(((w, h), (cw, ch)))
+    fit_padded_grid_dims(width, height, FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE, FLUX3_MATCH_MAX_PIXELS)
+        .map_err(|e| strassen::Error::Config(e.to_string()))
 }
 
 /// Exact prepared reference pixel dimensions matching single/multi-reference prep without decoding pixels.
 pub fn prepared_reference_dims(src_w: u32, src_h: u32, total_cond_refs: usize) -> strassen::Result<(u32, u32)> {
-    if total_cond_refs <= 1 { Ok(reference_canvas(src_w, src_h)?.1) } else { Ok(multi_reference_dims(src_w, src_h)?.1) }
+    if total_cond_refs <= 1 {
+        Ok(reference_canvas(src_w, src_h)?.1)
+    } else {
+        fit_cropped_grid_dims(src_w, src_h, FLUX3_PATCH_PX, FLUX3_MULTI_REFERENCE_MAX_PIXELS)
+            .map(|(_, c)| c)
+            .map_err(|e| strassen::Error::Config(e.to_string()))
+    }
 }
 
-/// Prepared single reference image (`rgba8`, `canvas_w`, `canvas_h`, optional crop box).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedSingleReferenceRgba { pub rgba8: Vec<u8>, pub width: u32, pub height: u32, pub crop_box: Option<(u32, u32, u32, u32)> }
-
-pub fn prepare_single_reference_rgba(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<PreparedSingleReferenceRgba> {
-    validate_rgba8_buffer(rgba8, width, height)?;
-    let ((fit_w, fit_h), (canvas_w, canvas_h)) = reference_canvas(width, height)?;
-    let fitted = if (fit_w, fit_h) != (width, height) {
-        resize_lanczos_rgba8_premultiplied(rgba8, width as usize, height as usize, fit_w as usize, fit_h as usize, RoundingMode::HalfAwayFromZero)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?
-    } else { rgba8.to_vec() };
-    if (canvas_w, canvas_h) == (fit_w, fit_h) {
-        return Ok(PreparedSingleReferenceRgba { rgba8: fitted, width: canvas_w, height: canvas_h, crop_box: None });
-    }
-    let (left, top) = ((canvas_w - fit_w) / 2, (canvas_h - fit_h) / 2);
-    let mode = if fit_w.min(fit_h) > FLUX3_PATCH_PX { PadMode::Reflect } else { PadMode::Symmetric };
-    let padded = pad_rgba8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode).map_err(|e| strassen::Error::Config(e.to_string()))?;
-    Ok(PreparedSingleReferenceRgba { rgba8: padded, width: canvas_w, height: canvas_h, crop_box: Some((left, top, left + fit_w, top + fit_h)) })
+pub fn prepare_single_reference_rgba(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<PaddedReferenceRgba> {
+    fit_pad_rgba8_to_grid(rgba8, width, height, FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE, FLUX3_MATCH_MAX_PIXELS)
+        .map_err(|e| strassen::Error::Config(e.to_string()))
 }
 
 pub fn prepare_multi_reference_rgba(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<(Vec<u8>, u32, u32)> {
-    validate_rgba8_buffer(rgba8, width, height)?;
-    let ((scaled_w, scaled_h), (crop_w, crop_h)) = multi_reference_dims(width, height)?;
-    let buf = if (scaled_w, scaled_h) != (width, height) {
-        resize_lanczos_rgba8_premultiplied(rgba8, width as usize, height as usize, scaled_w as usize, scaled_h as usize, RoundingMode::HalfAwayFromZero)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?
-    } else { rgba8.to_vec() };
-    if (crop_w, crop_h) == (scaled_w, scaled_h) { return Ok((buf, scaled_w, scaled_h)); }
-    Ok((center_crop_rgba_u8(&buf, scaled_w, scaled_h, crop_w, crop_h).map_err(|e| strassen::Error::Config(e.to_string()))?, crop_w, crop_h))
+    fit_crop_rgba8_to_grid(rgba8, width, height, FLUX3_PATCH_PX, FLUX3_MULTI_REFERENCE_MAX_PIXELS)
+        .map_err(|e| strassen::Error::Config(e.to_string()))
 }
 
 /// Convert normalized `[x0, y0, x1, y1]` in `[0, 1]` to `[y_min, x_min, y_max, x_max]` on `0..=1000`.

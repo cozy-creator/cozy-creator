@@ -1,25 +1,37 @@
 //! Built-in model specification for `_/fibo-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSchemaSpec, JsonRequiredFieldSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSchemaSpec, JsonRequiredFieldSpec,
+    ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt,
+    NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec,
+    PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec,
+};
 
-use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, GGML_SSM_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, GGML_SSM_DEFAULT_EXCLUDES,
+    IMAGE_RESULT_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, RATIO_16_EXTRA_JSON,
+    RETIRED_INSTRUCTIONS_KEEP_UNCHANGED, quantize_entrypoint, weights_output,
+};
+
+const FIBO_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, type_json = FIBO_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
     #[cozy(staged_media(image))]
     pub mask: Option<StagedMedia>,
@@ -28,15 +40,15 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, type_json = FIBO_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
     #[cozy(staged_media(image))]
     pub mask: Option<StagedMedia>,
@@ -45,270 +57,113 @@ pub struct GenerateTurboInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "Fibo 2.0 on a canvas: Edit Turbo, or Dev.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 4, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"<image_{n}>\"}],\"max\":4,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 4, default, type_json = FIBO_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
+    #[cozy(extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choices(1, 2, 4), default = 4)]
     pub megapixels: i64,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
     #[cozy(staged_media(image))]
     pub mask: Option<StagedMedia>,
 }
 
-const GENERATE_SLOTS: &[SlotSpec] = &[
+const FIBO_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("decode", &["vae"]),
+    ("denoise", &["transformer"]),
+    ("encode_images", &["vae"]),
+];
+
+const fn fibo_upsampler_slot(name: &'static str, default_ref: &'static str) -> SlotSpec {
     SlotSpec {
-        name: "edit_upsampler",
+        name,
         kind: SlotKind::Upsampler,
         required: false,
-        default_ref: Some("briaai/fibo-edit-vlm@0.1.0"),
+        default_ref: Some(default_ref),
         class: Some("Captioner"),
         components: &["model"],
-        component_use: &[
-            ("caption", &["model"]),
-        ],
+        component_use: &[("caption", &["model"])],
         loras: Some(&[]),
         needs: Some("false"),
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
-    },
+    }
+}
+
+const fn fibo_model_slot(
+    name: &'static str,
+    required: bool,
+    default_ref: &'static str,
+    needs: Option<&'static str>,
+) -> SlotSpec {
     SlotSpec {
-        name: "model",
+        name,
         kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("briaai/fibo-2-dev@0.1.1"),
+        required,
+        default_ref: Some(default_ref),
         class: Some("Fibo2"),
         components: &["transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_images", &["vae"]),
-        ],
+        component_use: FIBO_COMPONENT_USE,
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
+        needs,
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("dreamfast/qwen3-vl-4b-heretic-fibo@0.2.0"),
-        class: Some("Fibo2TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "upsampler",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("briaai/fibo-vlm@0.1.0"),
-        class: Some("Captioner"),
-        components: &["model"],
-        component_use: &[
-            ("caption", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    }
+}
+
+const EDIT_UPSAMPLER_SLOT: SlotSpec = fibo_upsampler_slot("edit_upsampler", "briaai/fibo-edit-vlm@0.1.0");
+const UPSAMPLER_SLOT: SlotSpec = fibo_upsampler_slot("upsampler", "briaai/fibo-vlm@0.1.0");
+const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
+    name: "text_encoder",
+    kind: SlotKind::TextEncoder,
+    required: true,
+    default_ref: Some("dreamfast/qwen3-vl-4b-heretic-fibo@0.2.0"),
+    class: Some("Fibo2TextEncoder"),
+    components: &["text_encoder"],
+    component_use: &[("encode", &["text_encoder"])],
+    loras: Some(&[]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+};
+
+const DEV_REF: &str = "briaai/fibo-2-dev@0.1.1";
+const TURBO_REF: &str = "briaai/fibo-2-edit-turbo@0.2.0";
+
+const GENERATE_SLOTS: &[SlotSpec] = &[
+    EDIT_UPSAMPLER_SLOT,
+    fibo_model_slot("model", true, DEV_REF, None),
+    TEXT_ENCODER_SLOT,
+    UPSAMPLER_SLOT,
 ];
 
 const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "edit_upsampler",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("briaai/fibo-edit-vlm@0.1.0"),
-        class: Some("Captioner"),
-        components: &["model"],
-        component_use: &[
-            ("caption", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("briaai/fibo-2-edit-turbo@0.2.0"),
-        class: Some("Fibo2"),
-        components: &["transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_images", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("dreamfast/qwen3-vl-4b-heretic-fibo@0.2.0"),
-        class: Some("Fibo2TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "upsampler",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("briaai/fibo-vlm@0.1.0"),
-        class: Some("Captioner"),
-        components: &["model"],
-        component_use: &[
-            ("caption", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    EDIT_UPSAMPLER_SLOT,
+    fibo_model_slot("model", true, TURBO_REF, None),
+    TEXT_ENCODER_SLOT,
+    UPSAMPLER_SLOT,
 ];
 
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "edit_upsampler",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("briaai/fibo-edit-vlm@0.1.0"),
-        class: Some("Captioner"),
-        components: &["model"],
-        component_use: &[
-            ("caption", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "full",
-        kind: SlotKind::Checkpoint,
-        required: false,
-        default_ref: Some("briaai/fibo-2-dev@0.1.1"),
-        class: Some("Fibo2"),
-        components: &["transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_images", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        needs: Some("!request.turbo"),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: false,
-        default_ref: Some("briaai/fibo-2-edit-turbo@0.2.0"),
-        class: Some("Fibo2"),
-        components: &["transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_images", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        needs: Some("request.turbo"),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("dreamfast/qwen3-vl-4b-heretic-fibo@0.2.0"),
-        class: Some("Fibo2TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "upsampler",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("briaai/fibo-vlm@0.1.0"),
-        class: Some("Captioner"),
-        components: &["model"],
-        component_use: &[
-            ("caption", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    EDIT_UPSAMPLER_SLOT,
+    fibo_model_slot("full", false, DEV_REF, Some("!request.turbo")),
+    fibo_model_slot("model", false, TURBO_REF, Some("request.turbo")),
+    TEXT_ENCODER_SLOT,
+    UPSAMPLER_SLOT,
 ];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "nvfp4",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q4_k",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q8_0",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
+    weights_output("fp8"),
+    weights_output("int8"),
+    weights_output("nvfp4"),
+    weights_output("q4_k"),
+    weights_output("q8_0"),
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
@@ -331,13 +186,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("image")
         .with_tool("Image", "image")
         .with_result_json(IMAGE_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
 ];
 
 const FIBO_TOP_KEYS: &[&str] = &[
@@ -418,130 +267,92 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "captioner_q8_0",
-        lane: "q8_0",
-        export: "CAPTIONER_Q8_0",
-        fingerprint: "sha256:35fb0517e3db7fa38de1e38ddfb303e2138e3763902e0b2edd40b32d0eb01893",
-        calibrate: None,
-        model_class: "Captioner",
-        component_use: &[
-            ("caption", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "captioner_q4_k",
-        lane: "q4_k",
-        export: "CAPTIONER_Q4_K",
-        fingerprint: "sha256:63b37feb8dba4588f54b2d59c72519e7331eb6f61d4b773518750e6c6b64bd4b",
-        calibrate: None,
-        model_class: "Captioner",
-        component_use: &[
-            ("caption", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q4_k",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_SSM_DEFAULT_EXCLUDES,
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        export: "FP8",
-        fingerprint: "sha256:cb70decbc25c3e6751167fd3b1e6985c2252b8acc9fbbead80e4738e5523bb45",
-        calibrate: None,
-        model_class: "Fibo2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_images", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*.to_[qkv].weight", "transformer.*.to_out.0.weight", "transformer.*.w[13].weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        export: "INT8",
-        fingerprint: "sha256:0ee7923dd61ab3f295f86b9ff882e85d68c238f37dc15891d836cafbad1658b5",
-        calibrate: None,
-        model_class: "Fibo2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_images", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*.to_[qkv].weight", "transformer.*.to_out.0.weight", "transformer.*.w[13].weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "nvfp4",
-        lane: "nvfp4",
-        export: "NVFP4",
-        fingerprint: "sha256:583bdab79f73139027aeea986eed65c8daa9a93b2b7b06b31377bb557016f37d",
-        calibrate: None,
-        model_class: "Fibo2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_images", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*.to_[qkv].weight", "transformer.*.to_out.0.weight", "transformer.*.w[13].weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "transformer.layers.*.w2.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-                ("transformer.layers.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+const CAPTIONER_INCLUDE: &[&str] = &[
+    "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
+    "model.model.language_model.layers.*.mlp.*_proj.weight",
 ];
 
-const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
-    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
-    RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
+const FIBO_INCLUDE: &[&str] = &[
+    "transformer.*.to_[qkv].weight",
+    "transformer.*.to_out.0.weight",
+    "transformer.*.w[13].weight",
+    "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
+    "text_encoder.model.language_model.layers.*.mlp.*_proj.weight",
+];
+
+const FIBO_NVFP4_INCLUDE: &[&str] = &[
+    "transformer.*.to_[qkv].weight",
+    "transformer.*.to_out.0.weight",
+    "transformer.*.w[13].weight",
+    "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
+    "text_encoder.model.language_model.layers.*.mlp.*_proj.weight",
+    "transformer.layers.*.w2.weight",
+];
+
+const fn captioner_recipe(
+    name: &'static str,
+    lane: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+    exclude: &'static [&'static str],
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "Captioner",
+        component_use: &[("caption", &["model"])],
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["model"],
+            include: CAPTIONER_INCLUDE,
+            exclude,
+            encodings: &[],
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
+const fn fibo_recipe(
+    name: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+    include: &'static [&'static str],
+    encodings: &'static [(&'static str, &'static str)],
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane: name,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "Fibo2",
+        component_use: FIBO_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["transformer", "text_encoder"],
+            include,
+            exclude: GGML_DEFAULT_EXCLUDES,
+            encodings,
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
+const RECIPES: &[RecipeSpec] = &[
+    captioner_recipe("captioner_q8_0", "q8_0", "CAPTIONER_Q8_0", "sha256:35fb0517e3db7fa38de1e38ddfb303e2138e3763902e0b2edd40b32d0eb01893", "ggml.q8_0", GGML_DEFAULT_EXCLUDES),
+    captioner_recipe("captioner_q4_k", "q4_k", "CAPTIONER_Q4_K", "sha256:63b37feb8dba4588f54b2d59c72519e7331eb6f61d4b773518750e6c6b64bd4b", "ggml.q4_k", GGML_SSM_DEFAULT_EXCLUDES),
+    fibo_recipe("fp8", "FP8", "sha256:cb70decbc25c3e6751167fd3b1e6985c2252b8acc9fbbead80e4738e5523bb45", "fp8.rowwise", FIBO_INCLUDE, &[("text_encoder.*", "ggml.q8_0")]),
+    fibo_recipe("int8", "INT8", "sha256:0ee7923dd61ab3f295f86b9ff882e85d68c238f37dc15891d836cafbad1658b5", "int8.convrot", FIBO_INCLUDE, &[("text_encoder.*", "ggml.q8_0")]),
+    fibo_recipe("nvfp4", "NVFP4", "sha256:583bdab79f73139027aeea986eed65c8daa9a93b2b7b06b31377bb557016f37d", "int8.convrot", FIBO_NVFP4_INCLUDE, &[("text_encoder.*", "ggml.q8_0"), ("transformer.layers.*", "nvfp4")]),
 ];
 
 /// Canonical specification for `_/fibo-2`.
@@ -592,5 +403,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: None,
     recipes: RECIPES,
-    retired_fields: RETIRED_FIELDS,
+    retired_fields: RETIRED_INSTRUCTIONS_KEEP_UNCHANGED,
 };

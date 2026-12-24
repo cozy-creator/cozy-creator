@@ -18,16 +18,16 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
-    aspect_ratio_mismatches, build_latent_keep_weights_f32, outpaint_paste_allowed,
-    prepare_edit_frame, prepare_edit_frame_with_options, resolve_inherited_canvas_aspect,
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
+    outpaint_paste_allowed, prepare_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
+use strassen_model::geometry::validated_edit_frame;
 use strassen_model::{
-    BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRefMedia, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, detect_component_quant_lane, prefetch_checkpoint_needs,
+    BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRequest, TypedPrepareCtx,
+    WeightSlots, detect_component_quant_lane, prefetch_checkpoint_needs, resolve_prepared_or,
 };
 use tensorfs::store::Checkpoint;
 
@@ -44,12 +44,12 @@ use crate::image_h3::{
 use crate::plugin_image_shared::{
     H3ImageDecodeSpec, H3ImageHintSpec, H3ImageSampleMode, H3ImageSampleParams,
     H3LatentOutpaintSpec, PreparedImageReference, ResolvedStagedImageRef, TE_SLOT,
-    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, build_edit_preserve_source, build_h3_image_hints,
-    build_h3_image_mount_plan, convert_edit_frame, decode_and_finish_h3_image,
+    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source,
+    build_h3_image_hints, build_h3_image_mount_plan, decode_and_finish_h3_image,
     encode_qwen3_vl_prompt, invalid_op, open_staged_references, parse_megapixels_and_aspect,
     parse_prompt_references, push_text_tag_segments, resolve_adaln_source,
-    resolve_image_attn_and_seed, resolve_prepared_or_fallback, sample_h3_image_dit,
-    stage_prepared_image_refs, unpatchify_h3_target_rows, validate_even_latent_grid,
+    resolve_image_attn_and_seed, sample_h3_image_dit, stage_prepared_image_refs,
+    unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
@@ -133,35 +133,11 @@ fn build_normalized_h3_image(
         aspect_ratio,
         references,
         has_edit_target,
-        edit_frame: convert_edit_frame(edit_frame_opt)?,
+        edit_frame: validated_edit_frame(edit_frame_opt.map(|f| f.to_rect()))?,
         seed: seed_opt.unwrap_or(42),
         num_images: 1,
         output_format: ImageFormat::Webp,
     })
-}
-
-pub fn minimax_h3_image_text_encode_request(
-    prompt: &str,
-    references: Vec<TextEncodeRefMedia>,
-    expected_hidden_dim: Option<usize>,
-) -> TextEncodeRequest {
-    let mode = if references.is_empty() { "t2va" } else { "minimax_h3_image" };
-    let mut text = prompt.to_owned();
-    if text.is_empty() && references.is_empty() {
-        text.push(' ');
-    }
-    let mut req = TextEncodeRequest::new(text, 0)
-        .with_layer_indices(vec![H3_IMAGE_QWEN3_VL_LAYER_OUT])
-        .with_max_layer(H3_IMAGE_QWEN3_VL_MAX_LAYER)
-        .with_hf_hidden_state_index(false)
-        .with_concat_layers(true)
-        .with_chat_template_tokens(false, true)
-        .with_qwen3vl_mode(mode)
-        .with_references(references);
-    if let Some(dim) = expected_hidden_dim {
-        req = req.with_expected_hidden_dim(dim);
-    }
-    req
 }
 
 pub fn format_minimax_h3_image_preformatted_prompt(prompt: &str, num_pictures: usize) -> String {
@@ -194,52 +170,6 @@ pub fn resolve_minimax_h3_image_target_canvas(
             .map_err(|e| Error::Config(e.to_string()));
     }
     Ok((req.width, req.height))
-}
-
-pub type EditFrameResult = (Option<(u32, u32)>, Option<Vec<u8>>);
-
-fn apply_h3_image_edit_frame_with_overlap(
-    req: &NormalizedMinimaxH3ImageRequest,
-    ref_decoded: &mut [(u32, u32, Vec<u8>)],
-    vae_grid: u32,
-) -> strassen::Result<(Option<(u32, u32)>, Option<Vec<u8>>, Option<(u32, u32, u32, u32)>)> {
-    let Some(frame) = req.edit_frame else {
-        return Ok((None, None, None));
-    };
-    let (tw, th) = resolve_minimax_h3_image_target_canvas(
-        req, ref_decoded.first().map(|(w, h, _)| (*w, *h)), vae_grid,
-    )?;
-    let fill = match H3_IMAGE_OUTPAINT_STRATEGY {
-        OutpaintStrategy::PaddedCanvas { fill } => fill,
-        _ => OutpaintFill::EdgeSmear,
-    };
-    let mut outpaint_mask = None;
-    let mut overlap_tok_rect = None;
-    if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
-        && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, tw, th))
-    {
-        let prepared = prepare_edit_frame_with_options(
-            rgb0, *w0, *h0, &frame, tw, th, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
-        )
-        .map_err(Error::Config)?;
-        outpaint_mask = prepared.mask_gray;
-        if outpaint_mask.is_some() {
-            let (ox, oy, ow, oh) = prepared.overlap_rect;
-            overlap_tok_rect =
-                Some((ox / vae_grid, oy / vae_grid, ow.div_ceil(vae_grid), oh.div_ceil(vae_grid)));
-        }
-        (*w0, *h0, *rgb0) = (prepared.width, prepared.height, prepared.rgb);
-    }
-    Ok((Some((tw, th)), outpaint_mask, overlap_tok_rect))
-}
-
-pub fn apply_explicit_h3_image_edit_frame(
-    req: &NormalizedMinimaxH3ImageRequest,
-    ref_decoded: &mut [(u32, u32, Vec<u8>)],
-    vae_grid: u32,
-) -> strassen::Result<EditFrameResult> {
-    let (canvas, mask, _) = apply_h3_image_edit_frame_with_overlap(req, ref_decoded, vae_grid)?;
-    Ok((canvas, mask))
 }
 
 pub fn estimate_h3_image_vae_decode_bytes(
@@ -317,7 +247,7 @@ fn resize_identity_if_needed(rgb: &[u8], w: u32, h: u32, vw: u32, vh: u32) -> Au
 
 #[entrypoint(package = "_/minimax-h3-image")]
 async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorResult<Image> {
-    let layout = resolve_prepared_or_fallback(req, "minimax_h3_image::generate", || {
+    let layout = resolve_prepared_or(req, "minimax_h3_image::generate", || {
         let f = input.into_fields();
         let mut norm = build_normalized_h3_image(f.prompt, f.aspect_ratio, f.megapixels, f.seed, f.edit_frame)?;
         let staged = stage_prepared_image_refs("h3_image_ref", &norm.references, false)?;
@@ -336,8 +266,16 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     // 1. Open staged reference pictures & apply explicit `edit_frame`.
     let mut ref_decoded = open_staged_references(req, &layout.references).await?;
     let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-    let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) =
-        apply_h3_image_edit_frame_with_overlap(norm, &mut ref_decoded, vae_grid)?;
+    let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
+        let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
+        let (mask, overlap) = apply_h3_edit_frame(
+            norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
+            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+        )?;
+        (Some((tw, th)), mask, overlap)
+    } else {
+        (None, None, None)
+    };
     let paste_allowed = match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
         (Some(frame), Some((w, h)), Some((tw, th))) => {
             outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)

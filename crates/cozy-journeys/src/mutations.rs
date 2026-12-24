@@ -765,18 +765,22 @@ pub fn eval_m07() -> MutationCaseResult {
             no_pause.preemption_events = 0;
             let mut_b = validate_j6b_preemption(&no_pause);
 
-            // Mutation M07c (#5151): multi-GPU gang illegally paused/preempted for interactive LLM.
-            let mut gang_preempted = baseline_obs;
-            gang_preempted.gpu_count = 2;
-            gang_preempted.bg_gpu_width = 2;
-            let mut_c = validate_j6b_preemption(&gang_preempted);
+            // Mutation M07c (`cr-497`): saturated 2-GPU gang failed to yield/pause for interactive LLM.
+            let mut gang_not_yielded = baseline_obs;
+            gang_not_yielded.gpu_count = 2;
+            gang_not_yielded.bg_gpu_width = 2;
+            gang_not_yielded.bg_job_paused_or_preempted = false;
+            gang_not_yielded.bg_job_released = false;
+            gang_not_yielded.bg_job_resumed = false;
+            gang_not_yielded.preemption_events = 0;
+            let mut_c = validate_j6b_preemption(&gang_not_yielded);
 
             (
                 baseline,
                 vec![
                     ("effective_priority_downgraded", mut_a),
                     ("background_job_not_paused", mut_b),
-                    ("multi_gpu_gang_illegally_preempted", mut_c),
+                    ("saturated_multi_gpu_gang_not_preempted", mut_c),
                 ],
             )
         },

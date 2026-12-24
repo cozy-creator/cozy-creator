@@ -1,0 +1,190 @@
+//! A box's prompt is what a person or an agent wrote. Its rewrite is the rewriter's: shown, never edited, and skipped when they say so (cl-1476).
+use std::{sync::Arc, time::Duration};
+
+use axum::{body::Bytes, extract::{Path, Query, State}};
+use serde_json::{Map, Value, json};
+
+use super::{Project, apply, assets, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
+use crate::api::Api;
+
+const TOOL: &str = "minimax-h3/generate";
+const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
+const REWRITTEN: &str = "The rewriter's words.";
+
+/// What a file says of the node `shot`, applied: what was said back of it.
+async fn applied(api: &Arc<Api>, project: &Project, node: Value) -> Vec<String> {
+    let body = Bytes::from(json!({"nodes": {"shot": node}}).to_string());
+    let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(body)).await.unwrap().0;
+    assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+    applied.notes.into_iter().map(|said| format!("{}: {}", said.path, said.message)).collect()
+}
+
+/// The node `shot` as `cozy get` gives it, without its takes.
+async fn node(api: &Arc<Api>, project: &Project) -> Value {
+    let asked = Query(serde_json::from_value(json!({"names": "shot"})).unwrap());
+    let nodes = serde_json::to_value(nodes::read(State(api.clone()), Path(project.id.clone()), asked).await.unwrap().0).unwrap();
+    let mut node = nodes["nodes"]["shot"].clone();
+    node.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "approved" | "takes"));
+    node
+}
+
+/// A rewrite of the box `shot` as it is now, saved as a render and the page save one.
+fn rewritten(project: &Project) {
+    let (doc, lock) = (Doc::load(&project.folder).unwrap(), project.folder.lock().unwrap());
+    let basis = doc.stand(&lock)[doc.find("shot").unwrap()].basis.clone();
+    let entry = format::EnhancedPrompt { prompt: Some(REWRITTEN.into()), active: true, basis: basis.clone(), rewriter: Some("qwen4".into()), ..Default::default() };
+    assert!(vlm_routes::persist_enhanced_prompt(&project.folder, "shot", TOOL, basis.as_deref(), entry).unwrap());
+}
+
+/// A render of `shot` sends its prompt word for word, its mention bound, when its file or the render says to skip the rewrite, whatever
+/// rewrite is saved. Else it sends the saved one, or asks the rewriter first, also when one is posted that doesn't say what it was written from.
+#[test]
+fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
+    deep(async {
+        let posted = json!({"enhanced": {TOOL: {"prompt": REWRITTEN}}});
+        let cases = [
+            ("off", None, false, json!({}), Some(WORDS)),
+            ("off", None, true, json!({}), Some(WORDS)),
+            ("qwen4", None, true, json!({"no_enhance": true}), Some(WORDS)),
+            ("qwen4", None, true, json!({}), Some(REWRITTEN)),
+            ("qwen4", None, false, json!({}), None),
+            ("qwen4", Some(posted), false, json!({}), None),
+        ];
+        for (rewriter, posted, saved, mut ask, sends) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, sha) = stage(root.path()).await;
+            let said = format!("{rewriter} {posted:?} {saved} {ask}");
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": rewriter})).await;
+            if let Some(fields) = posted {
+                let body = Bytes::from(json!({"fields": fields}).to_string());
+                let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "shot".to_owned())), Ok(body)).await.unwrap();
+            }
+            if saved {
+                rewritten(&project);
+            }
+            ask.as_object_mut().unwrap().extend(json!({"names": ["shot"], "on": ["rental"]}).as_object().unwrap().clone());
+            super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let ran = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await;
+            let (target, payload) = ran.unwrap_or_else(|_| panic!("no run was recorded: {said}"));
+            if let Some(words) = sends {
+                assert!(target.contains(TOOL), "{said}: {target}");
+                assert_eq!(payload["prompt"]["text"], json!(words), "{said}");
+                assert_eq!(payload["prompt"]["references"][0]["key"], json!("Performer"), "{said}: {payload}");
+                assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
+            } else {
+                assert!(target.contains("qwen4/ask"), "{said}: {target}");
+                assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");
+            }
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// `rewriter: off` is in the file both ways, and its box starts no rewrite as its prompt is typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_says_which_box_skips_the_rewrite() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = stage(root.path()).await;
+    let typed = async || {
+        let body = Bytes::from(json!({"speculative": true}).to_string());
+        vlm_routes::enhance_asset(State(api.clone()), Path((project.id.clone(), "shot".to_owned())), Ok(body)).await.unwrap().0
+    };
+    applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+    assert_eq!(node(&api, &project).await["rewriter"], json!("off"));
+    assert!(node(&api, &project).await[TOOL].get("rewriter").is_none());
+    assert_eq!(typed().await, json!({"status": "off"}));
+    assert!(node(&api, &project).await.get("enhanced").is_none());
+
+    // A copy of what it holds changes nothing, and null leaves it to Settings again.
+    assert_eq!(applied(&api, &project, node(&api, &project).await).await, [""; 0]);
+    applied(&api, &project, json!({"rev": node(&api, &project).await["rev"], "rewriter": null})).await;
+    assert!(node(&api, &project).await.get("rewriter").is_none());
+    // YAML 1.1 reads `off` as false.
+    applied(&api, &project, json!({"rev": node(&api, &project).await["rev"], "rewriter": false})).await;
+    assert_eq!(node(&api, &project).await["rewriter"], json!("off"));
+
+    // A word that skips nothing is refused, and the box is as it was.
+    for word in ["no", "skip", "disabled", "acme/rewriter"] {
+        let body = Bytes::from(json!({"nodes": {"shot": {"rev": node(&api, &project).await["rev"], "rewriter": word}}}).to_string());
+        let said = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(body)).await.unwrap().0.errors;
+        assert_eq!((said.len(), said[0].path.as_str()), (1, "shot.rewriter"), "{said:?}");
+        assert_eq!(said[0].message, format!("rewriter is off, qwen4, native or null, not \"{word}\": off sends the prompt as you wrote it"));
+        assert_eq!(node(&api, &project).await["rewriter"], json!("off"));
+    }
+    api.down().await.unwrap();
+}
+
+/// A node says which rewrite a render would send: none of a box that skips it, nor one written from another prompt. A copy of the file
+/// from either side of that change says nothing new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_says_whether_a_rewrite_is_in_use() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = stage(root.path()).await;
+    applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+    rewritten(&project);
+    let used = node(&api, &project).await;
+    assert_eq!(used["enhanced"][TOOL]["active"], json!(true));
+    for (change, active) in [(json!({"rewriter": "off"}), false), (json!({"rewriter": null}), true), (json!({TOOL: {"prompt": "Another prompt."}}), false)] {
+        let mut file = json!({"rev": node(&api, &project).await["rev"], "enhanced": used["enhanced"]});
+        file.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        assert_eq!(applied(&api, &project, file).await, [""; 0], "{change}");
+        let now = node(&api, &project).await;
+        assert_eq!((&now["enhanced"][TOOL]["prompt"], &now["enhanced"][TOOL]["active"]), (&json!(REWRITTEN), &json!(active)), "{change}");
+        assert_eq!(applied(&api, &project, now).await, [""; 0], "{change}");
+    }
+    api.down().await.unwrap();
+}
+
+/// A file can't change a rewrite, and is told where its own words go. The rest of it applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_leaves_a_rewrite_as_it_stands() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = stage(root.path()).await;
+    let told = ["shot.enhanced: the rewritten prompt is read-only: left as it stands. To send words of your own, put them in the prompt and set `rewriter: off`"];
+    let mine = json!({TOOL: {"prompt": "My own words.", "active": true}});
+    assert_eq!(applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "enhanced": mine})).await, told);
+    assert!(node(&api, &project).await.get("enhanced").is_none());
+
+    let before = node(&api, &project).await;
+    rewritten(&project);
+    let now = node(&api, &project).await;
+    assert_eq!(now["enhanced"][TOOL]["prompt"], json!(REWRITTEN));
+    // Read before it was written, and read since.
+    for same in [&before, &now] {
+        assert_eq!(applied(&api, &project, same.clone()).await, [""; 0]);
+    }
+    for (enhanced, description) in [(mine, "Mine"), (Value::Null, "None")] {
+        let mut file = node(&api, &project).await;
+        file["enhanced"] = enhanced;
+        file["description"] = json!(description);
+        assert_eq!(applied(&api, &project, file).await, told);
+        assert_eq!(node(&api, &project).await["enhanced"], now["enhanced"]);
+        assert_eq!(node(&api, &project).await["description"], json!(description));
+    }
+    api.down().await.unwrap();
+}
+
+/// A project an earlier build kept a rewrite edited by hand in: it opens, and those words go as any rewrite's do, replaced by the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_with_a_rewrite_edited_by_hand_opens() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = stage(root.path()).await;
+    applied(&api, &project, json!({TOOL: {"prompt": WORDS}})).await;
+    rewritten(&project);
+    let mut edited = node(&api, &project).await["enhanced"].clone();
+    edited[TOOL]["prompt"] = json!("Edited by hand.");
+    edited[TOOL]["manual"] = json!(true);
+    project.folder.edit(|written| written.set("shot", &Map::from_iter([("enhanced".to_owned(), edited.clone())])).map(drop)).unwrap();
+    assert_eq!(project.folder.written().unwrap().get("shot").unwrap().get("enhanced").unwrap()[TOOL]["manual"], json!(true));
+    let dir = project.folder.dir.clone();
+    drop(project);
+    api.down().await.unwrap();
+
+    let api = build_test_api(&root.path().join("again"));
+    let project = api.projects.open(&api, &dir).unwrap();
+    let held = node(&api, &project).await["enhanced"][TOOL].clone();
+    assert_eq!((&held["prompt"], held.get("manual")), (&json!("Edited by hand."), None));
+    rewritten(&project);
+    assert_eq!(node(&api, &project).await["enhanced"][TOOL]["prompt"], json!(REWRITTEN));
+    api.down().await.unwrap();
+}

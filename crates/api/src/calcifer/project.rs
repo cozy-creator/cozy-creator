@@ -843,7 +843,7 @@ pub struct Asset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<String>,
     /// What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
-    /// is stale, and a render sends Original.
+    /// is stale, and a render doesn't send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
     /// Its state by output name (`video`, `image`, `latents`).

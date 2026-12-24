@@ -38,205 +38,102 @@ macro_rules! video_params {
     };
 }
 
-fn qwen35_ask_req(i: &qwen3_5::AskInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: i.schema.as_ref(),
-        tools: i.tools.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
+macro_rules! ask_req {
+    ($i:expr) => {{
+        let i = $i;
+        LlmAskRequest {
+            prompt: &i.prompt,
+            images: &i.images,
+            videos: &i.videos,
+            prompts: &i.prompts,
+            messages: &i.messages,
+            system: &i.system,
+            thinking: i.thinking,
+            reasoning_effort: i.reasoning_effort.as_deref(),
+            max_tokens: i.max_tokens,
+            temperature: i.temperature,
+            top_p: i.top_p,
+            top_k: i.top_k,
+            seed: i.seed,
+            presence_penalty: i.presence_penalty,
+            stop: &i.stop,
+            video: video_params!(i),
+            schema: i.schema.as_ref(),
+            tools: i.tools.as_ref(),
+            draft_policy: i.draft_policy.as_deref(),
+            batch_output: true,
+        }
+    }};
 }
 
-fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &[],
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: Some(i.max_tokens),
-        temperature: Some(i.temperature),
-        top_p: Some(i.top_p),
-        top_k: None,
-        seed: Some(i.seed),
-        presence_penalty: Some(i.presence_penalty),
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: None,
-        tools: None,
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
+macro_rules! caption_ask_req {
+    ($i:expr) => {{
+        let i = $i;
+        LlmAskRequest {
+            prompt: &i.prompt,
+            images: &i.images,
+            videos: &i.videos,
+            prompts: &i.prompts,
+            messages: &[],
+            system: &i.system,
+            thinking: i.thinking,
+            reasoning_effort: i.reasoning_effort.as_deref(),
+            max_tokens: Some(i.max_tokens),
+            temperature: Some(i.temperature),
+            top_p: Some(i.top_p),
+            top_k: None,
+            seed: Some(i.seed),
+            presence_penalty: Some(i.presence_penalty),
+            stop: &i.stop,
+            video: video_params!(i),
+            schema: None,
+            tools: None,
+            draft_policy: i.draft_policy.as_deref(),
+            batch_output: true,
+        }
+    }};
 }
 
+macro_rules! turn_req {
+    ($i:expr, messages: $messages:expr, top_k: $top_k:expr, schema: $schema:expr, tools: $tools:expr) => {{
+        let i = $i;
+        LlmPromptTurnRequest {
+            prompt: &i.prompt,
+            messages: $messages,
+            system: &i.system,
+            thinking: i.thinking,
+            reasoning_effort: i.reasoning_effort.as_deref(),
+            max_tokens: i.max_tokens,
+            temperature: i.temperature,
+            top_p: i.top_p,
+            top_k: $top_k,
+            seed: i.seed,
+            presence_penalty: i.presence_penalty,
+            schema: $schema,
+            tools: $tools,
+            draft_policy: i.draft_policy.as_deref(),
+        }
+    }};
+}
+
+fn qwen35_ask_req(i: &qwen3_5::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
+fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
 fn qwen35_write_req(i: &qwen3_5::WriteInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: None,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        schema: i.schema.as_ref(),
-        tools: i.tools.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
-fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: i.schema.as_ref(),
-        tools: i.tools.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
-}
-
+fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
 fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        messages: &[],
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        schema: None,
-        tools: None,
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &[], top_k: i.top_k, schema: None, tools: None)
 }
-
 fn qwen3_write_req(i: &qwen3::WriteInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        schema: i.schema.as_ref(),
-        tools: i.tools.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &i.messages, top_k: i.top_k, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
-fn qwen4_ask_req(i: &qwen4::AskInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: i.top_k,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: i.schema.as_ref(),
-        tools: i.tools.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
-}
-
-fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> {
-    LlmAskRequest {
-        prompt: &i.prompt,
-        images: &i.images,
-        videos: &i.videos,
-        prompts: &i.prompts,
-        messages: &[],
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: Some(i.max_tokens),
-        temperature: Some(i.temperature),
-        top_p: Some(i.top_p),
-        top_k: None,
-        seed: Some(i.seed),
-        presence_penalty: Some(i.presence_penalty),
-        stop: &i.stop,
-        video: video_params!(i),
-        schema: None,
-        tools: None,
-        draft_policy: i.draft_policy.as_deref(),
-        batch_output: true,
-    }
-}
-
+fn qwen4_ask_req(i: &qwen4::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
+fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
 fn qwen4_write_req(i: &qwen4::WriteInput) -> LlmPromptTurnRequest<'_> {
-    LlmPromptTurnRequest {
-        prompt: &i.prompt,
-        messages: &i.messages,
-        system: &i.system,
-        thinking: i.thinking,
-        reasoning_effort: i.reasoning_effort.as_deref(),
-        max_tokens: i.max_tokens,
-        temperature: i.temperature,
-        top_p: i.top_p,
-        top_k: None,
-        seed: i.seed,
-        presence_penalty: i.presence_penalty,
-        schema: i.schema.as_ref(),
-        tools: i.tools.as_ref(),
-        draft_policy: i.draft_policy.as_deref(),
-    }
+    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
 fn fallback_ask(op: &'static str, req: &LlmAskRequest<'_>) -> Result<strassen_model::LlmResolvedPlan> {

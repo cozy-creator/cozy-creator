@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
+    format::{self, Doc, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::api::{Api, Refusal};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 10] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED];
+const OWN: [&str; 11] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -49,6 +49,8 @@ pub(super) struct View {
     pub text: Option<String>,
     /// Per-model enhanced prompts (`enhanced[model_key] -> { prompt, negative_prompt }`).
     pub enhanced: BTreeMap<String, EnhancedPrompt>,
+    /// What rewrites its prompt, when the box says: `off` for nothing.
+    pub rewriter: Option<String>,
     /// Its tool's fields, `models` and `lora` as the box holds them, an Edit's `tracks` as the wire's `timeline`.
     pub fields: Map<String, Value>,
     pub approved: Option<u32>,
@@ -92,6 +94,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         tool,
         description: text("description").map(|words| words.trim().to_owned()).unwrap_or_default(),
         enhanced: format::enhanced_map(held.get(ENHANCED)).unwrap_or_default(),
+        rewriter: format::rewriter_choice(held.get(REWRITER)).ok().flatten(),
         fields,
         approved,
     }
@@ -257,8 +260,15 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     if let Some(id) = &view.tool {
         node.insert(id.clone(), Value::Object(block(&view.fields, tool)));
     }
+    if let Some(rewriter) = &view.rewriter {
+        node.insert(REWRITER.to_owned(), json!(rewriter));
+    }
     if !view.enhanced.is_empty() {
-        node.insert(ENHANCED.to_owned(), format::enhanced_to_value(&view.enhanced));
+        let mut enhanced = format::enhanced_to_value(&view.enhanced);
+        for held in enhanced.as_object_mut().into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut) {
+            held.entry("active").or_insert(json!(false));
+        }
+        node.insert(ENHANCED.to_owned(), enhanced);
     }
     let mut older = 0;
     if view.kind != TEXT {
@@ -395,7 +405,17 @@ async fn project_nodes(api: &Arc<Api>, project: &Arc<super::Project>, names: &[S
         [] => written.boxes.iter().map(|held| (held.name.clone(), None)).collect(),
         names => names.iter().map(|name| named(&written, name)).collect::<Result<_, _>>()?,
     };
-    let views: Vec<(View, Option<u32>)> = wanted.iter().filter_map(|(name, one)| Some((view(written.get(name)?, &lock, folder), *one))).collect();
+    let mut views: Vec<(View, Option<u32>)> = wanted.iter().filter_map(|(name, one)| Some((view(written.get(name)?, &lock, folder), *one))).collect();
+    // A rewrite that a render wouldn't send as things stand isn't active (`Doc::enhanced_in_force`).
+    if views.iter().any(|(view, _)| !view.enhanced.is_empty())
+        && let Ok(doc) = Doc::of(folder, &written, &lock)
+    {
+        let stand = doc.stand(&lock);
+        for (view, _) in &mut views {
+            let sent = doc.find(&view.name).filter(|&i| doc.enhanced_in_force(i, &stand).is_some()).and_then(|i| doc.assets[i].active_model_key());
+            view.enhanced.iter_mut().for_each(|(key, held)| held.active = sent.as_ref() == Some(key));
+        }
+    }
     let tools = tools(api, views.iter().filter_map(|(view, _)| view.tool.clone()), &folder.dir).await;
     let rev = node::rev_of(&heads);
     let mut answer = Nodes { rev: rev.clone(), ..Nodes::default() };

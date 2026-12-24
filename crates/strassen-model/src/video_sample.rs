@@ -11,11 +11,23 @@ use std::path::{Path, PathBuf};
 use strassen::adapter::SafetensorsArchive;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::prelude::*;
+use strassen_media::fit::fit_resampled_rgb8_frames;
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, try_decode_wav_stereo_f32,
 };
+use strassen_media::tiling::{
+    slice_axis_f32, stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+};
 
 use crate::error::{ModelError, Result};
+
+#[inline]
+fn video_invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
+    AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: err.to_string(),
+    }
+}
 
 /// Normalize `-0.0` to `+0.0` and return exact IEEE-754 binary32 bits for map lookup keys.
 #[inline]
@@ -507,6 +519,153 @@ pub fn decode_audio_file_stereo_f32(
         ModelError::InvalidInput(format!("audio decode {} failed: {e}", path.display()))
     })?;
     Ok((aud.left, aud.right))
+}
+
+/// Decoded, temporally resampled, and spatially cover-fitted RGB8 video clip with optional stereo audio.
+#[derive(Debug, Clone)]
+pub struct DecodedResampledVideo {
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: usize,
+    pub fps: f64,
+    pub rgb_frames: Vec<u8>,
+    pub audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+/// Resample and cover-fit an in-memory RGB8 frame buffer onto `target_fps` and `dst_size`,
+/// optionally trimming stereo PCM audio to the resampled frame count.
+#[allow(clippy::too_many_arguments)]
+pub fn resample_inline_video_rgb8(
+    raw_frames: &[u8],
+    num_frames: usize,
+    src_fps: f64,
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    target_fps: f64,
+    max_target_frames: Option<usize>,
+    max_aspect_ratio: Option<u32>,
+    audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+    audio_sample_rate: Option<u32>,
+) -> Result<DecodedResampledVideo> {
+    let mut indices = resample_frame_indices(num_frames, src_fps, target_fps);
+    if let Some(max_f) = max_target_frames {
+        indices.truncate(max_f);
+    }
+    let resampled_frames = indices.len();
+    let rgb_frames = fit_resampled_rgb8_frames(
+        raw_frames,
+        num_frames,
+        &indices,
+        src_size,
+        dst_size,
+        max_aspect_ratio,
+    )
+    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let trimmed_audio = audio_sample_rate.and_then(|sr| {
+        trim_stereo_audio_to_frames(audio_stereo, resampled_frames, target_fps, sr)
+    });
+    Ok(DecodedResampledVideo {
+        width: dst_size.0,
+        height: dst_size.1,
+        num_frames: resampled_frames,
+        fps: target_fps,
+        rgb_frames,
+        audio_stereo: trimmed_audio,
+    })
+}
+
+/// Probe and decode a staged video file, resampling onto `target_fps`, resolving target canvas via
+/// `resolve_dst_size(src_w, src_h)`, cover-fitting every frame, and optionally decoding & trimming
+/// stereo audio at `audio_sample_rate`.
+pub fn decode_video_file_resampled_rgb8(
+    path: &Path,
+    target_fps: f64,
+    max_target_frames: Option<usize>,
+    audio_sample_rate: Option<u32>,
+    max_aspect_ratio: Option<u32>,
+    resolve_dst_size: impl FnOnce(u32, u32) -> Result<(u32, u32)>,
+) -> Result<DecodedResampledVideo> {
+    let probe = Mp4Reader::probe(path).map_err(|e| {
+        ModelError::InvalidInput(format!("Mp4Reader::probe {} failed: {e}", path.display()))
+    })?;
+    let src_fps = probe.fps();
+    let max_src_frames = max_target_frames.map(|max_f| {
+        if !src_fps.is_finite() || src_fps <= 0.0 || (src_fps - target_fps).abs() <= 0.05 {
+            max_f
+        } else {
+            (((max_f as f64) * src_fps / target_fps).ceil() as usize).saturating_add(2)
+        }
+    });
+    let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, max_src_frames).map_err(|e| {
+        ModelError::InvalidInput(format!("Mp4Reader video decode {} failed: {e}", path.display()))
+    })?;
+    let dst_size = resolve_dst_size(decoded.width, decoded.height)?;
+    let mut video = resample_inline_video_rgb8(
+        &decoded.data,
+        decoded.frame_count,
+        src_fps,
+        (decoded.width, decoded.height),
+        dst_size,
+        target_fps,
+        max_target_frames,
+        max_aspect_ratio,
+        None,
+        None,
+    )?;
+    if let Some(sr) = audio_sample_rate
+        && probe.has_audio
+    {
+        let audio_dur =
+            max_target_frames.map(|_| ((video.num_frames as f64) / target_fps) + 0.1);
+        let aud = Mp4Reader::read_audio_stereo_f32(path, sr, None, audio_dur).map_err(|e| {
+            ModelError::InvalidInput(format!("Mp4Reader audio decode failed: {e}"))
+        })?;
+        video.audio_stereo =
+            trim_stereo_audio_to_frames(Some((aud.left, aud.right)), video.num_frames, target_fps, sr);
+    }
+    Ok(video)
+}
+
+// ============================================================================
+// Generic Batched Host-Tile Stitching
+// ============================================================================
+
+/// Stitch a batched `[num_rows * num_cols, ...]` [`HostTensor`] tile grid into `[1, ...]` `f32`,
+/// taking the zero-copy Rayon 16-bit fast path for `BF16`/`FP16` and falling back to `f32`.
+pub fn stitch_host_tiles(
+    out_h: &HostTensor,
+    num_rows: usize,
+    num_cols: usize,
+    y_overlaps: &[usize],
+    x_overlaps: &[usize],
+) -> AuthorResult<(Vec<f32>, Vec<usize>)> {
+    if matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
+        return stitch_batched_tiles_16bit_to_ncthw_f32(
+            out_h.bytes(),
+            out_h.dtype() == DType::Fp16,
+            out_h.shape(),
+            num_rows,
+            num_cols,
+            y_overlaps,
+            x_overlaps,
+        )
+        .map_err(|e| video_invalid_op("stitch_host_tiles", e));
+    }
+    let out_f32 = out_h.to_f32()?;
+    let out_sh = out_h.shape().to_vec();
+    let mut rows = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        let mut row = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            row.push(
+                slice_axis_f32(&out_f32, &out_sh, 0, r * num_cols + c, 1)
+                    .map_err(|e| video_invalid_op("stitch_host_tiles", e))?,
+            );
+        }
+        rows.push(row);
+    }
+    stitch_tiles_f32(&rows, y_overlaps, x_overlaps)
+        .map_err(|e| video_invalid_op("stitch_host_tiles", e))
 }
 
 #[cfg(test)]

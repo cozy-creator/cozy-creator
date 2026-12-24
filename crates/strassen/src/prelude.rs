@@ -201,7 +201,8 @@ pub use crate::author::child::{
     CancelToken, Child, ChildByteGrant, ChildEvent, ChildEvents, Children, Operation,
 };
 pub use crate::author::facade::{
-    Bindings, Conditioning, Request, Reusable, Seed, State, StateBindings, Steps, Tensor,
+    Bindings, Conditioning, Request, Reusable, SampleOutcome, Seed, State, StateBindings, Steps,
+    Tensor, YieldCheck,
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::llm::{

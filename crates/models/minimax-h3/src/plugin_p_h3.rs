@@ -18,17 +18,17 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
-    aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame_with_options,
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, outpaint_paste_allowed,
     resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
+use strassen_model::geometry::validated_edit_frame;
 use strassen_model::{
-    BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRefMedia, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, detect_component_quant_lane, prefetch_checkpoint_needs,
+    BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRequest, TypedPrepareCtx,
+    WeightSlots, detect_component_quant_lane, prefetch_checkpoint_needs, resolve_prepared_or,
 };
 use tensorfs::store::Checkpoint;
 
@@ -49,12 +49,11 @@ use crate::p_h3_image::{
 use crate::plugin_image_shared::{
     H3ImageDecodeSpec, H3ImageHintSpec, H3ImageSampleMode, H3ImageSampleParams,
     PreparedImageReference, ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
-    build_edit_preserve_source, build_h3_image_hints, build_h3_image_mount_plan,
-    convert_edit_frame, decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op,
+    apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_hints,
+    build_h3_image_mount_plan, decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op,
     open_staged_references, parse_megapixels_and_aspect, parse_prompt_references,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed,
-    resolve_prepared_or_fallback, sample_h3_image_dit, stage_prepared_image_refs,
-    unpatchify_h3_target_rows, validate_even_latent_grid,
+    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
+    stage_prepared_image_refs, unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
@@ -144,32 +143,6 @@ pub fn format_ph3_preformatted_prompt(prompt: &str, num_pictures: usize, edit: b
     out
 }
 
-pub fn p_h3_image_text_encode_request(
-    prompt: &str,
-    references: Vec<TextEncodeRefMedia>,
-    is_edit_target: bool,
-    expected_hidden_dim: Option<usize>,
-) -> TextEncodeRequest {
-    let mode = if references.is_empty() { "t2va" } else { "ref2va" };
-    let mut formatted = ph3_encoded_prompt(prompt, is_edit_target && !references.is_empty());
-    if formatted.is_empty() && references.is_empty() {
-        formatted.push(' ');
-    }
-    let layers: Vec<i32> = PH3_IMAGE_TEXT_LAYERS[..4].iter().map(|&l| l as i32).collect();
-    let mut req = TextEncodeRequest::new(formatted, 0)
-        .with_layer_indices(layers)
-        .with_hf_hidden_state_index(false)
-        .with_include_final_norm(true)
-        .with_concat_layers(true)
-        .with_chat_template_tokens(false, true)
-        .with_qwen3vl_mode(mode)
-        .with_references(references);
-    if let Some(dim) = expected_hidden_dim {
-        req = req.with_expected_hidden_dim(dim);
-    }
-    req
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_normalized_ph3(
     upscale: bool,
@@ -212,7 +185,7 @@ fn build_normalized_ph3(
         aspect_ratio,
         references,
         has_edit_target: !upscale && found_edit,
-        edit_frame: convert_edit_frame(edit_frame_opt)?,
+        edit_frame: validated_edit_frame(edit_frame_opt.map(|f| f.to_rect()))?,
         upscale,
         denoise,
         seed: seed_opt.unwrap_or(42),
@@ -276,37 +249,6 @@ pub fn ph3_vae_decode_headroom_bytes(width: u32, height: u32) -> u64 {
     }
 }
 
-pub fn apply_explicit_ph3_image_edit_frame(
-    req: &NormalizedPH3ImageRequest,
-    ref_decoded: &mut [(u32, u32, Vec<u8>)],
-    target_width: u32,
-    target_height: u32,
-) -> strassen::Result<Option<Vec<u8>>> {
-    if req.upscale {
-        return Ok(None);
-    }
-    let Some(frame) = req.edit_frame else {
-        return Ok(None);
-    };
-    let fill = match PH3_IMAGE_OUTPAINT_STRATEGY {
-        OutpaintStrategy::PaddedCanvas { fill } => fill,
-        _ => OutpaintFill::EdgeSmear,
-    };
-    let mut mask = None;
-    if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
-        && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
-    {
-        let p = prepare_edit_frame_with_options(
-            rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX,
-            fill,
-        )
-        .map_err(Error::Config)?;
-        mask = p.mask_gray;
-        (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
-    }
-    Ok(mask)
-}
-
 pub fn resolve_p_h3_image_components_from_weights(
     weights: &WeightSlots,
 ) -> strassen::Result<(Arc<Checkpoint>, String, Arc<Checkpoint>, &'static str)> {
@@ -365,7 +307,7 @@ fn cover_crop_if_needed(rgb: &[u8], w: u32, h: u32, vw: u32, vh: u32) -> AuthorR
 
 #[entrypoint(package = "_/p-h3-image")]
 async fn generate(req: &mut Request<'_>, input: PH3ImageGenerateInputs) -> AuthorResult<Image> {
-    let layout = resolve_prepared_or_fallback(req, "p_h3_image::generate", || {
+    let layout = resolve_prepared_or(req, "p_h3_image::generate", || {
         let f = input.into_fields();
         let mut norm = build_normalized_ph3(
             false, f.prompt, None, f.aspect_ratio, f.megapixels, None, f.seed, f.edit_frame,
@@ -379,7 +321,7 @@ async fn generate(req: &mut Request<'_>, input: PH3ImageGenerateInputs) -> Autho
 
 #[entrypoint(package = "_/p-h3-image")]
 async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Image> {
-    let layout = resolve_prepared_or_fallback(req, "p_h3_image::upscale", || {
+    let layout = resolve_prepared_or(req, "p_h3_image::upscale", || {
         let f = input.into_fields();
         let mut norm = build_normalized_ph3(
             true, PromptInput::default(), Some(f.image), None, Some(f.megapixels), Some(f.denoise), f.seed, None,
@@ -417,7 +359,14 @@ async fn run_ph3_entrypoint<'r>(
     let (target_width, target_height) =
         resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?;
     let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-    let outpaint_mask = apply_explicit_ph3_image_edit_frame(norm, &mut ref_decoded, target_width, target_height)?;
+    let (outpaint_mask, _) = if norm.upscale {
+        (None, None)
+    } else {
+        apply_h3_edit_frame(
+            norm.edit_frame, &mut ref_decoded, target_width, target_height, vae_grid,
+            PH3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+        )?
+    };
     let paste_allowed = match (norm.edit_frame, picture1_dims) {
         (Some(frame), Some((w, h))) if !norm.upscale => {
             outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, target_width, target_height)
@@ -764,15 +713,6 @@ pub fn p_h3_image_taps() -> Taps {
         ],
         LayerPack::Concat,
     )
-}
-
-/// Build a canonical P-H3-Image [`TextEncode`] specification with mixed intermediate + `FinalNorm`
-/// taps and ordered multimodal references (images and/or short video clips).
-pub fn p_h3_image_encode<'a>(prompt: &'a str, media: &'a [Media]) -> TextEncode<'a> {
-    TextEncode::raw(&qwen_lm::qwen3_vl::MODEL, prompt)
-        .with_media(media)
-        .with_taps(p_h3_image_taps())
-        .with_special(false, true)
 }
 
 /// Declarative pure typed `#[entrypoint]` package for **P-H3-Image** (`_/p-h3-image`).

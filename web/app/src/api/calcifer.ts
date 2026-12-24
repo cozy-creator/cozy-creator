@@ -221,7 +221,7 @@ starred?: boolean,
 inputs?: string | null,
 /**
  * What an Enhanced draft written now is written from: its Original prompt and what it references. A draft whose `basis` differs
- * is stale, and a render sends Original.
+ * is stale, and a render doesn't send it.
  */
 basis?: string | null,
 /**

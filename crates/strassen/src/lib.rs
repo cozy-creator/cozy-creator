@@ -109,8 +109,7 @@ pub use crate::shape::Layout;
 pub use crate::manifest::{SideFileTable, TensorNeedSet, WeightManifest};
 pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 pub use crate::yield_gate::{
-    StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
-    YieldWaitOutcome,
+    StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle, YieldWaitOutcome,
 };
 
 /// Internal low-level runtime, FFI, and v0 compatibility modules.
