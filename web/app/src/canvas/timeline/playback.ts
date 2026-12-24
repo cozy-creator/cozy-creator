@@ -10,6 +10,13 @@ export interface Playback {
   seek(frame: number): void
 }
 
+/** The number of the frame stamped `at` seconds, or null when the stamp can't be right. The player's clock can run a few frames ahead of the
+ *  picture. Firefox stamps in seconds, not microseconds, so there every frame would read as 0. */
+function frameStamped(at: number, clock: number, rate: number): number | null {
+  const frame = Math.round(at * rate)
+  return Math.abs(clock - at) < (frame ? 0.5 : 1 / rate) ? frame : null
+}
+
 /** One `<video>` as a Playback, its frame read each animation frame while it plays. Before it's open, play or a seek asks it open (`start`),
  *  and the frame wanted is shown once it is. */
 export class VideoPlayback implements Playback {
@@ -19,6 +26,8 @@ export class VideoPlayback implements Playback {
   readonly length = signal(0)
   /** Its player is full screen (cl-1080): its track goes there with it. */
   readonly full = signal(false)
+  /** It has a video's own picture to save, not the still shown before one. */
+  readonly pictured = signal(false)
   /** Opens the player when there's nothing to drive yet. */
   start: () => void = () => {}
   private video: HTMLVideoElement | null = null
@@ -37,10 +46,12 @@ export class VideoPlayback implements Playback {
     if (!video) {
       this.playing.set(false)
       this.length.set(0)
+      this.pictured.set(false)
       return false
     }
     const read = () => this.frame.set(Math.round(video.currentTime * this.fps))
     const measured = () => this.length.set(Number.isFinite(video.duration) ? Math.round(video.duration * this.fps) : 0)
+    const pictured = () => this.pictured.set(video.readyState >= 2 && video.videoWidth > 0)
     const tick = () => {
       read()
       this.raf = requestAnimationFrame(tick)
@@ -55,7 +66,7 @@ export class VideoPlayback implements Playback {
       cancelAnimationFrame(this.raf)
       read()
     }
-    const events: Array<[string, () => void]> = [["play", played], ["pause", stopped], ["ended", stopped], ["seeked", read], ["loadedmetadata", read], ["durationchange", measured]]
+    const events: Array<[string, () => void]> = [["play", played], ["pause", stopped], ["ended", stopped], ["seeked", read], ["loadedmetadata", read], ["durationchange", measured], ["loadeddata", pictured], ["emptied", pictured]]
     for (const [name, heard] of events) video.addEventListener(name, heard)
     const offAudio = bindPlayerAudio(video)
     this.off = () => {
@@ -63,6 +74,7 @@ export class VideoPlayback implements Playback {
       for (const [name, heard] of events) video.removeEventListener(name, heard)
     }
     measured()
+    pictured()
     const held = this.wanted
     this.wanted = null
     if (held !== null) {
@@ -78,6 +90,36 @@ export class VideoPlayback implements Playback {
     if (!video) return this.start()
     if (video.paused) void video.play().catch(() => {})
     else video.pause()
+  }
+
+  /** Freeze the pixels now. A seek, pause or change of take during PNG encoding
+   * must not change which view gets saved. Never include the player controls.
+   * `rate` and `frames`: the video's own, as measured. Its frame has a number only when they fill its length: a variable
+   * rate can be measured as thousands a second. */
+  capture(rate?: number | null, frames?: number | null): { png: Promise<Blob>; frame: number | null; aspect: number } {
+    const video = this.video
+    if (!video || video.readyState < 2 || video.seeking || !video.videoWidth || !video.videoHeight) {
+      throw new Error("Wait for the video frame to appear.")
+    }
+    const still = document.createElement("canvas")
+    still.width = video.videoWidth
+    still.height = video.videoHeight
+    const context = still.getContext("2d")
+    if (!context) throw new Error("Could not read the video frame.")
+    // The audio clock can run ahead of the visible picture under load. Read
+    // pixels and presentation time from one frame or omit the frame number.
+    const picture = typeof VideoFrame === "function" ? new VideoFrame(video) : null
+    const steady = rate && frames && Math.abs(video.duration - frames / rate) < 0.1
+    const frame = picture && steady ? frameStamped(picture.timestamp / 1_000_000, video.currentTime, rate) : null
+    try {
+      context.drawImage(picture ?? video, 0, 0, still.width, still.height)
+    } finally {
+      picture?.close()
+    }
+    const png = new Promise<Blob>((resolve, reject) => {
+      still.toBlob(blob => blob ? resolve(blob) : reject(new Error("Could not encode the video frame.")), "image/png")
+    })
+    return { png, frame, aspect: still.width / still.height }
   }
 
   seek(frame: number) {

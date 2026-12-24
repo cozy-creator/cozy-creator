@@ -258,6 +258,9 @@ export interface Pushes {
   placed: Record<string, number>
 }
 
+/** A captured picture can be placed as soon as its pixels are latched, before encoding finishes. */
+export type PendingImage = { name: string; aspect: number; ready: Promise<File> }
+
 /** Typed host/UI integration ports replacing legacy mutable callback-bag fields. */
 export interface CanvasPorts {
   enterFocus: (room: { x: number; y: number; width: number; height: number } | null) => void
@@ -275,7 +278,7 @@ export interface CanvasPorts {
   leaveHere: () => void
   openHere: (name: string) => void
   duplicate: (names: string[]) => void
-  placeFiles: (files: File[], then: (name: string) => void, near?: string) => void
+  placeFiles: (files: File[] | PendingImage, then: (name: string) => void, near?: string) => void
   fitHere: (only?: boolean) => void
   hereRenamed: (name: string) => void
   machines: () => string[]
@@ -5203,6 +5206,9 @@ export class CanvasStore {
     if (!id) return
     const words = this.history.wordsOf(target)
     const shown = this.showStep(target, back)
+    // An import undone before it landed had only a temporary name and no
+    // record to restore locally. A targeted read cannot confirm its removal.
+    const pendingImport = this.history.stepOf(target)?.after?.some(snap => snap.node && !snap.record)
     this.history.mark(target, back)
     this.typing = null
     const verb = back ? "undo" : "redo"
@@ -5216,6 +5222,7 @@ export class CanvasStore {
       send: (once, action) => this.client[verb](id, target, { once, action }),
       done: (answer) => {
         shown.settle()
+        if (pendingImport) this.ports.readWhole()
         if (answer.lost?.length) {
           dismiss(note)
           this.stepped = this.note(`${back ? "Undone" : "Redone"}: ${words}. ${lostSaid(answer.lost)}`, undefined, {

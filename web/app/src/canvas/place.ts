@@ -12,6 +12,7 @@ import {
   type CarriedFile,
   type MediaKind,
   type NodeRecord,
+  type PendingImage,
   type PlacingStage,
   type Pushes,
 } from "./CanvasStore"
@@ -104,17 +105,24 @@ export class Placer {
    *  (or centred about `point` when `centred` is true), with no focus. With `then`, none asks: it's told the name each gets. `edit`: what they're part of.
    *  A picture is placed once its shape is read and it's decoded, all of a drop together: each box is there at its own shape, showing its own file, and stays as it is
    *  while the file goes to Calcifer (cl-918). */
-  add(files: File[], point: { x: number; y: number }, then?: (name: string) => void, edit?: string, centred = false) {
+  add(files: File[] | PendingImage, point: { x: number; y: number }, then?: (name: string) => void, edit?: string, centred = false) {
+    if (!Array.isArray(files)) {
+      // Reserve the import in history and the outbox now. Otherwise Undo during
+      // PNG encoding targets the previous project edit.
+      files.ready.catch(() => {}) // an earlier upload may still own the queue
+      return this.lay([files], [], point, then, edit, centred)
+    }
     void Promise.all(files.map((file) => (mediaOf(file) === "image" ? readied(file) : undefined))).then((pictures) => this.lay(files, pictures, point, then, edit, centred))
   }
 
-  private lay(files: File[], pictures: (Readied | undefined)[], point: { x: number; y: number }, then: ((name: string) => void) | undefined, edit: string | undefined, centred: boolean) {
+  private lay(files: (File | PendingImage)[], pictures: (Readied | undefined)[], point: { x: number; y: number }, then: ((name: string) => void) | undefined, edit: string | undefined, centred: boolean) {
     if (!this.store.active) {
       for (const picture of pictures) if (picture) URL.revokeObjectURL(picture.url)
       return
     }
     const placing = files.map((file, i) => {
-      const media = mediaOf(file)
+      const media: MediaKind = "ready" in file ? "image" : mediaOf(file)
+      const aspect = "ready" in file ? file.aspect : pictures[i]?.aspect
       const stem = stemName(file.name) || "file"
       const placingInfo = { media, stage: "waiting" as const, stem, abort: new AbortController() }
       const tempRecord: NodeRecord = {
@@ -124,10 +132,10 @@ export class Placer {
         overlay: { kind: "creating", tempId: asNodeId(`placing-probe:${i}`), stage: "placing", seq: NOT_YET, placing: placingInfo },
         pose: { kind: "synced", card: { x: 0, y: 0 } },
         render: QUIET_RENDER,
-        ui: { aspect: pictures[i]?.aspect },
+        ui: { aspect },
       }
       // As tall as it is drawn, and the room it keeps under it: no box of the drop lies on another, so none of them moves.
-      return { file, media, stem, placingInfo, aspect: pictures[i]?.aspect, tall: heightFor(tempRecord, CARD_WIDTH) + underOf(tempRecord) }
+      return { file, media, stem, placingInfo, aspect, tall: heightFor(tempRecord, CARD_WIDTH) + underOf(tempRecord) }
     })
     const block = tile(placing.map(({ tall }) => ({ w: CARD_WIDTH, h: tall })), { gapX: GAP, gapY: GAP })
     const left = centred ? point.x - block.w / 2 : point.x - CARD_WIDTH / 2
@@ -288,13 +296,14 @@ export class Placer {
   }
 
   /** `own`: `edit` is this file's alone, its step made once it's named. */
-  private async run(key: string, file: File, signal: AbortSignal, dropped: { x: number; y: number; w: number }, then: ((name: string) => void) | undefined, edit: string, own: boolean) {
+  private async run(key: string, file: File | PendingImage, signal: AbortSignal, dropped: { x: number; y: number; w: number }, then: ((name: string) => void) | undefined, edit: string, own: boolean) {
     const owed = this.store.outbox.owing()
     let queued = false
     try {
       await this.project()
       signal.throwIfAborted()
-      const bytes = inLine(() => this.hashAndSend(key, file, signal), signal)
+      const ready = "ready" in file ? file.ready : file
+      const bytes = inLine(async () => this.hashAndSend(key, await ready, signal), signal)
       bytes.catch(() => {})
       const named = this.store.whenNamed(key, signal)
       await Promise.race([named, bytes.then(() => named)])
@@ -312,12 +321,14 @@ export class Placer {
         if (!(error instanceof ApiError && error.body.code === "file_not_held")) throw error
         const digest = await bytes
         const again = this.store.outbox.owing()
-        await inLine(() => this.send(key, file, digest, signal), signal).finally(again)
+        await inLine(async () => this.send(key, await ready, digest, signal), signal).finally(again)
         const name = await this.ask(key, Promise.resolve(digest), dropped, edit, own, signal)
         then?.(name)
       }
     } catch (error) {
       if (!signal.aborted) say(file.name, error, { project: this.store.projectId ?? undefined })
+      // A closed project takes its notes with it. This one is of none, and names nothing in it.
+      else if (!this.store.active && "ready" in file) say("The project closed before the view you remembered was saved", undefined, { project: "" })
       if (!signal.aborted || queued) this.store.cancel(key, edit)
       // Its step was made, and nothing of it landed: there's nothing to undo.
       if (queued && own) this.store.history.forget(edit)
