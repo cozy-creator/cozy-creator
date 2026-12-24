@@ -21,6 +21,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "anima/image",
     "anima/quantize",
     "birefnet/remove_background",
+    "color-match/video",
     "face-identity/extract_faces",
     "face-identity/refine_faces",
     "face-identity/swap_face",
@@ -126,6 +127,11 @@ pub mod targets {
     pub mod birefnet {
         pub const PACKAGE: &str = "birefnet";
         pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
+    }
+    /// Canonical endpoint targets for `_/color-match`.
+    pub mod color_match {
+        pub const PACKAGE: &str = "color-match";
+        pub const VIDEO: &str = "color-match/video";
     }
     /// Canonical endpoint targets for `_/face-identity`.
     pub mod face_identity {
@@ -427,6 +433,19 @@ pub struct BirefnetRemoveBackgroundRequest {
 
 impl ModelRequest for BirefnetRemoveBackgroundRequest {
     const TARGET: &'static str = "birefnet/remove_background";
+}
+
+/// Request payload for `color-match/video`: Match the color of an edited SDR video to an aligned reference. Both clips must show the same single shot on the same frame clock. The optional grayscale mask video selects where to apply the correction (white applies it). Keep the edited framing and audio.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColorMatchVideoRequest {
+    pub video: MediaInput,
+    pub reference: MediaInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MediaInput>,
+}
+
+impl ModelRequest for ColorMatchVideoRequest {
+    const TARGET: &'static str = "color-match/video";
 }
 
 /// Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits.
@@ -3209,6 +3228,11 @@ impl<'a> CozyModels<'a> {
         BirefnetModels { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/color-match`.
+    pub fn color_match(&self) -> ColorMatchModels<'a> {
+        ColorMatchModels { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/face-identity`.
     pub fn face_identity(&self) -> FaceIdentityModels<'a> {
         FaceIdentityModels { ctx: self.ctx }
@@ -3385,6 +3409,24 @@ impl<'a> BirefnetModels<'a> {
 
     /// Build a [`CallSpec`] for `birefnet/remove_background` (for `CozyCtx::join_all` or memoized calls).
     pub fn remove_background_spec(&self, req: &BirefnetRemoveBackgroundRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/color-match`.
+#[derive(Clone, Copy)]
+pub struct ColorMatchModels<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> ColorMatchModels<'a> {
+    /// Invoke `color-match/video`.
+    pub async fn video(&self, req: ColorMatchVideoRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `color-match/video` (for `CozyCtx::join_all` or memoized calls).
+    pub fn video_spec(&self, req: &ColorMatchVideoRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

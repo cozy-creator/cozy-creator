@@ -16,6 +16,7 @@ members = [
     "crates/cozy-runtime",
     "crates/cozy-sdk",
     "crates/cozy-wasm-host",
+    "crates/workflows/color-match",
     "crates/cozytensors",
     "crates/engine",
     "crates/executor-api",

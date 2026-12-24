@@ -17,6 +17,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "anima/image",
     "anima/quantize",
     "birefnet/remove_background",
+    "color-match/video",
     "face-identity/extract_faces",
     "face-identity/refine_faces",
     "face-identity/swap_face",
@@ -133,6 +134,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "birefnet/remove_background",
         package: "birefnet",
         function: "remove_background",
+        internal: false,
+    },
+    TargetSpec {
+        target: "color-match/video",
+        package: "color-match",
+        function: "video",
         internal: false,
     },
     TargetSpec {
@@ -702,6 +709,12 @@ pub mod anima {
 pub mod birefnet {
     pub const PACKAGE: &str = "birefnet";
     pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
+}
+
+/// Canonical endpoint targets for `_/color-match`.
+pub mod color_match {
+    pub const PACKAGE: &str = "color-match";
+    pub const VIDEO: &str = "color-match/video";
 }
 
 /// Canonical endpoint targets for `_/face-identity`.

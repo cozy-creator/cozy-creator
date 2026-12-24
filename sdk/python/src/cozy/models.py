@@ -57,6 +57,7 @@ ModelTarget: TypeAlias = Literal[
     "anima/image",
     "anima/quantize",
     "birefnet/remove_background",
+    "color-match/video",
     "face-identity/extract_faces",
     "face-identity/refine_faces",
     "face-identity/swap_face",
@@ -153,6 +154,7 @@ ANIMA_GENERATE: Final[Literal["anima/generate"]] = "anima/generate"
 ANIMA_IMAGE: Final[Literal["anima/image"]] = "anima/image"
 ANIMA_QUANTIZE: Final[Literal["anima/quantize"]] = "anima/quantize"
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
+COLOR_MATCH_VIDEO: Final[Literal["color-match/video"]] = "color-match/video"
 FACE_IDENTITY_EXTRACT_FACES: Final[Literal["face-identity/extract_faces"]] = "face-identity/extract_faces"
 FACE_IDENTITY_REFINE_FACES: Final[Literal["face-identity/refine_faces"]] = "face-identity/refine_faces"
 FACE_IDENTITY_SWAP_FACE: Final[Literal["face-identity/swap_face"]] = "face-identity/swap_face"
@@ -249,6 +251,7 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     ANIMA_IMAGE,
     ANIMA_QUANTIZE,
     BIREFNET_REMOVE_BACKGROUND,
+    COLOR_MATCH_VIDEO,
     FACE_IDENTITY_EXTRACT_FACES,
     FACE_IDENTITY_REFINE_FACES,
     FACE_IDENTITY_SWAP_FACE,
@@ -383,6 +386,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "summary": "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.",
         "runtime": "strassen",
         "output": "image",
+        "internal": False,
+        "aliases": (),
+    },
+    COLOR_MATCH_VIDEO: {
+        "target": COLOR_MATCH_VIDEO,
+        "package": "color-match",
+        "function": "video",
+        "title": "Match color",
+        "summary": "Match the color of an edited SDR video to an aligned reference. Both clips must show the same single shot on the same frame clock. The optional grayscale mask video selects where to apply the correction (white applies it). Keep the edited framing and audio.",
+        "runtime": "strassen",
+        "output": "video",
         "internal": False,
         "aliases": (),
     },
@@ -1438,6 +1452,14 @@ class BirefnetRemoveBackgroundRequest(TypedDict, total=False):
     image: MediaInput
     output_mode: Literal["rgba", "white", "mask"]
     output_format: Literal["webp", "png"]
+
+
+class ColorMatchVideoRequest(TypedDict, total=False):
+    """Request payload for `color-match/video`: Match the color of an edited SDR video to an aligned reference. Both clips must show the same single shot on the same frame clock. The optional grayscale mask video selects where to apply the correction (white applies it). Keep the edited framing and audio."""
+
+    video: MediaInput
+    reference: MediaInput
+    mask: MediaInput | None
 
 
 class FaceIdentityExtractFacesRequest(TypedDict, total=False):
@@ -3135,6 +3157,46 @@ class BirefnetModels:
         """Invoke `birefnet/remove_background`."""
         return self._client.run(
             BIREFNET_REMOVE_BACKGROUND,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class ColorMatchModels:
+    """Typed endpoint helpers for `_/color-match`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def video(
+        self,
+        request: ColorMatchVideoRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `color-match/video`."""
+        return self._client.run(
+            COLOR_MATCH_VIDEO,
             request,
             project=project,
             on=on,
@@ -6301,6 +6363,7 @@ class CozyModels:
     def __init__(self, client: CozyClient) -> None:
         self.anima: Final[AnimaModels] = AnimaModels(client)
         self.birefnet: Final[BirefnetModels] = BirefnetModels(client)
+        self.color_match: Final[ColorMatchModels] = ColorMatchModels(client)
         self.face_identity: Final[FaceIdentityModels] = FaceIdentityModels(client)
         self.fibo_2: Final[Fibo2Models] = Fibo2Models(client)
         self.flux_2: Final[Flux2Models] = Flux2Models(client)
@@ -6347,6 +6410,9 @@ __all__: list[str] = [
     "BIREFNET_REMOVE_BACKGROUND",
     "BirefnetModels",
     "BirefnetRemoveBackgroundRequest",
+    "COLOR_MATCH_VIDEO",
+    "ColorMatchModels",
+    "ColorMatchVideoRequest",
     "CozyModels",
     "FACE_IDENTITY_EXTRACT_FACES",
     "FACE_IDENTITY_REFINE_FACES",
