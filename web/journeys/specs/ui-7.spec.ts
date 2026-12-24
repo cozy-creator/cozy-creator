@@ -2,6 +2,9 @@ import { expect, type Page, test } from "@playwright/test"
 import { createScratchProject, GPU_MACHINE, IMAGE_TOOL, PageHealthGuard, readInspection, runCozy, StepScreenshots, waitForCanvasReady } from "../harness"
 
 const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? "qwen3.5/write"
+const CHAT_MODEL = process.env.COZY_JOURNEY_CHAT_MODEL
+const CHAT = `${CHAT_TOOL}:
+    prompt: ""${CHAT_MODEL ? `\n    model: ${CHAT_MODEL}` : ""}`
 const DAY = "A wooden cabin beside a lake at noon, bright sunshine, blue sky"
 
 const FAST = `aspect_ratio: "1:1"
@@ -21,8 +24,7 @@ shot_2:
     ${FAST}
 chat:
   kind: text
-  ${CHAT_TOOL}:
-    prompt: ""
+  ${CHAT}
 `
 
 const chat = (page: Page) => page.locator("section.focus-viewport .chat")
@@ -141,7 +143,7 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     await done(page)
     await expect(turns(page).last().locator(".chat-answer .md")).toContainText("5")
     expect(await did(page).count()).toBe(before)
-    runCozy(["apply", "-f", "-"], proj.projectDir, `looker:\n  kind: text\n  ${CHAT_TOOL}:\n    prompt: ""\n    tools:\n      functions: [list_boxes, look_at]\n`)
+    runCozy(["apply", "-f", "-"], proj.projectDir, `looker:\n  kind: text\n  ${CHAT}\n    tools:\n      functions: [list_boxes, look_at]\n`)
     await page.getByRole("button", { name: "Back to canvas" }).click()
     await waitForCanvasReady(page)
     await expect.poll(() => readInspection(page, (insp) => insp.pointFor("looker", "body"))).toBeTruthy()
