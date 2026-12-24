@@ -17,6 +17,41 @@ use crate::{Engine, SmArch};
 const VOCAB: usize = 32;
 const D: usize = 64;
 const POOL: usize = 4;
+/// The words of the tokens, in the order the models would say them after an end of text. Not all fit where they come: a
+/// call's last tag needs a line of its own, and a number can't be `name`. Whatever is begun can be finished with them.
+const SCRIPT: [&str; VOCAB - 1] = [
+    "ok",
+    "so",
+    "arguments",
+    CALL,
+    "\n",
+    "{\"name\": \"",
+    "look",
+    "\", \"arguments\": {\"",
+    "at",
+    "\": \"",
+    "here",
+    "\"}}",
+    CALL_END,
+    "tags",
+    "{",
+    "\"name\"",
+    ": ",
+    "\"",
+    "x",
+    "b",
+    "é",
+    "\", ",
+    "\"tags\"",
+    ": [",
+    "1",
+    "2",
+    ", ",
+    "name",
+    "[",
+    "]",
+    "}",
+];
 
 type Last = for<'g> fn(&Ops<'g>, Value<'g>, &mut Kv<'g>) -> AuthorResult<Value<'g>>;
 
@@ -189,6 +224,16 @@ fn picture_rows<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>>
     })
 }
 
+/// The token both models would say after `id`: from any of them this comes by all the others.
+fn next(id: usize) -> usize {
+    (id * 5 + 3) % VOCAB
+}
+
+/// The token of `SCRIPT[at]`.
+fn scripted(at: usize) -> usize {
+    (0..=at).fold(1, |id, _| next(id))
+}
+
 /// Runs `check` with both models on the CPU, and on the GPU too in a build for one.
 fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     let store = Arc::new(CheckpointWeightStore::new());
@@ -203,7 +248,7 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     // Each token calls for another, unless what came before weighs more; the head is often right.
     let mut says = vec![0.0; VOCAB * D];
     for (i, row) in table(3).chunks(D).enumerate() {
-        says[(i * 5 + 3) % VOCAB * D..][..D].copy_from_slice(row);
+        says[next(i) * D..][..D].copy_from_slice(row);
     }
     let guesses: Vec<f32> = says
         .iter()
@@ -219,16 +264,10 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     store
         .insert_f32("m", "idx_norm.weight", [D], &[1.0; D])
         .unwrap();
-    let names: Vec<String> = (0..VOCAB)
-        .map(|i| {
-            if i == 1 {
-                "<|endoftext|>".into()
-            } else {
-                format!("t{i}")
-            }
-        })
-        .collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut names = ["<|endoftext|>"; VOCAB];
+    for (i, word) in SCRIPT.into_iter().enumerate() {
+        names[scripted(i)] = word;
+    }
 
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut engines = vec![Engine::cpu(SmArch::Sm120)];
@@ -282,7 +321,17 @@ fn say<'r>(
         draft,
         ..GenerateOptions::default()
     };
-    block_on(req.generate(s, &prompt.into().0, model, &opts))
+    answer(model, req, s, &prompt.into().0, &opts)
+}
+
+fn answer<'r>(
+    model: &'static Lm,
+    req: &mut Request<'r>,
+    s: &mut Session<'r>,
+    prompt: &Tokens,
+    opts: &GenerateOptions,
+) -> AuthorResult<Generated> {
+    block_on(req.generate(s, prompt, model, opts))
 }
 
 /// Every value kept for the tokens read so far, the draft head's too.
@@ -391,6 +440,124 @@ fn a_rejected_draft_leaves_nothing_behind() {
                 assert_as_if_read_once(model, req, &s, "partly right drafts");
             }
             assert!(0 < kept_drafts && kept_drafts < drafted);
+        });
+    });
+}
+
+#[test]
+fn a_held_answer_is_drafted_to_the_same_words() {
+    let object = |properties: serde_json::Value| {
+        let required: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
+        serde_json::json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+    };
+    let form = object(serde_json::json!({
+        "name": {"type": "string", "maxLength": 4},
+        "tags": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 22}, "maxItems": 3},
+    }));
+    let look = Function {
+        name: "look".into(),
+        description: String::new(),
+        parameters: object(serde_json::json!({"at": {"type": "string", "maxLength": 8}})),
+        strict: None,
+    };
+    let tools = Tools {
+        functions: vec![look],
+        choice: ToolChoice::Auto,
+        allowed: Vec::new(),
+        parallel: false,
+    };
+    let calls = Arc::new(Calls::new(&tools, CallForm::Json).unwrap());
+    let schema = Some(Grammar::JsonSchema(form.to_string()));
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            let (mut drafted, mut kept_drafts) = (0, 0);
+            for lead in [&[2, 9, 4][..], &[15, 10, 7, 6, 22], &[30]] {
+                // An object, and a call after words. Each begins where the script does.
+                for (before, grammar, calls) in [
+                    ("{", schema.clone(), None),
+                    ("so", None, Some(calls.clone())),
+                ] {
+                    let begins = SCRIPT.iter().position(|word| *word == before).unwrap();
+                    let mut prompt = Tokens::from_ids(lead);
+                    prompt.push(&[scripted(begins - 1) as u32]).unwrap();
+                    prompt.calls = calls;
+                    let greedy = |draft| GenerateOptions {
+                        max_tokens: 60,
+                        draft,
+                        grammar: grammar.clone(),
+                        ..GenerateOptions::default()
+                    };
+                    let mut plain = req.session("m");
+                    let want =
+                        answer(model, req, &mut plain, &prompt, &greedy(DraftPolicy::Off)).unwrap();
+                    assert_eq!(want.stop, StopReason::Eos, "{:?}", want.text);
+                    match &want.parts[..] {
+                        [Part::Text(text)] if grammar.is_some() => {
+                            assert!(text.contains("tags"), "{text}")
+                        }
+                        [Part::Text(_), Part::ToolCall { name, .. }] if grammar.is_none() => {
+                            assert_eq!(name, "look")
+                        }
+                        parts => panic!("{parts:?}"),
+                    }
+
+                    for policy in [
+                        DraftPolicy::Force(1),
+                        DraftPolicy::Force(3),
+                        DraftPolicy::Auto,
+                    ] {
+                        let mut s = req.session("m");
+                        let got = answer(model, req, &mut s, &prompt, &greedy(policy)).unwrap();
+                        assert_eq!(
+                            (&got.tokens, &got.parts, &got.stop),
+                            (&want.tokens, &want.parts, &want.stop),
+                            "{policy:?}"
+                        );
+                        drafted += got.usage.drafted;
+                        kept_drafts += got.usage.accepted;
+                        assert_as_if_read_once(model, req, &s, "held and drafted");
+                    }
+                    // One right in each round, then an end that comes too early or a word that isn't the model's.
+                    let rounds = (1..want.tokens.len())
+                        .step_by(2)
+                        .map(|i| {
+                            vec![
+                                want.tokens[i],
+                                if i % 4 == 1 { 1 } else { want.tokens[i] },
+                                2,
+                            ]
+                        })
+                        .collect();
+                    let mut s = req.session("m").with_diagnostic_draft_rounds(rounds);
+                    let got = answer(model, req, &mut s, &prompt, &greedy(DraftPolicy::Force(3)))
+                        .unwrap();
+                    assert_eq!(got.tokens, want.tokens);
+                    assert!(0 < got.usage.accepted && got.usage.accepted < got.usage.drafted);
+                    assert_as_if_read_once(model, req, &s, "held, with partly right drafts");
+
+                    // `generate` refuses an answer that doesn't fit, or ends partway.
+                    for seed in 0..4 {
+                        let sampling = Sampling::Sample {
+                            temperature: 1.0,
+                            top_k: 0,
+                            top_p: 1.0,
+                            min_p: 0.0,
+                            seed,
+                        };
+                        let mut s = req.session("m");
+                        let opts = GenerateOptions {
+                            sampling,
+                            ..greedy(DraftPolicy::Force(3))
+                        };
+                        answer(model, req, &mut s, &prompt, &opts).unwrap();
+                        assert_as_if_read_once(model, req, &s, "held and sampled");
+                    }
+                }
+            }
+            assert!(
+                0 < kept_drafts && kept_drafts < drafted,
+                "{kept_drafts} of {drafted}"
+            );
         });
     });
 }

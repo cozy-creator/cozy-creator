@@ -2118,9 +2118,10 @@ pub enum Grammar {
 }
 
 /// Speculative drafting policy (`Off` default on raw [`GenerateOptions`]; `Auto` enables adaptive
-/// `ShiftedOwnKv` MTP speculation when eligible — text-only, `has_mtp_draft=true`, no grammar or
-/// logit filter, ample VRAM headroom, `max_tokens > 2` — with lossless rejection sampling and
-/// adaptive `k` backoff; `Force(k)` forces fixed `k` proposals per round for diagnostics).
+/// `ShiftedOwnKv` MTP speculation when eligible — text-only, `has_mtp_draft=true`, no logit filter
+/// of the host's, ample VRAM headroom, `max_tokens > 2` — with lossless rejection sampling and
+/// adaptive `k` backoff; `Force(k)` forces fixed `k` proposals per round for diagnostics). The head
+/// proposes freely under a [`Grammar`] too: a word that doesn't fit is a wrong one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftPolicy {
@@ -7395,8 +7396,7 @@ pub(crate) fn start_generate<'s, 'r>(
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
         // refuse missing draft heads cleanly without touching any prior session state!
-        let has_active_filter = rules.is_some() || h.has_logit_filter();
-        if !has_active_filter
+        if !h.has_logit_filter()
             && let DraftPolicy::Force(k) = opts.draft
             && k > 0
         {
@@ -7580,17 +7580,17 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                     // Owner decision (2026-12-22): `DraftPolicy::Auto` enables adaptive MTP
                     // speculation (`AutoDraftController`) when ALL safety gates pass:
-                    // ShiftedOwnKv draft head + `has_mtp_draft == true` + no grammar/logit filter
+                    // ShiftedOwnKv draft head + `has_mtp_draft == true` + no logit filter
                     // + ample VRAM headroom (`>= 1.5 GiB`, zero host-spilled KV/recurrent
                     // handles) + `max_tokens > 2`. Otherwise `Auto` silently falls
                     // back to lockstep (`k = 0`) without failing the request.
-                    // Whenever ANY grammar or stateful host logit filter is active, stay strictly
-                    // lockstep so uncommitted speculative groups can never mutate filter cursors!
-                    let has_any_filter = self.rules.is_some() || host.has_logit_filter();
+                    // The host's logit filter may keep state of its own that a refused draft
+                    // couldn't take back, so it stays strictly lockstep.
+                    let has_filter = host.has_logit_filter();
                     let has_diagnostic_rounds = !self.session.diagnostic_draft_rounds.is_empty();
                     let is_auto_draft = matches!(self.opts.draft, DraftPolicy::Auto);
                     let auto_eligible = is_auto_draft
-                        && !has_any_filter
+                        && !has_filter
                         && has_mtp_draft
                         && matches!(
                             model.draft,
@@ -7599,7 +7599,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         && self.opts.max_tokens > 2
                         && auto_draft_vram_ok(host, self.session);
                     tried_drafting = auto_eligible;
-                    let initial_draft_k: usize = if has_any_filter {
+                    let initial_draft_k: usize = if has_filter {
                         0
                     } else {
                         match self.opts.draft {
@@ -7852,7 +7852,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let thinking_limit =
                         self.opts.thinking_limit.map(|limit| (limit as usize).min(room / 2).max(1));
                     let use_speculative =
-                        !has_any_filter && (active_draft_k > 0 || has_diagnostic_rounds);
+                        !has_filter && (active_draft_k > 0 || has_diagnostic_rounds);
                     let mode = if use_speculative {
                         DecodeModeState::Speculative {
                             prefill_logits: Some(next_logits),
@@ -8193,8 +8193,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let mut first_proposal_logits: Option<Vec<f32>> = None;
                         let mut draft_dists: Vec<SampleDistribution> = Vec::new();
                         let use_argmax = can_use_device_argmax(&self.opts, self.rules.as_ref(), host);
-                        let draft_use_argmax =
-                            use_argmax && !host.should_capture_draft_proposals();
+                        // The head proposes what it likes; only what the target picks is held.
+                        let draft_use_argmax = can_use_device_argmax(&self.opts, None, host)
+                            && !host.should_capture_draft_proposals();
                         let base_pos = *self
                             .session
                             .history
@@ -8264,7 +8265,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
                                             &self.opts,
-                                            &mut Held::new(self.rules.as_ref(), &st.tok),
+                                            &mut Held::new(None, &st.tok),
                                             &st.stream_acc,
                                             temperature,
                                             top_k,
@@ -8290,7 +8291,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
                                             &self.opts,
-                                            &mut Held::new(self.rules.as_ref(), &st.tok),
+                                            &mut Held::new(None, &st.tok),
                                             &st.stream_acc,
                                             self.session.rng_branch,
                                             (st.generated_tokens.len() + j) as u64,
@@ -9408,26 +9409,12 @@ mod mtp_auto_tests {
         assert_eq!(auto_log.first().copied(), Some(AUTO_DRAFT_K));
 
         // 2. Silently falls back to Off on: has_mtp_draft=false, missing key, tight VRAM cap,
-        //    host-spilled KV, grammar active and max_tokens <= 2.
+        //    host-spilled KV and max_tokens <= 2.
         let fallback_cases: Vec<(&str, serde_json::Value, u64, Option<u64>, bool, Tokens, GenerateOptions)> = vec![
             ("has_mtp_draft=false", cfg_false.clone(), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
             ("has_mtp_draft_absent", serde_json::json!({}), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
             ("tight_vram_cap", cfg_true.clone(), 4 << 30, Some(512 << 20), false, prompt.clone(), opts_auto.clone()),
             ("host_spilled_kv", cfg_true.clone(), 4 << 30, None, true, prompt.clone(), opts_auto.clone()),
-            (
-                "grammar_active",
-                cfg_true.clone(),
-                4 << 30,
-                None,
-                false,
-                prompt.clone(),
-                GenerateOptions {
-                    max_tokens: 6,
-                    grammar: Some(Grammar::Tokens(vec![5])),
-                    draft: DraftPolicy::Auto,
-                    ..GenerateOptions::default()
-                },
-            ),
             (
                 "max_tokens_le_2",
                 cfg_true.clone(),
@@ -9875,7 +9862,7 @@ mod mtp_auto_tests {
             ))?;
             let t1_dc = s.draft_consumed();
 
-            // Turn 2: grammar forces lockstep (Auto Off) on extending conversation.
+            // Turn 2: undrafted, on extending conversation.
             let mut p2 = p1.clone();
             p2.extend(&Tokens::from_ids(&t1.tokens))?;
             p2.extend(&Tokens::from_ids(&[5, 6]))?;
@@ -9886,7 +9873,7 @@ mod mtp_auto_tests {
                 &GenerateOptions {
                     max_tokens: 4,
                     grammar: Some(Grammar::Tokens(vec![7, 8])),
-                    draft: DraftPolicy::Auto,
+                    draft: DraftPolicy::Off,
                     ..GenerateOptions::default()
                 },
             ))?;
@@ -9926,7 +9913,7 @@ mod mtp_auto_tests {
 
         assert!(t1.usage.drafted > 0, "Turn 1 Auto must be active");
         assert!(t1_dc > 0);
-        assert_eq!(t2.usage.drafted, 0, "Turn 2 grammar must disable Auto");
+        assert_eq!(t2.usage.drafted, 0, "Turn 2 is undrafted");
         assert_eq!(t2_dc, 0, "Turn 2 non-MTP turn must clear stale draft_consumed");
         assert!(t3.usage.drafted > 0, "Turn 3 short-prefix Auto must re-enable MTP");
         assert_eq!(t3_dc, t3_c, "Turn 3 draft_consumed must stay aligned with consumed");
@@ -10169,6 +10156,22 @@ Reasoning effort is set to xhigh. Please think carefully through the task
     }
 
     /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
+    #[test]
+    fn the_likeliest_word_that_fits_is_found_wherever_it_ranks() {
+        let rules = Rules::Schema(read_json_schema(r#"{"type": "integer"}"#).unwrap());
+        for (ranks, most, expected) in
+            [(&[10, 12][..], 1, &[10][..]), (&[70, 90], 1, &[70]), (&[1500], 1, &[1500]), (&[3, 500, 1500], 3, &[3, 500]), (&[3, 1500], 0, &[3])]
+        {
+            let words: Vec<String> = (0..2000).map(|i| if ranks.contains(&i) { "7".into() } else { format!("w{i}") }).collect();
+            let tok = Tokenizer::from_whitespace_vocab(&words.iter().map(String::as_str).collect::<Vec<_>>());
+            let mut logits: Vec<f32> = (0..2000).map(|i| -(i as f32)).collect();
+            let stream = StreamAccumulator::new(0, "", Vec::new(), false);
+            Held::new(Some(&rules), &tok).mask(&mut logits, &stream, most).unwrap();
+            let kept: Vec<usize> = (0..2000).filter(|&i| logits[i].is_finite()).collect();
+            assert_eq!(kept, expected, "{ranks:?} {most}");
+        }
+    }
+
     #[test]
     fn a_calls_tags_may_come_only_where_it_begins_and_ends() {
         let tok = Tokenizer::from_whitespace_vocab(&["<unk>", "</s>", CALL, CALL_END, "a", "\n", "<"]);

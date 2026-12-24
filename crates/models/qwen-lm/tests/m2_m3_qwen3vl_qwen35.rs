@@ -1635,7 +1635,7 @@ fn qwen3_5_hybrid_gdn_mtp_shifted_own_kv_rollback_fork_reuse_and_grammar() {
         assert!(matches!(stop_out.stop, StopReason::StopString(_)));
         assert!(stop_out.tokens.len() <= 3);
 
-        // 6. Grammar lockstep with forced draft: must honor allowed tokens cleanly.
+        // 6. A grammar with forced drafts: must honor allowed tokens cleanly.
         let alpha_id = make_vl_tokenizer().encode("alpha")[0];
         let opts_gram = GenerateOptions {
             sampling: Sampling::Greedy,
