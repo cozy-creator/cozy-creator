@@ -10307,10 +10307,8 @@ mod option_b_pool_tests {
         let run = machine.asks("not told", OneGpu::GENERATION);
         machine.comes_to(&run, State::Failed);
         assert_eq!(get(&run).attempt, 1);
-        machine.reads(14 * GIB, None);
-        *machine.short.lock().unwrap() = vec![(GIB, 4 * GIB)];
-        let run = machine.asks("no more than usual", OneGpu::GENERATION);
-        machine.waits(&run, "waiting for GPU memory: 1.0 GiB free, needs 4.0 GiB");
+        let refused = |needs: u64| machine.service.pool().unwrap().waits_for_vram(&machine.service.engine, &run, 4 * GIB, &[0], 0, &Frame { ok: true, quiescent: true, needs_free_bytes: Some(needs), ..Default::default() }).unwrap();
+        assert_eq!((refused(4 * GIB), refused(5 * GIB)), (Some(4 * GIB), None));
     }
 
     /// cr-506: a run canceled while its worker refuses it for want of memory is canceled, and doesn't wait again.
