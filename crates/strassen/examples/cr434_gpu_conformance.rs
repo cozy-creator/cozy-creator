@@ -66,7 +66,6 @@ use strassen::exec::{
 use strassen::internal::cuda_ffi::CudaDriver;
 #[cfg(feature = "cuda")]
 use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
-use strassen::nn::ggml::f32_to_fp8_e4m3fn_cpu;
 use strassen::prelude::{
     Accum, Approx, Attn, Bounded, Causal, Children, DType, DraftPolicy, FfnAct, GenerateOptions,
     Grid, Guidance, Guided, Image, Layout, Mod, Moe, MoeKeys, Norm, Operation, Ops, Penalties,
@@ -76,6 +75,26 @@ use strassen::prelude::{
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
+
+/// E4M3FN with nearest-even rounding and finite saturation, matching the CUDA KV encoder.
+fn f32_to_fp8_e4m3fn_cpu(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7f;
+    }
+    let sign = ((v.to_bits() >> 24) as u8) & 0x80;
+    let mag = v.abs();
+    if mag >= 448.0 {
+        return sign | 0x7e;
+    }
+    if mag < 1.0 / 64.0 {
+        // The rounding carry into the smallest normal is valid here, too.
+        return sign | (mag * 512.0).round_ties_even() as u8;
+    }
+    // Drop 20 fraction bits, carrying directly into the exponent before rebiasing.
+    let bits = mag.to_bits();
+    let rounded = bits + 0x0007_ffff + ((bits >> 20) & 1);
+    sign | ((rounded >> 20) - ((127 - 7) << 3)) as u8
+}
 
 const ALL_CASE_NAMES: &[&str] = &[
     "lanes",

@@ -1022,7 +1022,7 @@ pub struct ComputeOutcome {
     pub cache_hit: bool,
 }
 
-/// Host execution boundary isolating models from `cozy-runtime`, `varena`, `StepGraph`, and
+/// Host execution boundary isolating models from `cozy-runtime`, `varena`, graph capture, and
 /// `cuda_ffi` (`08-execution.md`: single-machine first, with clean seam for Phase 2 remote placement).
 pub trait ComputeHost {
     /// Active request metadata, budget ceiling, and cancellation token.

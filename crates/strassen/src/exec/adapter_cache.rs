@@ -2830,7 +2830,7 @@ fn bake_int8_convrot_cpu(
             merged_rot[c] = f32::from(src_row[c] as i8) * old_scale;
         }
         // Apply deltas sequentially in the orthonormal rotated basis so DoRA matches
-        // `adapter::apply_deltas_f64` verbatim for all `strength` values and stacks.
+        // `crate::adapter::apply_deltas_f64` verbatim for all `strength` values and stacks.
         for d in &deltas {
             delta_row.fill(0.0);
             let rank = d.rank;

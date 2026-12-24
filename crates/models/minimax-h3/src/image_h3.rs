@@ -781,7 +781,7 @@ pub fn forward_h3_image_dit_step<'g>(
 }
 
 /// Derive the single-source-of-truth [`WeightManifest`] for `MiniMaxH3ImageTransformer2DModel`
-/// purely from `Ops::record` (zero `WeightLoader`).
+/// purely from `Ops::record`.
 pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<WeightManifest> {
     config.validate()?;
     let probe = ProbeWeightResolver;
