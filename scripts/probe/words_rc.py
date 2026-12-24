@@ -13,6 +13,7 @@ summary = "Says words"
 [[functions]]
 name = "talk"
 accelerator = false
+tool = { label = "Talk" }
 [functions.request]
 fields = [
   { name = "prompt", type = { prompt = ["image"] }, required = true },
