@@ -21,12 +21,44 @@ on:
         description: "Build with marks_patch.py"
         type: string
         default: ""
+      check:
+        description: "A SHA to run `commands` on, instead of building and probing"
+        type: string
+        default: ""
+      commands:
+        description: "JSON list of commands, each on its own runner"
+        type: string
+        default: "[]"
 permissions:
   contents: read
   actions: read
 jobs:
+  check:
+    if: inputs.check != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        command: ${{ fromJSON(inputs.commands) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.check }}
+      - name: Check
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          COMMAND: ${{ matrix.command }}
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+          set -a; . "$GITHUB_ENV"; set +a
+          mkdir -p web/app/dist && [ -f web/app/dist/index.html ] || echo '<!doctype html><title>x</title>' > web/app/dist/index.html
+          bash -c "$COMMAND"
+        shell: bash
   build:
-    if: inputs.build_run == ''
+    if: inputs.build_run == '' && inputs.check == ''
     strategy:
       fail-fast: false
       matrix:
@@ -74,7 +106,7 @@ jobs:
           retention-days: 2
   probe:
     needs: build
-    if: always() && (inputs.build_run != '' || needs.build.result == 'success')
+    if: always() && inputs.check == '' && (inputs.build_run != '' || needs.build.result == 'success')
     strategy:
       fail-fast: false
       matrix:
