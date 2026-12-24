@@ -2923,18 +2923,25 @@ mod tests {
         fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput> {
             // Encode prompt + ordered reference digests/widths deterministically so swapping
             // reference[0] and reference[1] changes both hidden states and image_pad_mask!
-            let ref_sig: f32 = req
-                .images
+            let images: Vec<_> = req
+                .references
+                .iter()
+                .map(|r| match r {
+                    TextEncodeRefMedia::Image(img) => img,
+                    other => panic!("unexpected reference {other:?}"),
+                })
+                .collect();
+            let ref_sig: f32 = images
                 .iter()
                 .enumerate()
                 .map(|(idx, img)| ((idx + 1) as f32) * (f32::from(img.rgb[0]) + 1.0))
                 .sum();
             let hidden = vec![1.0 + ref_sig, 2.0, 3.0, 4.0];
-            let image_pad_mask = if req.images.is_empty() {
+            let image_pad_mask = if images.is_empty() {
                 None
             } else {
                 let mut m = vec![false];
-                for _ in &req.images {
+                for _ in &images {
                     m.push(true);
                     m.push(true);
                     m.push(false);

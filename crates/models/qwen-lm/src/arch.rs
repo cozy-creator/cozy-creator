@@ -14,7 +14,7 @@ use strassen_model::native_llm::{
     CozytensorsConfigCtx, GgufConfigCtx, LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults,
     MountedArchFacts, ParsedLlmConfig, compact_arch_tag, count_retained_layers,
     extract_eos_token_ids, gguf_kv_json_to_common_hf_json, gguf_meta_to_common_hf_json,
-    has_mtp_draft_weights, load_scoped_preprocessor_map, register_global_llm_archs,
+    load_scoped_preprocessor_map, register_global_llm_archs, resolve_mtp_draft,
 };
 use tensorfs::format::Component as CozyComponent;
 use tensorfs::store::Checkpoint;
@@ -314,7 +314,9 @@ fn enrich_qwen4_hf_json(kv: &impl KvLookup, hf_val: &mut Json) {
         .and_then(Json::as_u64)
         .and_then(|v| usize::try_from(v).ok());
     let compress_kpool = kv.arch_u64_vec("attention.compress_ratios").and_then(|arr| {
-        let rec: Vec<Json> = arr.iter().map(|&r| Json::Bool(r == 0)).collect();
+        // One entry a layer, the MTP head's after the model's own.
+        let own = expected_layers.unwrap_or(arr.len());
+        let rec: Vec<Json> = arr.iter().take(own).map(|&r| Json::Bool(r == 0)).collect();
         if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
             out.insert("layer_is_recurrent".into(), Json::Array(rec));
         }
@@ -718,7 +720,7 @@ impl Qwen35ArchSpec {
             cfg.layer_is_recurrent.truncate(retained);
         }
         cfg.has_mtp_draft =
-            cfg.has_mtp_draft && has_mtp_draft_weights(src.store(), src.slot(), retained);
+            resolve_mtp_draft(src.store(), src.slot(), cfg.has_mtp_draft, declared, retained)?;
         let (has_vision, video_sample_fps) =
             src.finalize_vision(&mut cfg.vision, cfg.hidden_size, false)?;
         src.finish_parsed(
@@ -818,7 +820,7 @@ impl Qwen4ArchSpec {
             cfg.layer_is_recurrent.truncate(retained);
         }
         cfg.has_mtp_draft =
-            cfg.has_mtp_draft && has_mtp_draft_weights(src.store(), src.slot(), retained);
+            resolve_mtp_draft(src.store(), src.slot(), cfg.has_mtp_draft, declared, retained)?;
         let (has_vision, video_sample_fps) =
             src.finalize_vision(&mut cfg.vision, cfg.hidden_size, true)?;
         src.finish_parsed(
@@ -901,7 +903,8 @@ mod tests {
     use serde_json::json;
     use strassen::prelude::Reasoning;
     use strassen_model::native_llm::{
-        MountedNativeLlm, mount_cozytensors_llm_into_store_with_registry, normalize_gguf_kv_json,
+        MountedNativeLlm, has_mtp_draft_weights, mount_cozytensors_llm_into_store_with_registry,
+        normalize_gguf_kv_json,
     };
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
@@ -1098,7 +1101,7 @@ mod tests {
         let mut reg = LlmArchRegistry::new();
         register_architectures(&mut reg);
 
-        let mount_with_tensors = |keys: &[&str]| -> (CheckpointWeightStore, MountedNativeLlm) {
+        let mount = |cfg: &Config, keys: &[&str]| -> Result<(CheckpointWeightStore, MountedNativeLlm)> {
             let tensors: Vec<Tensor> = keys
                 .iter()
                 .enumerate()
@@ -1128,10 +1131,10 @@ mod tests {
                 &ck,
                 Some("prompt_upsampler"),
                 false,
-            )
-            .expect("mount Qwen3.5 checkpoint");
-            (wstore, mounted)
+            )?;
+            Ok((wstore, mounted))
         };
+        let mount_with_tensors = |keys: &[&str]| mount(&cfg, keys).expect("mount Qwen3.5 checkpoint");
 
         let (ws_stripped, stripped) = mount_with_tensors(&[
             "model.language_model.embed_tokens.weight",
@@ -1200,6 +1203,18 @@ mod tests {
         );
         assert!(has_mtp_draft_weights(&ws_gguf_mtp, "model", 2));
         assert!(!has_mtp_draft_weights(&ws_gguf_mtp, "model", 3));
+
+        // A header that counts the head's layer wrongly would lose the model's last layer, or run the head as one.
+        let own_layers = ["token_embd.weight", "output.weight", "blk.0.attn_norm.weight", "blk.1.attn_norm.weight"];
+        let one_more = [&own_layers[..], &["blk.2.attn_norm.weight"]].concat();
+        let err = mount(&cfg, &one_more).err().expect("a third layer of the model").to_string();
+        assert!(err.contains("it says that blk.2 is the MTP head"), "{err}");
+        let head = ["blk.2.attn_norm.weight", "blk.2.nextn.enorm.weight", "blk.2.nextn.eh_proj.weight"];
+        let mut head_counted_in = cfg.clone();
+        head_counted_in["text_config"]["num_hidden_layers"] = json!(3);
+        head_counted_in["text_config"]["mtp_num_hidden_layers"] = json!(0);
+        let err = mount(&head_counted_in, &[&own_layers[..], &head].concat()).err().expect("a head as a layer").to_string();
+        assert!(err.contains("it counts blk.2 as a layer"), "{err}");
     }
 
     #[test]
@@ -1276,6 +1291,18 @@ mod tests {
         assert_eq!(cfg.shared_expert_intermediate_size, 512);
         assert!(!cfg.zero_centered_rmsnorm);
         assert!(!cfg.gdn_repeat_interleave);
+
+        // The same file with its MTP head: one more block, and one more entry in each per-layer list.
+        let mut headed = kv.clone();
+        headed["qwen4exp.block_count"] = json!(41);
+        headed["qwen4exp.nextn_predict_layers"] = json!(1);
+        headed["qwen4exp.attention.compress_ratios"].as_array_mut().unwrap().push(json!(4));
+        let headed = cozytensors_hf_cfg_bytes(&headed, true).unwrap();
+        let headed = Qwen4Config::from_hf_config_json(&headed).unwrap();
+        assert_eq!((headed.trunk_layers, headed.has_mtp_draft), (40, true));
+        assert_eq!(headed.layer_is_recurrent, cfg.layer_is_recurrent);
+        assert_eq!((cfg.layer_is_recurrent.len(), cfg.has_mtp_draft), (40, false));
+
         let qsa = cfg.qsa.expect("QSA parsed");
         assert_eq!(
             (

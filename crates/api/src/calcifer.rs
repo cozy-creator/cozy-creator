@@ -1193,8 +1193,8 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         byte_offset: Option<u64>,
     },
-    /// What a model thinks before it answers, live and appended as `output_text.delta` is, but never part of the answer: no record
-    /// or result holds it, but beside the calls it led to. `byte_offset` counts the thinking alone.
+    /// What a model thinks before it answers, live and appended as `output_text.delta` is, but never part of the answer: once its
+    /// run ended no record or result holds it, but beside the calls it led to. `byte_offset` counts the thinking alone.
     #[serde(rename = "reasoning_text.delta")]
     ReasoningTextDelta {
         attempt: u32,

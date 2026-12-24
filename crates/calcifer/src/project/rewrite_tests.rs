@@ -156,6 +156,55 @@ fn a_render_asked_again_joins_only_its_own_take() {
     });
 }
 
+/// A take goes on as its box is renamed, or a rename of it undone, and lands in it by the name it has then.
+#[test]
+fn a_take_goes_on_as_its_box_is_renamed() {
+    deep(async {
+        for undone in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
+            let routes = super::routes(&api).with_state(api.clone());
+            let server = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let post = async |path: &str, body: Value| {
+                let said = reqwest::Client::new().post(format!("{at}/{path}")).json(&body).send().await.unwrap();
+                assert!(said.status().is_success(), "{path}: {}", said.text().await.unwrap());
+            };
+            let rename = json!({"from": "shot", "to": "lead"});
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+            let (was, is) = if undone { ("lead", "shot") } else { ("shot", "lead") };
+            if undone {
+                post("rename", rename.clone()).await;
+            }
+            let take = asked(&api, &project, json!({"names": [was]})).await.unwrap().takes.remove(0);
+            all_sent(&project).await;
+            match undone {
+                true => post("history/undo", json!({})).await,
+                false => post("rename", rename).await,
+            }
+            // The walk has had its turn since, once it sent another.
+            asked(&api, &project, json!({"names": [is], "seeds": [7]})).await.unwrap();
+            all_sent(&project).await;
+            let pending = project.folder.walk_now().unwrap().pending[&take].clone();
+            let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(pending.run).unwrap().unwrap();
+            assert_eq!((pending.asset.as_str(), run.cancel_requested), (is, false), "undone: {undone}");
+            super::Walk::new(&api, &project).land(&take, &super::Run { result: Some(json!({})), output: vec![landing(root.path(), &take)], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) }).unwrap();
+            assert_eq!(project.folder.lock().unwrap().asset(is).unwrap().versions[0].id, take);
+            server.abort();
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// What the run of `take` made: a picture.
+fn landing(root: &std::path::Path, take: &str) -> api::calcifer::OutputItem {
+    let path = root.join(take);
+    std::fs::write(&path, take).unwrap();
+    let output = json!({"id": "42/image", "name": "image", "index": 0, "rev": 1, "length": take.len(), "media_type": "image/png", "status": "completed"});
+    api::calcifer::OutputItem { path: Some(path), ..serde_json::from_value(output).unwrap() }
+}
+
 /// The rewrite a render saves in its box doesn't make the same render another one.
 #[test]
 fn a_render_asked_again_joins_after_its_rewrite_is_saved() {
@@ -359,11 +408,7 @@ fn a_shot_reads_the_picture_it_joined() {
         let pending = project.folder.walk_now().unwrap().pending;
         let walk = super::Walk::new(&api, &project);
         for take in [&pictures[1], &pictures[0]] {
-            let path = root.path().join(take);
-            std::fs::write(&path, take).unwrap();
-            let output = json!({"id": "42/image", "name": "image", "index": 0, "rev": 1, "length": take.len(), "media_type": "image/png", "status": "completed"});
-            let output = api::calcifer::OutputItem { path: Some(path), ..serde_json::from_value(output).unwrap() };
-            walk.land(take, &super::Run { result: Some(json!({})), output: vec![output], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) }).unwrap();
+            walk.land(take, &super::Run { result: Some(json!({})), output: vec![landing(root.path(), take)], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) }).unwrap();
         }
         let walk = project.folder.walk_now().unwrap().walk;
         let shot = walk.asks.iter().find(|ask| ask.takes.iter().any(|take| take.asset == "shot")).unwrap();

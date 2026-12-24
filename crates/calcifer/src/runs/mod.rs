@@ -2786,7 +2786,7 @@ mod tests {
             assert_eq!((routed.on, routed.gpus), (vec![on.clone()], gpus), "{key}");
 
             // Its routing went on elsewhere, on a machine nobody rented for this: the tool doesn't follow it.
-            store.requeue(id.as_str(), "its rental was lost", false, &Default::default()).unwrap();
+            store.requeue(id.as_str(), "its rental was lost", false, &|_| None).unwrap();
             store.put_machine(&rented(dir.path(), "another", MachineState::Ready)).unwrap();
             assert!(store.place(id.as_str(), "another").unwrap());
             let mut routed = ask.clone();

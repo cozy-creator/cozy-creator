@@ -50,8 +50,8 @@ export interface Turn {
   waits?: boolean
 }
 
-/** Whether something can be said after `turn`: it answered. */
-export const answered = (turn: Turn): boolean => turn.number !== undefined && !turn.failure && turn.asked !== undefined
+/** Whether something can be said after `turn`: it answered, or failed partway with some of its answer. */
+export const answered = (turn: Turn): boolean => turn.number !== undefined && (!turn.failure || Boolean(turn.answer)) && turn.asked !== undefined
 
 /** Whether the chat went on to `turn` by itself, from what its last answer's calls did (cl-1486): no one asked it. */
 export const wentOn = (turn: Turn): boolean => turn.after !== undefined && !turn.asked?.text.trim() && !turn.asked?.files?.length && !turn.asked?.returned?.length
