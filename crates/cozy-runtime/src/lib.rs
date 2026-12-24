@@ -3,7 +3,7 @@
 //!
 //! Architecture boundary (Owner decision 2026-12-07):
 //! - `crates/strassen` is the pure-Rust `libtorch`-replacement library (tensors, ops, per-SM
-//!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `strassen::weights`, `strassen::alloc`).
+//!   sidecar CUDA kernels, `cuGraph`, NCCL Ulysses, `varena`).
 //! - `crates/models/*` (`flux-2`, `flux-3-klein`, `minimax-h3`, `ltx-2-5`, `qwen-image-2`,
 //!   `krea-2`, `moss-image`, `relayvsr`, `sdxl`, `upscale-dat2`, `birefnet`) depend only on
 //!   `strassen`.

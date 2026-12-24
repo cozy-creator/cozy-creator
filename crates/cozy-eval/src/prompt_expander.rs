@@ -2527,6 +2527,7 @@ impl CalciferRewriteHttpClient {
                 rewriter: None,
                 no_enhance: false,
                 verify_plan: false,
+                returned: Vec::new(),
             };
             let run_resp = apply_calcifer_headers(
                 http.post(&runs_url).json(&run_req),

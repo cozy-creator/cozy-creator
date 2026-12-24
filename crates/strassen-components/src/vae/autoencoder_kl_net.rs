@@ -2,9 +2,7 @@
 //! `AutoencoderKLFlux2` checkpoints (`cr-436` Phase 1).
 //!
 //! Covers FLUX.1, FLUX.2, FLUX.3 Klein, SDXL, FIBO-2, Ideogram 4.6, and asymmetric MOSS-Image
-//! (`[96, 192, 384, 384]` decoder) checkpoints with zero weight structs, zero `WeightLoader`,
-//! zero `StepCtx`, and zero separate VRAM budget. Every recorded op binds cleanly on CUDA
-//! (`Sm120`) and executes through the unified `strassen::exec` arena & 4-regime planner.
+//! (`[96, 192, 384, 384]` decoder) checkpoints.
 
 #![forbid(unsafe_code)]
 

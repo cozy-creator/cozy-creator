@@ -1,5 +1,5 @@
 import type { ChatUi } from "../chat"
-import type { Agreed, Asset, Card, NoGpu, NoRoom, Pickup, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asset, Card, NoGpu, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -44,6 +44,8 @@ export interface Also {
   readonly agreed?: Agreed
   /** What a chat is asked: its prompt field is only the composer. */
   readonly question?: string
+  /** What the calls of the answer in `pickup` returned. */
+  readonly returned?: Returned[]
 }
 
 /** One optimistic row-level overlay patch (tool switch, approve/unpin, discardTake, joinVersion, Undo). */

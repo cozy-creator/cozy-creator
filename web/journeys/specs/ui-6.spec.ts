@@ -3,6 +3,17 @@ import { createScratchProject, GPU_MACHINE, PageHealthGuard, readInspection, run
 
 const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? "qwen3.5/write"
 
+const AGENT = `agent:
+  kind: text
+  ${CHAT_TOOL}:
+    prompt: ""
+    tools:
+      functions:
+        - name: get_weather
+          description: The weather in one city now.
+          parameters: {type: object, properties: {city: {type: string}}, required: [city]}
+`
+
 const chat = (page: Page) => page.locator("section.focus-viewport .chat")
 const turns = (page: Page) => chat(page).locator(".chat-turn")
 const composer = (page: Page) => chat(page).getByRole("textbox", { name: "Message" })
@@ -20,7 +31,7 @@ async function say(page: Page, words: string): Promise<string> {
   return (await turn.locator(".chat-answer .md").innerText()).trim()
 }
 
-test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked again, edited, and there after a reload", async ({ page }, testInfo) => {
+test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked again, edited, there after a reload, and gone on with what its calls returned", async ({ page }, testInfo) => {
   test.setTimeout(600_000)
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-6", testInfo)
@@ -164,7 +175,48 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await waitForCanvasReady(page)
     await shots.snap(page, "on_the_canvas")
 
-    // 11. Another app on this computer needs only the project's address, whatever it sends as a key (cl-1485).
+    // 11. A box with functions shows each call and what it returned, and answers from it. Looking at them changes no draft.
+    runCozy(["apply", "-f", "-"], proj.projectDir, AGENT)
+    await expect.poll(() => readInspection(page, (insp) => insp.pointFor("agent", "body"))).toBeTruthy()
+    await page.keyboard.press("f")
+    await waitForCanvasReady(page)
+    const agent = await readInspection(page, (insp) => insp.pointFor("agent", "body"))
+    await page.mouse.dblclick(agent!.x, agent!.y)
+    await expect(composer(page)).toBeFocused()
+    await page.keyboard.type("What is the weather in Oslo and in Lima right now?")
+    await page.keyboard.press("Enter")
+    const calling = turns(page).first()
+    await expect(calling).not.toHaveAttribute("data-writing", /.*/, { timeout: 240_000 })
+    const calls = calling.locator(".chat-answer .chat-call")
+    await expect(calls).toHaveCount(2)
+    await expect(calls.nth(0)).toContainText(/get_weather[\s\S]*Oslo/)
+    await expect(calls.nth(1)).toContainText(/get_weather[\s\S]*Lima/)
+    const send = calling.locator(".chat-return").getByRole("button", { name: "Send" })
+    await expect(send).toBeDisabled()
+    await shots.snap(page, "called")
+    await composer(page).click()
+    await page.keyboard.type("half a thought")
+    await calls.nth(0).getByRole("textbox").click()
+    await page.keyboard.type('{"temperature_c": -7, "sky": "snow"}')
+    await calls.nth(1).getByRole("textbox").click()
+    await page.keyboard.type('{"temperature_c": 23, "sky": "clear"}')
+    await send.click()
+    await expect(turns(page)).toHaveCount(2)
+    const told = turns(page).last()
+    await expect(told).not.toHaveAttribute("data-writing", /.*/, { timeout: 240_000 })
+    await expect(told.locator(".chat-call[data-returned]")).toHaveCount(2)
+    await expect(told.locator(".chat-answer .md")).toContainText(/7/)
+    await expect(told.locator(".chat-answer .md")).toContainText(/23/)
+    await expect(calling.getByRole("textbox")).toHaveCount(0)
+    await expect(composer(page)).toHaveText("half a thought")
+    await shots.snap(page, "returned")
+    await page.reload()
+    await expect(turns(page).last().locator(".chat-call[data-returned]")).toHaveCount(2, { timeout: 30_000 })
+    await expect(turns(page).first().locator(".chat-answer .chat-call")).toHaveCount(2)
+    await expect(composer(page)).toHaveText("half a thought")
+    await shots.snap(page, "calls_after_reload")
+
+    // 12. Another app on this computer needs only the project's address, whatever it sends as a key (cl-1485).
     await page.getByRole("button", { name: "Menu" }).click()
     await page.getByRole("menuitem", { name: "Project settings" }).click()
     const address = (await page.locator(".sect", { hasText: "Use in other apps" }).locator("code").innerText()).trim()

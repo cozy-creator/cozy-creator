@@ -198,30 +198,12 @@ impl Bound {
 }
 
 impl Bound {
-    /// The payload's canonical JSON: sorted keys, no whitespace, exact integers.
-    pub(crate) fn canonical_payload(&self) -> api::machine::Json {
-        let text = canonical(&Value::Object(self.payload.clone()));
-        api::machine::Json::parse(text).expect("canonical JSON is JSON")
-    }
-}
-
-/// JSON with sorted keys and no whitespace, whatever serde_json's map order.
-fn canonical(value: &Value) -> String {
-    match value {
-        Value::Object(object) => {
-            let mut keys: Vec<&String> = object.keys().collect();
-            keys.sort();
-            let members: Vec<String> = keys
-                .into_iter()
-                .map(|k| format!("{}:{}", Value::String(k.clone()), canonical(&object[k])))
-                .collect();
-            format!("{{{}}}", members.join(","))
-        }
-        Value::Array(values) => format!(
-            "[{}]",
-            values.iter().map(canonical).collect::<Vec<_>>().join(",")
-        ),
-        other => other.to_string(),
+    /// The payload's JSON: its fields sorted, whatever order they came in, and each value as it was given. A language model reads
+    /// a schema's and a function's properties in their own order, and answers in it.
+    pub(crate) fn json(&self) -> api::machine::Json {
+        let mut fields = self.payload.clone();
+        fields.sort_keys();
+        api::machine::Json::parse(Value::Object(fields).to_string()).expect("a payload is JSON")
     }
 }
 
@@ -268,7 +250,7 @@ pub(crate) async fn warm_choices(
             if !bound.files.is_empty() || !bound.tree_files.is_empty() || bound.destination.is_some() {
                 return Err(usage("warm_inputs", "GPU program warming takes scalar inputs, not files, trees or output destinations"));
             }
-            let payload = bound.canonical_payload();
+            let payload = bound.json();
             return Ok((bound.models, Some(payload)));
         }
         notes.push(Note {

@@ -47,6 +47,7 @@ pub struct WriteInput {
     #[cozy(staged_media(image, video), default)]
     pub prompt: PromptInput,
     /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    /// `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing.
     #[cozy(default, max_length = 4096, hidden, type_json = LLM_WRITE_MESSAGES_TYPE_JSON)]
     pub messages: Vec<Value>,
     #[cozy(default = false, advanced)]
@@ -70,6 +71,10 @@ pub struct WriteInput {
     pub seed: Option<u64>,
     #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub schema: Option<Value>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
+    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
+    pub tools: Option<Value>,
     #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }

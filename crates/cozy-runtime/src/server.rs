@@ -367,7 +367,7 @@ impl LoadedConstruction {
     }
 
     /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): for VMM-backed runners,
-    /// releases ephemeral GPU buffers, cached `StepGraph` persistent `DeviceBuf`s, shared VAE
+    /// releases ephemeral GPU buffers, captured CUDA graph `DeviceBuf`s, shared VAE
     /// strong refs, and targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) while
     /// keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
     /// (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`), drops the runner outside the lock (`EvictedToCold`)
@@ -5435,7 +5435,7 @@ impl ExecutorSession {
             if freed_pinned > 0 {
                 // Account for released pinned host-RAM slabs when budget > 0 so freeing pinned
                 // weight copies actually preserves warm runners (keeping DirectChunkSource +
-                // captured StepGraphs intact) whenever the trim brings `retained <= budget`.
+                // captured CUDA graphs intact) whenever the trim brings `retained <= budget`.
                 if budget > 0 {
                     retained = retained.saturating_sub(freed_pinned as u64);
                 }

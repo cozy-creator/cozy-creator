@@ -23,6 +23,8 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "cuda", test))]
+use crate::kernels::SmArch;
 use crate::{Error, Result};
 
 /// Exact, zero-padding sequence + uneven-head sharding plan for arbitrary world sizes `P >= 1`.
@@ -1381,6 +1383,50 @@ impl ParityStats {
     }
 }
 
+/// Selected backend for scaled dot-product attention (SDPA).
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdpaBackend {
+    /// Runtime-loaded cuDNN 9 Composite Flash SDPA (`sm_89`/`sm_90` WGMMA FA3 /
+    /// `sm_100`/`sm_103` `tcgen05` UMMA / `sm_120`/`sm_121`, `head_dim <= 256`).
+    Cudnn9Flash,
+    /// Strassen PTX `mma.sync` FlashAttention-2 (`head_dim=128`, Ampere `sm_80`/`sm_86` or no-cuDNN fallback).
+    StrassenFlashMma,
+    /// Strassen scalar-tiled online-softmax SDPA fallback (arbitrary `head_dim`).
+    StrassenFlashScalar,
+}
+
+/// Choose the optimal BF16 SDPA backend for `(arch, head_dim, has_cudnn_sdpa)`.
+///
+/// - For `head_dim == 128`: Ada/Hopper/Blackwell (`prefers_cudnn_sdpa()`) prefer cuDNN 9 Flash
+///   SDPA when available, while Ampere (`sm_80`/`sm_86`) uses Strassen's portable SM80 PTX MMA
+///   FlashAttention-2 kernel (`StrassenFlashMma`).
+/// - For all other cuDNN-supported head dimensions (`0 < head_dim <= 256` and divisible by 8,
+///   including `40`, `64`, `72`, `80`, `96`, `160`, `192`, `256`): routes to `Cudnn9Flash` on
+///   all SM architectures (including Ampere `sm_80`/`sm_86`) whenever cuDNN 9 is available,
+///   avoiding scalar warp-dot fallback on SigLIP2 (`72`) and SDXL ControlNet (`40`).
+/// - Above `256`, non-multiple-of-8 head dims, or when cuDNN 9 is unavailable for non-128 dims:
+///   `StrassenFlashScalar`.
+#[cfg(any(feature = "cuda", test))]
+pub fn select_sdpa_backend(
+    arch: SmArch,
+    head_dim: usize,
+    has_cudnn_sdpa: bool,
+) -> SdpaBackend {
+    if head_dim == 128 {
+        if has_cudnn_sdpa && arch.prefers_cudnn_sdpa() {
+            return SdpaBackend::Cudnn9Flash;
+        }
+        return SdpaBackend::StrassenFlashMma;
+    }
+    if has_cudnn_sdpa && head_dim > 0 && head_dim <= 256 && head_dim.is_multiple_of(8) {
+        SdpaBackend::Cudnn9Flash
+    } else {
+        SdpaBackend::StrassenFlashScalar
+    }
+}
+
 // ============================================================================
 // Multi-GPU NCCL + CUDA Execution (`--features cuda`, zero `unsafe`!)
 // ============================================================================
@@ -1399,7 +1445,7 @@ pub mod gpu {
     };
     use crate::kernels::SmArch;
     use crate::nccl_ffi::{NcclDataType, NcclRankComm};
-    use crate::ops::{SdpaBackend, select_sdpa_backend};
+    use super::{SdpaBackend, select_sdpa_backend};
     use crate::{Error, Result};
 
     /// Preallocated per-stage disjoint byte offsets into `send_qkv_buf` and `recv_o_buf`
@@ -2970,6 +3016,76 @@ mod tests {
         fn next_f32_sym(&mut self) -> f32 {
             let u = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
             (u - 0.5) * 2.0
+        }
+    }
+
+    #[test]
+    fn sdpa_backend_follows_architecture_and_head_dim() {
+        // Hopper / B200 / B300 prefer cuDNN 9 Flash SDPA when available.
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm90, 128, true),
+            SdpaBackend::Cudnn9Flash
+        );
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm100, 128, true),
+            SdpaBackend::Cudnn9Flash
+        );
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm103, 128, true),
+            SdpaBackend::Cudnn9Flash
+        );
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm103, 128, false),
+            SdpaBackend::StrassenFlashMma
+        );
+        // Ada (sm_89) & Consumer Blackwell (sm_120/sm_121) prefer cuDNN 9 Flash SDPA for
+        // head_dim <= 256 (verified on live RTX 5090 / 4090 / PRO 6000 runs vs ComfyUI HEAD),
+        // falling back cleanly to Strassen PTX MMA FA2 when cuDNN 9 is unavailable at runtime.
+        for sm in [SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
+            assert_eq!(
+                select_sdpa_backend(sm, 128, true),
+                SdpaBackend::Cudnn9Flash,
+                "select_sdpa_backend({sm:?}, 128, true)"
+            );
+            assert_eq!(
+                select_sdpa_backend(sm, 128, false),
+                SdpaBackend::StrassenFlashMma,
+                "select_sdpa_backend({sm:?}, 128, false)"
+            );
+            assert_eq!(
+                select_sdpa_backend(sm, 384, true),
+                SdpaBackend::StrassenFlashScalar,
+                "select_sdpa_backend({sm:?}, 384, true)"
+            );
+        }
+        for sm in [SmArch::Sm80, SmArch::Sm86] {
+            assert_eq!(
+                select_sdpa_backend(sm, 128, true),
+                SdpaBackend::StrassenFlashMma,
+                "select_sdpa_backend({sm:?}, 128, true)"
+            );
+        }
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm120, 64, true),
+            SdpaBackend::Cudnn9Flash
+        );
+        assert_eq!(
+            select_sdpa_backend(SmArch::Sm120, 64, false),
+            SdpaBackend::StrassenFlashScalar
+        );
+        // Ideogram 4.6 (`head_dim = 256`) routes through cuDNN 9 Flash SDPA on Ampere/Ada/SM120
+        // when available, and falls back to scalar SDPA when cuDNN 9 is unavailable.
+        for sm in [SmArch::Sm80, SmArch::Sm86, SmArch::Sm89, SmArch::Sm120] {
+            assert_eq!(
+                select_sdpa_backend(sm, 256, true),
+                SdpaBackend::Cudnn9Flash,
+                "select_sdpa_backend({sm:?}, 256, true)"
+            );
+            assert_eq!(
+                select_sdpa_backend(sm, 256, false),
+                SdpaBackend::StrassenFlashScalar,
+                "select_sdpa_backend({sm:?}, 256, false)"
+            );
         }
     }
 

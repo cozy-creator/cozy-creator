@@ -16,11 +16,9 @@ use serde_json::Value;
 
 use crate::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::kernels::{QuantLane, SmArch};
-use crate::v1::ctx::StepCtx;
-use crate::v1::tensor::{DType, Tensor};
-use crate::{Error, Result};
+use crate::{DType, Error, Result};
 
-/// Quantization lane preference attached to a [`crate::v1::ctx::StepCtx`].
+/// Quantization lane preference requested for a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -123,62 +121,6 @@ impl QuantPolicy {
     ) -> Self {
         self.layer_overrides.insert(key_or_prefix.into(), lane);
         self
-    }
-
-    /// Resolve the effective execution [`QuantLane`] for `layer_key` given its stored checkpoint
-    /// lane and target GPU [`SmArch`].
-    pub fn resolve_lane(&self, layer_key: &str, stored_lane: QuantLane, arch: SmArch) -> QuantLane {
-        if let Some(&exact) = self.layer_overrides.get(layer_key) {
-            return exact;
-        }
-        let mut best_prefix_len = 0usize;
-        let mut best_override: Option<QuantLane> = None;
-        for (prefix, &lane) in &self.layer_overrides {
-            if layer_key.starts_with(prefix.as_str()) && prefix.len() > best_prefix_len {
-                best_prefix_len = prefix.len();
-                best_override = Some(lane);
-            }
-        }
-        if let Some(lane) = best_override {
-            return lane;
-        }
-
-        let spec = arch.spec();
-        match self.preference {
-            QuantPreference::Auto => match stored_lane {
-                QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => {
-                    if spec.has_fp8_tc {
-                        stored_lane
-                    } else {
-                        QuantLane::Bf16
-                    }
-                }
-                QuantLane::SvdqNvfp4 | QuantLane::Nvfp4 => {
-                    if spec.has_nvfp4_tc {
-                        stored_lane
-                    } else {
-                        QuantLane::Bf16
-                    }
-                }
-                QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot => {
-                    if spec.has_int8_tc {
-                        stored_lane
-                    } else {
-                        // B300 (sm_103) lacks hardware INT8 Tensor Cores; fall back safely to BF16.
-                        QuantLane::Bf16
-                    }
-                }
-                other => other,
-            },
-            QuantPreference::ForceBf16 => QuantLane::Bf16,
-            QuantPreference::ForceFp16 => QuantLane::Fp16,
-            QuantPreference::ForceInt8 => QuantLane::Int8ConvRot,
-            QuantPreference::ForceFp8 => QuantLane::Fp8Rowwise,
-            QuantPreference::ForceFp8Tensorwise => QuantLane::Fp8Tensorwise,
-            QuantPreference::ForceNvfp4 => QuantLane::Nvfp4,
-            QuantPreference::ForceSvdq => QuantLane::SvdqNvfp4,
-            QuantPreference::ForceW4A8 => QuantLane::W4A8ConvRot,
-        }
     }
 }
 
@@ -510,7 +452,7 @@ impl AttentionTable {
         //   blocks 0 and 1 run dense Kitchen INT8 (`0.015` rel L2 on RTX 5090).
         // - `outlier_layers`: block 1 requires exact 16-bit when dense attention quantizes coarser
         //   than INT8 (`Int8Fp8Wgmma` / `Fp8Tcgen05`), while outlier-key blocks `45, 48, 49`
-        //   (`KEY_GAIN_CREST = 3.0`) always run exact 16-bit via `AttnSpec::with_exact_layer(true)`.
+        //   (`KEY_GAIN_CREST = 3.0`) always run exact 16-bit.
         let h3_exact_outliers = if dense_backend.is_coarser_than_int8() {
             Self::EXACT_OUTLIERS_BLOCK1
         } else {
@@ -2446,7 +2388,7 @@ impl std::fmt::Display for LoraEpochDigest {
     }
 }
 
-/// Ordered collection of active [`LoraAdapter`]s attached to a [`crate::v1::ctx::StepCtx`].
+/// Ordered collection of active [`LoraAdapter`]s requested for a run.
 ///
 /// Supports both:
 /// - **Eager rank-merge baking** (`bake_bf16_weight`, `bake_fp16_weight`, `bake_f32_weight`)
@@ -2455,11 +2397,6 @@ impl std::fmt::Display for LoraEpochDigest {
 #[derive(Debug, Clone, Default)]
 pub struct LoraSet {
     adapters: Vec<LoraAdapter>,
-    /// Canonical module keys whose matching deltas in this `LoraSet` have already been eagerly
-    /// baked into the active weights (BF16/FP16 or quantized copy-on-write overlay).
-    baked_modules: BTreeSet<String>,
-    /// Secondary underscore-flattened index for Kohya key lookup on `baked_modules`.
-    baked_underscore_modules: BTreeSet<String>,
     /// [`Self::epoch_digest`], which reads every factor byte. Weight streaming asks for it once
     /// per weight, so it is kept until `adapters` changes.
     epoch_digest: OnceLock<LoraEpochDigest>,
@@ -2484,69 +2421,6 @@ impl LoraSet {
         self
     }
 
-    /// Mark `module_key` as already eagerly baked so runtime `nn::Linear::has_active_loras`
-    /// returns `false` and fused prequantized / EVT GEMM paths stay 100% eligible.
-    pub fn mark_baked(&mut self, module_key: &str) {
-        let canon = canonicalize_module_key(module_key);
-        let flat = canon.replace('.', "_");
-        self.baked_modules.insert(canon);
-        self.baked_underscore_modules.insert(flat);
-    }
-
-    /// Return a clone/builder with the given module keys marked as already eagerly baked.
-    pub fn with_baked_modules<'a>(
-        mut self,
-        keys: impl IntoIterator<Item = &'a str>,
-    ) -> Self {
-        for key in keys {
-            self.mark_baked(key);
-        }
-        self
-    }
-
-    /// Mark every touched module in this `LoraSet` as already eagerly baked.
-    pub fn with_all_baked(mut self) -> Self {
-        let keys = self.touched_modules();
-        for key in keys {
-            self.mark_baked(&key);
-        }
-        self
-    }
-
-    /// Clear all baked-module markers (e.g. after reverting baked weights back to clean base).
-    pub fn clear_baked_modules(&mut self) {
-        self.baked_modules.clear();
-        self.baked_underscore_modules.clear();
-    }
-
-    /// Returns `true` if `module_key` (canonicalized, with Kohya underscore matching) has already
-    /// been eagerly baked for this `LoraSet`.
-    pub fn is_baked(&self, module_key: &str) -> bool {
-        if self.baked_modules.is_empty() {
-            return false;
-        }
-        let canon = canonicalize_module_key(module_key);
-        if self.baked_modules.contains(&canon) {
-            return true;
-        }
-        let flat = canon.replace('.', "_");
-        self.baked_underscore_modules.contains(&flat)
-    }
-
-    /// Returns `true` if `module_key` has at least one active (non-zero strength) delta that has
-    /// NOT yet been eagerly baked into the weight.
-    pub fn has_unbaked_deltas_for(&self, module_key: &str) -> bool {
-        !self.is_baked(module_key) && !self.deltas_for(module_key).is_empty()
-    }
-
-    /// Return active low-rank deltas for `module_key` that have NOT yet been eagerly baked.
-    pub fn unbaked_deltas_for<'a>(&'a self, module_key: &str) -> Vec<LoraDelta<'a>> {
-        if self.is_baked(module_key) {
-            return Vec::new();
-        }
-        self.deltas_for(module_key)
-    }
-
     pub fn len(&self) -> usize {
         self.adapters.len()
     }
@@ -2560,7 +2434,7 @@ impl LoraSet {
     }
 
     /// Deterministic FNV-1a fingerprint of the active runtime adapter set (adapter count, names,
-    /// strengths, and layer counts) for [`StepGraph`](crate::graph::StepGraph) invalidation.
+    /// strengths, and layer counts) for cached-plan invalidation.
     pub fn fingerprint(&self) -> u64 {
         const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
         const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -2580,20 +2454,6 @@ impl LoraSet {
             }
             for b in (ad.len() as u64).to_le_bytes() {
                 h ^= u64::from(b);
-                h = h.wrapping_mul(PRIME);
-            }
-        }
-        if !self.baked_modules.is_empty() {
-            for b in (self.baked_modules.len() as u64).to_le_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(PRIME);
-            }
-            for k in &self.baked_modules {
-                for &b in k.as_bytes() {
-                    h ^= u64::from(b);
-                    h = h.wrapping_mul(PRIME);
-                }
-                h ^= 0xff;
                 h = h.wrapping_mul(PRIME);
             }
         }
@@ -3093,13 +2953,6 @@ impl<'a> SafetensorsTensorView<'a> {
         }
         Ok(self.data.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b)).collect())
     }
-
-    /// Upload this tensor directly into a persistent [`Tensor`] on `ctx` preserving its exact dtype.
-    pub fn to_tensor(&self, ctx: &StepCtx) -> Result<Tensor> {
-        let mut t = ctx.alloc_persistent(self.shape, self.dtype)?;
-        ctx.upload_bytes_into(&mut t, self.data)?;
-        Ok(t)
-    }
 }
 
 /// Safe, zero-copy (borrowed slice/mmap or owned bytes) `.safetensors` archive reader supporting
@@ -3385,18 +3238,6 @@ impl LokrLayer {
         let mut acc = vec![0.0_f64; checked_dim_prod("LoKr dense delta", out_f, in_f)?];
         self.accumulate_into_f64(&mut acc, out_f, in_f, strength)?;
         Ok(acc.into_iter().map(|v| v as f32).collect())
-    }
-
-    /// Materialize `ΔW = (alpha / rank) * kron(W1, W2)` into a persistent `[out, in]` [`Tensor`].
-    pub fn materialize_delta_tensor(&self, ctx: &StepCtx, dtype: DType) -> Result<Tensor> { self.materialize_scaled_delta_tensor(ctx, dtype, 1.0) }
-    pub fn materialize_scaled_delta_tensor(&self, ctx: &StepCtx, dtype: DType, strength: f32) -> Result<Tensor> {
-        let (out_f, in_f, delta) = (self.out_features()?, self.in_features()?, self.scaled_delta_f32(strength)?);
-        match dtype {
-            DType::F32 => ctx.from_host_f32(&delta, [out_f, in_f]),
-            DType::Bf16 => ctx.from_host_f32_as_bf16(&delta, [out_f, in_f]),
-            DType::Fp16 => ctx.from_host_f32_as_fp16(&delta, [out_f, in_f]),
-            other => Err(Error::Unsupported(format!("LokrLayer::materialize_delta_tensor unsupported dtype {other}"))),
-        }
     }
 }
 
@@ -4034,35 +3875,7 @@ mod tests {
     }
 
     #[test]
-    fn quant_and_attention_policy_resolution() {
-        let qp = QuantPolicy::auto().with_layer_override("blocks.0.attn", QuantLane::Bf16);
-        assert_eq!(
-            qp.resolve_lane("blocks.0.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm89),
-            QuantLane::Bf16
-        );
-        // Native INT8 ConvRot is enabled on every SM with hardware INT8 Tensor Cores
-        // (SM80..SM89/SM120/SM121 mma.sync, SM90 WGMMA, SM100 tcgen05).
-        for arch in [
-            SmArch::Sm80,
-            SmArch::Sm86,
-            SmArch::Sm89,
-            SmArch::Sm90,
-            SmArch::Sm100,
-            SmArch::Sm120,
-            SmArch::Sm121,
-        ] {
-            assert_eq!(
-                qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, arch),
-                QuantLane::Int8ConvRot,
-                "expected QuantPreference::Auto to preserve Int8ConvRot on {arch:?}"
-            );
-        }
-        // B300 (sm_103) lacks hardware INT8 Tensor Cores and must stay on BF16.
-        assert_eq!(
-            qp.resolve_lane("blocks.1.attn.to_q", QuantLane::Int8ConvRot, SmArch::Sm103),
-            QuantLane::Bf16
-        );
-
+    fn attention_policy_resolution() {
         let ap = AttentionPolicy::auto()
             .with_backend(AttentionBackend::BlockSparseInt8Mma)
             .with_dense_windows(2, 1)
@@ -5715,16 +5528,6 @@ mod tests {
         assert_ne!(base.fingerprint(), diff_name.fingerprint());
         assert_ne!(base.fingerprint(), diff_strength.fingerprint());
         assert_ne!(base.fingerprint(), diff_layers.fingerprint());
-
-        let baked = (*base).clone().with_baked_modules(["blk.0.qkv"]);
-        assert_ne!(base.fingerprint(), baked.fingerprint());
-        assert!(baked.is_baked("blk.0.qkv"));
-        assert!(baked.is_baked("transformer.blk.0.qkv.weight"));
-        assert!(baked.is_baked("blk_0_qkv"));
-        assert!(!baked.has_unbaked_deltas_for("blk.0.qkv"));
-        assert!(baked.unbaked_deltas_for("blk.0.qkv").is_empty());
-        // Full `deltas_for` remains available for tracker/unbake accounting.
-        assert_eq!(baked.deltas_for("blk.0.qkv").len(), 1);
     }
 
     #[test]
@@ -5814,9 +5617,8 @@ mod tests {
         assert_eq!(arch.tensor("t_i32").unwrap().to_i32_vec().unwrap(), vec![-7, 42]);
         assert_eq!(arch.tensor("t_i64").unwrap().to_i64_vec().unwrap(), vec![-1024, 9001]);
         assert!(fp8_e4m3_to_f32(0x7f).is_nan());
-        let ctx = StepCtx::new(64 * 1024);
         let owned = SafetensorsArchive::from_owned(buf).unwrap();
-        assert_eq!(ctx.to_host_f32(&owned.tensor("t_bf16").unwrap().to_tensor(&ctx).unwrap()).unwrap(), f32_vals);
+        assert_eq!(owned.tensor("t_bf16").unwrap().to_f32_vec().unwrap(), f32_vals);
 
         assert!(SafetensorsArchive::from_bytes(&[1, 2, 3]).is_err());
         for bad_len in [0u64, 128, MAX_SAFETENSORS_HEADER_BYTES + 1, u64::MAX] {
@@ -5830,7 +5632,7 @@ mod tests {
     }
 
     #[test]
-    fn lokr_layer_direct_factorized_tucker_alpha_and_tensor_materialization_parity() {
+    fn lokr_layer_direct_factorized_tucker_and_alpha_parity() {
         let f32_b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         let (w1, w2) = (vec![1.0f32, -2.0, 0.5, 3.0], vec![0.25f32, -0.5, 1.0, 2.0, 0.75, -1.25]);
 
@@ -5870,7 +5672,7 @@ mod tests {
             assert!((baked[idx] - exp).abs() < 1e-5);
         }}}}
 
-        // 3. Tucker core `t2` + `materialize_delta_tensor` in F32 & BF16
+        // 3. Tucker core `t2`
         let (t2, tw2_a, tw2_b) = (vec![1.0f32, 0.5, -0.25, 2.0], vec![1.0f32, -0.5, 0.25, 1.5], vec![0.5f32, 1.0, -1.0, 0.25, 2.0, -0.5]);
         let st_t = build_safetensors(&[
             ("blocks.3.proj.lokr_w1", "F32", vec![2, 2], f32_b(&w1)), ("blocks.3.proj.lokr_w2_a", "F32", vec![2, 2], f32_b(&tw2_a)),
@@ -5886,9 +5688,6 @@ mod tests {
         for i in 0..2 { for k in 0..2 { for j in 0..2 { for l in 0..3 {
             assert!((got_t[(i * 2 + k) * 6 + j * 3 + l] - (f64::from(w1[i * 2 + j]) * ref_w2[k * 3 + l]) as f32).abs() < 1e-5);
         }}}}
-        let ctx = StepCtx::new(64 * 1024);
-        let (t_f32, t_bf16) = (t_layer.materialize_delta_tensor(&ctx, DType::F32).unwrap(), t_layer.materialize_delta_tensor(&ctx, DType::Bf16).unwrap());
-        assert_eq!((t_f32.shape(), t_bf16.dtype(), ctx.to_host_f32(&t_f32).unwrap()), (&[4, 6][..], DType::Bf16, got_t));
 
         // 4. Row selection (`lokr_rows`), BF16 baking, and malformed factor guards
         let sliced = direct.with_row_indices(vec![2, 0]).unwrap();

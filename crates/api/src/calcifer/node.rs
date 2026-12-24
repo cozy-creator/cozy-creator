@@ -371,6 +371,7 @@ pub fn field_schema(field: &ToolField) -> Value {
             }
         }
         FieldType::Seed => json!({"type": ["integer", "null"], "minimum": 0, "description": "Null draws a new one each render"}),
+        FieldType::Mapping => json!({"type": ["object", "null"]}),
         FieldType::Timeline => json!({
             "type": "object",
             "properties": {"tracks": {"type": "array", "maxItems": 1, "items": {"type": "object", "properties": {"clips": {"type": "array", "items": {
@@ -648,6 +649,7 @@ pub fn words(field: &ToolField) -> String {
         }
         FieldType::Group => "group".to_owned(),
         FieldType::Seed => "integer, default new each render".to_owned(),
+        FieldType::Mapping => "mapping".to_owned(),
         FieldType::Timeline => "one track of clips, each clip: <name>, with in and out frames for part of a video, or frames for a still".to_owned(),
     };
     let label = (field.label.to_lowercase() != field.field.replace('_', " ")).then(|| field.label.to_lowercase());
