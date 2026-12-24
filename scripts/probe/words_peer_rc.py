@@ -170,7 +170,7 @@ def trial(p, kind, how, at):
 
 N, MS = 600, 20 # 12 s, so that it still goes on when Calcifer is back
 full = "".join(f"w{i:05} " for i in range(N))
-for plain in (True, False):
+for plain in (True,): # an encrypted project never runs on another computer
     p = Project(h, "plain" if plain else "encrypted", plain); p.id = p.info.get("id") or p.info["project"]["id"]; say(p.info)
     if plain: installed(p)
     trial(p, Run, "nothing", "never")
