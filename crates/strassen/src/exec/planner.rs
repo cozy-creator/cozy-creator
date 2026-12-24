@@ -539,6 +539,35 @@ fn allocate_arena_from_byte_lens(
         }
     }
 
+    // An F32 conv2d runs as many output rows at a time as its workspace holds, and every strip costs
+    // three kernel launches. Give it the largest gap free while it runs, up to all its rows. The
+    // arena doesn't grow, so the same plans fit.
+    for (idx, (node, choice)) in graph.nodes.iter().zip(choices).enumerate() {
+        if choice.kernel_id != "cuda_backend::conv2d_f32" {
+            continue;
+        }
+        let Some(ws) = workspace_slices.get_mut(&node.id) else {
+            continue;
+        };
+        let rows = node.outputs.first().and_then(|&v| graph.value_desc(v)?.shape.get(2).copied());
+        let mut busy: Vec<(u64, u64)> = Vec::new();
+        for slice in value_slices.values().filter(|v| v.len > 0 && v.first_def <= idx && idx <= v.last_use) {
+            busy.push((slice.offset, slice.end()?));
+        }
+        busy.sort_unstable();
+        busy.push((total_arena_bytes, total_arena_bytes));
+        let (mut free, mut best) = (0, (ws.len, ws.offset));
+        for (start, end) in busy {
+            let at = aligned_offset_from_base(base_va, free, align_bytes)?;
+            if start.saturating_sub(at) > best.0 {
+                best = (start - at, at);
+            }
+            free = free.max(end);
+        }
+        ws.offset = best.1;
+        ws.len *= (best.0 / ws.len).min(rows.unwrap_or(1).max(1) as u64);
+    }
+
     // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
     // `QkNormRope` outputs from their allocated roots.
     for &alias_val in alias_of.keys() {
