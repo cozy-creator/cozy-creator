@@ -180,7 +180,7 @@ def judge(p, side, kind, i, asked, saved, restart):
         going = [(x.get("number"), x.get("status")) for x in p.runs() if x.get("status") not in ("completed", "failed", "canceled")] if names is not None else ["?"]
         if not going: break
         time.sleep(1)
-    r["no run is left going"] = not going; kept = p.vault().get("kept") or []; told = [k[:120] for k in kept if "couldn't be read" in k]
+    r["no run is left going"] = not going; kept = p.vault().get("kept") or []; told = [k[:190] for k in kept if "couldn't be read" in k]
     if left or told: say(f"  {side} {kind} {i}{' started again' if restart else ''}: told {told} | left unreadable {left}")
     for k, ok in r.items(): SEEN.setdefault((side, kind, "started again" if restart else "the same Calcifer"), {}).setdefault(k, []).append(ok)
     if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {[saved.index(m) for m in missing]} of {len(saved)} | unreadable {bad}")
@@ -299,6 +299,30 @@ for side in os.environ.get("SIDES", "rc mine").split():
                 else: f.seek(16 + 12); old = f.read(8); f.seek(16 + 12); f.write(bytes(x ^ 255 for x in old))
             if name == "-wal": saved = [] # the edits were only there
             say(f"{side} index {i}: project.db{name} {how}, {found[0].stat().st_size} bytes encrypted"); h.start(); kind = f"project.db{name} {how}"; judge(p, side, kind, i, 0, saved, True); again(p, side, kind, i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+    if "half" in KINDS: # the end of a save breaks, and the log is copied until there, as an earlier build does when it closes a project
+        for i in range(N3):
+            h.start(); p = started(side, f"{side}-half-{i}"); saved = []
+            for n in range(3): c, _ = note(p, f"h{i}x{n}", 2000); c == 0 and saved.append(f"h{i}x{n}")
+            db = sqlite3.connect(p.view() / "project.db", timeout=20, isolation_level=None); wal = p.view() / "project.db-wal"
+            for _ in range(50):
+                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0: break
+                time.sleep(0.1)
+            q = h.popen("run", TOOL, "prompt=SAY 4000 3", "--json", cwd=p.dir); t = time.time()
+            while time.time() < t + 20 and wal.stat().st_size < 4152: time.sleep(0.0005)
+            time.sleep(random.choice((0, 0, 0.002, 0.02))); os.kill(h.pid(), signal.SIGSTOP); b = wal.read_bytes(); page = int.from_bytes(b[8:12], "big"); last = 0
+            for at in range(32, len(b) - 24 - page + 1, 24 + page):
+                if b[at + 8:at + 16] != b[16:24]: break
+                if int.from_bytes(b[at + 4:at + 8], "big"): last = at + 24 + page
+            found, size = under(p, "project.db-wal"); say(f"{side} half {i}: the last save ends at {last} of {len(b)}")
+            if len(found) != 1 or not last: say("  SKIPPED"); os.kill(h.pid(), signal.SIGCONT); q.kill(); q.wait(); db.close(); p.lock(); continue
+            with open(found[0], "r+b") as f: f.seek(16 + (last - 1) // 4096 * 4124 + 40); old = f.read(8); f.seek(-8, 1); f.write(bytes(x ^ 255 for x in old)); f.flush(); os.fsync(f.fileno())
+            sudo("sh", "-c", "echo 3 > /proc/sys/vm/drop_caches")
+            try: say("  copied:", db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
+            except sqlite3.Error as e: say("  copied until:", e)
+            db.close(); h.kill(); q.kill(); q.wait(); time.sleep(2)
+            if LATER: switch(HOMES[LATER].binary)
+            h.start(); judge(p, side, "half", i, 0, saved, True); again(p, side, "half", i); CHANGE and change(p, side, "half", i, saved); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+            if LATER: switch(RC)
 for (side, kind, when), r in SEEN.items(): say(f"{side}, {'the disk full' if kind == 'full' else 'cut off' if kind == 'cut' else kind}, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
 for name, all_ in HALF.items(): say(f"{name}: {len(all_)} logs kept; a save was cut away in {sum(c > 0 for c, _, _ in all_)}, a part of it was in the database in {sum(d > 0 for _, d, _ in all_)}, and nothing over it in {sum(m > 0 for _, _, m in all_)}")
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
