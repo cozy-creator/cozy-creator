@@ -100,6 +100,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(GENERATE_SLOTS)
         .with_module("minimax_h3_image")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("MiniMax-H3-Image", "image")
         .with_result_json(IMAGE_RESULT_JSON),

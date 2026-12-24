@@ -86,6 +86,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(GENERATE_SLOTS)
         .with_module("p_h3_image")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("P-H3-Image", "image")
         .with_result_json(IMAGE_RESULT_JSON),
@@ -94,6 +95,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(UPSCALE_SLOTS)
         .with_module("p_h3_image")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("Upscale", "image")
         .with_result_json(IMAGE_RESULT_JSON),
