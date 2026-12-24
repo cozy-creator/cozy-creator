@@ -5,7 +5,7 @@ mod inference;
 pub use inference::*;
 use inference::{KLEIN_COMPONENT_USE, MODEL};
 
-use cozy_plugin_spec::{EntrypointSpec, OutputKind, QuantizePlanSpec, RecipeSpec, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{ConcurrencyMode, EntrypointSpec, OutputKind, QuantizePlanSpec, RecipeSpec, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output};
 
 // Preserve the published function order between image and upscale.
@@ -42,6 +42,7 @@ const QUANTIZE: EntrypointSpec = entrypoint_spec::<QuantizeInput>(OutputKind::Mu
     .with_module("cozy_runtime.derive.recipes")
     .with_export("quantize_calibrated")
     .with_memoize(false, &[])
+    .with_concurrency(ConcurrencyMode::Exclusive)
     .with_ephemeral_outputs(true)
     .with_result_json(MODEL_RESULT_JSON)
     .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS);

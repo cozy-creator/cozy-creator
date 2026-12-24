@@ -222,6 +222,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("cozy_runtime.derive.recipes")
         .with_export("quantize_calibrated")
         .with_memoize(false, &[])
+        .with_concurrency(cozy_plugin_spec::ConcurrencyMode::Exclusive)
+        .with_ephemeral_outputs(true)
         .with_result_json(MODEL_RESULT_JSON)
         .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)

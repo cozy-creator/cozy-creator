@@ -4449,6 +4449,7 @@ impl Pool {
         plan: &Plan,
     ) -> JobSpec {
         let native = held.record.native_executor.as_ref();
+        let is_wasm = native.is_some_and(crate::native_executor::NativeExecutor::is_wasm);
         let uses_custom_gpu = native
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
         let multi_ok = !uses_custom_gpu && self.supports_multi_gpu_cached(&held.record);
@@ -4494,6 +4495,7 @@ impl Pool {
             })
             .unwrap_or_default();
         let concurrency = if uses_custom_gpu
+            || is_wasm
             || api::builtins::find(&record.invocation.package)
                 .is_some_and(|bp| bp.servable().is_err())
         {
@@ -4532,7 +4534,7 @@ impl Pool {
             effective_size.refs = record.size.as_ref().and_then(|s| s.refs);
         }
         let workload_tokens = api::estimate::estimate_workload_tokens(&function, &effective_size);
-        let yieldable = !uses_custom_gpu && ep_caps.step_yieldable;
+        let yieldable = !uses_custom_gpu && !is_wasm && ep_caps.step_yieldable;
         let total_steps = record
             .invocation
             .input
@@ -9466,6 +9468,56 @@ mod option_b_pool_tests {
             objects: &[], spec: b"{}",
         }], false).unwrap().into_iter().next().unwrap().unwrap().0;
         assert!(!pool.build_job_spec(&engine, &up_rec, &held_h3, &at1).yieldable);
+
+        // Pure-Strassen `.wasm` packages (`uses_custom_gpu_kernels: false`) MUST fail closed to
+        // `Exclusive` and `yieldable == false` even when their manifest declares `multiplexed` +
+        // `step_yieldable` (worker `on_invoke_wasm` does not support multiplexing or step yield).
+        let wasm_file = dir.path().join("demo.wasm");
+        fs::write(&wasm_file, b"\0asm\x01\0\0\0").unwrap();
+        let wasm_exec = crate::native_executor::NativeExecutor::StrassenWasm {
+            binary: bin.clone(),
+            multi_call: true,
+            wasm_module: wasm_file,
+            wasm_sha256: "sha256:wasm-demo".into(),
+            uses_custom_gpu_kernels: false,
+        };
+        let wasm_iface = serde_json::json!({
+            "format": "cozy.package/1",
+            "package": "thirdparty/wasm-demo",
+            "module": {
+                "path": "demo.wasm",
+                "sha256": "sha256:wasm-demo"
+            },
+            "functions": [{
+                "name": "generate",
+                "capabilities": {
+                    "concurrency": "multiplexed",
+                    "step_yieldable": true,
+                    "priority_class": "interactive"
+                }
+            }]
+        });
+        crate::published::publish_native_generation(
+            &gens_dir,
+            "22222222222222222222222222222222",
+            "thirdparty/wasm-demo",
+            "0.1.0",
+            &wasm_iface,
+            "sha256:wasm-demo-release",
+            &wasm_exec,
+        )
+        .unwrap();
+        let wasm_catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held_wasm = wasm_catalog.resolve("22222222222222222222222222222222").unwrap();
+        let wasm_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "r-wasm-demo", digest: "sha256:r-wasm-demo",
+            invocation: crate::journal::Invocation { package: "thirdparty/wasm-demo".into(), entrypoint: "generate".into(), gpus: 1, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let wasm_plan = make_plan(&held_wasm, 1, 4 * GIB, held_wasm.record.native_executor.as_ref().unwrap());
+        let wasm_spec = pool.build_job_spec(&engine, &wasm_rec, &held_wasm, &wasm_plan);
+        assert_eq!(wasm_spec.concurrency, api::ConcurrencyMode::Exclusive);
+        assert!(!wasm_spec.yieldable);
         pool.stop().expect("stop pool");
     }
 

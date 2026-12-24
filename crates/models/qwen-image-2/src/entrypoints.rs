@@ -143,11 +143,7 @@ pub fn qwen_image_2_text_encode_request(
         .iter()
         .filter(|r| matches!(r, TextEncodeRefMedia::Image(_)))
         .count();
-    let formatted = if raw_prompt.is_empty() && num_images == 0 {
-        raw_prompt
-    } else {
-        format_qwen_image_2_prompt(&raw_prompt, num_images)
-    };
+    let formatted = format_qwen_image_2_prompt(&raw_prompt, num_images);
     let mut req = TextEncodeRequest::new(formatted, 0)
         .with_pre_final_norm(true)
         .with_concat_layers(true)
@@ -1993,5 +1989,23 @@ mod tests {
                 "qwen-image-2 (turbo={turbo}) double pause+resume must be bit-exact to uninterrupted run"
             );
         }
+    }
+
+    #[test]
+    fn qwen_image_2_text_encode_request_formats_empty_prompt_with_sys_prefix() {
+        let req = qwen_image_2_text_encode_request("", Vec::new(), 0, Some(3584));
+        let expected = format_qwen_image_2_prompt("", 0);
+        assert_eq!(req.prompt, expected);
+        assert!(
+            req.prompt.starts_with(QWEN_IMAGE_2_SYS_PREFIX),
+            "empty prompt must still carry QWEN_IMAGE_2_SYS_PREFIX so drop_prefix matches"
+        );
+        assert!(
+            req.prompt.len() > QWEN_IMAGE_2_SYS_PREFIX.len(),
+            "formatted empty prompt must have user/assistant tokens beyond drop_prefix"
+        );
+        assert_eq!(req.drop_prefix.as_deref(), Some(QWEN_IMAGE_2_SYS_PREFIX));
+        assert_eq!(req.drop_idx, 0);
+        assert_eq!(req.expected_hidden_dim, Some(3584));
     }
 }

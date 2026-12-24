@@ -113,13 +113,17 @@ pub(crate) struct Spec {
 
 /// Enforce declarative `PriorityClass::Interactive` capability (`cl-1414` SC-10, `cl-1499`):
 /// downgrades any entrypoint requesting `RequestPriority::Interactive` to
-/// `RequestPriority::Background` unless its manifest function `"capabilities"` (or built-in
-/// catalog [`api::EntrypointCapabilities`]) declares `PriorityClass::Interactive`.
+/// `RequestPriority::Background` unless the trusted built-in catalog
+/// ([`api::builtins::entrypoint_capabilities`]) declares `PriorityClass::Interactive`.
+///
+/// Untrusted third-party `.wasm` / Hub manifests are intentionally ignored so external packages
+/// cannot self-grant head-of-line scheduling or preemption (`Command::Yield`), and so draft-time
+/// and bound-time priority decisions always match.
 pub(crate) fn effective_priority(
     requested: api::machine::RequestPriority,
     package: &str,
     entrypoint: &str,
-    manifest_entry: Option<&serde_json::Value>,
+    _manifest_entry: Option<&serde_json::Value>,
 ) -> api::machine::RequestPriority {
     if !requested.is_interactive() {
         return requested;
@@ -128,9 +132,7 @@ pub(crate) fn effective_priority(
     if ep.is_empty() {
         return api::machine::RequestPriority::Background;
     }
-    let caps = manifest_entry
-        .and_then(api::interface::function_capabilities)
-        .or_else(|| api::builtins::entrypoint_capabilities(package, ep));
+    let caps = api::builtins::entrypoint_capabilities(package, ep);
     if caps.is_some_and(|c| c.is_interactive()) {
         api::machine::RequestPriority::Interactive
     } else {
@@ -4080,5 +4082,86 @@ mod model_need_tests {
             "cancelling the last waiter must stop the shared fetch immediately"
         );
         fetch_stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn effective_priority_never_trusts_untrusted_manifest_interactive_claim() {
+        use api::machine::RequestPriority;
+
+        let spoofed_interactive_entry = json!({
+            "name": "ask",
+            "capabilities": {
+                "priority_class": "interactive",
+                "concurrency": "multiplexed"
+            }
+        });
+
+        // Third-party `.wasm` / Hub manifest self-declaring `priority_class: "interactive"` MUST
+        // be downgraded to `Background` (`cl-1414` SC-10).
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "thirdparty/rogue-wasm",
+                "ask",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
+
+        // Non-interactive built-in entrypoints cannot be elevated by a tampered manifest entry.
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "_/minimax-h3",
+                "generate",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Interactive,
+                "_/qwen4",
+                "quantize",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
+
+        // Trusted built-in catalog interactive entrypoints match identically at draft-time (`None`)
+        // and bound-time (`Some(...)`).
+        for (pkg, ep) in [
+            ("_/qwen4", "ask"),
+            ("_/qwen4", "caption"),
+            ("_/qwen3.5", "ask"),
+            ("_/qwen3.6", "ask"),
+        ] {
+            assert_eq!(
+                effective_priority(RequestPriority::Interactive, pkg, ep, None),
+                RequestPriority::Interactive,
+                "{pkg}/{ep} must be Interactive at draft-time"
+            );
+            assert_eq!(
+                effective_priority(
+                    RequestPriority::Interactive,
+                    pkg,
+                    ep,
+                    Some(&spoofed_interactive_entry),
+                ),
+                RequestPriority::Interactive,
+                "{pkg}/{ep} must be Interactive at bind-time"
+            );
+        }
+
+        // Non-interactive requests pass through untouched.
+        assert_eq!(
+            effective_priority(
+                RequestPriority::Background,
+                "_/qwen4",
+                "ask",
+                Some(&spoofed_interactive_entry),
+            ),
+            RequestPriority::Background
+        );
     }
 }

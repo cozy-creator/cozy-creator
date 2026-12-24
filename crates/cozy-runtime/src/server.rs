@@ -424,12 +424,19 @@ impl LoadedConstruction {
         explicit.or(bundled).or(fallback)
     }
 
-    /// Return the first primary `"tokenizer"` discovered across bound slots, if any.
+    /// Return the primary `"tokenizer"` discovered across bound slots in deterministic role
+    /// priority order (`SlotRole::Primary` -> `SlotRole::TextEncoder` -> others), if any.
     #[cfg(test)]
     fn primary_tokenizer(&self) -> Option<&Arc<Tokenizer>> {
         self.slots
             .values()
-            .find_map(|s| s.tokenizers.get("tokenizer"))
+            .filter_map(|s| {
+                s.tokenizers
+                    .get("tokenizer")
+                    .map(|tok| (s.role.tokenizer_priority(), s.slot_name.as_str(), tok))
+            })
+            .min_by_key(|(prio, name, _)| (*prio, *name))
+            .map(|(_, _, tok)| tok)
     }
 
     fn snapshot_bound_slots(&self) -> Vec<OwnedBoundSlot> {
@@ -775,30 +782,33 @@ impl LoadedConstruction {
     }
 
     /// Generic base-checkpoint identity over `SlotRole::is_base_resident()` slots
-    /// (`(family, variant, BTreeSet<(normalized_slot_leaf, sha256)>)`), allowing constructions
+    /// (`(family, variant, BTreeSet<(canonical_slot_key, sha256)>)`), allowing constructions
     /// differing ONLY in hot-swap adapter/LoRA or on-demand slots (e.g.
-    /// `qwen-image-2/generate` vs `qwen-image-2/generate_turbo`) to share one resident
+    /// `qwen-image-2/generate` vs `qwen-image-2/generate_turbo`), primary slot leaf names
+    /// (e.g. `flux.3-klein/generate` `model` vs `flux.3-klein/image (turbo: false)` `full`), or
+    /// bundled-vs-explicit VAE slots backed by the primary checkpoint to share one resident
     /// `Arc<ConstructionWarmCache>` without evicting and reloading the base DiT + VAE (`cl-1499`).
     fn base_warm_cache_key(&self) -> BaseWarmCacheKey {
+        let primary_sha = self.primary_checkpoint.id().sha256.clone();
         let mut base_slots = BTreeSet::new();
-        let mut saw_primary = false;
+        base_slots.insert(("primary".to_owned(), primary_sha.clone()));
         for (slot_name, slot) in &self.slots {
-            if !self.slot_is_base_resident(slot_name, slot) {
+            if !self.slot_is_base_resident(slot_name, slot) || slot.role == SlotRole::Primary {
                 continue;
             }
-            if slot.role == SlotRole::Primary {
-                saw_primary = true;
+            let sha = &slot.checkpoint.id().sha256;
+            // Companion slots pointing to the exact same checkpoint manifest as primary
+            // (e.g. explicit `vae` matching a bundled VAE in primary) share identical base
+            // weights and must produce the same warm-cache key.
+            if sha == &primary_sha {
+                continue;
             }
-            base_slots.insert((
-                slot_leaf_name(slot_name).trim().to_ascii_lowercase(),
-                slot.checkpoint.id().sha256.clone(),
-            ));
-        }
-        if !saw_primary {
-            base_slots.insert((
-                "primary".to_owned(),
-                self.primary_checkpoint.id().sha256.clone(),
-            ));
+            let canonical_key = if is_explicit_vae_slot_name(slot_name) {
+                "vae".to_owned()
+            } else {
+                slot_leaf_name(slot_name).trim().to_ascii_lowercase()
+            };
+            base_slots.insert((canonical_key, sha.clone()));
         }
         BaseWarmCacheKey {
             family: self.family(),
@@ -3272,6 +3282,9 @@ impl ExecutorSession {
                 }
             }
 
+            // Capture per-slot tokenizers; selection across slots uses deterministic
+            // `SlotRole::tokenizer_priority()` order (`Primary` -> `TextEncoder` -> others) rather
+            // than `BTreeMap` slot-name order.
             let mut slot_tokenizers = BTreeMap::new();
             if !is_optional_companion_slot(&slot_name) {
                 if let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding) {
@@ -3512,9 +3525,18 @@ impl ExecutorSession {
         let has_text_encoder = text_encoder_binding.is_some();
         // An LLM-encoded package resolves its text encoder now, from metadata alone, so a request
         // that needs it is refused with `llm_unavailable` before any GPU work (cr-445, cl-1499).
+        // Companion specs (e.g. `orbit:app` delegating to `minimax-h3`) inherit the owning
+        // registered package's LLM text encoder requirement when `package_interface` is omitted.
         let uses_llm_te = family != "llm"
             && match spec {
-                Some(s) => s.uses_llm_text_encoder(),
+                Some(s) => {
+                    s.uses_llm_text_encoder()
+                        || self
+                            .plugin_host
+                            .registry()
+                            .resolve(s.id)
+                            .is_some_and(|p| p.spec().uses_llm_text_encoder())
+                }
                 None => text_encoder_binding.is_some(),
             };
         let llm_te = uses_llm_te.then(|| {
@@ -16081,9 +16103,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         .unwrap_err();
         assert!(matches!(uuid_err, InvokeDeviceError::UnsupportedMultiGpu(_)));
 
-        // Non-Ulysses entrypoints on Ulysses families (`minimax-h3/latent_upscale`,
-        // `kandinsky-6/upscale`) MUST always fail closed even under `--features cuda`!
-        for (fam, ep) in [("minimax-h3", "latent_upscale"), ("kandinsky-6", "upscale")] {
+        // Non-Ulysses entrypoints and single-GPU models MUST always fail closed on multi-GPU even
+        // under `--features cuda`!
+        for (fam, ep) in [
+            ("minimax-h3", "latent_upscale"),
+            ("minimax-h3-image", "generate"),
+            ("flux3-klein", "generate"),
+            ("qwen-image-2", "generate"),
+            ("ltx25", "generate"),
+            ("kandinsky-6", "generate"),
+            ("kandinsky-6", "upscale"),
+        ] {
             let label = format!("{fam}/{ep}");
             let res = resolve_and_validate_invoke_devices(
                 "0,1",
@@ -16099,13 +16129,13 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             );
         }
 
-        // The 4 wired flagship Ulysses families admit multi-GPU under `--features cuda` and fail
-        // closed under `--no-default-features`!
+        // Active multi-GPU entrypoints (`#[entrypoint(ranks = [1, 2, 4, 7, 8])]`) admit multi-GPU
+        // under `--features cuda` when NCCL >= 2.28 (`ncclCommRevoke`) is available and fail closed
+        // otherwise!
         for (fam, ep) in [
             ("minimax-h3", "generate"),
-            ("minimax-h3-image", "generate"),
-            ("ltx25", "generate"),
-            ("kandinsky-6", "generate"),
+            ("minimax-h3", "edit"),
+            ("orbit", "orbit"),
         ] {
             let label = format!("{fam}/{ep}");
             let res = resolve_and_validate_invoke_devices(
@@ -16116,10 +16146,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 ep,
                 &label,
             );
-            #[cfg(feature = "cuda")]
-            assert_eq!(res.unwrap(), ("0,1".to_owned(), vec![0, 1]));
-            #[cfg(not(feature = "cuda"))]
-            assert!(matches!(res, Err(InvokeDeviceError::UnsupportedMultiGpu(_))));
+            if cfg!(feature = "cuda") && crate::ulysses_runtime::nccl_multi_gpu_ready() {
+                assert_eq!(res.unwrap(), ("0,1".to_owned(), vec![0, 1]));
+            } else {
+                assert!(matches!(res, Err(InvokeDeviceError::UnsupportedMultiGpu(_))));
+            }
         }
 
         // Single-device `Start.devices` and logical `Invoke.target_devices` under partitioned,
@@ -17938,9 +17969,182 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             }));
             assert!(!turbo_wr.is_occupied());
         }
+    }
 
-        #[test]
-        fn llm_physical_block_layout_blocks_false_full_resident_on_tight_vram() {
+    #[test]
+    fn base_warm_cache_key_matches_across_primary_slot_leaf_names_and_bundled_vs_explicit_vae() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+
+        let klein_dit_path = dir.path().join("klein-base-dit.cozytensors");
+        fs::write(
+            &klein_dit_path,
+            build_header_cbor_for_dit(&Flux3KleinModel::base()),
+        )
+        .unwrap();
+
+        let separate_vae_path = dir.path().join("separate-vae.cozytensors");
+        let vae_chunk = ObjectRef {
+            sha256: "e".repeat(64),
+            length: align_chunk(16),
+        };
+        let vae_comp = Component {
+            name: "vae".into(),
+            class: ClassRef::new("cozy", "1", "AutoencoderKLFlux2"),
+            config: Config::new(),
+            tensors: vec![Tensor {
+                key: "vae.weight".into(),
+                dtype: Dtype::BF16,
+                shape: vec![2, 4],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: 16,
+                }),
+            }],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        fs::write(
+            &separate_vae_path,
+            Header::new(vec![vae_chunk], None, vec![vae_comp], Metadata::new())
+                .unwrap()
+                .to_cbor()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mk_binding = |path: &str, ck: &Path| Binding {
+            model_binding_path: path.into(),
+            model_parameter_name: path.rsplit('.').next().unwrap_or(path).into(),
+            application: "flux_3_klein:app".into(),
+            snapshot: ck.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let mut session = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(24 * GIB));
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "flux_3_klein:app".into();
+        start.gpu_memory_limit = Some(24 * GIB);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+
+        // 1. `generate.models.model` (primary leaf `"model"`, bundled VAE).
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-generate".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![mk_binding("generate.models.model", &klein_dit_path)],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        // 2. `image.models.full` (primary leaf `"full"`, identical base checkpoint SHA).
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-image-full".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![mk_binding("image.models.full", &klein_dit_path)],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        // 3. Explicit `vae` slot pointing to the exact same checkpoint manifest as primary.
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-explicit-same-vae".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![
+                        mk_binding("generate.models.model", &klein_dit_path),
+                        mk_binding("generate.models.vae", &klein_dit_path),
+                    ],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        // 4. Explicit `vae` slot pointing to a DIFFERENT checkpoint manifest.
+        assert!(
+            session
+                .handle_command(Command::Load(Box::new(Load {
+                    construction: "klein-different-vae".into(),
+                    tensorfs: None,
+                    actor: String::new(),
+                    devices: "cuda:0".into(),
+                    models: vec![
+                        mk_binding("generate.models.model", &klein_dit_path),
+                        mk_binding("generate.models.vae", &separate_vae_path),
+                    ],
+                    attention_pin: String::new(),
+                    store_leases: Vec::new(),
+                })))
+                .unwrap()
+                .ok
+        );
+
+        let k_gen = session.constructions["klein-generate"].base_warm_cache_key();
+        let k_full = session.constructions["klein-image-full"].base_warm_cache_key();
+        let k_same_vae = session.constructions["klein-explicit-same-vae"].base_warm_cache_key();
+        let k_diff_vae = session.constructions["klein-different-vae"].base_warm_cache_key();
+
+        assert_eq!(
+            k_gen, k_full,
+            "`model` and `full` primary slots with identical SHA must produce equal BaseWarmCacheKey"
+        );
+        assert_eq!(
+            k_gen, k_same_vae,
+            "bundled VAE vs explicit `vae` slot backed by primary checkpoint must produce equal BaseWarmCacheKey"
+        );
+        assert_ne!(
+            k_gen, k_diff_vae,
+            "distinct explicit VAE checkpoint must produce a distinct BaseWarmCacheKey"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &session.constructions["klein-generate"].warm_runner,
+                &session.constructions["klein-image-full"].warm_runner,
+            ),
+            "`flux.3-klein/generate` and `flux.3-klein/image (turbo: false)` must share ConstructionWarmCache"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &session.constructions["klein-generate"].warm_runner,
+                &session.constructions["klein-explicit-same-vae"].warm_runner,
+            ),
+            "bundled-vs-explicit same-SHA VAE constructions must share ConstructionWarmCache"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &session.constructions["klein-generate"].warm_runner,
+                &session.constructions["klein-different-vae"].warm_runner,
+            ),
+            "different explicit VAE must NOT share ConstructionWarmCache"
+        );
+    }
+
+    #[test]
+    fn llm_physical_block_layout_blocks_false_full_resident_on_tight_vram() {
             use tensorfs::format::{
                 Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef,
                 Tensor,
@@ -18040,7 +18244,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 varena::ExecutionRegime::FullResident,
                 "unknown 16 GiB layout under 4 GiB VRAM MUST NOT select FullResident"
             );
-        }
     }
 
     #[test]

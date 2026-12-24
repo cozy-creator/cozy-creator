@@ -115,6 +115,20 @@ impl SlotRole {
             Self::Primary | Self::Companion | Self::Adapter { hot_swap: false }
         )
     }
+
+    /// Deterministic precedence when selecting shared tokenizer resources (`"tokenizer"` /
+    /// `"tokenizer_2"`) across bound slots: `Primary` -> `TextEncoder` -> `Companion` ->
+    /// `Adapter` -> `OnDemand` (independent of lexicographical slot-name order).
+    #[inline]
+    pub const fn tokenizer_priority(self) -> u8 {
+        match self {
+            Self::Primary => 0,
+            Self::TextEncoder => 1,
+            Self::Companion => 2,
+            Self::Adapter { .. } => 3,
+            Self::OnDemand => 4,
+        }
+    }
 }
 
 /// Read-only view of one bound checkpoint slot inside [`AppBinding`].

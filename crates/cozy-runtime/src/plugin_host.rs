@@ -1908,62 +1908,7 @@ impl PluginHost {
                 Some((*comp_name).to_owned()),
             );
         }
-        // Generic single-loop slot + companion component + tokenizer population (`cl-1499`).
-        // Pass 1: explicit bound slots and non-primary checkpoint components (so explicit
-        // companion checkpoints always override bundled components inside `active_dit`).
-        const RESERVED_PRIMARY_SLOTS: &[&str] =
-            &["transformer", "model", "primary", "vae", "unet"];
-        for bs in bind.active_bound_slots() {
-            let slot_name = bs.name;
-            let leaf = crate::host_binding::slot_leaf_name(slot_name);
-            let slot_comp = bs.component.map(str::to_owned);
-            if !RESERVED_PRIMARY_SLOTS.contains(&slot_name)
-                && load_weights.checkpoint(slot_name).is_none()
-            {
-                load_weights.insert_checkpoint(slot_name, Arc::clone(&bs.checkpoint), slot_comp.clone());
-            }
-            if !RESERVED_PRIMARY_SLOTS.contains(&leaf) && load_weights.checkpoint(leaf).is_none() {
-                load_weights.insert_checkpoint(leaf, Arc::clone(&bs.checkpoint), slot_comp);
-            }
-            if !Arc::ptr_eq(&bs.checkpoint, &active_dit) {
-                let is_lora_only = crate::lora_slots::checkpoint_is_lora_only(&bs.checkpoint);
-                for comp in bs.checkpoint.header().components() {
-                    if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
-                        && (!is_lora_only || comp.name != "lora")
-                        && load_weights.checkpoint(&comp.name).is_none()
-                    {
-                        load_weights.insert_checkpoint(
-                            comp.name.clone(),
-                            Arc::clone(&bs.checkpoint),
-                            Some(comp.name.clone()),
-                        );
-                    }
-                }
-            }
-            if let Some(toks) = bs.tokenizers {
-                for (tok_key, tok) in toks {
-                    if load_weights
-                        .resource::<strassen::internal::tokenizer::Tokenizer>(tok_key)
-                        .is_none()
-                    {
-                        load_weights.insert_resource(tok_key.clone(), Arc::clone(tok));
-                    }
-                }
-            }
-        }
-        // Pass 2: bundled non-primary components living inside `active_dit` (e.g. bundled
-        // `audio_vae`, `text_connector`, `connectors`, `vocoder`, `tokenizer_2`).
-        for comp in active_dit.header().components() {
-            if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
-                && load_weights.checkpoint(&comp.name).is_none()
-            {
-                load_weights.insert_checkpoint(
-                    comp.name.clone(),
-                    Arc::clone(&active_dit),
-                    Some(comp.name.clone()),
-                );
-            }
-        }
+        populate_bound_slots_and_tokenizers(&mut load_weights, bind, &active_dit);
         for (slot_name, ck) in &invoke_sources {
             load_weights.insert_checkpoint(format!("invoke_source.{slot_name}"), Arc::clone(ck), None);
             if !RESERVED_PRIMARY_SLOTS.contains(&slot_name.as_str())
@@ -2676,6 +2621,86 @@ impl PluginHost {
             Default::default(),
         )?;
         Ok(out)
+    }
+}
+
+const RESERVED_PRIMARY_SLOTS: &[&str] =
+    &["transformer", "model", "primary", "vae", "unet"];
+
+fn populate_bound_slots_and_tokenizers(
+    load_weights: &mut strassen_model::WeightSlots,
+    bind: &AppBinding<'_>,
+    active_dit: &Arc<tensorfs::store::Checkpoint>,
+) {
+    // Generic single-loop slot + companion component + tokenizer population (`cl-1499`).
+    // Pass 1: explicit bound slots and non-primary checkpoint components (so explicit
+    // companion checkpoints always override bundled components inside `active_dit`).
+    for bs in bind.active_bound_slots() {
+        let slot_name = bs.name;
+        let leaf = crate::host_binding::slot_leaf_name(slot_name);
+        let slot_comp = bs.component.map(str::to_owned);
+        if !RESERVED_PRIMARY_SLOTS.contains(&slot_name)
+            && load_weights.checkpoint(slot_name).is_none()
+        {
+            load_weights.insert_checkpoint(
+                slot_name,
+                Arc::clone(&bs.checkpoint),
+                slot_comp.clone(),
+            );
+        }
+        if !RESERVED_PRIMARY_SLOTS.contains(&leaf) && load_weights.checkpoint(leaf).is_none() {
+            load_weights.insert_checkpoint(leaf, Arc::clone(&bs.checkpoint), slot_comp);
+        }
+        if !Arc::ptr_eq(&bs.checkpoint, active_dit) {
+            let is_lora_only = crate::lora_slots::checkpoint_is_lora_only(&bs.checkpoint);
+            for comp in bs.checkpoint.header().components() {
+                if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
+                    && (!is_lora_only || comp.name != "lora")
+                    && !bind.is_slot_leaf_unbound(&comp.name)
+                    && load_weights.checkpoint(&comp.name).is_none()
+                {
+                    load_weights.insert_checkpoint(
+                        comp.name.clone(),
+                        Arc::clone(&bs.checkpoint),
+                        Some(comp.name.clone()),
+                    );
+                }
+            }
+        }
+    }
+    // Pass 2: bundled non-primary components living inside `active_dit` (e.g. bundled
+    // `audio_vae`, `text_connector`, `connectors`, `vocoder`, `tokenizer_2`), skipping any
+    // component leaf explicitly unbound on this invoke (`bind.is_slot_leaf_unbound`).
+    for comp in active_dit.header().components() {
+        if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
+            && !bind.is_slot_leaf_unbound(&comp.name)
+            && load_weights.checkpoint(&comp.name).is_none()
+        {
+            load_weights.insert_checkpoint(
+                comp.name.clone(),
+                Arc::clone(active_dit),
+                Some(comp.name.clone()),
+            );
+        }
+    }
+    // Populate tokenizers in deterministic role priority order (`SlotRole::Primary` ->
+    // `SlotRole::TextEncoder` -> others) rather than lexicographical `BTreeMap` slot-name order.
+    let mut tok_slots: Vec<&crate::host_binding::BoundSlot<'_>> = bind
+        .active_bound_slots()
+        .filter(|bs| bs.tokenizers.is_some())
+        .collect();
+    tok_slots.sort_by_key(|bs| (bs.role.tokenizer_priority(), bs.name));
+    for bs in tok_slots {
+        if let Some(toks) = bs.tokenizers {
+            for (tok_key, tok) in toks {
+                if load_weights
+                    .resource::<strassen::internal::tokenizer::Tokenizer>(tok_key)
+                    .is_none()
+                {
+                    load_weights.insert_resource(tok_key.clone(), Arc::clone(tok));
+                }
+            }
+        }
     }
 }
 
@@ -3811,6 +3836,145 @@ mod tests {
         assert!(
             uncomp_err.to_string().contains("encode-only"),
             "unexpected error: {uncomp_err}"
+        );
+    }
+
+    #[test]
+    fn populate_bound_slots_skips_unbound_bundled_components_and_prioritizes_tokenizers_by_role() {
+        use strassen::internal::tokenizer::Tokenizer;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let chunk_ref = store.put_bytes(&[0u8; 64]).unwrap();
+        let mk_tensor = |key: &str| Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 8],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 0,
+                length: 64,
+            }),
+        };
+        let hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![
+                Component {
+                    name: "transformer".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "Transformer"),
+                    config: Config::new(),
+                    tensors: vec![mk_tensor("transformer.weight")],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "vae_encoder".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "VaeEncoder"),
+                    config: Config::new(),
+                    tensors: vec![mk_tensor("vae_encoder.weight")],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                Component {
+                    name: "audio_vae".into(),
+                    class: ClassRef::new("diffusers", "0.36.0", "AudioVae"),
+                    config: Config::new(),
+                    tensors: vec![mk_tensor("audio_vae.weight")],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+            ],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint(&href).unwrap());
+
+        // Companion slot `"a_companion"` sorts alphabetically BEFORE `"model"` (Primary) and
+        // `"z_te"` (TextEncoder), yet Primary must win `"tokenizer"` and TextEncoder must beat
+        // Companion for `"tokenizer_2"`.
+        let comp_tok = Arc::new(Tokenizer::from_whitespace_vocab(&["comp_only"]));
+        let primary_tok = Arc::new(Tokenizer::from_whitespace_vocab(&["primary_only"]));
+        let te_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["te_second"]));
+        let comp_tok2 = Arc::new(Tokenizer::from_whitespace_vocab(&["comp_second"]));
+
+        let comp_toks = BTreeMap::from([
+            ("tokenizer".to_owned(), Arc::clone(&comp_tok)),
+            ("tokenizer_2".to_owned(), Arc::clone(&comp_tok2)),
+        ]);
+        let primary_toks = BTreeMap::from([("tokenizer".to_owned(), Arc::clone(&primary_tok))]);
+        let te_toks = BTreeMap::from([("tokenizer_2".to_owned(), Arc::clone(&te_tok2))]);
+
+        let mut comp_slot = crate::host_binding::BoundSlot::new(
+            "a_companion",
+            Arc::clone(&ck),
+            crate::host_binding::SlotRole::Companion,
+            None,
+        );
+        comp_slot.tokenizers = Some(&comp_toks);
+        let mut primary_slot = crate::host_binding::BoundSlot::new(
+            "model",
+            Arc::clone(&ck),
+            crate::host_binding::SlotRole::Primary,
+            Some("transformer"),
+        );
+        primary_slot.tokenizers = Some(&primary_toks);
+        let mut te_slot = crate::host_binding::BoundSlot::new(
+            "z_text_encoder",
+            Arc::clone(&ck),
+            crate::host_binding::SlotRole::TextEncoder,
+            None,
+        );
+        te_slot.tokenizers = Some(&te_toks);
+
+        let empty_unbound = BTreeMap::new();
+        let empty_sources = BTreeMap::new();
+        let bind = AppBinding {
+            family: "test",
+            variant_name: "test",
+            primary_checkpoint: Arc::clone(&ck),
+            primary_component: Some("transformer"),
+            slots: vec![comp_slot, primary_slot, te_slot],
+            unbound_slots: BTreeSet::from(["generate.models.vae_encoder".to_owned()]),
+            invoke_unbound: &empty_unbound,
+            store_root: None,
+            invoke_sources: &empty_sources,
+            invoke_store: None,
+            object_fetcher: None,
+        };
+
+        let mut load_weights = strassen_model::WeightSlots::new();
+        populate_bound_slots_and_tokenizers(&mut load_weights, &bind, &ck);
+
+        // Pass 2 must NOT re-inject explicitly unbound `vae_encoder`, while keeping bound `audio_vae`.
+        assert!(
+            load_weights.checkpoint("vae_encoder").is_none(),
+            "explicitly unbound bundled component `vae_encoder` must not leak into load_weights"
+        );
+        assert!(
+            load_weights.checkpoint("audio_vae").is_some(),
+            "non-unbound bundled component `audio_vae` must still be populated"
+        );
+
+        // Tokenizer selection must follow role priority (`Primary` -> `TextEncoder` -> `Companion`),
+        // NOT alphabetical slot order (`a_companion` < `model` < `z_text_encoder`).
+        let selected_tok = load_weights
+            .resource::<Tokenizer>("tokenizer")
+            .expect("primary tokenizer selected");
+        assert!(
+            Arc::ptr_eq(&selected_tok, &primary_tok),
+            "SlotRole::Primary tokenizer must beat lexicographically earlier Companion slot"
+        );
+        let selected_tok2 = load_weights
+            .resource::<Tokenizer>("tokenizer_2")
+            .expect("tokenizer_2 selected");
+        assert!(
+            Arc::ptr_eq(&selected_tok2, &te_tok2),
+            "SlotRole::TextEncoder tokenizer_2 must beat lexicographically earlier Companion slot"
         );
     }
 }
