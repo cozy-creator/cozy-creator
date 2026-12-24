@@ -5889,6 +5889,11 @@ fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()
     }
 }
 
+/// Scratch of [`StrassenKernelOps::ggml_top_k_f32`]: for each row 128 bytes and up to 64 histograms of 1 KiB.
+pub(crate) fn ggml_top_k_scratch_bytes(ncols: usize, nrows: usize) -> usize {
+    (nrows * 128).next_multiple_of(256) + nrows * ncols.div_ceil(1024).min(64) * 1024
+}
+
 pub(crate) fn classify_cudnn_plan_ws_status(op: &'static str, rc: CuResult, ws_bytes: usize) -> Result<Option<u64>> { Ok(classify_cudnn_try_outcome(op, CudnnLaunchResult::Status(rc))?.then_some(ws_bytes as u64)) }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_cudnn_sdpa_plan_desc(is_f16: bool, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>) -> Result<StrassenCudnnSdpaDesc> {
@@ -14848,25 +14853,30 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Launch per-row bitonic FP32 argsort (`argsort`).
-    pub fn ggml_argsort_f32(
+    /// The columns of the `k` largest values of each row, in no order. Of equal values the first ones win.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_top_k_f32(
         &self,
         x: CuDevicePtr,
-        dst: CuDevicePtr,
-        ncols: i32,
-        nrows: i32,
-        descending: bool,
+        ids: CuDevicePtr,
+        ncols: usize,
+        nrows: usize,
+        k: usize,
+        scratch: CuDevicePtr,
         stream: StreamHandle,
     ) -> Result<()> {
         let g = self.require_ggml()?;
-        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x` and I32 `dst` device buffers.
-        check_cu("strassen_ggml_argsort_f32", unsafe {
-            (g.argsort_f32)(
+        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x`, `[nrows, k]` I32 `ids` and
+        // `ggml_top_k_scratch_bytes(ncols, nrows)` of 256-aligned scratch.
+        check_cu("strassen_ggml_top_k_f32", unsafe {
+            (g.top_k_f32)(
                 x as *const f32,
-                dst as *mut i32,
-                ncols,
-                nrows,
-                i32::from(descending),
+                ids as *mut i32,
+                ncols as i32,
+                nrows as i32,
+                k as i32,
+                scratch as *mut c_void,
+                ggml_top_k_scratch_bytes(ncols, nrows),
                 stream.raw(),
             )
         })

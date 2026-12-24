@@ -302,7 +302,7 @@ Before authoring a single line of CUDA or Metal in [`crates/strassen-kernels/`](
 | **`sk_cudnn`** | Host C++20 | Zero `DT_NEEDED` on `libcudnn` or `libnvrtc`; lazy `dlopen`/`LoadLibrary` trampoline | NVIDIA **`cudnn-frontend` v1.35.1** (`9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef`) Flash SDPA + NHWC Conv2d + NDHWC Conv3d (load-time pre-warm, per-key lock-free compile, UBJSON plan cache under `--kernel-cache/cudnn_plans`, real `compile_ms` telemetry; attention over a cached prefix needs a plan per pair of run lengths, built beside the planner when a graph is first planned) |
 | **`sk_adapted`** | CUDA C++20 | Targeted CUTLASS GDC flags (`CUTLASS_ENABLE_GDC_FOR_SM90/100`) | Cozy-adapted **NVIDIA `cutlass` v4.9.0** (`0383f97e16189dd5872503395e2f9be7dcf26c3f`) INT8/FP8/NVFP4 `mma.sync`/TMA/EVT GEMMs, `conv3d_int8_mma`, comfy-kitchen shim |
 | **`sk_upstream`** | CUDA C++17 | Upstream comfy-kitchen flags; `ops/adaln.cu` **never** `--use_fast_math` | Unmodified **Comfy-Org `comfy-kitchen` v0.2.44** (`ab8e3cb3656344814806ef58622389ffbe0dbedf`) (`na3d`, FP16 conv3d, INT4 attention, RMSNorm/RoPE) |
-| **`sk_ggml_cuda`** | CUDA C++17 | Upstream ggml flags (`-use_fast_math -extended-lambda`); hidden-symbol shim | Unmodified MIT **`ggml-cuda`** subset from **`llama.cpp` `b13235`** (`6790357d4f99d81e3ead72b4e7f64e33467d6066`, pinned in `UPSTREAM-PINS.toml [pins.llama_cpp]`): `mmvq`, `mmq`, `fattn-vec`, `gdn`, `topk-moe`, `rope` |
+| **`sk_ggml_cuda`** | CUDA C++17 | Upstream ggml flags (`-use_fast_math -extended-lambda`); hidden-symbol shim | Unmodified MIT **`ggml-cuda`** subset from **`llama.cpp` `b13235`** (`6790357d4f99d81e3ead72b4e7f64e33467d6066`, pinned in `UPSTREAM-PINS.toml [pins.llama_cpp]`): `mmvq`, `mmq`, `fattn-vec`, `gdn`, `topk-moe`, `top-k`, `rope` |
 
 - **Consolidated PTX Headers (`cr-411`):** Every inline PTX instruction resides exclusively inside [`crates/strassen-kernels/csrc/ptx/`](../crates/strassen-kernels/csrc/ptx/): `mma_sm80.hpp` (Ampere/Ada/consumer Blackwell `mma.sync`), `wgmma_sm90.hpp` (Hopper `wgmma`), and `tcgen05_sm100.hpp` (datacenter Blackwell `tcgen05` UMMA/TMEM).
 - **Zero-Spill Enforcement (`cr-414`):** `cmake/check_ptxas_spills.cmake` and [`scripts/ci/check-kernel-spills.sh`](../scripts/ci/check-kernel-spills.sh) enforce 0 B register spills across all 8 SMs (`sm_80`–`sm_121`). Following `cr-414`'s spill elimination across 7 formerly allowlisted kernels (slashing total allowlisted spills from `2,060 B` across 8 kernels to `4 B` across 1 kernel), [`scripts/ci/kernel-spill-allowlist.txt`](../scripts/ci/kernel-spill-allowlist.txt) permits only `svdquant_gemm_kernel=4` (4 B on `sm_120`/`sm_121`; 0 B on all other SMs).
@@ -583,7 +583,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
         │     • `strassen_ggml_add_rms_norm_q8_1` (fused add+norm+Q8_1 quant)│
         │     • Stacked QKV `ggml-cuda` `mmvq` + in-place `rope`             │
         │     • `kv_scatter` -> `fattn-vec` (or `gdn` + `gdn_decay_gate`     │
-        │       + `qsa_sparse_mask` on Qwen4 hybrid layers)                  │
+        │       + `qsa_index_mask` on Qwen4 hybrid layers)                   │
         │     • Dense FFN `mmvq` OR `topk-moe` + `moe_weighted_sum`          │
         │     • `strassen_ple_gather_conv_f32` (Qwen4 PLE layers)            │
         │  3. Final RMSNorm+Q8_1 -> `lm_head` `mmvq`                         │
@@ -605,11 +605,11 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **Positional Encoding** | In-place `rope` | `sk_ggml_cuda` | Eliminates intermediate Q/K copy before KV write |
 | **KV Cache Write & Attention** | `kv_scatter` + `fattn-vec` | `sk_exact` + `sk_ggml_cuda` | Zero-spill scatter into fixed-VA VMM `PersistentPool` + vectorized FlashAttention |
 | **Qwen4 Hybrid Recurrence** | `strassen_ggml_gdn` + `strassen_gdn_decay_gate` | `sk_ggml_cuda` + `sk_exact` | Gated DeltaNet linear recurrence + exact FP32 decay gate |
-| **Qwen4 Sparse Attention** | `strassen_ggml_qsa_sparse_mask` | `sk_exact` | Zero-spill top-K query-sparse mask generation |
+| **Qwen4 Sparse Attention** | `lightning-indexer` + `top-k` + `qsa_build_mask_from_topk` | `sk_ggml_cuda` + `sk_exact` | Scores every pool of 4 tokens, picks the 512 best of each row and opens them in the mask. The pick is ggml's radix selection, not a sort: it takes rows of any length, its scratch is planned, and of equal scores the first pools win, as on the reference |
 | **Qwen4 MoE & PLE** | `topk-moe` + `moe_weighted_sum` + `strassen_ple_gather_conv_f32` | `sk_ggml_cuda` + `sk_exact` | Top-K expert routing, zero-spill weighted combine, per-layer embedding conv |
 | **Greedy Sampling** | Multi-SM `strassen_argmax_f32` | `sk_exact` | Two-stage 152k-vocab argmax in `15.4 µs` inside the graph; 4 B D2H per step |
 
-- **Zero-Spill Hybrid Kernels (`cr-401` M2C):** All five Qwen4 hybrid kernels (`kv_scatter`, `strassen_ggml_qsa_sparse_mask`, `strassen_gdn_decay_gate`, `moe_weighted_sum`, `strassen_ple_gather_conv_f32`) compile in `sk_exact` with 0 B `ptxas` register spills.
+- **Zero-Spill Hybrid Kernels (`cr-401` M2C):** The four Qwen4 hybrid kernels (`kv_scatter`, `strassen_gdn_decay_gate`, `moe_weighted_sum`, `strassen_ple_gather_conv_f32`) compile in `sk_exact` with 0 B `ptxas` register spills.
 - **Tokenizer and rollback (`cr-417`, `cr-418`):**
   - `tokenizer.rs` implements HF-parity Split-regex and standalone GGUF BPE tokenization natively in Rust.
   - `llm.rs` decides a round of drafts before any of it shows: it is said and kept whole, or the state goes back to before it. Canonical sampling order (`logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max(seed, abs_pos)`); no snapshot while a token said hasn't been read.
