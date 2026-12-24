@@ -204,6 +204,7 @@ fn component_config_alpha(ck: &Checkpoint, comp: &tensorfs::format::Component) -
 
 fn collect_component_module_alphas(
     comp: &tensorfs::format::Component,
+    strip_prefixes: &[&str],
     normalize: &impl Fn(&str, &str) -> String,
     per_comp: &mut BTreeMap<String, f32>,
     fallback: &mut BTreeMap<String, f32>,
@@ -228,7 +229,10 @@ fn collect_component_module_alphas(
             && let Some(alpha) =
                 parse_json_alpha(raw, &format!("{}.config.modules.{mod_name}.alpha", comp.name))?
         {
-            let norm = normalize(&comp.name, &canonicalize_module_key(mod_name));
+            let norm = normalize(
+                &comp.name,
+                &canonicalize_module_key_with_prefixes(mod_name, strip_prefixes),
+            );
             per_comp.entry(norm.clone()).or_insert(alpha);
             if mod_name != &norm {
                 per_comp.entry(mod_name.clone()).or_insert(alpha);
@@ -301,6 +305,7 @@ pub fn parse_checkpoint_peft_lora(
         let mut per_comp = BTreeMap::new();
         collect_component_module_alphas(
             comp,
+            opts.strip_prefixes,
             &normalize_for_comp,
             &mut per_comp,
             &mut fallback_module_alphas,
