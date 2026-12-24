@@ -315,15 +315,24 @@ impl PromptRewriter {
     }
 
     /// Rewrite `case`'s prompt for `model` using `rewriter_mode` (`"qwen4"` or `"native"` for Official PE) on `machine`, measuring
-    /// `rewrite_s`. The rewriter sees each picture the prompt mentions.
+    /// `rewrite_s`. The rewriter sees each picture the prompt mentions, and numbers them as Calcifer does: the one it edits first, then
+    /// as they're mentioned. A case that lists them in another order is refused, as the run attaches them in the case's.
     pub fn rewrite(&self, model: &ModelBenchSpec, case: &PromptCase, rewriter_mode: &str, machine: Option<&str>, cache: &BenchCache) -> Result<RewriteOutcome> {
         let target = model.cozy_target_for_case(case);
         let prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
-        for (idx, path) in case.ref_paths.iter().enumerate() {
-            let name = format!("ref{}", idx + 1);
-            if prompt.contains(&format!("<{name}>")) || prompt.contains(&format!("<edit:{name}>")) {
-                self.client.stage_reference_asset(&name, &cache.blob_abs_path(path), None)?;
-            }
+        let mut mentioned: Vec<(bool, usize, usize)> = (1..=case.ref_paths.len())
+            .filter_map(|nth| {
+                let edited = prompt.find(&format!("<edit:ref{nth}>"));
+                let at = edited.or_else(|| prompt.find(&format!("<ref{nth}>")))?;
+                Some((edited.is_none(), at, nth))
+            })
+            .collect();
+        mentioned.sort_unstable();
+        if mentioned.iter().map(|(_, _, nth)| *nth).ne(1..=mentioned.len()) {
+            return Err(EvalError::Manifest(format!("case `{}` lists its pictures in another order than its prompt mentions them", case.id)));
+        }
+        for (path, nth) in case.ref_paths.iter().zip(1..=mentioned.len()) {
+            self.client.stage_reference_asset(&format!("ref{nth}"), &cache.blob_abs_path(path), None)?;
         }
         let mut fields = Map::from_iter([(primary_prompt_field_for_target(target).to_owned(), json!(prompt))]);
         if let Some(aspect_ratio) = &case.aspect_ratio
@@ -2339,6 +2348,99 @@ fn is_unavailable_lane_error(diag: &str) -> bool {
 mod tests {
     use super::*;
     use crate::bench::schema::{default_model_specs, find_model_spec};
+
+    /// A rewritten arm runs the rewrite Calcifer made with the case's pictures in front of it. One nothing rewrote fails: it runs
+    /// nothing and saves nothing, never the raw prompt as that arm's. `cozy` here is a script that keeps the request it's given.
+    #[test]
+    fn a_rewritten_arm_runs_its_rewrite_or_fails() {
+        use crate::prompt_expander::tests::{LoopbackMockServer, MockHttpReq};
+        use std::sync::Mutex;
+
+        const REWRITTEN: &str = "Relight the mug in image 1 at dusk.";
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+        let png = strassen_media::encode_png_rgb(&[90; 32 * 32 * 3], 32, 32).unwrap();
+        let mut case = synthetic_test_cases().into_iter().find(|case| case.id == "edit").unwrap();
+        case.ref_paths = vec![cache.put_blob_bytes(&png, "png").unwrap().1];
+        let mut model = find_model_spec("flux.3-klein").unwrap();
+        model.default_steps = None;
+        assert!(model.has_official_pe(&case));
+
+        fs::write(dir.path().join("out.png"), &png).unwrap();
+        let sent = dir.path().join("sent.json");
+        fs::write(
+            dir.path().join("cozy.sh"),
+            format!(
+                r#"#!/bin/sh
+cd "{}" || exit 1
+case "$1 $2" in
+  "run show") echo '{{"id": "R-1", "status": "completed"}}' ;;
+  "run "*)
+    while [ $# -gt 0 ]; do
+      case "$1" in --input) cp "$2" sent.json ;; -o) cp out.png "$2/out.png" ;; esac
+      shift
+    done
+    echo '{{"type": "run.completed", "run": {{"id": "R-1"}}}}' ;;
+esac
+"#,
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let cozy_bin = dir.path().join("cozy");
+        // `install` writes it, so no process forked here meanwhile holds it open.
+        assert!(Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(&cozy_bin).status().unwrap().success());
+
+        // The mode it was asked for, and what it answers: by default a rewrite, as long as it has the picture.
+        let (modes, note, staged) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None::<&str>)), Arc::new(Mutex::new(false)));
+        let (modes_srv, note_srv) = (Arc::clone(&modes), Arc::clone(&note));
+        let calcifer = LoopbackMockServer::start(Arc::new(move |req: &MockHttpReq| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let mut staged = staged.lock().unwrap();
+            let said = match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/projects") => json!({"id": "p", "path": body["path"], "name": "p"}),
+                ("PUT", _) => json!({"digest": "sha256:0", "length": 1, "media_type": "image/png"}),
+                ("POST", "/v1/projects/p/imports") => {
+                    *staged = body["name"] == "ref1";
+                    json!({"name": body["name"], "sha256": body["source"], "field": "image", "path": "files/ref1.png"})
+                }
+                ("POST", "/v1/projects/p/assets") => json!({"name": body["name"], "etag": "1"}),
+                ("POST", "/v1/projects/p/assets/rewrite/enhance") => {
+                    modes_srv.lock().unwrap().push(body["mode"].as_str().unwrap().to_owned());
+                    match note_srv.lock().unwrap().or((!*staged).then_some("it has no picture")) {
+                        Some(note) => json!({"status": "skipped", "prompt": "edit <edit:ref1>", "note": note}),
+                        None => json!({"status": "enhanced", "prompt": REWRITTEN}),
+                    }
+                }
+                _ => return (404, "application/json", br#"{"code": "asset_unknown", "message": "no such asset"}"#.to_vec()),
+            };
+            (200, "application/json", said.to_string().into_bytes())
+        }));
+        let rewriter = PromptRewriter::connect(Some(calcifer.url.clone()), None, 30).unwrap();
+        let bench = CozyRunner::new(CozyRunnerConfig { cozy_bin, warm_runs: 0, ..Default::default() });
+
+        for arm in ["official", "qwen4"] {
+            assert!(bench.run_case(&cache, &model, &case, arm, None).unwrap_err().to_string().contains("needs Calcifer"));
+            *note.lock().unwrap() = Some("no machine has its enhancer");
+            let failed = bench.run_case(&cache, &model, &case, arm, Some(&rewriter)).unwrap_err().to_string();
+            assert!(failed.contains("no machine has its enhancer"), "{failed}");
+            assert!(!sent.exists() && cache.list_records("cozy").unwrap().is_empty());
+        }
+        *note.lock().unwrap() = None;
+        for arm in ["official", "qwen4"] {
+            let saved = bench.run_case(&cache, &model, &case, arm, Some(&rewriter)).unwrap();
+            assert_eq!((saved.status.as_str(), saved.prompt_sent.as_str(), saved.rewrite_s.is_some()), ("ok", REWRITTEN, true), "{:?}", saved.error);
+            let request: Value = serde_json::from_slice(&fs::read(&sent).unwrap()).unwrap();
+            assert_eq!(request["prompt"]["text"], REWRITTEN, "{request}");
+            fs::remove_file(&sent).unwrap();
+        }
+        assert_eq!(*modes.lock().unwrap(), ["native", "qwen4", "native", "qwen4"]);
+
+        // The rewrite would call the second picture image 1, and the run attaches the first as that.
+        case.ref_paths = vec![case.ref_paths[0].clone(); 2];
+        case.cozy_prompt = Some("Put the mug of <ref1> in <edit:ref2>".to_owned());
+        assert!(rewriter.rewrite(&model, &case, "qwen4", None, &cache).unwrap_err().to_string().contains("another order"));
+    }
 
     fn synthetic_test_cases() -> Vec<PromptCase> {
         vec![

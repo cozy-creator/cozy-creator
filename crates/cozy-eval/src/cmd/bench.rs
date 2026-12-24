@@ -726,7 +726,7 @@ impl BenchRcArgs {
                     continue;
                 }
                 for arm in &arms {
-                    if arm == "official" && !model.supports_official_pe {
+                    if arm == "official" && !model.has_official_pe(case) {
                         continue;
                     }
                     if arm == "qwen4" && !model.supports_qwen4_pe {
@@ -962,7 +962,7 @@ impl BenchRunArgs {
                         continue;
                     }
                     for arm in &arms {
-                        if arm == "official" && !model.supports_official_pe {
+                        if arm == "official" && !model.has_official_pe(case) {
                             continue;
                         }
                         if arm == "qwen4" && !model.supports_qwen4_pe {

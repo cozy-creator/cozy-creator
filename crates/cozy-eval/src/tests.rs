@@ -1841,7 +1841,7 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
 fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxes() {
     use crate::prompt_expander::{
         PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
-        build_calcifer_arm3_box_fields, normalize_raw_prompt_for_model,
+        build_calcifer_box_fields, normalize_raw_prompt_for_model,
         run_prompt_expander_benchmark_with_scorers,
     };
 
@@ -1941,10 +1941,12 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
         normalize_raw_prompt_for_model(hidream, pe_item),
         "<ref1> <ref2> <ref3> They go shopping together."
     );
-    let box_fields = build_calcifer_arm3_box_fields(
+    let box_fields = build_calcifer_box_fields(
         hidream,
         pe_item,
         "Expanded prompt with <ref1>, <ref2>, and <ref3>",
+        "qwen4",
+        &[],
         42,
         Some(1.0),
     )
@@ -1972,14 +1974,10 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
         skip_pairwise: true,
         ..PromptExpanderConfig::default()
     };
-    let strict_err = run_prompt_expander_benchmark_with_scorers::<
-        crate::prompt_expander::CalciferRewriteHttpClient,
-        MockVlmBackend,
-    >(
+    let strict_err = run_prompt_expander_benchmark_with_scorers::<MockVlmBackend>(
         std::slice::from_ref(qwen),
         &[pe_item],
         &pe_corpus.corpus_name,
-        None,
         None,
         &PromptExpanderScorers::default(),
         &strict_cfg,
@@ -6111,7 +6109,7 @@ fn runner_cross_pod_resume_survives_relocated_datasets_dir_with_identical_ref_by
 #[test]
 fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_media_changes() {
     use crate::prompt_expander::{
-        ArmOutcome, ArmRunStatus, PromptExpanderArm, PromptExpanderConfig, PromptExpanderItem,
+        ArmOutcome, ArmRunStatus, CalciferRewriteHttpClient, PromptExpanderArm, PromptExpanderConfig, PromptExpanderItem,
         arm_key, cached_arm, prompt_expander_model_catalog,
     };
 
@@ -6161,6 +6159,7 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         cozy_bin: "/opt/pod-a/cozy".to_owned(),
         lane: Some("bf16".to_owned()),
         score_only: false,
+        calcifer_client: Some(CalciferRewriteHttpClient::new("http://127.0.0.1:4100", "p1")),
         ..Default::default()
     };
     let rendered_key = arm_key(
@@ -6169,7 +6168,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         PromptExpanderArm::UniversalQwen4,
         item.seed,
         &render_cfg,
-        Some("rewriter=qwen4-v1|calcifer=http://127.0.0.1:4100/projects/p1"),
     )
     .unwrap();
     let record = ArmOutcome {
@@ -6235,7 +6233,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         PromptExpanderArm::UniversalQwen4,
         item.seed,
         &score_cfg,
-        None,
     )
     .unwrap();
     assert_eq!(rendered_key.input_key, score_key.input_key);
@@ -6259,7 +6256,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         PromptExpanderArm::UniversalQwen4,
         item.seed,
         &live_other_machine,
-        Some("rewriter=qwen4-v1|calcifer=http://127.0.0.1:4100/projects/p1"),
     )
     .unwrap();
     assert!(
@@ -6268,17 +6264,20 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
             .is_none()
     );
 
+    let live_other_rewriter = PromptExpanderConfig {
+        calcifer_client: Some(CalciferRewriteHttpClient::new("http://127.0.0.1:4100", "p2")),
+        ..render_cfg.clone()
+    };
     let key_other_rewriter = arm_key(
         &model,
         &item,
         PromptExpanderArm::UniversalQwen4,
         item.seed,
-        &render_cfg,
-        Some("rewriter=qwen4-v2|calcifer=http://127.0.0.1:4100/projects/p1"),
+        &live_other_rewriter,
     )
     .unwrap();
     assert!(
-        cached_arm(&media, &meta, &key_other_rewriter, false, &render_cfg)
+        cached_arm(&media, &meta, &key_other_rewriter, false, &live_other_rewriter)
             .unwrap()
             .is_none()
     );
@@ -6292,7 +6291,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         PromptExpanderArm::UniversalQwen4,
         item.seed,
         &score_cfg,
-        None,
     )
     .unwrap();
     assert!(cached_arm(&media, &meta, &bad_prompt_key, false, &score_cfg).is_err());
@@ -6303,7 +6301,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         PromptExpanderArm::UniversalQwen4,
         item.seed + 1,
         &score_cfg,
-        None,
     )
     .unwrap();
     assert!(cached_arm(&media, &meta, &bad_seed_key, false, &score_cfg).is_err());
@@ -6318,7 +6315,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         PromptExpanderArm::UniversalQwen4,
         item.seed,
         &bad_lane_cfg,
-        None,
     )
     .unwrap();
     assert!(cached_arm(&media, &meta, &bad_lane_key, false, &bad_lane_cfg).is_err());

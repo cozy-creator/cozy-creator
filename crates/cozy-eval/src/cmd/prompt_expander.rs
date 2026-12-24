@@ -250,7 +250,7 @@ impl PromptExpanderArgs {
         let clamped_vlm_batch = self.vlm.clamped_batch_size();
 
         // Connect to live Calcifer (`--calcifer-url` or local `calcifer.lock.holder`) and resolve/open
-        // the project before any Arm 1 / Arm 2 GPU renders run.
+        // the project before any GPU render runs.
         let calcifer_client: Option<CalciferRewriteHttpClient> = if self.dry_run || self.score_only
         {
             None
@@ -302,7 +302,7 @@ impl PromptExpanderArgs {
                 keyframe_count: self.video_keyframes.clamp(1, 32),
                 ..VideoEvalConfig::default()
             },
-            calcifer_client: calcifer_client.clone(),
+            calcifer_client,
             git_sha: self.git_sha,
             gpu_model: self.gpu,
         };
@@ -311,7 +311,6 @@ impl PromptExpanderArgs {
             &selected_models,
             &filtered_items,
             &loaded_corpus.corpus_name,
-            calcifer_client.as_ref(),
             vlm_backend.as_ref(),
             &scorers,
             &pe_cfg,

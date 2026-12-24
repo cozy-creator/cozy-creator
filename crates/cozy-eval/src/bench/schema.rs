@@ -12,6 +12,7 @@ use crate::manifest::{
     EvalItem, EvalTrack, ReferenceAsset, discover_calcifer_base_and_token,
     pull_hub_dataset_via_calcifer,
 };
+use crate::prompt_expander::official_pe_for_model;
 use crate::{EvalError, Result};
 
 /// Default TensorHub benchmark suite dataset (`suite.json` + reference assets).
@@ -680,9 +681,6 @@ pub struct ModelBenchSpec {
     /// Optional fal.ai endpoint for edit / reference cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fal_edit_endpoint: Option<String>,
-    /// Whether this model has an Official prompt expander of its own (its tool's `native_rewriter`).
-    #[serde(default)]
-    pub supports_official_pe: bool,
     /// Whether this model supports Cozy's Qwen-4 custom prompt rewriter.
     #[serde(default = "default_true")]
     pub supports_qwen4_pe: bool,
@@ -735,6 +733,11 @@ impl ModelBenchSpec {
             return edit.as_str();
         }
         self.cozy_target.as_str()
+    }
+
+    /// Whether the tool that runs `case` declares a prompt enhancer of its own, which is the `official` arm.
+    pub fn has_official_pe(&self, case: &PromptCase) -> bool {
+        official_pe_for_model(self.cozy_target_for_case(case)).is_some()
     }
 
     /// Resolve the fal.ai endpoint for a given prompt case.
@@ -837,7 +840,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("qwen-image-2/image".to_owned()),
             fal_t2i_endpoint: Some("fal-ai/qwen-image-2/text-to-image".to_owned()),
             fal_edit_endpoint: Some("fal-ai/qwen-image-2/edit".to_owned()),
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned(), "edit".to_owned()],
             supported_cases: all_five(),
@@ -858,7 +860,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("fibo-2/image".to_owned()),
             fal_t2i_endpoint: Some("bria/fibo-2/generate".to_owned()),
             fal_edit_endpoint: Some("bria/fibo-2/edit".to_owned()),
-            supports_official_pe: true,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_fibo2_turbo_t2i".to_owned(), "perf_fibo2_turbo_ref_edit".to_owned()],
             supported_cases: all_five(),
@@ -878,7 +879,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("fibo-2/image".to_owned()),
             fal_t2i_endpoint: Some("bria/fibo-2/generate".to_owned()),
             fal_edit_endpoint: Some("bria/fibo-2/edit".to_owned()),
-            supports_official_pe: true,
             supports_qwen4_pe: true,
             comfyui_cells: vec![
                 "perf_fibo2_turbo_t2i".to_owned(),
@@ -901,7 +901,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("minimax-h3-image/generate".to_owned()),
             fal_t2i_endpoint: Some("minimax/h3-image/text-to-image".to_owned()),
             fal_edit_endpoint: Some("minimax/h3-image/edit".to_owned()),
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: all_five(),
@@ -921,7 +920,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("ideogram-4-6/image".to_owned()),
             fal_t2i_endpoint: Some("ideogram/v4.6".to_owned()),
             fal_edit_endpoint: Some("ideogram/v4.6/edit".to_owned()),
-            supports_official_pe: true,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_ideogram_4_6".to_owned()],
             supported_cases: all_five(),
@@ -941,7 +939,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("flux-2/image".to_owned()),
             fal_t2i_endpoint: Some("fal-ai/flux-2/klein/9b".to_owned()),
             fal_edit_endpoint: Some("fal-ai/flux-2/klein/9b/edit".to_owned()),
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_flux2_dev_turbo".to_owned()],
             supported_cases: all_five(),
@@ -963,7 +960,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("flux.3-klein/image".to_owned()),
             fal_t2i_endpoint: Some("blackforestlabs/flux-3/klein/text-to-image".to_owned()),
             fal_edit_endpoint: Some("blackforestlabs/flux-3/klein/edit-image".to_owned()),
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: all_five(),
@@ -983,7 +979,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("krea-2/image".to_owned()),
             fal_t2i_endpoint: Some("fal-ai/krea-2/turbo".to_owned()),
             fal_edit_endpoint: None,
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: t2i_only(),
@@ -1003,7 +998,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: None,
             fal_t2i_endpoint: Some("fal-ai/hunyuan-image/v3/text-to-image".to_owned()),
             fal_edit_endpoint: None,
-            supports_official_pe: true,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: t2i_only(),
@@ -1023,7 +1017,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("moss-image/image".to_owned()),
             fal_t2i_endpoint: None,
             fal_edit_endpoint: None,
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_moss_image_sft".to_owned()],
             supported_cases: all_five(),
@@ -1043,7 +1036,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("p-h3-image/generate".to_owned()),
             fal_t2i_endpoint: None,
             fal_edit_endpoint: None,
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_p_h3_image".to_owned()],
             supported_cases: vec!["t2i".to_owned(), "poster".to_owned(), "perf_p_h3_image".to_owned()],
@@ -1063,7 +1055,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: None,
             fal_t2i_endpoint: Some("fal-ai/fast-sdxl".to_owned()),
             fal_edit_endpoint: None,
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_sdxl_4k_hidiffusion".to_owned()],
             supported_cases: vec!["t2i".to_owned(), "poster".to_owned(), "perf_sdxl_4k_hidiffusion".to_owned()],
@@ -1085,7 +1076,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: None,
             fal_t2i_endpoint: Some("fal-ai/minimax/hailuo-02/standard/text-to-video".to_owned()),
             fal_edit_endpoint: None,
-            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_minimax_h3_turbo_15s".to_owned(), "h3_turbo_15s".to_owned()],
             supported_cases: vec!["h3_turbo_15s".to_owned(), "perf_minimax_h3_turbo_15s".to_owned()],
@@ -1105,7 +1095,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: None,
             fal_t2i_endpoint: None,
             fal_edit_endpoint: None,
-            supports_official_pe: false,
             supports_qwen4_pe: false,
             comfyui_cells: vec!["perf_relay_vsr".to_owned()],
             supported_cases: vec!["perf_relay_vsr".to_owned()],
@@ -2437,14 +2426,16 @@ mod tests {
         );
     }
 
-    /// The `official` arm is the model's own enhancer or nothing: a model without one would be scored on its raw prompt.
     #[test]
-    fn a_model_has_an_official_arm_only_with_an_enhancer_of_its_own() {
-        for spec in default_model_specs() {
-            for target in [Some(&spec.cozy_target), spec.cozy_edit_target.as_ref()].into_iter().flatten() {
-                let own = api::builtins::tool_of(target).is_some_and(|tool| tool.native_rewriter.is_some());
-                assert!(own || !spec.supports_official_pe, "{} ({target})", spec.id);
-            }
+    fn the_official_arm_is_for_models_with_an_enhancer_of_their_own() {
+        let mut case: PromptCase = serde_json::from_str(r#"{"id": "a", "title": "a", "category": "t2i", "prompt": "a mug"}"#).unwrap();
+        for reference in [vec![], vec!["ref.png".to_owned()]] {
+            case.ref_paths = reference;
+            let with: Vec<String> = default_model_specs().into_iter().filter(|spec| spec.has_official_pe(&case)).map(|spec| spec.id).collect();
+            assert_eq!(
+                with,
+                ["qwen-image-2", "fibo-2", "fibo-2-turbo", "minimax-h3-image", "ideogram-4-6", "flux.3-klein", "hunyuan-image-3", "p-h3-image"]
+            );
         }
     }
 }
