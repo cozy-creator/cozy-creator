@@ -39,8 +39,8 @@ pub use crate::spec::{
     NativeMentionStyle, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt,
     NativeUserFormat, PACKAGE_FORMAT, PriorityClass, PromptDialectSpec, PromptProfileSetSpec,
     PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec,
-    RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, ToolDeclSpec, WeightsOutputSpec,
-    entrypoint_spec,
+    RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, ToolDeclSpec, ToolRole,
+    WeightsOutputSpec, entrypoint_spec,
 };
 pub use crate::traits::{
     __private, FlattenInputs, InputFieldSchema, ModelInputs, RuntimeFieldSpec,

@@ -156,6 +156,8 @@ pub fn is_scratch_in_ptr_consumer(op: &OpKind) -> bool {
             | OpKind::Expand { .. }
             | OpKind::Permute { .. }
             | OpKind::GdnDecayGate { .. }
+            | OpKind::GatedStreamSum { .. }
+            | OpKind::GatedStreamAdd { .. }
             | OpKind::RopePos { .. }
             | OpKind::KvAttention { .. }
             | OpKind::Argmax
@@ -393,6 +395,8 @@ pub struct FusedGdnOutGatePlan {
     pub num_v_heads: usize,
     pub head_dim: usize,
     pub eps: CanonicalF32,
+    /// `Silu` or `Sigmoid` on `z`.
+    pub gate: ElementwiseOp,
     pub cast_to_arena_dtype: Option<DType>,
 }
 
@@ -539,6 +543,7 @@ pub struct F32FullAttnPlan {
 /// Planner-verified Pass F_GDN_F32: End-to-end F32 `M == 1` GatedDeltaNet sublayer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct F32GdnLayerPlan {
+    /// Sibling `Linear`s, or one `Linear` cut into `[raw, z]` when `fused_sibling_linear` lacks it.
     pub op_sib: usize,
     pub op_conv_silu: usize,
     pub op_decay: usize,
@@ -3456,7 +3461,7 @@ pub(super) fn plan_analyzed_fusions(
                 continue;
             };
 
-            // 5. Match `y -> ssm_norm (weighted OR unweighted*WeightConst) -> mul(., silu(z)) -> ssm_out`.
+            // 5. Match `y -> ssm_norm (weighted OR unweighted*WeightConst) -> mul(., silu(z) OR sigmoid(z)) -> ssm_out`.
             let y_val = outs_gdn[0].0;
             if is_graph_output_with_aliases(y_val) {
                 continue;
@@ -3577,9 +3582,11 @@ pub(super) fn plan_analyzed_fusions(
             let Some((n_zs, _, ins_zs, _, _)) = get_compute(op_z_silu) else {
                 continue;
             };
-            if !matches!(n_zs.op, OpKind::Elementwise(ElementwiseOp::Silu)) {
+            let OpKind::Elementwise(gate @ (ElementwiseOp::Silu | ElementwiseOp::Sigmoid)) =
+                &n_zs.op
+            else {
                 continue;
-            }
+            };
             let (z_val, r_z, rv_z) = unwrap_back_reshapes(ins_zs[0].0, &all_skip_ops);
             gdn_extra_skips.extend_from_slice(&r_z);
             for &rv in &rv_z {
@@ -3615,30 +3622,78 @@ pub(super) fn plan_analyzed_fusions(
             };
 
             // 6. Match the sibling `Linear` slab producing `[raw, z, beta_in, alpha]` (4-way) OR
-            //    `[raw, z]` (2-way).
+            //    `[raw, z]` (2-way), or one GGML `Linear` whose only readers cut it into `[raw, z]`.
             let raw_root = origin_of(raw_val);
             let z_root = origin_of(z_val);
             let beta_in_root = origin_of(beta_in_val);
             let alpha_root = origin_of(alpha_val);
-            let Some(&op_sib) = producer.get(&raw_root) else {
+            let match_sliced = || -> Option<(usize, ValId, [usize; 2])> {
+                let cut = |root: ValId, at: usize, n: usize, reader: usize| {
+                    let op = *producer.get(&root)?;
+                    let (node, _, ins, _, _) = get_compute(op)?;
+                    let rank = graph.value_desc(ins[0].0)?.shape.len();
+                    (in_range(op)
+                        && !is_graph_output_with_aliases(root)
+                        && active_consumers_of(root, &reshape_aliases.ops) == [reader]
+                        && matches!(node.op, OpKind::Slice { axis, start, len }
+                            if axis + 1 == rank && start == at && len == n))
+                    .then_some((op, origin_of(ins[0].0)))
+                };
+                let z_reader = r_z.last().copied().unwrap_or(op_z_silu);
+                let (op_raw, wide) = cut(raw_root, 0, qkv_dim, conv_plan_ro.op_cat)?;
+                let (op_z, wide_z) = cut(z_root, qkv_dim, val_dim, z_reader)?;
+                let op_lin = *producer.get(&wide)?;
+                let mut cuts = [op_raw, op_z];
+                cuts.sort_unstable();
+                if wide != wide_z
+                    || !in_range(op_lin)
+                    || all_skip_ops.contains(&op_lin)
+                    || opt.fused_sibling_linear.contains_key(&op_lin)
+                    || is_graph_output_with_aliases(wide)
+                    || active_consumers_of(wide, &reshape_aliases.ops) != cuts
+                {
+                    return None;
+                }
+                let (node, _, ins, _, _) = get_compute(op_lin)?;
+                let OpKind::Linear {
+                    in_features,
+                    out_features,
+                    weight,
+                    bias: None,
+                } = &node.op
+                else {
+                    return None;
+                };
+                (weight.encoding.is_ggml()
+                    && *out_features == qkv_dim + val_dim
+                    && graph.value_desc(ins[0].0)?.numel().ok()? == *in_features)
+                    .then_some((op_lin, wide, cuts))
+            };
+            let Some(&op_raw) = producer.get(&raw_root) else {
                 continue;
             };
-            let Some(sib_ro) = opt.fused_sibling_linear.get(&op_sib) else {
-                continue;
+            let sib_ro = opt.fused_sibling_linear.get(&op_raw);
+            let sliced = if sib_ro.is_none() {
+                match_sliced()
+            } else {
+                None
             };
-            let is_4way = sib_ro.members.len() == 4
-                && sib_ro.total_out == qkv_dim + val_dim + 2 * hv
-                && sib_ro.members[0].out_val == raw_root
-                && sib_ro.members[1].out_val == z_root
-                && sib_ro.members[2].out_val == beta_in_root
-                && sib_ro.members[3].out_val == alpha_root;
-            let is_2way = !is_4way
-                && sib_ro.members.len() == 2
-                && sib_ro.total_out == qkv_dim + val_dim
-                && sib_ro.members[0].out_val == raw_root
-                && sib_ro.members[1].out_val == z_root
-                && op_decay < op_conv_silu;
-            if !is_4way && !is_2way {
+            let op_sib = sliced.map_or(op_raw, |(op_lin, _, _)| op_lin);
+            let is_4way = sib_ro.is_some_and(|sib_ro| {
+                sib_ro.members.len() == 4
+                    && sib_ro.total_out == qkv_dim + val_dim + 2 * hv
+                    && sib_ro.members[0].out_val == raw_root
+                    && sib_ro.members[1].out_val == z_root
+                    && sib_ro.members[2].out_val == beta_in_root
+                    && sib_ro.members[3].out_val == alpha_root
+            });
+            let is_2way = sib_ro.is_some_and(|sib_ro| {
+                sib_ro.members.len() == 2
+                    && sib_ro.total_out == qkv_dim + val_dim
+                    && sib_ro.members[0].out_val == raw_root
+                    && sib_ro.members[1].out_val == z_root
+            });
+            if !is_4way && !((is_2way || sliced.is_some()) && op_decay < op_conv_silu) {
                 continue;
             }
             if !(op_sib < op_conv_silu
@@ -3718,6 +3773,12 @@ pub(super) fn plan_analyzed_fusions(
                 layer_slots.push((v, F32DecodeSlot::Lin(0)));
             }
             let mut layer_skips: Vec<usize> = gdn_extra_skips;
+            if let Some((_, wide, cuts)) = sliced {
+                layer_skips.extend(cuts);
+                for v in equiv_vals(wide) {
+                    layer_slots.push((v, F32DecodeSlot::Lin(0)));
+                }
+            }
             if ssm_out_is_ggml {
                 layer_skips.extend_from_slice(&r_after_gated);
                 for v in rv_after_gated.into_iter().flat_map(equiv_vals) {
@@ -3773,6 +3834,7 @@ pub(super) fn plan_analyzed_fusions(
                         num_v_heads: hv,
                         head_dim: d,
                         eps: *y_eps,
+                        gate: *gate,
                         cast_to_arena_dtype: (!ssm_out_is_ggml).then_some(gated_d.dtype),
                     },
                     skipped_ops: layer_skips,

@@ -124,7 +124,7 @@ async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal
         .filter(|tool| !seen_packages.contains(&tool.package))
         .collect();
 
-    let mut tools: Vec<Tool> = [tool::edit(), tool::auto_tool("image")]
+    let mut tools: Vec<Tool> = [tool::edit(), tool::auto_tool_unified()]
         .into_iter()
         .chain(built_in)
         .chain(wasm_tools)
@@ -344,6 +344,9 @@ pub(crate) fn build_tool_catalog(
                 package_title: tool.package_title.clone(),
                 makes: api::calcifer::node::kind_of(&tool.makes, Some(&tool.id)).to_owned(),
                 description: tool.description.clone(),
+                role: tool.role,
+                supports_edit: tool.supports_edit,
+                router_priority: tool.router_priority,
                 supports_negative_prompt: tool.fields.iter().any(|f| f.field == "negative_prompt"),
                 default_model,
                 family,

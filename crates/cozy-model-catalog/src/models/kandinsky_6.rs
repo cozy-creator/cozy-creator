@@ -4,7 +4,7 @@ use cozy_plugin_spec::{
     AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec,
     NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec,
     PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RewriterSamplingSpec,
-    RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
 };
 
 use crate::shared::{
@@ -116,6 +116,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("Kandinsky 6.0", "video")
+        .with_router_priority(80)
         .with_result_json(VIDEO_RESULT_JSON),
     quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Video)
@@ -124,6 +125,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("Kandinsky 6.0 VSR Upscale", "upscale")
+        .with_role(ToolRole::Upscale)
         .with_result_json(VIDEO_RESULT_JSON),
 ];
 

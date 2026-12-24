@@ -5889,6 +5889,11 @@ fn check_cudnn_launch(op: &'static str, outcome: CudnnLaunchResult) -> Result<()
     }
 }
 
+/// Scratch of [`StrassenKernelOps::ggml_top_k_f32`]: for each row 128 bytes and up to 64 histograms of 1 KiB.
+pub(crate) fn ggml_top_k_scratch_bytes(ncols: usize, nrows: usize) -> usize {
+    (nrows * 128).next_multiple_of(256) + nrows * ncols.div_ceil(1024).min(64) * 1024
+}
+
 pub(crate) fn classify_cudnn_plan_ws_status(op: &'static str, rc: CuResult, ws_bytes: usize) -> Result<Option<u64>> { Ok(classify_cudnn_try_outcome(op, CudnnLaunchResult::Status(rc))?.then_some(ws_bytes as u64)) }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_cudnn_sdpa_plan_desc(is_f16: bool, batch: i32, h_q: i32, h_kv: i32, seq_q: i32, seq_k: i32, head_dim: i32, strides: [i64; 8], causal: bool, bias: Option<CudnnSdpaBiasKey>) -> Result<StrassenCudnnSdpaDesc> {
@@ -14688,6 +14693,20 @@ impl StrassenKernelOps {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_pre_gated(&self, x: CuDevicePtr, gate: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, scale: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, hc, n_embd]` (x, gate) and `[n_tokens, n_embd]` (dst).
+        check_cu("strassen_ggml_hc_pre_gated", unsafe { (g.hc_pre_gated)(x as _, gate as _, dst as _, dtype, n_embd, hc, n_tokens, scale, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_post_add(&self, block_out: CuDevicePtr, residual: CuDevicePtr, raw_inject: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, gate_scale_out: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, n_embd]`, `[n_tokens, hc, n_embd]`, `[n_tokens, hc]`; `dst` may be `residual`.
+        check_cu("strassen_ggml_hc_post_add", unsafe { (g.hc_post_add)(block_out as _, residual as _, raw_inject as _, dst as _, dtype, n_embd, hc, n_tokens, gate_scale_out, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn ggml_qsa_scatter_and_pool_norm(&self, k_raw: CuDevicePtr, d_pos: CuDevicePtr, k_norm_w: Option<CuDevicePtr>, k_norm_dtype: i32, eps: f32, add_one: bool, key_cache: CuDevicePtr, new_pool_scratch: CuDevicePtr, new_pool_ids_out: CuDevicePtr, new_pool_pos4_out: CuDevicePtr, m: i32, idx_dim: i32, kpool: i32, kv_capacity: i32, stream: StreamHandle) -> Result<()> {
         let g = self.require_ggml()?;
         // SAFETY: Caller supplies valid F32/I32 device buffers matching `[m, idx_dim]`, `[kv_capacity, idx_dim]`, `[4, m]`.
@@ -14848,25 +14867,30 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Launch per-row bitonic FP32 argsort (`argsort`).
-    pub fn ggml_argsort_f32(
+    /// The columns of the `k` largest values of each row, in no order. Of equal values the first ones win.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_top_k_f32(
         &self,
         x: CuDevicePtr,
-        dst: CuDevicePtr,
-        ncols: i32,
-        nrows: i32,
-        descending: bool,
+        ids: CuDevicePtr,
+        ncols: usize,
+        nrows: usize,
+        k: usize,
+        scratch: CuDevicePtr,
         stream: StreamHandle,
     ) -> Result<()> {
         let g = self.require_ggml()?;
-        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x` and I32 `dst` device buffers.
-        check_cu("strassen_ggml_argsort_f32", unsafe {
-            (g.argsort_f32)(
+        // SAFETY: Caller supplies valid `[nrows, ncols]` FP32 `x`, `[nrows, k]` I32 `ids` and
+        // `ggml_top_k_scratch_bytes(ncols, nrows)` of 256-aligned scratch.
+        check_cu("strassen_ggml_top_k_f32", unsafe {
+            (g.top_k_f32)(
                 x as *const f32,
-                dst as *mut i32,
-                ncols,
-                nrows,
-                i32::from(descending),
+                ids as *mut i32,
+                ncols as i32,
+                nrows as i32,
+                k as i32,
+                scratch as *mut c_void,
+                ggml_top_k_scratch_bytes(ncols, nrows),
                 stream.raw(),
             )
         })
