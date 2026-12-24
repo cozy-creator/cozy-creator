@@ -93,6 +93,7 @@ def talk(pw, p):
             k += 1; g.ask(page_of_log(k)); text, note, _ = g.answer()
             if not text: break
         g.page.wait_for_timeout(300); g.shot("no-summary-comes"); check(f"{tag}: without a summary it goes on while it can, then says why it can't", k > 9 and "couldn't sum up the older messages" in note, (k, text[:80], note))
+        told = g.page.locator(".note-row", has_text="didn't render").count(); check(f"{tag}: and is told once", told == 1, told)
         check(f"{tag}: no console error, no broken page and no 5xx answer", not g.bad, g.bad)
         if tag == "encrypted":
             view = p.view(); hit, seen = leaks(T, "Marigold", "a week at sea and pastes"); out = [f for f in hit if not f.startswith(str(view)) and "/projects/plain/" not in f] # The plain project was told the same.
