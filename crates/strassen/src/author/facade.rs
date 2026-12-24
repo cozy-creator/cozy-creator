@@ -2845,14 +2845,14 @@ impl<'r> Request<'r> {
     }
 
     /// Execute lockstep or speculative native LLM generation over `s` using `model` and `opts`,
-    /// returning an incremental [`Generating<'s, 'r>`] stream handle that borrows `s` (NOT `req`)
+    /// returning an incremental [`Generating<'s, 'r>`] stream handle that borrows its arguments (NOT `req`)
     /// and yields committed [`TextDelta`]s as tokens are generated (`f0fb08ccc` §4).
     pub fn generate<'s>(
         &mut self,
         s: &'s mut Session<'r>,
-        prompt: &Tokens,
+        prompt: &'s Tokens,
         model: &'static Lm,
-        opts: &GenerateOptions,
+        opts: &'s GenerateOptions,
     ) -> Generating<'s, 'r> {
         if s.request_nonce != self.request_nonce || s.request_id != self.request_id {
             return Generating::ready(

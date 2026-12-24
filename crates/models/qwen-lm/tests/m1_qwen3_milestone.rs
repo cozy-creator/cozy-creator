@@ -895,7 +895,7 @@ fn m1_stop_string_holdback_greedy_penalties_grammar_and_sampling() {
                     &qwen3::MODEL,
                     &GenerateOptions {
                         max_tokens: 2,
-                        grammar: Some(Grammar::JsonSchema(
+                        grammar: Some(Grammar::json_schema(
                             r#"{"type":"object","required":["ok"]}"#.to_owned(),
                         )),
                         ..GenerateOptions::default()

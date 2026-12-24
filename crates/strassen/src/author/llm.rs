@@ -23,7 +23,7 @@ use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -2111,10 +2111,49 @@ impl Default for Penalties {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Grammar {
-    JsonSchema(String),
+    JsonSchema(Schema),
     Lark(String),
     Regex(String),
     Tokens(Vec<u32>),
+}
+
+impl Grammar {
+    pub fn json_schema(text: impl Into<String>) -> Self {
+        Self::JsonSchema(Schema { text: text.into(), read: OnceLock::new() })
+    }
+}
+
+/// A JSON schema as it was written. The first answer held to it reads it, once for all.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Schema {
+    text: String,
+    #[serde(skip)]
+    read: OnceLock<Result<JsonSchema, Refused>>,
+}
+
+impl Schema {
+    fn read(&self) -> AuthorResult<&JsonSchema> {
+        let op = || "Grammar::JsonSchema".to_owned();
+        self.read.get_or_init(|| JsonSchema::parse(&self.text)).as_ref().map_err(|refused| match refused.clone() {
+            Refused::Unsupported(detail) => AuthorError::Unsupported { op: op(), detail },
+            Refused::Invalid(detail) => AuthorError::InvalidOp { op: op(), detail },
+        })
+    }
+}
+
+impl PartialEq for Schema {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Schema {}
+
+impl std::hash::Hash for Schema {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
 }
 
 /// Speculative drafting policy (`Off` default on raw [`GenerateOptions`]; `Auto` enables adaptive
@@ -3735,34 +3774,30 @@ fn apply_penalties(logits: &mut [f32], history: &[u32], prompt_len: usize, penal
     }
 }
 
-/// What an answer is held to, read once, before the model runs.
-enum Rules {
+/// What an answer is held to, read before the model runs.
+#[derive(Clone, Copy)]
+enum Rules<'s> {
     /// Every word of it is one of these tokens.
-    Tokens(Vec<u32>),
-    Schema(JsonSchema),
+    Tokens(&'s [u32]),
+    Schema(&'s JsonSchema),
     /// The calls the prompt lets the model make, in an answer that may have to fit a schema.
-    Calls(Arc<Calls>, Option<JsonSchema>),
+    Calls(&'s Calls, Option<&'s JsonSchema>),
 }
 
-impl Rules {
+impl<'s> Rules<'s> {
     /// `calls`: what the prompt offers. None: the answer is free.
-    fn of(grammar: Option<&Grammar>, calls: Option<&Arc<Calls>>, vocab_size: usize) -> AuthorResult<Option<Self>> {
+    fn of(grammar: Option<&'s Grammar>, calls: Option<&'s Calls>, vocab_size: usize) -> AuthorResult<Option<Self>> {
         let unsupported = |kind: &str| AuthorError::Unsupported {
             op: format!("Request::generate(Grammar::{kind})"),
             detail: format!("Grammar::{kind} constrained decoding is not implemented in Strassen LLM; refusing before generation"),
         };
         Ok(match grammar {
-            None => calls.filter(|calls| calls.held()).map(|calls| Self::Calls(calls.clone(), None)),
+            None => calls.filter(|calls| calls.held()).map(|calls| Self::Calls(calls, None)),
             Some(Grammar::JsonSchema(schema)) => {
-                let schema = read_json_schema(schema)?;
-                Some(match calls {
-                    Some(calls) => Self::Calls(calls.clone(), Some(schema)),
-                    None => Self::Schema(schema),
-                })
+                let schema = schema.read()?;
+                Some(calls.map_or(Self::Schema(schema), |calls| Self::Calls(calls, Some(schema))))
             }
-            Some(Grammar::Tokens(allowed)) if allowed.iter().any(|&id| (id as usize) < vocab_size) => {
-                Some(Self::Tokens(allowed.clone()))
-            }
+            Some(Grammar::Tokens(allowed)) if allowed.iter().any(|&id| (id as usize) < vocab_size) => Some(Self::Tokens(allowed)),
             Some(Grammar::Tokens(_)) => {
                 return Err(AuthorError::InvalidOp {
                     op: "Grammar::Tokens".into(),
@@ -3772,6 +3807,15 @@ impl Rules {
             Some(Grammar::Regex(_)) => return Err(unsupported("Regex")),
             Some(Grammar::Lark(_)) => return Err(unsupported("Lark")),
         })
+    }
+
+    /// Before the first byte.
+    fn begin(self) -> Reading<'s> {
+        match self {
+            Self::Tokens(allowed) => Reading::Tokens(allowed),
+            Self::Schema(schema) => Reading::Schema(schema.begin()),
+            Self::Calls(calls, answer) => Reading::Calls(calls.begin(answer)),
+        }
     }
 
     /// Whether the finished answer `text` is whole. Calls aren't part of it, but one that was cut short is.
@@ -3791,14 +3835,6 @@ impl Rules {
     }
 }
 
-fn read_json_schema(schema: &str) -> AuthorResult<JsonSchema> {
-    let op = || "Grammar::JsonSchema".to_owned();
-    JsonSchema::parse(schema).map_err(|refused| match refused {
-        Refused::Unsupported(detail) => AuthorError::Unsupported { op: op(), detail },
-        Refused::Invalid(detail) => AuthorError::InvalidOp { op: op(), detail },
-    })
-}
-
 /// The tokens that end an answer.
 fn end_token_ids(tok: &Tokenizer) -> Vec<u32> {
     let named = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"];
@@ -3812,6 +3848,7 @@ fn end_token_ids(tok: &Tokenizer) -> Vec<u32> {
 }
 
 /// Rules, as far as an answer got in them.
+#[derive(Clone)]
 enum Reading<'s> {
     Tokens(&'s [u32]),
     Schema(json_schema::Reading<'s>),
@@ -3856,33 +3893,28 @@ fn leave(logits: &mut [f32], kept: &[(usize, f32)]) {
 }
 
 /// Holds the words picked for an answer to its rules. It reads on from the word before, so one that has picked a word can only
-/// go on with that answer.
+/// go on with that answer: a round of drafts takes a copy.
+#[derive(Clone)]
 struct Held<'s> {
-    tok: &'s Tokenizer,
     /// None: the answer is free.
-    rules: Option<Reading<'s>>,
-    /// The bytes of the answer that `rules` has read.
+    rules: Option<Rules<'s>>,
+    /// As far as the first `read` bytes of the answer got in them.
+    at: Option<Reading<'s>>,
     read: usize,
 }
 
 impl<'s> Held<'s> {
-    fn new(rules: Option<&'s Rules>, tok: &'s Tokenizer) -> Self {
-        let rules = rules.map(|rules| match rules {
-            Rules::Tokens(allowed) => Reading::Tokens(allowed),
-            Rules::Schema(schema) => Reading::Schema(schema.begin()),
-            Rules::Calls(calls, answer) => Reading::Calls(calls.begin(answer.as_ref())),
-        });
-        Self { tok, rules, read: 0 }
+    fn new(rules: Option<Rules<'s>>) -> Self {
+        Self { rules, at: rules.map(Rules::begin), read: 0 }
     }
 
     /// Leaves the `most` likeliest tokens (0: all) after which `stream`, the answer so far, can still end as its rules have it.
-    fn mask(&mut self, logits: &mut [f32], stream: &StreamAccumulator, most: usize) -> AuthorResult<()> {
+    fn mask(&mut self, tok: &Tokenizer, logits: &mut [f32], stream: &StreamAccumulator, most: usize) -> AuthorResult<()> {
         /// Past these, a token matters only if none of them is legal.
         const LIKELY: usize = 1024;
         /// Finding the likeliest few takes one pass over the vocabulary, and nearly always enough of them are legal.
         const FEW: usize = 64;
-        let tok = self.tok;
-        let rules = match &self.rules {
+        let at = match &self.at {
             None => return Ok(()),
             Some(Reading::Tokens(allowed)) => {
                 let kept: Vec<_> =
@@ -3890,8 +3922,9 @@ impl<'s> Held<'s> {
                 leave(logits, &kept);
                 return Ok(());
             }
-            // A thought is free, but the answer comes after it.
+            // A thought is free, but the answer comes after it. What the model spelled to begin it isn't part of that.
             Some(_) if stream.in_thinking => {
+                *self = Self::new(self.rules);
                 for id in end_token_ids(tok) {
                     if let Some(logit) = logits.get_mut(id as usize) {
                         *logit = f32::NEG_INFINITY;
@@ -3899,17 +3932,17 @@ impl<'s> Held<'s> {
                 }
                 return Ok(());
             }
-            Some(rules) => rules,
+            Some(at) => at,
         };
-        let (op, tags) = match rules {
+        let (op, tags) = match at {
             Reading::Calls(_) => ("Chat::tools", call_tokens(tok)),
             _ => ("Grammar::JsonSchema", None),
         };
         let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
         let written = stream.written();
-        let read = match (rules, &stream.calls) {
+        let read = match (at, &stream.calls) {
             (Reading::Calls(read), Some(calls)) => calls.follow(read.clone(), &written, self.read).map(Reading::Calls),
-            _ => written.get(self.read..).and_then(|more| rules.with(more, true)),
+            _ => written.get(self.read..).and_then(|more| at.with(more, true)),
         };
         let read = read.ok_or_else(|| refuse("the answer no longer fits its schema"))?;
         let ends = end_token_ids(tok);
@@ -3950,7 +3983,7 @@ impl<'s> Held<'s> {
             return Err(refuse("no token of this vocabulary goes on with an answer that fits the schema"));
         }
         leave(logits, &kept);
-        self.rules = Some(read);
+        self.at = Some(read);
         self.read = written.len();
         Ok(())
     }
@@ -4163,6 +4196,7 @@ fn build_filtered_sample_probs(
     prompt_len: usize,
     opts: &GenerateOptions,
     held: &mut Held<'_>,
+    tok: &Tokenizer,
     stream: &StreamAccumulator,
     temperature: f32,
     top_k: u32,
@@ -4172,7 +4206,7 @@ fn build_filtered_sample_probs(
     validate_unmasked_logits(logits)?;
     apply_penalties(logits, history, prompt_len, &opts.penalties);
     host.apply_logit_filter(logits)?;
-    held.mask(logits, stream, top_k as usize)?;
+    held.mask(tok, logits, stream, top_k as usize)?;
 
     refuse_nan_and_inf(logits, "masked")?;
 
@@ -4243,6 +4277,7 @@ fn select_next_token(
     prompt_len: usize,
     opts: &GenerateOptions,
     held: &mut Held<'_>,
+    tok: &Tokenizer,
     stream: &StreamAccumulator,
     rng_branch: u64,
     ordinal: u64,
@@ -4255,6 +4290,7 @@ fn select_next_token(
             prompt_len,
             opts,
             held,
+            tok,
             stream,
             temperature,
             top_k,
@@ -4277,7 +4313,7 @@ fn select_next_token(
     // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
     apply_penalties(logits, history, prompt_len, &opts.penalties);
     host.apply_logit_filter(logits)?;
-    held.mask(logits, stream, 1)?;
+    held.mask(tok, logits, stream, 1)?;
 
     let mut best_id: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
@@ -6317,7 +6353,7 @@ fn gather_ple_embed_bytes(
 }
 
 #[inline]
-fn can_use_device_argmax(opts: &GenerateOptions, rules: Option<&Rules>, host: &dyn RequestHost) -> bool {
+fn can_use_device_argmax(opts: &GenerateOptions, rules: Option<Rules<'_>>, host: &dyn RequestHost) -> bool {
     let greedy = match opts.sampling {
         Sampling::Greedy => true,
         Sampling::Sample { temperature, .. } => temperature == 0.0,
@@ -7274,7 +7310,7 @@ fn binding_config_tokenizer_digest(cfg_json: &serde_json::Value, tok: &Tokenizer
     h.finish()
 }
 
-struct ActiveDecodeState {
+struct ActiveDecodeState<'s> {
     tok: Tokenizer,
     config_digest: [u8; 32],
     eos_ids: Vec<u32>,
@@ -7292,13 +7328,14 @@ struct ActiveDecodeState {
     drafted_total: u32,
     accepted_total: u32,
     stream_acc: StreamAccumulator,
+    held: Held<'s>,
     thinking_limit: Option<usize>,
     /// Tokens said next whatever the model picks.
     forced: VecDeque<u32>,
     mode: DecodeModeState,
 }
 
-impl ActiveDecodeState {
+impl ActiveDecodeState<'_> {
     /// How many tokens the thought may still take. It opens the answer, so all said so far is its own.
     fn thought_left(&self) -> usize {
         match self.thinking_limit {
@@ -7320,7 +7357,7 @@ impl ActiveDecodeState {
     }
 }
 
-enum GeneratePhase {
+enum GeneratePhase<'s> {
     Init {
         tok: Tokenizer,
         config_digest: [u8; 32],
@@ -7328,7 +7365,7 @@ enum GeneratePhase {
         has_mtp_draft: bool,
         gen_t0: Instant,
     },
-    Decoding(Box<ActiveDecodeState>),
+    Decoding(Box<ActiveDecodeState<'s>>),
     Done,
 }
 
@@ -7342,10 +7379,12 @@ pub(crate) struct GenerateRunner<'s, 'r> {
     session: &'s mut Session<'r>,
     prompt: Tokens,
     model: &'static Lm,
-    opts: GenerateOptions,
+    opts: &'s GenerateOptions,
+    /// As `opts` has it, until the prompt has to be read again without the draft head.
+    draft: DraftPolicy,
     /// What `opts` and the prompt's functions hold the answer to.
-    rules: Option<Rules>,
-    phase: GeneratePhase,
+    rules: Option<Rules<'s>>,
+    phase: GeneratePhase<'s>,
 }
 
 /// Construct an incremental [`Generating<'s, 'r>`] handle after running upfront zero-GPU
@@ -7358,12 +7397,12 @@ pub(crate) fn start_generate<'s, 'r>(
     request_nonce: u64,
     drop_queue: Arc<Mutex<Vec<u64>>>,
     session: &'s mut Session<'r>,
-    prompt: &Tokens,
+    prompt: &'s Tokens,
     model: &'static Lm,
-    opts: &GenerateOptions,
+    opts: &'s GenerateOptions,
 ) -> Generating<'s, 'r> {
     let gen_t0 = Instant::now();
-    let upfront: AuthorResult<(Tokenizer, Option<Rules>, [u8; 32], Option<usize>, bool)> = (|| {
+    let upfront: AuthorResult<(Tokenizer, Option<Rules<'s>>, [u8; 32], Option<usize>, bool)> = (|| {
         let mut h_ref = host.borrow_mut();
         let h: &mut (dyn RequestHost + '_) = &mut **h_ref;
         h.reclaim_dropped_handles();
@@ -7380,7 +7419,7 @@ pub(crate) fn start_generate<'s, 'r>(
         prompt.validate_vocab(tok.vocab_size())?;
         // Refuse unsupported grammars (`Regex`, `Lark`) and invalid schemas/token lists BEFORE
         // any KV lookup, prefill, or GPU work (`cr-445` / Codex P4.1)!
-        let rules = Rules::of(opts.grammar.as_ref(), prompt.calls.as_ref(), tok.vocab_size())?;
+        let rules = Rules::of(opts.grammar.as_ref(), prompt.calls.as_deref(), tok.vocab_size())?;
 
         let cfg_json = h.slot_config_json(&session.role)?;
         let max_ctx = configured_max_context_len(&cfg_json);
@@ -7453,7 +7492,8 @@ pub(crate) fn start_generate<'s, 'r>(
                 session,
                 prompt: prompt.clone(),
                 model,
-                opts: opts.clone(),
+                opts,
+                draft: opts.draft,
                 rules,
                 phase: GeneratePhase::Init {
                     tok,
@@ -7474,8 +7514,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         host: &mut (dyn RequestHost + '_),
         session: &Session<'r>,
         model: &'static Lm,
-        rules: Option<&Rules>,
-        st: ActiveDecodeState,
+        rules: Option<Rules<'_>>,
+        st: ActiveDecodeState<'_>,
         stop_reason: StopReason,
         out_events: &mut VecDeque<TextDelta>,
         staged_prefixes: &[Session<'r>],
@@ -7588,7 +7628,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // couldn't take back, so it stays strictly lockstep.
                     let has_filter = host.has_logit_filter();
                     let has_diagnostic_rounds = !self.session.diagnostic_draft_rounds.is_empty();
-                    let is_auto_draft = matches!(self.opts.draft, DraftPolicy::Auto);
+                    let is_auto_draft = matches!(self.draft, DraftPolicy::Auto);
                     let auto_eligible = is_auto_draft
                         && !has_filter
                         && has_mtp_draft
@@ -7602,7 +7642,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let initial_draft_k: usize = if has_filter {
                         0
                     } else {
-                        match self.opts.draft {
+                        match self.draft {
                             DraftPolicy::Force(k) => k as usize,
                             DraftPolicy::Auto => {
                                 if auto_eligible {
@@ -7752,7 +7792,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         checkpoint_ends.sort_unstable();
                         checkpoint_ends.dedup();
                     }
-                    let use_argmax = can_use_device_argmax(&self.opts, self.rules.as_ref(), host);
+                    let use_argmax = can_use_device_argmax(self.opts, self.rules, host);
                     if !checkpoint_ends.is_empty()
                         && !keeps_latest(host, self.session, model, use_argmax)?
                     {
@@ -7888,6 +7928,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         drafted_total: 0,
                         accepted_total: 0,
                         stream_acc,
+                        held: Held::new(self.rules),
                         thinking_limit,
                         forced: VecDeque::new(),
                         mode,
@@ -7897,7 +7938,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             host,
                             self.session,
                             model,
-                            self.rules.as_ref(),
+                            self.rules,
                             st,
                             StopReason::MaxTokens,
                             out_events,
@@ -7929,7 +7970,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // was, so the prompt can be read again with the memory of an undrafted answer.
                     Err(e) if tried_drafting && e.is_oom() => {
                         tracing::warn!("this answer isn't drafted: {e}");
-                        self.opts.draft = DraftPolicy::Off;
+                        self.draft = DraftPolicy::Off;
                         self.phase = undrafted;
                         None
                     }
@@ -8025,8 +8066,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 &mut logits,
                                 self.session.history.ids(),
                                 st.prompt_count as usize,
-                                &self.opts,
-                                &mut Held::new(self.rules.as_ref(), &st.tok),
+                                self.opts,
+                                &mut st.held,
+                                &st.tok,
                                 &st.stream_acc,
                                 self.session.rng_branch,
                                 u64::from(*step_idx),
@@ -8105,8 +8147,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 &mut logits,
                                 self.session.history.ids(),
                                 st.prompt_count as usize,
-                                &self.opts,
-                                &mut Held::new(self.rules.as_ref(), &st.tok),
+                                self.opts,
+                                &mut st.held,
+                                &st.tok,
                                 &st.stream_acc,
                                 self.session.rng_branch,
                                 0,
@@ -8185,16 +8228,16 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         // 1. Obtain `k` draft proposals (diagnostic forced OR real `ShiftedOwnKv`
                         //    draft starting from exact caught-up `session.draft_consumed`).
                         let round_t0 = Instant::now();
-                        let sampling_params = active_sampling_params(&self.opts)?;
+                        let sampling_params = active_sampling_params(self.opts)?;
                         let cur_draft_k = auto_controller
                             .as_ref()
                             .map_or(*draft_k, AutoDraftController::current_k);
                         let mut used_diagnostic_draft = false;
                         let mut first_proposal_logits: Option<Vec<f32>> = None;
                         let mut draft_dists: Vec<SampleDistribution> = Vec::new();
-                        let use_argmax = can_use_device_argmax(&self.opts, self.rules.as_ref(), host);
+                        let use_argmax = can_use_device_argmax(self.opts, self.rules, host);
                         // The head proposes what it likes; only what the target picks is held.
-                        let draft_use_argmax = can_use_device_argmax(&self.opts, None, host)
+                        let draft_use_argmax = can_use_device_argmax(self.opts, None, host)
                             && !host.should_capture_draft_proposals();
                         let base_pos = *self
                             .session
@@ -8264,8 +8307,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &mut d_logits,
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
-                                            &self.opts,
-                                            &mut Held::new(None, &st.tok),
+                                            self.opts,
+                                            &mut Held::new(None),
+                                            &st.tok,
                                             &st.stream_acc,
                                             temperature,
                                             top_k,
@@ -8290,8 +8334,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &mut d_logits,
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
-                                            &self.opts,
-                                            &mut Held::new(None, &st.tok),
+                                            self.opts,
+                                            &mut Held::new(None),
+                                            &st.tok,
                                             &st.stream_acc,
                                             self.session.rng_branch,
                                             (st.generated_tokens.len() + j) as u64,
@@ -8353,6 +8398,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             ..Step::default()
                         };
                         let mut undo: Option<Undo<'r>> = None;
+                        let mut held = st.held.clone();
 
                         let round_tx: AuthorResult<(
                             Vec<u32>,
@@ -8389,7 +8435,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 self.session.history.ids().to_vec()
                             };
                             let mut probe_stream = st.stream_acc.clone();
-                            let mut held = Held::new(self.rules.as_ref(), &st.tok);
                             let mut tentative_accepted: Vec<u32> = Vec::with_capacity(k);
                             let mut matched = 0usize;
                             let mut correction_or_bonus: Option<u32> = None;
@@ -8417,8 +8462,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &mut row_logits,
                                         &probe_history_ids,
                                         st.prompt_count as usize,
-                                        &self.opts,
+                                        self.opts,
                                         &mut held,
+                                        &st.tok,
                                         &probe_stream,
                                         temperature,
                                         top_k,
@@ -8456,8 +8502,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &mut row_logits,
                                         &probe_history_ids,
                                         st.prompt_count as usize,
-                                        &self.opts,
+                                        self.opts,
                                         &mut held,
+                                        &st.tok,
                                         &probe_stream,
                                         self.session.rng_branch,
                                         (st.generated_tokens.len() + tentative_accepted.len()) as u64,
@@ -8518,8 +8565,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &mut bonus_logits,
                                         &probe_history_ids,
                                         st.prompt_count as usize,
-                                        &self.opts,
+                                        self.opts,
                                         &mut held,
+                                        &st.tok,
                                         &probe_stream,
                                         self.session.rng_branch,
                                         (st.generated_tokens.len() + tentative_accepted.len()) as u64,
@@ -8657,6 +8705,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                         // 5. ATOMIC COMMIT & PUBLICATION: all repairs & filter commits succeeded!
                         self.session.consumed = pre_c + consumed_in_round;
+                        st.held = held;
 
                         for &acc_tok in &tentative_accepted {
                             st.accepted_total = st.accepted_total.saturating_add(1);
@@ -8750,7 +8799,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         host,
                         self.session,
                         model,
-                        self.rules.as_ref(),
+                        self.rules,
                         *st,
                         stop_reason,
                         out_events,
@@ -8764,7 +8813,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 next_logits: None,
                                 pending_fast_tok: None,
                                 read_on: true,
-                                use_device_argmax: can_use_device_argmax(&self.opts, self.rules.as_ref(), host),
+                                use_device_argmax: can_use_device_argmax(self.opts, self.rules, host),
                                 step_idx: st.generated_tokens.len() as u32,
                             };
                         }
@@ -10019,10 +10068,11 @@ Reasoning effort is set to xhigh. Please think carefully through the task
     fn a_schema_holds_an_answer_as_it_is_kept_after_a_thought() {
         let words = ["<think>", "</think>", "\n", "\n\n", " ", "  ", "\n {", "\n  {", "\n\n{", "  {", "{", "}"];
         let tok = Tokenizer::from_whitespace_vocab(&words);
-        let rules = Rules::Schema(read_json_schema(r#"{"type": "object"}"#).unwrap());
+        let schema = JsonSchema::parse(r#"{"type": "object"}"#).unwrap();
+        let rules = Rules::Schema(&schema);
         let kept = |stream: &StreamAccumulator| {
             let mut logits = vec![1.0; words.len()];
-            Held::new(Some(&rules), &tok).mask(&mut logits, stream, 0).unwrap();
+            Held::new(Some(rules)).mask(&tok, &mut logits, stream, 0).unwrap();
             words.into_iter().enumerate().filter(|(id, _)| logits[*id].is_finite()).map(|(_, word)| word).collect::<Vec<_>>()
         };
         // A stop string that begins with a newline has the stream hold newlines back.
@@ -10157,7 +10207,8 @@ Reasoning effort is set to xhigh. Please think carefully through the task
 
     #[test]
     fn the_likeliest_word_that_fits_is_found_wherever_it_ranks() {
-        let rules = Rules::Schema(read_json_schema(r#"{"type": "integer"}"#).unwrap());
+        let schema = JsonSchema::parse(r#"{"type": "integer"}"#).unwrap();
+        let rules = Rules::Schema(&schema);
         for (ranks, most, expected) in
             [(&[10, 12][..], 1, &[10][..]), (&[70, 90], 1, &[70]), (&[1500], 1, &[1500]), (&[3, 500, 1500], 3, &[3, 500]), (&[3, 1500], 0, &[3])]
         {
@@ -10165,10 +10216,29 @@ Reasoning effort is set to xhigh. Please think carefully through the task
             let tok = Tokenizer::from_whitespace_vocab(&words.iter().map(String::as_str).collect::<Vec<_>>());
             let mut logits: Vec<f32> = (0..2000).map(|i| -(i as f32)).collect();
             let stream = StreamAccumulator::new(0, "", Vec::new(), false);
-            Held::new(Some(&rules), &tok).mask(&mut logits, &stream, most).unwrap();
+            Held::new(Some(rules)).mask(&tok, &mut logits, &stream, most).unwrap();
             let kept: Vec<usize> = (0..2000).filter(|&i| logits[i].is_finite()).collect();
             assert_eq!(kept, expected, "{ranks:?} {most}");
         }
+    }
+
+    /// Qwen3 begins its thought itself, in one token or in several.
+    #[test]
+    fn a_thought_spelled_in_pieces_is_no_part_of_the_answer() {
+        let words = ["<unk>", "</s>", CALL, CALL_END, "<th", "ink>", "So.", "</think>", "\n\n", "It's", " clear."];
+        let tok = Tokenizer::from_whitespace_vocab(&words);
+        let function = Function { name: "f".into(), description: String::new(), parameters: serde_json::json!({"type": "object"}), strict: None };
+        let tools = Tools { functions: vec![function], choice: ToolChoice::Auto, allowed: Vec::new(), parallel: true };
+        let calls = Calls::new(&tools, CallForm::Json).unwrap();
+        let mut stream = StreamAccumulator::new(0, "", Vec::new(), false);
+        let mut held = Held::new(Some(Rules::Calls(&calls, None)));
+        for id in 4..words.len() {
+            let mut logits = vec![0.0; words.len()];
+            held.mask(&tok, &mut logits, &stream, 0).unwrap();
+            assert!(logits[id].is_finite(), "{:?}", words[id]);
+            stream.push_token(id as u32, &tok, None);
+        }
+        assert_eq!(stream.visible_text, "It's clear.");
     }
 
     /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
@@ -10193,8 +10263,8 @@ Reasoning effort is set to xhigh. Please think carefully through the task
             stream.push_bytes(rest.as_bytes(), None);
             stream.push_bytes(spelled.as_bytes(), None);
             let mut logits = vec![0.0; tok.vocab_size()];
-            let rules = Rules::Calls(calls, answer.map(|answer| read_json_schema(&answer.to_string()).unwrap()));
-            Held::new(Some(&rules), &tok).mask(&mut logits, &stream, 0).unwrap();
+            let answer = answer.map(|answer| JsonSchema::parse(&answer.to_string()).unwrap());
+            Held::new(Some(Rules::Calls(&calls, answer.as_ref()))).mask(&tok, &mut logits, &stream, 0).unwrap();
             [CALL, CALL_END, "a"].map(|tag| logits[tok.token_to_id(tag).unwrap() as usize].is_finite())
         };
         let (nowhere, begins, ends) = ([false; 2], [true, false], [false, true]);

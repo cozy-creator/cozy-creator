@@ -467,7 +467,7 @@ fn a_held_answer_is_drafted_to_the_same_words() {
         parallel: false,
     };
     let calls = Arc::new(Calls::new(&tools, CallForm::Json).unwrap());
-    let schema = Some(Grammar::JsonSchema(form.to_string()));
+    let schema = Some(Grammar::json_schema(form.to_string()));
     let free = Penalties::default();
     let scarce = Penalties {
         presence: 2.0,
@@ -672,12 +672,8 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                             .tokens;
                         let mut s = req.session("m");
                         {
-                            let mut answer = req.generate(
-                                &mut s,
-                                &Tokens::from_ids(&prompt),
-                                model,
-                                &opts(12, policy),
-                            );
+                            let (prompt, opts) = (Tokens::from_ids(&prompt), opts(12, policy));
+                            let mut answer = req.generate(&mut s, &prompt, model, &opts);
                             for _ in 0..=rounds {
                                 answer.step_one();
                             }
