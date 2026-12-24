@@ -305,12 +305,20 @@ const COT_LINE_PREFIXES: &[&str] = &[
     "now let me compose", "let me draft:",
 ];
 
-/// Anywhere-in-output meta-analysis phrases that indicate leaked scratchpad monologue.
-const COT_SUBSTRINGS: &[&str] = &["let me carefully analyze", "now let me compose the rewritten"];
+/// Anywhere-in-output meta-analysis phrases or leaked tool-call blocks that indicate scratchpad
+/// monologue rather than a clean visual prompt.
+const COT_SUBSTRINGS: &[&str] = &[
+    "let me carefully analyze",
+    "now let me compose the rewritten",
+    "<tool_call>",
+    "</tool_call>",
+    "<function=",
+];
 
 /// Strip closed `<think>...</think>` reasoning blocks, reject unclosed reasoning blocks, empty
-/// output, leaked chain-of-thought scratchpads, and chatbot refusal/chatter, deduplicate exact
-/// repeated paragraphs, and verify every referenced media label from `canonical` survived cleanly.
+/// output, leaked chain-of-thought scratchpads, and chatbot refusal/chatter, unwrap a benign
+/// leading markdown heading/bold title line, deduplicate exact repeated paragraphs, and verify
+/// every referenced media label from `canonical` survived cleanly.
 pub fn validate_enhanced_output(
     canonical: &CanonicalPrompt,
     raw: &str,
@@ -320,11 +328,12 @@ pub fn validate_enhanced_output(
     }
     let stripped = strip_think_blocks(raw);
     let unwrapped = unwrap_single_fence(stripped.trim()).trim();
-    if unwrapped.is_empty() {
+    let untitled = strip_leading_markdown_title(unwrapped).trim();
+    if untitled.is_empty() {
         return Err(ValidationError::Empty);
     }
 
-    let deduped = deduplicate_paragraphs(unwrapped);
+    let deduped = deduplicate_paragraphs(untitled);
     let cleaned = strip_inline_exact_duplicate(&deduped).trim();
     if cleaned.is_empty() {
         return Err(ValidationError::Empty);
@@ -476,6 +485,41 @@ fn unwrap_single_fence(text: &str) -> &str {
         return text;
     }
     body.trim()
+}
+
+/// Strips a single benign leading markdown heading (`# ...`) or standalone short bold title line
+/// (`**FLUX.3 Klein Prompt**`, `**Expanded Prompt:**`) emitted ahead of real prompt prose
+/// (observed live on Qwen-4 `thinking=false` runs). Never strips lines containing media tags,
+/// structured MiniMax-H3 section headers, or long prose sentences, and never produces empty output.
+fn strip_leading_markdown_title(text: &str) -> &str {
+    let Some((first_raw, rest_raw)) = text.split_once('\n') else {
+        return text;
+    };
+    let first = first_raw.trim();
+    let rest = rest_raw.trim_start();
+    if first.is_empty() || rest.is_empty() || first.len() > 80 {
+        return text;
+    }
+    let lower = first.to_ascii_lowercase();
+    if lower.contains("<picture")
+        || lower.contains("<image")
+        || lower.contains("<subject")
+        || lower.contains("<tool_call")
+        || lower.contains("integrated_multimodal_description:")
+    {
+        return text;
+    }
+    let is_md_heading = first.starts_with('#')
+        && first.trim_start_matches('#').starts_with(' ');
+    let is_standalone_bold_title = first.starts_with("**")
+        && (first.ends_with("**") || first.ends_with("**:"))
+        && first.matches("**").count() == 2
+        && !first.contains('.');
+    if is_md_heading || is_standalone_bold_title {
+        rest
+    } else {
+        text
+    }
 }
 
 fn contains_label(haystack: &str, label: &str) -> bool {
@@ -859,5 +903,51 @@ mod tests {
         let t2va = CanonicalPrompt { prompt: "A street musician plays guitar.".into(), media: Vec::new(), negative_prompt: None, aspect_ratio: Some("16:9".into()) };
         let video = "integrated_multimodal_description: [Shot 1] Wide shot of a narrow cobblestone alley at night.\n\noverall_soundscape: Steady rain and acoustic guitar.\n\nnon_diegetic_music: N/A";
         assert_eq!(validate_enhanced_output(&t2va, video).unwrap(), video);
+    }
+
+    #[test]
+    fn validator_rejects_tool_call_leaks_and_strips_leading_markdown_titles() {
+        let t2i = CanonicalPrompt {
+            prompt: "a red fox in snow".into(),
+            media: Vec::new(),
+            negative_prompt: None,
+            aspect_ratio: Some("1:1".into()),
+        };
+
+        // Real-GPU `klein_t1_sparse` Qwen-4 backup tool-call scratchpad leak must be rejected.
+        let tool_leak = "<tool_call>// Text-to-Image\n<function=think>plan</function></tool_call>\nA red fox standing in fresh snow.";
+        assert!(matches!(
+            validate_enhanced_output(&t2i, tool_leak),
+            Err(ValidationError::LeakedReasoning("<tool_call>"))
+        ));
+        assert!(matches!(
+            validate_enhanced_output(&t2i, "A red fox.\n<function=think>draft</function>"),
+            Err(ValidationError::LeakedReasoning("<function="))
+        ));
+
+        // Benign leading markdown heading / bold title lines are stripped cleanly.
+        let prose = "A red fox stands alert in fresh winter snow beneath soft overcast daylight.";
+        assert_eq!(
+            validate_enhanced_output(&t2i, &format!("**FLUX.3 Klein Prompt**\n\n{prose}")).unwrap(),
+            prose
+        );
+        assert_eq!(
+            validate_enhanced_output(&t2i, &format!("**Expanded Prompt:**\n{prose}")).unwrap(),
+            prose
+        );
+        assert_eq!(
+            validate_enhanced_output(&t2i, &format!("### Enhanced Prompt\n\n{prose}")).unwrap(),
+            prose
+        );
+
+        // Structured MiniMax-H3 sections and real edit prompts with media tags are untouched.
+        let edit = single_edit("Edit <Picture 1> to add soft snow.", "<Picture 1>");
+        let bold_with_media = "**<Picture 1>** shows a quiet street.\nAdd soft falling snow.";
+        assert_eq!(
+            validate_enhanced_output(&edit, bold_with_media).unwrap(),
+            bold_with_media
+        );
+        let h3 = "integrated_multimodal_description: [Shot 1] A red fox walks through fresh snow.\noverall_soundscape: Soft crunching snow.\nnon_diegetic_music: N/A";
+        assert_eq!(validate_enhanced_output(&t2i, h3).unwrap(), h3);
     }
 }
