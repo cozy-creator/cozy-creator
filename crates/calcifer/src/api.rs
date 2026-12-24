@@ -1332,18 +1332,20 @@ pub(crate) mod follow_tests {
             out_dir, warnings: vec![], inputs: vec![], wants: None, agreed: None,
             stays: vec![], batch: String::new(), job: None, task: Task::None,
         }).unwrap();
-        take(store, &id);
+        assert!(take(store, &id, "pod-test"));
         id
     }
 
-    /// `pod-test` takes run `id`.
-    fn take(store: &impl RunJournal, id: &RunId) {
-        assert!(store.place(id.as_str(), "pod-test").unwrap());
-        assert!(store.mark_sent(id.as_str(), "pod-test").unwrap());
+    /// `machine` takes run `id`. False: it was canceled first.
+    fn take(store: &impl RunJournal, id: &RunId, machine: &str) -> bool {
+        store.place(id.as_str(), machine).unwrap();
+        if !store.mark_sent(id.as_str(), machine).unwrap() {
+            return false;
+        }
         store
             .accept(
                 id.as_str(),
-                "pod-test",
+                machine,
                 &v1::RunState {
                     id: id.to_string(),
                     number: 1,
@@ -1352,6 +1354,18 @@ pub(crate) mod follow_tests {
                 },
             )
             .unwrap();
+        true
+    }
+
+    /// The machine run `id` waits for takes it, and ends it with `outcome`. False: it was canceled first.
+    pub(crate) async fn answer(calcifer: &Calcifer, id: &RunId, outcome: v1::Outcome) -> bool {
+        let store = calcifer.run_store(id.as_str()).unwrap();
+        let machine = store.run(id.as_str()).unwrap().unwrap().machine.unwrap();
+        let taken = take(&store, id, &machine);
+        if taken {
+            tell(calcifer, id, vec![v1::Event::Outcome(outcome)]).await;
+        }
+        taken
     }
 
     /// Run `id`'s machine says `said` (thinking or not, and words) before it is lost, or before it ends with `result`.
@@ -1372,24 +1386,20 @@ pub(crate) mod follow_tests {
     pub(crate) fn lose(calcifer: &Calcifer, id: &RunId) {
         let store = calcifer.run_store(id.as_str()).unwrap();
         store.requeue_machine("pod-test", "it was lost", &|id| calcifer.unkept(id)).unwrap();
-        take(&store, id);
+        assert!(take(&store, id, "pod-test"));
     }
 
     /// Run `id`'s machine says `said`, and ends it with `result`.
     pub(crate) async fn say(calcifer: &Calcifer, id: &RunId, said: &[(bool, &str)], result: Option<serde_json::Value>) {
-        let mut events = vec![v1::Event::State(v1::RunState {
-            id: id.to_string(),
-            state: "running".into(),
-            ..Default::default()
-        })];
-        events.extend(said.iter().map(|(thinking, words)| {
+        let said = said.iter().map(|(thinking, words)| {
             let delta = v1::OutputTextDelta::new("text", 0, (*words).to_owned(), 0);
             if *thinking {
                 v1::Event::ReasoningTextDelta(delta.reasoning())
             } else {
                 v1::Event::OutputTextDelta(delta)
             }
-        }));
+        });
+        let mut events: Vec<v1::Event> = said.collect();
         events.extend(result.as_ref().map(|result| {
             v1::Event::Outcome(v1::Outcome {
                 status: "succeeded".into(),
@@ -1397,6 +1407,13 @@ pub(crate) mod follow_tests {
                 ..Default::default()
             })
         }));
+        tell(calcifer, id, events).await;
+    }
+
+    /// Calcifer hears `events` of run `id` from its machine.
+    async fn tell(calcifer: &Calcifer, id: &RunId, events: Vec<v1::Event>) {
+        let running = v1::Event::State(v1::RunState { id: id.to_string(), state: "running".into(), ..Default::default() });
+        let events = std::iter::once(running).chain(events);
         let events = futures_util::stream::iter((1u64..).zip(events).map(|(sequence, event)| {
             Ok(v1::RunEvent {
                 sequence,
@@ -1405,11 +1422,12 @@ pub(crate) mod follow_tests {
             })
         }));
         let row = calcifer.run_store(id.as_str()).unwrap().run(id.as_str()).unwrap().unwrap();
-        let link = Link::from_machine(Arc::new(FakeMachine::new("pod-test")));
+        let machine = row.machine.clone().unwrap();
+        let link = Link::from_machine(Arc::new(FakeMachine::new(&machine)));
         let followed = calcifer
             .follow(
                 &row,
-                "pod-test",
+                &machine,
                 events,
                 &link,
                 &tokio::sync::Notify::new(),
