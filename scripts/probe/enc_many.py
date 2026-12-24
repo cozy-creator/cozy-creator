@@ -185,6 +185,16 @@ def judge(p, side, kind, i, asked, saved, restart):
     for k, ok in r.items(): SEEN.setdefault((side, kind, "started again" if restart else "the same Calcifer"), {}).setdefault(k, []).append(ok)
     if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {[saved.index(m) for m in missing]} of {len(saved)} | unreadable {bad}")
     return all(r.values())
+def again(p, side, kind, i):
+    """Locked and unlocked once more, so all of its logs are in their databases: is each file readable, and each database sound?"""
+    p.lock(); o = p.unlock(); r = {"unlock": o.code == 0}; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}
+    r["every other file can be read"] = not [f for f in bad if not (".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f)]; said = {}
+    for name in ("project.db", ".vault-machine/objects.sqlite3"):
+        try: c = sqlite3.connect(v / name, timeout=20); said[name] = c.execute("PRAGMA integrity_check").fetchall()[:3]; c.close()
+        except Exception as e: said[name] = repr(e)
+        r[f"{name.split('/')[-1]} is sound"] = said[name] == [("ok",)]
+    for k, ok in r.items(): SEEN.setdefault((side, kind, "locked and unlocked again"), {}).setdefault(k, []).append(ok)
+    if not all(r.values()): say(f"  {side} {kind} {i} locked and unlocked again: {r} | {'' if o.code == 0 else (o.err or o.out)[-300:].strip()} | {said} | unreadable {bad}")
 def keep(p, tag):
     if len(list(KEEP.iterdir())) < 6: subprocess.run(["tar", "czf", str(KEEP / f"{tag}.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); shutil.copy(p.passfile, KEEP / f"{tag}.pass")
 N3 = int(os.environ.get("REPEATS", 14)); KINDS = os.environ.get("KINDS", "full cut")
@@ -199,10 +209,10 @@ for side in os.environ.get("SIDES", "rc mine").split():
             try: os.posix_fallocate(f, 0, os.fstat(f).st_size + shutil.disk_usage(T / "projects").free - spare); break
             except OSError: time.sleep(0.01) # its other writers took some in between
         t.join(); time.sleep(random.uniform(0.2, 3)); os.close(f); (T / "projects/fill").unlink()
-        late = threading.Timer(25, q.kill); late.start(); out, err = q.communicate(); late.cancel(); last = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}; ended = (last.get("run") or last).get("status"); SEEN.setdefault((side, "full", "the same Calcifer"), {}).setdefault("the run ends", []).append(ended in ("completed", "failed", "canceled")); say(f"{side} full {i}: {len(saved)} of {len(asked)} edits saved, the run {ended or out.strip().splitlines()[-1][-200:] if out.strip() else '?'}", (last.get("run") or last).get("reason") or "")
+        late = threading.Timer(25, q.kill); late.start(); out, err = q.communicate(); late.cancel(); last = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}; ended = (last.get("run") or last).get("status"); SEEN.setdefault((side, "full", "the same Calcifer"), {}).setdefault("the run ends or is refused", []).append(ended in ("completed", "failed", "canceled") or "error" in last); say(f"{side} full {i}: {len(saved)} of {len(asked)} edits saved, the run {ended or out.strip().splitlines()[-1][-200:] if out.strip() else '?'}", (last.get("run") or last).get("reason") or "")
         ok = judge(p, side, "full", i, asked, saved, False); h.kill(signal.SIGTERM); 
         if not ok: keep(p, f"{side}-full-{i}")
-        h.start(); judge(p, side, "full", i, asked, saved, True); p.lock(); shutil.rmtree(p.dir, ignore_errors=True)
+        h.start(); judge(p, side, "full", i, asked, saved, True); again(p, side, "full", i); p.lock(); shutil.rmtree(p.dir, ignore_errors=True)
     h.kill(signal.SIGTERM)
     for i in range(N3 if "cut" in KINDS else 0): # edits are saved and a run goes; the disk's filesystem is cut off; it's mounted again
         h.start(); p = started(side, f"{side}-cut-{i}"); subprocess.run(["sync"]); q = h.popen("run", TOOL, "prompt=SAY 4000 3", "--json", cwd=p.dir); saved = []; stop = time.time() + random.uniform(0.5, 7); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
@@ -225,7 +235,7 @@ for side in os.environ.get("SIDES", "rc mine").split():
         m = sudo("mount", "-o", "loop", image, T / "projects"); say(f"{side} cut {i}: {len(saved)} edits saved; unmounted {o.returncode} {o.stderr.strip()}, mounted {m.returncode} {m.stderr.strip()}")
         kept = KEEP / "now.tgz"; subprocess.run(["tar", "czf", str(T / "now.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); h.start()
         if not judge(p, side, "cut", i, n, saved, True) and len(list(KEEP.iterdir())) < 12: shutil.copy(T / "now.tgz", KEEP / f"{side}-cut-{i}.tgz"); shutil.copy(p.passfile, KEEP / f"{side}-cut-{i}.pass")
-        p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+        again(p, side, "cut", i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
 for (side, kind, when), r in SEEN.items(): say(f"{side}, {'the disk full' if kind == 'full' else 'cut off'}, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
 finish()

@@ -185,6 +185,16 @@ def judge(p, side, kind, i, asked, saved, restart):
     for k, ok in r.items(): SEEN.setdefault((side, kind, "started again" if restart else "the same Calcifer"), {}).setdefault(k, []).append(ok)
     if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {[saved.index(m) for m in missing]} of {len(saved)} | unreadable {bad}")
     return all(r.values())
+def again(p, side, kind, i):
+    """Locked and unlocked once more, so all of its logs are in their databases: is each file readable, and each database sound?"""
+    p.lock(); o = p.unlock(); r = {"unlock": o.code == 0}; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}
+    r["every other file can be read"] = not [f for f in bad if not (".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f)]; said = {}
+    for name in ("project.db", ".vault-machine/objects.sqlite3"):
+        try: c = sqlite3.connect(v / name, timeout=20); said[name] = c.execute("PRAGMA integrity_check").fetchall()[:3]; c.close()
+        except Exception as e: said[name] = repr(e)
+        r[f"{name.split('/')[-1]} is sound"] = said[name] == [("ok",)]
+    for k, ok in r.items(): SEEN.setdefault((side, kind, "locked and unlocked again"), {}).setdefault(k, []).append(ok)
+    if not all(r.values()): say(f"  {side} {kind} {i} locked and unlocked again: {r} | {'' if o.code == 0 else (o.err or o.out)[-300:].strip()} | {said} | unreadable {bad}")
 def keep(p, tag):
     if len(list(KEEP.iterdir())) < 6: subprocess.run(["tar", "czf", str(KEEP / f"{tag}.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); shutil.copy(p.passfile, KEEP / f"{tag}.pass")
 # A block of a log breaks under a Calcifer that runs: the one that holds the end of the last commit, which the next one begins in.
@@ -218,7 +228,7 @@ for side in os.environ.get("SIDES", "rc mine").split():
         else: other.stdin.close(); other.wait()
         if broken(p, ".vault-machine/objects.sqlite3-wal"):
             runs = [run(p, f"{side} {i}: run {n} after it", 40) for n in range(3)]; SEEN.setdefault((side, "break", "objects.sqlite3, the same Calcifer"), {}).setdefault("the second run works", []).append(runs[1] == 0); say(f"  {side} {i}: three runs after it:", runs)
-        judge(p, side, "break", i, 0, saved, False); h.kill(signal.SIGTERM); h.start(); judge(p, side, "break", i, 0, saved, True); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+        judge(p, side, "break", i, 0, saved, False); h.kill(signal.SIGTERM); h.start(); judge(p, side, "break", i, 0, saved, True); again(p, side, "break", i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
 for (side, kind, when), r in SEEN.items(): say(f"{side}, a block broken, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
 finish()
