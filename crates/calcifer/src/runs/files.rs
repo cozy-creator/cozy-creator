@@ -1119,8 +1119,8 @@ mod writer_ownership_tests {
         }
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Separate-root old writer still alive after Handover drops (e.g. timed-out
-        //    InProcessHost::shutdown()): store() must NOT hand out the stopped writer.
+        // 1. Separate-root old writer still alive after Handover drops (e.g. a stop that
+        //    panicked): store() must NOT hand out the stopped writer.
         let mut old_raw = StoreWriter::open_exclusive(dir.path().join("old-machine-store")).unwrap();
         old_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
         let old_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(old_raw));

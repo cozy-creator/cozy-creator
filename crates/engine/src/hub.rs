@@ -367,9 +367,9 @@ impl Capability {
 
     /// The account its runs read as: the one the Hub named in the token it redeemed this
     /// capability for (never the capability's own claims), waited for while a renewal runs; none
-    /// once the Hub refused it, its attempts ran out or no run renews it.
-    pub(crate) fn account(&self) -> Option<String> {
-        token_account(&block(self.current())?)
+    /// once the Hub refused it, its attempts ran out or no run renews it, or `stop` ended the wait.
+    pub(crate) fn account(&self, stop: &Stop) -> Option<String> {
+        token_account(&block(stop.unless(self.current())).flatten()?)
     }
 
     /// It serves run `run` of `engine` too, from before the run is accepted (its preparation reads
@@ -688,13 +688,19 @@ impl std::fmt::Debug for Source {
 pub(crate) struct Catalog {
     origin: String,
     hub: ::api::hub::Client,
+    stop: Stop,
 }
 
 impl Catalog {
-    pub(crate) fn new(source: &Source) -> Result<Self, Refusal> {
+    /// `stop` ends its reads.
+    pub(crate) fn new(source: &Source, stop: &Stop) -> Result<Self, Refusal> {
         let http = http(source.ca_der.as_deref())?;
         let hub = ::api::hub::Client::connect(&source.origin, http, Credential::Anonymous);
-        Ok(Self { origin: source.origin.clone(), hub })
+        Ok(Self { origin: source.origin.clone(), hub, stop: stop.clone() })
+    }
+
+    fn read<T: Send>(&self, call: impl Future<Output = Result<T, ::api::hub::Error>> + Send) -> Result<T, ::api::hub::Error> {
+        block(self.stop.unless(call)).unwrap_or_else(|| Err(::api::hub::Error::Call("the machine is stopping".into())))
     }
 
     pub(crate) fn origin(&self) -> &str {
@@ -703,17 +709,17 @@ impl Catalog {
 
     /// The software machines run, PyTorch among it.
     pub(crate) fn software(&self) -> Result<types::Software, ::api::hub::Error> {
-        block(self.hub.get_software())
+        self.read(self.hub.get_software())
     }
 
     /// A package and its releases.
     pub(crate) fn package(&self, org: &str, name: &str) -> Result<types::PackageCard, ::api::hub::Error> {
-        block(self.hub.get_package(org, name))
+        self.read(self.hub.get_package(org, name))
     }
 
     /// A model and its public releases.
     pub(crate) fn model(&self, org: &str, name: &str) -> Result<types::ModelCard, ::api::hub::Error> {
-        block(self.hub.get_model(org, name))
+        self.read(self.hub.get_model(org, name))
     }
 
     /// The exact files of one committed release for this machine's CPU architecture:
@@ -724,7 +730,7 @@ impl Catalog {
         name: &str,
         release: &str,
     ) -> Result<types::PackageInstallPlan, ::api::hub::Error> {
-        block(self.hub.get_package_download_plan(org, name, release, Some(std::env::consts::ARCH)))
+        self.read(self.hub.get_package_download_plan(org, name, release, Some(std::env::consts::ARCH)))
     }
 }
 

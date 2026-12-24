@@ -41,7 +41,7 @@ fn package_plan_names_this_machines_cpu() {
         ca_der: None,
         capability: None,
     };
-    let catalog = Catalog::new(&source).unwrap();
+    let catalog = Catalog::new(&source, &crate::stop::Stop::default()).unwrap();
     assert_eq!(
         catalog
             .install_plan("author", "example", "1.0")

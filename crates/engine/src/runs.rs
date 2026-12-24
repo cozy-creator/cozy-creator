@@ -640,12 +640,12 @@ fn held_tree(store: &crate::storage::Store, choice: &stored::ModelChoice) -> Res
 
 /// `header` with its repo `files` as a new commit of `destination` in lane `lane`, uploaded from
 /// `store` to the run's TensorFS endpoint under the requester's newest capability at its Hub, else the
-/// one the request carried.
+/// one the request carried. `stop` ends it at any point, its commit too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upload(
     options: &api::machine::TensorFSOptions, hub: Option<&hub::Source>, destination: &str, lane: &str,
     header: &ObjectRef, files: &std::collections::BTreeMap<String, ObjectRef>, store: &tensorfs::store::Store,
-    control: &tensorfs::fetch::UploadControl<'_>,
+    control: &tensorfs::fetch::UploadControl<'_>, stop: &Stop,
 ) -> Result<tensorfs::fetch::Uploaded, Refused> {
     use tensorfs::fetch::{bearer, upload_checkpoint, Client, Endpoint, SourcePolicy};
     let failed = |error: String| refused("upload_failed", error);
@@ -676,7 +676,9 @@ pub(crate) fn upload(
         endpoint = endpoint.anonymous();
     }
     let runtime = tensorfs::fetch::runtime().map_err(|error| failed(error.to_string()))?;
-    runtime.block_on(upload_checkpoint(&endpoint, destination, &tree, store, control)).map_err(|error| failed(error.to_string()))
+    runtime.block_on(stop.unless(upload_checkpoint(&endpoint, destination, &tree, store, control)))
+        .ok_or_else(|| failed("stopped".into()))?
+        .map_err(|error| failed(error.to_string()))
 }
 
 impl Runs {
@@ -1018,7 +1020,13 @@ impl Runs {
         if open { 0 } else { root.width }
     }
 
-    /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds.
+    /// The machine stops: what still prepares ends, and every wait on a Hub. Those runs prepare again at the next start.
+    pub(crate) fn stop_preparing(&self) {
+        self.service.engine.stop_preparations();
+        self.publisher.machine().end();
+    }
+
+    /// Prepare accepted run `run` on a thread of its own, which ends the run unless it binds or the machine stops.
     pub(crate) fn prepare_later(self: &Arc<Self>, actor: &str, run: &str, mut spec: Spec) -> io::Result<()> {
         let vault_scope = crate::sealed_vault::current_scope()
             .or_else(|| self.service.engine.vault_scope_for_run(run));
@@ -1042,6 +1050,7 @@ impl Runs {
             let ended = match outcome {
                 Ok(None) => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
+                Err(_) if stoppable.interrupted() => Ok(()),
                 Err(Refused { code, message, .. }) => {
                     let origin = if code.starts_with("invalid")
                         || code.ends_with("_absent")
@@ -1295,7 +1304,7 @@ impl Runs {
                     retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
                     commit: &|| stoppable.commit(),
                 };
-                let uploaded = upload(options, hub.as_ref(), destination, &spec.lane, &header, &files, upload_store, &control)
+                let uploaded = upload(options, hub.as_ref(), destination, &spec.lane, &header, &files, upload_store, &control, &stoppable.stop)
                     .map_err(|error| match stoppable.stop.is_cancelled() {
                         true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
                         false => error,
@@ -3073,7 +3082,7 @@ impl Runs {
             retrying: &|line| observe(&format!("{stage}: {line}"), 0, 0),
             commit: &|| !cancelled(),
         };
-        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control)
+        let uploaded = upload(&options, hub.as_ref(), &destination, lane, &header, &files, &store, &control, &Stop::default())
             .map_err(|error| match cancelled() {
                 true => refused(crate::published::CANCELED, "the upload was canceled before its commit; admitted objects remain available"),
                 false => error,

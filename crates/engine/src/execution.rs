@@ -14,7 +14,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Condvar, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use crate::stop::Stop as Cancel;
@@ -218,6 +218,8 @@ pub(crate) struct Engine {
     settled: OnceLock<Settled>,
     /// Each preparing run's stop, and whether it has begun what cannot stop (`Stoppable`).
     preparations: Mutex<HashMap<RunKey, Preparation>>,
+    /// The machine stops (`stop_preparations`). Set and read under `preparations`.
+    preparations_stopped: AtomicBool,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
     /// How each run ended whose end the journal didn't take, until it does (`reconcile`), and its processes still to end, if any.
@@ -238,6 +240,8 @@ pub(crate) struct Engine {
 struct Preparation {
     stop: Cancel,
     committed: bool,
+    /// The machine's stop ended it, not its run's cancel.
+    interrupted: bool,
     halt: Option<Halt>,
 }
 
@@ -274,6 +278,11 @@ impl Stoppable {
             preparation.halt.clone()
         };
         if let Some(halt) = halt { let _ = halt(); }
+    }
+
+    /// Whether the machine's stop ended it: its run stays preparing, for the next start.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.engine.preparations.lock().unwrap().get(&self.key).is_some_and(|preparation| preparation.interrupted)
     }
 
     /// From here on the run cannot stop (an upload finalizing at its Hub): it refuses
@@ -435,6 +444,7 @@ impl Engine {
             memo: OnceLock::new(),
             settled: OnceLock::new(),
             preparations: Mutex::new(HashMap::new()),
+            preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
@@ -581,11 +591,38 @@ impl Engine {
     pub(crate) fn stoppable(self: &Arc<Self>, id: &str) -> Stoppable {
         let key = self.run_key(id);
         let stop = Cancel::default();
-        self.preparations.lock().unwrap().insert(key.clone(), Preparation { stop: stop.clone(), committed: false, halt: None });
+        {
+            let mut preparations = self.preparations.lock().unwrap();
+            let interrupted = self.preparations_stopped.load(Ordering::Relaxed);
+            if interrupted {
+                stop.cancel();
+            }
+            preparations.insert(key.clone(), Preparation { stop: stop.clone(), committed: false, interrupted, halt: None });
+        }
         if self.get(id).is_ok_and(|record| record.cancel_actor.is_some()) {
             stop.cancel();
         }
         Stoppable { engine: self.clone(), key, stop }
+    }
+
+    /// The machine stops: each preparation ends, and one that registers later at once. One past its point of no return ends too, as
+    /// the next start asks its Hub to finalize the same again.
+    pub(crate) fn stop_preparations(&self) {
+        let halts: Vec<Halt> = {
+            let mut preparations = self.preparations.lock().unwrap();
+            self.preparations_stopped.store(true, Ordering::Relaxed);
+            (preparations.values_mut())
+                .filter(|preparation| !preparation.stop.is_cancelled())
+                .filter_map(|preparation| {
+                    preparation.interrupted = true;
+                    preparation.stop.cancel();
+                    preparation.halt.clone()
+                })
+                .collect()
+        };
+        for halt in halts {
+            let _ = halt();
+        }
     }
 
     /// A memoizable run's success is kept by `objects` from now on (`Objects::keep`).

@@ -487,6 +487,10 @@ impl Publisher {
             "machine_disk_full" => (code, crate::reclaim::advised(&why, self.store.root(), 0)),
             _ => (code, why),
         })?;
+        // What a stop left unread stands in for itself (`forward`, `release_strength`): never the run's answer.
+        if stop.is_some_and(Stop::is_cancelled) {
+            return Err(canceled());
+        }
         // Its plan's checkpoints held before what its resolutions landed lets go.
         if let (Some(plan), Some(gpu)) = (&prepared.plan, service.pool()) {
             prepared.holds = gpu.hold_plan(plan).map_err(io_failure)?;
@@ -905,7 +909,7 @@ impl Publisher {
         if named.tree.is_some() {
             return self.checkpoint(service, source, named, order);
         }
-        let (named, forward) = forward(source, named);
+        let (named, forward) = forward(source, named, self.machine.ended());
         let answer = if let Some(capability) = &source.capability {
             // An account's earlier read does not authorize this capability's frozen root set: what this one read is kept a while for it
             // alone, asked once however many plans want it at once (cl-1123: a list item's slots resolve while its code installs, and
@@ -1027,7 +1031,7 @@ impl Publisher {
         let held: Option<Held> = service.engine.read_journal(|j| j.named(&key)).map_err(io_failure)?
             .and_then(|(held, _)| serde_json::from_str(&held).ok());
         let reader = match &source.capability {
-            Some(capability) => capability.account(),
+            Some(capability) => capability.account(self.machine.ended()),
             None => Some(PUBLIC.to_string()),
         };
         let served = |held: &Held| source.capability.is_none() && held.readers.contains(PUBLIC);
@@ -1470,7 +1474,7 @@ impl Publisher {
         ))?;
         let catalog = || -> Result<Catalog, Failure> {
             let source = request.hub("a release")?;
-            Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
+            Catalog::new(source, self.machine.ended()).map_err(|e| ("catalog_read_failed", e.0))
         };
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)
@@ -1604,7 +1608,8 @@ impl Publisher {
                 .enable_all()
                 .build()
                 .map_err(io_failure)?;
-            rt.block_on(tensorfs::fetch::get_pinned_trusting(&wasm.url, None, &mut sink))
+            rt.block_on(self.machine.ended().unless(tensorfs::fetch::get_pinned_trusting(&wasm.url, None, &mut sink)))
+                .unwrap_or_else(|| tensorfs::err::refuse(tensorfs::err::Code::TRANSFER_FAILED, "the machine is stopping"))
                 .map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", wasm.url)))?;
             buf
         } else {
@@ -1887,7 +1892,7 @@ impl Publisher {
         let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "Package name must be in `org/name` format.".to_string()))?;
         let catalog = || -> Result<Catalog, Failure> {
             let source = request.hub("a release")?;
-            Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
+            Catalog::new(source, self.machine.ended()).map_err(|e| ("catalog_read_failed", e.0))
         };
         let release = match request.release.is_empty() {
             true => newest_release(&catalog()?, org, name)
@@ -2263,8 +2268,8 @@ struct Granted {
 /// A named release as the newest of its series (xs-183): a model republished complete as a patch
 /// serves whatever names the old release, as cargo's `^` and PEP 440's `~=` read a version. The
 /// series is the release's prefix (`0.1` of `0.1.0`), and a prerelease is taken only for one. Its
-/// public releases are read at most once a minute; unread, the release stands.
-fn forward(source: &hub::Source, named: Named) -> (Named, Option<String>) {
+/// public releases are read at most once a minute; unread, the release stands. `stop` ends the read.
+fn forward(source: &hub::Source, named: Named, stop: &Stop) -> (Named, Option<String>) {
     static READ: Mutex<BTreeMap<(String, String), (Instant, Vec<String>)>> = Mutex::new(BTreeMap::new());
     let Some((org, name)) = named.model.split_once('/').filter(|_| !named.release.is_empty() && !named.model.starts_with("local/")) else {
         return (named, None);
@@ -2274,7 +2279,7 @@ fn forward(source: &hub::Source, named: Named) -> (Named, Option<String>) {
     let releases = match held {
         Some(releases) => releases,
         None => {
-            let card = hub::Catalog::new(source).ok().and_then(|catalog| catalog.model(org, name).ok());
+            let card = hub::Catalog::new(source, stop).ok().and_then(|catalog| catalog.model(org, name).ok());
             let Some(card) = card else { return (named, None) };
             let releases: Vec<String> = card.releases.into_iter().map(|r| r.version).collect();
             READ.lock().unwrap().insert(key, (Instant::now(), releases.clone()));
@@ -3324,7 +3329,7 @@ fn apply_adapters(
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
         let strength = if adapter.strength.is_empty() {
-            match carded.zip(source).map(|(model, source)| release_strength(source, &model)) {
+            match carded.zip(source).map(|(model, source)| release_strength(source, &model, publisher.machine.ended())) {
                 Some(Ok(strength)) => strength.unwrap_or(1.0),
                 Some(Err(why)) => {
                     unread.push(format!("{name}: its release's strength wasn't read ({why}), so it ran at 1"));
@@ -3377,8 +3382,9 @@ fn apply_adapters(
 
 /// A LoRA's recommended strength, as its Hub card says (none: unread, or none set), kept 10 minutes: its owner can change it.
 /// A pull records no card (`held_models::Pulled`: model, release, lane, tree), so this is the one read of it. Ok(None): the card names
-/// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1.
-fn release_strength(source: &hub::Source, model: &str) -> Result<Option<f64>, String> {
+/// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1;
+/// one `stop` ended is not.
+fn release_strength(source: &hub::Source, model: &str, stop: &Stop) -> Result<Option<f64>, String> {
     type Read = (Instant, Result<Option<f64>, String>);
     static READ: std::sync::LazyLock<Mutex<HashMap<String, Read>>> = std::sync::LazyLock::new(Default::default);
     let key = format!("{} {model}", source.origin);
@@ -3387,10 +3393,12 @@ fn release_strength(source: &hub::Source, model: &str) -> Result<Option<f64>, St
     }
     let read = (|| {
         let (org, name) = model.split_once('/').ok_or_else(|| format!("{model} names no org"))?;
-        let card = hub::Catalog::new(source).map_err(|e| e.0)?.model(org, name).map_err(|e| e.to_string())?;
+        let card = hub::Catalog::new(source, stop).map_err(|e| e.0)?.model(org, name).map_err(|e| e.to_string())?;
         Ok(card.model.strength.filter(|strength| strength.is_finite()))
     })();
-    READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
+    if !stop.is_cancelled() {
+        READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
+    }
     read
 }
 

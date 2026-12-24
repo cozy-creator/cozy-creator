@@ -435,7 +435,7 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
 
 A store has one writer process, enforced by the OS `<root>/owner.lock`: another process gets `StoreBusy`. Within that process, `Store::shared(root)` returns the handle already open for that canonical root (the daemon's `StoreWriter` store or an earlier `Store::shared`) and opens one otherwise; a second `StoreWriter` is refused. Readers open `ReadOnlyStore` and take no lock.
 
-In Calcifer the writer is the in-process machine while one runs, else Calcifer itself for as long as it writes. A machine starting or stopping takes the store or gives it back in a `Handover` (`runs/files.rs`): whoever asks for the store then waits for it, and an upload under way lets go of it, however slow its client, and goes on from the bytes kept once the store is free. A machine stops once nothing holds it, so a stream that follows a run or an update holds it only while it reads.
+In Calcifer the writer is the in-process machine while one runs, else Calcifer itself for as long as it writes. A machine starting or stopping takes the store or gives it back in a `Handover` (`runs/files.rs`): whoever asks for the store then waits for it, and an upload under way lets go of it, however slow its client, and goes on from the bytes kept once the store is free. A machine stops once nothing holds it, so a stream that follows a run or an update holds it only while it reads. A run still preparing as its machine stops ends there, whatever its Hub does, and prepares again at the next start.
 
 ### 5.2 Closed Canonical `ExecLayout` at Ingest (`exec_layout.rs`)
 
