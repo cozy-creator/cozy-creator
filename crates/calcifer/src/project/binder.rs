@@ -397,9 +397,7 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         return Err(Error::new(Kind::Validation, "edit_text_unsupported", msg)
             .remedy("Use `<name>` to inline a text asset, and reserve `<edit:name>` for image or video assets."));
     }
-    if binder.edit_target.is_some()
-        && !api::calcifer::tool::supports_instruction_edit(call.package)
-    {
+    if binder.edit_target.is_some() && !call.callable.supports_instruction_edit() {
         let msg = format!(
             "{}: {} does not support instruction-based image editing (`<edit:name>`).",
             call.name, call.title

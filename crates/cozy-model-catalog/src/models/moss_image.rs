@@ -4,7 +4,7 @@ use cozy_plugin_spec::{
     AspectRatio, CallSpec, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind,
     PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec,
     RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec,
-    StagedMedia, entrypoint_spec,
+    StagedMedia, ToolRole, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -297,6 +297,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON)
         .with_calls(ALL_UNCONDITIONAL_CALLS),
 ];
@@ -412,4 +413,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: RECIPES,
     retired_fields: RETIRED_INSTRUCTIONS_KEEP_UNCHANGED,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

@@ -34,6 +34,346 @@ impl RuntimeKind {
     }
 }
 
+/// Execution concurrency mode for an entrypoint or package (`cl-1499`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConcurrencyMode {
+    /// One invoke owns the GPU lane exclusively (standard DiT / vision / utility models).
+    #[default]
+    Exclusive,
+    /// Multiple invokes for the same loaded construction multiplex cooperatively atop one shared
+    /// worker instance without a request-wide lock (e.g. shared-weight native LLMs).
+    Multiplexed,
+}
+
+impl ConcurrencyMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exclusive => "exclusive",
+            Self::Multiplexed => "multiplexed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exclusive" => Some(Self::Exclusive),
+            "multiplexed" => Some(Self::Multiplexed),
+            _ => None,
+        }
+    }
+}
+
+/// Scheduling priority class eligibility for an entrypoint (`cl-1499`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityClass {
+    /// Standard generation / background priority (`RequestPriority::Interactive` requests are
+    /// downgraded to `Background`).
+    #[default]
+    Standard,
+    /// Permitted to claim `RequestPriority::Interactive` head-of-line scheduling.
+    Interactive,
+}
+
+impl PriorityClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "interactive" => Some(Self::Interactive),
+            _ => None,
+        }
+    }
+}
+
+/// Accelerator backend supported for native execution (`cl-1499`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceleratorBackend {
+    Cuda,
+    Metal,
+    Cpu,
+}
+
+impl AcceleratorBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Metal => "metal",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cuda" => Some(Self::Cuda),
+            "metal" => Some(Self::Metal),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+}
+
+/// Empty backend slice (fail closed).
+pub const BACKENDS_NONE: &[AcceleratorBackend] = &[];
+/// CUDA-only native execution backend slice (default for GPU models).
+pub const BACKENDS_CUDA: &[AcceleratorBackend] = &[AcceleratorBackend::Cuda];
+/// Metal-only native execution backend slice.
+pub const BACKENDS_METAL: &[AcceleratorBackend] = &[AcceleratorBackend::Metal];
+/// CPU-only native execution backend slice.
+pub const BACKENDS_CPU: &[AcceleratorBackend] = &[AcceleratorBackend::Cpu];
+/// CUDA + Apple Metal native execution backend slice.
+pub const BACKENDS_CUDA_METAL: &[AcceleratorBackend] =
+    &[AcceleratorBackend::Cuda, AcceleratorBackend::Metal];
+/// CUDA + CPU native execution backend slice.
+pub const BACKENDS_CUDA_CPU: &[AcceleratorBackend] =
+    &[AcceleratorBackend::Cuda, AcceleratorBackend::Cpu];
+/// Metal + CPU native execution backend slice.
+pub const BACKENDS_METAL_CPU: &[AcceleratorBackend] =
+    &[AcceleratorBackend::Metal, AcceleratorBackend::Cpu];
+/// All native execution backends (`cuda`, `metal`, `cpu`).
+pub const BACKENDS_ALL: &[AcceleratorBackend] = &[
+    AcceleratorBackend::Cuda,
+    AcceleratorBackend::Metal,
+    AcceleratorBackend::Cpu,
+];
+
+fn canonical_backends_slice(cuda: bool, metal: bool, cpu: bool) -> &'static [AcceleratorBackend] {
+    match (cuda, metal, cpu) {
+        (false, false, false) => BACKENDS_NONE,
+        (true, false, false) => BACKENDS_CUDA,
+        (false, true, false) => BACKENDS_METAL,
+        (false, false, true) => BACKENDS_CPU,
+        (true, true, false) => BACKENDS_CUDA_METAL,
+        (true, false, true) => BACKENDS_CUDA_CPU,
+        (false, true, true) => BACKENDS_METAL_CPU,
+        (true, true, true) => BACKENDS_ALL,
+    }
+}
+
+/// Declarative runtime & scheduling capabilities for a package or entrypoint (`cl-1499`).
+///
+/// Consolidates concurrency multiplexing, interactive priority eligibility, ephemeral output
+/// lifecycle, host-RAM weight demotion, cooperative step-boundary yield, and supported backends
+/// into one declarative contract shared across `cozy-plugin-spec`, `api`, `engine`, and
+/// `cozy-runtime`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EntrypointCapabilities {
+    /// Whether invokes execute exclusively on a GPU lane or multiplex concurrently on one shared
+    /// worker instance.
+    pub concurrency: ConcurrencyMode,
+    /// Highest scheduling priority class this entrypoint is permitted to claim.
+    pub priority_class: PriorityClass,
+    /// When `true`, completed outputs are ephemeral/internal and never block `cozy machine end`
+    /// (`cl-1374`).
+    pub ephemeral_outputs: bool,
+    /// When `true`, the GPU runner uses VMM weight paging and can cleanly demote GPU weights to
+    /// warm host RAM (`Map(Level::Ram)`); when `false`, demotion drops to `Cold`.
+    pub supports_host_ram_demotion: bool,
+    /// When `true`, the entrypoint supports cooperative between-step checkpoint yield
+    /// (`Command::Yield` -> `terminal == "paused"` -> `Invoke.resume_checkpoint`, `cr-497`).
+    pub step_yieldable: bool,
+    /// Native accelerator backends enabled for this model/entrypoint.
+    pub backends: &'static [AcceleratorBackend],
+}
+
+impl Default for EntrypointCapabilities {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl EntrypointCapabilities {
+    /// Default capabilities for VMM-backed CUDA diffusion / video models.
+    pub const DEFAULT: Self = Self {
+        concurrency: ConcurrencyMode::Exclusive,
+        priority_class: PriorityClass::Standard,
+        ephemeral_outputs: false,
+        supports_host_ram_demotion: true,
+        step_yieldable: false,
+        backends: BACKENDS_CUDA,
+    };
+
+    /// Default capabilities for non-VMM utility/vision models (`birefnet`, `upscale-dat2`,
+    /// `face-identity`) that drop cleanly to `Cold` on demotion instead of staging host-RAM snapshots.
+    pub const UTILITY: Self = Self {
+        supports_host_ram_demotion: false,
+        ..Self::DEFAULT
+    };
+
+    /// Default capabilities for multiplexed native LLM/VLM packages (`qwen3`, `qwen3.5`,
+    /// `qwen3.6`, `qwen4`): shared-worker multiplexing + CUDA & Metal backends + VMM demotion.
+    pub const MULTIPLEXED_LLM: Self = Self {
+        concurrency: ConcurrencyMode::Multiplexed,
+        backends: BACKENDS_CUDA_METAL,
+        ..Self::DEFAULT
+    };
+
+    pub const fn with_concurrency(mut self, concurrency: ConcurrencyMode) -> Self {
+        self.concurrency = concurrency;
+        self
+    }
+
+    pub const fn with_priority_class(mut self, priority_class: PriorityClass) -> Self {
+        self.priority_class = priority_class;
+        self
+    }
+
+    pub const fn with_ephemeral_outputs(mut self, ephemeral_outputs: bool) -> Self {
+        self.ephemeral_outputs = ephemeral_outputs;
+        self
+    }
+
+    pub const fn with_supports_host_ram_demotion(mut self, supports: bool) -> Self {
+        self.supports_host_ram_demotion = supports;
+        self
+    }
+
+    pub const fn with_step_yieldable(mut self, step_yieldable: bool) -> Self {
+        self.step_yieldable = step_yieldable;
+        self
+    }
+
+    pub const fn with_backends(mut self, backends: &'static [AcceleratorBackend]) -> Self {
+        self.backends = backends;
+        self
+    }
+
+    #[inline]
+    pub const fn is_multiplexed(self) -> bool {
+        matches!(self.concurrency, ConcurrencyMode::Multiplexed)
+    }
+
+    #[inline]
+    pub const fn is_interactive(self) -> bool {
+        matches!(self.priority_class, PriorityClass::Interactive)
+    }
+
+    pub fn supports_backend(self, backend: AcceleratorBackend) -> bool {
+        self.backends.contains(&backend)
+    }
+
+    /// Serialize into a `cozy.package/1` function `"capabilities"` JSON object.
+    pub fn to_json(self) -> Value {
+        let mut obj = Map::new();
+        obj.insert(
+            "concurrency".into(),
+            Value::String(self.concurrency.as_str().to_owned()),
+        );
+        obj.insert(
+            "priority_class".into(),
+            Value::String(self.priority_class.as_str().to_owned()),
+        );
+        obj.insert(
+            "ephemeral_outputs".into(),
+            Value::Bool(self.ephemeral_outputs),
+        );
+        obj.insert(
+            "supports_host_ram_demotion".into(),
+            Value::Bool(self.supports_host_ram_demotion),
+        );
+        obj.insert("step_yieldable".into(), Value::Bool(self.step_yieldable));
+        let backends: Vec<Value> = self
+            .backends
+            .iter()
+            .map(|b| Value::String(b.as_str().to_owned()))
+            .collect();
+        obj.insert("backends".into(), Value::Array(backends));
+        Value::Object(obj)
+    }
+
+    /// Parse a `cozy.package/1` `"capabilities"` JSON object overlaid onto `base`.
+    pub fn from_json(value: &Value, mut base: Self) -> Option<Self> {
+        let obj = value.as_object()?;
+        if let Some(raw) = obj.get("concurrency").and_then(Value::as_str)
+            && let Some(mode) = ConcurrencyMode::parse(raw)
+        {
+            base.concurrency = mode;
+        }
+        if let Some(raw) = obj.get("priority_class").and_then(Value::as_str)
+            && let Some(class) = PriorityClass::parse(raw)
+        {
+            base.priority_class = class;
+        }
+        if let Some(b) = obj.get("ephemeral_outputs").and_then(Value::as_bool) {
+            base.ephemeral_outputs = b;
+        }
+        if let Some(b) = obj
+            .get("supports_host_ram_demotion")
+            .and_then(Value::as_bool)
+        {
+            base.supports_host_ram_demotion = b;
+        }
+        if let Some(b) = obj.get("step_yieldable").and_then(Value::as_bool) {
+            base.step_yieldable = b;
+        }
+        if let Some(arr) = obj.get("backends").and_then(Value::as_array) {
+            let (mut cuda, mut metal, mut cpu) = (false, false, false);
+            for item in arr {
+                if let Some(b) = item.as_str().and_then(AcceleratorBackend::parse) {
+                    match b {
+                        AcceleratorBackend::Cuda => cuda = true,
+                        AcceleratorBackend::Metal => metal = true,
+                        AcceleratorBackend::Cpu => cpu = true,
+                    }
+                }
+            }
+            base.backends = canonical_backends_slice(cuda, metal, cpu);
+        }
+        Some(base)
+    }
+}
+
+/// Optional per-entrypoint capability overrides merged atop [`ModelSpec::capabilities`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EntrypointCapabilityOverrides {
+    pub concurrency: Option<ConcurrencyMode>,
+    pub priority_class: Option<PriorityClass>,
+    pub ephemeral_outputs: Option<bool>,
+    pub supports_host_ram_demotion: Option<bool>,
+    pub step_yieldable: Option<bool>,
+    pub backends: Option<&'static [AcceleratorBackend]>,
+}
+
+impl EntrypointCapabilityOverrides {
+    pub const NONE: Self = Self {
+        concurrency: None,
+        priority_class: None,
+        ephemeral_outputs: None,
+        supports_host_ram_demotion: None,
+        step_yieldable: None,
+        backends: None,
+    };
+
+    pub const fn apply_to(self, mut base: EntrypointCapabilities) -> EntrypointCapabilities {
+        if let Some(v) = self.concurrency {
+            base.concurrency = v;
+        }
+        if let Some(v) = self.priority_class {
+            base.priority_class = v;
+        }
+        if let Some(v) = self.ephemeral_outputs {
+            base.ephemeral_outputs = v;
+        }
+        if let Some(v) = self.supports_host_ram_demotion {
+            base.supports_host_ram_demotion = v;
+        }
+        if let Some(v) = self.step_yieldable {
+            base.step_yieldable = v;
+        }
+        if let Some(v) = self.backends {
+            base.backends = v;
+        }
+        base
+    }
+}
+
 /// Resolution grid and megapixel bounds for a model or entrypoint canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CanvasPolicy {
@@ -42,6 +382,51 @@ pub struct CanvasPolicy {
     pub max_side: u32,
     pub max_mp: f64,
     pub default_mp: f64,
+}
+
+/// Declarative functional role of a callable / canvas tool in `cozy.package/1`.
+///
+/// Drives Auto routing exclusions, prompt-enhancement eligibility, and Canvas palette grouping
+/// without hardcoded package-name or function-name switchboards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRole {
+    /// Primary generative model / creator (default when omitted).
+    #[default]
+    Generate,
+    /// In-place editor / plate editor tool.
+    Edit,
+    /// Resolution upscaler / super-resolution post-processor.
+    Upscale,
+    /// Background removal / alpha matting post-processor.
+    RemoveBackground,
+    /// Face extraction / refinement / identity-swap utility.
+    Face,
+    /// Specialized 360-degree orbit / turntable post-processor.
+    Orbit,
+    /// General post-processor (e.g. video retake) excluded from Auto unless requested.
+    PostProcess,
+    /// Quantization, thinking, or non-generative internal/helper utility.
+    Utility,
+    /// Language / vision-language model (never recursively prompt-enhanced).
+    Llm,
+}
+
+impl ToolRole {
+    /// Canonical lowercase `snake_case` role name emitted into `cozy.package/1`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generate => "generate",
+            Self::Edit => "edit",
+            Self::Upscale => "upscale",
+            Self::RemoveBackground => "remove_background",
+            Self::Face => "face",
+            Self::Orbit => "orbit",
+            Self::PostProcess => "post_process",
+            Self::Utility => "utility",
+            Self::Llm => "llm",
+        }
+    }
 }
 
 /// Role of a declared model weight slot.
@@ -109,6 +494,17 @@ pub struct SlotSpec {
     pub encoded_leaves: Option<&'static str>,
     /// Optional placeable component list (`["text_encoder"]`).
     pub placeable: &'static [&'static str],
+    /// Optional human-readable slot label for Canvas `ModelPicker` (e.g. `"Speed-up LoRA"`).
+    pub label: Option<&'static str>,
+    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing (`Some(true)` promotes
+    /// out of "More components"; `None` falls back to main-model detection).
+    pub primary: Option<bool>,
+    /// Hide this slot from the Canvas `ModelPicker` UI (e.g. internal detector/embedder slots).
+    pub hidden: bool,
+    /// Checkpoint / LoRA model identities (`org/name`) incompatible with this slot in Canvas UI.
+    pub incompatible_models: &'static [&'static str],
+    /// Declarative visibility predicate for Canvas `ModelPicker` (e.g. `"has_image_refs"`, `"!has_image_refs"`).
+    pub visible_when: Option<&'static str>,
 }
 
 impl SlotSpec {
@@ -145,6 +541,11 @@ impl SlotSpec {
         min_bits: None,
         encoded_leaves: None,
         placeable: &[],
+        label: None,
+        primary: None,
+        hidden: false,
+        incompatible_models: &[],
+        visible_when: None,
     };
 }
 
@@ -744,6 +1145,13 @@ pub struct ToolDeclSpec {
     pub label: &'static str,
     pub named: &'static str,
     pub reserved: &'static [&'static str],
+    /// Optional explicit Canvas palette category (`"image"`, `"upscale_image"`, `"video"`,
+    /// `"upscale_video"`, `"audio"`, `"chat"`, `"llm"`, `"timeline"`).
+    pub category: Option<&'static str>,
+    /// When `true`, omit this tool from the Canvas palette and node switcher (e.g. workflow utilities).
+    pub hidden_in_palette: bool,
+    /// Relative deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+    pub router_priority: i32,
 }
 
 /// Weights output declared by a `quantize` entrypoint.
@@ -950,6 +1358,16 @@ pub struct EntrypointSpec {
     pub weights_outputs: &'static [WeightsOutputSpec],
     /// Whether to emit `"weights_outputs": []` even when empty (e.g. `qwen4/quantize`).
     pub emit_empty_weights_outputs: bool,
+    /// Optional per-entrypoint capability overrides merged over [`ModelSpec::capabilities`].
+    pub capabilities: EntrypointCapabilityOverrides,
+    /// Optional declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+    pub role: Option<ToolRole>,
+    /// Explicitly disable automatic prompt enhancement for this entrypoint.
+    pub no_enhance: bool,
+    /// Mark this entrypoint as ephemeral / lightweight (e.g. prompt-enhancer/router LLM calls).
+    pub ephemeral: bool,
+    /// Optional explicit declaration of whether this entrypoint supports instruction-based `<edit:...>` editing.
+    pub supports_edit: Option<bool>,
 }
 
 impl EntrypointSpec {
@@ -965,6 +1383,9 @@ impl EntrypointSpec {
             label,
             named,
             reserved: &[],
+            category: None,
+            hidden_in_palette: false,
+            router_priority: 0,
         });
         self
     }
@@ -980,7 +1401,61 @@ impl EntrypointSpec {
             label,
             named,
             reserved,
+            category: None,
+            hidden_in_palette: false,
+            router_priority: 0,
         });
+        self
+    }
+
+    /// Declare the functional role of this entrypoint (`upscale`, `remove_background`, `edit`, etc.).
+    pub const fn with_role(mut self, role: ToolRole) -> Self {
+        self.role = Some(role);
+        self
+    }
+
+    /// Disable automatic prompt enhancement for this entrypoint.
+    pub const fn with_no_enhance(mut self, no_enhance: bool) -> Self {
+        self.no_enhance = no_enhance;
+        self
+    }
+
+    /// Mark this entrypoint as ephemeral.
+    pub const fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
+        self
+    }
+
+    /// Explicitly declare whether this entrypoint supports instruction-based `<edit:...>` editing.
+    pub const fn with_supports_edit(mut self, supports_edit: bool) -> Self {
+        self.supports_edit = Some(supports_edit);
+        self
+    }
+
+    /// Hide this tool from the Canvas palette and node switcher.
+    pub const fn with_hidden_in_palette(mut self, hidden: bool) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.hidden_in_palette = hidden;
+            self.tool = Some(tool);
+        }
+        self
+    }
+
+    /// Set an explicit Canvas palette category on this tool.
+    pub const fn with_tool_category(mut self, category: &'static str) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.category = Some(category);
+            self.tool = Some(tool);
+        }
+        self
+    }
+
+    /// Set deterministic `cozy/auto` fallback priority on this tool (higher wins ties).
+    pub const fn with_router_priority(mut self, priority: i32) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.router_priority = priority;
+            self.tool = Some(tool);
+        }
         self
     }
 
@@ -1051,6 +1526,42 @@ impl EntrypointSpec {
         self.emit_empty_weights_outputs = true;
         self
     }
+
+    /// Override concurrency mode (`Exclusive` vs `Multiplexed`) for this entrypoint.
+    pub const fn with_concurrency(mut self, concurrency: ConcurrencyMode) -> Self {
+        self.capabilities.concurrency = Some(concurrency);
+        self
+    }
+
+    /// Override scheduling priority class eligibility for this entrypoint.
+    pub const fn with_priority_class(mut self, priority_class: PriorityClass) -> Self {
+        self.capabilities.priority_class = Some(priority_class);
+        self
+    }
+
+    /// Mark whether completed outputs of this entrypoint are ephemeral/internal (`cl-1374`).
+    pub const fn with_ephemeral_outputs(mut self, ephemeral_outputs: bool) -> Self {
+        self.capabilities.ephemeral_outputs = Some(ephemeral_outputs);
+        self
+    }
+
+    /// Override host-RAM weight demotion support for this entrypoint.
+    pub const fn with_supports_host_ram_demotion(mut self, supports: bool) -> Self {
+        self.capabilities.supports_host_ram_demotion = Some(supports);
+        self
+    }
+
+    /// Mark whether this entrypoint supports between-step checkpoint yielding (`cr-497`).
+    pub const fn with_step_yieldable(mut self, step_yieldable: bool) -> Self {
+        self.capabilities.step_yieldable = Some(step_yieldable);
+        self
+    }
+
+    /// Override native accelerator backends supported by this entrypoint.
+    pub const fn with_backends(mut self, backends: &'static [AcceleratorBackend]) -> Self {
+        self.capabilities.backends = Some(backends);
+        self
+    }
 }
 
 /// Construct an [`EntrypointSpec`] directly from any `#[derive(ModelInputs)]` type so input
@@ -1078,6 +1589,11 @@ pub const fn entrypoint_spec<T: ModelInputs>(output: OutputKind) -> EntrypointSp
         assets_json: None,
         weights_outputs: &[],
         emit_empty_weights_outputs: false,
+        capabilities: EntrypointCapabilityOverrides::NONE,
+        role: None,
+        no_enhance: false,
+        ephemeral: false,
+        supports_edit: None,
     }
 }
 
@@ -1110,6 +1626,9 @@ pub struct ModelSpec {
     /// Declarative quantization recipes emitted into `cozy.package/1` JSON.
     pub recipes: &'static [RecipeSpec],
     pub retired_fields: &'static [RetiredFieldSpec],
+    /// Package-level runtime & scheduling capabilities inherited by all entrypoints unless
+    /// overridden on [`EntrypointSpec::capabilities`].
+    pub capabilities: EntrypointCapabilities,
 }
 
 impl ModelSpec {
@@ -1134,6 +1653,49 @@ impl ModelSpec {
     /// Look up an entrypoint specification by name.
     pub fn entrypoint(&self, name: &str) -> Option<&EntrypointSpec> {
         self.entrypoints.iter().find(|ep| ep.name == name)
+    }
+
+    /// Resolve the merged [`EntrypointCapabilities`] for `entrypoint_name` (or package defaults
+    /// when `entrypoint_name` is empty or unlisted).
+    pub fn entrypoint_capabilities(&self, entrypoint_name: &str) -> EntrypointCapabilities {
+        let ep_name = entrypoint_name.trim();
+        let resolved = if ep_name.is_empty() {
+            self.entrypoints.first()
+        } else {
+            self.entrypoint(ep_name)
+        };
+        match resolved {
+            Some(ep) => ep.capabilities.apply_to(self.capabilities),
+            None => self.capabilities,
+        }
+    }
+
+    /// Whether this model declares an LLM text-encoder slot or bundled `"text_encoder"` component
+    /// (excluding standalone `RuntimeKind::NativeLlm` packages and dual-CLIP UNet packages).
+    pub fn uses_llm_text_encoder(&self) -> bool {
+        if self.runtime == RuntimeKind::NativeLlm {
+            return false;
+        }
+        let check_slot = |s: &SlotSpec| {
+            if s.kind == SlotKind::TextEncoder {
+                return true;
+            }
+            let has_te_comp = s.components.contains(&"text_encoder")
+                || s.component_use
+                    .iter()
+                    .any(|(_, comps)| comps.contains(&"text_encoder"));
+            let is_clip_unet = s.components.contains(&"unet")
+                || s.component_use
+                    .iter()
+                    .any(|(_, comps)| comps.contains(&"unet"));
+            has_te_comp && !is_clip_unet
+        };
+        self.slots.iter().any(check_slot)
+            || self
+                .entrypoints
+                .iter()
+                .filter_map(|ep| ep.slots)
+                .any(|slots| slots.iter().any(check_slot))
     }
 
     /// Whether `query` matches this model's canonical `id` (with or without `_/`) or any alias.
@@ -1257,6 +1819,38 @@ impl ModelSpec {
             func.insert("memo_requires".into(), json!(ep.memo_requires));
         }
 
+        let is_quantize = !ep.weights_outputs.is_empty() || ep.emit_empty_weights_outputs;
+        let effective_role = ep
+            .role
+            .or_else(|| is_quantize.then_some(ToolRole::Utility))
+            .or_else(|| (self.runtime == RuntimeKind::NativeLlm).then_some(ToolRole::Llm));
+        if let Some(role) = effective_role {
+            func.insert("role".into(), Value::String(role.as_str().to_owned()));
+        }
+        let no_enhance = ep.no_enhance
+            || self.runtime == RuntimeKind::NativeLlm
+            || matches!(
+                effective_role,
+                Some(
+                    ToolRole::Llm
+                        | ToolRole::Utility
+                        | ToolRole::Upscale
+                        | ToolRole::RemoveBackground
+                        | ToolRole::Face
+                        | ToolRole::Orbit
+                        | ToolRole::PostProcess
+                )
+            );
+        if no_enhance {
+            func.insert("no_enhance".into(), Value::Bool(true));
+        }
+        if ep.ephemeral {
+            func.insert("ephemeral".into(), Value::Bool(true));
+        }
+        if let Some(supports_edit) = ep.supports_edit {
+            func.insert("supports_edit".into(), Value::Bool(supports_edit));
+        }
+
         let slots = ep.slots.unwrap_or(self.slots);
         let models: Vec<Value> = slots
             .iter()
@@ -1306,12 +1900,26 @@ impl ModelSpec {
             func.insert("parallel_degrees".into(), json!(self.parallel_degrees));
         }
 
+        let effective_caps = ep.capabilities.apply_to(self.capabilities);
+        if effective_caps != EntrypointCapabilities::DEFAULT {
+            func.insert("capabilities".into(), effective_caps.to_json());
+        }
+
         if let Some(tool) = ep.tool {
             let mut t = Map::new();
             t.insert("label".into(), Value::String(tool.label.to_owned()));
             t.insert("named".into(), Value::String(tool.named.to_owned()));
             if !tool.reserved.is_empty() {
                 t.insert("reserved".into(), json!(tool.reserved));
+            }
+            if let Some(category) = tool.category {
+                t.insert("category".into(), Value::String(category.to_owned()));
+            }
+            if tool.hidden_in_palette {
+                t.insert("hidden_in_palette".into(), Value::Bool(true));
+            }
+            if tool.router_priority != 0 {
+                t.insert("router_priority".into(), json!(tool.router_priority));
             }
             func.insert("tool".into(), Value::Object(t));
         }
@@ -1605,6 +2213,27 @@ fn emit_slot_json(fn_name: &str, slot: &SlotSpec) -> Value {
     }
     if !slot.placeable.is_empty() {
         m.insert("placeable".into(), json!(slot.placeable));
+    }
+    if let Some(label) = slot.label {
+        m.insert("label".into(), Value::String(label.to_owned()));
+    }
+    if let Some(primary) = slot.primary {
+        m.insert("primary".into(), Value::Bool(primary));
+    }
+    if slot.hidden {
+        m.insert("hidden".into(), Value::Bool(true));
+    }
+    if !slot.incompatible_models.is_empty() {
+        m.insert(
+            "incompatible_models".into(),
+            json!(slot.incompatible_models),
+        );
+    }
+    if let Some(visible_when) = slot.visible_when {
+        m.insert(
+            "visible_when".into(),
+            Value::String(visible_when.to_owned()),
+        );
     }
     Value::Object(m)
 }

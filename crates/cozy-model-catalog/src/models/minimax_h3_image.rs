@@ -3,8 +3,8 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
-    OPT_FLOAT_TYPE_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output,
+    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON,
+    OPT_FLOAT_TYPE_JSON, quantize_entrypoint, weights_output,
 };
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -36,6 +36,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     },
     SlotSpec {
@@ -51,6 +52,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         loras: Some(&[]),
         needs: Some("request.prompt.references.exists(r, r.type == \"image\")"),
         encoded_leaves: Some("accept"),
+        label: Some("VAE encoder"),
         ..SlotSpec::EMPTY
     },
     SlotSpec {
@@ -65,6 +67,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         ],
         loras: Some(&[]),
         encoded_leaves: Some("accept"),
+        label: Some("Text encoder"),
         ..SlotSpec::EMPTY
     },
     SlotSpec {
@@ -84,6 +87,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
+        label: Some("Prompt helper"),
         ..SlotSpec::EMPTY
     },
 ];
@@ -100,16 +104,12 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(GENERATE_SLOTS)
         .with_module("minimax_h3_image")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("MiniMax-H3-Image", "image")
+        .with_router_priority(60)
         .with_result_json(IMAGE_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -279,4 +279,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: Some(include_str!("../../../models/minimax-h3/PROMPT_GUIDE_IMAGE.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

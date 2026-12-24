@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/qwen-image-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeMentionStyle, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeMentionStyle, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
@@ -63,7 +63,12 @@ pub struct UpscaleInput {
     pub seed: Option<u64>,
 }
 
-const fn enhancer_slot(name: &'static str, default_ref: &'static str) -> SlotSpec {
+const fn enhancer_slot(
+    name: &'static str,
+    default_ref: &'static str,
+    label: &'static str,
+    visible_when: &'static str,
+) -> SlotSpec {
     SlotSpec {
         name,
         kind: SlotKind::Upsampler,
@@ -77,14 +82,24 @@ const fn enhancer_slot(name: &'static str, default_ref: &'static str) -> SlotSpe
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
+        label: Some(label),
+        visible_when: Some(visible_when),
         ..SlotSpec::EMPTY
     }
 }
 
-const EXPANDER_I2I_SLOT: SlotSpec =
-    enhancer_slot("expander_i2i", "darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0");
-const EXPANDER_T2I_SLOT: SlotSpec =
-    enhancer_slot("expander_t2i", "pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0");
+const EXPANDER_I2I_SLOT: SlotSpec = enhancer_slot(
+    "expander_i2i",
+    "darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0",
+    "Prompt helper (Image Edit)",
+    "has_image_refs",
+);
+const EXPANDER_T2I_SLOT: SlotSpec = enhancer_slot(
+    "expander_t2i",
+    "pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0",
+    "Prompt helper (Text-to-Image)",
+    "!has_image_refs",
+);
 
 const MODEL_SLOT: SlotSpec = SlotSpec {
     name: "model",
@@ -97,7 +112,17 @@ const MODEL_SLOT: SlotSpec = SlotSpec {
     lora_target: Some("transformer"),
     loras: Some(&["transformer"]),
     encoded_leaves: Some("accept"),
+    primary: Some(true),
+    incompatible_models: &["alibaba-pai/qwen-image-2.1-fun-acc"],
     ..SlotSpec::EMPTY
+};
+
+const MODEL_SLOT_WITH_FUN_ACC: SlotSpec = SlotSpec {
+    incompatible_models: &[
+        "qwen/qwen-image-2.1-turbo",
+        "alibaba-pai/qwen-image-2.1-fun-acc",
+    ],
+    ..MODEL_SLOT
 };
 
 const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
@@ -110,6 +135,7 @@ const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
     component_use: &[("encode", &["text_encoder"]), ("encode_image_prompt", &["text_encoder"])],
     loras: Some(&[]),
     encoded_leaves: Some("accept"),
+    label: Some("Text encoder"),
     ..SlotSpec::EMPTY
 };
 
@@ -127,6 +153,7 @@ const VAE_SLOT: SlotSpec = SlotSpec {
     ],
     loras: Some(&[]),
     encoded_leaves: Some("accept"),
+    label: Some("VAE"),
     ..SlotSpec::EMPTY
 };
 
@@ -143,6 +170,8 @@ const fn turbo_lora_slot(required: bool, needs: Option<&'static str>) -> SlotSpe
         needs,
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
+        label: Some("Speed-up LoRA"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -164,11 +193,11 @@ const RESTORE_LORA_SLOT: SlotSpec = SlotSpec {
 const GENERATE_SLOTS: &[SlotSpec] =
     &[EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT, TEXT_ENCODER_SLOT, VAE_SLOT];
 const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT, TEXT_ENCODER_SLOT,
+    EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT_WITH_FUN_ACC, TEXT_ENCODER_SLOT,
     turbo_lora_slot(true, None), VAE_SLOT,
 ];
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT, TEXT_ENCODER_SLOT,
+    EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT_WITH_FUN_ACC, TEXT_ENCODER_SLOT,
     turbo_lora_slot(false, Some("request.turbo")), VAE_SLOT,
 ];
 const QUANTIZE_SLOTS: &[SlotSpec] = &[
@@ -187,7 +216,7 @@ const QUANTIZE_SLOTS: &[SlotSpec] = &[
     },
 ];
 const UPSCALE_SLOTS: &[SlotSpec] = &[
-    MODEL_SLOT, RESTORE_LORA_SLOT, TEXT_ENCODER_SLOT, turbo_lora_slot(true, None), VAE_SLOT,
+    MODEL_SLOT_WITH_FUN_ACC, RESTORE_LORA_SLOT, TEXT_ENCODER_SLOT, turbo_lora_slot(true, None), VAE_SLOT,
 ];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
@@ -201,20 +230,24 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(GENERATE_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<GenerateTurboInput>(OutputKind::Image)
         .with_slots(GENERATE_TURBO_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
         .with_slots(IMAGE_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool_reserved("Image", "image", &["image1", "image2", "image3", "image4", "image5", "image6", "image7", "image8", "image9", "image10"])
+        .with_router_priority(90)
         .with_result_json(IMAGE_RESULT_JSON)
         .with_estimate(EstimateSpec { size: &[("megapixels", "double(request.megapixels)"), ("steps", "request.turbo ? 4.0 : 40.0")], ms: "measured(machine, \"generate\").warm_ms * (0.966 * pow(size.megapixels / measured(machine, \"generate\").request.megapixels, 1.19) * size.steps / 40.0 + 0.034)" }),
     entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
@@ -222,14 +255,18 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("cozy_runtime.derive.recipes")
         .with_export("quantize_calibrated")
         .with_memoize(false, &[])
+        .with_concurrency(cozy_plugin_spec::ConcurrencyMode::Exclusive)
+        .with_ephemeral_outputs(true)
         .with_result_json(MODEL_RESULT_JSON)
         .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool_reserved("Upscale", "image", &["image1", "image2", "image3", "image4", "image5", "image6", "image7", "image8", "image9", "image10"])
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];
 
@@ -397,4 +434,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: Some(include_str!("../../../models/qwen-image-2/PROMPT_GUIDE.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

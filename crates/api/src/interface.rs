@@ -207,6 +207,18 @@ pub fn entrypoint<'a>(document: &'a Value, name: &str) -> Option<&'a Value> {
     entrypoints(document).find(|entry| self::name(entry) == Some(name))
 }
 
+/// Parse optional declarative [`cozy_plugin_spec::EntrypointCapabilities`] from a `cozy.package/1`
+/// function JSON object (`entry["capabilities"]`, `cl-1499`).
+pub fn function_capabilities(
+    entry: &Value,
+) -> Option<cozy_plugin_spec::EntrypointCapabilities> {
+    let raw = entry.get("capabilities")?;
+    cozy_plugin_spec::EntrypointCapabilities::from_json(
+        raw,
+        cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
+    )
+}
+
 /// `name`'s request contract (`cozy run … --describe --json`), with `accelerator: false` for a CPU
 /// function: a release's card and local code's interface answer the same.
 pub fn request(document: &Value, name: &str) -> Value {
@@ -429,6 +441,55 @@ pub fn cpu(entry: &Value) -> bool {
     entry["accelerator"].as_bool() == Some(false)
 }
 
+/// Declarative functional role of a callable / canvas tool in `cozy.package/1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRole {
+    /// Primary generative model / creator (default when omitted).
+    #[default]
+    Generate,
+    /// In-place editor / plate editor tool.
+    Edit,
+    /// Resolution upscaler / super-resolution post-processor.
+    Upscale,
+    /// Background removal / alpha matting post-processor.
+    RemoveBackground,
+    /// Face extraction / refinement / identity-swap utility.
+    Face,
+    /// Specialized 360-degree orbit / turntable post-processor.
+    Orbit,
+    /// General post-processor excluded from Auto unless requested.
+    PostProcess,
+    /// Quantization, thinking, or non-generative helper utility.
+    Utility,
+    /// Language / vision-language model (never recursively prompt-enhanced).
+    Llm,
+}
+
+impl ToolRole {
+    /// Whether this role is the default (`Generate`), for `skip_serializing_if`.
+    pub fn is_default(&self) -> bool {
+        *self == Self::Generate
+    }
+}
+
+impl From<cozy_plugin_spec::ToolRole> for ToolRole {
+    fn from(role: cozy_plugin_spec::ToolRole) -> Self {
+        match role {
+            cozy_plugin_spec::ToolRole::Generate => Self::Generate,
+            cozy_plugin_spec::ToolRole::Edit => Self::Edit,
+            cozy_plugin_spec::ToolRole::Upscale => Self::Upscale,
+            cozy_plugin_spec::ToolRole::RemoveBackground => Self::RemoveBackground,
+            cozy_plugin_spec::ToolRole::Face => Self::Face,
+            cozy_plugin_spec::ToolRole::Orbit => Self::Orbit,
+            cozy_plugin_spec::ToolRole::PostProcess => Self::PostProcess,
+            cozy_plugin_spec::ToolRole::Utility => Self::Utility,
+            cozy_plugin_spec::ToolRole::Llm => Self::Llm,
+        }
+    }
+}
+
 /// One declared model slot: `<callable>.models.<param>`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Slot {
@@ -463,6 +524,21 @@ pub struct Slot {
     /// no slot binds. Empty: it takes none. Absent: an interface written before the field.
     #[serde(default)]
     pub loras: Option<Vec<String>>,
+    /// Optional human-readable label for Canvas `ModelPicker`.
+    #[serde(default, deserialize_with = "or_default")]
+    pub label: Option<String>,
+    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing.
+    #[serde(default, deserialize_with = "or_default")]
+    pub primary: Option<bool>,
+    /// Hide this slot from the Canvas `ModelPicker` UI.
+    #[serde(default, deserialize_with = "or_default")]
+    pub hidden: bool,
+    /// Checkpoint / LoRA identities (`org/name`) incompatible with this slot in Canvas UI.
+    #[serde(default, deserialize_with = "or_default")]
+    pub incompatible_models: Vec<String>,
+    /// Declarative visibility predicate for Canvas `ModelPicker` (e.g. `"has_image_refs"`, `"!has_image_refs"`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub visible_when: Option<String>,
 }
 
 impl Slot {
@@ -642,6 +718,18 @@ pub struct Callable {
     /// Named prompting profile set in [`Interface::prompting`] (`xs-251`).
     #[serde(default, deserialize_with = "or_default")]
     pub prompting: Option<String>,
+    /// Declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub role: Option<ToolRole>,
+    /// Explicitly disable automatic prompt enhancement for this callable.
+    #[serde(default, deserialize_with = "or_default")]
+    pub no_enhance: bool,
+    /// Mark this callable as ephemeral (e.g. lightweight router/enhancer LLM calls).
+    #[serde(default, deserialize_with = "or_default")]
+    pub ephemeral: bool,
+    /// Optional explicit declaration of whether this callable supports instruction-based `<edit:...>` editing.
+    #[serde(default, deserialize_with = "or_default")]
+    pub supports_edit: Option<bool>,
 }
 
 /// `@app.tool`: what a box of it is, beyond its types.
@@ -656,6 +744,15 @@ pub struct ToolDecl {
     /// The model's own tags in a text: never mentions.
     #[serde(default, deserialize_with = "or_default")]
     pub reserved: Vec<String>,
+    /// Optional explicit Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `chat`, `llm`, `timeline`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub category: Option<String>,
+    /// Omit this tool from the Canvas palette and node switcher.
+    #[serde(default, deserialize_with = "or_default")]
+    pub hidden_in_palette: bool,
+    /// Relative deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+    #[serde(default, deserialize_with = "or_default")]
+    pub router_priority: i32,
 }
 
 /// One function a tool calls, each its own unit of placement.
@@ -909,6 +1006,8 @@ pub enum Type {
     Seed,
     Tree,
     Model,
+    /// Dynamic JSON value (`"any"` or `"json"`).
+    Json,
     Unknown,
 }
 
@@ -1059,6 +1158,52 @@ impl Callable {
         self.request.fields.iter().find(|f| f.name == name)
     }
 
+    /// Whether this callable declares a request field named `name`.
+    pub fn has_field(&self, name: &str) -> bool {
+        self.field(name).is_some()
+    }
+
+    /// Effective declarative role of this callable (`Generate` by default; `Utility` for conversion
+    /// callables that omit an explicit role).
+    pub fn effective_role(&self) -> ToolRole {
+        self.role.unwrap_or_else(|| {
+            if self.is_conversion() || !self.weights_outputs.is_empty() {
+                ToolRole::Utility
+            } else {
+                ToolRole::Generate
+            }
+        })
+    }
+
+    /// Whether this callable is eligible for automatic prompt enhancement, driven solely by
+    /// declarative manifest capability flags (`no_enhance`, `role`, `internal`, and prompt field).
+    pub fn allows_prompt_enhancement(&self) -> bool {
+        if self.no_enhance || self.internal {
+            return false;
+        }
+        if !matches!(self.effective_role(), ToolRole::Generate | ToolRole::Edit) {
+            return false;
+        }
+        self.request.fields.iter().any(|f| {
+            f.name != "negative_prompt"
+                && (matches!(f.ty.plain(), Type::Prompt(_)) || f.name == "prompt")
+        })
+    }
+
+    /// Whether this callable supports instruction-based `<edit:name>` / `role: "edit"` editing,
+    /// driven solely by declarative manifest flags (`Callable.supports_edit`, `PromptSpec.supports_edit`).
+    pub fn supports_instruction_edit(&self) -> bool {
+        if let Some(explicit) = self.supports_edit {
+            return explicit;
+        }
+        for field in &self.request.fields {
+            if let Type::Prompt(spec) = field.ty.plain() {
+                return spec.supports_edit;
+            }
+        }
+        true
+    }
+
     /// Whether `field` is the declared Assets collection.
     pub fn is_assets(&self, field: &str) -> bool {
         self.assets.as_ref().is_some_and(|a| a.parameter == field)
@@ -1106,8 +1251,200 @@ impl<'de> Deserialize<'de> for Type {
     }
 }
 
+/// Canonical primitive wire type names recognized by [`Type::read`].
+pub const VALID_PRIMITIVE_TYPES: &[&str] = &["str", "int", "float", "bool", "null", "any", "json"];
+
+/// Whether `name` is a canonical primitive or dynamic JSON wire type name
+/// (`"str"`, `"int"`, `"float"`, `"bool"`, `"null"`, `"any"`, `"json"`).
+pub fn is_valid_primitive_type(name: &str) -> bool {
+    VALID_PRIMITIVE_TYPES.contains(&name)
+}
+
+/// Compute the canonical 16-hex wire-schema compatibility hash for a normalized `cozy.package/1`
+/// function declaration (`cl-1497`).
+///
+/// Deterministic across equivalent spellings (`fields` vs `request.fields`, `slot` vs `path`,
+/// omitted vs explicit `"wire": "required"`, JSON object key ordering) and invariant to
+/// documentation/UI metadata (`description`, `summary`, `tool`, `calls`, `estimate`, `prompting`,
+/// `schema_hash`). Mutates whenever the canonical package ID, function name, any request/result
+/// field name/type/wire/default/constraints/aliases, `accelerator`, `assets`, or declared model
+/// slots change.
+pub fn function_schema_hash(package: &str, entry: &Value) -> Option<String> {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        h ^= 0xff;
+        h.wrapping_mul(PRIME)
+    }
+
+    fn mix_json(mut h: u64, v: &Value) -> u64 {
+        match v {
+            Value::Null => mix_bytes(h, b"N"),
+            Value::Bool(b) => mix_bytes(h, if *b { b"T" } else { b"F" }),
+            Value::Number(n) => {
+                h = mix_bytes(h, b"#");
+                mix_bytes(h, n.to_string().as_bytes())
+            }
+            Value::String(s) => {
+                h = mix_bytes(h, b"S");
+                mix_bytes(h, s.as_bytes())
+            }
+            Value::Array(items) => {
+                h = mix_bytes(h, b"[");
+                h = mix_bytes(h, &(items.len() as u64).to_le_bytes());
+                for item in items {
+                    h = mix_json(h, item);
+                }
+                mix_bytes(h, b"]")
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                h = mix_bytes(h, b"{");
+                h = mix_bytes(h, &(keys.len() as u64).to_le_bytes());
+                for k in keys {
+                    h = mix_bytes(h, k.as_bytes());
+                    h = mix_json(h, &map[k]);
+                }
+                mix_bytes(h, b"}")
+            }
+        }
+    }
+
+    let normalized = normalized_function(entry).ok()?;
+    let fn_name = name(normalized.as_ref())?.trim();
+    if fn_name.is_empty() {
+        return None;
+    }
+    let norm_pkg = crate::registry::normalize_package(package);
+    let canonical_pkg = crate::builtins::find(&norm_pkg)
+        .map(|b| b.package.to_owned())
+        .unwrap_or(norm_pkg);
+
+    let mut h = OFFSET;
+    h = mix_bytes(h, b"cozy.package.function.schema/1");
+    h = mix_bytes(h, canonical_pkg.as_bytes());
+    h = mix_bytes(h, fn_name.as_bytes());
+    let accelerator = normalized["accelerator"].as_bool().unwrap_or(true);
+    h = mix_bytes(h, &[u8::from(accelerator)]);
+
+    // Request fields (normalized into `request.fields`).
+    let req_fields = normalized["request"]["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    h = mix_bytes(h, b"REQ");
+    h = mix_bytes(h, &(req_fields.len() as u64).to_le_bytes());
+    for field in req_fields {
+        let fname = field.get("name").and_then(Value::as_str).unwrap_or_default();
+        let wire = field
+            .get("wire")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("required");
+        h = mix_bytes(h, fname.as_bytes());
+        h = mix_json(h, &field["type"]);
+        h = mix_bytes(h, wire.as_bytes());
+        match field.get("default") {
+            Some(def) => {
+                h = mix_bytes(h, b"DEF");
+                h = mix_json(h, def);
+            }
+            None => {
+                h = mix_bytes(h, b"NODEF");
+            }
+        }
+        if let Some(c) = field.get("constraints").filter(|v| {
+            v.as_object().is_some_and(|m| !m.is_empty())
+        }) {
+            h = mix_bytes(h, b"C");
+            h = mix_json(h, c);
+        }
+        if let Some(ab) = field.get("asset_bound").filter(|v| {
+            v.as_object().is_some_and(|m| !m.is_empty())
+        }) {
+            h = mix_bytes(h, b"AB");
+            h = mix_json(h, ab);
+        }
+        if let Some(aliases) = field
+            .get("extra")
+            .and_then(|e| e.get("aliases"))
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            h = mix_bytes(h, b"AL");
+            h = mix_json(h, aliases);
+        }
+    }
+
+    // Result schema (`result.input` and `result.fields`).
+    h = mix_bytes(h, b"RES");
+    if let Some(res_obj) = normalized.get("result").and_then(Value::as_object) {
+        if let Some(inp) = res_obj.get("input").and_then(Value::as_str) {
+            h = mix_bytes(h, b"IN");
+            h = mix_bytes(h, inp.as_bytes());
+        }
+        let res_fields = res_obj
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        h = mix_bytes(h, &(res_fields.len() as u64).to_le_bytes());
+        for field in res_fields {
+            let fname = field.get("name").and_then(Value::as_str).unwrap_or_default();
+            h = mix_bytes(h, fname.as_bytes());
+            h = mix_json(h, &field["type"]);
+        }
+    }
+
+    // Declared assets slot.
+    if let Some(assets) = normalized.get("assets").filter(|v| !v.is_null()) {
+        h = mix_bytes(h, b"ASSETS");
+        h = mix_json(h, assets);
+    }
+
+    // Declared model slots (normalized `slot`/`path`, `class`, `weights`, `required`, `on_demand`, `components`).
+    let slot_list = models(normalized.as_ref());
+    h = mix_bytes(h, b"MODELS");
+    h = mix_bytes(h, &(slot_list.len() as u64).to_le_bytes());
+    for slot in slot_list {
+        let param = slot_param(slot).unwrap_or_default();
+        let class = slot.get("class").and_then(Value::as_str).unwrap_or_default();
+        let weights = slot.get("weights").and_then(Value::as_bool).unwrap_or(false);
+        let on_demand = slot.get("on_demand").and_then(Value::as_bool).unwrap_or(false);
+        let required = slot.get("required").and_then(Value::as_bool).unwrap_or(!on_demand);
+        h = mix_bytes(h, param.as_bytes());
+        h = mix_bytes(h, class.as_bytes());
+        h = mix_bytes(h, &[u8::from(weights), u8::from(required), u8::from(on_demand)]);
+        if let Some(comps) = slot.get("components").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+            h = mix_json(h, comps);
+        }
+    }
+
+    let final_hash = if h == 0 { 1 } else { h };
+    Some(format!("{final_hash:016x}"))
+}
+
+/// Resolve the effective 16-hex `schema_hash` for a function entry: uses an explicitly stamped
+/// valid 16-hex `schema_hash` (e.g. from Rust `#[entrypoint]` `--describe`), otherwise computes
+/// the canonical [`function_schema_hash`] from the normalized `cozy.package/1` function schema.
+pub fn resolved_schema_hash(package: &str, entry: &Value) -> Option<String> {
+    if let Some(explicit) = entry
+        .get("schema_hash")
+        .and_then(Value::as_str)
+        .and_then(crate::registry::normalize_schema_hash)
+    {
+        return Some(explicit);
+    }
+    function_schema_hash(package, entry)
+}
+
 impl Type {
-    fn read(value: &Value) -> Self {
+    pub(crate) fn read(value: &Value) -> Self {
         match value {
             Value::String(name) => match name.as_str() {
                 "str" => Type::Str,
@@ -1115,6 +1452,7 @@ impl Type {
                 "float" => Type::Float,
                 "bool" => Type::Bool,
                 "null" => Type::Null,
+                "any" | "json" => Type::Json,
                 _ => Type::Unknown,
             },
             Value::Object(object) => Type::read_object(object),
@@ -1227,6 +1565,67 @@ mod tests {
         assert_eq!(invocable(&retired_nested), &retired_nested);
         assert_eq!(callable(&retired_nested), None);
         assert!(!memoized(&retired_nested));
+    }
+
+    #[test]
+    fn function_schema_hash_is_canonical_across_equivalent_spellings_and_mutates_on_wire_change() {
+        let nested = json!({
+            "name": "transform",
+            "description": "Original docs",
+            "tool": { "label": "Transform" },
+            "accelerator": false,
+            "request": {
+                "fields": [
+                    { "name": "prompt", "type": "str", "wire": "required" },
+                    { "name": "strength", "type": "float", "wire": "optional", "default": 0.75 }
+                ]
+            },
+            "result": {
+                "fields": [
+                    { "name": "image", "type": { "asset": "image" } }
+                ]
+            }
+        });
+        let flat_omitted_required = json!({
+            "name": "transform",
+            "description": "Different docs that do not change wire schema",
+            "accelerator": false,
+            "fields": [
+                { "name": "prompt", "type": "str" },
+                { "default": 0.75, "wire": "optional", "type": "float", "name": "strength" }
+            ],
+            "result": {
+                "fields": [
+                    { "type": { "asset": "image" }, "name": "image" }
+                ]
+            }
+        });
+        let h1 = function_schema_hash("acme/filter", &nested).expect("canonical hash");
+        let h2 = function_schema_hash("acme/filter", &flat_omitted_required).expect("canonical hash");
+        assert_eq!(h1.len(), 16);
+        assert_eq!(h1, h2, "equivalent normalized spellings must produce identical schema_hash");
+
+        // Changing field type mutates the hash.
+        let mut mutated = nested.clone();
+        mutated["request"]["fields"][1]["type"] = json!("int");
+        let h3 = function_schema_hash("acme/filter", &mutated).expect("mutated hash");
+        assert_ne!(h1, h3, "changing field type must mutate schema_hash");
+
+        // Changing wire optionality mutates the hash.
+        let mut wire_changed = nested.clone();
+        wire_changed["request"]["fields"][0]["wire"] = json!("optional");
+        assert_ne!(
+            h1,
+            function_schema_hash("acme/filter", &wire_changed).unwrap(),
+            "changing wire optionality must mutate schema_hash"
+        );
+
+        // Changing package identity mutates the hash.
+        assert_ne!(
+            h1,
+            function_schema_hash("other/filter", &nested).unwrap(),
+            "changing package id must mutate schema_hash"
+        );
     }
 }
 

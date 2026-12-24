@@ -143,8 +143,8 @@ crates/cozy-journeys/src/harness.rs | http_client | timeout | 15s | a | per-requ
 crates/cozy-runtime/src/model_need.rs | InFlight::wait | wait_timeout | 15ms | n | condvar wake slice to observe cancellation while awaiting model fetch
 crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting engine object RPC
 crates/cozy-runtime/src/quantize.rs | execute | recv_timeout | 250ms | n | sampling cadence slice forwarding quantization progress frames
+crates/cozy-runtime/src/server.rs | with_worker_state::await_pending_child | wait_timeout | wait_dur | b | condvar wake slice observing cancellation or optional caller deadline while awaiting PendingChild
 crates/cozy-runtime/src/server.rs | with_worker_state::on_invoke_wasm | instant_deadline | d | b | caller-supplied Invoke.deadline_s bound on wasm execution
-crates/cozy-runtime/src/server.rs | with_worker_state::recv_answer_for_seq | recv_timeout | timeout | b | caller/IPC-supplied answer wait slice
 crates/cozy-runtime/src/stage_memo.rs | StageMemoIpcTransport::send_request | recv_timeout | IPC_POLL_INTERVAL | n | channel wake slice to observe cancellation while awaiting stage memo IPC answer
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn | wait_timeout | wait_dur | b | sleep until optional caller-supplied wasm execution deadline or cancel poll slice
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn#2 | wait_timeout | poll_interval | n | condvar wake slice polling external cancel flag during unbounded wasm run
@@ -167,6 +167,7 @@ crates/engine/src/hub.rs | Capability::current | tokio::timeout_at | until | a |
 crates/engine/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
+crates/engine/src/in_process.rs | InProcessHost::shutdown | wait_timeout | STORE_RELEASE_DRAIN | e | post-stop drain grace for lingering in-process store handles without self-deadlocking on owner.lock
 crates/engine/src/journal.rs | Journal::accept_runs | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
 crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
 crates/engine/src/journal.rs | Journal::writable | busy_timeout | ZERO | a | disable SQLite busy_timeout while asking whether a run's record takes a write
@@ -248,4 +249,5 @@ crates/tensorfs/src/fetch/grant.rs | unrouted | elapsed_cmp | UNROUTED | n | sho
 crates/tensorfs/src/fetch/net.rs | Answer::frame | tokio::timeout | STALL | a | per-frame body read silence bound (range retries from held bytes)
 crates/tensorfs/src/fetch/net.rs | http | connect_timeout | CONNECT | a | per-call TCP/TLS connect silence bound
 crates/tensorfs/src/session/load.rs | LoadTicket::wait_until | tokio::sleep_until | dyn | n | ticket backoff wake sleep
+crates/tensorfs/src/store/writer.rs | OwnerRelease::wait_timeout | wait_timeout_while | timeout | b | caller-supplied bounded drain wait for in-process owner.lock release
 crates/varena/src/ledger/table.rs | Table::serve | instant_deadline | CADENCE | n | VRAM ledger table periodic publish cadence

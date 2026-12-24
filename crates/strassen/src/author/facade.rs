@@ -38,9 +38,9 @@ use crate::author::llm::{
     execute_encode_text, render_chat_template, start_generate,
 };
 use crate::author::media::{
-    Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, RationalFps,
-    SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoReader, VideoSpec,
-    VideoWriter, host_tensor_to_image,
+    Artifact, ArtifactStore, Audio, AudioSpec, EncodedVideoOutput, HostImage, HostMedia,
+    ImageEncode, PixelSpec, SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video,
+    VideoReader, VideoSpec, VideoWriter, host_tensor_to_image,
 };
 use crate::author::multi_stream::{MultiStreamSampler, apply_stream_euler_update_op};
 use crate::author::needs::{AdapterSet, SlotConfig, TokenizeOpts};
@@ -1247,6 +1247,56 @@ pub enum SampleOutcome<'r, T> {
 }
 
 /// Host runtime seam backing [`Request<'r>`] (NEVER exported in `strassen::prelude`).
+/// Declarative workload query passed to [`Request::attention_policy`] so the host resolves the
+/// exact validated [`crate::adapter::AttentionPolicy`] from its hardware `SmArch`, active
+/// [`crate::adapter::InferenceProfile`], and optional explicit [`crate::adapter::AttentionBackend`]
+/// override without exposing raw hardware/policy getters on [`Request`].
+#[derive(Debug, Clone, Copy)]
+pub enum AttentionPolicyRequest {
+    /// Standard workload + quantization lane lookup (`ModelWorkload::ImageDit`, `VaeOrDecoder`, etc.).
+    Workload {
+        workload: crate::adapter::ModelWorkload,
+        quant_lane: crate::QuantLane,
+        override_backend: Option<crate::adapter::AttentionBackend>,
+    },
+    /// Block-sparse workload lookup parameterized by a model's profile-dependent
+    /// [`crate::adapter::SparseAttentionSchedule`].
+    Sparse {
+        schedule:
+            fn(crate::adapter::InferenceProfile) -> crate::adapter::SparseAttentionSchedule,
+        override_backend: Option<crate::adapter::AttentionBackend>,
+    },
+}
+
+/// High-level execution memory phase hint passed to [`Request::memory_phase`] so the host manages
+/// ephemeral scratch buffers, decode headroom relief, and row-striping policy without exposing
+/// raw allocator/VRAM controls to models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPhase {
+    /// Inspect current budget/free VRAM snapshot without releasing buffers.
+    Inspect,
+    /// Entering a DiT denoise phase with `(rows, ffn_dim)` to query planner FFN row striping.
+    PreDenoise { rows: usize, ffn_dim: usize },
+    /// Release finished ephemeral activation arenas while preserving warm pinned weights.
+    ReleaseEphemera,
+    /// Preparing for (or retrying after typed OOM in) tiled VAE decode with desired headroom.
+    PreDecode {
+        min_free_bytes: u64,
+        aggressive: bool,
+    },
+}
+
+/// Host memory snapshot returned by [`Request::memory_phase`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemorySnapshot {
+    /// Configured effective VRAM budget in bytes (`0` when unbounded/CPU).
+    pub vram_budget_bytes: u64,
+    /// Live free GPU VRAM bytes bounded by active cap after applying the requested phase (`0` on CPU).
+    pub free_vram_bytes: u64,
+    /// Planner-recommended FFN row stripes (`>= 1`; computed for [`MemoryPhase::PreDenoise`], else `1`).
+    pub ffn_row_stripes: usize,
+}
+
 pub trait RequestHost {
     fn request_id(&self) -> u64;
     fn is_cancelled(&self) -> bool;
@@ -1693,20 +1743,15 @@ pub trait RequestHost {
 
     fn set_output_meta(&mut self, _key: &str, _value: serde_json::Value) {}
 
-    fn set_video_meta(&mut self, _key: &str, _value: serde_json::Value) {}
-
-    fn set_model_override(&mut self, _model: &str) {}
-
     fn push_warning(&mut self, _warning: serde_json::Value) {}
 
-    fn emit_sidecar(&mut self, _sidecar: SidecarArtifactSpec) {}
-
-    fn on_stage_phase(&mut self, stage: &str, _phase: &str) {
-        self.on_stage(stage);
-    }
-
-    fn on_progress_sigma(&mut self, step: usize, total: usize, _sigma: Option<f64>) {
-        self.on_progress(step, total, "");
+    fn record_encoded_video_meta(
+        &mut self,
+        _video_meta: BTreeMap<String, serde_json::Value>,
+        _output_meta: BTreeMap<String, serde_json::Value>,
+        _model_override: Option<String>,
+        _sidecars: Vec<SidecarArtifactSpec>,
+    ) {
     }
 
     fn emit_tap_f32(&mut self, name: &str, _step: Option<usize>, shape: Vec<usize>, values: &[f32]) {
@@ -1715,47 +1760,53 @@ pub trait RequestHost {
         }
     }
 
-    fn sm_arch(&self) -> crate::SmArch {
-        crate::SmArch::Sm120
+    fn resolve_attention_policy(
+        &self,
+        query: AttentionPolicyRequest,
+    ) -> AuthorResult<crate::adapter::AttentionPolicy> {
+        let arch = crate::SmArch::Sm120;
+        let profile = crate::adapter::InferenceProfile::Quality;
+        let (base, explicit) = match query {
+            AttentionPolicyRequest::Workload {
+                workload,
+                quant_lane,
+                override_backend,
+            } => (
+                crate::adapter::AttentionPolicy::from_table_for_lane(
+                    workload, profile, arch, quant_lane,
+                ),
+                override_backend,
+            ),
+            AttentionPolicyRequest::Sparse {
+                schedule,
+                override_backend,
+            } => (
+                crate::adapter::AttentionPolicy::from_sparse_schedule(
+                    schedule(profile),
+                    profile,
+                    arch,
+                ),
+                override_backend,
+            ),
+        };
+        match explicit {
+            Some(b) => base
+                .with_validated_backend(b, arch)
+                .map_err(AuthorError::Strassen),
+            None => Ok(base),
+        }
     }
 
-    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
-        crate::adapter::InferenceProfile::Quality
+    fn memory_phase(&mut self, _phase: MemoryPhase) -> MemorySnapshot {
+        MemorySnapshot {
+            vram_budget_bytes: 0,
+            free_vram_bytes: 0,
+            ffn_row_stripes: 1,
+        }
     }
-
-    fn attention_backend(&self) -> Option<crate::adapter::AttentionBackend> {
-        None
-    }
-
-    fn vram_budget_bytes(&self) -> u64 {
-        0
-    }
-
-    fn free_vram_bytes(&self) -> u64 {
-        0
-    }
-
-    fn recommend_ffn_row_stripes(&self, _rows: usize, _ffn_dim: usize) -> usize {
-        1
-    }
-
-    fn release_ephemera(&mut self) {}
-
-    fn relieve_vram_for_decode(&mut self, _min_free_bytes: u64, _force_aggressive: bool) {}
 
     fn work_dir(&self) -> Option<PathBuf> {
         None
-    }
-
-    fn read_weight_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
-        Err(AuthorError::MissingWeight {
-            slot: slot.to_owned(),
-            key: key.to_owned(),
-        })
-    }
-
-    fn has_weight(&self, slot: &str, key: &str) -> bool {
-        self.weight_resolver().contains(slot, key)
     }
 
     fn host_resource_any(&self, _key: &str) -> Option<Arc<dyn Any + Send + Sync>> {
@@ -1950,6 +2001,40 @@ impl<'r> Reusable<'_, 'r> {
     }
 }
 
+/// Request-scoped distributed sequence-parallel handle returned by [`Request::distributed`].
+#[must_use]
+pub struct Distributed<'a, 'r>(&'a mut Request<'r>);
+
+impl<'r> Distributed<'_, 'r> {
+    /// Active Ulysses distributed rank configuration (`world_size == 1` on single GPU).
+    #[inline]
+    pub fn rank(&self) -> UlyssesRankConfig {
+        self.0.host.borrow().ulysses_rank()
+    }
+
+    /// Broadcast an opaque host byte packet from rank 0 to all Ulysses ranks.
+    pub fn broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+        self.0.check_cancelled()?;
+        self.0
+            .host
+            .borrow_mut()
+            .ulysses_broadcast_bytes(rank0_payload)
+    }
+
+    /// Gather ragged host byte slices from all Ulysses ranks onto rank 0.
+    pub fn gather_bytes_ragged(
+        &mut self,
+        local_payload: &[u8],
+        rank_byte_counts: &[usize],
+    ) -> AuthorResult<Option<Vec<u8>>> {
+        self.0.check_cancelled()?;
+        self.0
+            .host
+            .borrow_mut()
+            .ulysses_gather_bytes_ragged(local_payload, rank_byte_counts)
+    }
+}
+
 impl<'r> Request<'r> {
     /// Enable engine-owned cross-request result lookup & publication for ONE operation before
     /// submitting it (`cr-442`).
@@ -2130,169 +2215,86 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);
     }
 
-    /// Attach structured JSON metadata to the primary emitted video artifact.
-    pub fn set_video_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
-        self.host.borrow_mut().set_video_meta(key.as_ref(), value);
-    }
-
-    /// Override the recorded active variant/model identifier on the output receipt.
-    pub fn set_model_override(&mut self, model: impl AsRef<str>) {
-        self.host.borrow_mut().set_model_override(model.as_ref());
-    }
-
     /// Record a non-fatal structured warning on the output receipt.
     pub fn warn(&mut self, warning: serde_json::Value) {
         self.host.borrow_mut().push_warning(warning);
     }
 
-    /// Emit a named binary sidecar artifact (e.g. `AVContext` v3 `.safetensors`) alongside the
-    /// primary `#[entrypoint]` output artifact.
-    pub fn emit_sidecar(&mut self, sidecar: SidecarArtifactSpec) {
-        self.host.borrow_mut().emit_sidecar(sidecar);
+    /// Emit a complete pre-encoded container video (bytes, video/output receipt metadata, optional
+    /// model override, and companion sidecars) in one atomic host call.
+    pub fn emit_encoded_video(&mut self, output: EncodedVideoOutput) -> AuthorResult<Video> {
+        self.check_cancelled()?;
+        let video = {
+            let store_arc = self.host.borrow().artifact_store()?;
+            let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store.register_encoded_video(
+                output.bytes,
+                output.media_type,
+                output.width,
+                output.height,
+                output.fps,
+                output.frame_count,
+                output.has_audio,
+            )?
+        };
+        self.host.borrow_mut().record_encoded_video_meta(
+            output.video_meta,
+            output.output_meta,
+            output.model_override,
+            output.sidecars,
+        );
+        Ok(video)
     }
 
-    /// Register pre-encoded container video bytes (e.g. BT.709 H.264+AAC MP4) in the host
-    /// artifact store and return its immutable [`Video`] handle.
-    #[allow(clippy::too_many_arguments)]
-    pub fn video_from_encoded(
-        &mut self,
-        bytes: Vec<u8>,
-        media_type: impl Into<String>,
-        width: u32,
-        height: u32,
-        fps: RationalFps,
-        frame_count: u32,
-        has_audio: bool,
-    ) -> AuthorResult<Video> {
+    /// Stage an in-memory multimodal host reference (`HostImage`, RGB8 video frames, or audio
+    /// placeholder) into the host artifact store for [`Self::encode_text`].
+    pub fn stage_media(&mut self, media: HostMedia) -> AuthorResult<crate::author::Media> {
         self.check_cancelled()?;
         let store_arc = self.host.borrow().artifact_store()?;
         let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-        store.register_encoded_video(bytes, media_type, width, height, fps, frame_count, has_audio)
+        match media {
+            HostMedia::Image(img) => store.register_raw_image(img).map(crate::author::Media::Image),
+            HostMedia::VideoRgb8 {
+                width,
+                height,
+                source_fps,
+                sample_fps,
+                frames,
+                frame_times,
+                has_audio,
+            } => {
+                let video = store.register_video_rgb8_frames(
+                    width, height, source_fps, frames, has_audio,
+                )?;
+                Ok(crate::author::Media::Video {
+                    video,
+                    fps: sample_fps,
+                    frame_times,
+                })
+            }
+            HostMedia::AudioPlaceholder {
+                sample_rate,
+                channels,
+            } => store
+                .register_audio_placeholder(sample_rate, channels)
+                .map(crate::author::Media::Audio),
+        }
     }
 
-    /// Zero-byte [`Video`] sentinel returned by Ulysses follower ranks (`rank > 0`).
-    #[inline]
-    pub fn follower_video(&self) -> Video {
-        Video::follower_noop()
+    /// Resolve the host-validated [`crate::adapter::AttentionPolicy`] for `query` using the host's
+    /// active GPU `SmArch`, request [`crate::adapter::InferenceProfile`], and optional explicit
+    /// backend pin.
+    pub fn attention_policy(
+        &self,
+        query: AttentionPolicyRequest,
+    ) -> AuthorResult<crate::adapter::AttentionPolicy> {
+        self.host.borrow().resolve_attention_policy(query)
     }
 
-    /// Register decoded RGBA8 image bytes in the host artifact store for multimodal `Media::Image`.
-    pub fn register_image_rgba8(
-        &mut self,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    ) -> AuthorResult<Image> {
-        self.check_cancelled()?;
-        let store_arc = self.host.borrow().artifact_store()?;
-        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-        store.register_image_rgba8(width, height, rgba)
-    }
-
-    /// Register decoded RGB8 image bytes in the host artifact store for multimodal `Media::Image`.
-    pub fn register_image_rgb8(
-        &mut self,
-        width: u32,
-        height: u32,
-        rgb: Vec<u8>,
-    ) -> AuthorResult<Image> {
-        self.check_cancelled()?;
-        let store_arc = self.host.borrow().artifact_store()?;
-        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-        store.register_image_rgb8(width, height, rgb)
-    }
-
-    /// Register decoded RGB8 video frames in the host artifact store for multimodal `Media::Video`.
-    pub fn register_video_frames_rgb8(
-        &mut self,
-        width: u32,
-        height: u32,
-        fps: RationalFps,
-        frames: Vec<Vec<u8>>,
-        has_audio: bool,
-    ) -> AuthorResult<Video> {
-        self.check_cancelled()?;
-        let store_arc = self.host.borrow().artifact_store()?;
-        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-        store.register_video_rgb8_frames(width, height, fps, frames, has_audio)
-    }
-
-    /// Register a lightweight audio reference marker handle for multimodal `Media::Audio`.
-    pub fn register_audio_placeholder(
-        &mut self,
-        sample_rate: u32,
-        channels: u16,
-    ) -> AuthorResult<Audio> {
-        self.check_cancelled()?;
-        let store_arc = self.host.borrow().artifact_store()?;
-        let mut store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-        store.register_audio_placeholder(sample_rate, channels)
-    }
-
-    /// Active GPU SM architecture for model attention/kernel policy selection.
-    #[inline]
-    pub fn sm_arch(&self) -> crate::SmArch {
-        self.host.borrow().sm_arch()
-    }
-
-    /// Active validated request inference profile (`Fast` / `Quality` / `Exact`).
-    #[inline]
-    pub fn inference_profile(&self) -> crate::adapter::InferenceProfile {
-        self.host.borrow().inference_profile()
-    }
-
-    /// Active validated attention backend override, if specified on the request.
-    #[inline]
-    pub fn attention_backend(&self) -> Option<crate::adapter::AttentionBackend> {
-        self.host.borrow().attention_backend()
-    }
-
-    /// Configured effective VRAM budget in bytes (`0` when unbounded/CPU).
-    #[inline]
-    pub fn vram_budget_bytes(&self) -> u64 {
-        self.host.borrow().vram_budget_bytes()
-    }
-
-    /// Live free GPU VRAM bytes bounded by active cap (`0` on CPU).
-    #[inline]
-    pub fn free_vram_bytes(&self) -> u64 {
-        self.host.borrow().free_vram_bytes()
-    }
-
-    /// Consult the planner's [`crate::exec::recommend_ffn_row_stripes`] using the active request's
-    /// real `HardwareBudget` (zero hard-coded VRAM thresholds in model code).
-    #[inline]
-    pub fn recommend_ffn_row_stripes(&self, rows: usize, ffn_dim: usize) -> usize {
-        self.host.borrow().recommend_ffn_row_stripes(rows, ffn_dim)
-    }
-
-    /// Release ephemeral activation arena / workspace buffers while keeping warm pinned weights.
-    pub fn release_ephemera(&mut self) {
-        self.host.borrow_mut().release_ephemera();
-    }
-
-    /// Relieve GPU VRAM ahead of tiled VAE decode or on a typed OOM decode retry.
-    pub fn relieve_vram_for_decode(&mut self, min_free_bytes: u64, force_aggressive: bool) {
-        self.host
-            .borrow_mut()
-            .relieve_vram_for_decode(min_free_bytes, force_aggressive);
-    }
-
-    /// Request-scoped scratch directory for streaming media muxing / temp files.
-    #[inline]
-    pub fn work_dir(&self) -> Option<PathBuf> {
-        self.host.borrow().work_dir()
-    }
-
-    /// Read a small dense float weight vector from `(slot, key)` on the bound store.
-    pub fn read_weight_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
-        self.host.borrow().read_weight_f32(slot, key)
-    }
-
-    /// Returns `true` if `(slot, key)` exists on the bound weight store.
-    #[inline]
-    pub fn has_weight(&self, slot: &str, key: &str) -> bool {
-        self.host.borrow().has_weight(slot, key)
+    /// Transition or inspect the host's execution memory phase (ephemeral buffer release,
+    /// pre-decode VRAM relief / OOM recovery, and FFN row-striping advice).
+    pub fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
+        self.host.borrow_mut().memory_phase(phase)
     }
 
     /// Look up a typed host-owned immutable session/request resource by key.
@@ -2309,40 +2311,10 @@ impl<'r> Request<'r> {
         self.host_resource::<T>(PREPARED_STATE_RESOURCE_KEY)
     }
 
-    /// Active Ulysses distributed rank configuration (`world_size == 1` on single GPU).
+    /// Access distributed sequence-parallel collectives & rank metadata for this request.
     #[inline]
-    pub fn ulysses_rank(&self) -> UlyssesRankConfig {
-        self.host.borrow().ulysses_rank()
-    }
-
-    /// Broadcast an opaque host byte packet from rank 0 to all Ulysses ranks.
-    pub fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
-        self.check_cancelled()?;
-        self.host.borrow_mut().ulysses_broadcast_bytes(rank0_payload)
-    }
-
-    /// Gather ragged host byte slices from all Ulysses ranks onto rank 0.
-    pub fn ulysses_gather_bytes_ragged(
-        &mut self,
-        local_payload: &[u8],
-        rank_byte_counts: &[usize],
-    ) -> AuthorResult<Option<Vec<u8>>> {
-        self.check_cancelled()?;
-        self.host
-            .borrow_mut()
-            .ulysses_gather_bytes_ragged(local_payload, rank_byte_counts)
-    }
-
-    /// Emit a stage update annotated with a runtime phase hint (e.g. `"decoding"`, `"peak_decode"`).
-    pub fn stage_phase(&mut self, stage: &str, phase: &str) {
-        self.host.borrow_mut().on_stage_phase(stage, phase);
-    }
-
-    /// Report step progress with optional diffusion sigma telemetry.
-    pub fn progress_with_sigma(&mut self, step: usize, total: usize, sigma: Option<f64>) {
-        self.host
-            .borrow_mut()
-            .on_progress_sigma(step, total, sigma);
+    pub fn distributed(&mut self) -> Distributed<'_, 'r> {
+        Distributed(self)
     }
 
     /// Returns `true` when host activation tapping is enabled for this request.
@@ -2445,7 +2417,7 @@ impl<'r> Request<'r> {
         if completed_step.saturating_add(1) >= total_steps {
             return Ok(YieldCheck::Continue);
         }
-        let rank_cfg = self.ulysses_rank();
+        let rank_cfg = self.distributed().rank();
         if rank_cfg.world_size <= 1 {
             return if self.host.borrow().is_clean_yield_requested() {
                 Ok(YieldCheck::YieldNow)
@@ -2455,7 +2427,7 @@ impl<'r> Request<'r> {
         }
         let flag = [u8::from(self.host.borrow().is_clean_yield_requested())];
         let payload = (rank_cfg.rank == 0).then_some(flag.as_slice());
-        let agreed = self.ulysses_broadcast_bytes(payload)?;
+        let agreed = self.distributed().broadcast_bytes(payload)?;
         if agreed.first().copied().unwrap_or(0) != 0 {
             Ok(YieldCheck::YieldNow)
         } else {
@@ -2483,7 +2455,7 @@ impl<'r> Request<'r> {
             .host
             .borrow()
             .pause_checkpoint_path()
-            .or_else(|| self.work_dir().map(|d| d.join("step_checkpoint.bin")))
+            .or_else(|| self.host.borrow().work_dir().map(|d| d.join("step_checkpoint.bin")))
             .ok_or_else(|| AuthorError::InvalidOp {
                 op: "Request::finish_paused".into(),
                 detail: "host has no pause_checkpoint_path or work_dir configured".into(),
@@ -4408,7 +4380,7 @@ impl<'r> Request<'r> {
         let mut scalar_cache: HashMap<u32, u64> = HashMap::new();
         let mut i64_cache: HashMap<i64, u64> = HashMap::new();
         let mut tensor_table_cache: HashMap<(String, usize), u64> = HashMap::new();
-        let vram_budget = self.host.borrow().vram_budget_bytes();
+        let vram_budget = self.host.borrow_mut().memory_phase(MemoryPhase::Inspect).vram_budget_bytes;
         let preupload_tensor_tables = vram_budget == 0 || vram_budget > 10 * 1024 * 1024 * 1024;
 
         let steps: Vec<StepInfo> = sampler.steps().collect();
@@ -5084,7 +5056,7 @@ impl<'r> Request<'r> {
         let mut scalar_cache: HashMap<u32, u64> = HashMap::new();
         let mut i64_cache: HashMap<i64, u64> = HashMap::new();
         let mut tensor_table_cache: HashMap<(String, usize), u64> = HashMap::new();
-        let vram_budget = self.host.borrow().vram_budget_bytes();
+        let vram_budget = self.host.borrow_mut().memory_phase(MemoryPhase::Inspect).vram_budget_bytes;
         let preupload_tensor_tables = vram_budget == 0 || vram_budget > 10 * 1024 * 1024 * 1024;
 
         let steps: Vec<StepInfo> = base
@@ -5761,9 +5733,7 @@ fn resolve_sample_table(
 // ============================================================================
 
 type StageFn<'a> = Box<dyn FnMut(&str) + 'a>;
-type StagePhaseFn<'a> = Box<dyn FnMut(&str, &str) + 'a>;
 type ProgressFn<'a> = Box<dyn FnMut(usize, usize, &str) + 'a>;
-type ProgressSigmaFn<'a> = Box<dyn FnMut(usize, usize, Option<f64>) + 'a>;
 type PreviewSinkFn<'a> = Box<dyn FnMut(&dyn Artifact, &ArtifactStore) -> AuthorResult<()> + 'a>;
 type TextDeltaFn<'a> = Box<dyn FnMut(&TextDelta) + 'a>;
 type RelieveVramFn<'a> = Box<dyn FnMut(u64, bool) + 'a>;
@@ -5847,9 +5817,7 @@ pub struct SessionRequestHost<'a> {
     sync_compute_calls: Arc<AtomicUsize>,
     cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
-    stage_phase_cb: Option<StagePhaseFn<'a>>,
     progress_cb: Option<ProgressFn<'a>>,
-    progress_sigma_cb: Option<ProgressSigmaFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
     text_delta_tx: Option<std::sync::mpsc::Sender<TextDelta>>,
@@ -5921,9 +5889,7 @@ impl<'a> SessionRequestHost<'a> {
             sync_compute_calls: Arc::new(AtomicUsize::new(0)),
             cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
-            stage_phase_cb: None,
             progress_cb: None,
-            progress_sigma_cb: None,
             preview_sink: None,
             text_delta_cb: None,
             text_delta_tx: None,
@@ -6203,22 +6169,6 @@ impl<'a> SessionRequestHost<'a> {
         res: Arc<dyn Any + Send + Sync>,
     ) -> Self {
         self.host_resources.insert(key.into(), res);
-        self
-    }
-
-    pub fn with_stage_phase_cb<F>(mut self, f: F) -> Self
-    where
-        F: FnMut(&str, &str) + 'a,
-    {
-        self.stage_phase_cb = Some(Box::new(f));
-        self
-    }
-
-    pub fn with_progress_sigma_cb<F>(mut self, f: F) -> Self
-    where
-        F: FnMut(usize, usize, Option<f64>) + 'a,
-    {
-        self.progress_sigma_cb = Some(Box::new(f));
         self
     }
 
@@ -7928,22 +7878,6 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    fn on_stage_phase(&mut self, stage: &str, phase: &str) {
-        if let Some(cb) = self.stage_phase_cb.as_mut() {
-            cb(stage, phase);
-        } else if let Some(cb) = self.stage_cb.as_mut() {
-            cb(stage);
-        }
-    }
-
-    fn on_progress_sigma(&mut self, step: usize, total: usize, sigma: Option<f64>) {
-        if let Some(cb) = self.progress_sigma_cb.as_mut() {
-            cb(step, total, sigma);
-        } else if let Some(cb) = self.progress_cb.as_mut() {
-            cb(step, total, "");
-        }
-    }
-
     fn dense_attention(&self) -> DenseAttention {
         self.dense_attention.clone()
     }
@@ -7952,91 +7886,114 @@ impl RequestHost for SessionRequestHost<'_> {
         self.output_meta.insert(key.to_owned(), value);
     }
 
-    fn set_video_meta(&mut self, key: &str, value: serde_json::Value) {
-        self.video_meta.insert(key.to_owned(), value);
-    }
-
-    fn set_model_override(&mut self, model: &str) {
-        self.model_override = Some(model.to_owned());
-    }
-
     fn push_warning(&mut self, warning: serde_json::Value) {
         self.warnings.push(warning);
     }
 
-    fn emit_sidecar(&mut self, sidecar: SidecarArtifactSpec) {
-        self.sidecars.push(sidecar);
+    fn record_encoded_video_meta(
+        &mut self,
+        video_meta: BTreeMap<String, serde_json::Value>,
+        output_meta: BTreeMap<String, serde_json::Value>,
+        model_override: Option<String>,
+        sidecars: Vec<SidecarArtifactSpec>,
+    ) {
+        self.video_meta.extend(video_meta);
+        self.output_meta.extend(output_meta);
+        if let Some(model) = model_override {
+            self.model_override = Some(model);
+        }
+        self.sidecars.extend(sidecars);
     }
 
-    fn sm_arch(&self) -> crate::SmArch {
-        self.session.backend().engine().arch()
+    fn resolve_attention_policy(
+        &self,
+        query: AttentionPolicyRequest,
+    ) -> AuthorResult<crate::adapter::AttentionPolicy> {
+        let arch = self.session.backend().engine().arch();
+        let profile = self.inference_profile;
+        let (base, req_override) = match query {
+            AttentionPolicyRequest::Workload {
+                workload,
+                quant_lane,
+                override_backend,
+            } => (
+                crate::adapter::AttentionPolicy::from_table_for_lane(
+                    workload, profile, arch, quant_lane,
+                ),
+                override_backend,
+            ),
+            AttentionPolicyRequest::Sparse {
+                schedule,
+                override_backend,
+            } => (
+                crate::adapter::AttentionPolicy::from_sparse_schedule(
+                    schedule(profile),
+                    profile,
+                    arch,
+                ),
+                override_backend,
+            ),
+        };
+        let effective_backend = self.attention_backend.or(req_override);
+        match effective_backend {
+            Some(b) => base
+                .with_validated_backend(b, arch)
+                .map_err(AuthorError::Strassen),
+            None => Ok(base),
+        }
     }
 
-    fn inference_profile(&self) -> crate::adapter::InferenceProfile {
-        self.inference_profile
-    }
-
-    fn attention_backend(&self) -> Option<crate::adapter::AttentionBackend> {
-        self.attention_backend
-    }
-
-    fn vram_budget_bytes(&self) -> u64 {
-        self.session.backend().engine().vram_budget_bytes()
-    }
-
-    fn free_vram_bytes(&self) -> u64 {
+    fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
+        let ffn_row_stripes = match phase {
+            MemoryPhase::Inspect => 1,
+            MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
+                &self.session.request_spec().hw_budget,
+                rows,
+                ffn_dim,
+            ),
+            MemoryPhase::ReleaseEphemera => {
+                self.session.drain_ephemeral_keep_pinned();
+                let _ = self.session.backend().engine().trim_device_graph_mempool();
+                if let Some(cb) = self.release_ephemera_cb.as_mut() {
+                    cb();
+                }
+                1
+            }
+            MemoryPhase::PreDecode {
+                min_free_bytes,
+                aggressive,
+            } => {
+                if aggressive {
+                    self.session.drain_ephemeral();
+                } else {
+                    self.session.drain_ephemeral_keep_pinned();
+                }
+                let _ = self.session.backend().engine().trim_device_graph_mempool();
+                if let Some(cb) = self.relieve_vram_cb.as_mut() {
+                    cb(min_free_bytes, aggressive);
+                }
+                1
+            }
+        };
         let eng = self.session.backend().engine();
-        let cap = eng.vram_budget_bytes();
-        eng.mem_info().map_or(0, |(used, total)| {
-            let ceiling = if cap > 0 { total.min(cap) } else { total };
+        let vram_budget_bytes = eng.vram_budget_bytes();
+        let free_vram_bytes = eng.mem_info().map_or(0, |(used, total)| {
+            let ceiling = if vram_budget_bytes > 0 {
+                total.min(vram_budget_bytes)
+            } else {
+                total
+            };
             ceiling.saturating_sub(used)
-        })
-    }
-
-    fn recommend_ffn_row_stripes(&self, rows: usize, ffn_dim: usize) -> usize {
-        crate::exec::recommend_ffn_row_stripes(
-            &self.session.request_spec().hw_budget,
-            rows,
-            ffn_dim,
-        )
-    }
-
-    fn release_ephemera(&mut self) {
-        self.session.drain_ephemeral_keep_pinned();
-        let _ = self.session.backend().engine().trim_device_graph_mempool();
-        if let Some(cb) = self.release_ephemera_cb.as_mut() {
-            cb();
-        }
-    }
-
-    fn relieve_vram_for_decode(&mut self, min_free_bytes: u64, force_aggressive: bool) {
-        if force_aggressive {
-            self.session.drain_ephemeral();
-        } else {
-            self.session.drain_ephemeral_keep_pinned();
-        }
-        let _ = self.session.backend().engine().trim_device_graph_mempool();
-        if let Some(cb) = self.relieve_vram_cb.as_mut() {
-            cb(min_free_bytes, force_aggressive);
+        });
+        MemorySnapshot {
+            vram_budget_bytes,
+            free_vram_bytes,
+            ffn_row_stripes,
         }
     }
 
     fn work_dir(&self) -> Option<PathBuf> {
         self.work_dir.clone()
-    }
-
-    fn read_weight_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
-        let Some(store) = self.session.weights() else {
-            return Err(AuthorError::MissingWeight {
-                slot: slot.to_owned(),
-                key: key.to_owned(),
-            });
-        };
-        store.read_f32(slot, key)
-    }
-
-    fn has_weight(&self, slot: &str, key: &str) -> bool {
-        self.weight_resolver().contains(slot, key)
     }
 
     fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>> {

@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{
     EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind,
-    SlotSpec, StagedMedia, entrypoint_spec,
+    SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
 };
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -66,6 +66,7 @@ const fn face_slot(
         loras: Some(&[]),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
+        hidden: true,
         ..SlotSpec::EMPTY
     }
 }
@@ -93,18 +94,24 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("face_identity")
         .with_memoize(true, &[])
         .with_tool("Extract faces", "images")
+        .with_role(ToolRole::Face)
+        .with_hidden_in_palette(true)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}}},{\"name\":\"faces_detected\",\"type\":\"int\"},{\"name\":\"crops_extracted\",\"type\":\"int\"},{\"name\":\"source_ref_indices\",\"type\":{\"list\":\"int\"}}]}"),
     entrypoint_spec::<RefineFacesInput>(OutputKind::Image)
         .with_slots(REFINE_FACES_SLOTS)
         .with_module("face_identity")
         .with_memoize(true, &[])
         .with_tool("Refine faces", "image")
+        .with_role(ToolRole::Face)
+        .with_hidden_in_palette(true)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"faces_detected\",\"type\":\"int\"},{\"name\":\"faces_refined\",\"type\":\"int\"}]}"),
     entrypoint_spec::<SwapFaceInput>(OutputKind::Image)
         .with_slots(SWAP_FACE_SLOTS)
         .with_module("face_identity")
         .with_memoize(true, &[])
         .with_tool("Swap face", "image")
+        .with_role(ToolRole::Face)
+        .with_hidden_in_palette(true)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"faces_detected\",\"type\":\"int\"},{\"name\":\"faces_swapped\",\"type\":\"int\"}]}"),
 ];
 
@@ -129,4 +136,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY,
 };

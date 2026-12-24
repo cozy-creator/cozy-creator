@@ -273,7 +273,7 @@ pub struct DeltaNet<'g> {
 
 /// Host-resident n-gram Per-Layer Embedding specification for [`Toks::ple_embed`] (`Qwen4Exp`).
 ///
-/// Row lookups run via random-access host `pread` (`WeightResolver::load_weight_rows_f32`),
+/// A step's rows are read from their file together (`WeightResolver::load_weight_rows_f32`),
 /// keeping multi-GB n-gram tables (e.g. Qwen4-35B-A3B's 14.08 GB `Q5_0` table) completely out of
 /// GPU VRAM while streaming only `[seq_len, n_heads * embd_dim]` activations (`~4 KB/token`).
 #[derive(Debug, Clone, PartialEq, Eq)]

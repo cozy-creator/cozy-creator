@@ -99,11 +99,15 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(SLOTS)
         .with_module("qwen3")
         .with_memoize(true, &["seed"])
+        .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
+        .with_ephemeral_outputs(true)
         .with_result_json(TEXTS_RESULT_JSON),
     entrypoint_spec::<CaptionInput>(OutputKind::Text)
         .with_slots(SLOTS)
         .with_module("qwen3")
         .with_memoize(true, &["seed"])
+        .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
+        .with_ephemeral_outputs(true)
         .with_tool("Caption", "caption")
         .with_result_json(TEXT_RESULT_JSON),
     quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
@@ -184,4 +188,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: RECIPES,
     retired_fields: RETIRED_INSTRUCTIONS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::MULTIPLEXED_LLM,
 };

@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/relayvsr`.
 
-use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale", summary = "A video upscaled 4x by RelayVSR, then fitted to `resolution`.")]
@@ -41,6 +41,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("relayvsr")
         .with_memoize(true, &[])
         .with_tool("Upscale", "video")
+        .with_role(ToolRole::Upscale)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":34359738368,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"},\"wire\":\"optional\"}]}"),
 ];
 
@@ -65,4 +66,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

@@ -4,8 +4,8 @@ use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, InputFieldSchema, MediaKind, ModelInputs,
     ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec,
     QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec,
-    RuntimeKind, SchemaError, SlotKind, SlotSpec, StagedInputs, StagedMedia, WeightsOutputSpec,
-    entrypoint_spec,
+    RuntimeKind, SchemaError, SlotKind, SlotSpec, StagedInputs, StagedMedia, ToolRole,
+    WeightsOutputSpec, entrypoint_spec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -768,6 +768,7 @@ const fn h3_base_slot(
         lora_target: Some(lora_target),
         loras: Some(loras),
         encoded_leaves: Some("accept"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -800,6 +801,8 @@ const fn h3_turbo_lora_slot(components: &'static [&'static str]) -> SlotSpec {
         ],
         loras: Some(&[]),
         encoded_leaves: Some("accept"),
+        label: Some("Speed-up LoRA"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -910,8 +913,11 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_tool_reserved("MiniMax H3 Edit", "edit", H3_RESERVED_TAGS)
+        .with_role(ToolRole::Edit)
+        .with_supports_edit(true)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(EDIT_CALLS),
     entrypoint_spec::<Fl2vaSegmentInput>(OutputKind::Video)
@@ -919,6 +925,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(true, &[])
         .with_internal(true)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_result_json(H3_SEGMENT_RESULT_JSON),
     entrypoint_spec::<GenerateInput>(OutputKind::Video)
@@ -926,8 +933,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
+        .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)
         .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s)"), ("steps", "request.steps != null ? double(request.steps) : (request.turbo ? 8.0 : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
@@ -937,6 +946,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(true, &[])
         .with_internal(true)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_result_json(H3_SEGMENT_RESULT_JSON)
         .with_assets_json("{\"kinds\":[{\"kind\":\"audio\",\"max_count\":3,\"max_decoded_bytes\":67108864,\"media_types\":[\"audio/wav\",\"audio/ogg\",\"audio/flac\",\"audio/mpeg\",\"audio/m4a\",\"audio/aac\",\"audio/opus\",\"audio/x-aiff\",\"audio/amr\",\"audio/x-ape\"],\"prepare\":{\"excess\":\"truncate\",\"max_seconds\":15,\"profile\":\"audio-trim/1\"}},{\"kind\":\"image\",\"max_count\":9,\"max_decoded_bytes\":67108864,\"media_types\":[\"image/png\",\"image/jpeg\",\"image/gif\",\"image/bmp\",\"image/tiff\",\"image/webp\",\"image/avif\",\"image/jp2\",\"image/vnd.adobe.photoshop\",\"image/vnd.microsoft.icon\"],\"prepare\":{\"max_edge\":8192,\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},{\"kind\":\"video\",\"max_count\":3,\"max_decoded_bytes\":17179869184,\"media_types\":[\"video/mp4\",\"video/webm\",\"video/quicktime\",\"video/x-matroska\",\"video/x-msvideo\",\"video/x-m4v\",\"video/mpeg\",\"video/x-flv\",\"video/x-ms-wmv\"]}],\"parameter\":\"assets\"}"),
@@ -952,8 +962,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_tool_reserved("Retake", "retake", H3_RESERVED_TAGS)
+        .with_role(ToolRole::PostProcess)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(RETAKE_CALLS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Video)
@@ -963,6 +975,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_accelerator(false)
         .with_prompting("video")
         .with_tool_reserved("Upscale", "upscale", H3_RESERVED_TAGS)
+        .with_role(ToolRole::Upscale)
         .with_result_json(VIDEO_WARNINGS_OPT_RESULT_JSON)
         .with_calls(UPSCALE_CALLS),
 ];
@@ -1108,4 +1121,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: Some(include_str!("../../../models/minimax-h3/PROMPT_GUIDE.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

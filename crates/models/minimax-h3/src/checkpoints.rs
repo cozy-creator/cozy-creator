@@ -479,6 +479,27 @@ pub struct H3ReferenceMemoKey {
 /// Bounded host-RAM LRU cache of normalized MiniMax-H3 visual condition latents (0 bytes VRAM).
 pub type H3ReferenceMemo = HostLatentMemo<H3ReferenceMemoKey, [usize; 5]>;
 
+/// Preload block `norm1`/`norm2` weights and align tiny 1D non-BF16 norm/bias vectors inside
+/// `transformer_blocks.*` / `token_refiner.*` to `BF16` on an already-mounted DiT slot.
+pub fn align_h3_dit_on_store(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: &Checkpoint,
+    comp_name: &str,
+) -> Result<()> {
+    align_checkpoint_tensors_on_store(store, slot, ck, comp_name, |meta| {
+        let is_block_norm = meta.shape.len() == 1
+            && meta.key.starts_with("transformer_blocks.")
+            && (meta.key.ends_with(".norm1.weight") || meta.key.ends_with(".norm2.weight"));
+        let needs_bf16_align = meta.shape.len() == 1
+            && meta.dtype != tensorfs::format::Dtype::BF16
+            && (meta.key.starts_with("transformer_blocks.")
+                || meta.key.starts_with("token_refiner."));
+        (is_block_norm || needs_bf16_align).then_some(tensorfs::format::Dtype::BF16)
+    })?;
+    Ok(())
+}
+
 /// Mount a MiniMax-H3 DiT checkpoint component verbatim into [`strassen::author::CheckpointWeightStore`]:
 /// - Preserves all `Body::Encoded` quantized weights (`int8.convrot`, `fp8`, `nvfp4`) and dense
 ///   weights with ZERO bulk host-side conversion (`review-5400-author` S15).
@@ -495,17 +516,7 @@ pub fn mount_h3_dit_on_store(
     store
         .mount_checkpoint(slot, Arc::clone(&ck), comp_name)
         .map_err(|e| Error::Weights(format!("mount H3 DiT {comp_name}: {e}")))?;
-    align_checkpoint_tensors_on_store(store, slot, &ck, comp_name, |meta| {
-        let is_block_norm = meta.shape.len() == 1
-            && meta.key.starts_with("transformer_blocks.")
-            && (meta.key.ends_with(".norm1.weight") || meta.key.ends_with(".norm2.weight"));
-        let needs_bf16_align = meta.shape.len() == 1
-            && meta.dtype != tensorfs::format::Dtype::BF16
-            && (meta.key.starts_with("transformer_blocks.")
-                || meta.key.starts_with("token_refiner."));
-        (is_block_norm || needs_bf16_align).then_some(tensorfs::format::Dtype::BF16)
-    })?;
-    Ok(())
+    align_h3_dit_on_store(store, slot, &ck, comp_name)
 }
 
 /// Mount a MiniMax-H3 VAE (`vae` / `video_vae` / `vae_encoder` / `vae_decoder`) component verbatim

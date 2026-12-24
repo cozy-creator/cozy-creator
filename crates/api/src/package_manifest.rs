@@ -184,6 +184,10 @@ pub struct PromptSpec {
     /// Promote `<edit:...>` (`role == "edit"`) to slot 0 before numbering and `max` truncation.
     #[serde(default = "default_true")]
     pub promote_edit_to_front: bool,
+    /// Whether this prompt field supports instruction-based `<edit:...>` in-place editing (`true` by default;
+    /// models like base SDXL set `false` to refuse `<edit:name>` loudly).
+    #[serde(default = "default_true")]
+    pub supports_edit: bool,
     /// Default `.` -> ` ` dot-to-space normalization for `{name}` when a rule doesn't override it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize_dots: bool,
@@ -200,6 +204,7 @@ impl Default for PromptSpec {
             min: None,
             max: None,
             promote_edit_to_front: true,
+            supports_edit: true,
             normalize_dots: false,
             labels: Vec::new(),
         }
@@ -1004,12 +1009,49 @@ impl PackageManifest {
             let mut declared_names = std::collections::HashSet::new();
             if let Some(fields) = field_list {
                 for f in fields {
+                    let field_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
                     if let Some(name) = f.get("name").and_then(Value::as_str) {
                         declared_names.insert(name.to_owned());
                     }
-                    if let Some(ty) = f.get("type") {
-                        validate_prompt_types_in_json(fn_name, ty, &mut errors);
+                    if f.get("required").is_some() {
+                        errors.push(format!(
+                            "function {fn_name:?} field {field_name:?}: invalid key \"required\"; use \"wire\": \"required\" | \"optional\" | \"omissible\""
+                        ));
                     }
+                    if let Some(wire_val) = f.get("wire").filter(|v| !v.is_null()) {
+                        match wire_val.as_str() {
+                            Some("required" | "optional" | "omissible") => {}
+                            Some(other) => errors.push(format!(
+                                "function {fn_name:?} field {field_name:?}: unknown wire mode {other:?} (expected \"required\", \"optional\", or \"omissible\")"
+                            )),
+                            None => errors.push(format!(
+                                "function {fn_name:?} field {field_name:?}: \"wire\" must be a string"
+                            )),
+                        }
+                    }
+                    if let Some(ty) = f.get("type") {
+                        validate_field_type_in_json(fn_name, field_name, ty, &mut errors);
+                    }
+                }
+            }
+            if let Some(res_fields) = func
+                .get("result")
+                .and_then(|r| r.get("fields"))
+                .and_then(Value::as_array)
+            {
+                for f in res_fields {
+                    let field_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
+                    if let Some(ty) = f.get("type") {
+                        validate_field_type_in_json(fn_name, field_name, ty, &mut errors);
+                    }
+                }
+            }
+            if let Some(raw_hash) = func.get("schema_hash").filter(|v| !v.is_null()) {
+                match raw_hash.as_str().and_then(crate::registry::normalize_schema_hash) {
+                    Some(_) => {}
+                    None => errors.push(format!(
+                        "function {fn_name:?}: invalid schema_hash {raw_hash} (expected non-zero 16-hex string)"
+                    )),
                 }
             }
 
@@ -1187,37 +1229,101 @@ pub fn is_valid_function_ident(name: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn validate_prompt_types_in_json(fn_name: &str, ty: &Value, errors: &mut Vec<String>) {
-    let Some(obj) = ty.as_object() else {
-        return;
-    };
-    if let Some(prompt_val) = obj.get("prompt") {
-        if let Some(spec_obj) = prompt_val.as_object() {
-            match serde_json::from_value::<PromptSpec>(Value::Object(spec_obj.clone())) {
-                Ok(spec) => {
-                    if let Err(err) = spec.validate() {
-                        errors.push(format!("function {fn_name:?}: {err}"));
+fn validate_field_type_in_json(
+    fn_name: &str,
+    field_name: &str,
+    ty: &Value,
+    errors: &mut Vec<String>,
+) {
+    match ty {
+        Value::String(s) => {
+            if !crate::interface::is_valid_primitive_type(s) {
+                let hint = match s.as_str() {
+                    "string" => " (use \"str\")",
+                    "integer" => " (use \"int\")",
+                    "number" => " (use \"float\")",
+                    "boolean" => " (use \"bool\")",
+                    _ => " (expected one of: \"str\", \"int\", \"float\", \"bool\", \"null\", \"any\", \"json\")",
+                };
+                errors.push(format!(
+                    "function {fn_name:?} field {field_name:?}: unknown primitive type {s:?}{hint}"
+                ));
+            }
+        }
+        Value::Object(obj) => {
+            let before = errors.len();
+            if let Some(prompt_val) = obj.get("prompt") {
+                if let Some(spec_obj) = prompt_val.as_object() {
+                    match serde_json::from_value::<PromptSpec>(Value::Object(spec_obj.clone())) {
+                        Ok(spec) => {
+                            if let Err(err) = spec.validate() {
+                                errors.push(format!("function {fn_name:?}: {err}"));
+                            }
+                        }
+                        Err(err) => errors.push(format!(
+                            "function {fn_name:?}: invalid prompt spec: {err}"
+                        )),
                     }
                 }
-                Err(err) => errors.push(format!(
-                    "function {fn_name:?}: invalid prompt spec: {err}"
-                )),
+            }
+            if let Some(branches) = obj.get("union").and_then(Value::as_array) {
+                for b in branches {
+                    validate_field_type_in_json(fn_name, field_name, b, errors);
+                }
+            }
+            if let Some(item) = obj.get("list") {
+                validate_field_type_in_json(fn_name, field_name, item, errors);
+            }
+            if let Some(map_obj) = obj.get("map") {
+                match map_obj.as_object().and_then(|m| m.get("value")) {
+                    Some(map_val) => {
+                        validate_field_type_in_json(fn_name, field_name, map_val, errors);
+                    }
+                    None => errors.push(format!(
+                        "function {fn_name:?} field {field_name:?}: \"map\" type must be an object containing a \"value\" type"
+                    )),
+                }
+            }
+            if let Some(fields) = obj.get("fields").and_then(Value::as_array) {
+                for f in fields {
+                    let sub_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
+                    if let Some(ft) = f.get("type") {
+                        validate_field_type_in_json(
+                            fn_name,
+                            &format!("{field_name}.{sub_name}"),
+                            ft,
+                            errors,
+                        );
+                    }
+                }
+            }
+            if let Some(pickup_fields) = obj
+                .get("pickup")
+                .and_then(|p| p.get("fields"))
+                .and_then(Value::as_array)
+            {
+                for f in pickup_fields {
+                    let sub_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
+                    if let Some(ft) = f.get("type") {
+                        validate_field_type_in_json(
+                            fn_name,
+                            &format!("{field_name}.{sub_name}"),
+                            ft,
+                            errors,
+                        );
+                    }
+                }
+            }
+            if errors.len() == before && crate::interface::Type::read(ty) == crate::interface::Type::Unknown {
+                errors.push(format!(
+                    "function {fn_name:?} field {field_name:?}: unrecognized field type object {ty}"
+                ));
             }
         }
-    }
-    if let Some(branches) = obj.get("union").and_then(Value::as_array) {
-        for b in branches {
-            validate_prompt_types_in_json(fn_name, b, errors);
-        }
-    }
-    if let Some(item) = obj.get("list") {
-        validate_prompt_types_in_json(fn_name, item, errors);
-    }
-    if let Some(fields) = obj.get("fields").and_then(Value::as_array) {
-        for f in fields {
-            if let Some(ft) = f.get("type") {
-                validate_prompt_types_in_json(fn_name, ft, errors);
-            }
+        other => {
+            errors.push(format!(
+                "function {fn_name:?} field {field_name:?}: invalid field type {other} (expected canonical primitive string or type object)"
+            ));
         }
     }
 }
@@ -1440,6 +1546,7 @@ mod tests {
             min: None,
             max: Some(4),
             promote_edit_to_front: true,
+            supports_edit: true,
             normalize_dots: false,
             labels: vec![
                 LabelRule {
@@ -1472,6 +1579,96 @@ mod tests {
             let iface = crate::interface::Interface::parse(&native)
                 .expect("cozy.package/1 manifest parses into Interface");
             assert!(!iface.callables.is_empty(), "{pkg}: callables must be non-empty");
+        }
+    }
+
+    #[test]
+    fn static_checks_reject_unknown_primitive_types_and_legacy_required_key() {
+        let bad = json!({
+            "format": "cozy.package/1",
+            "package": "acme/bad-types",
+            "release": "0.1.0",
+            "module": {
+                "sha256": "a".repeat(64),
+                "length": 64,
+                "world": "cozy:plugin@0.2.0"
+            },
+            "functions": [{
+                "name": "run",
+                "request": {
+                    "fields": [
+                        { "name": "a", "type": "string", "required": true },
+                        { "name": "b", "type": "integer" },
+                        { "name": "c", "type": "number" },
+                        { "name": "d", "type": "boolean" },
+                        { "name": "e", "type": { "list": "string" } },
+                        { "name": "f", "type": { "map": {} } }
+                    ]
+                },
+                "result": {
+                    "fields": [
+                        { "name": "out", "type": "number" }
+                    ]
+                }
+            }]
+        });
+        let errs = PackageManifest::validate_for_publish(&bad).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("field \"a\"") && e.contains("\"string\"") && e.contains("\"str\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"a\"") && e.contains("\"required\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"b\"") && e.contains("\"integer\"") && e.contains("\"int\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"c\"") && e.contains("\"number\"") && e.contains("\"float\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"d\"") && e.contains("\"boolean\"") && e.contains("\"bool\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"e\"") && e.contains("\"string\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"f\"") && e.contains("\"map\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"out\"") && e.contains("\"number\"")), "{errs:?}");
+    }
+
+    #[test]
+    fn all_builtin_manifests_pass_strict_static_validation_without_type_unknown() {
+        use crate::interface::{Interface, Type};
+
+        fn assert_no_unknown(pkg: &str, fn_name: &str, field_name: &str, ty: &Type) {
+            match ty {
+                Type::Unknown => panic!("{pkg}.{fn_name} field {field_name:?} degraded to Type::Unknown"),
+                Type::Union { branches, .. } => {
+                    for b in branches {
+                        assert_no_unknown(pkg, fn_name, field_name, b);
+                    }
+                }
+                Type::List(inner) | Type::Map(inner) => {
+                    assert_no_unknown(pkg, fn_name, field_name, inner);
+                }
+                Type::Struct(s) | Type::Pickup(s) | Type::Media { extras: s, .. } => {
+                    for f in &s.fields {
+                        assert_no_unknown(pkg, fn_name, &format!("{field_name}.{}", f.name), &f.ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for builtin in crate::builtins::all() {
+            let doc = builtin.interface_value();
+            PackageManifest::validate_for_publish(&doc).unwrap_or_else(|errs| {
+                panic!("built-in {} failed strict publish/static validation: {errs:?}", builtin.package)
+            });
+            let iface = Interface::parse(&doc).unwrap_or_else(|e| {
+                panic!("built-in {} failed Interface::parse: {e}", builtin.package)
+            });
+            assert!(
+                iface.unavailable.is_empty(),
+                "built-in {} has unavailable callables: {:?}",
+                builtin.package,
+                iface.unavailable
+            );
+            for callable in &iface.callables {
+                for f in &callable.request.fields {
+                    assert_no_unknown(builtin.package, &callable.name, &f.name, &f.ty);
+                }
+                for f in &callable.result.fields {
+                    assert_no_unknown(builtin.package, &callable.name, &f.name, &f.ty);
+                }
+            }
         }
     }
 }

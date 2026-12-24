@@ -55,53 +55,6 @@ export function eta(run: Run): string | null {
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
-const BRAND_WORDS: Record<string, string> = {
-  minimax: "MiniMax",
-  qwen4: "Qwen 4",
-  "qwen3.5": "Qwen 3.5",
-  qwen3: "Qwen3",
-  ltx: "LTX",
-  vl: "VL",
-  vlm: "VLM",
-  vae: "VAE",
-  llm: "LLM",
-  lora: "LoRA",
-  pe: "PE",
-  t2i: "T2I",
-  i2i: "I2I",
-  t2v: "T2V",
-  i2v: "I2V",
-  vfx: "VFX",
-  sdxl: "SDXL",
-  rmbg: "RMBG",
-  vsr: "VSR",
-  seedvr2: "SeedVR2",
-  birefnet: "BiRefNet",
-  controlnet: "ControlNet",
-  fp8: "FP8",
-  fp4: "FP4",
-  int8: "INT8",
-  nvfp4: "NVFP4",
-}
-
-const CALL_VERBS = new Set([
-  "image",
-  "video",
-  "audio",
-  "ask",
-  "generate",
-  "edit",
-  "upscale",
-  "render",
-  "cut",
-  "remove_background",
-  "segment",
-  "encode",
-  "decode",
-  "run",
-  "call",
-])
-
 const GENERIC_COMPONENTS = new Set([
   "transformer",
   "vae",
@@ -114,90 +67,14 @@ const GENERIC_COMPONENTS = new Set([
   "prompt upsampler",
 ])
 
-/** Format a model or package slug (`minimax-h3-image`, `qwen/qwen-4-35b-a3b@0.1.0`, `ideogram-4-6`) into human-readable words. */
-export function formatModelSlug(slug: string): string {
-  const cleaned = slug.trim().replace(/^hf:\/\//, "").split("@")[0].trim()
-  if (!cleaned) return ""
-  const base = cleaned.includes("/") ? (cleaned.split("/").filter(Boolean).at(-1) ?? cleaned) : cleaned
-  const normalized = base.replace(/(?<=^|[-_])(\d)-(\d)(?=$|[-_])/g, "$1.$2")
-  return normalized
-    .split(/[-_]/)
-    .filter(Boolean)
-    .map((token) => {
-      const lower = token.toLowerCase()
-      const known = BRAND_WORDS[lower]
-      if (known) return known
-      if (/^\d+b$/i.test(token) || /^[a-z]\d+[a-z]?$/i.test(token)) return token.toUpperCase()
-      return token[0].toUpperCase() + token.slice(1)
-    })
-    .join(" ")
-}
-
-/** Extract a human-readable model name from a run target or client function (`_/minimax-h3-image/image` -> `MiniMax H3 Image`,
- *  `qwen4/ask` -> `Qwen 4`, `ideogram-4.6` -> `Ideogram 4.6`). Returns `undefined` for non-call targets (`install …`, `file → model`). */
-export function targetModelName(raw: string | null | undefined): string | undefined {
-  const trimmed = raw?.trim()
-  if (!trimmed || /\s|→/.test(trimmed)) return undefined
-  const firstPartyOrLocal = /^(?:_|local)\//.test(trimmed)
-  const stripped = shown(trimmed).replace(/^local\//, "").split("@")[0].trim()
-  if (!stripped) return undefined
-  const parts = stripped.split("/").filter(Boolean)
-  if (!parts.length) return undefined
-  let slug: string
-  if (parts.length === 1) {
-    slug = parts[0]
-  } else if (firstPartyOrLocal) {
-    slug = parts[0]
-  } else if (parts.length >= 3) {
-    slug = parts[1]
-  } else {
-    slug = CALL_VERBS.has(parts[1].toLowerCase()) ? parts[0] : parts[1]
-  }
-  const formatted = formatModelSlug(slug)
-  return formatted || undefined
-}
-
-function looksLikeModelSlug(text: string): boolean {
-  const trimmed = text.trim()
-  if (!trimmed || /\s/.test(trimmed)) return false
-  if (/[/_@-]/.test(trimmed)) return true
-  if (BRAND_WORDS[trimmed.toLowerCase()]) return true
-  return /^[a-z][a-z0-9.]*\d[a-z0-9.]*$/.test(trimmed)
-}
-
-function prettifyModelTarget(text: string): string {
-  const trimmed = text.trim()
-  if (!trimmed) return trimmed
-  const plusMatch = trimmed.match(/^(.+?)(\s+\+\s+\d+\s+models?)$/i)
-  if (plusMatch) {
-    const first = plusMatch[1].trim()
-    return `${looksLikeModelSlug(first) ? formatModelSlug(first) : first}${plusMatch[2]}`
-  }
-  if (trimmed.includes(",")) {
-    return trimmed
-      .split(",")
-      .map((item) => {
-        const piece = item.trim()
-        return looksLikeModelSlug(piece) ? formatModelSlug(piece) : piece
-      })
-      .join(", ")
-  }
-  return looksLikeModelSlug(trimmed) ? formatModelSlug(trimmed) : trimmed
-}
-
-/** Enrich and prettify a loading-phase stage so machine activity cards and run progress always name which model is being loaded
- *  (Owner decision 2026-12-18, cl-1410) without duplicating model names when already present. */
+/** Enrich a loading-phase stage with Calcifer's `display_label` so machine activity cards and run progress
+ *  name which model is being loaded (Owner decision 2026-12-18, cl-1410) without maintaining brand tables in the UI. */
 function formatLoadingStage(matched: { says: string; phase?: string }, model?: string): string {
   if (matched.phase !== "loading") return matched.says
   const says = matched.says
 
   if (/^GPU \d+ is loading the model$/i.test(says)) {
     return model ? says.replace(/the model$/i, model) : says
-  }
-
-  const teWithModel = says.match(/^Loading text encoder \((.+)\)$/i)
-  if (teWithModel) {
-    return `Loading text encoder (${prettifyModelTarget(teWithModel[1])})`
   }
 
   if (/^Loading text encoder$/i.test(says)) {
@@ -232,7 +109,7 @@ function formatLoadingStage(matched: { says: string; phase?: string }, model?: s
     if (GENERIC_COMPONENTS.has(normalizedComponent)) {
       subject = model ? `${model} ${normalizedComponent}` : normalizedComponent
     } else {
-      subject = prettifyModelTarget(rawSubject)
+      subject = rawSubject
     }
   }
 
@@ -422,7 +299,7 @@ export function workWords(run: Run, now?: number): string {
     }
     return ""
   }
-  const line = stageLine(progress, targetModelName(run.target))
+  const line = stageLine(progress, run.display_label || undefined)
   const left = secondsLeft(run)
   const rate = progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""
   if (left !== undefined) {
@@ -454,7 +331,7 @@ export function progressWords(run: Run, options?: { includeEta?: boolean; now?: 
     const base = wait || sentence(run.machine_state ?? "")
     return [base, elapsed].filter(Boolean).join(" · ")
   }
-  const parts = [stageWords(progress, targetModelName(run.target))]
+  const parts = [stageWords(progress, run.display_label || undefined)]
   parts.push(countWords(progress))
   if (progress.bytes_per_s) parts.push(rateWords(progress.bytes_per_s))
   if (includeEta) {

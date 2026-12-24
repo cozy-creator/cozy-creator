@@ -16,7 +16,7 @@ const SLOTS: &[SlotSpec] = &[SlotSpec {
     name: "model",
     kind: SlotKind::VisionEncoder,
     required: true,
-    default_ref: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0"),
+    default_ref: Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1"),
     class: Some("VisionLM"),
     phase: Some("decode"),
     min_bits: Some(4),
@@ -29,11 +29,16 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(SLOTS)
         .with_module("qwen4")
         .with_memoize(true, &["seed"])
+        .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
+        .with_ephemeral_outputs(true)
+        .with_ephemeral(true)
         .with_result_json(TEXTS_RESULT_JSON),
     entrypoint_spec::<CaptionInput>(OutputKind::Text)
         .with_slots(SLOTS)
         .with_module("qwen4")
         .with_memoize(true, &[])
+        .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
+        .with_ephemeral_outputs(true)
         .with_result_json(TEXTS_RESULT_JSON),
     quantize_entrypoint(&[]),
     entrypoint_spec::<WriteInput>(OutputKind::Text)
@@ -65,4 +70,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: RETIRED_INSTRUCTIONS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::MULTIPLEXED_LLM,
 };

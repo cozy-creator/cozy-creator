@@ -903,6 +903,7 @@ dependencies = [
  "platform",
  "qwen-image-2",
  "qwen-lm",
+ "relayvsr",
  "serde",
  "serde_json",
  "strassen",
@@ -3305,6 +3306,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "relayvsr"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "rayon",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4076,6 +4093,7 @@ dependencies = [
  "cozy-plugin-spec",
  "cozytensors",
  "libloading 0.9.0",
+ "platform",
  "serde",
  "serde_json",
  "strassen-kernels",

@@ -55,6 +55,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/relayvsr",
     "_/upscale-models",
 ];
 
@@ -210,10 +211,11 @@ impl BuiltinPackage {
         shown(self.package)
     }
 
-    /// Human-readable package title (`FLUX.2 Klein`, `MiniMax H3`, `Qwen Image 2.1`).
+    /// Human-readable package title (`FLUX.2 Klein`, `MiniMax H3`, `Qwen Image 2.1`),
+    /// read directly from [`ModelSpec::title`] when declared.
     pub fn title(&self) -> String {
-        if self.package == "_/flux-2" {
-            return "FLUX.2 Klein".to_owned();
+        if !self.spec.title.trim().is_empty() {
+            return self.spec.title.trim().to_owned();
         }
         tool::title(&self.shown(), self.summary)
     }
@@ -231,6 +233,15 @@ impl BuiltinPackage {
     /// published for `entrypoint` on this built-in package, if registered.
     pub fn schema_hash(&self, entrypoint: &str) -> Option<String> {
         schema_hash(self.package, entrypoint)
+    }
+
+    /// Resolve the declarative [`cozy_plugin_spec::EntrypointCapabilities`] for `entrypoint` on
+    /// this built-in package (`cl-1499`).
+    pub fn entrypoint_capabilities(
+        &self,
+        entrypoint: &str,
+    ) -> cozy_plugin_spec::EntrypointCapabilities {
+        self.spec.entrypoint_capabilities(entrypoint)
     }
 
     /// Parse the projected `cozy.package/1` JSON into a typed [`Interface`].
@@ -458,6 +469,15 @@ pub fn is_builtin(package: &str) -> bool {
     find(package).is_some()
 }
 
+/// Resolve declarative [`cozy_plugin_spec::EntrypointCapabilities`] for a built-in
+/// `(package, entrypoint)` pair (`cl-1499`).
+pub fn entrypoint_capabilities(
+    package: &str,
+    entrypoint: &str,
+) -> Option<cozy_plugin_spec::EntrypointCapabilities> {
+    find(package).map(|b| b.entrypoint_capabilities(entrypoint))
+}
+
 /// All canvas tools across every built-in Strassen and LLM package.
 pub fn tools() -> Vec<Tool> {
     BUILTINS.iter().flat_map(BuiltinPackage::tools).collect()
@@ -502,26 +522,51 @@ pub fn retired_field_reason(tool_or_pkg: &str, field: &str) -> Option<String> {
     }
 }
 
-/// Fills what `input` leaves out of a Qwen `ask` with plain settings (cr-445). Unset, they mean the model's own published sampling, which
-/// suits a chat; a judge, a router or an enhancer needs the same answer to the same question, and its seed so that answer is reused.
-pub fn plain_sampling(target: &str, input: &mut serde_json::Map<String, Value>) {
-    let name = target.split('@').next().unwrap_or(target);
-    let has_top_k = match name.strip_prefix("_/").unwrap_or(name) {
-        "qwen3/ask" | "qwen3.5/ask" | "qwen4/ask" => true,
-        "qwen3.6/ask" => false,
-        _ => return,
-    };
+/// Fills what `input` leaves out of a sampling callable with deterministic plain settings (cr-445),
+/// strictly driven by the callable's declared request schema (`max_tokens`, `temperature`, `top_p`,
+/// `presence_penalty`, `seed`, and optional `top_k`).
+pub fn plain_sampling_for_callable(
+    callable: &crate::interface::Callable,
+    input: &mut serde_json::Map<String, Value>,
+) {
+    if !callable.has_field("temperature") || !callable.has_field("max_tokens") {
+        return;
+    }
     let mut plain = |field: &str, value: Value| {
-        input.entry(field).or_insert(value);
+        if callable.has_field(field) {
+            input.entry(field).or_insert(value);
+        }
     };
     plain("max_tokens", 1024.into());
     plain("temperature", 0.0.into());
     plain("top_p", 1.0.into());
     plain("presence_penalty", 0.0.into());
     plain("seed", 0.into());
-    if has_top_k {
-        plain("top_k", 0.into());
+    plain("top_k", 0.into());
+}
+
+/// Fills what `input` leaves out of a built-in LLM `ask` target with deterministic plain settings
+/// (cr-445), driven by the target callable's declared `cozy.package/1` schema (including `top_k`
+/// only when declared by that callable). Unset, they mean the model's own published sampling, which
+/// suits a chat; a judge, a router or an enhancer needs the same answer to the same question, and
+/// its seed so that answer is reused.
+pub fn plain_sampling(target: &str, input: &mut serde_json::Map<String, Value>) {
+    let plain_target = node::plain(target.trim());
+    let Ok(parsed) = Published::parse(plain_target) else {
+        return;
+    };
+    let Some(builtin) = find(&parsed.package) else {
+        return;
+    };
+    let ep_name = parsed.function.as_deref().unwrap_or("ask");
+    let iface = builtin.interface();
+    let Some(callable) = iface.callables.iter().find(|c| c.name == ep_name) else {
+        return;
+    };
+    if callable.effective_role() != crate::interface::ToolRole::Llm {
+        return;
     }
+    plain_sampling_for_callable(callable, input);
 }
 
 #[cfg(test)]
@@ -1610,11 +1655,14 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 11);
+        assert_eq!(actual_servable.len(), 12);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/relayvsr",
+            "relayvsr/upscale",
+            "relay-vsr/upscale",
             "_/upscale-models",
             "upscale-dat2/upscale",
             "upscale-models/upscale_image",

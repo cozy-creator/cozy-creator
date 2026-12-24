@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/birefnet`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, entrypoint_spec};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "remove_background", summary = "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.")]
@@ -36,6 +36,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("birefnet")
         .with_memoize(true, &[])
         .with_tool("Remove background", "image")
+        .with_role(ToolRole::RemoveBackground)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"max_decoded_bytes\":268435456,\"media_types\":[\"image/png\",\"image/webp\"]},\"name\":\"image\",\"type\":{\"asset\":\"image\"}}]}"),
 ];
 
@@ -60,4 +61,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY,
 };

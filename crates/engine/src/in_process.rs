@@ -138,6 +138,10 @@ pub struct InProcessMachine {
 const READ_CHUNK: usize = 64 << 10;
 /// Largest per-object size accepted by `put_objects` (matches `api::http::BATCHED_EACH`).
 const BATCHED_EACH: u64 = 64 << 20;
+/// Bounded post-stop drain grace for lingering in-process `Store`/`StoreWriter` clones in
+/// `InProcessHost::shutdown()` so a same-thread or stuck holder never deadlocks shutdown or
+/// Calcifer's store handover.
+const STORE_RELEASE_DRAIN: Duration = Duration::from_secs(5);
 
 /// Exit code used by `Updates` when an update swapped the `cozy` binary on disk and requires
 /// re-executing the host process (rather than reloading an in-process local host on the old binary).
@@ -1070,27 +1074,39 @@ impl InProcessHost {
         }
         // Drop `store_writer` and live Engine/Identity/Runs (and every Arc<Store> / OwnerLock)
         // before releasing `agent.lock` and `engine/owner.lock` so a reboot immediately after
-        // shutdown never hits `STORE_BUSY` on lingering handles. Wait via kernel blocking lock on
-        // `<store>/owner.lock` (no elapsed-time polling) until all holders release it.
-        let store_owner_lock = live
-            .as_ref()
-            .map(|live| live.identity.store.join(tensorfs::store::OWNER_LOCK));
+        // shutdown never hits `STORE_BUSY` on lingering handles.
+        //
+        // Coordinate via the process-local `OwnerRelease` condvar instead of opening a second
+        // `flock(2)` file description on `<store>/owner.lock`: on Linux, open file descriptions
+        // hold independent `flock(2)` locks, so a blocking shared lock in the same process
+        // deadlocks against our own exclusive `OwnerLock` (and also stalls indefinitely if an
+        // unrelated external process claims `owner.lock` right after we unlock it).
         let store_writer = self
             .locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
             .and_then(|locks| locks.store_writer.take());
+        let store_release = live
+            .as_ref()
+            .map(|live| live.runs.service.engine.store.owner_release())
+            .or_else(|| {
+                store_writer
+                    .as_ref()
+                    .map(|writer| writer.lock().unwrap_or_else(|e| e.into_inner()).owner_release())
+            });
         drop(store_writer);
         drop(live);
         let on_current_thread_runtime = tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
-        if !on_current_thread_runtime {
-            if let Some(path) = store_owner_lock {
-                if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) {
-                    if platform::lock::share(&file).is_ok() {
-                        let _ = file.unlock();
-                    }
+        if let Some(release) = store_release {
+            if !release.is_released() && !on_current_thread_runtime {
+                if !release.wait_timeout(STORE_RELEASE_DRAIN) {
+                    tracing::warn!(
+                        store = %release.root().display(),
+                        holders = release.active_holders(),
+                        "in-process shutdown continuing while in-process store handles remain alive; avoiding owner.lock deadlock"
+                    );
                 }
             }
         }
@@ -2848,6 +2864,124 @@ mod tests {
 
         let rebooted = InProcessMachine::boot_local(opts(home, config)).await.unwrap();
         assert_eq!(rebooted.boot_id(), host.boot_id());
+        rebooted.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_with_same_thread_shared_store_never_deadlocks_and_preserves_cross_process_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let root = dir.path().join("machine-root");
+        let store_dir = dir.path().join("tensorfs-store");
+        let mut config = ::api::config::Config::default();
+        config.machine.root = Some(root.clone());
+        config.machine.store = Some(store_dir.clone());
+        config.machine.visible_devices = Some(String::new());
+        let actor_public_key = MlDsa65Keypair::from_seed(&[15_u8; 32])
+            .unwrap()
+            .verifying_key()
+            .actor_bytes();
+        let opts = |home, config| LocalBootOptions {
+            home,
+            config,
+            actor_public_key,
+            enable_webrtc: false,
+            enable_remote_listener: false,
+            on_restart: None,
+            on_idle_stop: None,
+        };
+
+        let host = InProcessMachine::boot_local(opts(home.clone(), config.clone()))
+            .await
+            .unwrap();
+        // Nested same-process store open (as Calcifer / embedded subsystems share the store).
+        let shared = tensorfs::store::Store::shared(&store_dir).unwrap();
+        let shared_alias = tensorfs::store::Store::shared(store_dir.join(".")).unwrap();
+        let release = shared.owner_release();
+
+        // Calling `host.shutdown()` while the SAME thread holds `shared` previously deadlocked
+        // forever in `platform::lock::share(&file)` (`flock(LOCK_SH)` against our own `LOCK_EX`).
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let host_for_shutdown = Arc::clone(&host);
+        let thread = std::thread::spawn(move || {
+            let _held_on_same_thread = shared_alias;
+            host_for_shutdown.shutdown();
+            let _ = done_tx.send(());
+            drop(_held_on_same_thread);
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("DEADLOCK: InProcessHost::shutdown() hung on same-process owner.lock");
+        thread.join().unwrap();
+
+        // Machine locks are released so Calcifer is not wedged, while cross-process exclusion on
+        // `<store>/owner.lock` stays intact as long as `shared` lives in this process.
+        let agent_lock = root.join("var/lib/cozy/machine/agent.lock");
+        let engine_owner_lock = root.join("var/lib/cozy/engine/owner.lock");
+        assert!(LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some());
+        assert!(LockFile::new(&engine_owner_lock).try_lock(LockKind::Exclusive).unwrap().is_some());
+        assert!(!release.is_released());
+        #[cfg(target_os = "linux")]
+        {
+            let lock = store_dir.join(tensorfs::store::OWNER_LOCK);
+            let other_takes_it = std::process::Command::new("flock")
+                .arg("-n")
+                .arg(&lock)
+                .arg("true")
+                .status()
+                .unwrap()
+                .success();
+            assert!(
+                !other_takes_it,
+                "cross-process flock on owner.lock must stay held while in-process Store lives"
+            );
+        }
+
+        // An immediate reboot while `shared` is still live must fail closed with StoreBusy
+        // and clean up `agent.lock` / `engine/owner.lock`.
+        let busy = InProcessMachine::boot_local(opts(home.clone(), config.clone()))
+            .await
+            .err()
+            .expect("boot_local must fail closed with StoreBusy while in-process Store is still live");
+        assert_eq!(
+            busy.kind(),
+            io::ErrorKind::AlreadyExists,
+            "expected StoreBusy -> AlreadyExists, got: {busy}"
+        );
+        assert!(
+            busy.to_string().contains("STORE_BUSY"),
+            "expected STORE_BUSY detail, got: {busy}"
+        );
+        assert!(
+            LockFile::new(&agent_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "failed boot_local must release agent.lock"
+        );
+        assert!(
+            LockFile::new(&engine_owner_lock).try_lock(LockKind::Exclusive).unwrap().is_some(),
+            "failed boot_local must release engine/owner.lock"
+        );
+
+        // Once the last in-process Store drops, `<store>/owner.lock` unlocks immediately and a
+        // fresh boot succeeds cleanly.
+        drop(shared);
+        assert!(release.is_released());
+        #[cfg(target_os = "linux")]
+        {
+            let lock = store_dir.join(tensorfs::store::OWNER_LOCK);
+            let other_takes_it = std::process::Command::new("flock")
+                .arg("-n")
+                .arg(&lock)
+                .arg("true")
+                .status()
+                .unwrap()
+                .success();
+            assert!(
+                other_takes_it,
+                "cross-process flock on owner.lock must succeed once last in-process Store drops"
+            );
+        }
+        let rebooted = InProcessMachine::boot_local(opts(home, config)).await.unwrap();
         rebooted.shutdown();
     }
 
