@@ -41,19 +41,21 @@ function Panels({ shot, sources, change }: {
   sources: ReadonlyMap<string, Candidate>
   change: (shot: Shot) => void
 }) {
-  const [picking, setPicking] = useState(false)
+  const [picking, setPicking] = useState<string | null>(null)
+  const inserting = picking === ""
   return (
     <>
       <div className="sb-pictures">
         {!shot.panels.length && <span>Text only</span>}
-        {shot.panels.map(panel => {
+        {shot.panels.map((panel, index) => {
           const item = resolvePanel(panel, sources)
           return (
             <figure key={panel.id}>
               {item ? <Thumb sha256={item.sha256} cardWidth={320} /> : <span>Missing take</span>}
               <figcaption title={item?.label}>
                 {item && <Icon name={item.file.field === "video" ? "video" : "picture"} />}
-                <span>{item?.label ?? "Relink this panel"}</span>
+                <button type="button" className="sb-source" aria-label={`${item ? "Replace" : "Relink"} panel ${index + 1}`}
+                  onClick={() => setPicking(panel.id)} disabled={!sources.size}>{item?.label ?? "Relink"}</button>
                 <button type="button" className="tb" aria-label="Remove panel" onClick={() => change({
                   ...shot, panels: shot.panels.filter(other => other.id !== panel.id),
                 })}><Icon name="trash" /></button>
@@ -62,27 +64,30 @@ function Panels({ shot, sources, change }: {
           )
         })}
       </div>
-      {picking ? (
+      {picking !== null && sources.size > 0 ? (
         <select
           autoFocus
           aria-label="Choose a take"
           value=""
-          onBlur={() => setPicking(false)}
+          onBlur={() => setPicking(null)}
           onChange={event => {
             const source = sources.get(event.target.value)
             if (!source) return
-            const panel = { id: crypto.randomUUID(), takeId: source.id, sha256: source.sha256 }
-            change({ ...shot, panels: [...shot.panels, panel] })
-            setPicking(false)
+            const pin = { takeId: source.id, sha256: source.sha256 }
+            const panels = inserting
+              ? [...shot.panels, { id: crypto.randomUUID(), ...pin }]
+              : shot.panels.map(panel => panel.id === picking ? { ...panel, ...pin } : panel)
+            change({ ...shot, panels })
+            setPicking(null)
           }}
         >
-          <option disabled value="">Choose an image or video take</option>
+          <option disabled value="">{inserting ? "Choose an image or video take" : "Choose a replacement take"}</option>
           {[...sources.values()].map(item => (
             <option key={item.id} value={item.id}>{item.label} · {item.file.field}{item.approved ? " ✓" : ""}</option>
           ))}
         </select>
       ) : sources.size ? (
-        <button type="button" className="tb" onClick={() => setPicking(true)} disabled={shot.frames <= shot.panels.length}>
+        <button type="button" className="tb" onClick={() => setPicking("")} disabled={shot.frames <= shot.panels.length}>
           <Icon name="plus" /> Add panel
         </button>
       ) : <small>Import an image or video on Canvas to add a panel.</small>}

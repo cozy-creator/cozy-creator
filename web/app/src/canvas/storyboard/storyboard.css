@@ -27,7 +27,7 @@
   color: var(--mute);
   font-variant-numeric: tabular-nums;
 }
-.sb-bar span, .sb-pictures figcaption span {
+.sb-bar span, .sb-source {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -133,6 +133,19 @@
   color: var(--mute);
   background: var(--panel);
   padding-left: 6px;
+}
+.sb-source {
+  text-align: left;
+  min-width: 0;
+  color: inherit;
+  font: inherit;
+  border: 0;
+  padding: 3px 0;
+  background: none;
+}
+.sb-source:hover:not(:disabled) {
+  color: var(--ember);
+  text-decoration: underline;
 }
 .sb-pictures figcaption .tb {
   margin-left: auto;
