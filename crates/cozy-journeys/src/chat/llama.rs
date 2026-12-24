@@ -72,6 +72,29 @@ impl Score {
         wrong
     }
 
+    /// How far apart llama.cpp puts the two words where the answers, alike for `alike` bytes, part.
+    fn parting(&self, alike: usize) -> Option<f64> {
+        let parts = |of: &[Step], than: &[Step]| {
+            let only = |step: &&Step| {
+                !than
+                    .iter()
+                    .any(|s| (s.at, &s.ours) == (step.at, &step.ours))
+            };
+            of.iter()
+                .filter(only)
+                .find(|step| step.at + step.ours.len() >= alike)
+                .cloned()
+        };
+        let (a, b) = (
+            parts(&self.steps, &self.other_steps),
+            parts(&self.other_steps, &self.steps),
+        );
+        let at = a.iter().chain(&b).map(|step| step.at).min()?;
+        // The one with no step there is llama.cpp's own choice.
+        let below = |step: Option<Step>| step.filter(|s| s.at == at).map_or(Some(0.0), |s| s.gap);
+        Some((below(a)? - below(b)?).abs())
+    }
+
     pub(super) fn lay_out(&self, out: &mut String) -> std::fmt::Result {
         if let Some(told) = &self.told {
             return writeln!(out, "llama.cpp, shown the same pictures, says: {told}\n");
@@ -266,6 +289,10 @@ impl Llama {
             });
             let Some(place) = place.filter(|place| made.get(same).is_none_or(|id| *id == place.id))
             else {
+                // Asked again from that token on, it has one.
+                if same > 0 {
+                    continue;
+                }
                 walk.stopped = Some(format!(
                     "not compared from byte {at}: llama.cpp gave no scores there"
                 ));
@@ -425,6 +452,22 @@ pub(super) async fn score(report: &mut Report, url: &str) -> Result<(), JourneyE
             .collect()
             .await;
         scored.into_iter().collect::<Result<Vec<()>, _>>()?;
+        let (mut apart, mut partings) = (0, vec![]);
+        for answer in &check.answers {
+            if let (Some(score), Some(other)) = (&answer.score, &answer.other) {
+                apart += 1;
+                let bytes = answer.reply.text.bytes().zip(other.text.bytes());
+                partings.extend(score.parting(bytes.take_while(|(a, b)| a == b).count()));
+            }
+        }
+        partings.sort_by(f64::total_cmp);
+        if let Some(most) = partings.last() {
+            check.number("answers worded differently", apart);
+            check.number(
+                "llama.cpp's gap where they part, median and most",
+                format!("{:.3}, {most:.3}", partings[partings.len() / 2]),
+            );
+        }
         check.notes.retain(|note| note != UNSCORED);
         check.settle();
     }

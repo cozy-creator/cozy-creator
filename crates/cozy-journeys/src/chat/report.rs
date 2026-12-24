@@ -90,16 +90,6 @@ impl Check {
 
     /// Its verdict from all that was found, llama.cpp's scores included when there are any.
     pub(super) fn settle(&mut self) {
-        if self.number == 11 {
-            for answer in &mut self.answers {
-                if answer.other.as_ref().is_some_and(|other| other.text != answer.reply.text) {
-                    let reason = "drafted and undrafted greedy answers differ";
-                    if !answer.flags.iter().any(|flag| flag == reason) {
-                        answer.flags.push(reason.into());
-                    }
-                }
-            }
-        }
         let wrong = self.answers.iter().any(|answer| !answer.wrong().is_empty());
         self.verdict = if wrong || !self.failures.is_empty() {
             Verdict::Fail
@@ -111,19 +101,31 @@ impl Check {
     }
 }
 
+/// MTP may change an answer's words, never its quality (Paul, 2026-12-23): they may part only where llama.cpp puts the two nearly level.
 #[test]
-fn near_ties_do_not_override_the_drafting_parity_check() {
-    let mut check = Check::new(11, "MTP on");
-    check.answers.push(Answer {
-        reply: Reply { text: "north".into(), ..Default::default() },
-        other: Some(Other { how: "off".into(), text: "south".into(), finish: "stop".into() }),
-        score: Some(Score { scored: 1, ..Default::default() }),
-        ..Default::default()
-    });
-    check.settle();
-    check.settle();
-    assert_eq!(check.verdict, Verdict::Fail);
-    assert_eq!(check.answers[0].flags.len(), 1);
+fn words_that_differ_pass_only_at_a_near_tie() {
+    use super::llama::Step;
+    let verdict = |flags: Vec<String>, score: Option<Score>| {
+        let mut check = Check::new(11, "MTP on");
+        check.answers.push(Answer {
+            flags,
+            reply: Reply { text: "north".into(), ..Default::default() },
+            other: Some(Other { how: "off".into(), text: "south".into(), finish: "stop".into() }),
+            score,
+            ..Default::default()
+        });
+        check.settle();
+        check.verdict
+    };
+    let apart = |gap| {
+        let step = Step { at: 0, ours: "north".into(), theirs: "south".into(), gap };
+        Some(Score { scored: 1, steps: vec![step], ..Default::default() })
+    };
+    assert_eq!(verdict(vec![], apart(Some(0.1))), Verdict::Pass);
+    assert_eq!(verdict(vec![], apart(Some(0.9))), Verdict::Fail);
+    assert_eq!(verdict(vec![], apart(None)), Verdict::Fail);
+    assert_eq!(verdict(vec![], None), Verdict::Fail);
+    assert_eq!(verdict(vec!["the known answer isn't in it".into()], apart(Some(0.1))), Verdict::Fail);
 }
 
 impl Answer {

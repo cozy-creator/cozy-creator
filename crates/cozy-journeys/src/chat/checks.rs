@@ -1200,30 +1200,10 @@ impl Suite {
         Ok(())
     }
 
-    /// 11. The answers of checks 1 and 3 with drafted tokens are those without. Drafting is asked for by name: left to itself, a
-    /// chat keeps its saved prefix instead.
+    /// 11. The answers of checks 1 and 3, which draft on their own, are as good as those without drafting: known answers stay right, and
+    /// words differ only where llama.cpp puts the two nearly level.
     fn mtp(&mut self, check: &mut Check) -> Done {
-        let how = |most: u32| How {
-            draft: Some("force:3"),
-            ..How::greedy(most)
-        };
         let project = self.target.project("mtp")?;
-        let probe = self
-            .target
-            .ask(&project, &[Message::user("What is 2 + 2?")], how(32))?;
-        let refused = match probe.failure {
-            Some(why) if why.contains("draft_policy") => Some(why),
-            Some(why) => return Err(JourneyError::Assertion(why)),
-            None => (probe.ignored.iter().any(|field| field == "draft_policy"))
-                .then(|| "it ignores the input".to_owned()),
-        };
-        if let Some(why) = refused {
-            check.blocked = Some(format!(
-                "{} takes no `draft_policy`, so MTP can't be turned on from outside: {why}",
-                self.target.function
-            ));
-            return Ok(());
-        }
         let (asked, talked) = (self.answered()?, self.repeatable()?);
         let turns = talked
             .answers()
@@ -1236,56 +1216,56 @@ impl Suite {
                 }),
                 ..answer
             });
-        let (mut drafted, mut drafted_later) = (0, 0);
-        for plain in asked.iter().cloned().chain(turns) {
-            let Some(turn) = plain.turn else { continue };
-            // Words about a picture aren't drafted yet.
-            if turn.messages.iter().any(|message| !message.pictures.is_empty()) {
+        let asked = asked.iter().cloned().zip(questions()?);
+        let asked = asked.map(|(answer, question)| (0, question.expected, answer));
+        let mut drafted = [0; 2];
+        for (of, expected, with) in asked.chain(turns.map(|turn| (1, Expected::default(), turn))) {
+            let Some(turn) = with.turn.clone().filter(|_| with.reply.drafted_tokens > 0) else {
                 continue;
+            };
+            drafted[of] += with.reply.drafted_tokens;
+            let how = How {
+                draft: Some("off"),
+                ..How::greedy(MOST)
+            };
+            let plain = self.ask(&project, &turn.messages, how);
+            let label = format!("{} without MTP", with.id);
+            if control_ok(check, &label, &plain) && plain.text.trim().is_empty() {
+                check.fail(format!("{label}: no words"));
             }
             check.require(
-                plain.reply.failure.is_none() && !plain.reply.text.trim().is_empty(),
-                format!("{}: with MTP off there is no answer to compare with", plain.id),
-            );
-            check.require(
-                plain.reply.drafted_tokens == 0,
+                plain.drafted_tokens == 0,
                 format!(
-                    "{}: the answer compared with drafted {} tokens itself",
-                    plain.id, plain.reply.drafted_tokens
+                    "{}: `draft_policy: off` drafted {} tokens",
+                    with.id, plain.drafted_tokens
                 ),
             );
-            let reply = self.ask(&project, &turn.messages, how(MOST));
-            drafted += reply.drafted_tokens;
-            if turn.messages.iter().any(|message| message.role == "assistant") {
-                drafted_later += reply.drafted_tokens;
-            }
-            let differs = reply.text != plain.reply.text;
             let mut answer = judged(
-                &plain.id,
-                &plain.asked,
-                reply,
-                &Expected::default(),
-                &format!("{}{}", plain.asked, plain.reply.text),
+                &with.id,
+                &with.asked,
+                with.reply,
+                &expected,
+                &format!("{}{}", with.asked, plain.text),
             );
-            if differs {
+            if answer.reply.text != plain.text {
                 answer.other = Some(Other {
                     how: "with MTP off".into(),
-                    text: plain.reply.text,
-                    finish: plain.reply.finish,
+                    text: plain.text,
+                    finish: plain.finish,
                 });
                 answer.turn = Some(turn);
             }
             check.answers.push(Answer {
-                pictures: plain.pictures,
+                pictures: with.pictures,
                 ..answer
             });
         }
-        check.number("drafted tokens", drafted);
-        check.number("drafted tokens after a first turn", drafted_later);
-        if drafted == 0 {
-            check.blocked = Some("`draft_policy: force:3` was taken, but no token was drafted".into());
+        check.number("drafted tokens", drafted.iter().sum::<u64>());
+        if drafted == [0; 2] {
+            check.blocked = Some("no answer of checks 1 and 3 was drafted".into());
         } else {
-            check.require(drafted_later > 0, "no answer after a first turn drafted a token");
+            check.require(drafted[0] > 0, "no answer of check 1 was drafted");
+            check.require(drafted[1] > 0, "no answer in the conversation was drafted");
         }
         Ok(())
     }
