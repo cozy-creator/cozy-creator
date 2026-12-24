@@ -62,8 +62,8 @@ export const ownFunctions = (tools: unknown): string[] =>
 
 /** The question field of a tool that holds a conversation. */
 export const chatField = (tool: Tool | undefined): ToolField | undefined =>
-  tool?.fields.some((field) => field.field === "messages" && field.type === "group" && field.list)
-    ? tool.fields.find((field) => field.type === "prompt" && !field.hidden)
+  tool?.fields.some((field) => field.role === "chat_history" || (field.field === "messages" && field.type === "group" && field.list))
+    ? tool.fields.find((field) => (field.role === "prompt" || field.type === "prompt") && !field.hidden)
     : undefined
 
 /** Every turn of a box, oldest first. */

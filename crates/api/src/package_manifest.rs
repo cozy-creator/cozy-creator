@@ -184,6 +184,10 @@ pub struct PromptSpec {
     /// Promote `<edit:...>` (`role == "edit"`) to slot 0 before numbering and `max` truncation.
     #[serde(default = "default_true")]
     pub promote_edit_to_front: bool,
+    /// Whether this prompt field supports instruction-based `<edit:...>` in-place editing (`true` by default;
+    /// models like base SDXL set `false` to refuse `<edit:name>` loudly).
+    #[serde(default = "default_true")]
+    pub supports_edit: bool,
     /// Default `.` -> ` ` dot-to-space normalization for `{name}` when a rule doesn't override it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize_dots: bool,
@@ -200,6 +204,7 @@ impl Default for PromptSpec {
             min: None,
             max: None,
             promote_edit_to_front: true,
+            supports_edit: true,
             normalize_dots: false,
             labels: Vec::new(),
         }
@@ -1541,6 +1546,7 @@ mod tests {
             min: None,
             max: Some(4),
             promote_edit_to_front: true,
+            supports_edit: true,
             normalize_dots: false,
             labels: vec![
                 LabelRule {

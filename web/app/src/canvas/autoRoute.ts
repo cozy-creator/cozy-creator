@@ -78,23 +78,27 @@ export function isAutoEligibleKind(kind?: string | null): kind is "image" | "vid
   return kind === "image" || kind === "video" || kind === "audio"
 }
 
-/** Synthetic `Tool` descriptor for `cozy/auto` scoped to `"image"`, `"video"`, or `"audio"`, matching Rust `tool::auto_tool`. */
-export function autoToolForKind(kind?: string | null): Tool {
-  const normalized = kind?.trim().toLowerCase()
-  const makes: "image" | "video" | "audio" =
-    normalized === "video" ? "video" : normalized === "audio" ? "audio" : "image"
-  const name = makes === "video" ? "shot_1" : makes === "audio" ? "audio_1" : "image_1"
+/** Map key used by `CanvasStore.tools` (every tool in `GET /v1/tools` has a unique `id`). */
+export function toolMapKey(tool: Tool): string {
+  return tool.id
+}
+
+/** Minimal defensive `cozy/auto` descriptor used ONLY while `/v1/tools` is loading/offline or
+ *  when talking to an older Calcifer that lacks `kind_fields` for video/audio Auto nodes. */
+function fallbackAutoFields(makes: "image" | "video" | "audio"): ToolField[] {
   const fields: ToolField[] = [
     {
       field: "prompt",
       type: "prompt",
       label: "Prompt",
       required: true,
+      placeholder: "Describe what you want to create...",
+      role: "prompt",
     },
   ]
   if (makes === "image") {
     fields.push(
-      { field: "aspect_ratio", type: "shape", label: "Aspect ratio", auto: true },
+      { field: "aspect_ratio", type: "shape", label: "Aspect ratio", auto: true, role: "shape" },
       {
         field: "megapixels",
         type: "number",
@@ -104,12 +108,24 @@ export function autoToolForKind(kind?: string | null): Tool {
         max: 4,
         step: 0.25,
         unit: "MP",
+        role: "resolution",
+        promoted: true,
       },
     )
   } else if (makes === "video") {
     fields.push(
-      { field: "aspect_ratio", type: "shape", label: "Aspect ratio", auto: true },
-      { field: "duration", type: "number", label: "Duration", auto: true, min: 1, max: 20, step: 1, unit: "s" },
+      { field: "aspect_ratio", type: "shape", label: "Aspect ratio", auto: true, role: "shape" },
+      {
+        field: "duration",
+        type: "number",
+        label: "Duration",
+        auto: true,
+        min: 1,
+        max: 20,
+        step: 1,
+        unit: "s",
+        role: "duration",
+      },
     )
   } else {
     fields.push({
@@ -121,23 +137,84 @@ export function autoToolForKind(kind?: string | null): Tool {
       max: 120,
       step: 1,
       unit: "s",
+      role: "duration",
     })
   }
-  fields.push({ field: "seed", type: "seed", label: "Seed", auto: true, advanced: true })
+  fields.push({ field: "seed", type: "seed", label: "Seed", auto: true, advanced: true, role: "seed" })
+  return fields
+}
+
+function fallbackAutoTool(makes: "image" | "video" | "audio", base?: Tool): Tool {
+  const name = makes === "video" ? "shot_1" : makes === "audio" ? "audio_1" : "image_1"
   return {
     id: AUTO_TOOL,
     package: "cozy",
     function: "auto",
     release: "",
-    name,
     label: AUTO_TOOL_LABEL,
     package_title: "Cozy",
+    description:
+      "Automatically choose the best model, checkpoint, LoRAs, and prompt for your intent at render time.",
+    hidden_in_palette: true,
+    no_enhance: true,
+    supports_edit: true,
+    ...base,
+    name,
     makes,
-    description: "Automatically choose the best model, checkpoint, LoRAs, and prompt for your intent at render time.",
-    local: false,
-    models: [],
-    fields,
+    fields: fallbackAutoFields(makes),
   }
+}
+
+/** Resolves the Calcifer-served `cozy/auto` descriptor scoped to `kind` (`"image"`, `"video"`, `"audio"`),
+ *  with a defensive loading/offline/older-Calcifer fallback so Auto controls never vanish or receive wrong-kind fields. */
+export function findAutoTool(
+  tools: Map<string, Tool> | Iterable<Tool> | undefined,
+  kind?: string | null,
+): Tool {
+  const normalized = kind?.trim().toLowerCase()
+  const makes: "image" | "video" | "audio" =
+    normalized === "video" ? "video" : normalized === "audio" ? "audio" : "image"
+  let base: Tool | undefined
+  if (tools instanceof Map) {
+    base = tools.get(AUTO_TOOL)
+  } else if (tools) {
+    for (const tool of tools) {
+      if (isAutoTool(tool.id)) {
+        base = tool
+        break
+      }
+    }
+  }
+  if (base) {
+    const scoped = base.kind_fields?.[makes]
+    if (scoped?.length) {
+      const name = makes === "video" ? "shot_1" : makes === "audio" ? "audio_1" : "image_1"
+      return { ...base, makes, name, fields: scoped }
+    }
+    if (!base.kind_fields && base.makes === makes) {
+      return base
+    }
+    // Older Calcifer returned an image-only `cozy/auto` without `kind_fields`:
+    // never serve image fields (`megapixels`, no `duration`) for video/audio boxes.
+    return fallbackAutoTool(makes, base)
+  }
+  return fallbackAutoTool(makes)
+}
+
+/** Looks up a tool descriptor from Calcifer's `/v1/tools` catalog, scoping `cozy/auto` by media `kind`. */
+export function lookupTool(
+  tools: Map<string, Tool> | Iterable<Tool> | undefined,
+  toolId?: string | null,
+  kind?: string | null,
+): Tool | undefined {
+  if (!toolId) return undefined
+  if (isAutoTool(toolId)) return findAutoTool(tools, kind)
+  if (!tools) return undefined
+  if (tools instanceof Map) return tools.get(toolId)
+  for (const tool of tools) {
+    if (tool.id === toolId) return tool
+  }
+  return undefined
 }
 
 /** Short human-readable model leaf name: `org/nova-anime-xl@1.0` -> `nova-anime-xl`. */
@@ -227,6 +304,8 @@ export function resolvePrimaryModelSlot(tool?: Tool): string | undefined {
   if (!tool) return undefined
   const slots: ToolModel[] = tool.models?.length ? tool.models : tool.model ? [tool.model] : []
   if (!slots.length) return undefined
+  const declaredPrimary = slots.find((slot) => slot.primary && !isAuxiliaryModelSlot(slot.slot))
+  if (declaredPrimary) return slotLeaf(declaredPrimary.slot)
   for (const preferred of PRIMARY_MODEL_SLOTS) {
     const found = slots.find((slot) => slotLeaf(slot.slot).toLowerCase() === preferred)
     if (found) return slotLeaf(found.slot)

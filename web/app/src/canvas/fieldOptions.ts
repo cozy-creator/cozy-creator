@@ -78,9 +78,51 @@ function hasPromptField(fields: readonly ToolField[]): boolean {
   )
 }
 
+export interface VisibilityContext {
+  hasImageRefs?: boolean
+  hasEditRef?: boolean
+  hasRefs?: boolean
+  values?: Record<string, unknown>
+}
+
+/** Evaluates a declarative `visible_when` predicate from `cozy.package/1` (`ToolField.visible_when` / `ToolModel.visible_when`). */
+export function matchesVisibleWhen(predicate: string | null | undefined, ctx: VisibilityContext): boolean {
+  const expr = predicate?.trim()
+  if (!expr) return true
+  const negated = expr.startsWith("!")
+  const body = (negated ? expr.slice(1) : expr).trim()
+  if (!body) return true
+
+  let result: boolean
+  const eq = body.indexOf("==")
+  const neq = body.indexOf("!=")
+  if (eq > 0) {
+    const key = body.slice(0, eq).trim()
+    const want = body.slice(eq + 2).trim()
+    result = String(ctx.values?.[key] ?? "") === want
+  } else if (neq > 0) {
+    const key = body.slice(0, neq).trim()
+    const want = body.slice(neq + 2).trim()
+    result = String(ctx.values?.[key] ?? "") !== want
+  } else if (body === "has_image_refs") {
+    result = Boolean(ctx.hasImageRefs)
+  } else if (body === "has_edit_ref") {
+    result = Boolean(ctx.hasEditRef)
+  } else if (body === "has_refs") {
+    result = Boolean(ctx.hasRefs)
+  } else if (ctx.values) {
+    const val = ctx.values[body]
+    result = typeof val === "boolean" ? val : hasNonEmptyValue(val)
+  } else {
+    result = true
+  }
+  return negated ? !result : result
+}
+
 /** Whether a top-level tool field applies to the box's current inputs:
  *  - Fields declared `hidden` (e.g. `prompt_upsampling` / `magic_prompt` on builtin image models)
  *    stay out of the Focus UI while remaining callable via API/CLI.
+ *  - Declarative `visible_when` predicates are evaluated against current mentions and field values.
  *  - Redundant single-asset `slot` drop-boxes on prompt-bearing tools (where inline `<slot-name:asset>`
  *    mentions work) stay hidden when empty, while remaining visible on promptless tools (e.g. BiRefNet,
  *    upscalers), on plain-`words` tools without inline slot mentions, or whenever a legacy saved asset
@@ -91,6 +133,14 @@ function hasPromptField(fields: readonly ToolField[]): boolean {
  *    mention or the user explicitly set a non-default value. */
 export function isFieldRelevant(field: ToolField, fields: readonly ToolField[], values: Record<string, unknown>): boolean {
   if (field.hidden) return false
+  if (field.visible_when) {
+    const mentions = promptMentions(fields, values)
+    const hasRefs = mentions.length > 0 || hasNonEmptyValue(values.image)
+    const hasEditRef = mentions.some((m) => mentionRoleOf(m).kind === "edit")
+    if (!matchesVisibleWhen(field.visible_when, { hasImageRefs: hasRefs, hasEditRef, hasRefs, values })) {
+      return hasExplicitNonDefault(field, values)
+    }
+  }
   if (field.type === "slot" && !field.multiple && hasPromptField(fields)) {
     return hasNonEmptyValue(values[field.field])
   }

@@ -86,6 +86,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(false, &["seed"])
         .with_prompting("video")
         .with_tool("Hy-Nomas", "video")
+        .with_router_priority(70)
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"},{\"name\":\"session_id\",\"type\":\"str\"},{\"name\":\"turn_index\",\"type\":\"int\"},{\"name\":\"decoder\",\"type\":\"str\"}]}"),
     quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
 ];
