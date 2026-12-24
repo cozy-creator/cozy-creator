@@ -775,6 +775,7 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
         terms: vec![format!("model.model={}", crate::vlm::default_qwen4_checkpoint())],
         project: ask.project.clone(),
         agreed: ask.agreed.clone(),
+        plain: ask.plain,
         ..Default::default()
     }
 }

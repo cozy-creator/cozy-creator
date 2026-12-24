@@ -32,7 +32,7 @@ pub enum Class {
 /// How a missing tool is installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Install {
-    /// cozy fetches its pinned build on first need.
+    /// cozy fetches its pinned build: `cozy doctor --fix`, or Calcifer as it starts.
     Fetched,
     /// The OS package that carries it (`system_install` spells the command).
     System(&'static str),
@@ -80,7 +80,7 @@ pub const TOOLS: &[Tool] = &[
         name: "ffmpeg",
         side: Side::Computer,
         class: Class::Optional,
-        cost: "uploads go untrimmed (larger, slower)",
+        cost: "no video renders, cuts or thumbnails, and uploads go untrimmed",
         install: Install::Fetched,
         probe: |tools, path| ffmpeg(tools, path).map(|(ffmpeg, _)| ffmpeg),
     },
@@ -310,43 +310,61 @@ pub fn ffmpeg_dir(tools: &Path) -> PathBuf {
     tools.join("ffmpeg").join(FFMPEG_VERSION)
 }
 
-/// ffmpeg and ffprobe together: the pinned build in `tools`, else the pair on `path`.
-pub fn ffmpeg(tools: &Path, path: &[PathBuf]) -> Option<(Found, PathBuf)> {
-    let pinned = ffmpeg_dir(tools);
-    std::iter::once(pinned.as_path())
-        .chain(path.iter().map(PathBuf::as_path))
-        .find_map(|dir| {
-            let (ffmpeg, ffprobe) = (dir.join(exe("ffmpeg")), dir.join(exe("ffprobe")));
-            if !executable(&ffmpeg) || !executable(&ffprobe) {
-                return None;
-            }
-            let version = version_of(&ffmpeg)?;
-            Some((
-                Found {
-                    path: ffmpeg,
-                    version,
-                },
-                ffprobe,
-            ))
-        })
+/// The system folders cozy runs programs from. A model process gets these and never the person's own `PATH` (cl-1379), except on
+/// Windows, where it needs the host's to find its DLLs.
+const SYSTEM_FOLDERS: &[&str] = if cfg!(windows) {
+    &[]
+} else if cfg!(target_os = "macos") {
+    &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+} else {
+    &["/usr/local/bin", "/usr/bin", "/bin"]
+};
+
+/// Where cozy looks for ffmpeg, first to last: its own build in `tools`, the system's folders, then `path`.
+pub fn ffmpeg_folders(tools: &Path, path: &[PathBuf]) -> Vec<PathBuf> {
+    let system = SYSTEM_FOLDERS.iter().map(PathBuf::from);
+    std::iter::once(ffmpeg_dir(tools)).chain(system).chain(path.iter().cloned()).collect()
 }
 
-/// Whether the ffmpeg at `ffmpeg` has an encoder named `encoder`.
-pub fn ffmpeg_encodes(ffmpeg: &Path, encoder: &str) -> bool {
-    let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-encoders"])
-        .output();
-    out.is_ok_and(|out| {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|line| line.split_whitespace().nth(1) == Some(encoder))
-    })
+/// The ffmpeg all of cozy uses, with its ffprobe: the first in `ffmpeg_folders` that works.
+pub fn ffmpeg(tools: &Path, path: &[PathBuf]) -> Option<(Found, PathBuf)> {
+    working_ffmpeg(&ffmpeg_folders(tools, path))
+}
+
+/// The first ffmpeg in `folders` that works, with its ffprobe.
+pub fn working_ffmpeg(folders: &[PathBuf]) -> Option<(Found, PathBuf)> {
+    folders.iter().find_map(|folder| ffmpeg_in(folder)?.1.ok())
+}
+
+/// The ffmpegs that come before the first that works, and why each doesn't: all there are when none does.
+pub fn failing_ffmpegs(folders: &[PathBuf]) -> Vec<(PathBuf, String)> {
+    let mut failing: Vec<(PathBuf, String)> = Vec::new();
+    for (ffmpeg, works) in folders.iter().filter_map(|folder| ffmpeg_in(folder)) {
+        match works {
+            Ok(_) => break,
+            // /bin is often /usr/bin.
+            Err(_) if failing.iter().any(|(other, _)| other.canonicalize().ok() == ffmpeg.canonicalize().ok()) => {}
+            Err(why) => failing.push((ffmpeg, why)),
+        }
+    }
+    failing
+}
+
+/// The ffmpeg in `folder`, if there is one: with its ffprobe when it runs, encodes H.264 and has ffprobe beside it, else why not.
+fn ffmpeg_in(folder: &PathBuf) -> Option<(PathBuf, Result<(Found, PathBuf), String>)> {
+    let ffmpeg = on_path("ffmpeg", std::slice::from_ref(folder))?.path;
+    let ffprobe = ffmpeg.with_file_name(exe("ffprobe"));
+    let works = match executable(&ffprobe) {
+        true => ffmpeg_version(&ffmpeg).map(|version| (Found { path: ffmpeg.clone(), version }, ffprobe)),
+        false => Err("it has no ffprobe beside it".into()),
+    };
+    Some((ffmpeg, works))
 }
 
 /// The words that install `tool` here.
 pub fn install_hint(tool: &Tool, path: &[PathBuf]) -> String {
     match tool.install {
-        Install::Fetched => "cozy fetches it when a feature first needs it".into(),
+        Install::Fetched => "cozy doctor --fix".into(),
         Install::System(package) => system_install(package, path)
             .unwrap_or_else(|| format!("install {package} with this computer's package manager")),
         Install::Note(text) => format!("install {text}"),
@@ -435,30 +453,39 @@ fn executable(file: &Path) -> bool {
     }
 }
 
-/// ffmpeg's version line, run once for each build of it: a lookup is asked for every file measured and every thumbnail, and starting a
-/// 100 MB static binary took seconds of an approval on Windows (e2e 44022988318). Read again once the file there is another.
-fn version_of(ffmpeg: &Path) -> Option<String> {
+/// The version line of an ffmpeg that runs and encodes H.264, else why it can't be used. One that works is kept for each build of it: a
+/// lookup is asked for every file measured and every thumbnail, and starting a 100 MB static binary took seconds of an approval on
+/// Windows (e2e 44022988318). One that doesn't is asked again each time: what it lacks is often another file, as while a package
+/// manager is still installing its libraries.
+fn ffmpeg_version(ffmpeg: &Path) -> Result<String, String> {
     use std::{collections::HashMap, sync::Mutex};
     type Build = (u64, Option<std::time::SystemTime>);
-    static READ: Mutex<Option<HashMap<PathBuf, (Build, String)>>> = Mutex::new(None);
-    let meta = std::fs::metadata(ffmpeg).ok()?;
+    static WORKS: Mutex<Option<HashMap<PathBuf, (Build, String)>>> = Mutex::new(None);
+    let meta = std::fs::metadata(ffmpeg).map_err(|error| error.to_string())?;
     let build = (meta.len(), meta.modified().ok());
-    if let Some((was, version)) = READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(ffmpeg)
+    if let Some((was, version)) = WORKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(ffmpeg)
         && *was == build
     {
-        return Some(version.clone());
+        return Ok(version.clone());
     }
-    let version = first_line(ffmpeg, &["-hide_banner", "-version"])?;
-    READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(ffmpeg.to_owned(), (build, version.clone()));
-    Some(version)
+    let version = ask_ffmpeg(ffmpeg)?;
+    WORKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(ffmpeg.to_owned(), (build, version.clone()));
+    Ok(version)
 }
 
-fn first_line(program: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .next()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
+/// Runs `ffmpeg -encoders`, which lists them on stdout and says its version on stderr.
+fn ask_ffmpeg(ffmpeg: &Path) -> Result<String, String> {
+    let out = Command::new(ffmpeg).arg("-encoders").output().map_err(|error| format!("it doesn't start: {error}"))?;
+    let (encoders, said) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        // As the loader says it, less the program's own path: "ffmpeg: libc.so.6: version `GLIBC_2.35' not found (required by ffmpeg)".
+        let own = ffmpeg.to_string_lossy();
+        let why = said.lines().map(str::trim).find(|line| !line.is_empty()).map_or_else(|| out.status.to_string(), str::to_owned);
+        let why = why.trim_start_matches(&format!("{own}: ")).trim_end_matches(&format!(" (required by {own})"));
+        return Err(format!("it doesn't start: {why}"));
+    }
+    if !encoders.lines().any(|line| line.split_whitespace().nth(1) == Some("libx264")) {
+        return Err("it can't encode H.264, as it has no libx264".into());
+    }
+    Ok(said.lines().find(|line| line.starts_with("ffmpeg version")).unwrap_or_default().trim().to_owned())
 }

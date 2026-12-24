@@ -539,6 +539,35 @@ fn allocate_arena_from_byte_lens(
         }
     }
 
+    // An F32 conv2d runs as many output rows at a time as its workspace holds, and every strip costs
+    // three kernel launches. Give it the largest gap free while it runs, up to all its rows. The
+    // arena doesn't grow, so the same plans fit.
+    for (idx, (node, choice)) in graph.nodes.iter().zip(choices).enumerate() {
+        if choice.kernel_id != "cuda_backend::conv2d_f32" {
+            continue;
+        }
+        let Some(ws) = workspace_slices.get_mut(&node.id) else {
+            continue;
+        };
+        let rows = node.outputs.first().and_then(|&v| graph.value_desc(v)?.shape.get(2).copied());
+        let mut busy: Vec<(u64, u64)> = Vec::new();
+        for slice in value_slices.values().filter(|v| v.len > 0 && v.first_def <= idx && idx <= v.last_use) {
+            busy.push((slice.offset, slice.end()?));
+        }
+        busy.sort_unstable();
+        busy.push((total_arena_bytes, total_arena_bytes));
+        let (mut free, mut best) = (0, (ws.len, ws.offset));
+        for (start, end) in busy {
+            let at = aligned_offset_from_base(base_va, free, align_bytes)?;
+            if start.saturating_sub(at) > best.0 {
+                best = (start - at, at);
+            }
+            free = free.max(end);
+        }
+        ws.offset = best.1;
+        ws.len *= (best.0 / ws.len).min(rows.unwrap_or(1).max(1) as u64);
+    }
+
     // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
     // `QkNormRope` outputs from their allocated roots.
     for &alias_val in alias_of.keys() {
@@ -1584,94 +1613,164 @@ pub fn plan_residency_ladder_with_policy(
             "strassen::planner ladder VRAM breakdown"
         );
     }
+    let untiled_quant_scratch_vmm =
+        round_vmm_window(required_quant_act_scratch_bytes(graph, arena))?;
+    let partial_max_k_with_scratch = if policy.allow_partial_resident_pin
+        && num_blocks >= 3
+        && untiled_quant_scratch_vmm > 0
+        && let Some(scratch_block_budget) = cap
+            .checked_sub(base_fixed_unstriped)
+            .and_then(|b| b.checked_sub(untiled_quant_scratch_vmm))
+    {
+        let k = find_max_pinned_prefix(&block_vmm_bytes, scratch_block_budget, 2)?;
+        (k >= 1 && num_blocks - k >= 2).then_some(k)
+    } else {
+        None
+    };
+    let double_buf_fits_with_scratch = policy.allow_double_buffered
+        && num_blocks >= 2
+        && untiled_quant_scratch_vmm > 0
+        && {
+            let db_base_peak = compute_tier_peak_vram(
+                arena.vmm_window_bytes,
+                pinned_non_block_vmm,
+                fixed_extra_vmm,
+                &block_vmm_bytes,
+                0,
+                2,
+            )?;
+            db_base_peak <= cap
+                && checked_add_u64(
+                    db_base_peak,
+                    untiled_quant_scratch_vmm,
+                    "FullDoubleBuffered peak + quant_act_scratch",
+                )? <= cap
+        };
+
     // Tier 1: FullResident (0 B/step, 0 B warm-to-warm).
+    // When `QuantActScratch` is needed for Pass B (`fused_mod_quant`) / cross-op quant reuse and
+    // `FullResident` only fits by silently dropping `QuantActScratch` to 0, prefer a lower tier
+    // that keeps `QuantActScratch` intact (preventing BF16 truncation drift across VRAM caps while
+    // preserving fused Modulate->INT8 speed).
     let full_resident_peak = if policy.allow_full_resident {
-        try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?
+        let full_base_peak = compute_tier_peak_vram(
+            arena.vmm_window_bytes,
+            pinned_non_block_vmm,
+            fixed_extra_vmm,
+            &block_vmm_bytes,
+            num_blocks,
+            0,
+        )?;
+        let full_would_drop_scratch = untiled_quant_scratch_vmm > 0
+            && full_base_peak <= cap
+            && checked_add_u64(
+                full_base_peak,
+                untiled_quant_scratch_vmm,
+                "FullResident peak + quant_act_scratch",
+            )? > cap;
+        if full_would_drop_scratch
+            && (partial_max_k_with_scratch.is_some() || double_buf_fits_with_scratch)
+        {
+            None
+        } else {
+            try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?
+        }
     } else {
         None
     };
 
     // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
     // Scans ALL candidate prefix lengths K using precomputed suffix maxima (no early break on
-    // nonmonotonic block sizes!).
+    // nonmonotonic block sizes!). Reserves `untiled_quant_scratch_vmm` first so greedy prefix
+    // pinning never drops `QuantActScratch` (and Pass B `fused_mod_quant`) just to pin one extra
+    // block when a scratch-preserving prefix or double-buffered tier fits.
     if policy.allow_partial_resident_pin && num_blocks >= 3 && base_fixed_unstriped <= cap {
         let block_budget = cap - base_fixed_unstriped;
-        let max_k = find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?;
-        if let Some(full_peak) = full_resident_peak {
-            // FullResident already fits; emit BOTH a high-pinning (~80%) AND a mid-pinning (~50%)
-            // step-down rung so runtime OOM under tight VRAM pins the maximum prefix that fits
-            // instead of dropping straight to 50% and leaving multi-GiB idle VRAM.
-            if num_blocks >= 4 {
-                let mut pushed_partial = false;
-                let high_k = ((num_blocks * 4) / 5).clamp(1, num_blocks - 3).min(max_k);
-                let mid_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
+        let skip_scratchless_partial = full_resident_peak.is_none()
+            && untiled_quant_scratch_vmm > 0
+            && partial_max_k_with_scratch.is_none()
+            && double_buf_fits_with_scratch;
+        if !skip_scratchless_partial {
+            let max_k = match partial_max_k_with_scratch {
+                Some(k) => k,
+                None => find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?,
+            };
+            if let Some(full_peak) = full_resident_peak {
+                // FullResident already fits; emit BOTH a high-pinning (~80%) AND a mid-pinning (~50%)
+                // step-down rung so runtime OOM under tight VRAM pins the maximum prefix that fits
+                // instead of dropping straight to 50% and leaving multi-GiB idle VRAM.
+                if num_blocks >= 4 {
+                    let mut pushed_partial = false;
+                    let high_k = ((num_blocks * 4) / 5).clamp(1, num_blocks - 3).min(max_k);
+                    let mid_k = (num_blocks / 2).clamp(1, num_blocks - 3).min(max_k);
+                    let mut prev_k: Option<usize> = None;
+                    for stepdown_k in [high_k, mid_k] {
+                        if prev_k == Some(stepdown_k) {
+                            continue;
+                        }
+                        if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
+                            if try_push_tier(
+                                ResidencyMode::PartialResidentPin {
+                                    pinned_prefix_blocks: stepdown_k,
+                                    tail_ring_slots: 2,
+                                },
+                                stepdown_k,
+                                2,
+                                arena,
+                                None,
+                            )?
+                            .is_some()
+                            {
+                                pushed_partial = true;
+                                prev_k = Some(stepdown_k);
+                            }
+                        }
+                    }
+                    if !pushed_partial && full_peak > base_fixed_unstriped {
+                        // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,
+                        // search ALL prefix lengths strictly cheaper than FullResident.
+                        let strict_block_budget = (full_peak - base_fixed_unstriped).saturating_sub(1);
+                        let alt_k = find_max_pinned_prefix(&block_vmm_bytes, strict_block_budget, 2)?;
+                        if alt_k >= 1 && num_blocks - alt_k >= 2 {
+                            let _ = try_push_tier(
+                                ResidencyMode::PartialResidentPin {
+                                    pinned_prefix_blocks: alt_k,
+                                    tail_ring_slots: 2,
+                                },
+                                alt_k,
+                                2,
+                                arena,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+            } else if max_k >= 1 && num_blocks - max_k >= 2 {
+                // Emit max_k plus stepped-down partial-pin rungs (~80% and ~50% of max_k) so a tight
+                // runtime OOM steps down smoothly by a few blocks instead of collapsing straight to
+                // `FullDoubleBuffered` (0 pinned blocks).
                 let mut prev_k: Option<usize> = None;
-                for stepdown_k in [high_k, mid_k] {
-                    if prev_k == Some(stepdown_k) {
+                let k_80 = ((max_k * 4) / 5).max(1);
+                let k_50 = (max_k / 2).max(1);
+                for cand_k in [max_k, k_80, k_50] {
+                    if prev_k == Some(cand_k) {
                         continue;
                     }
-                    if stepdown_k >= 1 && stepdown_k + 2 < num_blocks {
+                    if cand_k >= 1 && num_blocks - cand_k >= 2 {
                         if try_push_tier(
                             ResidencyMode::PartialResidentPin {
-                                pinned_prefix_blocks: stepdown_k,
+                                pinned_prefix_blocks: cand_k,
                                 tail_ring_slots: 2,
                             },
-                            stepdown_k,
+                            cand_k,
                             2,
                             arena,
                             None,
                         )?
                         .is_some()
                         {
-                            pushed_partial = true;
-                            prev_k = Some(stepdown_k);
+                            prev_k = Some(cand_k);
                         }
-                    }
-                }
-                if !pushed_partial && full_peak > base_fixed_unstriped {
-                    // For nonmonotonic sequences where `num_blocks / 2` lands before a giant block,
-                    // search ALL prefix lengths strictly cheaper than FullResident.
-                    let strict_block_budget = (full_peak - base_fixed_unstriped).saturating_sub(1);
-                    let alt_k = find_max_pinned_prefix(&block_vmm_bytes, strict_block_budget, 2)?;
-                    if alt_k >= 1 && num_blocks - alt_k >= 2 {
-                        let _ = try_push_tier(
-                            ResidencyMode::PartialResidentPin {
-                                pinned_prefix_blocks: alt_k,
-                                tail_ring_slots: 2,
-                            },
-                            alt_k,
-                            2,
-                            arena,
-                            None,
-                        )?;
-                    }
-                }
-            }
-        } else if max_k >= 1 && num_blocks - max_k >= 2 {
-            // Emit max_k plus stepped-down partial-pin rungs (~80% and ~50% of max_k) so a tight
-            // runtime OOM steps down smoothly by a few blocks instead of collapsing straight to
-            // `FullDoubleBuffered` (0 pinned blocks).
-            let mut prev_k: Option<usize> = None;
-            let k_80 = ((max_k * 4) / 5).max(1);
-            let k_50 = (max_k / 2).max(1);
-            for cand_k in [max_k, k_80, k_50] {
-                if prev_k == Some(cand_k) {
-                    continue;
-                }
-                if cand_k >= 1 && num_blocks - cand_k >= 2 {
-                    if try_push_tier(
-                        ResidencyMode::PartialResidentPin {
-                            pinned_prefix_blocks: cand_k,
-                            tail_ring_slots: 2,
-                        },
-                        cand_k,
-                        2,
-                        arena,
-                        None,
-                    )?
-                    .is_some()
-                    {
-                        prev_k = Some(cand_k);
                     }
                 }
             }

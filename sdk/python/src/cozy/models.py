@@ -1161,7 +1161,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen3",
         "function": "write",
         "title": "Qwen3",
-        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+        "summary": "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1205,7 +1205,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen3.5",
         "function": "write",
         "title": "Qwen3.5",
-        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+        "summary": "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -1293,7 +1293,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "qwen4",
         "function": "write",
         "title": "Qwen4",
-        "summary": "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+        "summary": "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
         "runtime": "native_llm",
         "output": "text",
         "internal": False,
@@ -2592,10 +2592,17 @@ class Qwen3QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen3WriteMessagesItem(TypedDict, total=False):
+    role: Literal["system", "user", "assistant"]
+    text: PromptInput
+    thinking: str
+
+
 class Qwen3WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
+    """Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before."""
 
     prompt: PromptInput
+    messages: Sequence[Qwen3WriteMessagesItem]
     thinking: bool
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
@@ -2605,6 +2612,7 @@ class Qwen3WriteRequest(TypedDict, total=False):
     top_k: int | None
     presence_penalty: float | None
     seed: int | None
+    schema: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2688,10 +2696,17 @@ class Qwen35QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen35WriteMessagesItem(TypedDict, total=False):
+    role: Literal["system", "user", "assistant"]
+    text: PromptInput
+    thinking: str
+
+
 class Qwen35WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
+    """Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before."""
 
     prompt: PromptInput
+    messages: Sequence[Qwen35WriteMessagesItem]
     thinking: bool
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
@@ -2700,6 +2715,7 @@ class Qwen35WriteRequest(TypedDict, total=False):
     top_p: float | None
     presence_penalty: float | None
     seed: int | None
+    schema: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2862,10 +2878,17 @@ class Qwen4QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen4WriteMessagesItem(TypedDict, total=False):
+    role: Literal["system", "user", "assistant"]
+    text: PromptInput
+    thinking: str
+
+
 class Qwen4WriteRequest(TypedDict, total=False):
-    """Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions."""
+    """Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before."""
 
     prompt: PromptInput
+    messages: Sequence[Qwen4WriteMessagesItem]
     thinking: bool
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None
     system: str
@@ -2874,6 +2897,7 @@ class Qwen4WriteRequest(TypedDict, total=False):
     top_p: float | None
     presence_penalty: float | None
     seed: int | None
+    schema: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -6546,6 +6570,7 @@ __all__: list[str] = [
     "Qwen35CaptionRequest",
     "Qwen35Models",
     "Qwen35QuantizeRequest",
+    "Qwen35WriteMessagesItem",
     "Qwen35WriteRequest",
     "Qwen36AskPromptsItem",
     "Qwen36AskRequest",
@@ -6560,6 +6585,7 @@ __all__: list[str] = [
     "Qwen3CaptionRequest",
     "Qwen3Models",
     "Qwen3QuantizeRequest",
+    "Qwen3WriteMessagesItem",
     "Qwen3WriteRequest",
     "Qwen4AskMessagesItem",
     "Qwen4AskPromptsItem",
@@ -6568,6 +6594,7 @@ __all__: list[str] = [
     "Qwen4CaptionRequest",
     "Qwen4Models",
     "Qwen4QuantizeRequest",
+    "Qwen4WriteMessagesItem",
     "Qwen4WriteRequest",
     "QwenImage2GenerateEditFrame",
     "QwenImage2GenerateRequest",
