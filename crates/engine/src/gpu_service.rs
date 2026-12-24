@@ -300,7 +300,8 @@ impl Plan {
         }
         // Derived again, so a preparation journaled under an earlier key shares executors too.
         if let Some(application) = plan.slots.first().map(|slot| slot.binding.application.clone()) {
-            plan.construction = construction(&plan.generation, &application, &plan.slots, plan.degree)?;
+            let construction_degree = if plan.executor_binary.is_some() { 1 } else { plan.degree };
+            plan.construction = construction(&plan.generation, &application, &plan.slots, construction_degree)?;
             plan.executor = match plan.executor_binary.as_deref() {
                 Some(binary) => unified_strassen_environment(binary, plan.degree)?,
                 None => environment(&plan.generation, &application, plan.degree)?,
@@ -326,17 +327,26 @@ impl Plan {
         if let Some(binary) = canonical_strassen_binary(native) {
             self.executor_binary = Some(binary.clone());
             self.executor = unified_strassen_environment(&binary, self.degree)?;
+            if self.construction.starts_with("gpu-") {
+                if let Some(application) = self.slots.first().map(|slot| slot.binding.application.clone()) {
+                    self.construction = construction(&self.generation, &application, &self.slots, 1)?;
+                }
+            }
         }
         Ok(())
     }
     /// The same plan on `degree` GPUs: the machine picks a root's width as it starts (cl-816).
+    /// For unified Option B Strassen plans (`executor_binary.is_some()`), every permanent worker
+    /// loads the identical single-GPU construction (`Load.devices = "0"`) while `OpGraph` hashes
+    /// `(rank, world_size)`, so `construction` stays invariant across `1 <-> 2 <-> 4` resizes (`cr-497`).
     pub(crate) fn at(mut self, degree: u32) -> io::Result<Self> {
         if degree == self.degree || self.degree == 0 || degree == 0 {
             return Ok(self);
         }
         let Some(application) = self.slots.first().map(|slot| slot.binding.application.clone()) else { return Ok(self) };
         self.degree = degree;
-        self.construction = construction(&self.generation, &application, &self.slots, degree)?;
+        let construction_degree = if self.executor_binary.is_some() { 1 } else { degree };
+        self.construction = construction(&self.generation, &application, &self.slots, construction_degree)?;
         self.executor = match self.executor_binary.as_deref() {
             Some(binary) => unified_strassen_environment(binary, degree)?,
             None => environment(&self.generation, &application, degree)?,
@@ -4211,13 +4221,14 @@ impl Pool {
                 Err(e) => return Err(e),
             }
         }
-        let construction = construction(&installed.generation, application, &planned, degree)?;
+        let executor_binary = canonical_strassen_binary(native_executor);
+        let construction_degree = if executor_binary.is_some() { 1 } else { degree };
+        let construction = construction(&installed.generation, application, &planned, construction_degree)?;
         let mut identity = serde_json::json!({"construction": construction, "entrypoint": entrypoint, "slots": planned, "sources": sources});
         if !unbound.is_empty() {
             identity["unbound"] = serde_json::json!(unbound);
         }
         let id = format!("plan-{}", canonical_digest(identity)?);
-        let executor_binary = canonical_strassen_binary(native_executor);
         let executor = match (planned.is_empty(), executor_binary.as_deref()) {
             (true, _) => construction.clone(),
             (false, Some(binary)) => unified_strassen_environment(binary, degree)?,
@@ -4455,6 +4466,25 @@ impl Pool {
             effective_size.refs = record.size.as_ref().and_then(|s| s.refs);
         }
         let workload_tokens = api::estimate::estimate_workload_tokens(&function, &effective_size);
+        let yieldable = is_checkpoint_yieldable_entrypoint(
+            &record.invocation.package,
+            &record.invocation.entrypoint,
+            uses_custom_gpu,
+        );
+        let total_steps = record
+            .invocation
+            .input
+            .get("steps")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f.round() as u64)))
+            .or_else(|| {
+                effective_size
+                    .values
+                    .get("steps")
+                    .copied()
+                    .filter(|f| f.is_finite() && *f >= 1.0)
+                    .map(|f| f.round() as u64)
+            })
+            .filter(|&s| s > 0);
         let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
         let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native);
         let scope_id = self.job_scope_id(engine, record);
@@ -4475,6 +4505,8 @@ impl Pool {
             enqueued_at: Tick(0),
             explicit_width,
             shared_llm_model,
+            yieldable,
+            total_steps,
             ..JobSpec::default()
         }
     }
@@ -5250,20 +5282,30 @@ impl Pool {
             on_liveness: Some(on_liveness),
             liveness_override: None,
         };
-        let _permanent_gpu_guard = self.mark_permanent_gpus_active(&grant.gang_gpus);
-        let exec_outcome = grant.execute_gang_with_stderr_end(payload);
-        drop(_permanent_gpu_guard);
+        // Drop `_permanent_gpu_guard` and sync resident accounting inside `before_release`
+        // STRICTLY BEFORE `JobPaused` or `JobFinished` notifies the reactor, so an immediately
+        // dispatched `High` job never sees `is_permanent_gpu_active(gpu) == true` and skips eviction!
+        let mut permanent_gpu_guard = Some(self.mark_permanent_gpus_active(&grant.gang_gpus));
+        let exec_outcome = grant.execute_gang_with_release_hook(payload, |failed_or_canceled, ok| {
+            drop(permanent_gpu_guard.take());
+            self.sync_permanent_rank_models(
+                &rank_identities,
+                &ordinals,
+                &plan.construction,
+                &manifests,
+                if failed_or_canceled { 0 } else { plan_gpu_bytes(plan) },
+                weightless_load && ok,
+            );
+            if failed_or_canceled {
+                for &ord in &ordinals {
+                    self.remove_resident_vram_on(ord as usize, None, &plan.construction);
+                }
+            }
+        });
+        drop(permanent_gpu_guard.take());
         engine.set_liveness(id, None);
         let reply = match exec_outcome {
             Ok(GangExecOutcome::Paused { next_step, total_steps, resume_rx }) => {
-                self.sync_permanent_rank_models(
-                    &rank_identities,
-                    &ordinals,
-                    &plan.construction,
-                    &manifests,
-                    plan_gpu_bytes(plan),
-                    weightless_load,
-                );
                 drop(driver);
                 let _ = engine.append_log(
                     id,
@@ -5279,17 +5321,6 @@ impl Pool {
             !f.poisoned.is_empty()
                 || f.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
         });
-        self.sync_permanent_rank_models(
-            &rank_identities,
-            &ordinals,
-            &plan.construction,
-            &manifests,
-            if reply_settled_failed_or_canceled { 0 } else { plan_gpu_bytes(plan) },
-            weightless_load && reply.is_ok(),
-        );
-        if reply_settled_failed_or_canceled {
-            for &ord in &ordinals { self.remove_resident_vram_on(ord as usize, None, &plan.construction); }
-        }
         // P1-1: NEVER call `returned_managed` before checking `reply` (avoids `result_custody_failed`).
         let (reply, primary_stderr_end) = match reply {
             Ok(pair) => pair,
@@ -7276,6 +7307,26 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
             engine.defer_completion(id, outcome, vec![birth])
         }
         _ => engine.finish(id, outcome).map(drop),
+    }
+}
+
+/// True ONLY for built-in native Strassen entrypoints wired to between-step checkpoint yield
+/// (`Command::Yield` -> `terminal == "paused"` -> `Invoke.resume_checkpoint`, `cr-497`).
+/// Unmigrated models (`qwen-image-2`, `qwen-lm`, `minimax-h3/upscale`, `.wasm` custom GPU, etc.)
+/// return `false` so `NodeScheduler` never sends `Command::Yield` to them.
+fn is_checkpoint_yieldable_entrypoint(package: &str, entrypoint: &str, uses_custom_gpu: bool) -> bool {
+    if uses_custom_gpu {
+        return false;
+    }
+    let Some(bp) = api::builtins::find(package) else {
+        return false;
+    };
+    let ep = entrypoint.trim();
+    match bp.package {
+        "_/minimax-h3" => !matches!(ep, "upscale" | "regenerate_shot"),
+        "_/orbit" => matches!(ep, "" | "orbit"),
+        "_/flux.3-klein" => matches!(ep, "" | "generate" | "generate_turbo" | "image" | "upscale"),
+        _ => false,
     }
 }
 
@@ -9300,7 +9351,41 @@ mod option_b_pool_tests {
 
         // B4a: explicit forced width 2 built by production `build_job_spec` carries `explicit_width = true`.
         let forced2 = pool.build_job_spec(&engine, &accept("r-forced2", 2, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 2, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        assert_eq!((forced2.allowed_widths.as_slice(), forced2.explicit_width), (&[2][..], true));
+        assert_eq!((forced2.allowed_widths.as_slice(), forced2.explicit_width, forced2.yieldable), (&[2][..], true, true));
+
+        // cr-497 review #3: unified Strassen `Plan::at(width)` keeps `plan.construction` invariant across 1 <-> 2 <-> 4!
+        let mut unified_plan = make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap());
+        unified_plan.construction = construction(&unified_plan.generation, &held_h3.record.application, &unified_plan.slots, 1).unwrap();
+        let at1 = unified_plan.clone().at(1).unwrap();
+        let at2 = unified_plan.clone().at(2).unwrap();
+        let at4 = at1.clone().at(4).unwrap();
+        assert_eq!(at1.construction, at2.construction, "1-GPU and 2-GPU unified Strassen plans must share construction hash");
+        assert_eq!(at2.construction, at4.construction, "2-GPU and 4-GPU unified Strassen plans must share construction hash");
+
+        // cr-497 review #2: per-entrypoint `yieldable` gating + `total_steps` extraction.
+        assert!(is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", false));
+        assert!(is_checkpoint_yieldable_entrypoint("minimax-h3", "edit", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/orbit", "orbit", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/flux.3-klein", "generate", false));
+        assert!(is_checkpoint_yieldable_entrypoint("flux-3-klein", "image", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "upscale", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "regenerate_shot", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen4", "ask", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", true));
+        let step_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "r-steps", digest: "sha256:r-steps",
+            invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "generate".into(), gpus: 1, input: serde_json::json!({"steps": 24}), ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let step_spec = pool.build_job_spec(&engine, &step_rec, &held_h3, &at1);
+        assert_eq!((step_spec.yieldable, step_spec.total_steps), (true, Some(24)));
+        let up_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "r-upscale", digest: "sha256:r-upscale",
+            invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "upscale".into(), gpus: 1, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        assert!(!pool.build_job_spec(&engine, &up_rec, &held_h3, &at1).yieldable);
         pool.stop().expect("stop pool");
     }
 

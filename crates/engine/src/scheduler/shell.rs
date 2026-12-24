@@ -304,7 +304,19 @@ impl GangGrant {
 
     /// Fan out across all `W` permanent workers, returning either settled `(frame, stderr_end)` or
     /// [`GangExecOutcome::Paused`] with a resume grant channel when cooperatively yielded (`cr-497`).
-    pub(crate) fn execute_gang_with_stderr_end(mut self, payload: GangInvokePayload) -> io::Result<GangExecOutcome> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn execute_gang_with_stderr_end(self, payload: GangInvokePayload) -> io::Result<GangExecOutcome> {
+        self.execute_gang_with_release_hook(payload, |_, _| {})
+    }
+
+    /// Like [`Self::execute_gang_with_stderr_end`], invoking `before_release(failed_or_canceled, ok)`
+    /// synchronously AFTER all ranks finish and STRICTLY BEFORE sending `JobPaused` or `JobFinished`
+    /// to the scheduler reactor (preventing any race with the next job dispatched onto these GPUs).
+    pub(crate) fn execute_gang_with_release_hook(
+        mut self,
+        payload: GangInvokePayload,
+        before_release: impl FnOnce(bool, bool),
+    ) -> io::Result<GangExecOutcome> {
         self.finished = true;
         let ranks = std::mem::take(&mut self.ranks);
         let stderr_end = AtomicU64::new(0);
@@ -319,6 +331,7 @@ impl GangGrant {
             &self.checkpoint_dir,
         ) {
             GangRunResult::Paused { gpu, checkpoint_path, next_step, total_steps } => {
+                before_release(false, true);
                 let (resume_tx, resume_rx) = mpsc::channel();
                 let resume_action = JobAction::OnDispatch(Box::new(move |r| {
                     let _ = resume_tx.send(r);
@@ -342,6 +355,11 @@ impl GangGrant {
                 Ok(GangExecOutcome::Paused { next_step, total_steps, resume_rx })
             }
             GangRunResult::Settled { ok, detail, result } => {
+                let failed_or_canceled = result.as_ref().is_ok_and(|f| {
+                    !f.poisoned.is_empty()
+                        || f.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
+                });
+                before_release(failed_or_canceled, result.is_ok());
                 let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
                     job_id: self.job_id,
                     ok,
@@ -2465,6 +2483,7 @@ impl Reactor {
                 }
                 CoreCommand::YieldWorkerJob {
                     job_id,
+                    attempt_id,
                     gpu,
                     worker_incarnation,
                     reason,
@@ -2476,8 +2495,10 @@ impl Reactor {
                         a.yielded.store(true, Ordering::Release);
                     }
                     let request_id = self.active_request_id(job_id);
+                    let wire_attempt_id = (attempt_id.0 > 0).then_some(attempt_id);
                     tracing::debug!(
                         job_id = job_id.0,
+                        attempt_id = attempt_id.0,
                         %gpu,
                         worker_incarnation,
                         %reason,
@@ -2486,10 +2507,14 @@ impl Reactor {
                     if let Err(err) = self.send_worker_wire(
                         &gpu,
                         worker_incarnation,
-                        &WireCommand::Yield(WireYield { request_id }),
+                        &WireCommand::Yield(WireYield {
+                            request_id,
+                            attempt_id: wire_attempt_id,
+                        }),
                     ) {
                         tracing::warn!(
                             job_id = job_id.0,
+                            attempt_id = attempt_id.0,
                             %gpu,
                             worker_incarnation,
                             "failed to send Yield command: {err}"
@@ -3763,7 +3788,10 @@ fn handle_worker_frame(
             };
             if let Some((rank, job_id, on_progress)) = cb_info {
                 if let Some(phase) = frame.phase {
-                    let step_ms = frame.step_ms.filter(|m| *m > 0.0).map(|m| m as u64);
+                    let step_ms = frame
+                        .step_ms
+                        .filter(|m| m.is_finite() && *m > 0.0)
+                        .map(|m| (m.round() as u64).max(1));
                     let remaining_ms = match (frame.position, frame.total, step_ms) {
                         (Some(pos), Some(tot), Some(ms)) if tot > pos => {
                             Some((tot - pos).saturating_mul(ms))
@@ -3971,7 +3999,7 @@ mod tests {
         invokes_seen: Arc<Mutex<Vec<(PhysicalGpuId, u32, u32, Option<NcclBootstrap>)>>>,
         loads_seen: Arc<Mutex<Vec<(PhysicalGpuId, u64, String, Vec<String>)>>>,
         invoke_leases_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Vec<String>)>>>,
-        yield_cmds_seen: Arc<Mutex<Vec<(PhysicalGpuId, String)>>>,
+        yield_cmds_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Option<executor_api::AttemptId>)>>>,
         resume_checkpoints_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, u32, Option<PathBuf>, bool)>>>,
         request_gates: Arc<Mutex<BTreeMap<String, Arc<(Mutex<RequestGateState>, Condvar)>>>>,
         behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
@@ -4368,7 +4396,7 @@ mod tests {
                             Some(Frame { event: Some(WireEvent::NcclCommAborted), reply: "abort_nccl_comm".into(), ok: true, quiescent: true, comm_id: a.comm_id, comm_generation: a.comm_generation, gang_gpus: a.gang_gpus, hello: Hello { gpu_uuid: g_clone.0.clone(), worker_incarnation: incarnation, ..Hello::default() }, ..Frame::default() })
                         }
                         WireCommand::Yield(y) => {
-                            yield_cmds_seen.lock().unwrap().push((g_clone.clone(), y.request_id.clone()));
+                            yield_cmds_seen.lock().unwrap().push((g_clone.clone(), y.request_id.clone(), y.attempt_id));
                             let rg = request_gates.lock().unwrap()
                                 .entry(y.request_id)
                                 .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
@@ -4903,8 +4931,11 @@ mod tests {
         assert_eq!(bg_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-run-bg-video"));
         assert!(wait_until(Duration::from_secs(3), || !bg.yield_flag.load(Ordering::Acquire) && records.lock().unwrap().len() >= 3));
 
-        // Verify Yield command was sent to GPU 0, resume_checkpoint existed on disk during resume, and was deleted after completion!
-        assert_eq!(spawner.yield_cmds_seen.lock().unwrap().as_slice(), &[(gpu_id(0), "run-bg-video".to_owned())]);
+        // Verify Yield command was sent to GPU 0 with fenced `attempt_id`, resume_checkpoint existed on disk during resume, and was deleted after completion!
+        assert_eq!(
+            spawner.yield_cmds_seen.lock().unwrap().as_slice(),
+            &[(gpu_id(0), "run-bg-video".to_owned(), Some(executor_api::AttemptId(1)))]
+        );
         let resumed_ckpts = spawner.resume_checkpoints_seen.lock().unwrap().clone();
         assert_eq!(resumed_ckpts.len(), 1);
         assert!(resumed_ckpts[0].4, "checkpoint file must exist on disk when resumed rank 0 invokes");
@@ -4957,8 +4988,11 @@ mod tests {
         assert_eq!(l2.gpu, gpu_id(1), "High should reclaim non-rank-0 GPU 1 while Regular keeps rank 0");
         let bg2_frame = rx_g2.recv_timeout(Duration::from_secs(5)).expect("shrunk gang finished").expect("bg2 ok");
         assert_eq!(bg2_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-bg-2gpu"));
-        // Yield was sent ONLY to rank 0 (GPU 0), and resumed width was 1 on GPU 0 with existing checkpoint!
-        assert_eq!(sp2.yield_cmds_seen.lock().unwrap().as_slice(), &[(gpu_id(0), "bg-2gpu".to_owned())]);
+        // Yield was sent ONLY to rank 0 (GPU 0) with fenced `attempt_id`, and resumed width was 1 on GPU 0 with existing checkpoint!
+        assert_eq!(
+            sp2.yield_cmds_seen.lock().unwrap().as_slice(),
+            &[(gpu_id(0), "bg-2gpu".to_owned(), Some(executor_api::AttemptId(1)))]
+        );
         let resumed2 = sp2.resume_checkpoints_seen.lock().unwrap().clone();
         assert_eq!(resumed2.len(), 1);
         assert_eq!((resumed2[0].0.clone(), resumed2[0].2, resumed2[0].4), (gpu_id(0), 1, true));

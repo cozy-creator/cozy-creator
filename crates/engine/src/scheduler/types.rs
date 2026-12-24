@@ -217,8 +217,12 @@ impl JobPriority {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Complete deterministic scheduling specification for one submitted job (`cl-1443`, `cr-497`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JobSpec {
     pub id: JobId,
     pub scope_id: ScopeId,
@@ -247,6 +251,12 @@ pub struct JobSpec {
     /// persistent worker (`WorkerLlmHost`) concurrently across multiple active chats (`cr-445`).
     #[serde(default)]
     pub shared_llm_model: bool,
+    /// True ONLY when this job's entrypoint supports cooperative between-step checkpoint yield
+    /// (`Command::Yield` -> `terminal == "paused"` -> `Invoke.resume_checkpoint`, `cr-497`).
+    /// Unmigrated models set `false` so `NodeScheduler` never sends `Command::Yield` or latches
+    /// `Busy { yielding: true }` on them.
+    #[serde(default = "default_true")]
+    pub yieldable: bool,
     /// Optional total denoising step count for yield/expansion gating (`cr-497`).
     #[serde(default)]
     pub total_steps: Option<u64>,
@@ -256,6 +266,36 @@ pub struct JobSpec {
     /// Optional override for cold expand attach latency in ms.
     #[serde(default)]
     pub est_attach_cold_ms: Option<u64>,
+}
+impl Default for JobSpec {
+    fn default() -> Self {
+        Self {
+            id: JobId::default(),
+            scope_id: ScopeId::default(),
+            caller_id: None,
+            priority: JobPriority::default(),
+            enqueued_at: Tick::default(),
+            model_key: String::new(),
+            allowed_widths: Vec::new(),
+            estimated_one_gpu_ms: None,
+            workload_tokens: 0,
+            cold_load_ms: 0,
+            per_rank_vram_bytes: 0,
+            concurrent_vram_bytes: 0,
+            per_rank_host_ram_bytes: 0,
+            per_rank_host_ram_credit_bytes: 0,
+            shared_slab_key: None,
+            shared_slab_bytes: 0,
+            preferred_gpus: Vec::new(),
+            is_gang_capable: false,
+            explicit_width: false,
+            shared_llm_model: false,
+            yieldable: true,
+            total_steps: None,
+            est_attach_warm_ms: None,
+            est_attach_cold_ms: None,
+        }
+    }
 }
 impl JobSpec {
     /// Maximum optional per-rank host-RAM credit ceiling (`>= per_rank_host_ram_bytes`).
@@ -479,6 +519,9 @@ pub enum Command {
     /// Send `Command::Yield` to rank 0 so the gang pauses cleanly at the next step boundary (`cr-497`).
     YieldWorkerJob {
         job_id: JobId,
+        /// Monotonic attempt fencing ID matching `DispatchGangRank.attempt_id` (`cr-497`).
+        #[serde(default)]
+        attempt_id: AttemptId,
         gpu: PhysicalGpuId,
         worker_incarnation: u64,
         reason: String,

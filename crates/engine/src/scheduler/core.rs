@@ -420,7 +420,8 @@ impl Core {
     }
 
     fn running_job_is_yieldable_structurally(&self, job_id: JobId, run: &RunningJob) -> bool {
-        run.canceling.is_none()
+        run.spec.yieldable
+            && run.canceling.is_none()
             && run.standalone_on_gpu.is_none()
             && run.coresident_on.is_none()
             && !self.parent_suspended.contains_key(&job_id)
@@ -2452,6 +2453,14 @@ impl Core {
             jobs.push(self.running_to_runnable(jid, run));
         }
         for (&jid, p) in &self.paused {
+            let remaining_one_gpu_ms = p.spec.estimated_one_gpu_ms.map(|ms| {
+                if p.total_steps > 0 && p.next_step < p.total_steps {
+                    let rem = u64::from(p.total_steps - p.next_step);
+                    ms.saturating_mul(rem).div_ceil(u64::from(p.total_steps)).max(1)
+                } else {
+                    ms
+                }
+            });
             jobs.push(RunnableJob {
                 id: jid,
                 priority: p.spec.priority.to_tier(),
@@ -2462,7 +2471,7 @@ impl Core {
                 is_gang_capable: p.spec.is_gang_capable,
                 explicit_width: p.spec.explicit_width,
                 workload_tokens: p.spec.workload_tokens,
-                estimated_one_gpu_ms: p.spec.estimated_one_gpu_ms,
+                estimated_one_gpu_ms: remaining_one_gpu_ms,
                 cold_load_ms: p.spec.cold_load_ms,
                 per_rank_vram_bytes: p.spec.per_rank_vram_bytes,
                 per_rank_host_ram_bytes: p.spec.per_rank_host_ram_bytes,
@@ -2599,6 +2608,7 @@ impl Core {
                         if let Some(r) = self.gpus.get(r0).filter(|r| r.is_live()) {
                             cmds.push(Command::YieldWorkerJob {
                                 job_id: yd.job_id,
+                                attempt_id: run.attempt_id,
                                 gpu: r0.clone(),
                                 worker_incarnation: r.incarnation,
                                 reason: yd.reason.as_str().to_owned(),
@@ -2798,7 +2808,12 @@ mod tests {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 64);
         let mut reg = job(1, JobPriority::Normal, "minimax-h3", vec![1]);
         reg.total_steps = Some(20);
-        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(reg))), vec![JobId(1)]);
+        let init_cmds = c.apply(Tick(10), Event::SubmitJob(reg));
+        assert_eq!(dispatched(&init_cmds), vec![JobId(1)]);
+        let init_attempt = init_cmds.iter().find_map(|x| match x {
+            Command::DispatchGangRank { job_id: JobId(1), attempt_id, .. } => Some(*attempt_id),
+            _ => None,
+        }).expect("initial attempt_id");
         let _ = c.apply(
             Tick(11),
             Event::JobProgress {
@@ -2809,9 +2824,13 @@ mod tests {
                 remaining_ms: Some(27_000),
             },
         );
-        // High arrives -> emits YieldWorkerJob on rank 0 (GPU-0).
+        // High arrives -> emits YieldWorkerJob on rank 0 (GPU-0) fenced with `init_attempt`.
         let ycmds = c.apply(Tick(12), Event::SubmitJob(job(2, JobPriority::Interactive, "qwen35", vec![1])));
-        assert!(ycmds.iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), gpu: g, .. } if *g == gpu(0))));
+        assert!(ycmds.iter().any(|x| matches!(
+            x,
+            Command::YieldWorkerJob { job_id: JobId(1), attempt_id, gpu: g, .. }
+                if *attempt_id == init_attempt && *g == gpu(0)
+        )));
         assert!(c.is_job_yielding(JobId(1)));
         assert!(dispatched(&ycmds).is_empty());
 
@@ -2829,11 +2848,12 @@ mod tests {
         assert!(c.is_job_paused(JobId(1)));
         assert_eq!(dispatched(&pcmds), vec![JobId(2)]);
 
-        // Job 2 finishes -> Job 1 resumes seamlessly with `resume_checkpoint: Some(ckpt)`!
+        // Job 2 finishes -> Job 1 resumes seamlessly with `resume_checkpoint: Some(ckpt)` and a strictly newer `attempt_id`!
         let rcmds = c.apply(Tick(20), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         assert!(rcmds.iter().any(|x| matches!(
             x,
-            Command::DispatchGangRank { job_id: JobId(1), rank: 0, resume_checkpoint: Some(p), .. } if p == &ckpt
+            Command::DispatchGangRank { job_id: JobId(1), attempt_id, rank: 0, resume_checkpoint: Some(p), .. }
+                if *attempt_id > init_attempt && p == &ckpt
         )));
         assert!(!c.is_job_paused(JobId(1)));
     }
@@ -3572,5 +3592,28 @@ mod tests {
         assert!(dispatched(&reg).is_empty());
         let drain = cr.apply(Tick(7), Event::JobFinished { job_id: JobId(2), ok: false, detail: "canceled".into() });
         assert!(drain.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(3), worker_incarnation: 2, .. })));
+    }
+
+    #[test]
+    fn non_yieldable_job_spec_never_receives_yield_or_reports_yield_eta() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 48, 128);
+        let mut reg = job(1, JobPriority::Normal, "qwen-image-2", vec![1]);
+        reg.yieldable = false;
+        reg.total_steps = Some(20);
+        assert_eq!(dispatched(&c.apply(Tick(10), Event::SubmitJob(reg))), vec![JobId(1)]);
+        let _ = c.apply(
+            Tick(15),
+            Event::JobProgress {
+                job_id: JobId(1),
+                gpu: gpu(0),
+                phase: StagePhase::Denoise,
+                step_ms: Some(1_000),
+                remaining_ms: Some(18_000),
+            },
+        );
+        assert_eq!(c.gpu_status_overlays()[&gpu(0)].tier2_yield_eta_ms, None);
+        let cmds = c.apply(Tick(20), Event::SubmitJob(job(2, JobPriority::Interactive, "qwen4", vec![1])));
+        assert!(cmds.is_empty(), "non-yieldable job must never receive YieldWorkerJob: {cmds:?}");
+        assert!(!c.is_job_yielding(JobId(1)));
     }
 }

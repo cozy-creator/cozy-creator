@@ -235,6 +235,7 @@ pub fn plan_allocation(
 
     // Track per-GPU current running owner for disruption-minimizing reclamation scoring.
     let mut running_owner: BTreeMap<PhysicalGpuId, (JobId, Priority, usize, bool)> = BTreeMap::new();
+    let mut yielding_owner: BTreeMap<PhysicalGpuId, (JobId, Priority)> = BTreeMap::new();
     let mut pinned: BTreeSet<JobId> = BTreeSet::new();
     let mut yieldable_running: BTreeSet<JobId> = BTreeSet::new();
     let mut yielding_now: BTreeSet<JobId> = BTreeSet::new();
@@ -243,6 +244,9 @@ pub fn plan_allocation(
         if let JobRunState::Running { current_gpus, yielding, .. } = &job.state {
             if *yielding {
                 yielding_now.insert(job.id);
+                for g in current_gpus {
+                    yielding_owner.insert(g.clone(), (job.id, job.priority));
+                }
             } else if can_yield_job(job, now) {
                 yieldable_running.insert(job.id);
                 let widths = effective_widths(job, total_gpus);
@@ -261,7 +265,7 @@ pub fn plan_allocation(
     let mut placement_order: Vec<JobId> = Vec::new();
     let mut host = HostAccounting::new(gpus, ctx);
 
-    // Step 1: Lock pinned running jobs and in-flight CommInit reservations unconditionally.
+    // Step 1: Lock pinned running jobs, in-flight yielding jobs' live host RAM, and CommInit reservations.
     for job in jobs {
         if pinned.contains(&job.id) {
             if let JobRunState::Running { current_gpus, .. } = &job.state {
@@ -269,6 +273,13 @@ pub fn plan_allocation(
                 for g in current_gpus {
                     gpu_owner.insert(g.clone(), job.id);
                 }
+                host.commit_pinned(job, current_gpus, &gpu_by_id);
+                placed.insert(job.id);
+            }
+        } else if yielding_now.contains(&job.id) {
+            if let JobRunState::Running { current_gpus, .. } = &job.state {
+                // Still running until `JobPaused`/`JobFinished`: commit its live host RAM so
+                // concurrent dispatches onto OTHER idle GPUs cannot overcommit host memory!
                 host.commit_pinned(job, current_gpus, &gpu_by_id);
                 placed.insert(job.id);
             }
@@ -286,6 +297,15 @@ pub fn plan_allocation(
     let mut sim_last_model = ctx.last_non_interactive_model.clone();
     let mut sim_per_model = ctx.per_model_served.clone();
     let mut drained_for_same_or_lower: BTreeMap<PhysicalGpuId, (JobId, Priority)> = BTreeMap::new();
+    for job in jobs {
+        if yielding_now.contains(&job.id) {
+            for slot in gpus {
+                if slot.idle && slot.draining_for == Some(job.id) && !gpu_owner.contains_key(&slot.gpu) {
+                    drained_for_same_or_lower.insert(slot.gpu.clone(), (job.id, job.priority));
+                }
+            }
+        }
+    }
 
     // Helper: check if GPU `g` is free for a job of tier `prio` (respecting drain barriers from same/higher tier).
     let is_unclaimed_and_undrained = |g: &PhysicalGpuId,
@@ -364,6 +384,7 @@ pub fn plan_allocation(
             &gpu_by_id,
             &gpu_owner,
             &running_owner,
+            &yielding_owner,
             &drained_for_same_or_lower,
             ctx,
             total_gpus,
@@ -393,6 +414,7 @@ pub fn plan_allocation(
             &gpu_by_id,
             &gpu_owner,
             &running_owner,
+            &yielding_owner,
             &drained_for_same_or_lower,
             ctx,
             total_gpus,
@@ -453,6 +475,7 @@ pub fn plan_allocation(
                 &gpu_by_id,
                 &gpu_owner,
                 &running_owner,
+                &yielding_owner,
                 &drained_for_same_or_lower,
                 ctx,
                 total_gpus,
@@ -467,6 +490,7 @@ pub fn plan_allocation(
                     &gpu_by_id,
                     &gpu_owner,
                     &running_owner,
+                    &yielding_owner,
                     &drained_for_same_or_lower,
                     ctx,
                     total_gpus,
@@ -482,6 +506,7 @@ pub fn plan_allocation(
                     &gpu_by_id,
                     &gpu_owner,
                     &running_owner,
+                    &yielding_owner,
                     &drained_for_same_or_lower,
                     ctx,
                     total_gpus,
@@ -498,8 +523,8 @@ pub fn plan_allocation(
                     0
                 };
             } else {
-                // High job couldn't fit -> reserve drain target if multi-GPU and blocked by pinned jobs.
-                if let Some(drain_gpus) = find_drain_target(job, &ordered_gpus, &gpu_by_id, ctx, total_gpus, !pinned.is_empty()) {
+                // High job couldn't fit -> reserve drain target if multi-GPU and blocked by pinned/yielding jobs.
+                if let Some(drain_gpus) = find_drain_target(job, &ordered_gpus, &gpu_by_id, ctx, total_gpus, !pinned.is_empty() || !yielding_now.is_empty()) {
                     for g in drain_gpus {
                         if is_unclaimed_and_undrained(&g, job.id, Priority::High, true, &gpu_owner, &drained_for_same_or_lower)
                             && gpu_by_id[&g].idle
@@ -548,6 +573,7 @@ pub fn plan_allocation(
             &gpu_by_id,
             &gpu_owner,
             &running_owner,
+            &yielding_owner,
             &drained_for_same_or_lower,
             ctx,
             total_gpus,
@@ -624,6 +650,7 @@ pub fn plan_allocation(
             &gpu_by_id,
             &gpu_owner,
             &running_owner,
+            &yielding_owner,
             &drained_for_same_or_lower,
             ctx,
             total_gpus,
@@ -1096,6 +1123,7 @@ fn choose_placement(
     gpu_by_id: &BTreeMap<PhysicalGpuId, &GpuSlot>,
     gpu_owner: &BTreeMap<PhysicalGpuId, JobId>,
     running_owner: &BTreeMap<PhysicalGpuId, (JobId, Priority, usize, bool)>,
+    yielding_owner: &BTreeMap<PhysicalGpuId, (JobId, Priority)>,
     drains: &BTreeMap<PhysicalGpuId, (JobId, Priority)>,
     ctx: &AllocationContext,
     total_gpus: u32,
@@ -1125,7 +1153,16 @@ fn choose_placement(
                 return false;
             }
             match running_owner.get(*g) {
-                None => !s.idle || s.avail_vram_bytes >= job.per_rank_vram_bytes,
+                None => {
+                    if let Some(&(_, yprio)) = yielding_owner.get(*g) {
+                        match reclaim {
+                            ReclaimPolicy::FreeOnly => false,
+                            ReclaimPolicy::AllowUpTo(min_victim_prio) => yprio >= min_victim_prio,
+                        }
+                    } else {
+                        s.idle && s.avail_vram_bytes >= job.per_rank_vram_bytes
+                    }
+                }
                 Some(&(_, vprio, _, _)) => match reclaim {
                     ReclaimPolicy::FreeOnly => false,
                     ReclaimPolicy::AllowUpTo(min_victim_prio) => vprio >= min_victim_prio,
@@ -1168,7 +1205,7 @@ fn choose_placement(
                 };
                 cold + (m as f64) * scaling.at(w)
             });
-            let reclaimed_count = sub.iter().filter(|g| running_owner.contains_key(*g)).count();
+            let reclaimed_count = sub.iter().filter(|g| !gpu_by_id[*g].idle).count();
             Some((w, sub, eta, reclaimed_count))
         })
         .collect();
@@ -1735,5 +1772,35 @@ mod tests {
         let mut capped_ctx = ctx(1);
         capped_ctx.high_consecutive = MAX_CONSECUTIVE_HIGH;
         assert!(plan_allocation(&gpus, &[reg, high], &capped_ctx, Tick(100)).yields.is_empty());
+    }
+
+    #[test]
+    fn yielding_job_holds_host_ram_and_blocks_flex_from_claiming_or_draining_for_yielding_gpu() {
+        // 1. Live host RAM of a `yielding == true` job MUST stay committed so a concurrent job on
+        //    another idle GPU cannot overcommit host RAM before `JobPaused` releases it!
+        let gpus = vec![slot(0, false, &[]), slot(1, true, &[])];
+        let mut yielding_reg = running(1, Priority::Regular, vec![gpu(0)], vec![1], 15, 1_500);
+        yielding_reg.per_rank_host_ram_bytes = 48 * GIB;
+        if let JobRunState::Running { ref mut yielding, .. } = yielding_reg.state {
+            *yielding = true;
+        }
+        let mut other = queued(2, Priority::Regular, vec![1], 50);
+        other.per_rank_host_ram_bytes = 32 * GIB;
+        let mut tight_ctx = ctx(2);
+        tight_ctx.host_budget_limit_bytes = 64 * GIB;
+        let p_host = plan_allocation(&gpus, &[yielding_reg.clone(), other], &tight_ctx, Tick(100));
+        assert!(
+            p_host.dispatches.is_empty(),
+            "48 GiB yielding job + 32 GiB queued job exceeds 64 GiB host RAM and must not dispatch: {p_host:?}"
+        );
+
+        // 2. Flex (`FreeOnly`) MUST NOT claim a still-busy `yielding == true` GPU or place a
+        //    spurious `DrainingForGang` barrier on idle GPU 1 waiting for it!
+        let mut flex2 = queued(3, Priority::Flex, vec![2], 60);
+        flex2.is_gang_capable = true;
+        flex2.per_rank_host_ram_bytes = 4 * GIB;
+        let p_flex = plan_allocation(&gpus, &[yielding_reg, flex2], &ctx(2), Tick(100));
+        assert!(!p_flex.desired.contains_key(&JobId(3)), "Flex must never claim a yielding GPU: {p_flex:?}");
+        assert!(p_flex.drains.is_empty(), "Flex must not drain idle GPU 1 for a yielding GPU: {p_flex:?}");
     }
 }
