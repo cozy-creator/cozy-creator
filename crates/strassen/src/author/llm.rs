@@ -7798,7 +7798,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let mut read_rows: Vec<(usize, Option<Tensor<'r>>)> = Vec::new();
                     for &boundary in &checkpoint_ends {
                         let start = self.session.consumed;
-                        let want = Step { hidden: drafting, ..Step::default() };
+                        // Without logits a model returns a text encoder's output, not the head's rows.
+                        let want = Step { logits: drafting, hidden: drafting, ..Step::default() };
                         let out = read_text(host, self.session, model, boundary, want, &wrap_tensor)?;
                         read_rows.push((start, out.hidden));
                         // Hold the boundary privately through suffix execution and validation.
