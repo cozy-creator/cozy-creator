@@ -260,7 +260,7 @@ def half(p, tag):
 def change(p, side, kind, i, saved):
     """A new key, then decrypted: both read every file of the project. Is each saved edit still there, and does it run?"""
     r = {}; p.unlock(); s0 = [f.name for f in (p.view() or p.dir).rglob("*.damaged-*")]
-    p.passfile.write_text(f"probe-{os.urandom(8).hex()}"); a = p.cozy("vault", "rotate", "--passphrase-file", p.passfile, "--recovery-out", T / f"{p.dir.name}.again", "--json"); r["a new key"] = a.code == 0; p.unlock(); names, _ = boxes(p); r["then all saved edits are there"] = names is not None and not [n for n in saved if n not in names]
+    p.passfile.write_text(f"probe-{os.urandom(8).hex()}"); a = p.cozy("vault", "rotate", "--passphrase-file", p.passfile, "--recovery-out", T / f"{p.dir.name}-{time.time_ns()}.again", "--json"); r["a new key"] = a.code == 0; p.unlock(); names, _ = boxes(p); r["then all saved edits are there"] = names is not None and not [n for n in saved if n not in names]
     b = p.cozy("vault", "decrypt", "--json"); r["decrypted"] = b.code == 0; names, _ = boxes(p); r["then the saved edits are there"] = names is not None and not [n for n in saved if n not in names]; r["then it runs"] = run(p, f"{side} {kind} {i} decrypted", 40) == 0
     if s0: say(f"  {side} {kind} {i} changed with these kept: {s0}, after it: {[(f.name, f.stat().st_size) for f in p.dir.rglob('*.damaged-*')]}")
     for k, ok in r.items(): SEEN.setdefault((side, kind, "a new key and decrypted"), {}).setdefault(k, []).append(ok)

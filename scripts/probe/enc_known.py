@@ -3,7 +3,7 @@ import os, tarfile, hashlib
 os.environ.update(KINDS="none", SIDES="rc", LATER="mine", CHANGE="1", KIND="encrypted")
 from pathlib import Path
 exec((Path(__file__).with_name("enc_many.py")).read_text().split('\nfor side in os.environ.get("SIDES"')[0])
-MINE = HOMES["mine"].binary; h = HOMES["rc"]; h.start(); found = sorted(Path(os.environ["RUNNER_TEMP"], "bin").rglob("damaged-*/*.tgz")); say(len(found), "projects")
+MINE = HOMES["mine"].binary; h = HOMES["rc"]; h.start(); installed(h, Project(h, "plain-known", True)); found = sorted(Path(os.environ["RUNNER_TEMP"], "bin").rglob("damaged-*/*.tgz")); say(len(found), "projects")
 def there(tgz, name):
     to = T / "projects" / name; to.mkdir(parents=True)
     with tarfile.open(tgz) as t: t.extractall(to, filter="data")
@@ -15,7 +15,7 @@ for n, tgz in enumerate(found):
     tag = f"{tgz.parent.parent.name}/{tgz.parent.name[8:]}/{tgz.stem}"; p = there(tgz, f"known{n}"); o = p.unlock(); names, err = boxes(p); say(f"{tag}: the RC: unlock {o.code}, opens {names is not None} {err if names is None else ''}"); p.lock(); h.kill(signal.SIGTERM)
     switch(MINE); h.start(); ran(MINE); o = p.unlock(); names, err = boxes(p); say(f"  this build: unlock {o.code}, {names and len(names)} boxes {names} {err if names is None else ''}; kept: {left(p)}")
     f = tgz.with_suffix(".saved"); saved = json.loads(f.read_text()) if f.exists() else names or []
-    ok = judge(p, "mine", "known", n, 0, saved, True); half(p, tag); again(p, "mine", "known", n); check(f"{tag} opens and works", ok and names is not None, (names, err)); change(p, "mine", "known", n, names or []); p.lock()
+    ok = judge(p, "mine", "known", n, 0, saved, True); half(p, tag); again(p, "mine", "known", n); check(f"{tag} opens and works", ok and names is not None, (names, err)); change(p, "mine", "known", n, names or []); p.lock(); shutil.rmtree(p.dir, ignore_errors=True)  # One folder per project: the next part has it again.
     h.kill(signal.SIGTERM); switch(RC); h.start(); ran(RC)
     if names is not None: last = tgz
     if err and "malformed" in err: last = tgz
