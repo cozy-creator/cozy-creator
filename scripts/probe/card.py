@@ -78,7 +78,7 @@ class Project:
         """The same through the address that apps use, which gives the count of tokens; `after` a run, as the next question of its conversation."""
         body = {"model": A.tool.removeprefix("_/") + ("" if A.stand_in else ":" + A.model), "input": ask, "stream": True, **({} if A.stand_in else {"reasoning": {"effort": "none"}, "max_output_tokens": most, "temperature": 0}), **({"previous_response_id": "resp_" + after} if after else {})}
         t = time.time(); c = http.client.HTTPConnection(s.at.hostname, s.at.port, timeout=240); c.request("POST", f"/v1/projects/{s.id}/openai/responses", json.dumps(body), {"content-type": "application/json"}); r = c.getresponse(); d, done, said = [], {}, ""
-        if after and r.status == 404: return {"said": "", "status": json.loads(r.read())["error"]["code"]}
+        if after and r.status >= 300: v = json.loads(r.read())["error"]; return {"said": "", "status": f"{v['code']}: {v['message'][:200]}"}
         if r.status >= 300: raise SystemExit(f"{r.status} {r.read()[:600]}")
         for l in r:
             if l.startswith(b"data:"):
@@ -142,8 +142,9 @@ def held(b):
         check(f"{b}, {kind}: a run asked while the file is held completes", r["status"] == "completed", v); let or time.sleep(12)
         if b == "records": check(f"{b}, {kind}: its reader is told which file", any("objects.sqlite3" in str(m) for _, m in r["told"]), r["told"])
         q = []
-        def begin(): q.append(hold(p)); threading.Timer(8, lambda: drop(q[0][0])).start()
-        r = p.run(long(), 400, 60, begin); status, _, kept = p.text(r["run"]) if r["run"] else (None, None, ""); time.sleep(max(0, 9 - r["took"]))
+        def holding(p=p, q=q): q.append(hold(p)); time.sleep(8); drop(q[0][0])
+        def begin(): threading.Thread(target=holding).start()  # Beside the reader, which goes on reading.
+        r = p.run(long(), 400, 60, begin); status, _, kept = p.text(r["run"]) if r["run"] else (None, None, ""); time.sleep(max(0, 14 - r["took"]))
         v = {"build": b, "kind": kind, "how": "a write of 8 s in the middle of an answer", "other_program": q and q[0][1], "longest_ms": round(r["longest"] * 1e3), "status": status, "whole": bool(kept) and flat(kept) == flat(r["said"])}; HELD.append(v); keep("held", **v); say(v)
         check(f"{b}, {kind}: an answer goes on while the file is held", status == "completed" and v["whole"], v)
 def table(rows, head): return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head), *("| " + " | ".join(map(str, r)) + " |" for r in rows)])
