@@ -66,6 +66,7 @@ used_by = [
     "csrc/shims/ggml/fattn_vec_launcher.cuh",
     "csrc/shims/ggml/gdn_ssm_inst.cu",
     "csrc/shims/ggml/moe_rope_inst.cu",
+    "csrc/shims/ggml/top_k_inst.cu",
     "csrc/metal/ggml_bridge.metal",
     "csrc/metal/ggml_metal_abi_check.cpp",
     "scripts/build_metallib.sh",

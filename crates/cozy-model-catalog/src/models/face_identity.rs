@@ -71,11 +71,11 @@ const fn face_slot(
 }
 
 const FACE_DETECTOR_SLOT: SlotSpec = face_slot(
-    "face_detector", SlotKind::VisionEncoder, true, Some("opencv/yunet-2023mar@0.1.0"),
+    "face_detector", SlotKind::VisionEncoder, true, Some("opencv/yunet-2023mar@0.1.1"),
     "FaceDetector", &["face_detector"], &[("detect", &["face_detector"])],
 );
 const FACE_EMBEDDER_SLOT: SlotSpec = face_slot(
-    "face_embedder", SlotKind::VisionEncoder, true, Some("fal/auraface@0.1.0"),
+    "face_embedder", SlotKind::VisionEncoder, true, Some("fal/auraface@0.1.1"),
     "FaceEmbedder", &["face_embedder"], &[("embed", &["face_embedder"])],
 );
 const FACE_SWAPPER_SLOT: SlotSpec = face_slot(
@@ -129,4 +129,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::UTILITY,
 };

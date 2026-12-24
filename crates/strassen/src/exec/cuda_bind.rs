@@ -124,8 +124,10 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::batch_norm_2d" => (OpTag::BatchNorm2d, DENSE),
         "cuda_backend::adaptive_avg_pool_2d" => (OpTag::AdaptiveAvgPool2d, DENSE),
         "cuda_backend::interpolate_2d_bilinear" => (OpTag::Interpolate2dBilinear, DENSE),
+        "cuda_backend::interpolate_2d_bicubic" => (OpTag::Interpolate2dBicubic, DENSE),
         "cuda_backend::window_partition_shift" => (OpTag::WindowPartitionShift, BF16_F32),
         "cuda_backend::window_attention" => (OpTag::WindowAttention, BF16_F32),
+        "cuda_backend::window_attention_3d" => (OpTag::WindowAttention3d, HALF),
         "cuda_backend::window_unpartition_unshift" => (OpTag::WindowUnpartitionUnshift, BF16_F32),
         "cuda_backend::deform_conv2d" => (OpTag::DeformConv2d, BF16_F32),
         "cuda_backend::mul_spatial_gate" => (OpTag::MulSpatialGate, DENSE),
@@ -1715,11 +1717,15 @@ fn check_operands(
             nchw(outs[0], "pool output")?;
             shaped(outs[0], Some(&[b, c, 1, 1]), ins[0].dtype, "pool output")
         }
-        OpKind::Interpolate2dBilinear { out_h, out_w, .. } => {
+        OpKind::Interpolate2dBilinear { out_h, out_w, .. }
+        | OpKind::Interpolate2dBicubic { out_h, out_w, .. } => {
             arity(ins, outs, 1, 1)?;
-            let [b, c, _, _] = nchw(ins[0], "interpolate input")?;
+            let [b, c, in_h, in_w] = nchw(ins[0], "interpolate input")?;
             nchw(outs[0], "interpolate output")?;
             let expect = [b, c, *out_h, *out_w];
+            ensure(in_h > 0 && in_w > 0, || {
+                "empty interpolate input".to_owned()
+            })?;
             ensure(*out_h > 0 && *out_w > 0, || {
                 "empty interpolate target".to_owned()
             })?;
@@ -1813,6 +1819,66 @@ fn check_operands(
                 Some(&[b_win, n, c]),
                 ins[0].dtype,
                 "window_attention output",
+            )
+        }
+        OpKind::WindowAttention3d {
+            tq,
+            tk,
+            height,
+            width,
+            windows,
+            temporal_window,
+            ..
+        } => {
+            arity(ins, outs, 3, 1)?;
+            let [b, sq, num_heads, head_dim] = dims::<4>(ins[0], "window_attention_3d q")?;
+            let [bk, sk, kv_heads, dk] = dims::<4>(ins[1], "window_attention_3d k")?;
+            ensure(
+                b > 0
+                    && *tq > 0
+                    && *tk >= *tq
+                    && *height > 0
+                    && *width > 0
+                    && *temporal_window > 0
+                    && num_heads > 0
+                    && kv_heads > 0
+                    && num_heads.is_multiple_of(kv_heads)
+                    && matches!(head_dim, 16 | 32 | 48 | 64 | 128),
+                || {
+                    format!(
+                        "window_attention_3d unsupported dims: q={:?}, k={:?}, tq={tq}, tk={tk}, grid=({height},{width}), tw={temporal_window}",
+                        ins[0].shape, ins[1].shape
+                    )
+                },
+            )?;
+            let hw = height
+                .checked_mul(*width)
+                .ok_or_else(|| "window_attention_3d height * width overflow".to_owned())?;
+            ensure(
+                Some(sq) == tq.checked_mul(hw) && Some(sk) == tk.checked_mul(hw),
+                || {
+                    format!(
+                        "window_attention_3d seq lens ({sq},{sk}) do not match ({tq},{tk})*{height}*{width}"
+                    )
+                },
+            )?;
+            ensure(
+                bk == b && dk == head_dim && ins[1].dtype == ins[0].dtype,
+                || format!("window_attention_3d k {:?} incompatible with q {:?}", ins[1], ins[0]),
+            )?;
+            same(ins[1], ins[2], "window_attention_3d v vs k")?;
+            ensure(
+                !windows.is_empty()
+                    && windows.len() <= 8
+                    && (windows.len() == 1 || windows.len() == *tk)
+                    && windows.iter().all(|&[wh, ww]| wh > 0 && ww > 0),
+                || format!("window_attention_3d invalid windows {windows:?} for tk={tk}"),
+            )?;
+            shaped(
+                outs[0],
+                Some(&[b, sq, num_heads, head_dim]),
+                ins[0].dtype,
+                "window_attention_3d output",
             )
         }
         OpKind::WindowUnpartitionUnshift {
@@ -3646,5 +3712,143 @@ mod tests {
                 .clone();
         let err = bind_cuda_plan(&g, &zero_plan).unwrap_err().to_string();
         assert!(err.contains("needs a scratch workspace"), "{err}");
+    }
+
+    #[test]
+    fn interpolate_2d_bicubic_and_window_attention_3d_bind_on_sm120_and_match_cpu_reference() {
+        let r = MemoryWeightResolver::new();
+        let g = Net::record(
+            &[
+                ("img", TensorDesc::new(vec![1, 3, 4, 4], DType::Bf16, Layout::Nchw)),
+                ("q_wan", TensorDesc::new(vec![1, 16, 4, 128], DType::Bf16, Layout::Bshd)),
+                ("k_wan", TensorDesc::new(vec![1, 32, 4, 128], DType::Bf16, Layout::Bshd)),
+                ("v_wan", TensorDesc::new(vec![1, 32, 4, 128], DType::Bf16, Layout::Bshd)),
+                ("q_fl", TensorDesc::new(vec![1, 16, 8, 64], DType::Bf16, Layout::Bshd)),
+                ("k_fl", TensorDesc::new(vec![1, 48, 2, 64], DType::Bf16, Layout::Bshd)),
+                ("v_fl", TensorDesc::new(vec![1, 48, 2, 64], DType::Bf16, Layout::Bshd)),
+            ],
+            &r,
+            |net, xs| {
+                let _up = net.interpolate_2d_bicubic(xs[0], 16, 16, false)?;
+                let _wan = net.window_attention_3d(
+                    xs[1], xs[2], xs[3], 1, 2, 4, 4, &[[2, 2]], 2, true, None,
+                )?;
+                net.window_attention_3d(
+                    xs[4],
+                    xs[5],
+                    xs[6],
+                    1,
+                    3,
+                    4,
+                    4,
+                    &[[4, 4], [4, 4], [2, 2]],
+                    3,
+                    false,
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        let plan = plan_on_sm120(&g).expect("bicubic + window_attention_3d plan on sm_120");
+        let ids: Vec<&str> = plan
+            .arena
+            .kernel_choices
+            .iter()
+            .map(|c| c.kernel_id.as_str())
+            .collect();
+        assert!(ids.contains(&"cuda_backend::interpolate_2d_bicubic"));
+        assert!(ids.contains(&"cuda_backend::window_attention_3d"));
+        assert!(
+            plan.arena.kernel_choices.iter().all(|c| c.capture_safe),
+            "bicubic and window_attention_3d must stay CUDA-graph capture_safe"
+        );
+        bind_cuda_plan(&g, &plan).expect("bicubic + window_attention_3d bind cleanly on sm_120");
+
+        // Also execute the CPU reference for:
+        // 1. Causal temporal bounds (`tq = 2, tk = 4, tw = 2` -> qt=0 attends kt in [1,2], qt=1 attends kt in [2,3]),
+        // 2. Keys (a = -0.75) bicubic interpolation for both `align_corners = false` and `true`.
+        use crate::SmArch;
+        use crate::author::HostTensor;
+        use crate::engine::Engine;
+        use crate::exec::cuda_backend::LiveExecBackend;
+        use crate::exec::executor::execute_plan;
+        use crate::exec::kernels::ExecTarget;
+        use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+
+        // Causal window_attention_3d: tq=2, tk=4, H=1, W=1, num_heads=1, kv_heads=1, D=16, tw=2.
+        // With causal_t=true and t_offset = tk - tq = 2:
+        //   qt=0 -> last=2, attends kt in [1, 2] -> mean v = 1.5
+        //   qt=1 -> last=3, attends kt in [2, 3] -> mean v = 2.5
+        let causal_g = Net::record(
+            &[
+                ("q", TensorDesc::new(vec![1, 2, 1, 16], DType::Bf16, Layout::Bshd)),
+                ("k", TensorDesc::new(vec![1, 4, 1, 16], DType::Bf16, Layout::Bshd)),
+                ("v", TensorDesc::new(vec![1, 4, 1, 16], DType::Bf16, Layout::Bshd)),
+            ],
+            &r,
+            |net, xs| net.window_attention_3d(xs[0], xs[1], xs[2], 2, 4, 1, 1, &[[1, 1]], 2, true, None),
+        )
+        .unwrap();
+        let q_t = HostTensor::from_f32_as(&vec![0.0_f32; 2 * 16], [1, 2, 1, 16], DType::Bf16).unwrap();
+        let k_t = HostTensor::from_f32_as(&vec![0.0_f32; 4 * 16], [1, 4, 1, 16], DType::Bf16).unwrap();
+        let mut v_vals = vec![0.0_f32; 4 * 16];
+        for kt in 0..4 {
+            for d in 0..16 {
+                v_vals[kt * 16 + d] = kt as f32;
+            }
+        }
+        let v_t = HostTensor::from_f32_as(&v_vals, [1, 4, 1, 16], DType::Bf16).unwrap();
+        let ladder = compile_plan_ladder(&causal_g, ExecTarget::CpuRef, &budget).unwrap();
+        let bound: std::collections::BTreeMap<_, _> = causal_g
+            .inputs
+            .iter()
+            .copied()
+            .zip([q_t.bytes().to_vec(), k_t.bytes().to_vec(), v_t.bytes().to_vec()])
+            .collect();
+        let done = execute_plan(&causal_g, ladder.primary().unwrap(), &mut backend, &bound).unwrap();
+        let out_bytes = &done.outputs[&causal_g.outputs[0]];
+        let out_ht = HostTensor::from_raw(
+            TensorDesc::new(vec![1, 2, 1, 16], DType::Bf16, Layout::Bshd),
+            out_bytes.clone(),
+        )
+        .unwrap();
+        let causal_f32 = out_ht.to_f32().unwrap();
+        assert!((causal_f32[0] - 1.5).abs() < 0.05, "qt=0 must attend kt in [1,2], got {}", causal_f32[0]);
+        assert!((causal_f32[16] - 2.5).abs() < 0.05, "qt=1 must attend kt in [2,3], got {}", causal_f32[16]);
+
+        // Bicubic identity on constant plane for both align_corners = false and true.
+        for align in [false, true] {
+            let bic_g = Net::record(
+                &[("img", TensorDesc::new(vec![1, 1, 4, 4], DType::F32, Layout::Nchw))],
+                &r,
+                |net, xs| net.interpolate_2d_bicubic(xs[0], 8, 8, align),
+            )
+            .unwrap();
+            let img_t = HostTensor::from_f32(&vec![0.75_f32; 16], [1, 1, 4, 4]).unwrap();
+            let bic_ladder = compile_plan_ladder(&bic_g, ExecTarget::CpuRef, &budget).unwrap();
+            let bic_bound: std::collections::BTreeMap<_, _> =
+                [(bic_g.inputs[0], img_t.bytes().to_vec())].into_iter().collect();
+            let bic_done = execute_plan(&bic_g, bic_ladder.primary().unwrap(), &mut backend, &bic_bound).unwrap();
+            let bic_ht = HostTensor::from_raw(
+                TensorDesc::new(vec![1, 1, 8, 8], DType::F32, Layout::Nchw),
+                bic_done.outputs[&bic_g.outputs[0]].clone(),
+            )
+            .unwrap();
+            let vals = bic_ht.to_f32().unwrap();
+            assert_eq!(vals.len(), 64);
+            assert!(
+                vals.iter().all(|&v| (v - 0.75).abs() < 1e-5),
+                "constant image must be preserved under bicubic(align={align})"
+            );
+        }
     }
 }

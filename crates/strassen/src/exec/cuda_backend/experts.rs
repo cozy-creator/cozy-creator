@@ -27,20 +27,28 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
     let spans = match from {
         LoadedWeightBytes::ReadonlyArc(a) => return Ok(dst.copy_from(&(**a).as_ref()[at..][..len])),
         LoadedWeightBytes::Owned(v) => return Ok(dst.copy_from(&v[at..][..len])),
-        LoadedWeightBytes::FileSlices { spans, .. } => spans,
-        LoadedWeightBytes::PackedSpans { .. } => return Err(refused("not one packed tensor".into())),
+        LoadedWeightBytes::Spans { adapters: Some(a), .. } => {
+            return Err(refused(format!("{} is adapted, which only the card can do", a.name())));
+        }
+        LoadedWeightBytes::Spans { spans, .. } => spans,
     };
     let mut bounce = global_pageable_bounce_pool().checkout(len);
     let (mut at, mut left, mut done) = (at, dst, InitProof::empty());
-    for (file, offset, length) in spans {
-        if at >= *length {
-            at -= length;
+    for span in spans {
+        if at >= span.len() {
+            at -= span.len();
             continue;
         }
-        let n = left.len().min(length - at);
+        let n = left.len().min(span.len() - at);
         let (now, rest) = left.split_at(n);
-        let read = read_exact_at_uninit_via_pageable_bounce(file, offset + at as u64, now, bounce.as_mut_vec())
-            .map_err(|e| refused(e.to_string()))?;
+        let read = match span {
+            WeightSpan::FileSlice { file, offset, .. } => {
+                read_exact_at_uninit_via_pageable_bounce(file, offset + at as u64, now, bounce.as_mut_vec())
+                    .map_err(|e| refused(e.to_string()))?
+            }
+            WeightSpan::Inline(bytes) => now.copy_from(&bytes[at..][..n]),
+            WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
+        };
         (at, left, done) = (0, rest, done.combine(read));
     }
     if left.is_empty() { Ok(done) } else { Err(refused("the file ends early".into())) }

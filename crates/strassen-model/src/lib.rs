@@ -2,9 +2,9 @@
 //!
 //! Architecture invariants (`cr-402`, `cr-419`, `cr-420`, `Owner decision 2026-12-22`):
 //! - Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`.
-//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-components`,
-//!   `strassen-media`, `varena`, `serde`, `serde_json`, and `thiserror` — **ZERO `cozy-runtime`
-//!   or model-crate dependency!**
+//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `varena`, `serde`,
+//!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
+//!   model-crate dependency!**
 //! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`RunCtx`],
 //!   [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin` and `ModelSession` are
 //!   hard-cut deleted.
@@ -71,10 +71,10 @@ pub use crate::boundary::{
 };
 pub use crate::entrypoint_pkg::{
     CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPackage,
-    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, ImageDitVaeKind,
-    MountPlanFn, PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn,
-    ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration,
-    StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
+    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn,
+    PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn, ResolvedRequestAdapters,
+    SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
+    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
@@ -107,7 +107,8 @@ pub use crate::geometry::{
 };
 pub use crate::media::{
     MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
-    resolve_attention_policy_with_override, staged_media_digest, validate_time_range,
+    resolve_attention_policy_with_override, resolve_sparse_attention_policy_with_override,
+    staged_media_digest, validate_time_range,
 };
 pub use crate::pdd::{
     AdalnPrunedHostTables, AdalnTableLayout, PDD_AUDIO_HEAD_PREFIX, PDD_VIDEO_HEAD_PREFIX,
@@ -233,6 +234,7 @@ mod tests {
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
     };
 
     #[test]

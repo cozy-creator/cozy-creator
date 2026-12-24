@@ -97,6 +97,9 @@ use crate::exec::delta_net::{
 };
 #[cfg(feature = "cuda")]
 use crate::engine::CudaEngineInner;
+use crate::exec::adapter_cache::WeightAdapters;
+#[cfg(feature = "cuda")]
+use crate::exec::gpu_merge::MergeWork;
 #[cfg(any(feature = "cuda", test))]
 use crate::engine::GraphSlotKey;
 #[cfg(feature = "cuda")]
@@ -167,10 +170,10 @@ pub trait WeightByteSource: Send + Sync {
         Ok(None)
     }
 
-    /// Prepare/bake any active adapter overlays for `keys` strictly BEFORE `Ready` so post-Ready
-    /// `weight_h2d` never allocates GPU scratch or runs silent host merges (`cr-444` Standards #4).
-    fn prepare_adapters_for_keys(&self, _keys: &[(String, String)]) -> Result<(), ExecError> {
-        Ok(())
+    /// The adapters that change `weight`. A GPU backend uploads
+    /// [`Self::checkpoint_spans_for_ref`] and merges these on the GPU.
+    fn adapters_for_ref(&self, _weight: &WeightRef) -> Result<Option<WeightAdapters>, ExecError> {
+        Ok(None)
     }
 
     /// Load weight bytes for a full [`WeightRef`] (honoring per-use `ops.slot_with` adapter
@@ -187,36 +190,13 @@ pub trait WeightByteSource: Send + Sync {
         self.load_weight_readonly_arc(&weight.slot, &weight.key)
     }
 
-    /// Optional pre-opened direct file slices `[(file, offset, length), ...]` so `PinnedDmaRing`
-    /// can stream GGUF/safetensors/TensorFS weights (including multi-chunk tensors!) straight from
-    /// OS page cache into pinned DMA buffers via `pread` without per-tensor `File::open` or
-    /// intermediate `Vec<u8>` heap copies.
-    fn load_weight_file_slices_for_ref(
-        &self,
-        _weight: &WeightRef,
-    ) -> Result<Option<Vec<(Arc<std::fs::File>, u64, usize)>>, ExecError> {
-        Ok(None)
-    }
-
-    /// Optional direct mixed spans (`FileSlice` + tiny `Inline` scales + `ZeroPad`) for
-    /// `PackedEncoded` tensors (e.g. Qwen3-VL `int8.convrot` `[weight, scale]`) so `PinnedDmaRing`
-    /// streams the weight body straight from page cache via parallel `pread` without allocating
-    /// temporary `Vec<u8>` buffers.
-    fn load_weight_packed_spans_for_ref(
+    /// The weight's bytes in the checkpoint, before any adapter, as spans that [`PinnedDmaRing`]
+    /// reads straight from the page cache where it can. `None` if this source has no such spans.
+    fn checkpoint_spans_for_ref(
         &self,
         _weight: &WeightRef,
     ) -> Result<Option<Vec<WeightSpan>>, ExecError> {
         Ok(None)
-    }
-
-    /// Prepare/bake active adapters for all planned [`WeightRef`]s (including any per-use
-    /// `ops.slot_with` adapter subsets) strictly BEFORE `Ready` (`A11`).
-    fn prepare_adapters_for_refs(&self, weights: &[WeightRef]) -> Result<(), ExecError> {
-        let keys: Vec<(String, String)> = weights
-            .iter()
-            .map(|w| (w.slot.clone(), w.key.clone()))
-            .collect();
-        self.prepare_adapters_for_keys(&keys)
     }
 
     /// Whether this byte source serves canonical packed device layouts
@@ -231,13 +211,11 @@ pub trait WeightByteSource: Send + Sync {
 enum LoadedWeightBytes {
     ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>),
     Owned(Vec<u8>),
-    FileSlices {
-        spans: Vec<(Arc<std::fs::File>, u64, usize)>,
-        total_len: usize,
-    },
-    PackedSpans {
+    Spans {
         spans: Vec<WeightSpan>,
         total_len: usize,
+        /// Merged on the GPU once the spans are there.
+        adapters: Option<Box<WeightAdapters>>,
     },
 }
 #[cfg(feature = "cuda")]
@@ -247,7 +225,7 @@ impl LoadedWeightBytes {
         match self {
             Self::ReadonlyArc(a) => (**a).as_ref().len(),
             Self::Owned(v) => v.len(),
-            Self::FileSlices { total_len, .. } | Self::PackedSpans { total_len, .. } => *total_len,
+            Self::Spans { total_len, .. } => *total_len,
         }
     }
 
@@ -265,28 +243,13 @@ impl LoadedWeightBytes {
         match self {
             Self::ReadonlyArc(a) => Some(std::borrow::Cow::Borrowed((**a).as_ref())),
             Self::Owned(v) => Some(std::borrow::Cow::Borrowed(v.as_slice())),
-            Self::FileSlices { spans, total_len } => {
-                let mut buf = vec![0u8; *total_len];
-                let mut dst_off = 0usize;
-                for (file, file_off, length) in spans {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::FileExt;
-                        file.read_exact_at(&mut buf[dst_off..dst_off + *length], *file_off)
-                            .ok()?;
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        use std::io::{Read, Seek, SeekFrom};
-                        let mut f = file.as_ref();
-                        f.seek(SeekFrom::Start(*file_off)).ok()?;
-                        f.read_exact(&mut buf[dst_off..dst_off + *length]).ok()?;
-                    }
-                    dst_off += *length;
-                }
-                Some(std::borrow::Cow::Owned(buf))
-            }
-            Self::PackedSpans { spans, total_len } => {
+            // The merged bytes exist only on the GPU.
+            Self::Spans {
+                adapters: Some(_), ..
+            } => None,
+            Self::Spans {
+                spans, total_len, ..
+            } => {
                 let mut buf = vec![0u8; *total_len];
                 let mut dst_off = 0usize;
                 for sp in spans {
@@ -361,41 +324,22 @@ impl LoadedWeightBytes {
         Some((bf16_bytes, zc_exact))
     }
 
+    /// Uploads the weight and merges its adapters into it. `merge_work` as in
+    /// [`WeightAdapters::merge_on_gpu`].
     fn upload_via_dma(
         &self,
+        cuda: &CudaEngineInner,
         dma_ring: &mut PinnedDmaRing,
+        merge_work: Option<&MergeWork>,
         dst: &DeviceBuf,
         dst_offset: usize,
     ) -> Result<DmaUploadOutcome, ExecError> {
         match self {
             Self::ReadonlyArc(a) => dma_ring.upload_bytes(dst, dst_offset, (**a).as_ref(), None),
             Self::Owned(v) => dma_ring.upload_bytes(dst, dst_offset, v.as_slice(), None),
-            Self::FileSlices { spans, .. } => {
-                let mut agg = DmaUploadOutcome::default();
-                let mut off = dst_offset;
-                for (file, file_off, length) in spans {
-                    let o = dma_ring.upload_file_slice(
-                        dst,
-                        off,
-                        file.as_ref(),
-                        *file_off,
-                        *length,
-                        None,
-                    )?;
-                    if agg.kind.is_none() {
-                        agg.kind = o.kind;
-                    }
-                    agg.bytes = agg.bytes.saturating_add(o.bytes);
-                    agg.zero_copy_bytes = agg.zero_copy_bytes.saturating_add(o.zero_copy_bytes);
-                    agg.pinned_ring_bytes =
-                        agg.pinned_ring_bytes.saturating_add(o.pinned_ring_bytes);
-                    agg.fallback_bytes = agg.fallback_bytes.saturating_add(o.fallback_bytes);
-                    agg.stage_peak_bytes = agg.stage_peak_bytes.max(o.stage_peak_bytes);
-                    off += *length;
-                }
-                Ok(agg)
-            }
-            Self::PackedSpans { spans, .. } => {
+            Self::Spans {
+                spans, adapters, ..
+            } => {
                 let mut agg = DmaUploadOutcome::default();
                 let mut off = dst_offset;
                 let mut merge = |o: DmaUploadOutcome| {
@@ -443,6 +387,9 @@ impl LoadedWeightBytes {
                         }
                     }
                 }
+                if let Some(adapters) = adapters {
+                    adapters.merge_on_gpu(cuda, dma_ring, merge_work, dst, dst_offset)?;
+                }
                 Ok(agg)
             }
         }
@@ -461,14 +408,36 @@ fn load_weight_for_dma_ref(
     {
         LoadedWeightBytes::Owned(bytes.clone())
     } else if let Some(src) = weight_source {
-        if let Some(arc) = src.load_weight_readonly_arc_for_ref(weight)? {
+        let adapters = src.adapters_for_ref(weight)?;
+        let merged = match &adapters {
+            Some(a) => a
+                .ram_copy()
+                .map(|b| b as Arc<dyn AsRef<[u8]> + Send + Sync>),
+            None => src.load_weight_readonly_arc_for_ref(weight)?,
+        };
+        if let Some(arc) = merged {
             LoadedWeightBytes::ReadonlyArc(arc)
-        } else if let Some(spans) = src.load_weight_file_slices_for_ref(weight)? {
-            let total_len: usize = spans.iter().map(|(_, _, l)| *l).sum();
-            LoadedWeightBytes::FileSlices { spans, total_len }
-        } else if let Some(spans) = src.load_weight_packed_spans_for_ref(weight)? {
-            let total_len: usize = spans.iter().map(WeightSpan::len).sum();
-            LoadedWeightBytes::PackedSpans { spans, total_len }
+        } else if let Some(spans) = src.checkpoint_spans_for_ref(weight)? {
+            let total_len = spans.iter().map(WeightSpan::len).sum();
+            if let Some(a) = adapters.as_ref().filter(|a| a.bytes() != total_len) {
+                return Err(ExecError::ByteLengthMismatch {
+                    context: a.name().to_owned(),
+                    expected: a.bytes(),
+                    actual: total_len,
+                });
+            }
+            LoadedWeightBytes::Spans {
+                total_len,
+                spans,
+                adapters: adapters.map(Box::new),
+            }
+        } else if adapters.is_some() {
+            return Err(ExecError::Unsupported {
+                context: format!("{}:{}", weight.slot, weight.key),
+                detail:
+                    "the weight source has adapters for this weight but not its checkpoint bytes"
+                        .to_owned(),
+            });
         } else {
             LoadedWeightBytes::Owned(src.load_weight_bytes_for_ref(weight)?)
         }
@@ -482,6 +451,203 @@ fn load_weight_for_dma_ref(
     };
     super::cancel::check()?;
     Ok(loaded)
+}
+
+/// Merges the adapted weights that `plan` streams every step and keeps the results in RAM, as far
+/// as they fit. Returns GPU memory for merging the others in their streaming slot: `work` from the
+/// last call if it is large enough.
+#[cfg(feature = "cuda")]
+fn keep_merged_copies(
+    plan: &CompiledPlan,
+    host_weights: &BTreeMap<(String, String), Vec<u8>>,
+    source: &dyn WeightByteSource,
+    cuda: &CudaEngineInner,
+    dma_ring: &mut PinnedDmaRing,
+    work: Option<MergeWork>,
+) -> Result<Option<MergeWork>, ExecError> {
+    // Holding this plan's copies keeps the cache from dropping one to store another.
+    let mut held = Vec::new();
+    let mut missing = Vec::new();
+    let mut seen = BTreeSet::new();
+    for op in &plan.schedule {
+        let ScheduleOp::WeightH2D { weights, .. } = op else {
+            continue;
+        };
+        for w in weights {
+            if !seen.insert(w.scoped_cache_key()) {
+                continue;
+            }
+            if let Some(adapters) = source.adapters_for_ref(w)? {
+                match adapters.ram_copy() {
+                    Some(copy) => held.push(copy),
+                    None => missing.push((w, adapters)),
+                }
+            }
+        }
+    }
+    let Some((_, first)) = missing.first() else {
+        return Ok(None);
+    };
+    let cache = Arc::clone(first.cache());
+    let mut room = cache.room_for_plan(missing.iter().map(|(_, a)| a.bytes()).sum());
+    let largest = missing.iter().map(|(_, a)| a.bytes()).max().unwrap_or(0);
+    let mut readbacks: Vec<ReadBack> = Vec::new();
+    let mut staging: Option<DeviceBuf> = None;
+    let mut copies = Vec::with_capacity(missing.len());
+    std::thread::scope(|scope| {
+        let mut copying = VecDeque::new();
+        for (w, adapters) in &missing {
+            let bytes = adapters.bytes();
+            if bytes > room || !cache.admits(bytes) {
+                copies.push((adapters, None));
+                continue;
+            }
+            room -= bytes;
+            let staging = match &staging {
+                Some(buf) => buf,
+                None => {
+                    // One is copied to RAM while the next weight is uploaded and merged.
+                    readbacks.extend(std::iter::from_fn(|| ReadBack::new(cuda, largest)).take(2));
+                    staging.insert(merge_staging(cuda, largest).map_err(|e| adapters.explain(e))?)
+                }
+            };
+            let loaded = load_weight_for_dma_ref(host_weights, Some(source), w)?;
+            loaded.upload_via_dma(cuda, dma_ring, None, staging, 0)?;
+            if readbacks.is_empty()
+                && let Some((earlier, copy)) = copying.pop_front()
+            {
+                let (readback, copy) = join_copy(copy)?;
+                readbacks.push(readback);
+                copies.push((earlier, earlier.keep_in_ram(copy)));
+            }
+            match readbacks.pop() {
+                Some(mut readback) => {
+                    readback.start(staging, bytes, cuda.copy_stream())?;
+                    copying.push_back((adapters, scope.spawn(move || readback.finish(bytes))));
+                }
+                None => {
+                    let copy = read_back(staging, bytes, cuda.copy_stream())?;
+                    copies.push((adapters, adapters.keep_in_ram(copy)));
+                }
+            }
+        }
+        for (adapters, copy) in copying {
+            copies.push((adapters, adapters.keep_in_ram(join_copy(copy)?.1)));
+        }
+        Ok::<_, ExecError>(())
+    })?;
+    let unkept: Vec<_> = copies.iter().filter(|(_, copy)| copy.is_none()).collect();
+    unkept
+        .iter()
+        .map(|(adapters, _)| adapters.work_size())
+        .reduce(|(most, any), (size, dense)| (most.max(size), any || dense))
+        .map(|(bytes, dense)| match work {
+            Some(work) if work.holds(bytes, dense) => Ok(work),
+            _ => {
+                tracing::info!(
+                    weights = unkept.len(),
+                    mib = unkept.iter().map(|(a, _)| a.bytes()).sum::<usize>() >> 20,
+                    "too little RAM to keep these LoRA weights merged: they are merged at every step"
+                );
+                MergeWork::alloc(cuda, bytes, dense)
+            }
+        })
+        .transpose()
+        .map_err(|e| missing[0].1.explain(e))
+}
+
+#[cfg(feature = "cuda")]
+fn merge_staging(cuda: &CudaEngineInner, bytes: usize) -> Result<DeviceBuf, ExecError> {
+    DeviceBuf::alloc_on_stream(
+        cuda.driver_arc(),
+        cuda.device(),
+        bytes.max(256),
+        cuda.copy_stream(),
+    )
+    .map_err(|e| map_strassen_err("merged_copy_staging", bytes as u64, e))
+}
+
+/// Copies the first `bytes` of `from` to RAM.
+#[cfg(feature = "cuda")]
+fn read_back(
+    from: &DeviceBuf,
+    bytes: usize,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<Vec<u8>, ExecError> {
+    let mut out = vec![0u8; bytes];
+    from.download_at_sync(0, &mut out, stream)
+        .map_err(|e| map_strassen_err("merged_copy_read_back", bytes as u64, e))?;
+    Ok(out)
+}
+
+/// Page-locked memory through which merged weights reach RAM without holding up the GPU's stream.
+#[cfg(feature = "cuda")]
+struct ReadBack {
+    driver: Arc<crate::cuda_ffi::CudaDriver>,
+    context: crate::cuda_ffi::ContextHandle,
+    pinned: PinnedHostBuf,
+    arrived: SyncEvent,
+}
+
+#[cfg(feature = "cuda")]
+impl ReadBack {
+    fn new(cuda: &CudaEngineInner, bytes: usize) -> Option<Self> {
+        let (driver, context) = (cuda.driver_arc(), cuda.context_handle());
+        let budget = varena::global_pinned_host_budget();
+        let pinned = PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), bytes, budget);
+        Some(Self {
+            pinned: pinned.ok().flatten()?,
+            arrived: SyncEvent::new(Arc::clone(&driver), context).ok()?,
+            driver,
+            context,
+        })
+    }
+
+    fn start(
+        &mut self,
+        from: &DeviceBuf,
+        bytes: usize,
+        stream: crate::cuda_ffi::StreamHandle,
+    ) -> Result<(), ExecError> {
+        from.download_at_to_pinned_async(0, &mut self.pinned, bytes, stream)
+            .and_then(|()| {
+                self.arrived.record(stream).inspect_err(|_| {
+                    // The copy may still be writing to `pinned`.
+                    let _ = self.driver.synchronize_stream(stream);
+                })
+            })
+            .map_err(|e| map_strassen_err("merged_copy_read_back", bytes as u64, e))
+    }
+
+    fn finish(self, bytes: usize) -> Result<(Self, Vec<u8>), ExecError> {
+        const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_THREADS: usize = 8;
+        self.driver
+            .push_context(self.context)
+            .and_then(|_current| self.arrived.synchronize())
+            .map_err(|e| map_strassen_err("merged_copy_read_back", bytes as u64, e))?;
+        let mut out = vec![0u8; bytes];
+        let part = bytes
+            .div_ceil((bytes / CHUNK_BYTES).clamp(1, MAX_THREADS))
+            .max(1);
+        std::thread::scope(|scope| {
+            for (to, from) in out
+                .chunks_mut(part)
+                .zip(self.pinned.as_slice()[..bytes].chunks(part))
+            {
+                scope.spawn(move || to.copy_from_slice(from));
+            }
+        });
+        Ok((self, out))
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn join_copy(
+    copy: std::thread::ScopedJoinHandle<'_, Result<(ReadBack, Vec<u8>), ExecError>>,
+) -> Result<(ReadBack, Vec<u8>), ExecError> {
+    copy.join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(test)]
@@ -954,6 +1120,8 @@ struct CudaExecState {
     pinned_epoch: u64,
     expert_run: RunMark,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
+    /// For merging adapters into streamed weights whose merged copy doesn't fit in RAM.
+    merge_work: Option<MergeWork>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
     graph_ns: usize,
@@ -1036,7 +1204,7 @@ impl CudaExecState {
         for (buf, _) in self.prepared_outputs.values() {
             bytes = bytes.saturating_add(buf.bytes());
         }
-        bytes
+        bytes.saturating_add(self.merge_work.as_ref().map_or(0, MergeWork::bytes))
     }
 
     // Graphs and stream dependencies must already be retired. These sizes only
@@ -1062,6 +1230,11 @@ impl CudaExecState {
                 need = need.saturating_sub(buf.bytes());
             }
         }
+        if need > 0
+            && let Some(work) = self.merge_work.take()
+        {
+            need = need.saturating_sub(work.bytes());
+        }
         if need > 0 && let Some(s) = self.f32_decode_scratch.take() {
             need = need.saturating_sub(s.buf.bytes());
         }
@@ -1080,6 +1253,7 @@ impl CudaExecState {
             pinned_epoch: 1,
             expert_run: RunMark::default(),
             staged: BTreeMap::new(),
+            merge_work: None,
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
             graph_ns: NEXT_GRAPH_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2013,6 +2187,26 @@ impl LiveExecBackend {
         let inv = self.invalidate_weight_bindings_scoped(None, changed_slots);
         self.weight_source = Some(source);
         inv
+    }
+
+    /// The bytes of `weight` after a GPU merge of its adapters.
+    #[cfg(feature = "cuda")]
+    pub fn merged_weight_bytes(&self, weight: &WeightRef) -> Result<Vec<u8>, ExecError> {
+        let cuda = self
+            .engine
+            .cuda_inner()
+            .map_err(|e| map_strassen_err("merged_weight_bytes", weight.bytes, e))?;
+        let mut ring = PinnedDmaRing::new(
+            cuda.driver_arc(),
+            cuda.context_handle(),
+            cuda.copy_stream(),
+            self.dma_config,
+        );
+        let loaded =
+            load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), weight)?;
+        let staging = merge_staging(cuda, loaded.len())?;
+        loaded.upload_via_dma(cuda, &mut ring, None, &staging, 0)?;
+        read_back(&staging, loaded.len(), cuda.copy_stream())
     }
 
     /// Register raw encoded host weight bytes for `(slot, key)`.
@@ -8662,22 +8856,8 @@ impl ExecBackend for LiveExecBackend {
             }
         }
 
-        // Validate packed-layout support for encoded weights (`Int8`, `Fp8`, `NvFp4`, `GgmlQ8_0`,
-        // `GgmlQ4K`) and prepare all active adapter overlays (including per-ref `slot_with`
-        // subsets) strictly BEFORE `Ready` (`cr-444` Standards #4, S2, R-U S4; `A11`).
+        // Encoded weights need a source that serves their packed layout.
         let mut seen_plan_keys: BTreeSet<WeightKey> = BTreeSet::new();
-        let mut bake_weight_refs: Vec<WeightRef> = Vec::new();
-        let mut seen_bake_keys: BTreeSet<WeightKey> = BTreeSet::new();
-        let is_resident_pinned = |k: &WeightKey| -> bool {
-            #[cfg(feature = "cuda")]
-            if self.engine.is_cuda() {
-                return self
-                    .cuda_state
-                    .as_ref()
-                    .is_some_and(|s| s.pinned.contains_key(k));
-            }
-            self.cpu_pinned.contains_key(k)
-        };
         let mut check_encoded = |w: &WeightRef| -> Result<(), ExecError> {
             let raw_key = (w.slot.clone(), w.key.clone());
             let scoped_key = w.scoped_cache_key();
@@ -8705,37 +8885,19 @@ impl ExecBackend for LiveExecBackend {
         let rooms = graph.expert_rooms();
         for w in required_pinned.values() {
             check_encoded(w)?;
-            let sk = w.scoped_cache_key();
-            let room = rooms.get(&sk).map(|(_, experts, _)| experts);
-            if !is_resident_pinned(&sk) && seen_bake_keys.insert(sk) {
-                match room {
-                    Some(e) => bake_weight_refs
-                        .extend([e.gate_proj.as_ref(), Some(&e.up_proj), Some(&e.down_proj)].into_iter().flatten().cloned()),
-                    None => bake_weight_refs.push(w.clone()),
-                }
-            }
         }
         for op in &plan.schedule {
             if let ScheduleOp::WeightH2D { weights, .. } = op {
                 for w in weights {
                     check_encoded(w)?;
-                    let sk = w.scoped_cache_key();
-                    if let Some((slots, ..)) = rooms.get(&sk) {
+                    if let Some((slots, ..)) = rooms.get(&w.scoped_cache_key()) {
                         return Err(ExecError::Backend {
                             context: w.key.clone(),
                             detail: format!("{} experts a layer don't fit on this card", slots.count),
                         });
                     }
-                    if seen_bake_keys.insert(sk) {
-                        bake_weight_refs.push(w.clone());
-                    }
                 }
             }
-        }
-        if !bake_weight_refs.is_empty()
-            && let Some(src) = self.weight_source.as_deref()
-        {
-            src.prepare_adapters_for_refs(&bake_weight_refs)?;
         }
 
         // Q1 Option-B: move coldest persistent request tensors to the planner-owned,
@@ -9162,7 +9324,13 @@ impl ExecBackend for LiveExecBackend {
                     return Err(ExecError::UnplannedAllocation { count: 1 });
                 }
                 if len > 0 {
-                    let out = payload.upload_via_dma(&mut *dma_ring, &staged.buf, cursor)?;
+                    let out = payload.upload_via_dma(
+                        cuda,
+                        &mut *dma_ring,
+                        state.merge_work.as_ref(),
+                        &staged.buf,
+                        cursor,
+                    )?;
                     if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
                         h2d_kind = H2dTransferKind::Pinned;
                     } else if out.fallback_bytes > 0 && h2d_kind == H2dTransferKind::Unknown {
@@ -11170,6 +11338,7 @@ impl LiveExecBackend {
                     n_idx_heads,
                     idx_dim,
                     kpool,
+                    top_k_blocks,
                     has_cache,
                     has_scatter_pos,
                     ..
@@ -11207,7 +11376,8 @@ impl LiveExecBackend {
                 let pos4_b = align(4 * seq_q, 4);
                 let tile_q = seq_q.min(512).max(1);
                 let scores_b = align(tile_q * max_pools, 4);
-                let topk_b = align(tile_q * max_pools, 4);
+                let topk_b = align(tile_q * max_pools.min(*top_k_blocks), 4);
+                let select_b = crate::cuda_ffi::ggml_top_k_scratch_bytes(max_pools, tile_q) as u64;
                 Ok(iq_b
                     .saturating_add(ik_b)
                     .saturating_add(dpos_b)
@@ -11217,6 +11387,7 @@ impl LiveExecBackend {
                     .saturating_add(pos4_b)
                     .saturating_add(scores_b)
                     .saturating_add(topk_b)
+                    .saturating_add(select_b)
                     .max(256))
             }
             (
@@ -12227,7 +12398,7 @@ impl LiveExecBackend {
         let mut rooms = graph.expert_rooms();
         rooms.retain(|k, _| required_pinned.contains_key(k) && !state.pinned.contains_key(k));
         experts::make_way_in_ram(rooms.values().map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
-        let missing_keys: Vec<(WeightKey, u64)> = required_pinned
+        let mut missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
             .filter(|(k, _)| {
                 !state.pinned.contains_key(k) && !slab_claimed.contains(*k) && !rooms.contains_key(*k)
@@ -12243,6 +12414,21 @@ impl LiveExecBackend {
         let mut dma_ring = state.dma_ring.take().unwrap_or_else(|| {
             PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
         });
+        let merge_work = state.merge_work.take();
+        if let Some(src) = weight_source {
+            // Merges that need the most memory go first, while the card still has room.
+            missing_keys.sort_by_cached_key(|(key, _)| {
+                let adapters = src.adapters_for_ref(&required_pinned[key]);
+                std::cmp::Reverse(adapters.ok().flatten().map_or(0, |a| a.work_size().0))
+            });
+            match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work) {
+                Ok(work) => state.merge_work = work,
+                Err(e) => {
+                    state.dma_ring = Some(dma_ring);
+                    return Err(e);
+                }
+            }
+        }
         let slab_pending: Result<Vec<(WeightKey, (PinnedWeightBuf, u64))>, ExecError> = (|| {
             let mut out_entries = Vec::new();
             for (members, is_ggml) in &slab_groups {
@@ -12281,7 +12467,7 @@ impl LiveExecBackend {
                         });
                     }
                     let t0 = Instant::now();
-                    let out = loaded.upload_via_dma(&mut dma_ring, &slab, off)?;
+                    let out = loaded.upload_via_dma(cuda, &mut dma_ring, None, &slab, off)?;
                     uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
                     if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
                         uploaded_kind = H2dTransferKind::Pinned;
@@ -12357,7 +12543,7 @@ impl LiveExecBackend {
                     let mut gdn_a_log = None;
                     if !data.is_empty() {
                         let t0 = Instant::now();
-                        let out = data.upload_via_dma(&mut dma_ring, &buf, 0)?;
+                        let out = data.upload_via_dma(cuda, &mut dma_ring, None, &buf, 0)?;
                         uploaded_elapsed = uploaded_elapsed.saturating_add(t0.elapsed());
                         if out.pinned_ring_bytes > 0 || out.zero_copy_bytes > 0 {
                             uploaded_kind = H2dTransferKind::Pinned;
@@ -12586,7 +12772,15 @@ impl LiveExecBackend {
         };
         // Always fence compute_stream behind any prior in-flight copy uploads (even if a later
         // weight or chunk failed mid-upload, `cr-444` P0-3).
-        let fence_res = dma_ring.fence_compute(compute_stream);
+        let fence_res = dma_ring.fence_compute(compute_stream).and_then(|()| {
+            // Merges and zeroed tails follow the copies on the same stream.
+            SyncEvent::new(Arc::clone(&driver), context)
+                .and_then(|done| {
+                    done.record(copy_stream)?;
+                    done.wait_on(compute_stream)
+                })
+                .map_err(|e| map_strassen_err("prepare_cuda_fence", 0, e))
+        });
         state.dma_ring = Some(dma_ring);
         // Count completed transfers even on a failed attempt.
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
@@ -17444,6 +17638,44 @@ impl LiveExecBackend {
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
+            OpKind::Interpolate2dBicubic {
+                out_h,
+                out_w,
+                align_corners,
+            } => {
+                let in_desc = input_descs[0];
+                let [batch, channels, in_h, in_w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                if in_h == *out_h && in_w == *out_w {
+                    return cuda
+                        .dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA Interpolate2dBicubic requires conv_vae sidecar ops".to_owned(),
+                })?;
+                cv.bicubic_interpolate_nchw(
+                    in_desc.dtype,
+                    x_ptr,
+                    out_ptr,
+                    batch,
+                    channels,
+                    in_h,
+                    in_w,
+                    *out_h,
+                    *out_w,
+                    *align_corners,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
             OpKind::WindowPartitionShift {
                 h,
                 w,
@@ -17524,6 +17756,82 @@ impl LiveExecBackend {
                     stream,
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::WindowAttention3d {
+                tq,
+                tk,
+                height,
+                width,
+                windows,
+                temporal_window,
+                clamp,
+                scale,
+            } => {
+                let q_desc = input_descs[0];
+                let k_desc = input_descs[1];
+                let [batch, _, num_heads, head_dim] = [
+                    q_desc.shape[0],
+                    q_desc.shape[1],
+                    q_desc.shape[2],
+                    q_desc.shape[3],
+                ];
+                let kv_heads = k_desc.shape[2];
+                let dtype_code = match q_desc.dtype {
+                    DType::Fp16 => 1i32,
+                    DType::Bf16 => 2i32,
+                    other => {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!(
+                                "CUDA WindowAttention3d requires FP16 or BF16, got {other}"
+                            ),
+                        });
+                    }
+                };
+                let mut kh = [0i32; 8];
+                let mut kw = [0i32; 8];
+                for (i, &[wh, ww]) in windows.iter().enumerate() {
+                    kh[i] = i32::try_from(wh).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("window_attention_3d kh[{i}]={wh} overflows i32"),
+                    })?;
+                    kw[i] = i32::try_from(ww).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("window_attention_3d kw[{i}]={ww} overflows i32"),
+                    })?;
+                }
+                let q_ptr = ptr_of(&input_slices[0].1)?;
+                let k_ptr = ptr_of(&input_slices[1].1)?;
+                let v_ptr = ptr_of(&input_slices[2].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let eff_scale = if scale.to_f32() > 0.0 {
+                    scale.to_f32()
+                } else {
+                    1.0 / (head_dim as f32).sqrt()
+                };
+                cuda.ops()
+                    .window_attention_na3d(
+                        q_ptr,
+                        k_ptr,
+                        v_ptr,
+                        out_ptr,
+                        batch as i32,
+                        *tq as i32,
+                        *tk as i32,
+                        *height as i32,
+                        *width as i32,
+                        num_heads as i32,
+                        kv_heads as i32,
+                        head_dim as i32,
+                        &kh[..windows.len()],
+                        &kw[..windows.len()],
+                        *temporal_window as i32,
+                        *clamp,
+                        eff_scale,
+                        dtype_code,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
             OpKind::WindowUnpartitionUnshift {
                 batch,
@@ -19688,7 +19996,10 @@ impl LiveExecBackend {
                 let (_, new_pool_pos4) = bump_off(4 * seq_q * 4);
                 let tile_q_max = seq_q.min(512).max(1);
                 let (_, scores_ws) = bump_off(tile_q_max * max_pools * 4);
-                let (_, topk_ids_ws) = bump_off(tile_q_max * max_pools * 4);
+                let top_k = (*top_k_blocks).min(active_n_pools);
+                let (_, topk_ids_ws) = bump_off(tile_q_max * top_k * 4);
+                let (_, select_ws) =
+                    bump_off(crate::cuda_ffi::ggml_top_k_scratch_bytes(active_n_pools, tile_q_max));
 
                 let kw_ptr = resolve_cuda_weight_ptr(state, k_norm_weight, weight_slot)?;
                 let kw_gt = GgmlType::from_dtype(weight_dtype(k_norm_weight)?).ok_or_else(|| {
@@ -19818,12 +20129,13 @@ impl LiveExecBackend {
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     cuda.ops()
-                        .ggml_argsort_f32(
+                        .ggml_top_k_f32(
                             scores_ws,
                             topk_ids_ws,
-                            active_n_pools as i32,
-                            tile as i32,
-                            true,
+                            active_n_pools,
+                            tile,
+                            top_k,
+                            select_ws,
                             stream,
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -19836,8 +20148,8 @@ impl LiveExecBackend {
                             mask_gt.as_raw(),
                             tile as i32,
                             active_n_pools as i32,
-                            *top_k_blocks as i32,
-                            active_n_pools as i32,
+                            top_k as i32,
+                            top_k as i32,
                             *kpool as i32,
                             kv_cap as i32,
                             stream,
@@ -25652,6 +25964,113 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
+            OpKind::Interpolate2dBicubic {
+                out_h,
+                out_w,
+                align_corners,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [batch, channels, in_h, in_w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                if in_h == *out_h && in_w == *out_w && in_desc.dtype == out_desc.dtype {
+                    let len = input_slices[0].1.len as usize;
+                    self.cpu_arena.copy_within(in_off..in_off + len, out_off);
+                    return Ok(());
+                }
+                #[inline]
+                fn keys_weight_f64(x: f64) -> f64 {
+                    let ax = x.abs();
+                    if ax <= 1.0 {
+                        ((1.25 * ax - 2.25) * ax) * ax + 1.0
+                    } else if ax < 2.0 {
+                        ((-0.75 * ax + 3.75) * ax - 6.0) * ax + 3.0
+                    } else {
+                        0.0
+                    }
+                }
+                let build_taps = |in_len: usize, out_len: usize| -> Vec<([usize; 4], [f64; 4])> {
+                    let max_i = (in_len - 1) as isize;
+                    (0..out_len)
+                        .map(|o| {
+                            let s = if *align_corners {
+                                if out_len > 1 {
+                                    (o as f64) * ((in_len - 1) as f64) / ((out_len - 1) as f64)
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                ((o as f64) + 0.5) * (in_len as f64) / (out_len as f64) - 0.5
+                            };
+                            let base_d = s.floor();
+                            let base = base_d as isize;
+                            let t = s - base_d;
+                            let idx = [
+                                (base - 1).clamp(0, max_i) as usize,
+                                base.clamp(0, max_i) as usize,
+                                (base + 1).clamp(0, max_i) as usize,
+                                (base + 2).clamp(0, max_i) as usize,
+                            ];
+                            let w = [
+                                keys_weight_f64(t + 1.0),
+                                keys_weight_f64(t),
+                                keys_weight_f64(1.0 - t),
+                                keys_weight_f64(2.0 - t),
+                            ];
+                            (idx, w)
+                        })
+                        .collect()
+                };
+                let y_taps = build_taps(in_h, *out_h);
+                let x_taps = build_taps(in_w, *out_w);
+                let planes = batch * channels;
+                let in_hw = in_h * in_w;
+                let out_hw = (*out_h) * (*out_w);
+                for p in 0..planes {
+                    let s_base = p * in_hw;
+                    let o_base = p * out_hw;
+                    for (oy, &(iy, wy)) in y_taps.iter().enumerate() {
+                        let rows = [
+                            s_base + iy[0] * in_w,
+                            s_base + iy[1] * in_w,
+                            s_base + iy[2] * in_w,
+                            s_base + iy[3] * in_w,
+                        ];
+                        let dst_row = o_base + oy * (*out_w);
+                        for (ox, &(ix, wx)) in x_taps.iter().enumerate() {
+                            let mut val = 0.0_f64;
+                            for r in 0..4 {
+                                let row_off = rows[r];
+                                let mut h_acc = 0.0_f64;
+                                for c in 0..4 {
+                                    let v = f64::from(read_elem_f32(
+                                        &self.cpu_arena,
+                                        in_off,
+                                        row_off + ix[c],
+                                        in_desc.dtype,
+                                    )?);
+                                    h_acc += v * wx[c];
+                                }
+                                val += h_acc * wy[r];
+                            }
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                dst_row + ox,
+                                out_desc.dtype,
+                                val as f32,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             OpKind::WindowPartitionShift {
                 h,
                 w,
@@ -25834,6 +26253,150 @@ impl LiveExecBackend {
                                     out_desc.dtype,
                                     acc as f32,
                                 )?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::WindowAttention3d {
+                tq,
+                tk,
+                height,
+                width,
+                windows,
+                temporal_window,
+                clamp,
+                scale,
+            } => {
+                let q_desc = input_descs[0];
+                let k_desc = input_descs[1];
+                let v_desc = input_descs[2];
+                let out_desc = output_descs[0];
+                let [batch, sq, num_heads, head_dim] = [
+                    q_desc.shape[0],
+                    q_desc.shape[1],
+                    q_desc.shape[2],
+                    q_desc.shape[3],
+                ];
+                let [_, sk, kv_heads, _] = [
+                    k_desc.shape[0],
+                    k_desc.shape[1],
+                    k_desc.shape[2],
+                    k_desc.shape[3],
+                ];
+                let q_off = input_slices[0].1.offset as usize;
+                let k_off = input_slices[1].1.offset as usize;
+                let v_off = input_slices[2].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let gqa = num_heads / kv_heads;
+                let hw = (*height) * (*width);
+                let eff_scale = if scale.to_f32() > 0.0 {
+                    f64::from(scale.to_f32())
+                } else {
+                    1.0 / (head_dim as f64).sqrt()
+                };
+                let mut acc = vec![0.0_f64; head_dim];
+                let mut scores: Vec<(usize, f64)> = Vec::new();
+                for b in 0..batch {
+                    for qt in 0..*tq {
+                        // Matches `comfy-kitchen` `ops/na3d.cu`: `causal_t = true`, `t_offset = tk - tq`,
+                        // so query plane `qt` aligns to key plane `last = qt + (tk - tq)` and attends
+                        // causally to `[max(0, last + 1 - temporal_window), last + 1)`.
+                        let last = qt + (*tk - *tq);
+                        let t_lo = (last + 1).saturating_sub(*temporal_window);
+                        let t_hi = last + 1;
+                        for qy in 0..*height {
+                            for qx in 0..*width {
+                                let q_tok = qt * hw + qy * (*width) + qx;
+                                for h in 0..num_heads {
+                                    let kvh = h / gqa;
+                                    let q_base = ((b * sq + q_tok) * num_heads + h) * head_dim;
+                                    scores.clear();
+                                    let mut max_s = f64::NEG_INFINITY;
+                                    for kt in t_lo..t_hi {
+                                        let [wh, ww] = if windows.len() == 1 {
+                                            windows[0]
+                                        } else {
+                                            windows[kt]
+                                        };
+                                        let (y_lo, y_hi) = if *clamp {
+                                            let ewh = wh.min(*height);
+                                            let lo = qy.saturating_sub(ewh / 2).min(*height - ewh);
+                                            (lo, lo + ewh)
+                                        } else {
+                                            let half = wh / 2;
+                                            (
+                                                qy.saturating_sub(half),
+                                                qy.saturating_add(wh - half).min(*height),
+                                            )
+                                        };
+                                        let (x_lo, x_hi) = if *clamp {
+                                            let eww = ww.min(*width);
+                                            let lo = qx.saturating_sub(eww / 2).min(*width - eww);
+                                            (lo, lo + eww)
+                                        } else {
+                                            let half = ww / 2;
+                                            (
+                                                qx.saturating_sub(half),
+                                                qx.saturating_add(ww - half).min(*width),
+                                            )
+                                        };
+                                        for ky in y_lo..y_hi {
+                                            for kx in x_lo..x_hi {
+                                                let k_tok = kt * hw + ky * (*width) + kx;
+                                                let k_base =
+                                                    ((b * sk + k_tok) * kv_heads + kvh) * head_dim;
+                                                let mut dot = 0.0_f64;
+                                                for d in 0..head_dim {
+                                                    let qv = read_elem_f32(
+                                                        &self.cpu_arena,
+                                                        q_off,
+                                                        q_base + d,
+                                                        q_desc.dtype,
+                                                    )?;
+                                                    let kv = read_elem_f32(
+                                                        &self.cpu_arena,
+                                                        k_off,
+                                                        k_base + d,
+                                                        k_desc.dtype,
+                                                    )?;
+                                                    dot += f64::from(qv) * f64::from(kv);
+                                                }
+                                                let s = dot * eff_scale;
+                                                if s > max_s {
+                                                    max_s = s;
+                                                }
+                                                scores.push((k_base, s));
+                                            }
+                                        }
+                                    }
+                                    acc.fill(0.0);
+                                    let mut denom = 0.0_f64;
+                                    for &(k_base, s) in &scores {
+                                        let w = (s - max_s).exp();
+                                        denom += w;
+                                        for (d, slot) in acc.iter_mut().enumerate() {
+                                            let vv = read_elem_f32(
+                                                &self.cpu_arena,
+                                                v_off,
+                                                k_base + d,
+                                                v_desc.dtype,
+                                            )?;
+                                            *slot += w * f64::from(vv);
+                                        }
+                                    }
+                                    let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                                    for (d, &v) in acc.iter().enumerate() {
+                                        write_elem_f32(
+                                            &mut self.cpu_arena,
+                                            out_off,
+                                            q_base + d,
+                                            out_desc.dtype,
+                                            (v * inv) as f32,
+                                        )?;
+                                    }
+                                }
                             }
                         }
                     }
@@ -30968,6 +31531,173 @@ mod cr444_runtime_safety_tests {
             .expect("unpublished copy HostRamTier -> CudaDevice must succeed");
         assert_eq!(be.readback_tensor(&dst_small_dev).unwrap(), row_bytes);
         eprintln!("[pass] HostRamTier <-> CudaDevice KV copy + transactional undo verified on live CUDA");
+    }
+
+    /// The card picks the pools the reference's plain sort picks, at any length, also where equal
+    /// scores lie on both sides of the cut.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sparse_attention_picks_the_same_pools_at_any_length() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] sparse_attention_picks_the_same_pools_at_any_length: no CUDA GPU");
+            return;
+        };
+        const HEADS: usize = 4;
+        const KPOOL: usize = 4;
+        const TOP: usize = 512;
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        for pools in [600usize, 8_191, 8_192, 8_193, 262_144] {
+            // ggml scores up to 32,768 pools of 128 values, our own kernel the rest.
+            let dim = if pools > 32_768 { 8 } else { 128 };
+            let cap = pools * KPOOL;
+            // Every pool in sight, every score the same, half the pools, fewer pools than are picked.
+            let positions = [cap - 1, cap - 2, cap / 2, 100];
+            let rows = positions.len();
+            let store = Arc::new(CheckpointWeightStore::new());
+            store
+                .insert_f32("model", "k_norm.weight", [dim], &vec![1.0; dim])
+                .unwrap();
+            let g = Net::record(
+                &[
+                    (
+                        "iq",
+                        TensorDesc::contiguous(vec![1, rows, HEADS, dim], DType::F32),
+                    ),
+                    ("ik", TensorDesc::contiguous(vec![rows, dim], DType::F32)),
+                    ("pos", TensorDesc::contiguous(vec![rows], DType::I32)),
+                    ("prefix", TensorDesc::contiguous(vec![1], DType::I64)),
+                    ("valid", TensorDesc::contiguous(vec![1], DType::I64)),
+                    (
+                        "key_cache",
+                        TensorDesc::contiguous(vec![cap, dim], DType::F32),
+                    ),
+                    (
+                        "pool_keys",
+                        TensorDesc::contiguous(vec![pools, dim], DType::F32),
+                    ),
+                ],
+                store.as_ref(),
+                |net, xs| {
+                    let (mask, _) = net.qsa_index_mask(
+                        "qsa",
+                        xs[0],
+                        xs[1],
+                        xs[2],
+                        Some(xs[3]),
+                        xs[4],
+                        Some(xs[5]),
+                        Some(xs[6]),
+                        Some(xs[2]),
+                        "k_norm.weight",
+                        HEADS,
+                        dim,
+                        KPOOL,
+                        TOP,
+                        0,
+                        false,
+                        10_000.0,
+                        [0; 4],
+                        1e-6,
+                        false,
+                        true,
+                        DType::Fp16,
+                    )?;
+                    Ok(mask)
+                },
+            )
+            .unwrap();
+            let mut iq = vec![0.0; rows * HEADS * dim];
+            for row in [0, 2, 3] {
+                iq[row * HEADS * dim] = 1.0;
+            }
+            // Whole numbers, about a hundred pools each, a third of them below zero.
+            let kinds = (pools / 100) as i64;
+            let mut pool_keys = vec![0.0; pools * dim];
+            for (p, key) in pool_keys.chunks_exact_mut(dim).enumerate() {
+                key[0] = (((p as i64 * 2_654_435_761) >> 16) % kinds - kinds / 3) as f32;
+            }
+            let pos = positions
+                .iter()
+                .flat_map(|&p| (p as i32).to_le_bytes())
+                .collect();
+            let inputs: BTreeMap<_, _> = g
+                .inputs
+                .iter()
+                .copied()
+                .zip([
+                    f32s(&iq),
+                    vec![0; rows * dim * 4],
+                    pos,
+                    0i64.to_le_bytes().to_vec(),
+                    (rows as i64).to_le_bytes().to_vec(),
+                    vec![0; cap * dim * 4],
+                    f32s(&pool_keys),
+                ])
+                .collect();
+
+            let mut cpu = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+            cpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+            let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+                .unwrap()
+                .plans
+                .remove(0);
+            let want = execute_plan(&g, &plan, &mut cpu, &inputs)
+                .unwrap()
+                .outputs
+                .remove(&g.outputs[0])
+                .unwrap();
+            let open = |row: usize| {
+                (0..cap)
+                    .filter(|c| want[(row * cap + c) * 2..][..2] == [0, 0])
+                    .count()
+            };
+            assert_eq!(
+                [open(0), open(3)],
+                [TOP * KPOOL, 101],
+                "{pools} pools: the reference"
+            );
+
+            let mut gpu = LiveExecBackend::with_config(
+                Arc::clone(&engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: true,
+                    ..LiveBackendConfig::default()
+                },
+            );
+            gpu.bind_weight_source(store as Arc<dyn WeightByteSource>);
+            let plan = compile_plan_for(&g, &gpu, &budget).unwrap().plans.remove(0);
+            for run in ["captured", "replayed"] {
+                let got = gpu
+                    .execute_plan_with_graph_capture(&g, &plan, &inputs)
+                    .unwrap();
+                let got = &got.outputs[&g.outputs[0]];
+                let wrong = got
+                    .chunks_exact(2)
+                    .zip(want.chunks_exact(2))
+                    .position(|(a, b)| a != b);
+                assert_eq!(
+                    wrong.map(|i| (i / cap, i % cap)),
+                    None,
+                    "{pools} pools, {run}: row and column"
+                );
+            }
+            let stats = gpu.stats();
+            assert_eq!(
+                (stats.cuda_graph_captures, stats.cuda_graph_replays > 0, stats.cuda_graph_fallbacks),
+                (1, true, 0),
+                "{pools} pools: a graph was captured and replayed"
+            );
+        }
     }
 }
 

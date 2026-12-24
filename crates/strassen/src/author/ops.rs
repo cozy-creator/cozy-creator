@@ -1187,7 +1187,7 @@ impl<'g> Ops<'g> {
     }
 
     /// `scale * sum_s(x[t, s] * sigmoid(gate[t, s]))`: `S` parallel streams `[T, S, D]` into `[T, D]`,
-    /// under a gate per element (`[T, S, D]`). The read side of gated hyper-connections.
+    /// under a gate per element (`[T, S, D]`, its values before the sigmoid). The read side of gated hyper-connections.
     pub fn gated_stream_sum(
         &self,
         x: Value<'g>,
@@ -1198,7 +1198,7 @@ impl<'g> Ops<'g> {
     }
 
     /// `x[t, s] + scale * sigmoid(gate[t, s]) * y[t]`: `y: [T, D]` into each stream of `x: [T, S, D]`,
-    /// under a gate per stream (`[T, S]`). The write side of gated hyper-connections.
+    /// under a gate per stream (`[T, S]`, its values before the sigmoid). The write side of gated hyper-connections.
     pub fn gated_stream_add(
         &self,
         x: Value<'g>,
@@ -1925,6 +1925,16 @@ impl<'g> Ops<'g> {
         self.net
             .interpolate_2d_bilinear(x, out_h, out_w, align_corners)
     }
+    pub fn interpolate_2d_bicubic(
+        &self,
+        x: Value<'g>,
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+    ) -> AuthorResult<Value<'g>> {
+        self.net
+            .interpolate_2d_bicubic(x, out_h, out_w, align_corners)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn window_partition_shift(
         &self,
@@ -1957,6 +1967,35 @@ impl<'g> Ops<'g> {
     ) -> AuthorResult<Value<'g>> {
         self.net.window_attention(
             qkv, rpb, num_heads, h_sp, w_sp, hp, wp, shift_h, shift_w, scale,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_attention_3d(
+        &self,
+        q: Value<'g>,
+        k: Value<'g>,
+        v: Value<'g>,
+        tq: usize,
+        tk: usize,
+        height: usize,
+        width: usize,
+        windows: &[[usize; 2]],
+        temporal_window: usize,
+        clamp: bool,
+        scale: Option<f32>,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.window_attention_3d(
+            q,
+            k,
+            v,
+            tq,
+            tk,
+            height,
+            width,
+            windows,
+            temporal_window,
+            clamp,
+            scale,
         )
     }
     #[allow(clippy::too_many_arguments)]

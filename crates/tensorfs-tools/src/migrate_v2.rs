@@ -46,6 +46,8 @@ pub const COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER: &str = "cozy.minimax_h3.latent_u
 pub const COZY_ARCH_AUTOENCODER_KL: &str = "cozy.autoencoder_kl.vae/1";
 pub const COZY_ARCH_BIREFNET: &str = "cozy.birefnet/1";
 pub const COZY_ARCH_UPSCALE_DAT2: &str = "cozy.upscale_dat2/1";
+pub const COZY_ARCH_RELAYVSR_WAN: &str = "cozy.relayvsr.wan/1";
+pub const COZY_ARCH_RELAYVSR_FLASH: &str = "cozy.relayvsr.flash/1";
 pub const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
 pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
 pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
@@ -1521,7 +1523,7 @@ fn untile_cublas_128x4(
 }
 
 /// Fold PyTorch `weight_norm` along dim 0 using f64 accumulation (matching
-/// `strassen_components::bigvgan::fold_weight_norm_dim0`).
+/// `minimax_h3::audio_vae::fold_weight_norm_dim0`).
 pub fn fold_weight_norm_dim0(
     weight_g: &[f32],
     weight_v: &[f32],
@@ -2132,6 +2134,23 @@ fn detect_cozy_arch(
         return Ok(COZY_ARCH_UPSCALE_DAT2);
     }
 
+    // 8c. RelayVSR (`kopper/relayvsr@0.2.1` — `wan` keyframe denoiser + `flash` streaming decoder)
+    if has("patch_embedding.weight")
+        && has("lq_proj.conv1.weight")
+        && has("lq_proj.out_proj.weight")
+        && has("prompt_embeds")
+        && has("blocks.0.scale_shift_table")
+    {
+        return Ok(COZY_ARCH_RELAYVSR_WAN);
+    }
+    if has("lr_encoder.layers.0.weight")
+        && has("condition_encoder.projection.weight")
+        && has("video_type_embedding")
+        && has("residual_projection.weight")
+    {
+        return Ok(COZY_ARCH_RELAYVSR_FLASH);
+    }
+
     // 9. Qwen4 / Qwen3.5 / Qwen3-VL / Qwen3 LLMs & Vision
     let cfg_arch = comp
         .config
@@ -2228,6 +2247,8 @@ fn synthesize_config_for_arch(
         COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER => Ok(synth_h3_latent_upscaler_config(comp)),
         COZY_ARCH_BIREFNET => Ok(synth_birefnet_config(comp)),
         COZY_ARCH_UPSCALE_DAT2 => synth_dat2_config(comp),
+        COZY_ARCH_RELAYVSR_WAN => synth_relayvsr_wan_config(comp, effective_cfg),
+        COZY_ARCH_RELAYVSR_FLASH => synth_relayvsr_flash_config(comp, effective_cfg),
         COZY_ARCH_QWEN3_LM
         | COZY_ARCH_QWEN3_VL_LM
         | COZY_ARCH_QWEN3_5_LM
@@ -2929,6 +2950,116 @@ fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
     out
 }
 
+fn synth_relayvsr_wan_config(comp: &Component, effective_cfg: &Config) -> Result<Config> {
+    let shapes = shape_map(comp);
+    let patch_w = shapes
+        .get("patch_embedding.weight")
+        .filter(|s| s.len() == 5)
+        .ok_or_else(|| bad("RelayVSR Wan component missing 5D patch_embedding.weight"))?;
+    let dim = patch_w[0];
+    let in_channels = patch_w[1];
+    let patch_size = vec![patch_w[2], patch_w[3], patch_w[4]];
+    let head_dim = if dim.is_multiple_of(128) { 128 } else { 64 };
+    let num_heads = dim / head_dim;
+    let num_layers = count_indexed(&shapes, "blocks.")
+        .ok_or_else(|| bad("RelayVSR Wan component missing blocks.<i/> tensors"))?;
+    let ffn_dim = shapes
+        .get("blocks.0.ffn.net.0.proj.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(14336, |s| s[0]);
+    let (text_tokens, text_dim) = shapes
+        .get("prompt_embeds")
+        .filter(|s| s.len() == 3)
+        .map_or((512, 4096), |s| (s[1], s[2]));
+    let freq_dim = shapes
+        .get("condition_embedder.time_embedder.linear_1.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(256, |s| s[1]);
+    let lq_proj_hidden_dim1 = shapes
+        .get("lq_proj.conv1.weight")
+        .filter(|s| s.len() == 4)
+        .map_or(768, |s| s[0]);
+    let lq_proj_hidden_dim2 = shapes
+        .get("lq_proj.conv2.weight")
+        .filter(|s| s.len() == 4)
+        .map_or(3072, |s| s[0]);
+    let patch_prod = patch_w[2] * patch_w[3] * patch_w[4];
+    let out_channels = shapes
+        .get("proj_out.weight")
+        .filter(|s| s.len() == 2 && patch_prod > 0)
+        .map_or(in_channels, |s| s[0] / patch_prod);
+
+    let mut cfg = effective_cfg.clone();
+    cfg.insert("architecture".into(), json!("RelayVSR"));
+    cfg.insert("dim".into(), json!(dim));
+    cfg.insert("num_heads".into(), json!(num_heads));
+    cfg.insert("head_dim".into(), json!(head_dim));
+    cfg.insert("ffn_dim".into(), json!(ffn_dim));
+    cfg.insert("num_layers".into(), json!(num_layers));
+    cfg.insert("in_channels".into(), json!(in_channels));
+    cfg.insert("out_channels".into(), json!(out_channels));
+    cfg.insert("text_dim".into(), json!(text_dim));
+    cfg.insert("text_tokens".into(), json!(text_tokens));
+    cfg.insert("freq_dim".into(), json!(freq_dim));
+    cfg.insert("patch_size".into(), json!(patch_size));
+    cfg.insert("lq_proj_hidden_dim1".into(), json!(lq_proj_hidden_dim1));
+    cfg.insert("lq_proj_hidden_dim2".into(), json!(lq_proj_hidden_dim2));
+    Ok(cfg)
+}
+
+fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Config) -> Result<Config> {
+    let shapes = shape_map(comp);
+    let cond_w = shapes
+        .get("condition_encoder.projection.weight")
+        .filter(|s| s.len() == 4)
+        .ok_or_else(|| bad("RelayVSR Flash component missing 4D condition_encoder.projection.weight"))?;
+    let dim = cond_w[0];
+    let condition_channels = cond_w[1];
+    let depth = count_indexed(&shapes, "backbone.blocks.")
+        .ok_or_else(|| bad("RelayVSR Flash component missing backbone.blocks.<i/> tensors"))?;
+    let head_dim = shapes
+        .get("backbone.blocks.0.attention.key_norm.weight")
+        .filter(|s| s.len() == 1 && s[0] > 0)
+        .map_or(64, |s| s[0]);
+    let heads = if head_dim > 0 { dim / head_dim } else { 8 };
+    let kv_dim = shapes
+        .get("backbone.blocks.0.attention.key.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(head_dim * 2, |s| s[0]);
+    let kv_heads = if head_dim > 0 { kv_dim / head_dim } else { 2 };
+    let hidden = shapes
+        .get("backbone.blocks.0.feed_forward.down.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(1408, |s| s[1]);
+    let enc0 = shapes.get("lr_encoder.layers.0.weight").filter(|s| s.len() == 4).map_or(64, |s| s[0]);
+    let enc1 = shapes.get("lr_encoder.layers.2.weight").filter(|s| s.len() == 4).map_or(128, |s| s[0]);
+    let enc2 = shapes.get("lr_encoder.layers.4.weight").filter(|s| s.len() == 4).map_or(128, |s| s[0]);
+    let spatial_head_dim = shapes
+        .get("spatial_head.0.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(1024, |s| s[0]);
+    let res_out = shapes
+        .get("residual_projection.weight")
+        .filter(|s| s.len() == 2)
+        .map_or(768, |s| s[0]);
+    let shuffle_factor = ((res_out / 3) as f64).sqrt().round() as u64;
+    let upscale_factor = (shuffle_factor / 4).max(1);
+
+    let mut cfg = effective_cfg.clone();
+    cfg.insert("architecture".into(), json!("RelayVSR"));
+    cfg.insert("depth".into(), json!(depth));
+    cfg.insert("dim".into(), json!(dim));
+    cfg.insert("heads".into(), json!(heads));
+    cfg.insert("kv_heads".into(), json!(kv_heads));
+    cfg.insert("head_dim".into(), json!(head_dim));
+    cfg.insert("hidden".into(), json!(hidden));
+    cfg.insert("condition_channels".into(), json!(condition_channels));
+    cfg.insert("encoder_channels".into(), json!([enc0, enc1, enc2]));
+    cfg.insert("spatial_head_dim".into(), json!(spatial_head_dim));
+    cfg.insert("upscale_factor".into(), json!(upscale_factor));
+    Ok(cfg)
+}
+
 fn synth_dat2_config(comp: &Component) -> Result<Config> {
     let shapes = shape_map(comp);
     let first = shapes
@@ -3107,8 +3238,10 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
                 .map(|s| s[0])
         })
         .unwrap_or(2048);
+    // `block_count` counts the MTP head's layers too.
+    let mtp_layers = gguf_u64("nextn_predict_layers");
     let num_hidden_layers = cfg_u64(text_cfg, &["num_hidden_layers"])
-        .or_else(|| gguf_u64("block_count"))
+        .or_else(|| gguf_u64("block_count").map(|all| all.saturating_sub(mtp_layers.unwrap_or(0))))
         .or_else(|| count_indexed(&shapes, "blk."))
         .unwrap_or(1);
     let head_dim = cfg_u64(text_cfg, &["head_dim"])
@@ -3252,6 +3385,9 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
         cfg_u64(text_cfg, &["hc_count"]).or_else(|| gguf_u64("hyper_connection.count"))
     {
         out.insert("hc_count".into(), json!(v));
+    }
+    if let Some(v) = mtp_layers {
+        out.insert("mtp_num_hidden_layers".into(), json!(v));
     }
     for passthrough in [
         "mtp_num_hidden_layers",
@@ -3724,16 +3860,16 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("circlestone-labs/anima@1.0.0", "anima"),
     ("conradlocke/identity-edit@0.1.0", "krea-2"),
     ("darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0", "qwen-image-2"),
-    ("deepinsight/buffalo-l@0.1.0", "sdxl"),
+    ("deepinsight/buffalo-l@0.1.1", "sdxl"),
     ("dreamfast/qwen3-vl-4b-heretic@0.1.2", "krea-2"),
     ("dreamfast/qwen3-vl-4b-heretic-fibo@0.2.0", "fibo-2"),
     ("dreamfast/qwen3-vl-4b-heretic-klein@0.2.0", "flux.3-klein"),
     ("efficient-large-model/open-h3-regenerate-2k@0.1.0", "minimax-h3"),
-    ("fal/auraface@0.1.0", "face-identity"),
+    ("fal/auraface@0.1.1", "face-identity"),
     ("fal/flux-2-dev-turbo@0.2.0", "flux-2"),
     ("google/gemma-4-e2b-it@0.2.0", "ltx-2.5"),
-    ("h94/ip-adapter-faceid-plusv2-sdxl@0.1.0", "sdxl"),
-    ("h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.0", "sdxl"),
+    ("h94/ip-adapter-faceid-plusv2-sdxl@0.1.1", "sdxl"),
+    ("h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.1", "sdxl"),
     ("h94/ip-adapter-plus-sdxl-vit-h@0.1.0", "sdxl"),
     ("hidream-ai/hidream-o1@0.1.0", "hidream-o1"),
     ("hidream-ai/hidream-o1-dev@0.1.0", "hidream-o1"),
@@ -3756,7 +3892,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("minimaxai/minimax-h3@1.0.0-rc.8", "minimax-h3"),
     ("minimaxai/minimax-h3-image@0.1.1", "minimax-h3-image"),
     ("minimaxai/minimax-h3-image-pe@0.1.0", "minimax-h3-image"),
-    ("opencv/yunet-2023mar@0.1.0", "face-identity"),
+    ("opencv/yunet-2023mar@0.1.1", "face-identity"),
     ("openmoss-team/moss-image@0.1.1", "moss-image"),
     ("openuncensored/qwen4-35b-a3b-uncensored@0.2.0", "qwen4"),
     ("patil/depth-control@0.1.0", "krea-2"),
@@ -3772,7 +3908,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("tencent/hunyuan-image-3-instruct-distil@0.1.1", "hunyuan-image-3"),
     ("tencent/hy-nomas@0.1.0", "hy-nomas"),
     ("tencent/hy-nomas-qwen2-5-vl-7b@0.1.0", "hy-nomas"),
-    ("the-database/illustrationjanai-v3detail-dat2@0.1.0", "upscale-models"),
+    ("the-database/illustrationjanai-v3detail-dat2@0.1.1", "upscale-models"),
     ("thedeoxen/moss-image-canny-controlnet@0.1.0", "moss-image"),
     ("thedeoxen/moss-image-depth-controlnet@0.1.0", "moss-image"),
     ("thedeoxen/moss-image-lineart-controlnet@0.1.0", "moss-image"),
@@ -4028,6 +4164,13 @@ fn target_arch_hints(model_id: &str) -> Vec<String> {
     }
     if m.contains("dat2") {
         return vec![COZY_ARCH_UPSCALE_DAT2.into()];
+    }
+    if m.contains("relayvsr") {
+        return vec![
+            COZY_ARCH_RELAYVSR_WAN.into(),
+            COZY_ARCH_RELAYVSR_FLASH.into(),
+            COZY_ARCH_METADATA.into(),
+        ];
     }
     if m.contains("h3-latent-upscaler") {
         return vec![
@@ -4380,7 +4523,8 @@ mod tests {
         // 6. GGUF KV config in v1 -> complete canonical cozy config in v2
         let mut cfg = Config::new();
         cfg.insert("general.architecture".into(), json!("qwen35"));
-        cfg.insert("qwen35.block_count".into(), json!(1));
+        cfg.insert("qwen35.block_count".into(), json!(2));
+        cfg.insert("qwen35.nextn_predict_layers".into(), json!(1));
         cfg.insert("qwen35.embedding_length".into(), json!(64));
         cfg.insert("qwen35.attention.head_count".into(), json!(2));
         cfg.insert("qwen35.attention.key_length".into(), json!(32));
@@ -4437,6 +4581,7 @@ mod tests {
         let out_cfg = &v2_ck.component("model").unwrap().config;
         assert_eq!(out_cfg.get("hidden_size"), Some(&json!(64)));
         assert_eq!(out_cfg.get("num_hidden_layers"), Some(&json!(1)));
+        assert_eq!(out_cfg.get("mtp_num_hidden_layers"), Some(&json!(1)));
         assert_eq!(out_cfg.get("linear_conv_kernel_dim"), Some(&json!(4)));
 
         let parity = report.parity.unwrap();
@@ -5063,5 +5208,70 @@ mod tests {
         assert_eq!(dat2_cfg.get("scale"), Some(&json!(2)));
         assert_eq!(dat2_cfg.get("resi_connection"), Some(&json!("one_conv")));
         assert_eq!(dat2_cfg.get("upsampler"), Some(&json!("pixel_shuffle")));
+
+        // RelayVSR Wan & Flash components with non-default dimensions (ensuring no silent fallback).
+        let relay_wan = Component {
+            name: "wan".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: vec![
+                make_tensor("patch_embedding.weight", vec![768, 32, 1, 2, 2]),
+                make_tensor("lq_proj.conv1.weight", vec![192, 768, 1, 1]),
+                make_tensor("lq_proj.conv2.weight", vec![768, 192, 3, 3]),
+                make_tensor("lq_proj.out_proj.weight", vec![768, 768]),
+                make_tensor("prompt_embeds", vec![1, 256, 2048]),
+                make_tensor("condition_embedder.time_embedder.linear_1.weight", vec![768, 128]),
+                make_tensor("blocks.0.scale_shift_table", vec![1, 6, 768]),
+                make_tensor("blocks.0.ffn.net.0.proj.weight", vec![3072, 768]),
+                make_tensor("blocks.1.ffn.net.0.proj.weight", vec![3072, 768]),
+                make_tensor("proj_out.weight", vec![128, 768]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            detect_cozy_arch(&relay_wan, &[], &Metadata::new()).unwrap(),
+            COZY_ARCH_RELAYVSR_WAN
+        );
+        let wan_cfg = synth_relayvsr_wan_config(&relay_wan, &Config::new()).unwrap();
+        assert_eq!(wan_cfg.get("dim"), Some(&json!(768)));
+        assert_eq!(wan_cfg.get("num_layers"), Some(&json!(2)));
+        assert_eq!(wan_cfg.get("ffn_dim"), Some(&json!(3072)));
+        assert_eq!(wan_cfg.get("out_channels"), Some(&json!(32)));
+
+        let relay_flash = Component {
+            name: "flash".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: vec![
+                make_tensor("condition_encoder.projection.weight", vec![768, 32, 1, 1]),
+                make_tensor("video_type_embedding", vec![1, 1, 768]),
+                make_tensor("lr_encoder.layers.0.weight", vec![32, 3, 3, 3]),
+                make_tensor("lr_encoder.layers.2.weight", vec![64, 32, 3, 3]),
+                make_tensor("lr_encoder.layers.4.weight", vec![96, 64, 3, 3]),
+                make_tensor("backbone.blocks.0.attention.key_norm.weight", vec![64]),
+                make_tensor("backbone.blocks.0.attention.key.weight", vec![192, 768]),
+                make_tensor("backbone.blocks.0.feed_forward.down.weight", vec![768, 2048]),
+                make_tensor("backbone.blocks.1.attention.key_norm.weight", vec![64]),
+                make_tensor("spatial_head.0.weight", vec![1536, 768]),
+                // 3 * (4 * upscale=2)^2 = 3 * 64 = 192
+                make_tensor("residual_projection.weight", vec![192, 1536]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            detect_cozy_arch(&relay_flash, &[], &Metadata::new()).unwrap(),
+            COZY_ARCH_RELAYVSR_FLASH
+        );
+        let flash_cfg = synth_relayvsr_flash_config(&relay_flash, &Config::new()).unwrap();
+        assert_eq!(flash_cfg.get("dim"), Some(&json!(768)));
+        assert_eq!(flash_cfg.get("depth"), Some(&json!(2)));
+        assert_eq!(flash_cfg.get("heads"), Some(&json!(12)));
+        assert_eq!(flash_cfg.get("kv_heads"), Some(&json!(3)));
+        assert_eq!(flash_cfg.get("hidden"), Some(&json!(2048)));
+        assert_eq!(flash_cfg.get("spatial_head_dim"), Some(&json!(1536)));
+        assert_eq!(flash_cfg.get("upscale_factor"), Some(&json!(2)));
+        assert_eq!(flash_cfg.get("encoder_channels"), Some(&json!([32, 64, 96])));
     }
 }

@@ -39,6 +39,7 @@ mod inspect;
 mod jobs;
 pub(crate) mod journal;
 pub(crate) mod key;
+pub(crate) use db::BusyTimeoutGuard;
 pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod view;
@@ -512,7 +513,7 @@ impl Projects {
     /// The project in `dir` (canonical), opened if it isn't, given its id and name and recorded in the index; its walk goes on when
     /// one is owed. It stays open while the answer is held.
     fn open(&self, api: &Arc<Api>, dir: &FsPath) -> Result<Arc<Project>, Error> {
-        let root = vault::logical(dir);
+        let root = vault::logical(&vault::real(dir));
         let mount_id = vault::mount_identity(&root);
         let physical = current_view(&root)?;
         let dir = physical.as_path();
@@ -617,6 +618,8 @@ impl Projects {
 
 /// A run that a person canceled: no version, and no failure of its asset.
 const CANCELED: &str = "version_canceled";
+/// A box was renamed as something landed in it (`Walk::gone_since`).
+const RENAMED: &str = "asset_renamed";
 /// How long what was heard of a package stands before a read asks again, in the background.
 const HEARD_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
@@ -672,7 +675,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
         }
         vault::recover_conversion(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
-            Some(root) => root.to_owned(),
+            Some(root) => { let root = vault::real(root); vault::end_moved(api, &root).err().unwrap_or(root) }
             None => holding(path)?,
         };
         refuse_own_folder(&root)?;
@@ -776,6 +779,8 @@ const LOCKED: &str = "locked-";
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     let mut indexed: Vec<_> = indexed(api)?.into_iter().map(as_named).collect();
+    // Copies of an encrypted project share its id and code: they name the one that's unlocked.
+    indexed.sort_by_key(|entry| !vault::unlocked(&entry.path));
     if let Some(at) = indexed.iter().position(|entry| entry.id == text) {
         return Ok(indexed.swap_remove(at));
     }
@@ -1170,6 +1175,8 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     let store = api.calcifer.store();
     let logical = vault::logical(dir);
     refuse_own_folder(&logical)?;
+    // It would pass for a copy of its own project, and be given another id.
+    if vault::in_a_view(&logical) { return Err(Error::new(Kind::NotFound, "project_gone", "Its folder moved while it was unlocked. Open it where it is now.")); }
     let encrypted = vault::encrypted(&logical);
     // An encrypted project's keybag's code: empty for one kept before codes were.
     let mut sealed = None;
@@ -1587,10 +1594,11 @@ struct Walker {
 }
 
 impl Walker {
-    /// A new version of `name`: what stands by it is worked out again, under what it's called now.
+    /// A new version of `name`: what stands by it is worked out again, under what it's called now too.
     fn moved(&mut self, name: &str) {
-        let name = self.renamed.get(&name_key(name)).map_or(name, String::as_str);
-        self.readings.values_mut().for_each(|reading| reading.moved(name));
+        for name in [Some(name), self.renamed.get(&name_key(name)).map(String::as_str)].into_iter().flatten() {
+            self.readings.values_mut().for_each(|reading| reading.moved(name));
+        }
     }
 }
 
@@ -1712,10 +1720,10 @@ impl Project {
     /// The renders going say `to` for `from` from now on, as the lock does: their snapshots, what they plan on those, and the board. What landed under `from` stands, what lands
     /// is `to`'s, and what reads it reads on. Each snapshot keeps its place in the walk, under its new digest. The old reading stays for this walk: a turn may be holding its digest.
     fn rename_walk(&self, from: &str, to: &str) -> Result<(), Error> {
-        let walk = self.folder.walk_now()?;
-        let mut snapshots: HashMap<String, (String, Doc)> = HashMap::new();
-        for ask in walk.walk.asks.iter().filter(|ask| !ask.digest.is_empty()) {
-            if snapshots.contains_key(&ask.digest) {
+        let mut asks = self.folder.walk_now()?.walk.asks;
+        let (mut digests, mut read) = (HashMap::new(), vec![]);
+        for ask in asks.iter().filter(|ask| !ask.digest.is_empty()) {
+            if digests.contains_key(&ask.digest) {
                 continue;
             }
             // Asked before the project named it, or with another of the new name since gone: what it plans on goes on finding the row under its old name.
@@ -1727,31 +1735,58 @@ impl Project {
             let Ok((written, doc)) = moved else { continue };
             let (digest, snapshot) = written.snapshot();
             self.folder.keep_snapshot(&digest, &snapshot)?;
-            snapshots.insert(ask.digest.clone(), (digest, doc));
+            read.push((digest.clone(), doc));
+            digests.insert(ask.digest.clone(), digest);
         }
-        let mut walker = self.walker.lock().expect("walker lock");
-        walker.graph.renamed(from, to);
-        walker.renamed.insert(name_key(from), to.to_owned());
-        let mut digests = HashMap::new();
-        for (was, (digest, doc)) in snapshots {
-            let reading = AskedText::new(doc);
-            walker.graph.read_again(|job_ask| walk.walk.asks.iter().any(|ask| ask.id == job_ask && ask.digest == was), &reading.nodes);
-            walker.readings.insert(digest.clone(), reading);
-            digests.insert(was, digest);
-        }
-        self.folder.update_walk(|walk| {
-            for ask in &mut walk.walk.asks {
-                if let Some(digest) = digests.get(&ask.digest) {
-                    ask.digest.clone_from(digest);
-                }
+        for ask in &mut asks {
+            if let Some(digest) = digests.get(&ask.digest) {
+                ask.digest.clone_from(digest);
             }
-        })?;
-        drop(walker);
-        for job in self.jobs.renamed(from, to) {
+        }
+        self.folder.update_walk(|walk| walk.walk.asks.clone_from(&asks))?;
+        for job in self.names_moved(self.walker.lock().expect("walker lock"), &[(from.to_owned(), to.to_owned())], &asks, read) {
             keep_job(&self.folder, Some(job));
         }
-        self.asked.notify_one();
         Ok(())
+    }
+
+    /// The walk in memory, and the board, by the names the project has from now on: `names` as they moved, `(was, is)`, and `read`, each snapshot of
+    /// `asks` renamed, by its new digest. The board's rows that ended, to keep.
+    fn names_moved(&self, mut walker: std::sync::MutexGuard<'_, Walker>, names: &[(String, String)], asks: &[Ask], read: Vec<(String, Doc)>) -> Vec<Job> {
+        for (was, is) in names {
+            walker.graph.renamed(was, is);
+            walker.renamed.insert(name_key(was), is.clone());
+        }
+        for (digest, doc) in read {
+            let reading = AskedText::new(doc);
+            walker.graph.read_again(|job_ask| asks.iter().any(|ask| ask.id == job_ask && ask.digest == digest), &reading.nodes);
+            walker.readings.insert(digest, reading);
+        }
+        drop(walker);
+        names.iter().flat_map(|(was, is)| self.jobs.renamed(was, is)).collect()
+    }
+
+    /// `merge`, which commits another computer's changes to the project, with a walk going on by the names it gave. As a rename is made: under
+    /// `walking`, then in the writer's turn.
+    fn merged<R>(&self, merge: impl FnOnce(&mut db::Follow<'_>) -> Result<R, Error>) -> Result<R, Error> {
+        let _read = vault::read_gate_blocking(&self.root)?;
+        let walking = self.walking.lock().expect("walking lock");
+        let mut ended = vec![];
+        let merged = merge(&mut |moved, commit| {
+            if !*walking {
+                return commit();
+            }
+            let read = moved.read.into_iter().filter_map(|(digest, written)| Some((digest, Doc::asked(&self.folder, &written).ok()?))).collect();
+            // Held from before it commits until the walk has the new names: whoever looks finds both by the old ones, or both by the new.
+            let walker = self.walker.lock().expect("walker lock");
+            commit()?;
+            ended = self.names_moved(walker, &moved.names, &moved.asks, read);
+            Ok(())
+        })?;
+        drop(walking);
+        ended.into_iter().for_each(|job| keep_job(&self.folder, Some(job)));
+        self.asked.notify_one();
+        Ok(merged)
     }
 
     /// What render `ask` was asked with, as its walk reads it. None: it has ended, or can't be read.
@@ -2594,7 +2629,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
-                    main: if version.is_failed() { None } else { main_file(folder, lock, version) },
+                    main: main_file(folder, lock, version),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),
@@ -2912,7 +2947,7 @@ async fn name(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Resu
     let id = vault::project_id(&root).or_else(|| vault::plain_project_id(&root)).unwrap_or_else(|| project_id(&root));
     let next = root.with_file_name(&wanted);
     if next == root {
-        return Ok(Json(ProjectMoved { id, name: wanted, path: root, trashed: None }));
+        return Ok(Json(ProjectMoved { id, name: wanted, path: root, trashed: None, kept: vec![] }));
     }
     // Another folder there is never taken: case alone differing is the same name on most disks, and that's this folder.
     if std::fs::symlink_metadata(&next).is_ok() && !next.to_string_lossy().eq_ignore_ascii_case(&root.to_string_lossy()) {
@@ -2930,7 +2965,7 @@ async fn name(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Resu
         }
     }
     crate::events::projects_changed();
-    Ok(Json(ProjectMoved { id, name: wanted, path: next, trashed: None }))
+    Ok(Json(ProjectMoved { id, name: wanted, path: next, trashed: None, kept: vec![] }))
 }
 
 /// `DELETE /v1/projects/{id}` (cl-1097): its folder moved to the OS trash, whole, never deleted: what's in it, encrypted or not, isn't
@@ -2939,12 +2974,13 @@ async fn name(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Resu
 async fn delete_project(State(api): State<Arc<Api>>, Path(named): Path<String>) -> Result<Json<ProjectMoved>, Refusal> {
     let root = vault::location(&api, &named).map_err(Refusal)?;
     let id = vault::project_id(&root).or_else(|| vault::plain_project_id(&root)).unwrap_or_else(|| project_id(&root));
+    let kept = vault::copies_left_by_deleting(&root);
     let trashed = tokio::task::block_in_place(|| vault::relocate(&api, &root, &vault::Relocation::Trash)).map_err(Refusal)?;
     // The index lets it go as for any folder gone: its row, its routes, and the local machine's records of it.
     indexed(&api).map_err(Refusal)?;
     crate::events::project_deleted(&id, &root);
     crate::events::projects_changed();
-    Ok(Json(ProjectMoved { id, name: folder_name(&root), path: root, trashed }))
+    Ok(Json(ProjectMoved { id, name: folder_name(&root), path: root, trashed, kept }))
 }
 
 /// Asset `from` called `to`, as `POST rename` has it, in one transaction.
@@ -3027,7 +3063,12 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             folder.edit(|written| written.renamed(&from, &to))?;
         }
         match follows {
-            true => project.rename_walk(&from, &to)?,
+            true => {
+                project.rename_walk(&from, &to)?;
+                // Woken before this commits, it would find no box of the new name, and take it for deleted.
+                let project = project.clone();
+                folder.then(move |_| project.asked.notify_one());
+            }
             false => folder.update_lock(|lock| lock.walk.renames.retain(|(was, _)| name_key(was) != name_key(&from)))?,
         }
         if doc.tool(i) == Some(Tool::Cut) {
@@ -3099,10 +3140,18 @@ fn film_renamed(folder: &Folder, from: &str, to: &str) {
 pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     lock.untombstone(from);
     let key = name_key(from);
+    let move_pickup = |pickup: &mut api::calcifer::project::Pickup| pickup.take = written::text_renamed(&pickup.take, &|name| graph::mention_moved(name, from, to));
+    let move_take = |take: &mut Take| {
+        take.pickup.iter_mut().for_each(move_pickup);
+        if name_key(&take.asset) == key {
+            take.asset = to.into();
+        }
+    };
     let move_snapshot = |version: &mut Version| {
         if let Some(fields) = &mut version.fields {
             fields.iter_mut().for_each(|(key, value)| written::rename_field_mentions(key, value, &|name| graph::mention_moved(name, from, to)));
         }
+        version.pickup.iter_mut().for_each(move_pickup);
     };
     for version in lock.assets.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded)) {
         move_snapshot(version);
@@ -3119,15 +3168,13 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     }
     for pending in lock.pending.values_mut() {
         move_snapshot(&mut pending.version);
+        pending.take.iter_mut().for_each(|take| move_take(take));
         if name_key(&pending.asset) == key {
             pending.asset = to.into();
-            pending.take.iter_mut().for_each(|take| take.asset = to.into());
         }
     }
     for ask in &mut lock.walk.asks {
-        for take in ask.takes.iter_mut().filter(|take| name_key(&take.asset) == key) {
-            take.asset = to.into();
-        }
+        ask.takes.iter_mut().for_each(move_take);
         if ask.sent.remove(&key) {
             ask.sent.insert(name_key(to));
         }
@@ -3581,6 +3628,8 @@ async fn put_question(api: &Arc<Api>, folder: &Folder, names: &[String], questio
     Ok(prompt.to_owned())
 }
 
+const PLAN_CHANGED: &str = "render_plan_changed";
+
 /// `plan` added to its project's walk, which takes it from here.
 fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> {
     let receipt = how.receipt;
@@ -3616,9 +3665,18 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
     let begun = ((!joined || added > 0) && !resent).then(|| ask.id.clone());
+    // Whether a box a take is of, reads or picks up from has lost its name since, to another or none: a sync or a rename may have come.
+    let renamed = |now: &written::Written| {
+        ask.takes.iter().any(|take| {
+            let own = doc.find(&take.asset);
+            let picked = take.pickup.iter().flat_map(|pickup| graph::mentions(&pickup.take)).filter_map(|said| doc.find(graph::mention(said)?.name));
+            let mut boxes = own.into_iter().chain(own.into_iter().flat_map(|i| doc.assets[i].reads.iter().map(|read| read.asset))).chain(picked);
+            boxes.any(|i| !now.calls(&doc.assets[i].id, &doc.assets[i].name))
+        })
+    };
     (project.folder.act(|| {
-        if receipt && project.folder.written()?.snapshot().0 != stood {
-            return Err(Error::new(Kind::Conflict, "render_plan_changed", "The project changed during planning. Review it and retry.").next("cozy get"));
+        if project.folder.reading_boxes(renamed)? || receipt && project.folder.written()?.snapshot().0 != stood {
+            return Err(Error::new(Kind::Conflict, PLAN_CHANGED, "The project changed during planning. Review it and retry.").next("cozy get"));
         }
         how.with.map(|with| with(&ask)).transpose()?;
         // A chat asked on from an answer does no more of what that one called for.
@@ -5886,20 +5944,39 @@ impl Walk {
         names.is_some_and(|names| !names.contains(&key)) && !self.folder().walk_now().is_ok_and(|walk| walk.walk.renames.iter().any(|(from, _)| name_key(from) == key))
     }
 
+    /// `gone`, in the act that lists what run `key` made of `name`. Refused if its box was renamed since `name` was read, as a sync can: it lands again,
+    /// by its new name, never in a box that took the old one.
+    fn gone_since(&self, key: &str, name: &str) -> Result<bool, Error> {
+        match self.folder().walk_now()?.pending.get(key) {
+            Some(pending) if name_key(&pending.asset) != name_key(name) => Err(Error::new(Kind::Conflict, RENAMED, format!("{name} was renamed to {} meanwhile.", pending.asset))),
+            _ => Ok(self.gone(name)),
+        }
+    }
+
+    /// What job `key`'s box is called now: it was `name` as its turn began, and a rename since, a sync's too, has moved the job.
+    fn called(&self, key: &str, name: &str) -> String {
+        let walker = self.project.walker.lock().expect("walker lock");
+        walker.graph.id(key).map_or_else(|| name.to_owned(), |id| walker.graph.jobs[id].asset.clone())
+    }
+
     /// What the file no longer has stops: what waits isn't made, and a run is canceled, so billing stops, and lands nothing. What reads it says so at
     /// its turn. Whether anything left, so that those can have it. Each wake, as a job being sent has a run to cancel only once it's sent.
     fn deletions(&self) -> Result<bool, Error> {
-        let open: Vec<String> = {
-            let mut walker = self.project.walker.lock().expect("walker lock");
-            let Walker { graph, names, .. } = &mut *walker;
-            let Some(names) = self.names_now(names) else { return Ok(false) };
-            graph.open_names().filter(|name| !names.contains(*name)).cloned().collect()
+        let look = || -> Result<HashSet<String>, Error> {
+            let mut gone: HashSet<String> = {
+                let mut walker = self.project.walker.lock().expect("walker lock");
+                let Walker { graph, names, .. } = &mut *walker;
+                let Some(names) = self.names_now(names) else { return Ok(HashSet::new()) };
+                graph.open_names().filter(|name| !names.contains(*name)).cloned().collect()
+            };
+            if !gone.is_empty() {
+                let lock = self.folder().lock()?;
+                gone.retain(|name| !lock.walk.renames.iter().any(|(from, _)| name_key(from) == *name));
+            }
+            Ok(gone)
         };
-        if open.is_empty() {
-            return Ok(false);
-        }
-        let lock = self.folder().lock()?;
-        let gone: HashSet<String> = open.into_iter().filter(|name| !lock.walk.renames.iter().any(|(from, _)| name_key(from) == *name)).collect();
+        // A rename tells the walk its name before it's saved: one under way is over once this has the writer's turn.
+        let gone = if look()?.is_empty() { return Ok(false) } else { self.folder().act(look)? };
         if gone.is_empty() {
             return Ok(false);
         }
@@ -6499,7 +6576,7 @@ impl Walk {
         let settle = |owed: &mut folder::Owed| {
             let Some(mine) = owed.asks.iter_mut().find(|mine| mine.id == ask.id) else { return };
             // Tried once either way: a take that fails isn't owed again for what reads it. Only a new render asks again.
-            mine.sent.insert(name_key(&name));
+            mine.sent.insert(name_key(&self.called(&key, &name)));
             if next.take.is_some() {
                 mine.takes.retain(|take| take.key != key);
             }
@@ -6856,7 +6933,7 @@ impl Walk {
             // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
             let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
                 Some(take) => mine.takes.iter().any(|still| still.key == take.key),
-                None => !mine.sent.contains(&name_key(&name)),
+                None => !mine.sent.contains(&name_key(&self.called(&key, &name))),
             });
             let now = self.folder().lock()?;
             let mine = now.walk.asks.iter().find(|mine| mine.id == ask.id);
@@ -7178,11 +7255,13 @@ impl Walk {
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
         // Canceled while it was made ready: nothing is sent and no version number is burned.
         // Its number now, whichever of several lands first, in the same write that records it pending.
-        let listed = self.folder().lock()?.listed_number(&name);
+        let listed = self.folder().lock()?.listed_number(&self.called(&job, &name));
         let mut stopped = false;
         self.folder().note_walk(|walk| match stands(&walk.walk) {
             true => {
-                let last = walk.walk.numbered.entry(name_key(&name)).or_default();
+                pending.asset = self.called(&job, &name);
+                pending.take.iter_mut().for_each(|take| take.asset.clone_from(&pending.asset));
+                let last = walk.walk.numbered.entry(name_key(&pending.asset)).or_default();
                 *last = (*last).max(listed) + 1;
                 pending.version.number = *last;
                 walk.pending.insert(key.into(), pending.clone());
@@ -7266,6 +7345,7 @@ impl Walk {
         loop {
             match tokio::task::block_in_place(|| self.land(key, run)) {
                 Err(error) if self.held_up(&error) => self.until_free().await,
+                Err(error) if error.code == RENAMED => {}
                 done => {
                     self.taken();
                     return done;
@@ -7359,6 +7439,8 @@ impl Walk {
     /// Run `run` has nothing more on its way here. What landed after its version was listed is that version's, no loose file of the
     /// project's. One of its files that never came means no version: there's nothing of it to see, and a render makes it again.
     fn arrived(&self, run: &Run, version: Option<Coming>) -> Result<(), Error> {
+        // Its row says its box's name now, if a rename came meanwhile.
+        let version = self.folder().walk_now()?.walk.runs.remove(&run.number).flatten().or(version);
         // Once: the walk's own look (`arrivals`) and the follow-up that waited for it both get here.
         if version.is_some() && self.project.walker.lock().expect("walker lock").arrived.contains(&run.number) {
             return Ok(());
@@ -7429,8 +7511,9 @@ impl Walk {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         }
-        // A chat's answer stopped partway stays as far as it got, so the chat can go on from it.
-        let stopped = run.status == RunStatus::Canceled && pending.version.turn.is_some() && pending.words.as_deref().zip(run.result.as_ref()).is_some_and(|(field, result)| api::calcifer::tool::text_in(result, field).is_some());
+        // A chat's answer that ends partway stays as far as it got, so the chat can go on from it: stopped, or failed with its reason beside it.
+        let partway = pending.version.turn.as_ref().and(pending.words.as_deref()).zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
+        let stopped = run.status == RunStatus::Canceled && partway.is_some();
         if run.status != RunStatus::Completed && !stopped {
             // Canceled because its machine stopped: not sent, as far as anyone paid for it.
             if run.status == RunStatus::Canceled && run.started_at_ms.is_none() && run.machine.as_deref().is_some_and(|machine| self.stopped.lock().expect("stopped lock").contains_key(machine)) {
@@ -7443,9 +7526,10 @@ impl Walk {
             let err = failed_run_error(&name, run, lost);
             // Made again with what it asked, its seed too; and its number stays taken, so the next try is the next.
             let tried = pending.version.seed.map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
+            let words = partway.map(|words| folder.keep_words(&words)).transpose()?;
             let failed_version = (run.status == RunStatus::Failed && pending.version.number > 0).then(|| {
                 let mut version = pending.version.clone();
-                version.files.clear();
+                version.files = words.clone().map(|sha256| (format::TEXT.to_owned(), sha256)).into_iter().collect();
                 version.metadata.clear();
                 version.run = Some(run.number);
                 version.run_id = Some(run.id.clone());
@@ -7458,7 +7542,7 @@ impl Walk {
                 // Readers still see the old name then. Recheck under the same project
                 // transaction as the mutation, so a late canceled result cannot create an
                 // empty live row that hides the deleted asset's retained versions from undo.
-                if self.gone(&name) {
+                if self.gone_since(key, &name)? {
                     return Ok(false);
                 }
                 folder.update_lock(|lock| {
@@ -7560,8 +7644,8 @@ impl Walk {
                 failed_version.files.clear();
                 failed_version.metadata.clear();
                 failed_version.failure = Some(err.clone());
-                let _ = folder.act(|| {
-                    if self.gone(&name) {
+                let listed = folder.act(|| {
+                    if self.gone_since(key, &name)? {
                         return Ok(());
                     }
                     folder.update_lock(|lock| {
@@ -7571,6 +7655,9 @@ impl Walk {
                         held.list(Version { number, ..failed_version.clone() });
                     })
                 });
+                if let Err(error) = listed && error.code == RENAMED {
+                    return Err(error);
+                }
             }
             return Err(err);
         }
@@ -7717,15 +7804,12 @@ impl Walk {
                 version.files = Files::from([("image".to_owned(), frame)]);
             }
         }
-        let number = std::cell::Cell::new(0);
-        self.folder().update_lock(|lock| number.set(lock.number(&name, &asset.kind)))?;
-        version.number = number.get();
         let selected = version.main().cloned();
         let approve = ask.takes.iter().any(|take| name_key(&take.asset) == name_key(&name) && take.approve);
         let job = version.id.clone();
-        self.record_free(&name, &asset.kind, version, noun(doc, lock, i), approve)?;
+        let (name, number) = self.record_free(&name, &asset.kind, version, noun(doc, lock, i), approve)?;
         if let Some(sha256) = selected {
-            self.select_read(&ask.id, &job, &name, number.get(), &sha256)?;
+            self.select_read(&ask.id, &job, &name, number, &sha256)?;
         }
         Ok(())
     }
@@ -7948,23 +8032,29 @@ impl Walk {
         Ok(without)
     }
 
-    /// Lists the built-in tool's next version, retaining its earlier media states, approved only when `approve` (cl-908).
-    fn record_free(&self, name: &str, kind: &str, version: Version, noun: &str, approve: bool) -> Result<(), Error> {
-        let number = version.number;
-        self.folder().act(|| {
+    /// Lists the built-in tool's next version, retaining its earlier media states, approved only when `approve` (cl-908). Its box's name now, and
+    /// the number it took, if it had none.
+    fn record_free(&self, name: &str, kind: &str, mut version: Version, noun: &str, approve: bool) -> Result<(String, u32), Error> {
+        let (name, number) = self.folder().act(|| {
+            let (name, mut number) = (self.called(&version.id, name), version.number);
             self.folder().update_lock(|lock| {
-                let held = lock.asset_mut(name, kind);
-                held.versions.push(version.clone());
+                if number == 0 {
+                    number = lock.number(&name, kind);
+                }
+                let held = lock.asset_mut(&name, kind);
+                held.versions.push(Version { number, ..version.clone() });
                 held.versions.sort_by_key(|version| version.number);
                 held.failed = None;
             })?;
             if approve && let Some(sha256) = version.main() {
-                self.folder().edit(|written| written.selected_version(name, number, (!version.id.is_empty()).then_some(version.id.as_str()), sha256))?;
+                self.folder().edit(|written| written.selected_version(&name, number, (!version.id.is_empty()).then_some(version.id.as_str()), sha256))?;
             }
-            Ok(())
+            Ok((name, number))
         })?;
-        unseen::landed(&self.project, name, number);
-        self.say_landed(name, &version, noun, number)
+        version.number = number;
+        unseen::landed(&self.project, &name, number);
+        self.say_landed(&name, &version, noun, number)?;
+        Ok((name, number))
     }
 
     /// Lists `version` as its asset's newest (dropping the pending run under `key` in the same write), and says it landed. Only
@@ -7976,7 +8066,7 @@ impl Walk {
         let version_id = std::cell::RefCell::new(None::<String>);
         let listed = self.folder().act(|| {
             // Under the transaction a delete commits in, as `land` checks a failed run's.
-            if self.gone(name) {
+            if key.map_or_else(|| Ok(self.gone(name)), |key| self.gone_since(key, name))? {
                 return Ok(false);
             }
             self.folder().update_lock(|lock| {

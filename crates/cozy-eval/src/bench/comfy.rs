@@ -69,11 +69,6 @@ pub const COMFY_PINNED_DEPS: &[&str] = &[
 /// Pinned custom node archives `(subdir, github_repo, commit_sha)`.
 const COMFY_CUSTOM_NODES: &[(&str, &str, &str)] = &[
     (
-        "jankhidiffusion",
-        "blepping/comfyui_jankhidiffusion",
-        "8de02bc769a02b674e10c0556159b4ebbc8b473c",
-    ),
-    (
         "pdd-acc",
         "Jalen-Brunson/ComfyUI-MiniMax-H3-PDD-Acc",
         "311a65dd53832d8a5f8177a9d5fb923c09e35a90",
@@ -88,20 +83,12 @@ const COMFY_CUSTOM_NODES: &[(&str, &str, &str)] = &[
 /// Structured marker emitted on stdout by the remote ComfyUI cell runner.
 pub const COMFY_RESULT_MARKER: &str = "COZY_COMFY_RESULT_JSON=";
 
-/// Models supported by the built-in ComfyUI workflow & direct-worker catalog.
+/// Active servable models supported by the built-in ComfyUI workflow & direct-worker catalog.
 pub const COMFY_SUPPORTED_MODELS: &[&str] = &[
-    "fibo-2-turbo",
-    "fibo-2",
-    "ideogram-4-6",
-    "p-h3-image",
-    "minimax-h3-image",
     "qwen-image-2",
-    "flux-2",
-    "moss-image",
-    "relay-vsr",
-    "sdxl",
+    "minimax-h3-image",
+    "p-h3-image",
     "minimax-h3",
-    "krea-2",
 ];
 
 /// Returns `true` if `model_id` has a first-class ComfyUI workflow or direct-worker recipe.
@@ -445,9 +432,8 @@ impl ComfyRunner {
                 }
             }
         }
-        let need_jankhi = models.iter().any(|m| m.id == "sdxl");
         let need_h3 = models.iter().any(|m| m.id == "minimax-h3");
-        let script = build_bootstrap_shell_script(&self.comfy_dir, need_jankhi, need_h3);
+        let script = build_bootstrap_shell_script(&self.comfy_dir, need_h3);
         let (ok, stdout, stderr) = run_pod_shell_raw(&self.cozy_bin, pod_name, &script)?;
         if !ok {
             let diag = combine_diagnostics(&stdout, &stderr);
@@ -538,6 +524,14 @@ impl ComfyRunner {
                 "ComfyUI runner has no recipe for model `{}` (supported: {})",
                 model.id,
                 COMFY_SUPPORTED_MODELS.join(", ")
+            )));
+        }
+        if !case.ref_paths.is_empty()
+            && matches!(model.id.as_str(), "p-h3-image" | "minimax-h3-image")
+        {
+            return Err(EvalError::Config(format!(
+                "ComfyUI direct recipe for `{}` is T2I-only and cannot accept reference images for case `{}`",
+                model.id, case.id
             )));
         }
 
@@ -1192,14 +1186,12 @@ fn build_cleanup_hf_cache_script(comfy_dir: &str) -> String {
 
 /// Build the POSIX shell script that ensures ComfyUI, custom nodes, and [`COMFY_PINNED_DEPS`]
 /// are installed inside `<comfy_dir>/.venv` on the rented pod (idempotent).
-fn build_bootstrap_shell_script(comfy_dir: &str, need_jankhi: bool, need_h3: bool) -> String {
+fn build_bootstrap_shell_script(comfy_dir: &str, need_h3: bool) -> String {
     let dir_esc = shell_escape_single(comfy_dir);
     let deps_json = serde_json::to_string(COMFY_PINNED_DEPS).unwrap_or_else(|_| "[]".to_owned());
     let mut nodes = Vec::new();
     for &(subdir, repo, sha) in COMFY_CUSTOM_NODES {
-        if (subdir == "jankhidiffusion" && need_jankhi)
-            || ((subdir == "pdd-acc" || subdir == "multistream") && need_h3)
-        {
+        if need_h3 && (subdir == "pdd-acc" || subdir == "multistream") {
             nodes.push(json!([subdir, repo, sha]));
         }
     }
@@ -1622,40 +1614,6 @@ def render_graph(tmpl: dict, vals: dict) -> dict:
 
 
 GRAPHS = {
-    "sdxl": {
-        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sd_xl_base_1.0.safetensors"}},
-        "2": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": "$prompt"}},
-        "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": "$negative"}},
-        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
-        "5": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": "$seed", "steps": "$steps", "cfg": "$cfg", "sampler_name": "$sampler", "scheduler": "$scheduler", "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0], "denoise": 1.0}},
-        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["8", 0]}},
-        "8": {"class_type": "VAELoader", "inputs": {"vae_name": "sdxl_vae.safetensors"}},
-        "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "$prefix"}},
-    },
-    "sdxl_4k": {
-        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sd_xl_base_1.0.safetensors"}},
-        "2": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": "$prompt"}},
-        "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": "$negative"}},
-        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
-        "5": {"class_type": "KSampler", "inputs": {"model": ["10", 0], "seed": "$seed", "steps": "$steps", "cfg": "$cfg", "sampler_name": "$sampler", "scheduler": "$scheduler", "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0], "denoise": 1.0}},
-        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["8", 0]}},
-        "8": {"class_type": "VAELoader", "inputs": {"vae_name": "sdxl_vae.safetensors"}},
-        "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "$prefix"}},
-        "9": {"class_type": "ApplyRAUNetSimple", "inputs": {"model": ["1", 0], "model_type": "SDXL", "res_mode": "ultra (over 2048)", "upscale_mode": "default", "ca_upscale_mode": "default"}},
-        "10": {"class_type": "ApplyMSWMSAAttentionSimple", "inputs": {"model_type": "SDXL", "model": ["9", 0]}},
-    },
-    "moss-image": {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "moss_image_sft_int8_convrot.safetensors", "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3.5_9b_int8_convrot.safetensors", "type": "moss_image", "device": "default"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae_small.safetensors"}},
-        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": "$prompt"}},
-        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": ""}},
-        "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
-        "10": {"class_type": "SkipLayerGuidanceDiTSimple", "inputs": {"model": ["1", 0], "double_layers": "", "single_layers": "22", "start_percent": 0.0, "end_percent": 1.0}},
-        "7": {"class_type": "KSampler", "inputs": {"model": ["10", 0], "seed": "$seed", "steps": "$steps", "cfg": 3.0, "sampler_name": "euler", "scheduler": "simple", "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "denoise": 1.0}},
-        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
-        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "$prefix"}},
-    },
     "qwen-image-2": {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "qwen_image_2.1_int8_convrot.safetensors", "weight_dtype": "default"}},
         "2": {"class_type": "QwenImage21Cache", "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
@@ -1665,31 +1623,6 @@ GRAPHS = {
         "6": {"class_type": "EmptyLatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
         "7": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "seed": "$seed", "steps": "$steps", "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "positive": ["5", 0], "negative": ["5", 1], "latent_image": ["6", 0], "denoise": 1.0}},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["4", 0]}},
-        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "$prefix"}},
-    },
-    "ideogram-4-6": {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ideogram_4.6_int8_convrot.safetensors", "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_8b_int8_convrot.safetensors", "type": "ideogram4", "device": "default"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
-        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": "$prompt"}},
-        "5": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["4", 0]}},
-        "6": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
-        "7": {"class_type": "Ideogram4Scheduler", "inputs": {"steps": "$steps", "width": "$width", "height": "$height", "mu": 1.25, "std": 2.25, "alpha": 0.25}},
-        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
-        "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": "$seed"}},
-        "10": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["9", 0], "guider": ["5", 0], "sampler": ["8", 0], "sigmas": ["7", 0], "latent_image": ["6", 0]}},
-        "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
-        "12": {"class_type": "SaveImage", "inputs": {"images": ["11", 0], "filename_prefix": "$prefix"}},
-    },
-    "krea-2": {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "krea2_turbo_int8_convrot.safetensors", "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_4b_int8_convrot.safetensors", "type": "krea2", "device": "default"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_vae.safetensors"}},
-        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": "$prompt"}},
-        "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
-        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": "$width", "height": "$height", "batch_size": 1}},
-        "7": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": "$seed", "steps": "$steps", "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "denoise": 1.0}},
-        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "$prefix"}},
     },
     "minimax-h3": {
@@ -1828,126 +1761,9 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
     last_stages = {}
     last_steps = []
 
-    if model in ("fibo-2-turbo", "fibo-2"):
-        from comfy_extras.nodes_fibo2 import TextEncodeFibo2
-        dit_p = str(MODELS_DIR / "diffusion_models/fibo2_edit_turbo_int8_convrot.safetensors")
-        te_p = str(MODELS_DIR / "text_encoders/qwen3vl_4b_int8_convrot.safetensors")
-        vae_p = str(MODELS_DIR / "vae/flux2-vae.safetensors")
-        w = int(JOB.get("width") or 1024)
-        h = int(JOB.get("height") or 1024)
-        steps = 4 if model == "fibo-2-turbo" else int(JOB.get("steps") or 50)
-        t_load = time.perf_counter()
-        m = comfy.sd.load_diffusion_model(dit_p)
-        clip = comfy.sd.load_clip(ckpt_paths=[te_p], embedding_directory=None, clip_type=comfy.sd.CLIPType.FIBO2)
-        vae_sd, vae_meta = comfy.utils.load_torch_file(vae_p, return_metadata=True)
-        vae = comfy.sd.VAE(sd=vae_sd, metadata=vae_meta)
-        torch.cuda.synchronize()
-        load_s = round(time.perf_counter() - t_load, 3)
-
-        for it in range(total_iters):
-            seed = seed_base + it
-            mon = NvmlPeak(0.15)
-            mon.start()
-            t0 = time.perf_counter()
-            imgs = {f"image_{i+1}": load_img(rp) for i, rp in enumerate(refs)} if refs else None
-            pos, neg, latent_dict = TextEncodeFibo2.execute(
-                clip=clip, prompt=prompt, negative_prompt="", vae=vae, images=imgs, width=w, height=h, batch_size=1
-            ).result
-            torch.cuda.synchronize()
-            enc_s = round(time.perf_counter() - t0, 3)
-            latent_image = comfy.sample.fix_empty_latent_channels(m, latent_dict["samples"])
-            noise = comfy.sample.prepare_noise(latent_image, seed, None)
-            steps_ms = []
-            mark = [time.perf_counter()]
-            def on_step(_s, _x0, _x, _tot):
-                now = time.perf_counter()
-                steps_ms.append(round((now - mark[0]) * 1000.0, 2))
-                mark[0] = now
-            t_den = time.perf_counter()
-            with torch.no_grad():
-                samples = comfy.sample.sample(m, noise, steps, 1.0, "euler", "simple", pos, neg, latent_image, denoise=1.0, callback=on_step, disable_pbar=True, seed=seed)
-                torch.cuda.synchronize()
-            den_s = round(time.perf_counter() - t_den, 3)
-            t_dec = time.perf_counter()
-            with torch.no_grad():
-                img = vae.decode(samples)
-                torch.cuda.synchronize()
-            dec_s = round(time.perf_counter() - t_dec, 3)
-            out_p = OUT_DIR / f"comfy_{model}_{case_id}_{'cold' if it == 0 else f'w{it}'}.png"
-            last_w, last_h = save_img(img, out_p)
-            req_s = round(time.perf_counter() - t0, 3)
-            peak_mib = max(peak_mib, mon.stop())
-            e2e = round(req_s + load_s, 3) if it == 0 else req_s
-            if it == 0:
-                cold_s = e2e
-            else:
-                warm_times_s.append(e2e)
-            last_out = str(out_p)
-            last_stages = {"load": load_s if it == 0 else 0.0, "encode": enc_s, "denoise": den_s, "decode": dec_s}
-            last_steps = steps_ms
-
-    elif model == "flux-2":
-        dit_p = str(MODELS_DIR / "diffusion_models/flux2_dev_fp8mixed.safetensors")
-        lora_p = str(MODELS_DIR / "loras/Flux_2-Turbo-LoRA_comfyui.safetensors")
-        te_p = str(MODELS_DIR / "text_encoders/mistral_3_small_flux2_fp8.safetensors")
-        vae_p = str(MODELS_DIR / "vae/flux2-vae.safetensors")
-        w = int(JOB.get("width") or 1024)
-        h = int(JOB.get("height") or 1024)
-        steps = int(JOB.get("steps") or 8)
-        t_load = time.perf_counter()
-        m = comfy.sd.load_diffusion_model(dit_p)
-        lora_sd = comfy.utils.load_torch_file(lora_p, safe_load=True)
-        m, _ = comfy.sd.load_lora_for_models(m, None, lora_sd, 1.0, 0.0)
-        clip_type = getattr(comfy.sd.CLIPType, "FLUX2", getattr(comfy.sd.CLIPType, "FLUX", comfy.sd.CLIPType.STABLE_DIFFUSION))
-        clip = comfy.sd.load_clip(ckpt_paths=[te_p], embedding_directory=None, clip_type=clip_type)
-        vae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(vae_p))
-        torch.cuda.synchronize()
-        load_s = round(time.perf_counter() - t_load, 3)
-
-        for it in range(total_iters):
-            seed = seed_base + it
-            mon = NvmlPeak(0.15)
-            mon.start()
-            t0 = time.perf_counter()
-            pos = nodes.CLIPTextEncode().encode(clip, prompt)[0]
-            pos = [[pos[0][0], {**pos[0][1], "guidance": 2.5}]]
-            neg = [[torch.zeros_like(pos[0][0]), {**pos[0][1]}]]
-            torch.cuda.synchronize()
-            enc_s = round(time.perf_counter() - t0, 3)
-            latent_image = comfy.sample.fix_empty_latent_channels(
-                m, torch.zeros([1, 128, h // 16, w // 16], device=comfy.model_management.intermediate_device())
-            )
-            noise = comfy.sample.prepare_noise(latent_image, seed, None)
-            steps_ms = []
-            mark = [time.perf_counter()]
-            def on_step(_s, _x0, _x, _tot):
-                now = time.perf_counter()
-                steps_ms.append(round((now - mark[0]) * 1000.0, 2))
-                mark[0] = now
-            t_den = time.perf_counter()
-            with torch.inference_mode():
-                samples = comfy.sample.sample(m, noise, steps, 1.0, "euler", "simple", pos, neg, latent_image, denoise=1.0, callback=on_step, disable_pbar=True, seed=seed)
-                torch.cuda.synchronize()
-            den_s = round(time.perf_counter() - t_den, 3)
-            t_dec = time.perf_counter()
-            with torch.inference_mode():
-                img = vae.decode(samples)
-                torch.cuda.synchronize()
-            dec_s = round(time.perf_counter() - t_dec, 3)
-            out_p = OUT_DIR / f"comfy_{model}_{case_id}_{'cold' if it == 0 else f'w{it}'}.png"
-            last_w, last_h = save_img(img, out_p)
-            req_s = round(time.perf_counter() - t0, 3)
-            peak_mib = max(peak_mib, mon.stop())
-            e2e = round(req_s + load_s, 3) if it == 0 else req_s
-            if it == 0:
-                cold_s = e2e
-            else:
-                warm_times_s.append(e2e)
-            last_out = str(out_p)
-            last_stages = {"load": load_s if it == 0 else 0.0, "encode": enc_s, "denoise": den_s, "decode": dec_s}
-            last_steps = steps_ms
-
-    elif model == "p-h3-image":
+    if model == "p-h3-image":
+        if refs:
+            raise ValueError("ComfyUI direct recipe for p-h3-image is T2I-only and cannot consume ref_paths")
         from comfy_extras.nodes_minimax_h3 import PH3ImageConditioning, MiniMaxH3SigmaShift
         from comfy_extras.nodes_custom_sampler import BasicGuider, KSamplerSelect, RandomNoise
         dit_p = str(MODELS_DIR / "diffusion_models/p-h3-image_int8_convrot.safetensors")
@@ -2009,6 +1825,8 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
             last_steps = steps_ms
 
     elif model == "minimax-h3-image":
+        if refs:
+            raise ValueError("ComfyUI direct recipe for minimax-h3-image is T2I-only and cannot consume ref_paths")
         from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
         dit_p = str(MODELS_DIR / "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors")
         te_p = str(MODELS_DIR / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
@@ -2064,60 +1882,6 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
             last_stages = {"load": load_s if it == 0 else 0.0, "encode": enc_s, "denoise": den_s, "decode": dec_s}
             last_steps = steps_ms
 
-    elif model == "relay-vsr":
-        from comfy_extras.nodes_wan import RelayVSRConditioning, VSRDecode
-        if not refs:
-            raise ValueError("relay-vsr requires an input video in ref_paths")
-        dit_p = str(MODELS_DIR / "diffusion_models/relayvsr_x4_int8_convrot.safetensors")
-        vae_p = str(MODELS_DIR / "vae/relayvsr_flash_vae_x4_fp32.safetensors")
-        t_load = time.perf_counter()
-        m = comfy.sd.load_diffusion_model(dit_p)
-        vae_sd, vae_meta = comfy.utils.load_torch_file(vae_p, return_metadata=True)
-        vae = comfy.sd.VAE(sd=vae_sd, metadata=vae_meta)
-        torch.cuda.synchronize()
-        load_s = round(time.perf_counter() - t_load, 3)
-
-        for it in range(total_iters):
-            seed = seed_base + it
-            mon = NvmlPeak(0.15)
-            mon.start()
-            t0 = time.perf_counter()
-            frames, fps = load_vid(refs[0])
-            pos, latent_dict = RelayVSRConditioning.execute(model=m, images=frames).result
-            neg = []
-            latent_image = comfy.sample.fix_empty_latent_channels(m, latent_dict["samples"])
-            noise = comfy.sample.prepare_noise(latent_image, seed, None)
-            enc_s = round(time.perf_counter() - t0, 3)
-            steps_ms = []
-            mark = [time.perf_counter()]
-            def on_step(_s, _x0, _x, _tot):
-                now = time.perf_counter()
-                steps_ms.append(round((now - mark[0]) * 1000.0, 2))
-                mark[0] = now
-            t_den = time.perf_counter()
-            with torch.no_grad():
-                samples = comfy.sample.sample(m, noise, 1, 1.0, "euler", "simple", pos, neg, latent_image, denoise=1.0, callback=on_step, disable_pbar=True, seed=seed)
-                torch.cuda.synchronize()
-            den_s = round(time.perf_counter() - t_den, 3)
-            t_dec = time.perf_counter()
-            with torch.no_grad():
-                decoded = VSRDecode.execute(vae=vae, samples={"samples": samples}, images=frames, detail=1.0).result[0]
-                torch.cuda.synchronize()
-            dec_s = round(time.perf_counter() - t_dec, 3)
-            if decoded.ndim == 5:
-                decoded = decoded.reshape(-1, *decoded.shape[-3:])
-            out_p = OUT_DIR / f"comfy_{model}_{case_id}_{'cold' if it == 0 else f'w{it}'}.mp4"
-            last_w, last_h = save_vid(decoded, out_p, fps=fps)
-            req_s = round(time.perf_counter() - t0, 3)
-            peak_mib = max(peak_mib, mon.stop())
-            e2e = round(req_s + load_s, 3) if it == 0 else req_s
-            if it == 0:
-                cold_s = e2e
-            else:
-                warm_times_s.append(e2e)
-            last_out = str(out_p)
-            last_stages = {"load": load_s if it == 0 else 0.0, "prep": enc_s, "denoise": den_s, "decode": dec_s}
-            last_steps = steps_ms
     else:
         raise ValueError(f"unsupported direct ComfyUI model: {model}")
 
@@ -2142,17 +1906,7 @@ def main() -> None:
     h = int(JOB.get("height") or 1024)
     steps = JOB.get("steps")
 
-    if model in ("fibo-2-turbo", "fibo-2"):
-        dl_file("Comfy-Org/Krea-2", "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "text_encoders")
-        dl_file("Comfy-Org/Fibo-2.0", "diffusion_models/fibo2_edit_turbo_int8_convrot.safetensors", "diffusion_models")
-        dl_file("Comfy-Org/Fibo-2.0", "vae/flux2-vae.safetensors", "vae")
-        res = run_direct_model(model, flags)
-    elif model == "ideogram-4-6":
-        dl_file("Comfy-Org/Qwen-Image-2.1", "text_encoders/qwen3vl_8b_int8_convrot.safetensors", "text_encoders")
-        dl_file("ideogram-ai/Ideogram-4.6-dev-Comfy", "diffusion_models/ideogram_4.6_int8_convrot.safetensors", "diffusion_models")
-        dl_file("Comfy-Org/Flux-2-Dev", "split_files/vae/flux2-vae.safetensors", "vae")
-        res = run_server_model(model, "ideogram-4-6", flags, {"width": w, "height": h, "steps": int(steps or 12)})
-    elif model == "p-h3-image":
+    if model == "p-h3-image":
         dl_file("PrunaAI/P-H3-Image-comfy", "diffusion_models/p-h3-image_int8_convrot.safetensors", "diffusion_models")
         dl_file("PrunaAI/P-H3-Image-comfy", "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors", "text_encoders")
         dl_file("PrunaAI/P-H3-Image-comfy", "vae/p-h3-image_vae_bf16.safetensors", "vae")
@@ -2167,40 +1921,6 @@ def main() -> None:
         dl_file("Comfy-Org/Qwen-Image-2.1", "diffusion_models/qwen_image_2.1_int8_convrot.safetensors", "diffusion_models")
         dl_file("Comfy-Org/Qwen-Image-2.1", "vae/qwen_image_2.1_vae_bf16.safetensors", "vae")
         res = run_server_model(model, "qwen-image-2", flags, {"width": w, "height": h, "steps": int(steps or 40)})
-    elif model == "flux-2":
-        dl_file("Comfy-Org/flux2-dev", "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors", "diffusion_models")
-        dl_file("Comfy-Org/flux2-dev", "split_files/loras/Flux_2-Turbo-LoRA_comfyui.safetensors", "loras")
-        dl_file("Comfy-Org/flux2-dev", "split_files/text_encoders/mistral_3_small_flux2_fp8.safetensors", "text_encoders")
-        dl_file("Comfy-Org/flux2-dev", "split_files/vae/flux2-vae.safetensors", "vae")
-        if "--fast" not in flags:
-            flags = [*flags, "--fast", "fp8_matrix_mult"]
-        res = run_direct_model(model, flags)
-    elif model == "moss-image":
-        dl_file("Comfy-Org/MOSS-Image", "diffusion_models/moss_image_sft_int8_convrot.safetensors", "diffusion_models")
-        dl_file("Comfy-Org/MOSS-Image", "text_encoders/qwen3.5_9b_int8_convrot.safetensors", "text_encoders")
-        dl_file("Comfy-Org/MOSS-Image", "vae/flux2-vae_small.safetensors", "vae")
-        res = run_server_model(model, "moss-image", flags, {"width": w, "height": h, "steps": int(steps or 50)})
-    elif model == "krea-2":
-        dl_file("Comfy-Org/Krea-2", "text_encoders/qwen3vl_4b_int8_convrot.safetensors", "text_encoders")
-        dl_file("Comfy-Org/Krea-2", "diffusion_models/krea2_turbo_int8_convrot.safetensors", "diffusion_models")
-        dl_file("Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "vae")
-        res = run_server_model(model, "krea-2", flags, {"width": w, "height": h, "steps": int(steps or 8)})
-    elif model == "relay-vsr":
-        dl_file("Comfy-Org/RelayVSR", "diffusion_models/relayvsr_x4_int8_convrot.safetensors", "diffusion_models")
-        dl_file("Comfy-Org/RelayVSR", "vae/relayvsr_flash_vae_x4_fp32.safetensors", "vae")
-        res = run_direct_model(model, flags)
-    elif model == "sdxl":
-        dl_file("stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors", "checkpoints")
-        dl_file("madebyollin/sdxl-vae-fp16-fix", "sdxl_vae.safetensors", "vae")
-        is_4k = max(w, h) > 2048
-        gk = "sdxl_4k" if is_4k else "sdxl"
-        base_vals = (
-            {"width": w, "height": h, "steps": int(steps or 30), "cfg": 7.5, "sampler": "euler_ancestral", "scheduler": "ddim_uniform",
-             "negative": "blurry, ugly, duplicate, poorly drawn face, deformed, mosaic, artifacts, bad limbs"}
-            if is_4k else
-            {"width": w, "height": h, "steps": int(steps or 20), "cfg": 7.0, "sampler": "euler", "scheduler": "normal", "negative": ""}
-        )
-        res = run_server_model(model, gk, flags, base_vals)
     elif model == "minimax-h3":
         dl_file("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "text_encoders")
         dl_file("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", "diffusion_models")
@@ -2357,7 +2077,7 @@ mod tests {
     fn materialize_comfy_record_stores_real_blob_and_preserves_traceback() {
         let dir = tempfile::tempdir().unwrap();
         let cache = BenchCache::open(dir.path()).unwrap();
-        let model = find_model_spec("fibo-2-turbo").unwrap();
+        let model = find_model_spec("qwen-image-2").unwrap();
         let case = PromptCase {
             id: "t2i".to_owned(),
             title: "T2I".to_owned(),
@@ -2474,20 +2194,51 @@ mod tests {
     #[test]
     fn comfy_supported_models_cover_all_required_catalog_models() {
         for required in [
-            "fibo-2-turbo",
-            "ideogram-4-6",
             "p-h3-image",
             "minimax-h3-image",
             "qwen-image-2",
-            "flux-2",
-            "moss-image",
-            "relay-vsr",
-            "sdxl",
             "minimax-h3",
         ] {
             assert!(
                 comfy_model_supported(required),
                 "expected ComfyUI support for `{required}`"
+            );
+        }
+
+        // T2I-only ComfyUI direct recipes must refuse reference-bearing cases loudly instead of
+        // silently dropping refs.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+        let (_, ref_blob) = cache.put_blob_bytes(&[1u8; 32], "png").unwrap();
+        let edit_case = PromptCase {
+            id: "edit".to_owned(),
+            title: "Edit".to_owned(),
+            category: "edit".to_owned(),
+            media_kind: "image".to_owned(),
+            prompt: "recolor".to_owned(),
+            cozy_prompt: None,
+            ref_paths: vec![ref_blob],
+            ref_roles: vec!["edit".to_owned()],
+            seed: 42,
+            width: Some(1024),
+            height: Some(1024),
+            aspect_ratio: Some("1:1".to_owned()),
+            duration_s: None,
+            expect_audio: false,
+            is_human: false,
+            expect_scene_change: true,
+            expected_text: Vec::new(),
+            expected_outputs: Vec::new(),
+        };
+        let runner = ComfyRunner::new(PathBuf::from("cozy"), 1, false, true);
+        for t2i_only in ["p-h3-image", "minimax-h3-image"] {
+            let model = crate::bench::schema::find_model_spec(t2i_only).unwrap();
+            let err = runner
+                .run_case(&cache, "pod", "h100-sxm5-80gb", &model, &edit_case, &BTreeMap::new())
+                .expect_err("T2I-only ComfyUI recipe must reject ref_paths");
+            assert!(
+                err.to_string().contains("T2I-only"),
+                "expected T2I-only error for {t2i_only}, got: {err}"
             );
         }
     }

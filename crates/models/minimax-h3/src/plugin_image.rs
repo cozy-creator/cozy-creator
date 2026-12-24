@@ -42,14 +42,16 @@ use crate::image_h3::{
     h3_image_sigmas_f32, h3_image_timesteps, pack_h3_image_latents, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
-    H3ImageDecodeSpec, H3ImageHintSpec, H3ImageSampleMode, H3ImageSampleParams,
-    H3LatentOutpaintSpec, PreparedImageReference, ResolvedStagedImageRef, TE_SLOT,
-    VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame, build_edit_preserve_source,
-    build_h3_image_hints, build_h3_image_mount_plan, decode_and_finish_h3_image,
-    encode_qwen3_vl_prompt, invalid_op, open_staged_references, parse_megapixels_and_aspect,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageHintSpec, H3ImageResumeExpect,
+    H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams,
+    PreparedImageReference, ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
+    apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_hints,
+    build_h3_image_mount_plan, decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op,
+    open_staged_references, pack_h3_image_step_checkpoint, parse_megapixels_and_aspect,
     parse_prompt_references, push_text_tag_segments, resolve_adaln_source,
     resolve_image_attn_and_seed, sample_h3_image_dit, stage_prepared_image_refs,
-    unpatchify_h3_target_rows, validate_even_latent_grid,
+    unpack_h3_image_step_checkpoint, unpatchify_h3_target_rows, validate_even_latent_grid,
+    validate_h3_image_resume_checkpoint,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
@@ -262,89 +264,238 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let ratio = cfg.vae_decoder.patch_size_s as u32;
     let vae_grid = ratio * 2;
     let norm = &layout.req;
-
-    // 1. Open staged reference pictures & apply explicit `edit_frame`.
-    let mut ref_decoded = open_staged_references(req, &layout.references).await?;
-    let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-    let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
-        let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
-        let (mask, overlap) = apply_h3_edit_frame(
-            norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
-            H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
-        )?;
-        (Some((tw, th)), mask, overlap)
-    } else {
-        (None, None, None)
-    };
-    let paste_allowed = match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
-        (Some(frame), Some((w, h)), Some((tw, th))) => {
-            outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
-        }
-        _ => false,
-    };
-
-    let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
-    let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
-    for &(w, h, ref rgb) in &ref_decoded {
-        let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
-            let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
-            let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
-            (vw, vh, grid)
-        } else {
-            let (vw, vh) = ((w / vae_grid).max(1) * vae_grid, (h / vae_grid).max(1) * vae_grid);
-            (vw, vh, (vh / ratio, vw / ratio))
-        };
-        ref_raw_grids.push(grid);
-        ref_vae_resized.push((vw, vh, resize_identity_if_needed(rgb, w, h, vw, vh)?));
-    }
-    req.check_cancelled()?;
-
-    let (target_width, target_height) = match pre_resolved_edit_canvas {
-        Some(dims) => dims,
-        None => resolve_minimax_h3_image_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?,
-    };
-    let can_latent_blend = H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
-        && outpaint_overlap_tok_rect.is_some()
-        && ref_vae_resized
-            .first()
-            .is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height);
-    let raw_edit_source = build_edit_preserve_source(
-        paste_allowed && (H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste || !can_latent_blend),
-        &ref_decoded,
+    let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
+        req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
-    let (target_lat_h, target_lat_w) =
-        validate_even_latent_grid(target_width, target_height, ratio, "minimax_h3_image::generate")?;
 
-    // 2. Encode Qwen3-VL layer-50 text + vision hidden states -> on-device `token_refiner`.
-    let mut media_items = Vec::with_capacity(ref_decoded.len());
-    for &(w, h, ref rgb) in &ref_decoded {
-        let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
-        let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
-        media_items.push(Media::Image(req.register_image_rgb8(vw, vh, resized)?));
-    }
-    let formatted_prompt = format_minimax_h3_image_preformatted_prompt(&norm.prompt, media_items.len());
-    let text_dim = cfg.dit.text_dim as usize;
-    let (hidden, text_tokens, token_tags) = encode_qwen3_vl_prompt(
-        req,
-        &formatted_prompt,
-        &media_items,
-        Taps::single(Tap::BlockOut(H3_IMAGE_QWEN3_VL_LAYER_OUT as u32)),
-        text_dim,
-        "minimax_h3_image::encode_text",
-    )
-    .await?;
-    if req.tap_enabled() {
-        let text_f32 = req.readback(&hidden).await?.to_f32()?;
-        req.tap_host_f32(TAP_H3_IMAGE_TEXT_HIDDEN, None, hidden.shape().to_vec(), &text_f32);
-    }
-    let text_2d = if hidden.shape().len() == 3 {
-        req.compute(&hidden, |ops, x| ops.reshape(x, [text_tokens, text_dim])).await?
+    let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
+
+    // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
+    // H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
+    let (
+        target_width,
+        target_height,
+        target_lat_h,
+        target_lat_w,
+        text_tokens,
+        token_tags,
+        ref_even_grids,
+        ref_row_count,
+        refined_text,
+        outpaint_mask,
+        raw_edit_source,
+        sample_input,
+    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+        let ckpt = unpack_h3_image_step_checkpoint(
+            &resume_bytes,
+            H3ImageCheckpointKind::MinimaxH3Image,
+        )?;
+        let can_inherit_canvas = vae_grid == H3_IMAGE_GRID
+            && !layout.references.is_empty()
+            && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
+            && (norm.has_edit_target || norm.edit_frame.is_some());
+        let (lat_h, lat_w) = validate_h3_image_resume_checkpoint(
+            &ckpt,
+            &H3ImageResumeExpect {
+                op: "minimax_h3_image::resume_checkpoint",
+                expected_first_step: 0,
+                expected_total_steps: H3_IMAGE_STEPS,
+                expected_ref_count: layout.references.len(),
+                max_pictures: H3_IMAGE_MAX_PICTURES,
+                ratio,
+                vae_grid,
+                norm_width: norm.width,
+                norm_height: norm.height,
+                can_inherit_canvas,
+                min_side: cfg.min_side,
+                max_side: cfg.max_side,
+                max_megapixels: cfg.max_megapixels,
+                hidden_size: cfg.dit.hidden_size as usize,
+                patch_dim: cfg.dit.video_patch_dim() as usize,
+                max_token_tag: H3_IMAGE_TEXT_TAG,
+                mode: H3ImageSampleMode::PddSingle { has_dynamic_heads },
+                allow_latent_blend: true,
+                allow_outpaint_artifacts: norm.edit_frame.is_some(),
+            },
+        )?;
+        let refined_text = req.import(ckpt.refined_text).await?;
+        (
+            ckpt.meta.target_width,
+            ckpt.meta.target_height,
+            lat_h,
+            lat_w,
+            ckpt.meta.text_len,
+            ckpt.meta.token_tags,
+            ckpt.meta.ref_grids,
+            ckpt.meta.cond_len,
+            refined_text,
+            ckpt.outpaint_mask,
+            ckpt.edit_source,
+            H3ImageSampleInput::Resumed {
+                start_step: ckpt.meta.next_step,
+                state: ckpt.state,
+                cond_rows: ckpt.cond_rows,
+                latent_blend: ckpt.latent_blend,
+            },
+        )
     } else {
-        hidden
-    };
-    let refined_text = req.compute(&text_2d, |ops, x| forward_h3_token_refiner(ops, &cfg.dit, x)).await?;
+        // 1. Open staged reference pictures & apply explicit `edit_frame`.
+        let mut ref_decoded = open_staged_references(req, &layout.references).await?;
+        let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
+        let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
+            let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
+            let (mask, overlap) = apply_h3_edit_frame(
+                norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
+                H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            )?;
+            (Some((tw, th)), mask, overlap)
+        } else {
+            (None, None, None)
+        };
+        let paste_allowed = match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
+            (Some(frame), Some((w, h)), Some((tw, th))) => {
+                outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
+            }
+            _ => false,
+        };
 
-    // 3. Resolve AdaLN tables, attention policy, and deterministic RNG draws.
+        let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
+        let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
+        for &(w, h, ref rgb) in &ref_decoded {
+            let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
+                let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
+                let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
+                (vw, vh, grid)
+            } else {
+                let (vw, vh) = ((w / vae_grid).max(1) * vae_grid, (h / vae_grid).max(1) * vae_grid);
+                (vw, vh, (vh / ratio, vw / ratio))
+            };
+            ref_raw_grids.push(grid);
+            ref_vae_resized.push((vw, vh, resize_identity_if_needed(rgb, w, h, vw, vh)?));
+        }
+        req.check_cancelled()?;
+
+        let (target_width, target_height) = match pre_resolved_edit_canvas {
+            Some(dims) => dims,
+            None => resolve_minimax_h3_image_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?,
+        };
+        let can_latent_blend = H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
+            && outpaint_overlap_tok_rect.is_some()
+            && ref_vae_resized
+                .first()
+                .is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height);
+        let raw_edit_source = build_edit_preserve_source(
+            paste_allowed && (H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste || !can_latent_blend),
+            &ref_decoded,
+        )?;
+        let (target_lat_h, target_lat_w) =
+            validate_even_latent_grid(target_width, target_height, ratio, "minimax_h3_image::generate")?;
+
+        // 2. Encode Qwen3-VL layer-50 text + vision hidden states -> on-device `token_refiner`.
+        let mut media_items = Vec::with_capacity(ref_decoded.len());
+        for &(w, h, ref rgb) in &ref_decoded {
+            let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
+            let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
+            media_items.push(Media::Image(req.register_image_rgb8(vw, vh, resized)?));
+        }
+        let formatted_prompt = format_minimax_h3_image_preformatted_prompt(&norm.prompt, media_items.len());
+        let text_dim = cfg.dit.text_dim as usize;
+        let (hidden, text_tokens, token_tags) = encode_qwen3_vl_prompt(
+            req,
+            &formatted_prompt,
+            &media_items,
+            Taps::single(Tap::BlockOut(H3_IMAGE_QWEN3_VL_LAYER_OUT as u32)),
+            text_dim,
+            "minimax_h3_image::encode_text",
+        )
+        .await?;
+        if req.tap_enabled() {
+            let text_f32 = req.readback(&hidden).await?.to_f32()?;
+            req.tap_host_f32(TAP_H3_IMAGE_TEXT_HIDDEN, None, hidden.shape().to_vec(), &text_f32);
+        }
+        let text_2d = if hidden.shape().len() == 3 {
+            req.compute(&hidden, |ops, x| ops.reshape(x, [text_tokens, text_dim])).await?
+        } else {
+            hidden
+        };
+        let refined_text = req.compute(&text_2d, |ops, x| forward_h3_token_refiner(ops, &cfg.dit, x)).await?;
+
+        // 3. Deterministic RNG draws & reference VAE encoding via `H3VaeEncoder`.
+        req.check_cancelled()?;
+        let mut rng = DeterministicNormalRng::new(effective_seed);
+        let draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w)
+            .map_err(|e| invalid_op("draw_h3_image_rng", e))?;
+
+        let (mut ref_latents_owned, mut ref_even_grids) = (Vec::with_capacity(ref_vae_resized.len()), Vec::with_capacity(ref_vae_resized.len()));
+        if !ref_vae_resized.is_empty() {
+            let enc_dt = meta.vae_encoder_dtype.ok_or_else(|| AuthorError::MissingWeight {
+                slot: VAE_ENCODER_SLOT.into(),
+                key: "vae_encoder".into(),
+            })?;
+            req.stage("encoding reference images");
+            for (idx, (vw, vh, rgb)) in ref_vae_resized.iter().enumerate() {
+                let (vals, lh, lw) = encode_h3_image_reference_rgb8(
+                    req, VAE_ENCODER_SLOT, &cfg.vae_encoder, rgb, *vw as usize, *vh as usize,
+                    &draws.posterior_noise[idx].2, enc_dt, true,
+                )
+                .await
+                .map_err(|e| e.into_author_error("h3_image_ref_encode"))?;
+                ref_even_grids.push((lh, lw));
+                ref_latents_owned.push((lh, lw, vals));
+            }
+        }
+
+        let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
+        let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
+        let (mut packed_rows, ref_row_count) = pack_h3_image_latents(
+            &ref_slices, &ref_noise_slices, &draws.target_noise, target_lat_h, target_lat_w,
+        )
+        .map_err(|e| invalid_op("pack_h3_image_latents", e))?;
+        let split_at = ref_row_count * cfg.dit.video_patch_dim() as usize;
+        let target_rows_f32 = packed_rows.split_off(split_at);
+        let cond_rows_f32 = (ref_row_count > 0).then_some(packed_rows);
+
+        let latent_outpaint = if can_latent_blend
+            && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
+            && let Some((lh, lw, vals)) = ref_latents_owned.first()
+            && (*lh, *lw) == (target_lat_h, target_lat_w)
+        {
+            let z0_rows = patchify_video_latents(
+                vals,
+                H3_IMAGE_LATENT_CHANNELS,
+                1,
+                *lh as usize,
+                *lw as usize,
+            )
+            .map_err(|e| invalid_op("patchify_h3_z0", e))?;
+            let keep_w = build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, (ox, oy, ow, oh), 1);
+            Some((z0_rows, keep_w))
+        } else {
+            None
+        };
+
+        (
+            target_width,
+            target_height,
+            target_lat_h,
+            target_lat_w,
+            text_tokens,
+            token_tags,
+            ref_even_grids,
+            ref_row_count,
+            refined_text,
+            outpaint_mask,
+            raw_edit_source,
+            H3ImageSampleInput::Fresh {
+                cond_rows_f32,
+                target_rows_f32,
+                dummy_audio_f32: None,
+                latent_outpaint,
+            },
+        )
+    };
+
+    // 4. Resolve AdaLN tables + rebuild deterministic `[text | refs | target]` packed layout.
     let ts = h3_image_timesteps();
     let req_t: Vec<f32> = ts.iter().copied().chain(std::iter::once(H3_IMAGE_NOISE_AUG)).collect();
     let req_pairs: Vec<(f32, u8)> = ts
@@ -352,44 +503,18 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         .flat_map(|&t| [(t, H3_IMAGE_TAG), (t, H3_IMAGE_TEXT_TAG), (H3_IMAGE_NOISE_AUG, H3_IMAGE_TAG)])
         .collect();
     let adaln_source = resolve_adaln_source(req, &cfg.dit, meta.static_adaln_source.as_ref(), &req_t, &req_pairs).await?;
-    let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
-    )?;
-    req.check_cancelled()?;
-    let mut rng = DeterministicNormalRng::new(effective_seed);
-    let draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w)
-        .map_err(|e| invalid_op("draw_h3_image_rng", e))?;
 
-    // 4. Encode reference images via `H3VaeEncoder`.
-    let (mut ref_latents_owned, mut ref_even_grids) = (Vec::with_capacity(ref_vae_resized.len()), Vec::with_capacity(ref_vae_resized.len()));
-    if !ref_vae_resized.is_empty() {
-        let enc_dt = meta.vae_encoder_dtype.ok_or_else(|| AuthorError::MissingWeight {
-            slot: VAE_ENCODER_SLOT.into(),
-            key: "vae_encoder".into(),
-        })?;
-        req.stage("encoding reference images");
-        for (idx, (vw, vh, rgb)) in ref_vae_resized.iter().enumerate() {
-            let (vals, lh, lw) = encode_h3_image_reference_rgb8(
-                req, VAE_ENCODER_SLOT, &cfg.vae_encoder, rgb, *vw as usize, *vh as usize,
-                &draws.posterior_noise[idx].2, enc_dt, true,
-            )
-            .await
-            .map_err(|e| e.into_author_error("h3_image_ref_encode"))?;
-            ref_even_grids.push((lh, lw));
-            ref_latents_owned.push((lh, lw, vals));
-        }
-    }
-
-    // 5. Pack `[text | refs | target]` and run 6-step on-device `req.sample(...)`!
     let packed_layout = build_h3_image_packed_layout(&token_tags, &ref_even_grids, target_lat_h, target_lat_w)
         .map_err(|e| invalid_op("build_h3_image_packed_layout", e))?;
-    let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
-    let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
-    let (packed_rows, ref_row_count) = pack_h3_image_latents(
-        &ref_slices, &ref_noise_slices, &draws.target_noise, target_lat_h, target_lat_w,
-    )
-    .map_err(|e| invalid_op("pack_h3_image_latents", e))?;
-    let (ref_rows_f32, target_rows_f32) = packed_rows.split_at(ref_row_count * cfg.dit.video_patch_dim() as usize);
+    if packed_layout.reference_rows != ref_row_count {
+        return Err(AuthorError::InvalidShape {
+            op: "minimax_h3_image::resume_checkpoint".into(),
+            detail: format!(
+                "checkpoint cond_len {ref_row_count} != packed layout reference_rows {}",
+                packed_layout.reference_rows
+            ),
+        });
+    }
 
     let mut segments = Vec::new();
     push_text_tag_segments(&mut segments, &packed_layout.token_tags, text_tokens, H3_IMAGE_TEXT_TAG)?;
@@ -403,35 +528,14 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         tag: H3_IMAGE_TAG,
     });
 
-    let latent_outpaint_owned = if can_latent_blend
-        && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
-        && let Some((lh, lw, vals)) = ref_latents_owned.first()
-        && (*lh, *lw) == (target_lat_h, target_lat_w)
-    {
-        let z0_rows = patchify_video_latents(
-            vals,
-            H3_IMAGE_LATENT_CHANNELS,
-            1,
-            *lh as usize,
-            *lw as usize,
-        )
-        .map_err(|e| invalid_op("patchify_h3_z0", e))?;
-        let keep_w = build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, (ox, oy, ow, oh), 1);
-        Some((z0_rows, keep_w))
-    } else {
-        None
-    };
-
+    // 5. Run 6-step on-device resumable `req.sample_resumable(...)`!
     let step_slot_timesteps: Vec<Vec<f32>> = ts.iter().map(|&t| vec![t, H3_IMAGE_NOISE_AUG]).collect();
     let step_norm_timesteps: Vec<Vec<f32>> = ts.iter().map(|&t| vec![t]).collect();
     let sigmas = h3_image_sigmas_f32();
-    let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
-    let denoised_rows = sample_h3_image_dit(
+    let sample_outcome = sample_h3_image_dit(
         req,
         &refined_text,
-        (ref_row_count > 0).then_some(ref_rows_f32),
-        target_rows_f32,
-        None,
+        sample_input,
         &H3ImageSampleParams {
             dit_cfg: &cfg.dit,
             adaln_source: &adaln_source,
@@ -448,13 +552,46 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             attn_policy: &attn_policy,
             outlier_key_blocks: &meta.outlier_key_blocks,
             mode: H3ImageSampleMode::PddSingle { has_dynamic_heads },
-            latent_outpaint: latent_outpaint_owned.as_ref().map(|(z0, kw)| H3LatentOutpaintSpec {
-                z_orig_rows_f32: z0,
-                keep_weights_f32: kw,
-            }),
         },
     )
     .await?;
+    let denoised_rows = match sample_outcome {
+        H3ImageSampleOutcome::Completed(rows) => rows,
+        H3ImageSampleOutcome::Paused {
+            next_step,
+            total_steps,
+            state,
+            refined_text,
+            cond_rows,
+            latent_blend,
+        } => {
+            let bytes = pack_h3_image_step_checkpoint(
+                H3ImageCheckpointKind::MinimaxH3Image,
+                next_step,
+                total_steps,
+                0,
+                target_width,
+                target_height,
+                target_lat_h,
+                target_lat_w,
+                text_tokens,
+                ref_row_count,
+                &token_tags,
+                &ref_even_grids,
+                &state,
+                &refined_text,
+                cond_rows.as_ref(),
+                latent_blend.as_ref(),
+                outpaint_mask.as_deref(),
+                raw_edit_source.as_ref(),
+            )?;
+            req.finish_paused(&bytes, next_step, total_steps)?;
+            return Err(invalid_op(
+                "minimax_h3_image::pause",
+                "finish_paused unexpectedly returned Ok",
+            ));
+        }
+    };
 
     // 6. Unpatchify -> 256×256 tiled 2D `H3ViTDecoder(Image2d)` decode with 1× typed OOM retry.
     let latent_4d = unpatchify_h3_target_rows(&denoised_rows, target_lat_h, target_lat_w)?;
@@ -613,7 +750,6 @@ fn h3_image_mount_plan(
         vec!["model".into(), VAE_DECODER_SLOT.into(), VAE_ENCODER_SLOT.into(), TE_SLOT.into()],
         warm_key,
         TextEncodeRequest::new("", 0)
-            .with_qwen3vl_mode("preformatted")
             .with_layer_indices(vec![H3_IMAGE_QWEN3_VL_LAYER_OUT])
             .with_max_layer(H3_IMAGE_QWEN3_VL_MAX_LAYER)
             .with_hf_hidden_state_index(false)

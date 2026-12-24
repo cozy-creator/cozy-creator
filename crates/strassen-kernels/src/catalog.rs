@@ -19,7 +19,7 @@
 //!   neighborhood attention (`shims/comfy_kitchen.cu`).
 //! - Norms, modulation, RoPE, residuals, activations, sampling, and LoRA baking
 //!   (`csrc/custom/{norm,adaln,rope,residual,activation,sampling,qkv_norm_rope_quantize,residual_rms_norm_adaln_quantize,lora_bake}.cu`).
-//! - 1D/2D/3D Conv & VAE ops (`csrc/custom/{conv1d,conv2d,conv3d,conv3d_int8_mma,resample,elementwise,layout,flux2_vae,dat2}.cu`).
+//! - 1D/2D/3D Conv & VAE ops (`csrc/custom/{conv1d,conv2d,conv3d,conv3d_int8_mma,resample,elementwise,layout,dat2}.cu`).
 
 use std::path::{Path, PathBuf};
 
@@ -129,10 +129,10 @@ pub struct ArchSpec {
 
     // Attention & Conv strategies
     pub prefers_cudnn_sdpa: bool,
-    /// Whether automatic H3 `Fast`/`Aggressive` profiles engage native Sol block-sparse attention
+    /// Whether automatic `Fast`/`Aggressive` profiles engage native Sol block-sparse attention
     /// (`BlockSparseInt8Mma` on `MmaSync`, `BlockSparseInt8Fp8Wgmma` on Hopper `sm_90a`,
     /// `BlockSparseFp8Tcgen05` on Blackwell `sm_100a/103a`).
-    pub allows_auto_h3_sol: bool,
+    pub supports_auto_sol_sparse: bool,
     /// Preferred `conv3d_int8_mma.cu` tile config (`None` => cuDNN 9 BF16 3D Conv wins or INT8 unsupported).
     pub conv8_tile_config: Option<i32>,
 
@@ -174,7 +174,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: false,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: Some(2),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -198,7 +198,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: false,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -222,7 +222,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -249,7 +249,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: None,
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -273,7 +273,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
         w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: None,
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -297,7 +297,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
         w4a8_unpack_min_m: None,
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: None,
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -321,7 +321,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::MmaSyncBlockScaled,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -345,7 +345,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::MmaSyncBlockScaled,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: true,
+        supports_auto_sol_sparse: true,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,

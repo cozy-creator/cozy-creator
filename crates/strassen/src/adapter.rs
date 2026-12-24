@@ -278,35 +278,49 @@ impl ArchClass {
     }
 }
 
+/// Declarative block-sparse Sol attention schedule supplied by a model workload
+/// (warmup dense steps, selectivity threshold `tau = tau_x100 / 100.0`, always-dense layers,
+/// and always-exact outlier layers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SparseAttentionSchedule {
+    pub dense_first_steps: usize,
+    pub dense_last_steps: usize,
+    pub tau_x100: u16,
+    pub dense_layers: &'static [usize],
+    pub outlier_layers: &'static [usize],
+}
+
+impl SparseAttentionSchedule {
+    /// Generic default Sol schedule with zero warmup steps, `tau = 1.0`, and no special layers.
+    pub const DEFAULT: Self = Self {
+        dense_first_steps: 0,
+        dense_last_steps: 0,
+        tau_x100: 100,
+        dense_layers: &[],
+        outlier_layers: &[],
+    };
+}
+
 /// Model workload family keyed into the declarative [`AttentionTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ModelWorkload {
-    /// MiniMax-H3 Turbo (8-step video): Sol `4+4` (`Fast`) / `2+6` (`Aggressive`), always-dense
-    /// blocks `0, 1` (`Int8Mma` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
-    H3Turbo,
-    /// MiniMax-H3 Regular (30/50-step video): Sol `10+20` (`Fast`) / `6+24` (`Aggressive`),
-    /// always-dense blocks `0, 1` (`Int8Mma` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
-    H3Regular,
-    /// MiniMax-H3 Regenerate-2K: Sol `1+rest` (`Fast`) / `0+all tau=1.75` (`Aggressive`),
-    /// always-dense blocks `0, 1` (`Int8Mma` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
-    H3Regenerate,
-    /// Banked long-sequence image DiTs (`MOSS-Image`, `Qwen-Image 2.1`, `Fibo-2`, `MiniMax H3 Image`,
-    /// `P-H3-Image`, `FLUX.2`, `FLUX.3-Klein`, `Krea 2`, `Ideogram 4.6`): 8-bit `QuantizedDense`
-    /// (`>= 2048` tokens, block `0` exact) by default on consumer `MmaSync` quantized lanes and
-    /// under `Fast`/`Aggressive`.
+    /// Long-sequence video / spatiotemporal DiTs; uses caller-supplied [`SparseAttentionSchedule`]
+    /// via [`AttentionPolicy::from_sparse_schedule`] (or [`SparseAttentionSchedule::DEFAULT`] via
+    /// [`AttentionTable::lookup`]) under `Fast`/`Aggressive`.
+    VideoDit,
+    /// Banked long-sequence image DiTs: 8-bit `QuantizedDense` (`>= 2048` tokens, block `0` exact)
+    /// by default on consumer `MmaSync` quantized lanes and under `Fast`/`Aggressive`.
     ImageDit,
-    /// Lossless 16-bit VAEs & ViT decoders (`H3ViTDecoder`, SDXL/LTX/Qwen VAEs): always 16-bit exact.
+    /// Lossless 16-bit VAEs & ViT decoders: always 16-bit exact.
     VaeOrDecoder,
 }
 
 impl ModelWorkload {
     /// All model workload classes in canonical order.
     pub const ALL: &'static [Self] = &[
-        Self::H3Turbo,
-        Self::H3Regular,
-        Self::H3Regenerate,
+        Self::VideoDit,
         Self::ImageDit,
         Self::VaeOrDecoder,
     ];
@@ -355,10 +369,51 @@ pub struct AttentionTable;
 
 impl AttentionTable {
     const DENSE_LAYERS_NONE: &'static [usize] = &[];
-    const DENSE_LAYERS_H3: &'static [usize] = &[0, 1];
     const EXACT_OUTLIERS_NONE: &'static [usize] = &[];
     const EXACT_OUTLIERS_BLOCK0: &'static [usize] = &[0];
-    const EXACT_OUTLIERS_BLOCK1: &'static [usize] = &[1];
+
+    /// Look up the canonical attention configuration for a caller-supplied
+    /// [`SparseAttentionSchedule`] under `(profile, arch_class)`.
+    #[inline]
+    pub const fn lookup_sparse(
+        schedule: SparseAttentionSchedule,
+        profile: InferenceProfile,
+        arch_class: ArchClass,
+    ) -> AttentionTableEntry {
+        if matches!(profile, InferenceProfile::Exact | InferenceProfile::Quality) {
+            return AttentionTableEntry {
+                workload: ModelWorkload::VideoDit,
+                profile,
+                arch_class,
+                mode: AttentionMode::Exact,
+                backend: AttentionBackend::Auto,
+                dense_step_backend: AttentionBackend::Auto,
+                exact_backend: AttentionBackend::Auto,
+                dense_layers: Self::DENSE_LAYERS_NONE,
+                outlier_layers: Self::EXACT_OUTLIERS_NONE,
+            };
+        }
+        let dense_backend = match arch_class {
+            ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Cudnn,
+            ArchClass::MmaSync => arch_class.dense_8bit_backend(),
+        };
+        AttentionTableEntry {
+            workload: ModelWorkload::VideoDit,
+            profile,
+            arch_class,
+            mode: AttentionMode::SolSparse {
+                dense_first_steps: schedule.dense_first_steps,
+                dense_last_steps: schedule.dense_last_steps,
+                tau_x100: schedule.tau_x100,
+                min_seq_len: arch_class.auto_sol_min_seq_len(),
+            },
+            backend: arch_class.sol_sparse_backend(),
+            dense_step_backend: dense_backend,
+            exact_backend: AttentionBackend::Auto,
+            dense_layers: schedule.dense_layers,
+            outlier_layers: schedule.outlier_layers,
+        }
+    }
 
     /// Look up the canonical attention configuration for `(workload, profile, arch_class)` under
     /// an unquantized BF16 lane. Call [`Self::lookup_for_lane`] when the DiT checkpoint lane is
@@ -445,117 +500,11 @@ impl AttentionTable {
             ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Cudnn,
             ArchClass::MmaSync => arch_class.dense_8bit_backend(),
         };
-        let sol_8bit = arch_class.sol_sparse_backend();
-        let sol_min_seq = arch_class.auto_sol_min_seq_len();
-        // NVIDIA Sol policy (`packages/minimax-h3/minimax_h3/official.py:165-170`):
-        // - `dense_layers` (`[0, 1]`): never sparse; on consumer `MmaSync` (`Int8Mma`),
-        //   blocks 0 and 1 run dense Kitchen INT8 (`0.015` rel L2 on RTX 5090).
-        // - `outlier_layers`: block 1 requires exact 16-bit when dense attention quantizes coarser
-        //   than INT8 (`Int8Fp8Wgmma` / `Fp8Tcgen05`), while outlier-key blocks `45, 48, 49`
-        //   (`KEY_GAIN_CREST = 3.0`) always run exact 16-bit.
-        let h3_exact_outliers = if dense_backend.is_coarser_than_int8() {
-            Self::EXACT_OUTLIERS_BLOCK1
-        } else {
-            Self::EXACT_OUTLIERS_NONE
-        };
 
         match (workload, profile) {
-            (ModelWorkload::H3Turbo, InferenceProfile::Fast) => AttentionTableEntry {
-                workload,
-                profile,
-                arch_class,
-                mode: AttentionMode::SolSparse {
-                    dense_first_steps: 4,
-                    dense_last_steps: 0,
-                    tau_x100: 100,
-                    min_seq_len: sol_min_seq,
-                },
-                backend: sol_8bit,
-                dense_step_backend: dense_backend,
-                exact_backend: AttentionBackend::Auto,
-                dense_layers: Self::DENSE_LAYERS_H3,
-                outlier_layers: h3_exact_outliers,
-            },
-            (ModelWorkload::H3Turbo, InferenceProfile::Aggressive) => AttentionTableEntry {
-                workload,
-                profile,
-                arch_class,
-                mode: AttentionMode::SolSparse {
-                    dense_first_steps: 2,
-                    dense_last_steps: 0,
-                    tau_x100: 100,
-                    min_seq_len: sol_min_seq,
-                },
-                backend: sol_8bit,
-                dense_step_backend: dense_backend,
-                exact_backend: AttentionBackend::Auto,
-                dense_layers: Self::DENSE_LAYERS_H3,
-                outlier_layers: h3_exact_outliers,
-            },
-            (ModelWorkload::H3Regular, InferenceProfile::Fast) => AttentionTableEntry {
-                workload,
-                profile,
-                arch_class,
-                mode: AttentionMode::SolSparse {
-                    dense_first_steps: 10,
-                    dense_last_steps: 0,
-                    tau_x100: 100,
-                    min_seq_len: sol_min_seq,
-                },
-                backend: sol_8bit,
-                dense_step_backend: dense_backend,
-                exact_backend: AttentionBackend::Auto,
-                dense_layers: Self::DENSE_LAYERS_H3,
-                outlier_layers: h3_exact_outliers,
-            },
-            (ModelWorkload::H3Regular, InferenceProfile::Aggressive) => AttentionTableEntry {
-                workload,
-                profile,
-                arch_class,
-                mode: AttentionMode::SolSparse {
-                    dense_first_steps: 6,
-                    dense_last_steps: 0,
-                    tau_x100: 100,
-                    min_seq_len: sol_min_seq,
-                },
-                backend: sol_8bit,
-                dense_step_backend: dense_backend,
-                exact_backend: AttentionBackend::Auto,
-                dense_layers: Self::DENSE_LAYERS_H3,
-                outlier_layers: h3_exact_outliers,
-            },
-            (ModelWorkload::H3Regenerate, InferenceProfile::Fast) => AttentionTableEntry {
-                workload,
-                profile,
-                arch_class,
-                mode: AttentionMode::SolSparse {
-                    dense_first_steps: 1,
-                    dense_last_steps: 0,
-                    tau_x100: 100,
-                    min_seq_len: sol_min_seq,
-                },
-                backend: sol_8bit,
-                dense_step_backend: dense_backend,
-                exact_backend: AttentionBackend::Auto,
-                dense_layers: Self::DENSE_LAYERS_H3,
-                outlier_layers: h3_exact_outliers,
-            },
-            (ModelWorkload::H3Regenerate, InferenceProfile::Aggressive) => AttentionTableEntry {
-                workload,
-                profile,
-                arch_class,
-                mode: AttentionMode::SolSparse {
-                    dense_first_steps: 0,
-                    dense_last_steps: 0,
-                    tau_x100: 175,
-                    min_seq_len: sol_min_seq,
-                },
-                backend: sol_8bit,
-                dense_step_backend: dense_backend,
-                exact_backend: AttentionBackend::Auto,
-                dense_layers: Self::DENSE_LAYERS_H3,
-                outlier_layers: h3_exact_outliers,
-            },
+            (ModelWorkload::VideoDit, InferenceProfile::Fast | InferenceProfile::Aggressive) => {
+                Self::lookup_sparse(SparseAttentionSchedule::DEFAULT, profile, arch_class)
+            }
             // Banked image DiTs: per-ArchClass dense (block 0 exact) under both Fast and
             // Aggressive — strictly zero 4-bit defaults.
             (ModelWorkload::ImageDit, InferenceProfile::Fast | InferenceProfile::Aggressive) => {
@@ -601,21 +550,9 @@ impl AttentionTable {
         Self::lookup_for_lane(workload, profile, ArchClass::from_sm_arch(arch), quant_lane)
     }
 
-    /// Build an [`AttentionPolicy`] from the declarative table for `(workload, profile, arch)`
-    /// under an unquantized BF16 lane.
-    pub fn policy(workload: ModelWorkload, profile: InferenceProfile, arch: SmArch) -> AttentionPolicy {
-        Self::policy_for_lane(workload, profile, arch, QuantLane::Bf16)
-    }
-
-    /// Build an [`AttentionPolicy`] from the declarative table for
-    /// `(workload, profile, arch, quant_lane)`.
-    pub fn policy_for_lane(
-        workload: ModelWorkload,
-        profile: InferenceProfile,
-        arch: SmArch,
-        quant_lane: QuantLane,
-    ) -> AttentionPolicy {
-        let entry = Self::lookup_for_arch(workload, profile, arch, quant_lane);
+    /// Build an [`AttentionPolicy`] from a resolved [`AttentionTableEntry`].
+    pub fn policy_from_entry(entry: AttentionTableEntry) -> AttentionPolicy {
+        let profile = entry.profile;
         match entry.mode {
             AttentionMode::Exact => AttentionPolicy::auto().with_profile(profile),
             AttentionMode::QuantizedDense { min_seq_len } => AttentionPolicy {
@@ -654,6 +591,37 @@ impl AttentionTable {
                 explicit_backend: false,
             },
         }
+    }
+
+    /// Build an [`AttentionPolicy`] from a caller-supplied [`SparseAttentionSchedule`] for
+    /// `(profile, arch)`.
+    pub fn policy_for_sparse(
+        schedule: SparseAttentionSchedule,
+        profile: InferenceProfile,
+        arch: SmArch,
+    ) -> AttentionPolicy {
+        Self::policy_from_entry(Self::lookup_sparse(
+            schedule,
+            profile,
+            ArchClass::from_sm_arch(arch),
+        ))
+    }
+
+    /// Build an [`AttentionPolicy`] from the declarative table for `(workload, profile, arch)`
+    /// under an unquantized BF16 lane.
+    pub fn policy(workload: ModelWorkload, profile: InferenceProfile, arch: SmArch) -> AttentionPolicy {
+        Self::policy_for_lane(workload, profile, arch, QuantLane::Bf16)
+    }
+
+    /// Build an [`AttentionPolicy`] from the declarative table for
+    /// `(workload, profile, arch, quant_lane)`.
+    pub fn policy_for_lane(
+        workload: ModelWorkload,
+        profile: InferenceProfile,
+        arch: SmArch,
+        quant_lane: QuantLane,
+    ) -> AttentionPolicy {
+        Self::policy_from_entry(Self::lookup_for_arch(workload, profile, arch, quant_lane))
     }
 }
 
@@ -992,6 +960,16 @@ impl AttentionPolicy {
     /// Resolve an [`AttentionPolicy`] from the declarative [`AttentionTable`] (unquantized BF16 lane).
     pub fn from_table(workload: ModelWorkload, profile: InferenceProfile, arch: SmArch) -> Self {
         AttentionTable::policy(workload, profile, arch)
+    }
+
+    /// Resolve an [`AttentionPolicy`] from a caller-supplied [`SparseAttentionSchedule`] for
+    /// `(profile, arch)`.
+    pub fn from_sparse_schedule(
+        schedule: SparseAttentionSchedule,
+        profile: InferenceProfile,
+        arch: SmArch,
+    ) -> Self {
+        AttentionTable::policy_for_sparse(schedule, profile, arch)
     }
 
     /// Resolve an [`AttentionPolicy`] from the declarative [`AttentionTable`] for an explicit
@@ -1750,7 +1728,6 @@ pub enum LoraFormat {
     LycorisLoha,
     LycorisLokr,
     Dora,
-    MiniMaxPlate,
 }
 
 /// Logical tensor role inside an adapter checkpoint.
@@ -1793,10 +1770,10 @@ pub struct ParsedLoraKey {
     pub adapter_slot: Option<String>,
 }
 
-/// Strip standard model wrapper prefixes (`base_model.model.`, `transformer.`, `diffusion_model.`,
-/// `unet.`, `model.`, `plate.`, `minimax_plate.`, `h3_plate.`, `plates.minimax_h3.`, `orb360.`)
-/// and optional `.weight` suffix to produce a canonical target module path.
-pub fn canonicalize_module_key(raw: &str) -> String {
+/// Strip standard generic model wrapper prefixes (`base_model.model.`, `diffusion_model.`,
+/// `transformer.`, `text_conditioner.`, `unet.`, `model.`), any caller-supplied model-specific
+/// `strip_prefixes`, and an optional `.weight` suffix to produce a canonical target module path.
+pub fn canonicalize_module_key_with_prefixes(raw: &str, strip_prefixes: &[&str]) -> String {
     let mut s = raw.trim();
     if let Some(stripped) = s.strip_suffix(".weight") {
         s = stripped;
@@ -1804,17 +1781,11 @@ pub fn canonicalize_module_key(raw: &str) -> String {
     loop {
         let next = if let Some(r) = s.strip_prefix("base_model.model.") {
             r
-        } else if let Some(r) = s.strip_prefix("plates.minimax_h3.") {
-            r
-        } else if let Some(r) = s.strip_prefix("plates.minimax-h3.") {
-            r
-        } else if let Some(r) = s.strip_prefix("minimax_plate.") {
-            r
-        } else if let Some(r) = s.strip_prefix("h3_plate.") {
-            r
-        } else if let Some(r) = s.strip_prefix("plate.") {
-            r
-        } else if let Some(r) = s.strip_prefix("orb360.") {
+        } else if let Some(r) = strip_prefixes
+            .iter()
+            .filter(|p| !p.is_empty())
+            .find_map(|p| s.strip_prefix(*p))
+        {
             r
         } else if let Some(r) = s.strip_prefix("diffusion_model.") {
             r
@@ -1834,19 +1805,22 @@ pub fn canonicalize_module_key(raw: &str) -> String {
     s.to_owned()
 }
 
-/// Parse a raw safetensors / cozytensors LoRA key from PEFT, Diffusers, Kohya, LyCORIS,
-/// DoRA, MiniMax-H3 plates, or Orbit `orb360` into a canonical [`ParsedLoraKey`].
-pub fn parse_lora_key(raw_key: &str) -> Option<ParsedLoraKey> {
+/// Strip standard model wrapper prefixes (`base_model.model.`, `transformer.`, `diffusion_model.`,
+/// `text_conditioner.`, `unet.`, `model.`) and optional `.weight` suffix to produce a canonical
+/// target module path.
+pub fn canonicalize_module_key(raw: &str) -> String {
+    canonicalize_module_key_with_prefixes(raw, &[])
+}
+
+/// Parse a raw safetensors / cozytensors LoRA key from PEFT, Diffusers, Kohya, LyCORIS, or DoRA
+/// into a canonical [`ParsedLoraKey`], additionally stripping any caller-supplied model-specific
+/// `strip_prefixes`.
+pub fn parse_lora_key_with_prefixes(raw_key: &str, strip_prefixes: &[&str]) -> Option<ParsedLoraKey> {
     let key = raw_key.trim();
     if key.is_empty() {
         return None;
     }
 
-    let is_minimax_plate = key.starts_with("plate.")
-        || key.starts_with("minimax_plate.")
-        || key.starts_with("h3_plate.")
-        || key.starts_with("plates.minimax_h3.")
-        || key.starts_with("plates.minimax-h3.");
     let is_diffusers = key.starts_with("transformer.") || key.starts_with("unet.");
 
     // Identify the role marker & extract (prefix_before_role, role, slot, detected_format).
@@ -1855,14 +1829,12 @@ pub fn parse_lora_key(raw_key: &str) -> Option<ParsedLoraKey> {
     // Handle Kohya prefix markers (`lora_unet_`, `lora_transformer_`, `lora_te_`, `lora_te1_`, `lora_te2_`).
     let (kohya_stripped, was_kohya) = strip_kohya_prefix(raw_prefix);
 
-    let target_module = canonicalize_module_key(kohya_stripped);
+    let target_module = canonicalize_module_key_with_prefixes(kohya_stripped, strip_prefixes);
     if target_module.is_empty() {
         return None;
     }
 
-    let format = if is_minimax_plate {
-        LoraFormat::MiniMaxPlate
-    } else if matches!(
+    let format = if matches!(
         base_format,
         LoraFormat::Dora | LoraFormat::LycorisLoha | LoraFormat::LycorisLokr
     ) {
@@ -1879,6 +1851,12 @@ pub fn parse_lora_key(raw_key: &str) -> Option<ParsedLoraKey> {
         format,
         adapter_slot,
     })
+}
+
+/// Parse a raw safetensors / cozytensors LoRA key from PEFT, Diffusers, Kohya, LyCORIS, or DoRA
+/// into a canonical [`ParsedLoraKey`].
+pub fn parse_lora_key(raw_key: &str) -> Option<ParsedLoraKey> {
+    parse_lora_key_with_prefixes(raw_key, &[])
 }
 
 fn strip_kohya_prefix(prefix: &str) -> (&str, bool) {
@@ -2191,6 +2169,17 @@ impl LoraAdapter {
         bytes: &[u8],
         strength: f32,
     ) -> Result<Self> {
+        Self::from_safetensors_bytes_with_prefixes(name, bytes, strength, &[])
+    }
+
+    /// Parse a `.safetensors` buffer into a validated [`LoraAdapter`], additionally stripping
+    /// caller-supplied model-specific `strip_prefixes` from tensor keys.
+    pub fn from_safetensors_bytes_with_prefixes(
+        name: impl Into<String>,
+        bytes: &[u8],
+        strength: f32,
+        strip_prefixes: &[&str],
+    ) -> Result<Self> {
         let name = name.into();
         if !strength.is_finite() {
             return Err(Error::Weights(format!(
@@ -2213,7 +2202,7 @@ impl LoraAdapter {
 
         for view in archive.iter() {
             let raw_key = view.name;
-            let Some(parsed) = parse_lora_key(raw_key) else {
+            let Some(parsed) = parse_lora_key_with_prefixes(raw_key, strip_prefixes) else {
                 continue;
             };
             if !matches!(view.dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
@@ -2247,19 +2236,11 @@ impl LoraAdapter {
                     Some(_) => {}
                 }
             }
-            if parsed.format == LoraFormat::MiniMaxPlate
-                || (parsed.format == LoraFormat::Dora && entry.format != LoraFormat::MiniMaxPlate)
-            {
-                entry.format = parsed.format;
+            if parsed.format == LoraFormat::Dora {
+                entry.format = LoraFormat::Dora;
             }
-            if overall_format == LoraFormat::StandardLora {
+            if overall_format == LoraFormat::StandardLora || parsed.format == LoraFormat::Dora {
                 overall_format = parsed.format;
-            } else if parsed.format == LoraFormat::MiniMaxPlate {
-                overall_format = LoraFormat::MiniMaxPlate;
-            } else if parsed.format == LoraFormat::Dora
-                && overall_format != LoraFormat::MiniMaxPlate
-            {
-                overall_format = LoraFormat::Dora;
             }
 
             let dup_err = |role: &str| {
@@ -2397,8 +2378,7 @@ impl std::fmt::Display for LoraEpochDigest {
 #[derive(Debug, Clone, Default)]
 pub struct LoraSet {
     adapters: Vec<LoraAdapter>,
-    /// [`Self::epoch_digest`], which reads every factor byte. Weight streaming asks for it once
-    /// per weight, so it is kept until `adapters` changes.
+    /// [`Self::epoch_digest`], which reads every factor byte, so it is kept until `adapters` changes.
     epoch_digest: OnceLock<LoraEpochDigest>,
 }
 
@@ -2530,7 +2510,6 @@ impl LoraSet {
                     LoraFormat::LycorisLoha => 3,
                     LoraFormat::LycorisLokr => 4,
                     LoraFormat::Dora => 5,
-                    LoraFormat::MiniMaxPlate => 6,
                 };
                 mix_u64(&mut state, fmt_code);
                 mix_f32s(&mut state, &layer.down);
@@ -3526,19 +3505,32 @@ mod tests {
         assert_eq!(k4.target_module, "double_blocks.2.img_attn.qkv");
         assert_eq!(k4.role, LoraTensorRole::Alpha);
 
-        // 3. MiniMax-H3 plate (`xs-238` / Owner decision 2026-12-07)
-        let k5 = parse_lora_key("plates.minimax_h3.blocks.12.attn.to_q.lora_A.weight").unwrap();
+        // 3. Caller-supplied custom prefixes (`strip_prefixes`)
+        let custom_prefixes = &["plates.minimax_h3.", "h3_plate.", "orb360."];
+        let k5 = parse_lora_key_with_prefixes(
+            "plates.minimax_h3.blocks.12.attn.to_q.lora_A.weight",
+            custom_prefixes,
+        )
+        .unwrap();
         assert_eq!(k5.target_module, "blocks.12.attn.to_q");
         assert_eq!(k5.role, LoraTensorRole::Down);
-        assert_eq!(k5.format, LoraFormat::MiniMaxPlate);
+        assert_eq!(k5.format, LoraFormat::StandardLora);
 
-        let k6 = parse_lora_key("h3_plate.blocks.12.attn.to_q.lora_B.default.weight").unwrap();
+        let k6 = parse_lora_key_with_prefixes(
+            "h3_plate.blocks.12.attn.to_q.lora_B.default.weight",
+            custom_prefixes,
+        )
+        .unwrap();
         assert_eq!(k6.target_module, "blocks.12.attn.to_q");
         assert_eq!(k6.role, LoraTensorRole::Up);
-        assert_eq!(k6.format, LoraFormat::MiniMaxPlate);
+        assert_eq!(k6.format, LoraFormat::StandardLora);
 
-        // 4. Orbit `orb360`
-        let k7 = parse_lora_key("orb360.blocks.3.attn.to_v.lora_A.weight").unwrap();
+        // 4. Custom prefix & named adapter slot
+        let k7 = parse_lora_key_with_prefixes(
+            "orb360.blocks.3.attn.to_v.lora_A.weight",
+            custom_prefixes,
+        )
+        .unwrap();
         assert_eq!(k7.target_module, "blocks.3.attn.to_v");
         assert_eq!(k7.role, LoraTensorRole::Down);
 
@@ -3674,9 +3666,15 @@ mod tests {
             ),
         ]);
         let ad1 = LoraAdapter::from_safetensors_bytes("turbo", &st1, strength1).unwrap();
-        let ad2 = LoraAdapter::from_safetensors_bytes("h3_plate", &st2, strength2).unwrap();
+        let ad2 = LoraAdapter::from_safetensors_bytes_with_prefixes(
+            "h3_plate",
+            &st2,
+            strength2,
+            &["plates.minimax_h3."],
+        )
+        .unwrap();
         assert_eq!(ad1.format, LoraFormat::DiffusersLora);
-        assert_eq!(ad2.format, LoraFormat::MiniMaxPlate);
+        assert_eq!(ad2.format, LoraFormat::StandardLora);
 
         let set = LoraSet::empty().with_adapter(ad1).with_adapter(ad2);
         assert_eq!(set.deltas_for("blocks.0.attn.to_q").len(), 2);
@@ -4816,18 +4814,52 @@ mod tests {
 
     #[test]
     fn attention_policy_sol_schedules_prefix_cutoff_outliers_and_arch_guards() {
+        const DENSE_01: &[usize] = &[0, 1];
+        const SCHED_TURBO_FAST: SparseAttentionSchedule = SparseAttentionSchedule {
+            dense_first_steps: 4,
+            dense_last_steps: 0,
+            tau_x100: 100,
+            dense_layers: DENSE_01,
+            outlier_layers: &[],
+        };
+        const SCHED_TURBO_AGG: SparseAttentionSchedule = SparseAttentionSchedule {
+            dense_first_steps: 2,
+            dense_last_steps: 0,
+            tau_x100: 100,
+            dense_layers: DENSE_01,
+            outlier_layers: &[],
+        };
+        const SCHED_REG_FAST: SparseAttentionSchedule = SparseAttentionSchedule {
+            dense_first_steps: 10,
+            dense_last_steps: 0,
+            tau_x100: 100,
+            dense_layers: DENSE_01,
+            outlier_layers: &[],
+        };
+        const SCHED_REGEN_FAST: SparseAttentionSchedule = SparseAttentionSchedule {
+            dense_first_steps: 1,
+            dense_last_steps: 0,
+            tau_x100: 100,
+            dense_layers: DENSE_01,
+            outlier_layers: &[],
+        };
+        const SCHED_REGEN_AGG: SparseAttentionSchedule = SparseAttentionSchedule {
+            dense_first_steps: 0,
+            dense_last_steps: 0,
+            tau_x100: 175,
+            dense_layers: DENSE_01,
+            outlier_layers: &[],
+        };
+
         // 1. Exact & BF16 Quality profiles are strictly 100% lossless dense on every arch.
         for arch in [SmArch::Sm89, SmArch::Sm90, SmArch::Sm100, SmArch::Sm103, SmArch::Sm120] {
-            let q = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Quality, arch);
+            let q = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_FAST, InferenceProfile::Quality, arch);
             assert_eq!(q.backend, AttentionBackend::Auto);
             assert!(!q.is_sparse_call(10, 6, 8, 10000, 100, false));
         }
 
-        // 2. H3 Turbo 4+4 (`Fast`) & 2+6 (`Aggressive`), Regular 10+20 (`Fast`), Regenerate (`1+rest` / `0+all tau=1.75`).
-        //    Per `official.py:165-170`: blocks 0 & 1 are always dense (never sparse); on consumer
-        //    `MmaSync`, blocks 0 & 1 run dense `Int8Mma`, while outlier-key blocks (45/48/49 with
-        //    `is_exact_layer=true`) stay 16-bit exact `Auto`.
-        let turbo_fast = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm89);
+        // 2. Declarative Sol schedules (`4+4` Fast, `2+6` Aggressive, `10+20` Fast, `1+rest` / `0+all tau=1.75`).
+        let turbo_fast = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_FAST, InferenceProfile::Fast, SmArch::Sm89);
         assert_eq!(turbo_fast.backend, AttentionBackend::BlockSparseInt8Mma);
         assert_eq!(turbo_fast.dense_step_backend, AttentionBackend::Int8Mma);
         assert_eq!(turbo_fast.dense_layers, vec![0, 1]);
@@ -4858,7 +4890,7 @@ mod tests {
             AttentionBackend::Auto
         );
 
-        let turbo_agg = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Aggressive, SmArch::Sm89);
+        let turbo_agg = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_AGG, InferenceProfile::Aggressive, SmArch::Sm89);
         assert_eq!(turbo_agg.dense_first_steps, 2);
         assert!(!turbo_agg.is_sparse_call(5, 1, 8, 10000, 1000, false));
         assert!(turbo_agg.is_sparse_call(5, 2, 8, 10000, 1000, false));
@@ -4869,7 +4901,7 @@ mod tests {
             AttentionBackend::Int8Mma
         );
 
-        let reg_fast_4090 = AttentionPolicy::from_table(ModelWorkload::H3Regular, InferenceProfile::Fast, SmArch::Sm89);
+        let reg_fast_4090 = AttentionPolicy::from_sparse_schedule(SCHED_REG_FAST, InferenceProfile::Fast, SmArch::Sm89);
         assert_eq!(reg_fast_4090.dense_first_steps, 10);
         assert_eq!(reg_fast_4090.min_seq_len, 0);
         assert!(!reg_fast_4090.is_sparse_call(5, 9, 30, 10000, 1000, false));
@@ -4877,10 +4909,8 @@ mod tests {
 
         // On Hopper Sm90, native WGMMA block-sparse (`BlockSparseInt8Fp8Wgmma`) engages above
         // `H3_DATACENTER_MIN_SOL_SEQ_LEN` (`16,384` tokens), while dense warmup steps, blocks 0 & 1
-        // (`dense_layers`), and short sequences route to `Cudnn` BF16 (measured 37.4s/step vs
-        // 44.6s/step for `Int8Fp8Wgmma` on H100 — already exact 16-bit BF16, so `outlier_layers`
-        // is empty), and auto-detected outlier-key blocks (45/48/49) stay on 16-bit lossless `Auto`.
-        let turbo_h100 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm90);
+        // (`dense_layers`), and short sequences route to `Cudnn` BF16.
+        let turbo_h100 = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_FAST, InferenceProfile::Fast, SmArch::Sm90);
         assert_eq!(turbo_h100.backend, AttentionBackend::BlockSparseInt8Fp8Wgmma);
         assert_eq!(turbo_h100.dense_step_backend, AttentionBackend::Cudnn);
         assert_eq!(turbo_h100.dense_layers, vec![0, 1]);
@@ -4928,11 +4958,9 @@ mod tests {
         assert!(h100_pinned_sol.is_sparse_call(5, 4, 8, 4_096, 256, false));
 
         // On Datacenter Blackwell Sm100 / Sm103 (`cr-387`), native `tcgen05` `BlockSparseFp8Tcgen05`
-        // engages above `H3_DATACENTER_MIN_SOL_SEQ_LEN`, while dense warmup steps, blocks 0 & 1
-        // (`dense_layers`), and short sequences route to `Cudnn` BF16 (matching Hopper #4772 —
-        // already exact 16-bit BF16, so `outlier_layers` is empty), and outlier-key layers stay exact `Auto`.
+        // engages above `H3_DATACENTER_MIN_SOL_SEQ_LEN`.
         for arch in [SmArch::Sm100, SmArch::Sm103] {
-            let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, arch);
+            let pol = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_FAST, InferenceProfile::Fast, arch);
             assert_eq!(pol.backend, AttentionBackend::BlockSparseFp8Tcgen05);
             assert_eq!(pol.dense_step_backend, AttentionBackend::Cudnn);
             assert_eq!(pol.dense_layers, vec![0, 1]);
@@ -4966,10 +4994,10 @@ mod tests {
         assert_eq!(legacy_pol.min_seq_len, 0);
         assert!(legacy_pol.dense_layers.is_empty());
 
-        let regen_fast = AttentionPolicy::from_table(ModelWorkload::H3Regenerate, InferenceProfile::Fast, SmArch::Sm120);
+        let regen_fast = AttentionPolicy::from_sparse_schedule(SCHED_REGEN_FAST, InferenceProfile::Fast, SmArch::Sm120);
         assert_eq!(regen_fast.dense_first_steps, 1);
         assert_eq!(regen_fast.tau, 1.0);
-        let regen_agg = AttentionPolicy::from_table(ModelWorkload::H3Regenerate, InferenceProfile::Aggressive, SmArch::Sm120);
+        let regen_agg = AttentionPolicy::from_sparse_schedule(SCHED_REGEN_AGG, InferenceProfile::Aggressive, SmArch::Sm120);
         assert_eq!(regen_agg.dense_first_steps, 0);
         assert_eq!(regen_agg.tau, 1.75);
 
@@ -5121,7 +5149,7 @@ mod tests {
         // 7. Hybrid 8-bit Dense + Block-Sparse under Fast on sm_120: dense steps 0..4 and always-dense
         //    blocks 0/1 route to `Int8Mma`, steps 4..8 on blocks >= 2 route to `BlockSparseInt8Mma`, and
         //    outlier-key blocks (`is_exact_layer=true`, e.g. blocks 45/48/49) stay FP32-accum `Auto`.
-        let h3_fast_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
+        let h3_fast_5090 = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_FAST, InferenceProfile::Fast, SmArch::Sm120);
         assert_eq!(h3_fast_5090.exact_backend, AttentionBackend::Auto);
         assert_eq!(
             h3_fast_5090
@@ -5164,7 +5192,7 @@ mod tests {
             AttentionBackend::Fp16Accum,
             AttentionBackend::Int8Mma,
         ] {
-            let pinned = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120)
+            let pinned = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_FAST, InferenceProfile::Fast, SmArch::Sm120)
                 .with_dense_windows(4, 2)
                 .with_validated_backend(dense_pin, SmArch::Sm120)
                 .unwrap();
@@ -5195,12 +5223,12 @@ mod tests {
                 expected_exact_for_pin
             );
         }
-        let sparse_pin_turbo = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120)
+        let sparse_pin_turbo = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_FAST, InferenceProfile::Fast, SmArch::Sm120)
             .with_validated_backend(AttentionBackend::BlockSparseInt8Mma, SmArch::Sm120)
             .unwrap();
         assert_eq!(sparse_pin_turbo.dense_first_steps, 4);
         assert_eq!(sparse_pin_turbo.exact_backend, AttentionBackend::Auto);
-        let sparse_pin_reg = AttentionPolicy::from_table(ModelWorkload::H3Regular, InferenceProfile::Fast, SmArch::Sm90)
+        let sparse_pin_reg = AttentionPolicy::from_sparse_schedule(SCHED_REG_FAST, InferenceProfile::Fast, SmArch::Sm90)
             .with_validated_backend(AttentionBackend::BlockSparseInt8Fp8Wgmma, SmArch::Sm90)
             .unwrap();
         assert_eq!(sparse_pin_reg.dense_first_steps, 10);
@@ -5252,7 +5280,7 @@ mod tests {
         }
         // Datacenter GPUs (Sm80/Sm90/Sm100/Sm103) stay Auto everywhere and refuse explicit Fp16Accum pins.
         for arch in [SmArch::Sm80, SmArch::Sm90, SmArch::Sm100, SmArch::Sm103] {
-            let pol = AttentionPolicy::from_table_for_lane(ModelWorkload::H3Turbo, InferenceProfile::Quality, arch, QuantLane::Int8ConvRot);
+            let pol = AttentionPolicy::from_table_for_lane(ModelWorkload::VideoDit, InferenceProfile::Quality, arch, QuantLane::Int8ConvRot);
             assert_eq!(pol.exact_backend, AttentionBackend::Auto);
             assert!(pol.with_validated_backend(AttentionBackend::Fp16Accum, arch).is_err());
         }
