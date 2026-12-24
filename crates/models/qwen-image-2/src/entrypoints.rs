@@ -47,9 +47,9 @@ use strassen_model::{
 
 use crate::model::{forward_prefix, forward_step};
 use crate::{
-    QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_SIZE_MULTIPLE, QwenImage2Config,
-    QwenImage2SchedulerConfig, build_joint_layout, build_qwen2_schedule, qwen2_model_timestep,
-    timestep_sinusoidal_bf16,
+    QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_IMG_TOKENS_PER_SLOT, QWEN2_SIZE_MULTIPLE,
+    QwenImage2Config, QwenImage2SchedulerConfig, build_joint_layout, build_qwen2_schedule,
+    qwen2_model_timestep, timestep_sinusoidal_bf16,
 };
 
 pub const QWEN2_MAX_REFERENCES: usize = 10;
@@ -429,6 +429,209 @@ fn unpack_qwen2_step_checkpoint(raw: &[u8]) -> Result<Qwen2StepCheckpoint> {
     })
 }
 
+#[inline]
+fn is_float_dtype(dt: DType) -> bool {
+    matches!(dt, DType::Bf16 | DType::Fp16 | DType::F32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_qwen2_resume_checkpoint(
+    ckpt: &Qwen2StepCheckpoint,
+    layout: &Qwen2ResolvedLayout,
+    cfg: &QwenImage2Config,
+    eff_w: u32,
+    eff_h: u32,
+    target_len: usize,
+    expected_steps: usize,
+) -> Result<()> {
+    let op = "qwen_image_2::resume_checkpoint";
+    let packed_in_ch = cfg.packed_in_channels() as usize;
+    let ctx_dim = cfg.context_in_dim as usize;
+    if ckpt.meta.eff_w != eff_w || ckpt.meta.eff_h != eff_h {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint canvas {}x{} != request canvas {eff_w}x{eff_h}",
+                ckpt.meta.eff_w, ckpt.meta.eff_h
+            ),
+        });
+    }
+    if ckpt.meta.turbo != layout.turbo {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint turbo={} != request turbo={}",
+                ckpt.meta.turbo, layout.turbo
+            ),
+        });
+    }
+    if ckpt.meta.seed != layout.seed {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint seed {} != request seed {}",
+                ckpt.meta.seed, layout.seed
+            ),
+        });
+    }
+    if ckpt.meta.total_steps != expected_steps
+        || ckpt.meta.next_step == 0
+        || ckpt.meta.next_step >= expected_steps
+    {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint step {}/{} must satisfy 1 <= next_step < expected_steps {expected_steps}",
+                ckpt.meta.next_step, ckpt.meta.total_steps
+            ),
+        });
+    }
+    if ckpt.meta.ref_grids.len() != layout.references.len()
+        || ckpt.meta.ref_grids.len() > QWEN2_MAX_REFERENCES
+    {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint ref count {} != request ref count {} (max {QWEN2_MAX_REFERENCES})",
+                ckpt.meta.ref_grids.len(),
+                layout.references.len()
+            ),
+        });
+    }
+    let mut total_ref_tokens = 0usize;
+    for &(rh, rw) in &ckpt.meta.ref_grids {
+        let rt = usize::try_from(rh)
+            .ok()
+            .and_then(|h| usize::try_from(rw).ok().and_then(|w| h.checked_mul(w)))
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!("checkpoint reference grid {rh}x{rw} overflows usize"),
+            })?;
+        if rt == 0 || !rt.is_multiple_of(QWEN2_IMG_TOKENS_PER_SLOT) {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint reference grid {rh}x{rw} ({rt} tokens) must be a positive multiple of {QWEN2_IMG_TOKENS_PER_SLOT}"
+                ),
+            });
+        }
+        total_ref_tokens = total_ref_tokens
+            .checked_add(rt)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: "checkpoint total reference tokens overflow usize".into(),
+            })?;
+    }
+    match (ckpt.meta.ref_grids.is_empty(), ckpt.ref_latents.as_ref()) {
+        (true, None) => {}
+        (false, Some(rl)) => {
+            if !is_float_dtype(rl.dtype()) || rl.shape() != [1, total_ref_tokens, packed_in_ch] {
+                return Err(AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: format!(
+                        "checkpoint ref_latents {:?} ({:?}) != expected [1, {total_ref_tokens}, {packed_in_ch}] (float)",
+                        rl.shape(),
+                        rl.dtype()
+                    ),
+                });
+            }
+        }
+        _ => {
+            return Err(AuthorError::InvalidOp {
+                op: op.into(),
+                detail: "inconsistent ref_latents/ref_grids in checkpoint".into(),
+            });
+        }
+    }
+    if ckpt.latent.dtype() != DType::F32 || ckpt.latent.shape() != [1, target_len, packed_in_ch] {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint latent {:?} ({:?}) != expected [1, {target_len}, {packed_in_ch}] (F32)",
+                ckpt.latent.shape(),
+                ckpt.latent.dtype()
+            ),
+        });
+    }
+    if !is_float_dtype(ckpt.prompt_embeds.dtype()) {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint prompt_embeds dtype {:?} is not a supported float dtype",
+                ckpt.prompt_embeds.dtype()
+            ),
+        });
+    }
+    let prompt_seq = match ckpt.prompt_embeds.shape() {
+        &[s, c] | &[1, s, c] if s > 0 && c == ctx_dim => s,
+        other => {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint prompt_embeds shape {other:?} != [S, {ctx_dim}] or [1, S, {ctx_dim}]"
+                ),
+            });
+        }
+    };
+    if prompt_seq != ckpt.meta.text_seq_len {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint text_seq_len {} != prompt_embeds seq len {prompt_seq}",
+                ckpt.meta.text_seq_len
+            ),
+        });
+    }
+    if let Some(ref mask) = ckpt.image_pad_mask
+        && mask.len() != ckpt.meta.text_seq_len
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint image_pad_mask len {} != text_seq_len {}",
+                mask.len(),
+                ckpt.meta.text_seq_len
+            ),
+        });
+    }
+    if layout.upscale && (ckpt.outpaint_mask.is_some() || ckpt.edit_source.is_some()) {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: "unexpected outpaint_mask/edit_source in qwen-image-2/upscale checkpoint".into(),
+        });
+    }
+    let canvas_pixels = usize::try_from(eff_w)
+        .ok()
+        .and_then(|w| usize::try_from(eff_h).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!("checkpoint canvas {eff_w}x{eff_h} overflows usize"),
+        })?;
+    if let Some(ref mask) = ckpt.outpaint_mask
+        && mask.len() != canvas_pixels
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint outpaint_mask len {} != canvas pixels {canvas_pixels}",
+                mask.len()
+            ),
+        });
+    }
+    if let Some(ref src) = ckpt.edit_source
+        && (src.width != eff_w as usize || src.height != eff_h as usize)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint edit_source {}x{} != canvas {eff_w}x{eff_h}",
+                src.width, src.height
+            ),
+        });
+    }
+    Ok(())
+}
+
 async fn run_qwen2_entrypoint<'r>(
     req: &mut Request<'r>,
     layout: &Qwen2ResolvedLayout,
@@ -500,75 +703,15 @@ async fn run_qwen2_entrypoint<'r>(
         init_f32,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let ckpt = unpack_qwen2_step_checkpoint(&resume_bytes)?;
-        if ckpt.meta.eff_w != eff_w || ckpt.meta.eff_h != eff_h {
-            return Err(AuthorError::InvalidShape {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint canvas {}x{} != request canvas {eff_w}x{eff_h}",
-                    ckpt.meta.eff_w, ckpt.meta.eff_h
-                ),
-            });
-        }
-        if ckpt.meta.turbo != layout.turbo {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint turbo={} != request turbo={}",
-                    ckpt.meta.turbo, layout.turbo
-                ),
-            });
-        }
-        if ckpt.meta.total_steps != sampler.num_steps() || ckpt.meta.next_step > sampler.num_steps() {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint step {}/{} incompatible with sampler num_steps {}",
-                    ckpt.meta.next_step,
-                    ckpt.meta.total_steps,
-                    sampler.num_steps()
-                ),
-            });
-        }
-        if ckpt.meta.ref_grids.len() != layout.references.len() {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint ref count {} != request ref count {}",
-                    ckpt.meta.ref_grids.len(),
-                    layout.references.len()
-                ),
-            });
-        }
-        if ckpt.ref_latents.is_some() != !ckpt.meta.ref_grids.is_empty() {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: "inconsistent ref_latents/ref_grids in checkpoint".into(),
-            });
-        }
-        if ckpt.latent.dtype() != DType::F32
-            || ckpt.latent.shape() != [1, target_len, packed_in_ch]
-        {
-            return Err(AuthorError::InvalidShape {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint latent {:?} ({:?}) != expected [1, {target_len}, {packed_in_ch}] (F32)",
-                    ckpt.latent.shape(),
-                    ckpt.latent.dtype()
-                ),
-            });
-        }
-        if let Some(ref mask) = ckpt.outpaint_mask
-            && mask.len() != (eff_w as usize).saturating_mul(eff_h as usize)
-        {
-            return Err(AuthorError::InvalidShape {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint outpaint_mask len {} != canvas pixels {}",
-                    mask.len(),
-                    (eff_w as usize).saturating_mul(eff_h as usize)
-                ),
-            });
-        }
+        validate_qwen2_resume_checkpoint(
+            &ckpt,
+            layout,
+            &cfg,
+            eff_w,
+            eff_h,
+            target_len,
+            sampler.num_steps(),
+        )?;
         let prompt_embeds = req.import(ckpt.prompt_embeds).await?;
         let text_seq_len = validate_text_hidden_seq(
             &prompt_embeds,
@@ -576,15 +719,6 @@ async fn run_qwen2_entrypoint<'r>(
             None,
             "qwen_image_2::resume_checkpoint",
         )?;
-        if text_seq_len != ckpt.meta.text_seq_len {
-            return Err(AuthorError::InvalidShape {
-                op: "qwen_image_2::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint text_seq_len {} != prompt_embeds seq len {text_seq_len}",
-                    ckpt.meta.text_seq_len
-                ),
-            });
-        }
         let ref_latents = match ckpt.ref_latents {
             Some(ht) => Some(req.import(ht).await?),
             None => None,
@@ -1552,6 +1686,90 @@ mod tests {
 
         // 3. Truncated bytes fail cleanly.
         assert!(unpack_qwen2_step_checkpoint(&raw_t2i[..raw_t2i.len() - 3]).is_err());
+
+        // 4. Adversarial resume validation (`next_step` bounds, seed, overflowing ref_grids,
+        //    oversized/non-float ref_latents & prompt_embeds, upscale outpaint artifacts).
+        let tiny_cfg = QwenImage2Config {
+            variant: crate::QwenImage2Variant::Custom,
+            patch_size: 1,
+            in_channels: 4,
+            out_channels: 4,
+            num_layers: 1,
+            num_attention_heads: 1,
+            attention_head_dim: 8,
+            context_in_dim: 4,
+            timestep_embed_dim: 4,
+            mlp_ratio: 2,
+            axes_dims_rope: [2, 2, 4],
+            eps: 1e-6,
+            causal_condition: true,
+        };
+        let mut layout = package()
+            .prepare_invocation(
+                "generate_turbo",
+                json!({
+                    "prompt": { "text": "edit <ref>", "references": { "ref": "img0" } },
+                    "width": 64,
+                    "height": 64,
+                    "seed": 7
+                }),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<Qwen2ResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        let valid_out_mask = vec![255u8; 64 * 64];
+        let valid_src = SourceImage::rgba8(64, 64, vec![12u8; 64 * 64 * 4]).unwrap();
+        let make_valid_ckpt = || {
+            let raw = pack_qwen2_step_checkpoint(
+                2, 4, 7, 64, 64, true, 3, false, &[(2, 2)], &latent, &prompt, Some(&refs),
+                Some(&pad_mask), Some(&valid_out_mask), Some(&valid_src),
+            )
+            .unwrap();
+            unpack_qwen2_step_checkpoint(&raw).unwrap()
+        };
+        assert!(validate_qwen2_resume_checkpoint(&make_valid_ckpt(), &layout, &tiny_cfg, 64, 64, 2, 4).is_ok());
+
+        for bad_step in [0usize, 4usize] {
+            let mut ck = make_valid_ckpt();
+            ck.meta.next_step = bad_step;
+            assert!(
+                validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err(),
+                "next_step={bad_step} must fail closed"
+            );
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.meta.seed = 999;
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.meta.ref_grids = vec![(u32::MAX, u32::MAX)];
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.ref_latents = Some(HostTensor::from_f32_as(&[0.5_f32; 32], [1, 8, 4], DType::Bf16).unwrap());
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.ref_latents = Some(HostTensor::from_raw(TensorDesc::contiguous(vec![1, 4, 4], DType::U8), vec![0u8; 16]).unwrap());
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.prompt_embeds = HostTensor::from_raw(TensorDesc::contiguous(vec![1, 3, 4], DType::U8), vec![0u8; 12]).unwrap();
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            layout.upscale = true;
+            assert!(validate_qwen2_resume_checkpoint(&make_valid_ckpt(), &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
     }
 
     #[test]

@@ -603,6 +603,313 @@ pub(crate) fn unpack_h3_image_step_checkpoint(
     })
 }
 
+#[inline]
+fn is_float_dtype(dt: DType) -> bool {
+    matches!(dt, DType::Bf16 | DType::Fp16 | DType::F32)
+}
+
+pub(crate) struct H3ImageResumeExpect<'a> {
+    pub(crate) op: &'a str,
+    pub(crate) expected_first_step: usize,
+    pub(crate) expected_total_steps: usize,
+    pub(crate) expected_ref_count: usize,
+    pub(crate) max_pictures: usize,
+    pub(crate) ratio: u32,
+    pub(crate) vae_grid: u32,
+    pub(crate) norm_width: u32,
+    pub(crate) norm_height: u32,
+    pub(crate) can_inherit_canvas: bool,
+    pub(crate) min_side: u32,
+    pub(crate) max_side: u32,
+    pub(crate) max_megapixels: f64,
+    pub(crate) hidden_size: usize,
+    pub(crate) patch_dim: usize,
+    pub(crate) max_token_tag: u8,
+    pub(crate) mode: H3ImageSampleMode,
+    pub(crate) allow_latent_blend: bool,
+    pub(crate) allow_outpaint_artifacts: bool,
+}
+
+/// Fail-closed validation of an unpacked [`H3ImageStepCheckpoint`] against the current request
+/// layout and model config BEFORE any GPU tensor import or packed-layout allocation (`cr-497`).
+pub(crate) fn validate_h3_image_resume_checkpoint(
+    ckpt: &H3ImageStepCheckpoint,
+    expect: &H3ImageResumeExpect<'_>,
+) -> AuthorResult<(u32, u32)> {
+    let op = expect.op;
+    if ckpt.meta.first_step != expect.expected_first_step
+        || ckpt.meta.total_steps != expect.expected_total_steps
+        || ckpt.meta.next_step == 0
+        || ckpt.meta.next_step >= expect.expected_total_steps
+    {
+        return Err(invalid_op(
+            op,
+            format!(
+                "checkpoint step {}/{} (first_step={}) must satisfy 1 <= next_step < {} (first_step={})",
+                ckpt.meta.next_step,
+                ckpt.meta.total_steps,
+                ckpt.meta.first_step,
+                expect.expected_total_steps,
+                expect.expected_first_step
+            ),
+        ));
+    }
+    if ckpt.meta.ref_grids.len() != expect.expected_ref_count
+        || ckpt.meta.ref_grids.len() > expect.max_pictures
+    {
+        return Err(invalid_op(
+            op,
+            format!(
+                "checkpoint ref count {} != request ref count {} (max {})",
+                ckpt.meta.ref_grids.len(),
+                expect.expected_ref_count,
+                expect.max_pictures
+            ),
+        ));
+    }
+    let (tw, th) = (ckpt.meta.target_width, ckpt.meta.target_height);
+    if !expect.can_inherit_canvas {
+        if tw != expect.norm_width || th != expect.norm_height {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint canvas {tw}x{th} != request canvas {}x{} (canvas inheritance inactive)",
+                    expect.norm_width, expect.norm_height
+                ),
+            });
+        }
+    } else {
+        if tw < expect.min_side
+            || tw > expect.max_side
+            || th < expect.min_side
+            || th > expect.max_side
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint canvas {tw}x{th} outside allowed side bounds [{}..={}]",
+                    expect.min_side, expect.max_side
+                ),
+            });
+        }
+        if expect.vae_grid == 0
+            || !tw.is_multiple_of(expect.vae_grid)
+            || !th.is_multiple_of(expect.vae_grid)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!("checkpoint canvas {tw}x{th} not aligned to vae_grid {}", expect.vae_grid),
+            });
+        }
+        let pixels = u64::from(tw)
+            .checked_mul(u64::from(th))
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!("checkpoint canvas {tw}x{th} overflows pixel count"),
+            })?;
+        let max_pixels = ((expect.max_megapixels * 1_048_576.0).ceil() as u64)
+            .saturating_add(u64::from(expect.max_side).saturating_mul(u64::from(expect.vae_grid)));
+        if pixels > max_pixels {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!("checkpoint canvas {tw}x{th} ({pixels} px) exceeds max {max_pixels} px"),
+            });
+        }
+    }
+    if expect.ratio == 0 || !tw.is_multiple_of(expect.ratio) || !th.is_multiple_of(expect.ratio) {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!("checkpoint canvas {tw}x{th} not divisible by VAE ratio {}", expect.ratio),
+        });
+    }
+    let (lat_h, lat_w) = validate_even_latent_grid(tw, th, expect.ratio, op)?;
+    if (lat_h, lat_w) != (ckpt.meta.target_lat_h, ckpt.meta.target_lat_w) {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint latent grid {}x{} != derived {lat_h}x{lat_w}",
+                ckpt.meta.target_lat_h, ckpt.meta.target_lat_w
+            ),
+        });
+    }
+    let target_rows = usize::try_from(lat_h / 2)
+        .ok()
+        .and_then(|h| usize::try_from(lat_w / 2).ok().and_then(|w| h.checked_mul(w)))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!("checkpoint target latent grid {lat_h}x{lat_w} overflows rows"),
+        })?;
+    let mut ref_rows = 0usize;
+    for &(rh, rw) in &ckpt.meta.ref_grids {
+        if rh == 0 || rw == 0 || !rh.is_multiple_of(2) || !rw.is_multiple_of(2) {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!("checkpoint reference grid {rh}x{rw} must be positive even"),
+            });
+        }
+        let rows = usize::try_from(rh / 2)
+            .ok()
+            .and_then(|h| usize::try_from(rw / 2).ok().and_then(|w| h.checked_mul(w)))
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!("checkpoint reference grid {rh}x{rw} overflows rows"),
+            })?;
+        ref_rows = ref_rows.checked_add(rows).ok_or_else(|| AuthorError::InvalidShape {
+            op: op.into(),
+            detail: "checkpoint reference rows overflow usize".into(),
+        })?;
+    }
+    if ref_rows != ckpt.meta.cond_len {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint cond_len {} != summed ref_grids rows {ref_rows}",
+                ckpt.meta.cond_len
+            ),
+        });
+    }
+    if ckpt.meta.text_len == 0
+        || ckpt.meta.token_tags.len() != ckpt.meta.text_len
+        || ckpt.meta.token_tags.iter().any(|&t| t > expect.max_token_tag)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint invalid text_len={} / token_tags len {} (max tag {})",
+                ckpt.meta.text_len,
+                ckpt.meta.token_tags.len(),
+                expect.max_token_tag
+            ),
+        });
+    }
+    if !is_float_dtype(ckpt.refined_text.dtype())
+        || ckpt.refined_text.shape() != [ckpt.meta.text_len, expect.hidden_size]
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint refined_text {:?} ({:?}) != [{}, {}] (float)",
+                ckpt.refined_text.shape(),
+                ckpt.refined_text.dtype(),
+                ckpt.meta.text_len,
+                expect.hidden_size
+            ),
+        });
+    }
+    let v_elems = target_rows
+        .checked_mul(expect.patch_dim)
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: op.into(),
+            detail: "checkpoint target video elements overflow usize".into(),
+        })?;
+    let expected_state_shape: Vec<usize> = match expect.mode {
+        H3ImageSampleMode::PddSingle { .. } => vec![target_rows, expect.patch_dim],
+        H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
+            let a_elems = audio_rows
+                .checked_mul(audio_dim)
+                .ok_or_else(|| AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: "checkpoint coupled audio elements overflow usize".into(),
+                })?;
+            let total_elems = v_elems
+                .checked_add(a_elems)
+                .ok_or_else(|| AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: "checkpoint coupled state elements overflow usize".into(),
+                })?;
+            vec![total_elems]
+        }
+    };
+    if ckpt.state.dtype() != DType::F32 || ckpt.state.shape() != expected_state_shape.as_slice() {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint state {:?} ({:?}) != {expected_state_shape:?} (F32)",
+                ckpt.state.shape(),
+                ckpt.state.dtype()
+            ),
+        });
+    }
+    match (ckpt.meta.cond_len > 0, ckpt.cond_rows.as_ref()) {
+        (true, Some(cr)) => {
+            if cr.dtype() != DType::F32 || cr.shape() != [ckpt.meta.cond_len, expect.patch_dim] {
+                return Err(AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: format!(
+                        "checkpoint cond_rows {:?} ({:?}) != [{}, {}] (F32)",
+                        cr.shape(),
+                        cr.dtype(),
+                        ckpt.meta.cond_len,
+                        expect.patch_dim
+                    ),
+                });
+            }
+        }
+        (false, None) => {}
+        _ => {
+            return Err(invalid_op(
+                op,
+                format!("inconsistent cond_rows for cond_len={}", ckpt.meta.cond_len),
+            ));
+        }
+    }
+    match (expect.allow_latent_blend, ckpt.latent_blend.as_ref()) {
+        (_, None) => {}
+        (true, Some((z0, eps0, kw))) => {
+            if z0.dtype() != DType::F32
+                || eps0.dtype() != DType::F32
+                || kw.dtype() != DType::F32
+                || z0.shape() != [target_rows, expect.patch_dim]
+                || eps0.shape() != [target_rows, expect.patch_dim]
+                || kw.shape() != [target_rows, 1]
+            {
+                return Err(AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: "checkpoint latent_blend shapes/dtypes mismatch target grid".into(),
+                });
+            }
+        }
+        (false, Some(_)) => {
+            return Err(invalid_op(op, "unexpected latent_blend in checkpoint"));
+        }
+    }
+    if !expect.allow_outpaint_artifacts
+        && (ckpt.outpaint_mask.is_some() || ckpt.edit_source.is_some())
+    {
+        return Err(invalid_op(
+            op,
+            "unexpected outpaint_mask/edit_source in checkpoint for non-outpaint request",
+        ));
+    }
+    let canvas_pixels = usize::try_from(tw)
+        .ok()
+        .and_then(|w| usize::try_from(th).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!("checkpoint canvas {tw}x{th} overflows usize"),
+        })?;
+    if let Some(ref mask) = ckpt.outpaint_mask
+        && mask.len() != canvas_pixels
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!("checkpoint outpaint_mask len {} != canvas pixels {canvas_pixels}", mask.len()),
+        });
+    }
+    if let Some(ref src) = ckpt.edit_source
+        && (src.width != tw as usize || src.height != th as usize)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint edit_source {}x{} != canvas {tw}x{th}",
+                src.width, src.height
+            ),
+        });
+    }
+    Ok((lat_h, lat_w))
+}
+
 // ============================================================================
 // Shared High-Level `req.sample_resumable(...)` H3 Image Denoising Driver
 // ============================================================================
@@ -804,10 +1111,13 @@ pub(crate) async fn sample_h3_image_dit<'r>(
             cond_rows,
             latent_blend,
         } => {
-            if start_step > sampler.num_steps() {
+            if start_step == 0 || start_step >= sampler.num_steps() {
                 return Err(invalid_op(
                     "sample_h3_image_dit::resume",
-                    format!("start_step {start_step} exceeds sampler steps {}", sampler.num_steps()),
+                    format!(
+                        "resumed start_step {start_step} must satisfy 1 <= start_step < sampler steps {}",
+                        sampler.num_steps()
+                    ),
                 ));
             }
             let expected_state_shape: Vec<usize> = match params.mode {
@@ -1240,6 +1550,81 @@ mod tests {
         assert_eq!(dec_ph3.state, coupled);
         assert!(dec_ph3.latent_blend.is_none());
         assert!(unpack_h3_image_step_checkpoint(&raw_ph3[..raw_ph3.len() - 3], H3ImageCheckpointKind::PH3Image).is_err());
+
+        // Adversarial resume validation & overflow-safe layout checks (`cr-497`).
+        let valid_mask = vec![255u8; 64 * 32];
+        let valid_src = SourceImage::rgb8(64, 32, vec![77u8; 64 * 32 * 3]).unwrap();
+        let make_valid_h3 = || {
+            let raw = pack_h3_image_step_checkpoint(
+                H3ImageCheckpointKind::MinimaxH3Image,
+                2, 6, 0, 64, 32, 2, 4, 2, 2, &[1, 0], &[(2, 4)],
+                &state, &text, Some(&cond), None, Some(&valid_mask), Some(&valid_src),
+            )
+            .unwrap();
+            unpack_h3_image_step_checkpoint(&raw, H3ImageCheckpointKind::MinimaxH3Image).unwrap()
+        };
+        let base_expect = |can_inherit_canvas: bool, allow_outpaint: bool| H3ImageResumeExpect {
+            op: "test::resume",
+            expected_first_step: 0,
+            expected_total_steps: 6,
+            expected_ref_count: 1,
+            max_pictures: 16,
+            ratio: 16,
+            vae_grid: 32,
+            norm_width: 64,
+            norm_height: 32,
+            can_inherit_canvas,
+            min_side: 32,
+            max_side: 8192,
+            max_megapixels: 20.0,
+            hidden_size: 8,
+            patch_dim: 4,
+            max_token_tag: 1,
+            mode: H3ImageSampleMode::PddSingle { has_dynamic_heads: true },
+            allow_latent_blend: true,
+            allow_outpaint_artifacts: allow_outpaint,
+        };
+        assert_eq!(
+            validate_h3_image_resume_checkpoint(&make_valid_h3(), &base_expect(false, true)).unwrap(),
+            (2, 4)
+        );
+        for bad_step in [0usize, 6usize] {
+            let mut ck = make_valid_h3();
+            ck.meta.next_step = bad_step;
+            assert!(
+                validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err(),
+                "next_step={bad_step} must fail closed"
+            );
+        }
+        // T2I / non-inheritable request must reject mismatched canvas dimensions.
+        {
+            let mut ck = make_valid_h3();
+            ck.meta.target_width = 96;
+            ck.meta.target_lat_w = 6;
+            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err());
+        }
+        // Inheritable request must reject out-of-bounds / overflowing canvas dimensions.
+        {
+            let mut ck = make_valid_h3();
+            ck.meta.target_width = u32::MAX - 31;
+            ck.meta.target_height = u32::MAX - 31;
+            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(true, true)).is_err());
+        }
+        // Overflowing ref_grids must fail closed in both resume validator and packed layout builders.
+        {
+            let mut ck = make_valid_h3();
+            ck.meta.ref_grids = vec![(u32::MAX - 1, u32::MAX - 1)];
+            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err());
+            assert!(crate::image_h3::build_h3_image_packed_layout(&[1], &[(u32::MAX - 1, u32::MAX - 1)], 4, 4).is_err());
+            assert!(crate::p_h3_image::build_ph3_image_packed_layout(&[1], &[(u32::MAX - 1, u32::MAX - 1)], 4, 4).is_err());
+        }
+        // Non-float refined_text & unexpected outpaint artifacts on non-outpaint/upscale resume fail closed.
+        {
+            let mut ck = make_valid_h3();
+            ck.refined_text = HostTensor::from_raw(TensorDesc::contiguous(vec![2, 8], DType::U8), vec![0u8; 16]).unwrap();
+            assert!(validate_h3_image_resume_checkpoint(&ck, &base_expect(false, true)).is_err());
+        }
+        assert!(validate_h3_image_resume_checkpoint(&make_valid_h3(), &base_expect(false, false)).is_err());
     }
 
     #[test]

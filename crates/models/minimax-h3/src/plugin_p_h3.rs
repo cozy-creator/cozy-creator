@@ -47,15 +47,16 @@ use crate::p_h3_image::{
     ph3_image_timesteps, ph3_upscale_first_step, size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
-    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageHintSpec, H3ImageSampleInput,
-    H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams, PreparedImageReference,
-    ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
-    build_edit_preserve_source, build_h3_image_hints, build_h3_image_mount_plan,
-    decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op, open_staged_references,
-    pack_h3_image_step_checkpoint, parse_megapixels_and_aspect, parse_prompt_references,
-    push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
-    stage_prepared_image_refs, unpack_h3_image_step_checkpoint, unpatchify_h3_target_rows,
-    validate_even_latent_grid,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageHintSpec, H3ImageResumeExpect,
+    H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams,
+    PreparedImageReference, ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
+    apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_hints,
+    build_h3_image_mount_plan, decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op,
+    open_staged_references, pack_h3_image_step_checkpoint, parse_megapixels_and_aspect,
+    parse_prompt_references, push_text_tag_segments, resolve_adaln_source,
+    resolve_image_attn_and_seed, sample_h3_image_dit, stage_prepared_image_refs,
+    unpack_h3_image_step_checkpoint, unpatchify_h3_target_rows, validate_even_latent_grid,
+    validate_h3_image_resume_checkpoint,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
@@ -383,93 +384,38 @@ async fn run_ph3_entrypoint<'r>(
         sample_input,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let ckpt = unpack_h3_image_step_checkpoint(&resume_bytes, H3ImageCheckpointKind::PH3Image)?;
-        if ckpt.meta.first_step != first_step
-            || ckpt.meta.total_steps != steps_per_img
-            || ckpt.meta.next_step > steps_per_img
-        {
-            return Err(invalid_op(
-                "p_h3_image::resume_checkpoint",
-                format!(
-                    "checkpoint step {}/{} (first_step={}) incompatible with active steps {steps_per_img} (first_step={first_step})",
-                    ckpt.meta.next_step, ckpt.meta.total_steps, ckpt.meta.first_step
-                ),
-            ));
-        }
-        if ckpt.meta.ref_grids.len() != layout.references.len() {
-            return Err(invalid_op(
-                "p_h3_image::resume_checkpoint",
-                format!(
-                    "checkpoint ref count {} != request ref count {}",
-                    ckpt.meta.ref_grids.len(),
-                    layout.references.len()
-                ),
-            ));
-        }
-        if ckpt.latent_blend.is_some() {
-            return Err(invalid_op(
-                "p_h3_image::resume_checkpoint",
-                "unexpected latent_blend in p-h3-image checkpoint",
-            ));
-        }
-        if !ckpt.meta.target_width.is_multiple_of(ratio)
-            || !ckpt.meta.target_height.is_multiple_of(ratio)
-        {
-            return Err(AuthorError::InvalidShape {
-                op: "p_h3_image::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint canvas {}x{} not divisible by VAE ratio {ratio}",
-                    ckpt.meta.target_width, ckpt.meta.target_height
-                ),
-            });
-        }
-        let (lat_h, lat_w) = validate_even_latent_grid(
-            ckpt.meta.target_width,
-            ckpt.meta.target_height,
-            ratio,
-            "p_h3_image::resume_checkpoint",
+        let canonical_ph3 = PH3ImageConfig::canonical();
+        let can_inherit_canvas = vae_grid == PH3_IMAGE_GRID
+            && !layout.references.is_empty()
+            && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
+            && (norm.upscale || norm.has_edit_target || norm.edit_frame.is_some());
+        let (lat_h, lat_w) = validate_h3_image_resume_checkpoint(
+            &ckpt,
+            &H3ImageResumeExpect {
+                op: "p_h3_image::resume_checkpoint",
+                expected_first_step: first_step,
+                expected_total_steps: steps_per_img,
+                expected_ref_count: layout.references.len(),
+                max_pictures: PH3_IMAGE_MAX_PICTURES,
+                ratio,
+                vae_grid,
+                norm_width: norm.width,
+                norm_height: norm.height,
+                can_inherit_canvas,
+                min_side: canonical_ph3.min_side,
+                max_side: canonical_ph3.max_side,
+                max_megapixels: canonical_ph3.max_megapixels,
+                hidden_size: dit_cfg.hidden_size as usize,
+                patch_dim: dit_cfg.video_patch_dim() as usize,
+                max_token_tag: H3_AUDIO_TAG,
+                mode: H3ImageSampleMode::CoupledAudio {
+                    audio_rows: PH3_IMAGE_DUMMY_AUDIO_ROWS,
+                    audio_dim: PH3_IMAGE_AUDIO_DIM,
+                },
+                allow_latent_blend: false,
+                allow_outpaint_artifacts: !norm.upscale && norm.edit_frame.is_some(),
+            },
         )?;
-        if (lat_h, lat_w) != (ckpt.meta.target_lat_h, ckpt.meta.target_lat_w) {
-            return Err(AuthorError::InvalidShape {
-                op: "p_h3_image::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint latent grid {}x{} != derived {}x{}",
-                    ckpt.meta.target_lat_h, ckpt.meta.target_lat_w, lat_h, lat_w
-                ),
-            });
-        }
-        if ckpt.meta.token_tags.len() != ckpt.meta.text_len {
-            return Err(AuthorError::InvalidShape {
-                op: "p_h3_image::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint token_tags len {} != text_len {}",
-                    ckpt.meta.token_tags.len(),
-                    ckpt.meta.text_len
-                ),
-            });
-        }
-        if ckpt.refined_text.shape() != [ckpt.meta.text_len, dit_cfg.hidden_size as usize] {
-            return Err(AuthorError::InvalidShape {
-                op: "p_h3_image::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint refined_text shape {:?} != [{}, {}]",
-                    ckpt.refined_text.shape(),
-                    ckpt.meta.text_len,
-                    dit_cfg.hidden_size
-                ),
-            });
-        }
-        if let Some(ref mask) = ckpt.outpaint_mask
-            && mask.len() != (ckpt.meta.target_width as usize).saturating_mul(ckpt.meta.target_height as usize)
-        {
-            return Err(AuthorError::InvalidShape {
-                op: "p_h3_image::resume_checkpoint".into(),
-                detail: format!(
-                    "checkpoint outpaint_mask len {} != canvas pixels {}",
-                    mask.len(),
-                    (ckpt.meta.target_width as usize).saturating_mul(ckpt.meta.target_height as usize)
-                ),
-            });
-        }
         let refined_text = req.import(ckpt.refined_text).await?;
         (
             ckpt.meta.target_width,
