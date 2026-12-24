@@ -974,7 +974,6 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
         draft: DraftPolicy::Force(2),
         ..GenerateOptions::default()
     };
-    // `Auto` leaves it off, cold or not: a saved prefix doesn't hold the QSA index caches.
     let opts_auto = GenerateOptions {
         draft: DraftPolicy::Auto,
         ..opts_off.clone()
@@ -987,9 +986,8 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
     })
     .expect("Qwen4 ShiftedOwnKv MTP speculative decode succeeds");
     assert_eq!(off_out.tokens, mtp_out.tokens);
-    assert_eq!((&auto_out.tokens, auto_out.usage.drafted), (&off_out.tokens, 0));
-    assert!(
-        mtp_out.usage.drafted > 0,
-        "expected MTP DraftPolicy::Force(2) to propose draft tokens"
-    );
+    assert_eq!(auto_out.tokens, off_out.tokens);
+    for out in [&mtp_out, &auto_out] {
+        assert!(out.usage.drafted > 0, "a model with a draft head drafts");
+    }
 }

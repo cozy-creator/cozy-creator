@@ -59,7 +59,7 @@ fn rename_updates_saved_and_pending_authoring_references() {
     lock.asset_mut("video", "video").discarded.push(folder::Version { number: 8, ..version.clone() });
     lock.pending.insert("pending".into(), folder::Pending {
         kind: "video".into(), job: "pending".into(), ask: "ask".into(), asset: "video".into(),
-        version, run: 0, approve: false, words: None, target: folder::Target::default(), waited: false, verify_plan: false, take: None,
+        version, run: 0, take: None, words: None, target: folder::Target::default(),
     });
     super::super::renamed(&mut lock, "image", "renamed_image");
     let held = lock.asset("video").unwrap();
@@ -403,12 +403,12 @@ async fn typed_nodes(root: std::path::PathBuf) {
         let mut graph = Graph::default();
         let background = folder::Ask { id: "background-image".into(), ..Default::default() };
         let jobs = graph.add(&background.id, &mut Now { reading: &mut reading, lock: &lock }, &walker::Asked {
-            takes: vec![Named { key: "image-next".into(), asset: original.name.clone(), approve: true }]
+            takes: vec![Named { key: "image-next".into(), asset: original.name.clone(), approve: true, reads: BTreeSet::new() }]
         });
         graph.go(jobs[0]);
         let video = folder::Ask { id: "named-video".into(), ..Default::default() };
         let jobs = graph.add(&video.id, &mut Now { reading: &mut reading, lock: &lock }, &walker::Asked {
-            takes: vec![Named { key: "video-next".into(), asset: reader.clone(), approve: true }]
+            takes: vec![Named { key: "video-next".into(), asset: reader.clone(), approve: true, reads: BTreeSet::new() }]
         });
         assert!(graph.jobs[jobs[0]].needs.is_empty(), "a selected image does not wait for a background generation");
         assert_eq!(graph.turn(jobs[0], &mut Now { reading: &mut reading, lock: &lock }), Turn::Go);
@@ -443,7 +443,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         let mut now = Now { reading: &mut reading, lock: &lock };
         let mut graph = Graph::default();
         let jobs = graph.add("reader-only", &mut now, &walker::Asked {
-            takes: vec![Named { key: "reader-only".into(), asset: waiting.clone(), approve: false }],
+            takes: vec![Named { key: "reader-only".into(), asset: waiting.clone(), approve: false, reads: BTreeSet::new() }],
         });
         assert_eq!(jobs.len(), 1);
         assert!(graph.jobs[jobs[0]].needs.is_empty());

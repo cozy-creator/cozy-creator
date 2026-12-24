@@ -116,15 +116,15 @@ impl Fixture {
 
 fn take(key: &str, name: &str) -> Take {
     let pickup = api::calcifer::project::Pickup { take: format!("<{name}.1>"), out_frame: 8 };
-    Take { key: key.to_owned(), asset: name.to_owned(), target: Target::default(), approve: true, pickup: Some(pickup), chat: None, seed: None, rewriter: None, no_enhance: false, verify_plan: false }
+    Take { key: key.to_owned(), asset: name.to_owned(), approve: true, pickup: Some(pickup), ..Take::default() }
 }
 
 /// Its run is going: what it makes lands as take `key` of `name`.
 fn send(project: &Project, key: &str, name: &str) {
     let version = Version { id: key.to_owned(), number: 1, inputs: "inputs".into(), fields: Some(serde_json::Map::from_iter([("prompt".to_owned(), json!(format!("<{name}>")))])), ..Default::default() };
     let pending = Pending {
-        kind: "image".into(), job: String::new(), ask: String::new(), asset: name.to_owned(), version, run: 42, approve: true,
-        words: Some("text".into()), target: Target::default(), waited: false, verify_plan: false, take: None,
+        kind: "image".into(), job: String::new(), ask: String::new(), asset: name.to_owned(), version, run: 42,
+        words: Some("text".into()), target: Target::default(), take: Some(Box::new(take(key, name))),
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.to_owned(), pending))).unwrap();
 }

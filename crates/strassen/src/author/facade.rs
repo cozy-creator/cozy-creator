@@ -33,11 +33,9 @@ use crate::author::child::{
 use crate::exec::GraphFingerprint;
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
-    CachedConvHistory, CachedDraft, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
-    FastGraphInput, GenerateOptions, Generating, LlmPrefixQuery, LlmPrefixRestored,
-    LlmPrefixStoreInput, LlmRuntimeStats, LlmStatEvent, Lm, RestoredConvHistory, RestoredGdnState,
-    RestoredDraft, RestoredKvLayer, Session, StoreKvLayerInput, TextDelta, Tokens, execute_encode_text, render_chat_template,
-    start_generate,
+    CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
+    LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
+    execute_encode_text, render_chat_template, start_generate,
 };
 use crate::author::media::{
     Artifact, ArtifactStore, Audio, AudioSpec, HostImage, ImageEncode, PixelSpec, RationalFps,
@@ -1306,46 +1304,19 @@ pub trait RequestHost {
     fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
         false
     }
+    /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
+    /// `first_to_host`, the rest stay on the device.
     #[allow(private_interfaces)]
-    fn run_graph_fast_host_outputs(
+    fn run_lm_graph(
         &mut self,
         _graph: &OpGraph,
         _inputs: &[FastGraphInput<'_>],
-    ) -> AuthorResult<Vec<Vec<u8>>> {
-        Err(AuthorError::Unsupported {
-            op: "RequestHost::run_graph_fast_host_outputs".into(),
-            detail: "fast host-output execution not supported on this RequestHost".into(),
-        })
-    }
-    /// Capture-safe single-token decode execution returning `graph.outputs[0]` (logits) on host
-    /// and any remaining `graph.outputs[1..]` (updated conv-history / GDN recurrent states) as
-    /// zero-copy device handles (`cr-445`).
-    #[allow(private_interfaces)]
-    fn run_graph_fast_mixed_outputs(
-        &mut self,
-        graph: &OpGraph,
-        inputs: &[FastGraphInput<'_>],
-    ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
-        self.run_graph_fast_mixed_outputs_with_capture(graph, inputs, true)
-    }
-    #[allow(private_interfaces)]
-    fn run_graph_fast_mixed_outputs_with_capture(
-        &mut self,
-        graph: &OpGraph,
-        inputs: &[FastGraphInput<'_>],
+        _first_to_host: bool,
         _allow_graph_capture: bool,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
-        if graph.outputs.len() == 1 {
-            let mut host_outs = self.run_graph_fast_host_outputs(graph, inputs)?;
-            let logits = host_outs.pop().ok_or_else(|| AuthorError::InvalidOp {
-                op: "RequestHost::run_graph_fast_mixed_outputs".into(),
-                detail: "fast decode graph produced 0 outputs".into(),
-            })?;
-            return Ok((logits, Vec::new()));
-        }
         Err(AuthorError::Unsupported {
-            op: "RequestHost::run_graph_fast_mixed_outputs".into(),
-            detail: "fast mixed-output execution not supported on this RequestHost".into(),
+            op: "RequestHost::run_lm_graph".into(),
+            detail: "language models are not supported on this RequestHost".into(),
         })
     }
     /// Explicit authority / project scope isolating cross-request reusable KV prefixes.
@@ -1414,15 +1385,13 @@ pub trait RequestHost {
         _graph: Arc<crate::author::llm::RecordedLmGraph>,
     ) {
     }
-    /// Zero-allocation warm CUDA Graph single-token decode fast path for both pure-KV and
-    /// unaliased hybrid recurrent models (`cr-445`).
+    /// Zero-allocation warm CUDA Graph single-token decode fast path (`cr-445`), for steps that write
+    /// every kept value in place.
     fn try_replay_warm_decode_graph(
         &mut self,
         _fingerprint: GraphFingerprint,
         _host_inputs: &[&[u8]],
         _direct_handles: &[u64],
-        _recurrent_in_handles: &[u64],
-        _recurrent_out_handles: &[u64],
     ) -> AuthorResult<Option<Vec<u8>>> {
         Ok(None)
     }
@@ -1619,12 +1588,15 @@ pub trait RequestHost {
     fn llm_prefix_lookup(
         &mut self,
         _query: &LlmPrefixQuery,
-    ) -> AuthorResult<Option<LlmPrefixRestored>> {
+    ) -> AuthorResult<Option<(usize, ModelState<HandleRecord>)>> {
         Ok(None)
     }
 
     #[allow(private_interfaces)]
-    fn llm_prefix_store(&mut self, _inputs: Vec<LlmPrefixStoreInput>) -> AuthorResult<()> {
+    fn llm_prefix_store(
+        &mut self,
+        _prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,
+    ) -> AuthorResult<()> {
         Ok(())
     }
 
@@ -2863,12 +2835,7 @@ impl<'r> Request<'r> {
 
     /// Open a request-scoped LLM KV [`Session<'r>`] bound to `role` (`f0fb08ccc` §4).
     pub fn session(&mut self, role: &str) -> Session<'r> {
-        Session::new(
-            role,
-            self.request_id,
-            self.request_nonce,
-            Arc::clone(&self.state_drop_queue),
-        )
+        Session::new(role, self.request_id, self.request_nonce)
     }
 
     /// Execute lockstep or speculative native LLM generation over `s` using `model` and `opts`,
@@ -7036,74 +7003,6 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     #[allow(private_interfaces)]
-    fn run_graph_fast_host_outputs(
-        &mut self,
-        graph: &OpGraph,
-        inputs: &[FastGraphInput<'_>],
-    ) -> AuthorResult<Vec<Vec<u8>>> {
-        self.ensure_device_ready()?;
-        self.reclaim_dropped_handles();
-        if inputs.len() != graph.inputs.len() {
-            return Err(AuthorError::InvalidOp {
-                op: "SessionRequestHost::run_graph_fast_host_outputs".into(),
-                detail: format!(
-                    "expected {} inputs, got {}",
-                    graph.inputs.len(),
-                    inputs.len()
-                ),
-            });
-        }
-        let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
-        for (&val_id, inp) in graph.inputs.iter().zip(inputs) {
-            let exec_in = match inp {
-                FastGraphInput::Host(bytes) => ExecInput::Host(bytes),
-                FastGraphInput::Device(hid) => {
-                    ExecInput::Device(self.lookup_device("run_graph_fast_host_outputs", *hid)?.clone())
-                }
-                FastGraphInput::DeviceDirect(hid) => ExecInput::DeviceDirect(
-                    self.lookup_device("run_graph_fast_host_outputs", *hid)?.clone(),
-                ),
-            };
-            input_map.insert(val_id, exec_in);
-        }
-        let mut output_bindings = BTreeMap::new();
-        for out_val in graph.unique_outputs() {
-            output_bindings.insert(out_val, ExecOutputBinding::Host);
-        }
-        let (bound_out, _) = self.session.execute_bound_with_parent(
-            graph,
-            &input_map,
-            &output_bindings,
-            true,
-            self.encoder_parent.as_deref_mut(),
-        )?;
-        let st = self.session.stats();
-        let h2d = st.host_to_device_input_bytes_last_run;
-        let d2h = st.device_to_host_output_bytes_last_run;
-        self.run_io_history.push((h2d, d2h));
-        self.transfer_totals.graph_h2d_bytes =
-            self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
-        self.transfer_totals.graph_d2h_bytes =
-            self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
-        self.transfer_totals.host_sync_count =
-            self.transfer_totals.host_sync_count.saturating_add(1);
-
-        let mut results = Vec::with_capacity(bound_out.ordered_outputs.len());
-        for item in bound_out.ordered_outputs {
-            match item {
-                BoundOutputValue::Host(bytes) => results.push(bytes),
-                BoundOutputValue::Device(_) => {
-                    return Err(AuthorError::InvalidOp {
-                        op: "SessionRequestHost::run_graph_fast_host_outputs".into(),
-                        detail: "unexpected device output for Host output binding".into(),
-                    });
-                }
-            }
-        }
-        Ok(results)
-    }
-
-    #[allow(private_interfaces)]
     fn lookup_recorded_lm_graph(
         &self,
         key: &crate::author::llm::LmBucketKey,
@@ -7121,69 +7020,43 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     #[allow(private_interfaces)]
-    fn run_graph_fast_mixed_outputs_with_capture(
+    fn run_lm_graph(
         &mut self,
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
+        first_to_host: bool,
         allow_graph_capture: bool,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
         if inputs.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
-                op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
-                detail: format!(
-                    "expected {} inputs, got {}",
-                    graph.inputs.len(),
-                    inputs.len()
-                ),
+                op: "SessionRequestHost::run_lm_graph".into(),
+                detail: format!("expected {} inputs, got {}", graph.inputs.len(), inputs.len()),
             });
         }
         let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
         for (&val_id, inp) in graph.inputs.iter().zip(inputs) {
             let exec_in = match inp {
                 FastGraphInput::Host(bytes) => ExecInput::Host(bytes),
-                FastGraphInput::Device(hid) => ExecInput::Device(
-                    self.lookup_device("run_graph_fast_mixed_outputs", *hid)?
-                        .clone(),
-                ),
-                FastGraphInput::DeviceDirect(hid) => ExecInput::DeviceDirect(
-                    self.lookup_device("run_graph_fast_mixed_outputs", *hid)?
-                        .clone(),
-                ),
+                FastGraphInput::Device(hid) => {
+                    ExecInput::Device(self.lookup_device("run_lm_graph", *hid)?.clone())
+                }
+                FastGraphInput::DeviceDirect(hid) => {
+                    ExecInput::DeviceDirect(self.lookup_device("run_lm_graph", *hid)?.clone())
+                }
             };
             input_map.insert(val_id, exec_in);
         }
-        if graph.outputs.is_empty() {
-            let output_bindings = BTreeMap::new();
-            let _ = self.session.execute_bound_with_parent(
-                graph,
-                &input_map,
-                &output_bindings,
-                allow_graph_capture,
-                self.encoder_parent.as_deref_mut(),
-            )?;
-            let st = self.session.stats();
-            let h2d = st.host_to_device_input_bytes_last_run;
-            let d2h = st.device_to_host_output_bytes_last_run;
-            self.run_io_history.push((h2d, d2h));
-            self.transfer_totals.graph_h2d_bytes =
-                self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
-            self.transfer_totals.graph_d2h_bytes =
-                self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
-            self.last_graph_output_backings.clear();
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let logits_val = graph.outputs[0];
-        let mut output_bindings = BTreeMap::new();
-        for out_val in graph.unique_outputs() {
-            let binding = if out_val == logits_val {
-                ExecOutputBinding::Host
-            } else {
-                ExecOutputBinding::Device
-            };
-            output_bindings.insert(out_val, binding);
-        }
+        let to_host = graph.outputs.first().filter(|_| first_to_host);
+        let output_bindings = graph
+            .unique_outputs()
+            .into_iter()
+            .map(|out| match to_host == Some(&out) {
+                true => (out, ExecOutputBinding::Host),
+                false => (out, ExecOutputBinding::Device),
+            })
+            .collect();
         let (bound_out, _) = self.session.execute_bound_with_parent(
             graph,
             &input_map,
@@ -7199,37 +7072,25 @@ impl RequestHost for SessionRequestHost<'_> {
             self.transfer_totals.graph_h2d_bytes.saturating_add(h2d);
         self.transfer_totals.graph_d2h_bytes =
             self.transfer_totals.graph_d2h_bytes.saturating_add(d2h);
-        self.transfer_totals.host_sync_count =
-            self.transfer_totals.host_sync_count.saturating_add(1);
+        if first_to_host {
+            self.transfer_totals.host_sync_count =
+                self.transfer_totals.host_sync_count.saturating_add(1);
+        }
 
-        let mut iter = bound_out.ordered_outputs.into_iter();
-        let logits_bytes = match iter.next() {
-            Some(BoundOutputValue::Host(bytes)) => bytes,
-            _ => {
-                return Err(AuthorError::InvalidOp {
-                    op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
-                    detail: "expected Host logits at output 0".into(),
-                });
-            }
-        };
         self.last_graph_output_backings.clear();
-        let mut dev_outputs = Vec::with_capacity(graph.outputs.len().saturating_sub(1));
-        for item in iter {
+        let mut on_host = Vec::new();
+        let mut on_device = Vec::with_capacity(graph.outputs.len());
+        for item in bound_out.ordered_outputs {
             match item {
+                BoundOutputValue::Host(bytes) => on_host = bytes,
                 BoundOutputValue::Device(dev_id) => {
                     self.last_graph_output_backings
                         .push((dev_id.id(), dev_id.clone()));
-                    dev_outputs.push(self.register_device_handle(dev_id));
-                }
-                BoundOutputValue::Host(_) => {
-                    return Err(AuthorError::InvalidOp {
-                        op: "SessionRequestHost::run_graph_fast_mixed_outputs".into(),
-                        detail: "unexpected Host output for recurrent Device state".into(),
-                    });
+                    on_device.push(self.register_device_handle(dev_id));
                 }
             }
         }
-        Ok((logits_bytes, dev_outputs))
+        Ok((on_host, on_device))
     }
 
     fn try_replay_warm_decode_graph(
@@ -7237,8 +7098,6 @@ impl RequestHost for SessionRequestHost<'_> {
         fingerprint: GraphFingerprint,
         host_inputs: &[&[u8]],
         direct_handles: &[u64],
-        recurrent_in_handles: &[u64],
-        recurrent_out_handles: &[u64],
     ) -> AuthorResult<Option<Vec<u8>>> {
         self.ensure_device_ready()?;
         let mut dev_refs = Vec::with_capacity(direct_handles.len());
@@ -7248,26 +7107,10 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             dev_refs.push(dev);
         }
-        let mut rec_in_refs = Vec::with_capacity(recurrent_in_handles.len());
-        for &hid in recurrent_in_handles {
-            let Some(dev) = self.handles.get(&hid) else {
-                return Ok(None);
-            };
-            rec_in_refs.push(dev);
-        }
-        let mut rec_out_refs = Vec::with_capacity(recurrent_out_handles.len());
-        for &hid in recurrent_out_handles {
-            let Some(dev) = self.handles.get(&hid) else {
-                return Ok(None);
-            };
-            rec_out_refs.push(dev);
-        }
         let out = self.session.try_replay_warm_decode_graph(
             fingerprint,
             host_inputs,
             &dev_refs,
-            &rec_in_refs,
-            &rec_out_refs,
         )?;
         if out.is_some() {
             let st = self.session.stats();
@@ -7788,156 +7631,53 @@ impl RequestHost for SessionRequestHost<'_> {
     fn llm_prefix_lookup(
         &mut self,
         query: &LlmPrefixQuery,
-    ) -> AuthorResult<Option<LlmPrefixRestored>> {
+    ) -> AuthorResult<Option<(usize, ModelState<HandleRecord>)>> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let Some(hit) = self.session.lookup_llm_prefix(query) else {
+        let Some((matched, saved)) = self.session.lookup_llm_prefix(query) else {
             return Ok(None);
         };
         let mut held = Vec::new();
-        let restored = (|| -> AuthorResult<LlmPrefixRestored> {
-            let mut hold = |dev: DeviceTensorId| -> AuthorResult<HandleRecord> {
-                self.session.retain_tensor(&dev)?;
-                let rec = self.register_device_handle(dev);
-                held.push(rec.0);
-                Ok(rec)
-            };
-            let mut layers = |saved: Vec<CachedKvLayer>| -> AuthorResult<Vec<RestoredKvLayer>> {
-                saved
-                    .into_iter()
-                    .map(|cl| {
-                        Ok(RestoredKvLayer {
-                            layer: cl.layer,
-                            k_rec: hold(cl.k_dev)?,
-                            v_rec: hold(cl.v_dev)?,
-                            cap: cl.cap,
-                            kv_heads: cl.kv_heads,
-                            head_dim: cl.head_dim,
-                            dtype: cl.dtype,
-                            cache: cl.cache,
-                        })
-                    })
-                    .collect()
-            };
-            let target = layers(hit.layers)?;
-            let drafted = hit
-                .draft
-                .map(|d| Ok::<_, AuthorError>((layers(d.layers)?, d.carry)))
-                .transpose()?;
-            Ok(LlmPrefixRestored {
-                matched_len: hit.matched_len,
-                layers: target,
-                draft: drafted
-                    .map(|(layers, carry)| Ok::<_, AuthorError>(RestoredDraft { layers, carry: hold(carry)? }))
-                    .transpose()?,
-                conv_histories: hit
-                    .conv_histories
-                    .into_iter()
-                    .map(|ch| Ok(RestoredConvHistory { layer: ch.layer, name: ch.name, rec: hold(ch.dev)? }))
-                    .collect::<AuthorResult<_>>()?,
-                gdn_states: hit
-                    .gdn_states
-                    .into_iter()
-                    .map(|gs| Ok(RestoredGdnState { layer: gs.layer, rec: hold(gs.dev)? }))
-                    .collect::<AuthorResult<_>>()?,
-            })
-        })();
-        if restored.is_err() {
+        let state = saved.map(|dev| -> AuthorResult<HandleRecord> {
+            self.session.retain_tensor(dev)?;
+            let rec = self.register_device_handle(dev.clone());
+            held.push(rec.0);
+            Ok(rec)
+        });
+        if state.is_err() {
             for id in held {
                 self.release_handle(id);
             }
         }
-        restored.map(Some)
+        Ok(Some((matched, state?)))
     }
 
     #[allow(private_interfaces)]
-    fn llm_prefix_store(&mut self, inputs: Vec<LlmPrefixStoreInput>) -> AuthorResult<()> {
+    fn llm_prefix_store(
+        &mut self,
+        mut prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,
+    ) -> AuthorResult<()> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        // Retain every layer of every legal prefix cut before exposing the first one. A
-        // missing handle or failed retain leaves both the old cache and its LRU intact.
+        // Retain every value of every prefix before exposing the first one. A missing handle or
+        // failed retain leaves both the old cache and its LRU intact.
         let mut retained = Vec::new();
-        let mut entries = Vec::with_capacity(inputs.len());
-        let staged = (|| -> AuthorResult<()> {
-            let mut hold = |op, handle| -> AuthorResult<DeviceTensorId> {
-                let dev = self.lookup_device(op, handle)?.clone();
+        let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
+            entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
+                let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
                 self.session.retain_tensor(&dev)?;
                 retained.push(dev.clone());
                 Ok(dev)
-            };
-            for input in inputs {
-                let mut cached_conv = Vec::with_capacity(input.conv_histories.len());
-                let mut cached_gdn = Vec::with_capacity(input.gdn_states.len());
-                let mut layers = |saved: Vec<StoreKvLayerInput>| -> AuthorResult<Vec<CachedKvLayer>> {
-                    saved
-                        .into_iter()
-                        .map(|l| {
-                            Ok(CachedKvLayer {
-                                layer: l.layer,
-                                k_dev: hold("llm_prefix_store(k)", l.k_handle)?,
-                                v_dev: hold("llm_prefix_store(v)", l.v_handle)?,
-                                cap: l.cap,
-                                kv_heads: l.kv_heads,
-                                head_dim: l.head_dim,
-                                dtype: l.dtype,
-                                cache: l.cache,
-                            })
-                        })
-                        .collect()
-                };
-                let cached_layers = layers(input.layers)?;
-                let draft = match input.draft {
-                    Some(d) => Some(CachedDraft {
-                        layers: layers(d.layers)?,
-                        carry: hold("llm_prefix_store(draft carry)", d.carry)?,
-                    }),
-                    None => None,
-                };
-                for ch in input.conv_histories {
-                    cached_conv.push(CachedConvHistory {
-                        layer: ch.layer,
-                        name: ch.name,
-                        dev: hold("llm_prefix_store(conv)", ch.handle)?,
-                    });
-                }
-                for gs in input.gdn_states {
-                    cached_gdn.push(CachedGdnState {
-                        layer: gs.layer,
-                        dev: hold("llm_prefix_store(gdn)", gs.handle)?,
-                    });
-                }
-                entries.push(CachedPrefixEntry {
-                    authority_scope: input.authority_scope,
-                    role: input.role,
-                    model_ptr: input.model_ptr,
-                    config_digest: input.config_digest,
-                    weights_revision: input.weights_revision,
-                    adapter_digest: input.adapter_digest,
-                    template_id: input.template_id,
-                    consumed: input.consumed,
-                    next_turn_at: input.next_turn_at,
-                    is_system: input.is_system,
-                    tokens: input.tokens,
-                    positions: input.positions,
-                    mrope_positions: input.mrope_positions,
-                    kinds: input.kinds,
-                    media_spans: input.media_spans,
-                    layers: cached_layers,
-                    conv_histories: cached_conv,
-                    gdn_states: cached_gdn,
-                    draft,
-                    last_used_seq: 0,
-                });
-            }
+            })?;
             Ok(())
-        })();
-        if let Err(err) = staged {
+        });
+        if staged.is_err() {
             for dev in retained {
                 let _ = self.session.release_tensor(&dev);
             }
-            return Err(err);
+            return staged;
         }
-        for entry in entries {
+        for (entry, _) in prefixes {
             self.session.store_llm_prefix(entry);
         }
         Ok(())

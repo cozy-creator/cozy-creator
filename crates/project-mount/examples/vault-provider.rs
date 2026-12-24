@@ -279,6 +279,7 @@ fn run() -> Result<(), Failure> {
     eprintln!("provider fixture: remount parity");
     let mut remount =
         provider.mount(&backing, &view, secret.as_bytes(), MountOptions::default())?;
+    let mut held = fs::File::open(&renamed)?;
     assert_eq!(fs::read(&renamed)?, content);
     {
         let conn = rusqlite::Connection::open_with_flags(
@@ -292,7 +293,13 @@ fn run() -> Result<(), Failure> {
             "the SQLite commit must survive a full encrypted unmount/remount"
         );
     }
-    remount.try_unmount()?;
+    remount.finish()?;
+    assert!(!remount.is_mounted()?);
+    assert!(
+        held.read_exact(&mut [0]).is_err(),
+        "a finished mount must refuse fresh reads through a handle still open"
+    );
+    drop(held);
     #[cfg(target_os = "macos")]
     if provider.storage_format() == "apple-apfs-encrypted-sparsebundle-v1" {
         eprintln!("provider fixture: native supervisor crash reconciliation");

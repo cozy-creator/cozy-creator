@@ -1039,10 +1039,13 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
             unknown.push(format!("{}: GGUF of {arch}, whose names no table maps", p.path));
         }
         formats.extend(plan.arch.as_ref().map(|a| format!("gguf.{a}")));
+        let into = match component.as_str() {
+            ROOT_COMPONENT => folder(&p.path),
+            own => own,
+        };
         let record = serde_json::to_vec(&plan.meta).expect("the record serializes");
-        files.insert(format!("{}.json", p.path), record);
+        files.insert(join(into, &format!("{file}.json")), record);
         if let Some(reference) = &plan.reference {
-            let into = folder(&p.path);
             let (pin, added) = gguf_documents(reference, into, req, &area, &mut files, &mut versions)?;
             filled.extend((!added.is_empty()).then_some((pin, added)));
         }
@@ -1535,6 +1538,39 @@ mod tests {
         let checkpoint = store.checkpoint(&id).unwrap();
         assert_eq!(checkpoint.read("model", "weight").unwrap(), weights);
         assert_eq!(checkpoint.asset("model", "tokenizer.json").unwrap(), tokenizer);
+    }
+
+    #[test]
+    fn each_gguf_keeps_its_metadata_on_its_own_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = crate::store::StoreWriter::open_exclusive(dir.path().join("store")).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
+        let f32 = crate::format::decode::ggml::Type::by_id(0).unwrap();
+        let files = ["model", "vision"].map(|name| {
+            let kv = [("general.type".into(), "string".into(), serde_json::json!(name))];
+            let mut bytes = super::gguf::header(3, &kv, &[(format!("{name}.weight"), vec![8], f32)]).unwrap();
+            bytes.extend([name.len() as u8; 32]);
+            let path = dir.path().join(format!("{name}.gguf"));
+            std::fs::write(&path, &bytes).unwrap();
+            (name, path, bytes)
+        });
+        let sources = files.each_ref().map(|(_, path, _)| path.display().to_string());
+        let request = Request { sources: &sources, converter: None, source_variant: None, trained_on: None,
+            access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
+        let (id, _) = super::into_store(&store, &request, None).unwrap();
+        let checkpoint = store.checkpoint(&id).unwrap();
+        for (name, _, _) in &files {
+            let own: Vec<_> = (checkpoint.header().assets()).filter(|(c, _, _)| c == name).map(|(_, file, _)| file).collect();
+            assert_eq!(own, [format!("{name}.gguf.json").as_str()]);
+            let record: super::gguf::Meta =
+                serde_json::from_slice(&checkpoint.asset(name, own[0]).unwrap()).unwrap();
+            assert_eq!(record.kv[0].2, *name);
+        }
+        let out = dir.path().join("out");
+        assert_eq!(crate::export::gguf(&checkpoint, &out).unwrap(), ["model.gguf", "vision/vision.gguf"]);
+        assert_eq!(std::fs::read(out.join("model.gguf")).unwrap(), files[0].2);
+        assert_eq!(std::fs::read(out.join("vision/vision.gguf")).unwrap(), files[1].2);
     }
 
     #[test]
