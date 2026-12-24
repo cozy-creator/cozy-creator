@@ -1,0 +1,45 @@
+"""Throwaway (cl-1543): a chat with a small model (fit_patch.py) in a home of its own."""
+from lib import *
+from playwright.sync_api import sync_playwright
+CHROME = dict(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"])
+TOOL = "journeys/small/chat"
+h = Home("home", os.environ["COZY_MINE"]); say(h.cozy("--version").out.strip()); h.start(); package(h)
+d = T / "small"; d.mkdir(exist_ok=True); shutil.copy(T / "pkg/module.wasm", d / "module.wasm")
+(d/"cozy.toml").write_text('''[package]
+name = "journeys/small"
+version = "0.1.0"
+summary = "A small model"
+
+[[functions]]
+name = "chat"
+accelerator = false
+tool = { label = "Small model" }
+[functions.request]
+fields = [
+  { name = "prompt", type = { prompt = ["image"] }, required = true },
+  { name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }] } }, default = [], wire = "optional" },
+  { name = "system", type = "str", default = "", wire = "optional" },
+]
+[functions.result]
+fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }, { name = "context", type = { name = "Context", fields = [{ name = "tokens", type = "int" }, { name = "limit", type = "int" }] } }]
+''')
+o = h.cozy("package", "build", d, "--json"); check("the small model's package builds", o.code == 0, o)
+shutil.copy(d/"manifest.json", d/"interface.json"); say((d/"interface.json").read_text()[:3000])
+
+def installed(p):
+    ask = {"package": "journeys/small", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
+    with sync_playwright() as pw:
+        b = pw.chromium.launch(channel="chrome"); page = b.new_page(); page.goto(p.cozy("open", "--json").json()["url"])
+        o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); b.close()
+    check("it installs", o[0] < 300, o)
+
+def chatted(p):
+    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: text\n  {TOOL}:\n    prompt: ""\n', text=True, capture_output=True); check(f"{p.dir.name}: its chat box", o.returncode == 0, o)
+
+LOG = ("Fair wind from the north west since noon, all plain sail set and the sea moderate. At two bells we raised a brig to leeward, standing south, who showed no colours. "
+       "The carpenter reports nine inches in the well and has sounded it twice. Served out water, three pints to a man. Bread good, cheese poor. Latitude by observation forty-one degrees and ten minutes. ")
+def page_of_log(n): return f"Here is page {n} of the log. What happens on it? " + (LOG * 5).strip()
+FACTS = ("our boat is called Marigold", "she is moored at berth 14")
+FIRST = f"Hello! I'm planning a week at sea with my daughter. Remember: {FACTS[0]}. Remember: {FACTS[1]}. What should we check before we leave?"
+ASK = "What did I ask you to remember?"
+SHOTS = T / "damaged"; SHOTS.mkdir(exist_ok=True)

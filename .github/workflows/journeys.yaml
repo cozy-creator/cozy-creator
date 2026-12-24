@@ -1,5 +1,5 @@
 name: journeys
-# Throwaway (cl-1481): encrypted projects, probed on a free runner. Never merged.
+# Throwaway (cl-1543, after cl-1481's): long chats, probed on a free runner. Never merged.
 on:
   workflow_dispatch:
     inputs:
@@ -95,13 +95,11 @@ jobs:
           WORDS: ${{ inputs.words }}
         run: |
           set -euo pipefail
-          # A .wasm run's reply says "completed", which the engine doesn't take: the one word both sides need to finish one.
-          sed -i '5080,5110s/terminal: "completed".into()/terminal: "succeeded".into()/' crates/cozy-runtime/src/server.rs; [ "$(grep -c 'terminal: "completed".into()' crates/cozy-runtime/src/server.rs)" = 0 ]
           if [ "$MARKS" = true ]; then
             git fetch -q --depth 1 origin claude/cl-1481-probe && git show FETCH_HEAD:scripts/probe/marks_patch.py > "$RUNNER_TEMP/marks_patch.py" && python3 "$RUNNER_TEMP/marks_patch.py"
           fi
           if [ "$WORDS" = true ]; then
-            git fetch -q --depth 1 origin claude/cl-1481-probe && git show FETCH_HEAD:scripts/probe/words_patch.py > "$RUNNER_TEMP/words_patch.py" && python3 "$RUNNER_TEMP/words_patch.py"
+            git fetch -q --depth 1 origin claude/cl-1543-probe && git show FETCH_HEAD:scripts/probe/fit_patch.py > "$RUNNER_TEMP/fit_patch.py" && python3 "$RUNNER_TEMP/fit_patch.py"
           fi
           bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
           set -a; . "$GITHUB_ENV"; set +a
@@ -137,7 +135,7 @@ jobs:
           gh run download "${BUILD_RUN:-$GITHUB_RUN_ID}" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/bin"
           for more in $DAMAGED_RUNS; do gh run download "$more" -R "$GITHUB_REPOSITORY" -p "damaged-*" -p cozy-mine -D "$RUNNER_TEMP/bin/more-$more"; done
           chmod +x "$RUNNER_TEMP"/bin/*/cozy; ls -la "$RUNNER_TEMP"/bin/*
-          python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install wasmtime playwright
+          python3 -m venv "$RUNNER_TEMP/venv"; "$RUNNER_TEMP/venv/bin/pip" -q install wasmtime playwright openai
         shell: bash
       - name: Probe
         run: |
