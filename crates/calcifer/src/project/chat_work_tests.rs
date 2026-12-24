@@ -645,8 +645,12 @@ fn a_client_calls_them_too() {
         let (status, refused) = chat.calls("write_box", write("Mine"), Some(&rev)).await;
         assert!((400..500).contains(&status) && refused["error"]["message"].as_str().unwrap().contains("Someone changed"), "{refused}");
         assert_eq!(chat.calls("delete_box", json!({"name": "shot_2"}), Some(&rev)).await.0 / 100, 4);
-        let (_, beside) = chat.calls("write_box", json!({"name": "shot_2", "fields": {"prompt": "The fox wakes"}}), Some(&rev)).await;
+        let (_, beside) = chat.calls("write_box", json!({"name": "shot_2", "fields": {"prompt": "<the fox> wakes beside <shot_1>"}}), Some(&rev)).await;
         assert_eq!(beside["said"], "Changed shot_2: prompt", "{beside}");
+        // What names no box is written all the same, and said.
+        assert_eq!(chat.field("shot_2", "prompt"), "<the fox> wakes beside <shot_1>");
+        let told = beside["output"].as_str().unwrap();
+        assert!(told.contains("<the fox> names no box.") && !told.contains("<shot_1> names") && told.contains("The closest boxes: <"), "{told}");
         let (status, mine) = chat.calls("write_box", write("Mine"), Some(&beside["rev"])).await;
         assert_eq!((status, chat.field("shot_2", "description")), (200, json!("Mine")), "{mine}");
         assert_eq!(chat.history().await.entries[0].by, By { via: "page".into(), client: Some("tab".into()) });
