@@ -663,7 +663,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
         }
         vault::recover_conversion(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
-            Some(root) => vault::real(root),
+            Some(root) => { let root = vault::real(root); vault::end_moved(api, &root).err().unwrap_or(root) }
             None => holding(path)?,
         };
         refuse_own_folder(&root)?;
@@ -767,6 +767,8 @@ const LOCKED: &str = "locked-";
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     let mut indexed: Vec<_> = indexed(api)?.into_iter().map(as_named).collect();
+    // Copies of an encrypted project share its id and code: they name the one that's unlocked.
+    indexed.sort_by_key(|entry| !vault::unlocked(&entry.path));
     if let Some(at) = indexed.iter().position(|entry| entry.id == text) {
         return Ok(indexed.swap_remove(at));
     }

@@ -54,7 +54,7 @@ last ends. Only an explicit lock ends them. Polling and hover previews never ren
 
 Lock blocks new WebUI/CLI reads and viewing streams, then drains work and normally unmounts.
 Active work or native handles can leave it **locking/busy**. Finish/cancel work or close native
-apps and retry. A readable owned mount is never acknowledged as locked. Normal Calcifer
+apps and retry. A project whose folder moves while it's unlocked locks: unlock it where it is now. A readable owned mount is never acknowledged as locked. Normal Calcifer
 shutdown also closes views and refuses while they are busy.
 
 Earlier independent plaintext copies, backups, source inputs, ordinary shared-cache copies and external apps' caches are not erased. Deleting the verified conversion source does not securely erase disk sectors, filesystem snapshots or external backups.

@@ -839,6 +839,66 @@ async fn a_project_whose_folder_moved_behind_a_link_is_the_one_it_was() {
     assert_eq!(store.known_project(&project.id).unwrap().unwrap().path, root, "kept so");
 }
 
+/// An index that can't be written still says what it knows.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_that_can_t_be_written_is_still_read() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    let link = project.root.with_file_name("link");
+    std::os::unix::fs::symlink(&project.root, &link).unwrap();
+    let store = project.api.calcifer.store();
+    store.project_opened(&project.id, "film", &link, None, None).unwrap();
+    let index = rusqlite::Connection::open(project.api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+    index.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON projects BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END").unwrap();
+    assert_eq!(store.known_project(&project.id).unwrap().unwrap().path, link);
+    assert_eq!(store.known_projects().unwrap().len(), 1);
+    index.execute_batch("DROP TRIGGER full").unwrap();
+    assert_eq!(store.known_project(&project.id).unwrap().unwrap().path, project.root);
+}
+
+/// The folder whose disk doesn't answer, and how many requests wait on it.
+static STALLED: Mutex<Option<PathBuf>> = Mutex::new(None);
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn resolving(root: &FsPath) {
+    let stalled = || STALLED.lock().unwrap().as_deref() == Some(root);
+    if !stalled() { return; }
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    while stalled() { std::thread::sleep(Duration::from_millis(5)); }
+    WAITING.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// A request waiting on one project's disk holds up no other project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_whose_disk_stalls_holds_up_no_other() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let (stalled, other) = (Replacing::new(false), Replacing::new(false));
+    let api = stalled.api.clone();
+    let asks: [(&str, Box<dyn Fn(&FsPath) + Send + Sync>); 6] = [
+        ("a read", Box::new(|root| drop(try_read_gate(root)))),
+        ("a change", Box::new(|root| drop(try_transition(root)))),
+        ("a conversion", Box::new(|root| drop(Converting::begin(root)))),
+        ("an upload", Box::new(|root| { lock_waiting(root); })),
+        ("whether it's converting", Box::new(|root| { converting(root); })),
+        ("what holds it", Box::new(move |root| { still_holding(&api, root, &locked(root)); })),
+    ];
+    for (what, ask) in asks {
+        *STALLED.lock().unwrap() = Some(stalled.root.clone());
+        let answered = std::thread::scope(|threads| {
+            threads.spawn(|| ask(&stalled.root));
+            while WAITING.load(Ordering::SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+            let (say, said) = std::sync::mpsc::channel();
+            let root = other.root.clone();
+            threads.spawn(move || { let _ = say.send((try_read_gate(&root).is_some(), Converting::begin(&root).is_some())); });
+            let answered = said.recv_timeout(Duration::from_secs(5));
+            *STALLED.lock().unwrap() = None;
+            answered
+        });
+        assert_eq!(answered, Ok((true, true)), "{what}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_renamed_before_its_cleanup_opens_and_finishes_it() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;

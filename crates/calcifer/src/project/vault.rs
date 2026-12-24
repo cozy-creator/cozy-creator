@@ -718,7 +718,7 @@ pub(crate) fn note_remote_scope_used(scope: &ProjectWorkerScope, pin: [u8; 32], 
 /// Computes `(machine_name, scope_id_W)` pairs ONLY for live own remote machines (`Trust::Own`)
 /// that actually unlocked/used this project's scope, right before session keys are dropped on lock.
 /// Never sends scope IDs to unrelated peers or machines that never touched the project.
-fn worker_scope_targets_for_session(api: &Arc<Api>, session: &Session) -> Vec<(String, String)> {
+fn worker_scope_targets_for_session(api: &Api, session: &Session) -> Vec<(String, String)> {
     if session.unlocked_remote_scopes.is_empty() {
         return Vec::new();
     }
@@ -735,7 +735,7 @@ fn worker_scope_targets_for_session(api: &Arc<Api>, session: &Session) -> Vec<(S
 /// Bounded best-effort timeout when locking a project's remote worker vault scopes on local lock.
 const REMOTE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn lock_remote_project_scopes(api: &Arc<Api>, targets: Vec<(String, String)>) {
+fn lock_remote_project_scopes(api: &Api, targets: Vec<(String, String)>) {
     if targets.is_empty() {
         return;
     }
@@ -1015,7 +1015,7 @@ pub(super) fn view(root: &FsPath) -> Result<PathBuf, Error> {
     }
     let Some(session) = held(root) else { return Err(locked(root)); };
     let mut session = session.lock().expect("vault session");
-    if session.mount.reconcile().is_err() { mark_closing(&mut session); }
+    if session.mount.reconcile().is_err() || !in_place(root) { mark_closing(&mut session); }
     if session.closing || expired(&session) || !session.mount.is_mounted().map_err(provider)? { return Err(locked(root)); }
     platform::durable::canonical(session.mount.view()).map_err(provider)
 }
@@ -1072,9 +1072,16 @@ impl OperationLock {
 /// The one path Calcifer keys a project's guards, index row and receipt by, however a request spells it: its folder's real one. With
 /// its folder gone, its name in the real folder that held it.
 pub(crate) fn real(root: &FsPath) -> PathBuf {
+    resolving(root);
     let canonical = |path: &FsPath| platform::durable::canonical(path).ok();
     canonical(root).or_else(|| Some(canonical(root.parent()?)?.join(root.file_name()?))).unwrap_or_else(|| root.to_owned())
 }
+
+/// Where a test stalls the disk a path is read from.
+#[cfg(test)]
+use decrypt_tests::resolving;
+#[cfg(not(test))]
+fn resolving(_: &FsPath) {}
 
 fn operation(root: &FsPath) -> Arc<OperationLock> {
     let mut operations = OPERATIONS.lock().expect("vault operations");
@@ -1444,7 +1451,8 @@ pub(crate) fn try_admit_root(root: &FsPath) -> Result<Option<Read>, Error> {
 
 /// Whether a lock waits for this project, or holds it: what holds a read of it for long (an upload's body) lets go then, and asks again.
 pub(crate) fn lock_waiting(root: &FsPath) -> bool {
-    let lock = gates().entry(real(root)).or_default().lock.clone();
+    let root = real(root);
+    let lock = gates().entry(root).or_default().lock.clone();
     lock.try_read().is_err()
 }
 
@@ -1558,7 +1566,38 @@ fn locked(_root: &FsPath) -> Error {
         .next("cozy vault unlock")
 }
 
+/// Where the project a request names is. One whose folder moved while it was unlocked locks first.
 pub(super) fn location(api: &Api, named: &str) -> Result<PathBuf, Error> {
+    let root = located(api, named)?;
+    match end_moved(api, &root) {
+        Ok(false) => Ok(root),
+        Ok(true) => located(api, named),
+        Err(from) => Ok(from),
+    }
+}
+
+/// Ends the open session of the project at `root` if its folder moved since it was unlocked, or sees the clock end it: whether it did.
+/// Err: a change of it is still going, and where it was unlocked it reads as locking until that ends.
+pub(super) fn end_moved(api: &Api, root: &FsPath) -> Result<bool, PathBuf> {
+    let Some(from) = moved_from(root) else { return Ok(false) };
+    let end = || operating_now(&from).is_some_and(|_operation| end_if_gone(api, &from)) || !unlocked(&from);
+    match off_the_workers(|| stirred_until(Instant::now() + LOCK_DRAIN, end)) {
+        true => Ok(true),
+        false => Err(from),
+    }
+}
+
+/// Where the project at `root` was unlocked, while that session is open and its folder has moved from there since.
+fn moved_from(root: &FsPath) -> Option<PathBuf> {
+    if SESSIONS.lock().expect("vault sessions").is_empty() { return None; }
+    let from = if unlocked(root) { root.to_owned() } else {
+        let id = Keybag::load(&root.join(KEYBAG_FILE)).ok()?.info().project_id;
+        KEY_ROOTS.lock().expect("vault project roots").get(&id).cloned().filter(|from| unlocked(from))?
+    };
+    (!in_place(&from)).then_some(from)
+}
+
+fn located(api: &Api, named: &str) -> Result<PathBuf, Error> {
     if api::target::written_as_path(named) {
         let path = FsPath::new(named);
         if !path.is_absolute() { return Err(Error::new(Kind::Usage, "project_path", "a project path must be absolute")); }
@@ -1622,7 +1661,7 @@ fn status(root: &FsPath) -> VaultStatus {
     let (mut view, mut expires, mut idle) = (None, None, DEFAULT_IDLE);
     if let Some(held_session) = held(root) {
         let mut session = held_session.lock().expect("vault session");
-        if session.mount.reconcile().is_err() { mark_closing(&mut session); }
+        if session.mount.reconcile().is_err() || !in_place(root) { mark_closing(&mut session); }
         idle = session.idle;
         // Only removing the fully closed session acknowledges lock. A native volume can
         // lose its path while its exact image/key or an old handle still needs cleanup.
@@ -2073,6 +2112,11 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
             if !valid_record_paths(&record) || !safe_socket_path(&mounts_dir, &record.socket_path) {
                 reap_if_dead(&record, &record_path, &mut live_nonces);
                 continue;
+            }
+            // Its folder moved while no Calcifer ran: its view ends where it is now.
+            if !in_its_place(&record.runtime) && let Ok(Some(supervisor)) = platform::process::Exact::open(&record.supervisor_birth) {
+                project_mount::detach_moved(&record.view);
+                if supervisor.wait_for(LOCK_DRAIN).unwrap_or(false) { tracing::warn!("{}: its folder moved, so its encrypted view ended", record.root.display()); }
             }
             let Ok(keybag) = Keybag::load(&record.root.join(KEYBAG_FILE)) else {
                 reap_if_dead(&record, &record_path, &mut live_nonces);
@@ -2674,19 +2718,36 @@ fn own_files(view: &FsPath) -> bool {
     fs::read_dir("/proc/self/fd").into_iter().flatten().flatten().any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(view) && to != view))
 }
 
-/// A session whose folder is gone, removed from outside (cl-1124: on Windows its view dies with its backing): it ends at once, said
+/// Gone only when both its keys and its encrypted data are reported missing: a keybag alone missing leaves its open session holding the
+/// only copy of the keys, and an unreadable folder is not a gone one.
+fn folder_gone(root: &FsPath) -> bool {
+    let missing = |name: &str| fs::symlink_metadata(root.join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    missing(KEYBAG_FILE) && missing(BACKING)
+}
+
+/// Whether the folder `root` was unlocked in is still there: not once it moved, whatever is at its path now.
+fn in_place(root: &FsPath) -> bool {
+    let runtimes: Vec<PathBuf> = ROOTS.lock().expect("vault roots").iter().filter(|(_, of)| *of == root).filter_map(|(view, _)| view.parent().map(FsPath::to_owned)).collect();
+    runtimes.iter().all(|runtime| in_its_place(runtime))
+}
+
+fn in_its_place(runtime: &FsPath) -> bool {
+    match fs::symlink_metadata(runtime) {
+        Err(why) => why.kind() != std::io::ErrorKind::NotFound,
+        Ok(_) => platform::durable::canonical(runtime).map_or(true, |now| now == runtime),
+    }
+}
+
+/// A session whose folder is gone or moved, by something outside (cl-1124: on Windows its view dies with its backing): it ends at once, said
 /// once, nothing of it left open here, and its view let go on a thread of its own (a provider under a removed backing never ends on
 /// its own; `Mounted`'s drop is bounded). Whether it ended one. Under the project's vault operation.
-fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
-    // Gone only when both its keys and its encrypted data are reported missing: a keybag alone missing leaves its open session
-    // holding the only copy of the keys, and an unreadable folder is not a gone one.
-    let missing = |name: &str| fs::symlink_metadata(root.join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if !(missing(KEYBAG_FILE) && missing(BACKING)) {
-        return false;
-    }
+fn end_if_gone(api: &Api, root: &FsPath) -> bool {
+    if !folder_gone(root) && in_place(root) { return false; }
+    let views: Vec<PathBuf> = ROOTS.lock().expect("vault roots").iter().filter(|(_, of)| *of == root).map(|(view, _)| view.clone()).collect();
+    for view in &views { project_mount::detach_moved(view); }
     let Some(session) = SESSIONS.lock().expect("vault sessions").remove(root) else { return false };
     ENDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(root);
-    tracing::warn!("{}: its folder is gone, so its encrypted view ended", root.display());
+    tracing::warn!("{}: its folder moved or is gone, so its encrypted view ended", root.display());
     let (id, remote_lock_targets) = {
         let mut session = session.lock().expect("vault session");
         if let Some(record_path) = &session.record_path { let _ = fs::remove_file(record_path); }
@@ -2701,6 +2762,11 @@ fn end_if_gone(api: &Arc<Api>, root: &FsPath) -> bool {
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
+    }
+    // One that a link still finds is locked where it is.
+    let now = real(root);
+    if now != root && project_id(&now).as_ref() == Some(&id) && let Err(e) = api.calcifer.store().project_locked(&id, &now) {
+        tracing::warn!("{}: {e}", now.display());
     }
     // Its index row and local's records of it go at once, as for any project whose folder is gone (cl-1031).
     if let Err(e) = super::let_go(api, std::slice::from_ref(&id)) {
@@ -3057,7 +3123,8 @@ fn still_holding(api: &Arc<Api>, root: &FsPath, failure: &Error) -> String {
         }
         _ => {}
     }
-    let reads = gates().get(&real(root)).map_or(0, |gate| gate.reads.values().map(|(count, _)| count).sum::<usize>());
+    let real = real(root);
+    let reads = gates().get(&real).map_or(0, |gate| gate.reads.values().map(|(count, _)| count).sum::<usize>());
     if reads > 0 { held.push(format!("{reads} read(s) of it")); }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         if project.walking.try_lock().map_or(true, |walking| *walking) { held.push("a render".into()); }
@@ -3108,7 +3175,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let _operation = operating(root);
     // Its folder gone (removed from outside, cl-1124): nothing is left to lock or change; its view ends now.
     if end_if_gone(api, root) || (ask.action == "lock" && held(root).is_none() && !root.exists()) {
-        return Err(Error::new(Kind::NotFound, "project_gone", "Its folder is gone, so its encrypted view ended: nothing of it stays unlocked."));
+        return Err(Error::new(Kind::NotFound, "project_gone", "Its folder moved or is gone, so its encrypted view ended: nothing of it stays unlocked."));
     }
     let (mut ended, mut cut, mut deferred) = (vec![], vec![], vec![]);
     let mut unanswered = false;
@@ -3664,7 +3731,10 @@ impl Converting {
         CONVERTING.lock().expect("vault conversions").insert(root.clone()).then(|| Self(root))
     }
 }
-fn converting(root: &FsPath) -> bool { CONVERTING.lock().expect("vault conversions").contains(&real(root)) }
+fn converting(root: &FsPath) -> bool {
+    let root = real(root);
+    CONVERTING.lock().expect("vault conversions").contains(&root)
+}
 impl Drop for Converting { fn drop(&mut self) { CONVERTING.lock().expect("vault conversions").remove(&self.0); } }
 
 /// Only paths created by this conversion are ever recovered or retired. This receipt is durable
