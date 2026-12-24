@@ -1,4 +1,5 @@
-import { useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
+import { useAskedImage } from "../../app/media"
 import { useConnection } from "../../app/Connection"
 import { Icon } from "../../ui/Icon"
 import { say } from "../../ui/notes"
@@ -62,13 +63,34 @@ function References({ name, view, character }: Props & { character: Character })
   )
 }
 
-function Sheet({ label, sha }: { label: string; sha: string }) {
+function Sheet({ label, sha, original }: { label: string; sha: string; original?: string }) {
+  const store = useCanvasStore()
+  const { client } = useConnection()
   const [zoomed, setZoomed] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const project = store.projectId
+  // Generated sheets use the native 2048px preview. For larger imported sheets
+  // upgrade to the original on zoom, keeping the preview until it arrives.
+  const path = zoomed && project && original ? client.file(project, original) : undefined
+  const full = useAskedImage(project, sha, path, () => store.active && store.projectId === project)
+  const [ready, setReady] = useState<string>()
+  const center = () => {
+    const el = button.current
+    const viewport = el?.closest(".character-sheets")
+    if (!el || !viewport) return
+    viewport.scrollLeft = (el.clientWidth - viewport.clientWidth) / 2
+    viewport.scrollTop = (el.clientHeight - viewport.clientHeight) / 2
+  }
+  useLayoutEffect(() => { if (zoomed) center() }, [zoomed, ready])
   return (
     <section className="character-sheet">
       <h3>{label}</h3>
-      <button type="button" aria-label={`Zoom ${label}`} aria-pressed={zoomed} onClick={() => setZoomed(!zoomed)}>
+      <button ref={button} type="button" aria-label={`Zoom ${label}`} aria-pressed={zoomed} onClick={() => setZoomed(!zoomed)}>
         <Thumb key={sha} exact sha256={sha} cardWidth={2048} />
+        {full.src && !full.failed && (
+          <img className="sheet-original" hidden={ready !== full.src} src={full.src} alt="" draggable={false}
+            onLoad={() => { full.onLoad(); setReady(full.src) }} onError={full.onError} />
+        )}
       </button>
     </section>
   )
@@ -128,7 +150,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
 
   const images = character.raws.flatMap((ref) => {
     const file = store.fileOf(ref.slice(1, -1), name)
-    return file?.field === "image" && !file.absent ? [{ label: ref.slice(1, -1), sha: "sha256:" + hexOf(file.sha256) }] : []
+    return file?.field === "image" && !file.absent ? [{ label: ref.slice(1, -1), sha: "sha256:" + hexOf(file.sha256), path: (file.width ?? Infinity) > 2048 ? file.path : undefined }] : []
   })
 
   return (
@@ -168,8 +190,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
         {take ? (
           <>
             <div className="character-sheets" key={take.id}>
-              <Sheet label="Character sheet" sha={take.body} />
-              <Sheet label="Facial expression sheet" sha={take.face} />
+              <Sheet label="Character sheet" sha={take.body} original={images.find((i) => i.sha === take.body)?.path} />
+              <Sheet label="Facial expression sheet" sha={take.face} original={images.find((i) => i.sha === take.face)?.path} />
             </div>
             <div className="character-caption">
               <label htmlFor="look-description">Description</label>
