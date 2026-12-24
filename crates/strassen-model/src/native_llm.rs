@@ -980,6 +980,36 @@ pub fn has_mtp_draft_weights(store: &CheckpointWeightStore, slot: &str, retained
         || (store.contains(slot, "mtp.enorm.weight") && store.contains(slot, "mtp.eh_proj.weight"))
 }
 
+/// Whether to draft with the MTP head that the config declares: `false` if its weights aren't there. An error if
+/// a GGUF counts the head's layer otherwise than `block_count` does, which includes it: a layer of the model would
+/// be lost, or the head would run as one.
+pub fn resolve_mtp_draft(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    declares_head: bool,
+    declared: usize,
+    retained: usize,
+) -> Result<bool> {
+    let has = |n: usize, part: &str| store.contains(slot, &format!("blk.{n}.{part}.weight"));
+    let is_layer = |n| has(n, "attn_norm") || has(n, "hc_attn_norm");
+    let is_head = |n| has(n, "nextn.enorm") || has(n, "nextn.eh_proj");
+    if retained == declared {
+        if declares_head && is_layer(declared) && !is_head(declared) {
+            return Err(Error::Config(format!(
+                "blk.{declared} should be the MTP head, but is a layer of the model: \
+                 block_count has to count the layers of nextn_predict_layers too"
+            )));
+        }
+        if let Some(last) = declared.checked_sub(1).filter(|&n| is_head(n)) {
+            return Err(Error::Config(format!(
+                "blk.{last} is an MTP head, but is counted as a layer of the model: \
+                 nextn_predict_layers has to count it"
+            )));
+        }
+    }
+    Ok(declares_head && has_mtp_draft_weights(store, slot, retained))
+}
+
 fn resolve_arch_spec_for_config(
     registry: &LlmArchRegistry,
     ckpt: &Checkpoint,

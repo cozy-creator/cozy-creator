@@ -1319,6 +1319,8 @@ mod tests {
         assert_eq!(meta.version, 3);
         assert_eq!(meta.architecture, "qwen3");
         assert_eq!((meta.block_count, meta.mtp_layers), (Some(2), 1));
+        let hf: serde_json::Value = serde_json::from_slice(&meta.to_hf_config_json().unwrap()).unwrap();
+        assert_eq!((&hf["num_hidden_layers"], &hf["mtp_num_hidden_layers"]), (&2.into(), &1.into()));
         assert_eq!(meta.embedding_length, Some(32));
         assert_eq!(meta.head_count, Some(4));
         assert_eq!(meta.head_count_kv, Some(2));
