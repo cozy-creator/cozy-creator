@@ -750,7 +750,6 @@ fn h3_image_mount_plan(
         vec!["model".into(), VAE_DECODER_SLOT.into(), VAE_ENCODER_SLOT.into(), TE_SLOT.into()],
         warm_key,
         TextEncodeRequest::new("", 0)
-            .with_qwen3vl_mode("preformatted")
             .with_layer_indices(vec![H3_IMAGE_QWEN3_VL_LAYER_OUT])
             .with_max_layer(H3_IMAGE_QWEN3_VL_MAX_LAYER)
             .with_hf_hidden_state_index(false)

@@ -283,4 +283,6 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: RECIPES,
     retired_fields: RETIRED_INSTRUCTIONS_KEEP_UNCHANGED,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT
+        .with_backends(cozy_plugin_spec::BACKENDS_CUDA_METAL),
 };

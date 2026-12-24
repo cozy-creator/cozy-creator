@@ -201,18 +201,21 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(GENERATE_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<GenerateTurboInput>(OutputKind::Image)
         .with_slots(GENERATE_TURBO_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
         .with_slots(IMAGE_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool_reserved("Image", "image", &["image1", "image2", "image3", "image4", "image5", "image6", "image7", "image8", "image9", "image10"])
         .with_result_json(IMAGE_RESULT_JSON)
@@ -222,12 +225,15 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("cozy_runtime.derive.recipes")
         .with_export("quantize_calibrated")
         .with_memoize(false, &[])
+        .with_concurrency(cozy_plugin_spec::ConcurrencyMode::Exclusive)
+        .with_ephemeral_outputs(true)
         .with_result_json(MODEL_RESULT_JSON)
         .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
         .with_module("qwen_image_2")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool_reserved("Upscale", "image", &["image1", "image2", "image3", "image4", "image5", "image6", "image7", "image8", "image9", "image10"])
         .with_result_json(IMAGE_RESULT_JSON),
@@ -397,4 +403,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: Some(include_str!("../../../models/qwen-image-2/PROMPT_GUIDE.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };
