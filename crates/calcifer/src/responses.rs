@@ -69,7 +69,7 @@ pub(crate) async fn models(State(api): State<Arc<Api>>, Path(project): Path<Stri
 pub(crate) const MAX_BODY: usize = 256 << 20;
 
 #[derive(Deserialize)]
-struct Asked {
+pub(crate) struct Asked {
     model: String,
     input: Input,
     #[serde(default)]
@@ -339,33 +339,44 @@ fn invalid(code: &str, message: impl Into<String>) -> Refusal {
     Refusal(Error::new(Kind::Validation, code, message))
 }
 
+impl Asked {
+    pub(crate) fn read(body: &[u8]) -> Result<Self, Refusal> {
+        let mut asked: Asked = serde_json::from_slice(body).map_err(|e| invalid("invalid_request", format!("Cozy couldn't read this Responses request: {e}")))?;
+        let unserved = [
+            ("conversation", asked.conversation.is_some(), "Go on from `previous_response_id`, or send the whole conversation in `input`."),
+            ("background", asked.background == Some(true), "Use `stream`, or wait for the answer."),
+        ];
+        if let Some((name, _, instead)) = unserved.iter().find(|(_, asked, _)| *asked) {
+            return Err(invalid("unsupported_parameter", format!("`{name}` isn't served. {instead}")));
+        }
+        asked.offered = functions::offered(asked.tools.as_deref().unwrap_or_default(), asked.tool_choice.as_ref(), asked.parallel_tool_calls)?;
+        Ok(asked)
+    }
+}
+
+/// The run that answers what was asked.
+pub(crate) async fn run_of(api: &Arc<Api>, project: &str, asked: &Arc<Asked>) -> Result<RunRequest, Refusal> {
+    let (project, before) = {
+        let store = api.projects.store(api, project).await.map_err(Refusal)?;
+        let before = asked.previous_response_id.as_deref().map(|id| previous(api, &store, id)).transpose()?;
+        (store.project_id().to_owned(), before)
+    };
+    let (q_api, q_project, q_asked) = (api.clone(), project.clone(), asked.clone());
+    let (system, turns) = tokio::task::spawn_blocking(move || question(&q_api, &q_project, &q_asked, before))
+        .await
+        .map_err(|e| Refusal(Error::new(Kind::Internal, "responses_task", e.to_string())))??;
+    request(api, &project, asked, system, &turns).await
+}
+
 /// `POST /v1/projects/{id}/openai/responses`.
 pub(crate) async fn create(State(api): State<Arc<Api>>, Path(project): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
-    let body = body?;
-    let mut asked: Asked = serde_json::from_slice(&body).map_err(|e| invalid("invalid_request", format!("Cozy couldn't read this Responses request: {e}")))?;
-    let unserved = [
-        ("conversation", asked.conversation.is_some(), "Go on from `previous_response_id`, or send the whole conversation in `input`."),
-        ("background", asked.background == Some(true), "Use `stream`, or wait for the answer."),
-    ];
-    if let Some((name, _, instead)) = unserved.iter().find(|(_, asked, _)| *asked) {
-        return Err(invalid("unsupported_parameter", format!("`{name}` isn't served. {instead}")));
-    }
-    asked.offered = functions::offered(asked.tools.as_deref().unwrap_or_default(), asked.tool_choice.as_ref(), asked.parallel_tool_calls)?;
+    let asked = Asked::read(&body?)?;
     let answerer = api.clone();
     let asked = Arc::new(asked);
     let within = project.clone();
     crate::project::vault::project_reply(&api, Some(&project), async move {
         let api = answerer;
-        let (project_id, before) = {
-            let store = api.projects.store(&api, &within).await.map_err(Refusal)?;
-            let before = asked.previous_response_id.as_deref().map(|id| previous(&api, &store, id)).transpose()?;
-            (store.project_id().to_owned(), before)
-        };
-        let (q_api, q_project, q_asked) = (api.clone(), project_id.clone(), asked.clone());
-        let (system, turns) = tokio::task::spawn_blocking(move || question(&q_api, &q_project, &q_asked, before))
-            .await
-            .map_err(|e| Refusal(Error::new(Kind::Internal, "responses_task", e.to_string())))??;
-        let ask = request(&api, &project_id, &asked, system, &turns).await?;
+        let ask = run_of(&api, &within, &asked).await?;
         let key = format!("responses-{}", hex::encode(random()));
         // Follow any `preparing` run (e.g. `model=auto` routing run, cl-1368) inside Calcifer,
         // then submit the routed run under the same key.
