@@ -23,30 +23,16 @@ macro_rules! table {
 }
 
 /// The built-in tables.
-pub(crate) const TABLES: [&str; 23] = [
-    table!("sdxl.single_file"),
-    table!("anima.single_file"),
-    table!("anima.diffusion_model"),
+pub(crate) const TABLES: [&str; 9] = [
     table!("qwenimage21.comfy"),
-    table!("krea2.native"),
-    table!("krea2.comfy"),
     table!("qwen3vl.comfy"),
     table!("h3.native"),
     table!("h3.comfy"),
     table!("h3.lora"),
-    table!("sdxl.lora"),
-    table!("krea2.lora"),
     table!("qwenimage21.lora"),
-    table!("flux2.lora"),
     table!("flux3klein.lora"),
-    table!("fibo2.lora"),
-    table!("moss.lora"),
-    table!("anima.lora"),
-    table!("ltx2.lora"),
     table!("h3.latent_upscaler"),
-    table!("ipadapter.sdxl"),
     table!("relayvsr"),
-    table!("moss.text_encoder"),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -2339,83 +2325,6 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_single_file_accepts_schedule_buffers_and_rejects_unmapped_root_keys() {
-        let all = tables();
-        let sdxl = all.iter().find(|t| t.name == "sdxl.single_file").unwrap();
-
-        let base_keys = || -> Vec<(String, Vec<u64>)> {
-            let mut seen = BTreeSet::new();
-            let mut keys = Vec::new();
-            for c in &sdxl.components {
-                for row in &c.rows {
-                    let Some(k) = row.key() else { continue };
-                    let full = format!("{}{k}", c.prefix);
-                    if !seen.insert(full.clone()) {
-                        continue;
-                    }
-                    // Pick a valid source shape for view/take/permute/reshape rows.
-                    let shape = match (&row.ops.view, &row.ops.permute, &row.ops.shape) {
-                        (Some(_), _, _) if k.ends_with("weight") => vec![3840, 1280],
-                        (Some(_), _, _) => vec![3840],
-                        (None, Some(p), _) => vec![4; p.len()],
-                        (None, None, Some(s)) => s.iter().map(|d| (*d).max(1) as u64).collect(),
-                        (None, None, None) => vec![4],
-                    };
-                    keys.push((full, shape));
-                }
-            }
-            keys
-        };
-
-        // Case 1: Juggernaut XL Ragnarok (`denoiser.sigmas`).
-        let mut juggernaut = base_keys();
-        juggernaut.push(("denoiser.sigmas".into(), vec![1000]));
-        let set = source_set(juggernaut);
-        let rec = recognize(&set, all, None).unwrap();
-        assert_eq!(rec.formats(all), ["sdxl.single_file"]);
-        let mut ignored = Vec::new();
-        let planned = plan(&set, all, &rec, &|g| g.stem.clone(), &mut ignored).unwrap();
-        assert!(!planned.iter().any(|p| p.key.contains("sigmas")));
-
-        // Case 2: RealVisXL V5.0 / Hassaku XL v3.4 (the 12 DDPM schedule buffers + logvar).
-        let ddpm_buffers = [
-            "alphas_cumprod",
-            "alphas_cumprod_prev",
-            "betas",
-            "log_one_minus_alphas_cumprod",
-            "logvar",
-            "posterior_log_variance_clipped",
-            "posterior_mean_coef1",
-            "posterior_mean_coef2",
-            "posterior_variance",
-            "sqrt_alphas_cumprod",
-            "sqrt_one_minus_alphas_cumprod",
-            "sqrt_recip_alphas_cumprod",
-            "sqrt_recipm1_alphas_cumprod",
-        ];
-        let mut realvis = base_keys();
-        for buf in ddpm_buffers {
-            realvis.push((buf.into(), vec![1000]));
-        }
-        let set = source_set(realvis);
-        let rec = recognize(&set, all, None).unwrap();
-        assert_eq!(rec.formats(all), ["sdxl.single_file"]);
-        let planned = plan(&set, all, &rec, &|g| g.stem.clone(), &mut ignored).unwrap();
-        for buf in ddpm_buffers {
-            assert!(!planned.iter().any(|p| p.key == buf), "schedule buffer {buf} must not be emitted");
-        }
-
-        // Case 3: Unknown non-optional root key is still rejected.
-        let mut bogus = base_keys();
-        bogus.push(("denoiser.sigmas".into(), vec![1000]));
-        bogus.push(("unexpected.extra.weight".into(), vec![4]));
-        let set = source_set(bogus);
-        let err = recognize(&set, all, Some("sdxl.single_file")).unwrap_err();
-        assert_eq!(err.code, Code::MISSING_TENSOR);
-        assert!(err.detail.contains("unexpected.extra.weight"));
-    }
-
-    #[test]
     fn square_transpose_detection_and_untransposed_streaming() {
         use std::io::Write as _;
 
@@ -2589,34 +2498,20 @@ mod tests {
     }
 
     #[test]
-    fn all_23_builtin_converters_expand_with_exact_counts_and_spot_checks() {
+    fn all_9_builtin_converters_expand_with_exact_counts_and_spot_checks() {
         let all = tables();
-        assert_eq!(all.len(), 23);
+        assert_eq!(all.len(), 9);
 
         let expected: &[(&str, usize, usize)] = &[
-            ("anima.diffusion_model", 2, 685),
-            ("anima.lora", 9, 4549),
-            ("anima.single_file", 4, 1189),
-            ("fibo2.lora", 6, 2765),
-            ("flux2.lora", 6, 1867),
             ("flux3klein.lora", 6, 2672),
             ("h3.comfy", 1, 638),
             ("h3.latent_upscaler", 1, 322),
             ("h3.lora", 1, 1030),
             ("h3.native", 1, 638),
-            ("ipadapter.sdxl", 2, 195),
-            ("krea2.comfy", 1, 430),
-            ("krea2.lora", 6, 2240),
-            ("krea2.native", 1, 430),
-            ("ltx2.lora", 6, 11478),
-            ("moss.lora", 6, 1992),
-            ("moss.text_encoder", 1, 759),
             ("qwen3vl.comfy", 1, 713),
             ("qwenimage21.comfy", 1, 297),
             ("qwenimage21.lora", 6, 1680),
             ("relayvsr", 2, 1034),
-            ("sdxl.lora", 3, 1851),
-            ("sdxl.single_file", 4, 2641),
         ];
         let mut total_rows = 0usize;
         for &(name, comp_count, row_count) in expected {
@@ -2629,7 +2524,7 @@ mod tests {
             assert_eq!(got, row_count, "{name} expanded row count");
             total_rows += got;
         }
-        assert_eq!(total_rows, 42_095);
+        assert_eq!(total_rows, 9_024);
 
         // Verify expect & optional loop expansion on h3 and qwenimage21.
         for h3_name in ["h3.comfy", "h3.native"] {
@@ -2655,20 +2550,6 @@ mod tests {
             .iter()
             .any(|k| k == "transformer_blocks.31.attn.norm_k.weight"));
 
-        // Spot-check key/source/io/ops across LoRA and base converters.
-        let ltx = all.iter().find(|t| t.name == "ltx2.lora").unwrap();
-        let ltx_flat = &ltx.components[3]; // lora_unet_
-        assert_eq!(ltx_flat.prefix, "lora_unet_");
-        let ltx_row = ltx_flat
-            .rows
-            .iter()
-            .find(|r| {
-                r.target == "transformer_blocks.47.attn2.to_out.0"
-                    && r.key() == Some("transformer_blocks_47_attn2_to_out_0")
-            })
-            .expect("ltx2.lora flattened block 47 row");
-        assert_eq!(ltx_row.ops.io, Some((4096, 4096)));
-
         let h3_lora = all.iter().find(|t| t.name == "h3.lora").unwrap();
         let h3_curve = h3_lora.components[0]
             .rows
@@ -2680,14 +2561,5 @@ mod tests {
             .expect("h3.lora curve row");
         assert_eq!(h3_curve.ops.io, Some((8, 96768)));
         assert_eq!(h3_curve.ops.table.as_deref(), Some("adaln_t_table"));
-
-        let sdxl = all.iter().find(|t| t.name == "sdxl.single_file").unwrap();
-        let te2_k = sdxl.components[1]
-            .rows
-            .iter()
-            .find(|r| r.target == "text_model.encoder.layers.16.self_attn.k_proj.weight")
-            .expect("sdxl te2 fused QKV split row");
-        assert_eq!(te2_k.key(), Some("transformer.resblocks.16.attn.in_proj_weight"));
-        assert_eq!(te2_k.ops.take, Some((0, vec![1])));
     }
 }

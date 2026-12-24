@@ -84,11 +84,12 @@ mod tests {
 
     #[test]
     fn vae_networks_read_exactly_the_tensors_of_the_published_checkpoints() {
-        for (family, json, cfg, count) in [
-            ("sdxl", include_str!("../../../tensorfs-tools/families/sdxl.json"), VaeConfig::sdxl(), 248),
-            ("flux-2", include_str!("../../../tensorfs-tools/families/flux-2.json"), VaeConfig::flux2(), 248),
-            ("moss", include_str!("../../../tensorfs-tools/families/moss.json"), VaeConfig::moss_flux2(), 248),
-        ] {
+        for (family, json, cfg, count) in [(
+            "flux-3-klein",
+            include_str!("../../../tensorfs-tools/families/flux-3-klein.json"),
+            VaeConfig::flux_3_klein(),
+            248,
+        )] {
             let cfg = AutoencoderKlConfig::try_from(&cfg).unwrap();
             let mut want = checkpoint_tensors(json);
             // Batch-norm statistics are applied to the tokens, outside the encoder and decoder.
@@ -103,20 +104,12 @@ mod tests {
             assert_eq!(got, want, "{family}");
         }
 
-        for (family, json, cfg, count) in [
-            (
-                "qwen-image-2",
-                include_str!("../../../tensorfs-tools/families/qwen-image-2.json"),
-                QwenImageVaeConfig::qwen_image_21(),
-                238,
-            ),
-            (
-                "krea-2",
-                include_str!("../../../tensorfs-tools/families/krea-2.json"),
-                QwenImageVaeConfig::qwen_image_rgb(),
-                194,
-            ),
-        ] {
+        for (family, json, cfg, count) in [(
+            "qwen-image-2",
+            include_str!("../../../tensorfs-tools/families/qwen-image-2.json"),
+            QwenImageVaeConfig::qwen_image_21(),
+            238,
+        )] {
             let mut want = checkpoint_tensors(json);
             assert_eq!(want.len(), count, "{family}");
             // The convolutions over time, which a single image doesn't use.

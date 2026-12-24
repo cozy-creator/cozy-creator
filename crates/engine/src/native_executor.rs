@@ -690,13 +690,14 @@ mod tests {
         let qwen_img_manifest = api::builtins::find("_/qwen-image-2").unwrap().interface_value();
         let h3_manifest = api::builtins::find("_/minimax-h3").unwrap().interface_value();
         let birefnet_manifest = api::builtins::find("_/birefnet").unwrap().interface_value();
-        let flux2_manifest = api::builtins::find("_/flux-2").unwrap().interface_value();
-        let anima_manifest = api::builtins::find("_/anima").unwrap().interface_value();
-        let ltx_manifest = api::builtins::find("_/ltx-2.5").unwrap().interface_value();
         let qwen3_manifest = api::builtins::find("_/qwen3").unwrap().interface_value();
         let qwen35_manifest = api::builtins::find("_/qwen3.5").unwrap().interface_value();
-        let qwen36_manifest = api::builtins::find("_/qwen3.6").unwrap().interface_value();
         let qwen4_manifest = api::builtins::find("_/qwen4").unwrap().interface_value();
+        let unknown_family_manifest = serde_json::json!({
+            "format": "cozy.package/1",
+            "family": "removed-legacy-family",
+            "functions": []
+        });
         let legacy_manifest = serde_json::json!({"format": "cozy.package.interface/1", "entrypoints": []});
         let future_cozy = serde_json::json!({
             "format": "cozy.package/1",
@@ -704,12 +705,8 @@ mod tests {
             "cozy": ">=99.0.0"
         });
 
-        // 1. Unified multi-call `cozy` routes migrated Strassen models (`_/birefnet`,
-        //    `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3`) and servable native LLMs
-        //    (`_/qwen3`, `_/qwen3.5`, `_/qwen4`) to Strassen, while unmigrated Strassen models
-        //    removed during `#5423` (`cr-446` / GEMINI-NEXT-11: `_/flux-2`, `_/anima`, `_/ltx-2.5`)
-        //    refuse early with `model_unmigrated` and unimplemented LLMs (`_/qwen3.6`) refuse with
-        //    `llm_unavailable`.
+        // 1. Unified multi-call `cozy` routes all active Strassen models and servable native LLMs
+        //    to Strassen, while unsupported built-in families refuse loudly with `package_family_unknown`.
         let unified = NativeDiscovery {
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
         };
@@ -741,27 +738,12 @@ mod tests {
             unified.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
-        for (pkg, manifest) in [
-            ("_/flux-2", &flux2_manifest),
-            ("_/anima", &anima_manifest),
-            ("_/ltx-2.5", &ltx_manifest),
-        ] {
-            assert_eq!(
-                unified.select_for_manifest(pkg, manifest).unwrap_err().code,
-                api::builtins::BuiltinUnavailable::UNMIGRATED_CODE,
-                "unmigrated package {pkg} must refuse upfront"
-            );
-        }
-        // Host-owned `quantize` recipes remain runnable on unmigrated catalog models.
         assert_eq!(
             unified
-                .select_for_manifest_entrypoint("_/flux-2", &flux2_manifest, api::interface::RECIPES)
-                .unwrap(),
-            NativeExecutor::StrassenMultiCall(cozy.clone())
-        );
-        assert_eq!(
-            unified.select_for_manifest("_/qwen3.6", &qwen36_manifest).unwrap_err().code,
-            api::error::LlmUnavailable::CODE
+                .select_for_manifest("_/removed-legacy", &unknown_family_manifest)
+                .unwrap_err()
+                .code,
+            "package_family_unknown"
         );
         assert_eq!(
             unified.select_for_manifest("acme/legacy-python", &legacy_manifest).unwrap_err().code,
@@ -776,8 +758,7 @@ mod tests {
             ResolvedRuntime::multi_call(cozy)
         );
 
-        // 2. Missing native binaries refuse loudly (never fall back to Python/uv); unmigrated and
-        //    unimplemented built-ins refuse before checking runtime binaries.
+        // 2. Missing native binaries refuse loudly (never fall back to Python/uv).
         let missing = NativeDiscovery { runtime_bin: Ok(None) };
         assert_eq!(
             missing.select_for_manifest("_/flux.3-klein", &klein_manifest).unwrap_err().code,
@@ -792,16 +773,8 @@ mod tests {
             "native_executor_missing"
         );
         assert_eq!(
-            missing.select_for_manifest("_/flux-2", &flux2_manifest).unwrap_err().code,
-            api::builtins::BuiltinUnavailable::UNMIGRATED_CODE
-        );
-        assert_eq!(
             missing.select_for_manifest("_/qwen4", &qwen4_manifest).unwrap_err().code,
             "native_executor_missing"
-        );
-        assert_eq!(
-            missing.select_for_manifest("_/qwen3.6", &qwen36_manifest).unwrap_err().code,
-            api::error::LlmUnavailable::CODE
         );
     }
 
@@ -1586,67 +1559,7 @@ mod tests {
     fn promote_native_parent_merges_gpu_children_when_parent_declares_optional_slots_and_cycles() {
         use crate::published::promote_native_parent_entrypoint_models;
 
-        // 1. Real embedded `_/moss-image` builtin: `generate` and `image` are `accelerator: false`
-        //    and already declare 6 `weights: true` slots (`edit_lora`, `pose`, `depth`, `canny`,
-        //    `lineart`, `sketch`) while `model` + `text_encoder` live in `text_to_image`.
-        let moss_builtin = api::builtins::find_by_application("moss_image:app")
-            .expect("moss-image builtin present");
-        let promoted_moss =
-            promote_native_parent_entrypoint_models("_/moss-image", &moss_builtin.interface_value());
-
-        for parent_ep in ["generate", "image"] {
-            let ep = api::interface::entrypoint(&promoted_moss, parent_ep).unwrap();
-            assert!(
-                !api::interface::cpu(ep),
-                "moss-image/{parent_ep} must be scheduled on GPU after promotion"
-            );
-            let models = api::interface::models(ep);
-            // All 6 parent `weights: true` slots + 2 promoted constructed slots (`model`, `text_encoder`).
-            assert_eq!(models.len(), 8, "moss-image/{parent_ep} models: {models:?}");
-            for slot in ["face_detector", "face_embedder", "face_swapper"] {
-                assert!(
-                    !models
-                        .iter()
-                        .any(|m| m["path"] == format!("{parent_ep}.models.{slot}")),
-                    "face_identity slot {slot} must not be duplicated on {parent_ep}"
-                );
-            }
-            for slot in ["edit_lora", "pose", "depth", "canny", "lineart", "sketch"] {
-                let found = models
-                    .iter()
-                    .find(|m| m["path"] == format!("{parent_ep}.models.{slot}"))
-                    .unwrap_or_else(|| panic!("parent slot {slot} missing on {parent_ep}"));
-                assert_eq!(found["weights"], true, "parent slot {slot} must stay weights: true");
-            }
-            let main_model = models
-                .iter()
-                .find(|m| m["path"] == format!("{parent_ep}.models.model"))
-                .expect("promoted primary model slot present");
-            assert!(crate::gpu_service::constructed(main_model));
-            assert_ne!(main_model["on_demand"], true);
-            assert_eq!(main_model["source_path"], "text_to_image.models.model");
-
-            let te = models
-                .iter()
-                .find(|m| m["path"] == format!("{parent_ep}.models.text_encoder"))
-                .expect("promoted text_encoder slot present");
-            assert!(crate::gpu_service::constructed(te));
-            assert_ne!(te["on_demand"], true);
-            assert_eq!(te["source_path"], "text_to_image.models.text_encoder");
-        }
-        // `quantize` stays CPU and untouched; `image_to_image` keeps its own 2 GPU slots untouched.
-        assert!(api::interface::cpu(
-            api::interface::entrypoint(&promoted_moss, "quantize").unwrap()
-        ));
-        assert_eq!(
-            api::interface::models(
-                api::interface::entrypoint(&promoted_moss, "image_to_image").unwrap()
-            )
-            .len(),
-            2
-        );
-
-        // 2. Real embedded `_/minimax-h3` builtin: `edit` is `accelerator: false` with 5 parent
+        // 1. Real embedded `_/minimax-h3` builtin: `edit` is `accelerator: false` with 5 parent
         //    LoRA `weights: true` slots and `calls: [fl2va_segment(needs="false"), ref2va_segment(needs="true")]`.
         let h3_builtin =
             api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
@@ -1680,7 +1593,7 @@ mod tests {
             api::interface::entrypoint(&promoted_h3, "quantize").unwrap()
         ));
 
-        // 3. Transitive cycle protection + parent slot name collision (no clobber!).
+        // 2. Transitive cycle protection + parent slot name collision (no clobber!).
         let cyclic = serde_json::json!({
             "format": "cozy.package.interface/1",
             "application": "cyclic:app",
@@ -1773,26 +1686,26 @@ mod tests {
         assert_eq!(pool.degree_for(upscale_entry, Some(&h3_held.record), 2), 1);
         assert_eq!(pool.widths(upscale_entry, &h3_held.record, 0), vec![1]);
 
-        // Also verify `_/ltx-2.5/generate` schedules strictly single-GPU (`[1]`).
-        let ltx_builtin =
-            api::builtins::find_by_application("ltx_2_5:app").expect("ltx-2.5 builtin present");
-        let ltx_gen_id = "22222222222222222222222222222222";
+        // Also verify `_/qwen-image-2/generate` schedules strictly single-GPU (`[1]`).
+        let qwen_builtin =
+            api::builtins::find_by_application("qwen_image_2:app").expect("qwen-image-2 builtin present");
+        let qwen_gen_id = "22222222222222222222222222222222";
         publish_native_generation(
             &gens_dir,
-            ltx_gen_id,
-            "_/ltx-2.5",
-            "0.1.0",
-            &ltx_builtin.interface_value(),
-            "sha256:ltx",
+            qwen_gen_id,
+            "_/qwen-image-2",
+            "0.17.0",
+            &qwen_builtin.interface_value(),
+            "sha256:qwen",
             &NativeExecutor::Strassen(fake_runtime),
         )
         .unwrap();
-        let ltx_held = catalog.resolve(ltx_gen_id).unwrap();
-        let ltx_gen_entry =
-            api::interface::entrypoint(&ltx_held.record.interface, "generate").unwrap();
-        assert_eq!(ltx_held.record.groups(2), vec![1]);
-        assert_eq!(pool.degree_for(ltx_gen_entry, Some(&ltx_held.record), 0), 1);
-        assert_eq!(pool.widths(ltx_gen_entry, &ltx_held.record, 0), vec![1]);
+        let qwen_held = catalog.resolve(qwen_gen_id).unwrap();
+        let qwen_gen_entry =
+            api::interface::entrypoint(&qwen_held.record.interface, "generate").unwrap();
+        assert_eq!(qwen_held.record.groups(2), vec![1]);
+        assert_eq!(pool.degree_for(qwen_gen_entry, Some(&qwen_held.record), 0), 1);
+        assert_eq!(pool.widths(qwen_gen_entry, &qwen_held.record, 0), vec![1]);
 
         // Even non-Strassen records stay single-GPU without runtime-advertised capabilities.
         let mut multi_gpu_record = h3_held.record.clone();
