@@ -7698,6 +7698,9 @@ impl std::fmt::Display for InvokeError {
     }
 }
 
+/// How `AuthorError::ContextLengthExceeded` begins: a conversation longer than its model reads.
+const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+
 fn map_strassen_invoke_err(err: Error) -> InvokeError {
     // Reserve `InvokeError::Io` strictly for outer IPC socket writer failures so clients always
     // receive an explicit error frame instead of raw EOF when an internal call hits an I/O error.
@@ -7739,6 +7742,16 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
             InvokeError::Categorized {
                 code: executor_api::INPUT_NOT_STAGED_CODE,
                 message: msg.clone(),
+            }
+        }
+        Error::Config(ref msg) if msg.starts_with(CONTEXT_LENGTH_EXCEEDED) => {
+            InvokeError::Categorized {
+                code: CONTEXT_LENGTH_EXCEEDED,
+                message: format!(
+                    "{}. Start a new one.",
+                    msg.trim_start_matches(CONTEXT_LENGTH_EXCEEDED)
+                        .trim_start_matches(": ")
+                ),
             }
         }
         other => {
@@ -7808,7 +7821,8 @@ fn invoke_error_to_frame(
             if code == LlmUnavailable::CODE {
                 return Ok(typed_invoke_refusal(request_id, code, message, t0));
             }
-            if code == executor_api::INPUT_NOT_STAGED_CODE {
+            // The request's own doing, said in its words alone.
+            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED) {
                 return Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -13679,6 +13693,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(te_frame.outcome.unwrap().code, "text_encoder_failed");
+
+        // A conversation longer than its model reads says so in words, by its own code.
+        let long = strassen_model::ModelError::InvalidInput(
+            strassen::AuthorError::ContextLengthExceeded { prompt: 50_000, limit: 40_960 }.to_string(),
+        );
+        let long = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(long));
+        let long = invoke_error_to_frame(long, "req-long".into(), "qwen3", 1, 0, t0).unwrap().outcome.unwrap();
+        assert_eq!(long.code, CONTEXT_LENGTH_EXCEEDED);
+        assert_eq!(
+            long.message,
+            "the conversation is 50000 tokens and this model reads at most 40960. Start a new one."
+        );
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.
         let llm_frame = invoke_error_to_frame(

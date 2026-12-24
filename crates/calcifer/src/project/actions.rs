@@ -117,6 +117,7 @@ pub(super) fn bind(
                 a.asset == b.asset
                     && a.approve == b.approve
                     && a.pickup == b.pickup
+                    && a.chat == b.chat
                     && a.seed == b.seed
                     && a.rewriter == b.rewriter
                     && a.no_enhance == b.no_enhance
@@ -168,6 +169,7 @@ mod tests {
                     target: Target::default(),
                     approve: false,
                     pickup: None,
+                    chat: None,
                     seed: None,
                     rewriter: None,
                     no_enhance: false,
