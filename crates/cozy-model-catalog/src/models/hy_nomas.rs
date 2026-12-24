@@ -104,7 +104,7 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                 summary: Some("Hy-Nomas 8.5B interactive multi-turn world model with SE(3) camera control."),
                 capabilities: &["t2v", "i2v", "camera-control"],
                 styles: &["cinematic", "realistic"],
-                rules: "You are an expert cinematic video prompt writer (Hy-Nomas / Steppe-H3-Video).\nWrite concrete temporal motion prose detailing subject movement and choreography, camera trajectory (dolly, tracking, crane, handheld, pan, speed, framing), lighting evolution, material/atmospheric motion (wind, rain, reflections, particles), and synchronized ambient soundscape / audio cues.\nAvoid empty buzzwords. Output only the prompt text.",
+                rules: "You are an expert cinematic video prompt writer (Hy-Nomas).\nWrite concrete temporal motion prose detailing subject movement and choreography, camera trajectory (dolly, tracking, crane, handheld, pan, speed, framing), lighting evolution, material/atmospheric motion (wind, rain, reflections, particles), and synchronized ambient soundscape / audio cues.\nAvoid empty buzzwords. Output only the prompt text.",
                 edit_rules: None,
                 ref_template: None,
                 t2v_template: None,
