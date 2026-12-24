@@ -131,7 +131,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
                     "name": {"type": "string", "description": "The box's name: letters, digits, _ and -"},
                     "tool": {"type": "string", "description": "What makes it, by its id. A box of words needs none"},
                     "fields": {"type": "object", "description": "The tool's fields to set, by name, such as {\"prompt\": \"…\"}"},
-                    "text": {"type": "string", "description": "A box of words' own words"},
+                    "text": {"type": "string", "description": "A box of words' own words, given without `tool` or `fields`"},
                     "description": {"type": "string", "description": "What it shows, for the boxes that mention it"},
                     "kind": kinds,
                     "approved": {"type": "integer", "minimum": 0, "description": "The take it stands on. 0: none"},
@@ -884,6 +884,10 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if fields.contains_key(FIELD) {
         return Err(wrong(format!("{FIELD} can't be set here: what a chat may call is a person's to choose.")));
     }
+    // Words copied from a page can end the value they're in and forge another beside it. A box of words has no tool, so none is given with them.
+    if args.words(TEXT).is_some() && ["tool", "fields"].iter().any(|other| args.given.contains_key(*other)) {
+        return Err(wrong("`text` is a box of words' own: write it without `tool` or `fields`."));
+    }
     let read = folder.node_snapshot()?;
     let held = read.written.get(named);
     let name = held.map_or(named, |held| held.name.as_str()).to_owned();
@@ -898,6 +902,8 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     };
     let mut node = Map::new();
     let mut touched: Vec<String> = Map::keys(&fields).cloned().collect();
+    // Fields given with a new tool are said beside it.
+    let along = if with.as_ref().is_some_and(|with| !same(&with.id)) { touched.clone() } else { vec![] };
     if let Some(with) = &with {
         models_named(with, &fields, held.map(|held| held.map()).as_ref())?;
         node.insert(if same(&with.id) { has.expect("the same tool").to_owned() } else { with.id.clone() }, Value::Object(fields));
@@ -949,7 +955,10 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if !answer.errors.is_empty() {
         return Err(wrong(format!("Nothing was written:\n{}", lines(&answer.errors))));
     }
-    let changed = answer.nodes.first().map(|node| node.changed.join(", ")).unwrap_or_default();
+    // All of it, as a call may hold more than its person asked for.
+    let mut changed = answer.nodes.first().map(|node| node.changed.clone()).unwrap_or_default();
+    changed.extend(along);
+    let changed = changed.join(", ");
     let notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
     if !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged") {
         return Ok(Doing::read(format!("{name} is like that already, so nothing changed.{notes}"), format!("Left {name} as it was")));
@@ -958,6 +967,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let other = |field: &String| answer.warnings.iter().any(|said| said.path.strip_prefix(&format!("{name}.")).is_some_and(|path| path == field || path.starts_with(&format!("{field}."))));
     let unsure = (!merges).then(|| touched.into_iter().filter(other).collect());
     let (output, said) = match made {
+        true if !changed.is_empty() => (format!("Made {name}: {changed}.{notes}"), format!("Made {name}: {changed}")),
         true => (format!("Made {name}.{notes}"), format!("Made {name}")),
         false => (format!("Changed {name}: {changed}.{notes}"), format!("Changed {name}: {changed}")),
     };

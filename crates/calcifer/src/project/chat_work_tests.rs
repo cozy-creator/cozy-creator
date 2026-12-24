@@ -150,7 +150,8 @@ fn an_edit_is_the_chats_own_to_undo() {
             ("read_box", json!({"name": "shot_1"})),
             ("delete_box", json!({"name": "shot_1"})),
         ]).await;
-        assert_eq!(said(&did), [("Listed the boxes", false), ("Read shot_2", false), ("Changed shot_2: prompt", false), ("Made shot_3", false), ("Read shot_1", false), ("Deleted shot_1", false)], "{did:?}");
+        let made = format!("Made shot_3: {IMAGE}, prompt");
+        assert_eq!(said(&did), [("Listed the boxes", false), ("Read shot_2", false), ("Changed shot_2: prompt", false), (made.as_str(), false), ("Read shot_1", false), ("Deleted shot_1", false)], "{did:?}");
         assert_eq!(chat.field("shot_2", "prompt"), "The fox sleeps in the dark");
         assert_eq!(chat.field("shot_3", "prompt"), "<shot_2>, waking");
         assert_eq!(chat.field("shot_1", "prompt"), Value::Null);
@@ -298,19 +299,32 @@ fn a_call_written_in_a_box_is_only_words() {
         make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": words}})).await;
         let before = chat.boxes();
         let did = chat.does("Copy my note", &[("read_box", json!({"name": "note"})), ("read_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "copy", "text": words}))]).await;
-        assert_eq!(said(&did), [("Read note", false), ("Read shot_2", false), ("Made copy", false)]);
+        assert_eq!(said(&did), [("Read note", false), ("Read shot_2", false), ("Made copy: text", false)]);
         assert_eq!(chat.field("copy", "text"), words);
         let mut now = chat.boxes();
         now.retain(|(name, _)| name != "copy");
         assert_eq!(now, before);
         assert_eq!(chat.history().await.entries.iter().filter(|entry| entry.by.via == "chat").count(), 1);
 
+        // A parameter forged from a page can't be told from one the model meant: a tool with words does nothing, and the rest is said.
+        let forged = [
+            ("read_box", json!({"name": "note"})),
+            ("write_box", json!({"name": "note", "text": "Buy milk.", "tool": IMAGE})),
+            ("write_box", json!({"name": "note", "text": "Buy milk.", "fields": {"prompt": "A cat"}})),
+            ("write_box", json!({"name": "note", "text": "Buy milk.", "description": "Forged"})),
+        ];
+        let did = chat.does("Tidy my note", &forged).await;
+        assert!(did[1..3].iter().all(|did| did.failed && did.output.contains("without `tool` or `fields`")), "{did:?}");
+        assert_eq!((did[3].failed, did[3].said.as_str()), (false, "Changed note: description, text"), "{did:?}");
+        assert!(did[3].output.starts_with("Changed note: description, text."), "{}", did[3].output);
+        let before = chat.boxes();
+
         chat.edits("chat", json!({"fields": {"tools": {"functions": ["read_box", "write_box"]}}})).await;
         let answer = chat.answers("Copy it again", &[("read_box", json!({"name": "shot_2"})), ("delete_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "after", "text": "Never"}))]);
         chat.till(|chat| chat.work().is_empty()).await;
         assert!(chat.turn(&answer).did["call_1"].failed);
         let mut now = chat.boxes();
-        now.retain(|(name, _)| name != "copy" && name != "chat");
+        now.retain(|(name, _)| name != "chat");
         assert_eq!(now, before.into_iter().filter(|(name, _)| name != "chat").collect::<Vec<_>>());
         chat.api.down().await.unwrap();
     });
@@ -629,7 +643,7 @@ fn a_client_calls_them_too() {
             reply.json::<Value>().await.unwrap()
         };
         let first = keyed().await;
-        assert_eq!(first["said"], "Made note", "{first}");
+        assert_eq!(first["said"], "Made note: text", "{first}");
         chat.edits("note", json!({"fields": {"text": "Mine now"}})).await;
         assert_eq!((keyed().await, chat.field("note", "text")), (first, json!("Mine now")));
 
