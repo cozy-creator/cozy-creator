@@ -118,6 +118,7 @@ pub const MODEL: Lm = Lm {
     forward,
     media: None,
     draft: None,
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
 
 /// Single unified Qwen3 dense forward (`llama.cpp b13235` `src/models/qwen3.cpp:57-158`).

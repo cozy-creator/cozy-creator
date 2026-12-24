@@ -614,7 +614,7 @@ mod tests {
     use strassen::author::CheckpointWeightStore;
     use strassen::engine::Engine;
     use strassen::SmArch;
-    use strassen_model::{HostAuthorSession, LocalRunHarness, ModelError, RunCtx, RunProgressSink};
+    use strassen_model::{HostAuthorSession, InvocationEnv, LocalRunHarness, ModelError, RunProgressSink};
 
     use super::*;
 
@@ -683,9 +683,9 @@ mod tests {
         let ncthw = vec![0.1_f32; 3 * 35 * 2 * 2];
 
         let out_shape = {
-            let mut ctx = harness.ctx().unwrap();
-            let env = (&cfg, &ncthw, shape);
-            host.run_request_with(&mut ctx, 1, &env, |req, (c, data, sh)| {
+            let mut env = harness.env();
+            let arg = (&cfg, &ncthw, shape);
+            host.run_request_with(&mut env, 1, &arg, |req, (c, data, sh)| {
                 Box::pin(async move {
                     let (_vals, out_sh) = encode_h3_vae_moments_f32(
                         req,
@@ -739,17 +739,16 @@ mod tests {
         let ncthw = vec![0.1_f32; 3 * 35 * 2 * 2];
 
         let res = {
-            let mut ctx = RunCtx::new(
+            let mut env = InvocationEnv::new(
                 Arc::clone(&harness.engine),
                 &harness.weights,
                 harness.text_encoder.as_ref(),
-                &harness.staged_inputs,
                 &mut sink,
                 harness.yield_gate.clone(),
                 Arc::clone(&harness.cancel),
             );
-            let env = (&cfg, &ncthw, shape);
-            host.run_request_with(&mut ctx, 1, &env, |req, (c, data, sh)| {
+            let arg = (&cfg, &ncthw, shape);
+            host.run_request_with(&mut env, 1, &arg, |req, (c, data, sh)| {
                 Box::pin(async move {
                     encode_h3_vae_moments_f32(
                         req,

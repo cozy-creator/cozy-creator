@@ -25,8 +25,9 @@ use std::thread::Thread;
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
 use strassen::prelude::{
-    DraftPolicy, GenerateOptions, Sampling, ple_ngram_hash_exact_u64,
+    DraftPolicy, GenerateOptions, Sampling,
 };
+use qwen_lm::qwen4::ple_ngram_hash_exact_u64;
 use strassen::tokenizer::Tokenizer;
 use strassen::{Engine, HardwareBudget, SmArch};
 use qwen_lm::qwen4::{Qwen4Config, Qwen4PleConfig, Qwen4QsaConfig};

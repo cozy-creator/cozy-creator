@@ -905,11 +905,13 @@ pub const MODEL: Lm = Lm {
     media: Some(MediaModel {
         layout: crate::qwen3_vl::vl_layout,
         encode: crate::qwen3_vl::vision_tower,
+        positions: Some(crate::qwen3_vl::build_tower_positions_4d),
     }),
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
     }),
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
 
 #[cfg(test)]

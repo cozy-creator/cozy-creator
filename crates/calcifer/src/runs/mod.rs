@@ -1229,7 +1229,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         Resolved::Release { cozy: Some(wanted), .. } => Some(Note { level: NoteLevel::Info, message: wanted.said() }),
         _ => None,
     };
-    let (package, function, interface, release, summary, is_wasm) = {
+    let (package, function, interface, release, summary, has_wasm, card_doc) = {
         let Resolved::Release { package, function, card, wasm, .. } = &resolved;
         (
             package.as_str(),
@@ -1237,7 +1237,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             &card.interface,
             Some(card.release.as_str()),
             card.summary(),
-            wasm.is_some(),
+            wasm.is_some() || card.has_wasm_artifact(),
+            card.interface_document(),
         )
     };
     // Refused or listed before anything starts or installs.
@@ -1257,16 +1258,12 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     }
     let (gpu, needs_gpu) = (interface.gpu(callable), interface.needs_gpu(callable));
     let named = format!("{package}/{}", callable.name);
-    // Refuse unservable built-in packages (unmigrated Strassen models removed during `#5423` and
-    // unimplemented native LLMs such as `qwen4/ask`, `qwen3.6/ask`) BEFORE staging install cards,
-    // quoting, placement, or provisioning a `--on new` rental! Host-owned `quantize` recipes stay
-    // enabled so `cozy model quantize` continues to work across every catalog model.
-    if ask.code.is_none()
-        && !is_wasm
-        && !interface.runs_recipes(callable)
-        && let Err(why) = ::api::builtins::servable(&named)
-    {
-        return Err(unservable_builtin_error(&named, why));
+    // Refuse unservable non-`.wasm` packages (retired/unmigrated `_/*` Hub cards removed from
+    // `cozy-model-catalog` and unimplemented native LLMs) BEFORE staging install cards, quoting,
+    // placement, or provisioning a `--on new` rental! Host-owned `quantize` recipes and valid
+    // renamed native Strassen packages remain allowed.
+    if ask.code.is_none() {
+        check_native_servable(package, &named, card_doc, has_wasm, interface.runs_recipes(callable))?;
     }
     let staged_card: Option<(String, Vec<StagedInput>)> = match &resolved {
         Resolved::Release { wasm: Some(installed), .. } if purpose == For::Run => {
@@ -2293,6 +2290,53 @@ pub(crate) fn unservable_builtin_error(
     }
 }
 
+/// Refuse non-`.wasm`, non-`quantize` packages that have no servable native runtime implementation
+/// in this build (`cr-446` / `cl-1498`) BEFORE quoting, placement, or renting a `--on new` GPU:
+/// - Active embedded builtins are verified via [`api::builtins::servable`].
+/// - Renamed native Strassen packages (e.g. `acme/klein-preview` with `family: "flux3-klein"`)
+///   pass when [`api::interface::application`] resolves to a servable embedded builtin.
+/// - Retired/unmigrated `_/*` (or other non-`.wasm`) Hub cards with no servable native runtime
+///   refuse immediately with `model_unmigrated` (`BuiltinUnavailable::UNMIGRATED_CODE`).
+pub(crate) fn check_native_servable(
+    package: &str,
+    named: &str,
+    card_document: &serde_json::Value,
+    has_wasm: bool,
+    is_recipes: bool,
+) -> Result<(), Error> {
+    if has_wasm || is_recipes {
+        return Ok(());
+    }
+    if let Err(why) = ::api::builtins::servable(named) {
+        return Err(unservable_builtin_error(named, why));
+    }
+    if ::api::builtins::find(package).is_some() {
+        return Ok(());
+    }
+    if ::api::interface::application(card_document)
+        .and_then(::api::builtins::find_by_application)
+        .is_some_and(|b| b.servable().is_ok())
+    {
+        return Ok(());
+    }
+    let enabled: Vec<String> = ::api::builtins::SERVABLE_STRASSEN_PACKAGES
+        .iter()
+        .chain(::api::builtins::SERVABLE_LLM_PACKAGES)
+        .map(|pkg| ::api::names::shown(pkg))
+        .collect();
+    Err(Error::new(
+        Kind::Validation,
+        ::api::builtins::BuiltinUnavailable::UNMIGRATED_CODE,
+        format!(
+            "{named} cannot run: non-Wasm package `{package}` is not supported by this build's native runtime"
+        ),
+    )
+    .remedy(format!(
+        "Use one of the models enabled in this build ({}), or install a .wasm package.",
+        enabled.join(", ")
+    )))
+}
+
 /// The kind a submission's spec runs.
 pub(crate) fn kind(spec: &v1::RunSpec) -> RunKind {
     match spec.kind {
@@ -2340,48 +2384,48 @@ mod tests {
     #[test]
     fn builtin_override_gating() {
         // Older or matching Hub release on unpinned non-wasm builtin: eligible.
-        assert!(builtin_override_for("_/flux-2", "0.13.1", None, false).is_some());
-        assert!(builtin_override_for("_/flux-2", "0.13.2", None, false).is_some());
-        assert!(builtin_override_for("_/flux-2", "v0.13.1", None, false).is_some());
+        assert!(builtin_override_for("_/flux.3-klein", "0.13.1", None, false).is_some());
+        assert!(builtin_override_for("_/flux.3-klein", "0.13.2", None, false).is_some());
+        assert!(builtin_override_for("_/flux.3-klein", "v0.13.1", None, false).is_some());
         // Newer future Hub release must never be downgraded.
-        assert!(builtin_override_for("_/flux-2", "0.13.3", None, false).is_none());
-        assert!(builtin_override_for("_/flux-2", "0.14.0", None, false).is_none());
+        assert!(builtin_override_for("_/flux.3-klein", "0.13.3", None, false).is_none());
+        assert!(builtin_override_for("_/flux.3-klein", "0.14.0", None, false).is_none());
         // Explicitly pinned release must preserve the pinned release's default.
-        assert!(builtin_override_for("_/flux-2", "0.13.1", Some("0.13.1"), false).is_none());
+        assert!(builtin_override_for("_/flux.3-klein", "0.13.1", Some("0.13.1"), false).is_none());
         // Locally installed .wasm packages must keep their own defaults.
-        assert!(builtin_override_for("_/flux-2", "0.13.1", None, true).is_none());
+        assert!(builtin_override_for("_/flux.3-klein", "0.13.1", None, true).is_none());
         // Unknown / third-party packages are untouched.
         assert!(builtin_override_for("alice/custom-flux", "0.1.0", None, false).is_none());
     }
 
     #[test]
     fn apply_builtin_default_overrides_materializes_when_hub_lags() {
-        let builtin = builtin_override_for("_/flux-2", "0.13.1", None, false).expect("flux-2 builtin");
-        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-2-dev@0.1.0"))];
+        let builtin = builtin_override_for("_/flux.3-klein", "0.13.1", None, false).expect("flux.3-klein builtin");
+        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-3-klein-old@0.1.0"))];
         let mut models = Vec::new();
         apply_builtin_default_overrides(builtin, "image", &slots, &mut models);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].slot, "model");
         assert_eq!(
             models[0].reference.as_deref(),
-            Some("black-forest-labs/flux-2-klein-9b@0.1.0")
+            Some("black-forest-labs/flux-3-klein@0.1.0")
         );
     }
 
     #[test]
     fn apply_builtin_default_overrides_respects_explicit_choice_and_keeps_loras() {
-        let builtin = builtin_override_for("_/flux-2", "0.13.1", None, false).expect("flux-2 builtin");
-        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-2-dev@0.1.0"))];
+        let builtin = builtin_override_for("_/flux.3-klein", "0.13.1", None, false).expect("flux.3-klein builtin");
+        let slots = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-3-klein-old@0.1.0"))];
 
         // Caller explicitly chose a base model: must not overwrite it.
         let mut explicit = vec![Choice {
             slot: "model".to_owned(),
-            reference: Some("black-forest-labs/flux-2-dev@0.1.0".to_owned()),
+            reference: Some("black-forest-labs/flux-3-klein-old@0.1.0".to_owned()),
             adapters: vec![],
         }];
         apply_builtin_default_overrides(builtin, "image", &slots, &mut explicit);
         assert_eq!(explicit.len(), 1);
-        assert_eq!(explicit[0].reference.as_deref(), Some("black-forest-labs/flux-2-dev@0.1.0"));
+        assert_eq!(explicit[0].reference.as_deref(), Some("black-forest-labs/flux-3-klein-old@0.1.0"));
 
         // Caller attached only a LoRA (reference: None): fills built-in default while keeping LoRAs.
         let mut lora_only = vec![Choice {
@@ -2393,7 +2437,7 @@ mod tests {
         assert_eq!(lora_only.len(), 1);
         assert_eq!(
             lora_only[0].reference.as_deref(),
-            Some("black-forest-labs/flux-2-klein-9b@0.1.0")
+            Some("black-forest-labs/flux-3-klein@0.1.0")
         );
         assert_eq!(lora_only[0].adapters.len(), 1);
         assert_eq!(lora_only[0].adapters[0].reference, "org/style@0.1.0");
@@ -2401,16 +2445,16 @@ mod tests {
 
     #[test]
     fn apply_builtin_default_overrides_skips_matching_and_guards_empty_param() {
-        let builtin = builtin_override_for("_/flux-2", "0.13.1", None, false).expect("flux-2 builtin");
+        let builtin = builtin_override_for("_/flux.3-klein", "0.13.1", None, false).expect("flux.3-klein builtin");
 
         // When Hub default already matches built-in default, no choice is emitted.
-        let matching = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-2-klein-9b@0.1.0"))];
+        let matching = vec![hub_slot("image.models.model", "model", Some("black-forest-labs/flux-3-klein@0.1.0"))];
         let mut models = Vec::new();
         apply_builtin_default_overrides(builtin, "image", &matching, &mut models);
         assert!(models.is_empty());
 
         // When hub_slot.param is empty, an unrelated Choice with slot == "" must NOT be matched.
-        let empty_param_slots = vec![hub_slot("image.models.model", "", Some("black-forest-labs/flux-2-dev@0.1.0"))];
+        let empty_param_slots = vec![hub_slot("image.models.model", "", Some("black-forest-labs/flux-3-klein-old@0.1.0"))];
         let mut with_empty = vec![Choice {
             slot: String::new(),
             reference: None,
@@ -2423,27 +2467,27 @@ mod tests {
         assert_eq!(with_empty[1].slot, "image.models.model");
         assert_eq!(
             with_empty[1].reference.as_deref(),
-            Some("black-forest-labs/flux-2-klein-9b@0.1.0")
+            Some("black-forest-labs/flux-3-klein@0.1.0")
         );
     }
 
     #[test]
     fn merge_builtin_interface_fields_exposes_megapixels_and_edit_frame_on_lagging_hub_cards() {
-        let hy = builtin_override_for("_/hunyuan-image-3", "0.13.1", None, false)
-            .expect("hunyuan-image-3@0.13.1 must be eligible for builtin override");
-        let stale_hy_doc = serde_json::json!({
+        let klein = builtin_override_for("_/flux.3-klein", "0.13.1", None, false)
+            .expect("flux.3-klein@0.13.1 must be eligible for builtin override");
+        let stale_klein_doc = serde_json::json!({
             "format": "cozy.package.interface/1",
             "entrypoints": [{
                 "name": "generate",
                 "request": {"fields": [{"name": "prompt", "type": "str"}]}
             }]
         });
-        let mut stale_hy = api::interface::Interface::parse(&stale_hy_doc).unwrap();
-        assert!(stale_hy.callables[0].field("megapixels").is_none());
-        merge_builtin_interface_fields(hy, &mut stale_hy);
+        let mut stale_klein = api::interface::Interface::parse(&stale_klein_doc).unwrap();
+        assert!(stale_klein.callables[0].field("megapixels").is_none());
+        merge_builtin_interface_fields(klein, &mut stale_klein);
         assert!(
-            stale_hy.callables[0].field("megapixels").is_some(),
-            "hunyuan-image-3/generate must inherit megapixels from builtin schema"
+            stale_klein.callables[0].field("megapixels").is_some(),
+            "flux.3-klein/generate must inherit megapixels from builtin schema"
         );
 
         let qwen = builtin_override_for("_/qwen-image-2", "0.17.0", None, false)
@@ -2938,10 +2982,195 @@ mod tests {
 
     #[tokio::test]
     async fn unmigrated_builtin_refuses_upfront_before_quoting_or_renting_on_new() {
-        use super::{priced, request};
+        use super::{check_native_servable, priced, request};
         use api::builtins::BuiltinUnavailable;
         use api::calcifer::{On, RunRequest};
-        use api::error::{Kind, LlmUnavailable};
+        use api::error::Kind;
+        use axum::{Json, Router, extract::Path as AxumPath, http::StatusCode, routing::get};
+
+        // Every remaining embedded builtin in the trimmed catalog is servable.
+        for builtin in api::builtins::all() {
+            assert!(
+                builtin.servable().is_ok(),
+                "embedded builtin {} must be servable",
+                builtin.package
+            );
+        }
+
+        // Deleted unmigrated legacy models are absent from the embedded catalog.
+        for dead in ["ltx-2.5", "sdxl", "flux-2", "qwen3.6"] {
+            assert!(
+                api::builtins::find(dead).is_none(),
+                "deleted legacy catalog entry {dead} must not be embedded"
+            );
+        }
+
+        // Spin up a local loopback mock Hub serving live-shape non-`.wasm` release cards for
+        // retired `_/*` models (matching production TensorHub) plus a `.wasm` package and a
+        // renamed native Strassen package.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_origin = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new()
+            .route(
+                "/v1/packages/{org}/{name}",
+                get(|AxumPath((org, name)): AxumPath<(String, String)>| async move {
+                    let pkg = format!("{org}/{name}");
+                    let known = matches!(
+                        pkg.as_str(),
+                        "_/ltx-2.5" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "acme/klein-preview"
+                    );
+                    if !known {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({"error": {"code": "package_not_found", "message": "absent"}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "package": {
+                                "org": org,
+                                "name": name,
+                                "created_at": "2026-12-24T00:00:00Z",
+                                "latest_release": "0.14.0"
+                            },
+                            "releases": [{ "release": "0.14.0" }]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/packages/{org}/{name}/releases/{release}",
+                get(|AxumPath((org, name, release)): AxumPath<(String, String, String)>| async move {
+                    let pkg = format!("{org}/{name}");
+                    let card = match pkg.as_str() {
+                        "_/ltx-2.5" => serde_json::json!({
+                            "release": { "release": release, "digest": "sha256:aa", "created_at": "2026-12-24T00:00:00Z" },
+                            "summary": "LTX-2.5",
+                            "manifest": {
+                                "format": "cozy.package/1",
+                                "package": pkg,
+                                "release": release,
+                                "family": "ltx25",
+                                "functions": [{
+                                    "name": "generate",
+                                    "request": { "fields": [{ "name": "prompt", "type": "str" }] },
+                                    "result": { "fields": [{ "name": "video", "type": { "asset": "video" } }] }
+                                }]
+                            },
+                            "files": [],
+                            "benchmark_rows": []
+                        }),
+                        "_/sdxl" => serde_json::json!({
+                            "release": { "release": release, "digest": "sha256:bb", "created_at": "2026-12-24T00:00:00Z" },
+                            "summary": "SDXL",
+                            "manifest": {
+                                "format": "cozy.package/1",
+                                "package": pkg,
+                                "release": release,
+                                "family": "sdxl",
+                                "functions": [
+                                    {
+                                        "name": "image",
+                                        "request": { "fields": [{ "name": "prompt", "type": "str" }] },
+                                        "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
+                                    },
+                                    {
+                                        "name": "quantize",
+                                        "accelerator": false,
+                                        "models": [{ "slot": "source", "class": "Model", "weights": true, "required": true }],
+                                        "weights_outputs": [{ "output_id": "int8" }],
+                                        "request": { "fields": [{ "name": "lane", "type": "str" }] },
+                                        "result": { "input": "model" }
+                                    }
+                                ],
+                                "recipes": [{
+                                    "name": "int8",
+                                    "lane": "int8",
+                                    "model": { "class": "Sdxl", "component_use": { "denoise": ["unet"] } },
+                                    "plan": { "kind": "quantization", "encoding": "int8.convrot", "components": ["unet"], "include": ["unet.*"] }
+                                }]
+                            },
+                            "files": [],
+                            "benchmark_rows": []
+                        }),
+                        "_/flux-2" => serde_json::json!({
+                            "release": { "release": release, "digest": "sha256:cc", "created_at": "2026-12-24T00:00:00Z" },
+                            "summary": "FLUX.2",
+                            "manifest": {
+                                "format": "cozy.package/1",
+                                "package": pkg,
+                                "release": release,
+                                "family": "flux2",
+                                "functions": [{
+                                    "name": "image",
+                                    "request": { "fields": [{ "name": "prompt", "type": "str" }] },
+                                    "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
+                                }]
+                            },
+                            "files": [],
+                            "benchmark_rows": []
+                        }),
+                        "_/qwen3.6" => serde_json::json!({
+                            "release": { "release": release, "digest": "sha256:dd", "created_at": "2026-12-24T00:00:00Z" },
+                            "summary": "Qwen 3.6",
+                            "manifest": {
+                                "format": "cozy.package/1",
+                                "package": pkg,
+                                "release": release,
+                                "family": "llm",
+                                "functions": [{
+                                    "name": "ask",
+                                    "request": { "fields": [{ "name": "prompt", "type": "str" }] },
+                                    "result": { "fields": [{ "name": "text", "type": "str" }] }
+                                }]
+                            },
+                            "files": [],
+                            "benchmark_rows": []
+                        }),
+                        "acme/audio-tts" => serde_json::json!({
+                            "release": { "release": release, "digest": "sha256:ee", "created_at": "2026-12-24T00:00:00Z" },
+                            "summary": "Wasm Audio TTS",
+                            "wasm": { "sha256": "0000000000000000000000000000000000000000000000000000000000000001", "size": 128 },
+                            "manifest": {
+                                "format": "cozy.package/1",
+                                "package": pkg,
+                                "release": release,
+                                "module": { "world": "cozy:plugin@0.2.0" },
+                                "functions": [{
+                                    "name": "speak",
+                                    "request": { "fields": [{ "name": "prompt", "type": "str" }] },
+                                    "result": { "fields": [{ "name": "audio", "type": { "asset": "audio" } }] }
+                                }]
+                            },
+                            "files": [],
+                            "benchmark_rows": []
+                        }),
+                        "acme/klein-preview" => {
+                            let mut manifest = api::builtins::find("_/flux.3-klein").unwrap().interface_value();
+                            manifest["package"] = serde_json::json!(pkg);
+                            manifest["release"] = serde_json::json!(release);
+                            serde_json::json!({
+                                "release": { "release": release, "digest": "sha256:ff", "created_at": "2026-12-24T00:00:00Z" },
+                                "summary": "Renamed FLUX.3 Klein",
+                                "manifest": manifest,
+                                "files": [],
+                                "benchmark_rows": []
+                            })
+                        }
+                        _ => {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({"error": {"code": "release_not_found", "message": "absent"}})),
+                            );
+                        }
+                    };
+                    (StatusCode::OK, Json(card))
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, routes).await.unwrap();
+        });
 
         let dir = tempfile::tempdir().unwrap();
         let home = platform::paths::Home::under(dir.path());
@@ -2957,20 +3186,21 @@ mod tests {
         );
         let api = crate::api::Api::new(calcifer.clone(), machines.clone(), "unmigrated-refusal-test");
 
-        // Unmigrated Strassen models (e.g. `ltx-2.5/generate`, `sdxl/image`, `flux-2/image`)
-        // refuse upfront during BOTH quoting (`POST /v1/run-quotes`) and submission (`POST /v1/runs`)
-        // BEFORE renting a GPU or downloading weights (cr-446 / #5423 / GEMINI-NEXT-11).
-        for target in ["ltx-2.5/generate", "sdxl/image", "flux-2/image"] {
+        // Retired/unmigrated non-`.wasm` `_/*` Hub cards refuse upfront during BOTH quoting
+        // (`POST /v1/run-quotes`) and submission (`POST /v1/runs`) on `--on new` BEFORE renting
+        // a GPU or downloading weights (cr-446 / cl-1498).
+        for target in ["ltx-2.5/generate", "sdxl/image", "flux-2/image", "qwen3.6/ask"] {
             let ask = RunRequest {
                 target: target.into(),
+                hub: hub_origin.clone(),
                 on: vec![On::New(None)],
                 ..Default::default()
             };
             let quote_err = priced(&api, ask.clone())
                 .await
-                .expect_err("unmigrated builtin quote on --on new must refuse upfront");
-            assert_eq!(quote_err.kind, Kind::Validation, "{target}");
-            assert_eq!(quote_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}");
+                .expect_err("retired non-wasm Hub card quote on --on new must refuse upfront");
+            assert_eq!(quote_err.kind, Kind::Validation, "{target}: {quote_err}");
+            assert_eq!(quote_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {quote_err}");
             assert!(
                 quote_err.remedy.as_deref().is_some_and(|r| r.contains("flux.3-klein")),
                 "expected actionable remedy naming enabled models for {target}, got: {:?}",
@@ -2979,27 +3209,15 @@ mod tests {
 
             let run_err = request(&api, &format!("k-unmigrated-{target}"), ask)
                 .await
-                .expect_err("unmigrated builtin run on --on new must refuse upfront");
-            assert_eq!(run_err.kind, Kind::Validation, "{target}");
-            assert_eq!(run_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}");
+                .expect_err("retired non-wasm Hub card run on --on new must refuse upfront");
+            assert_eq!(run_err.kind, Kind::Validation, "{target}: {run_err}");
+            assert_eq!(run_err.code, BuiltinUnavailable::UNMIGRATED_CODE, "{target}: {run_err}");
         }
 
-        // Unimplemented native LLMs keep refusing upfront with `llm_unavailable`.
-        let llm_ask = RunRequest {
-            target: "qwen3.6/ask".into(),
-            on: vec![On::New(None)],
-            ..Default::default()
-        };
-        let llm_err = priced(&api, llm_ask)
-            .await
-            .expect_err("qwen3.6/ask on --on new must refuse upfront");
-        assert_eq!(llm_err.kind, Kind::Validation);
-        assert_eq!(llm_err.code, LlmUnavailable::CODE);
-
-        // Host-owned `quantize` recipes remain unblocked by `model_unmigrated` so
-        // `cozy model quantize` continues to work for every catalog model.
+        // Host-owned `quantize` recipes remain unblocked by `model_unmigrated`.
         let quantize_ask = RunRequest {
             target: "sdxl/quantize".into(),
+            hub: hub_origin.clone(),
             on: vec![On::New(None)],
             recipes: true,
             ..Default::default()
@@ -3011,6 +3229,28 @@ mod tests {
                 "quantize recipe must not be blocked as model_unmigrated: {err}"
             );
         }
+
+        // Hub-published `.wasm` packages and valid renamed native Strassen packages are NOT blocked.
+        let wasm_ask = RunRequest {
+            target: "acme/audio-tts/speak".into(),
+            hub: hub_origin.clone(),
+            on: vec![On::New(None)],
+            ..Default::default()
+        };
+        if let Err(err) = priced(&api, wasm_ask).await {
+            assert_ne!(
+                err.code,
+                BuiltinUnavailable::UNMIGRATED_CODE,
+                "Hub .wasm package must not be blocked as model_unmigrated: {err}"
+            );
+        }
+
+        let mut renamed_klein = api::builtins::find("_/flux.3-klein").unwrap().interface_value();
+        renamed_klein["package"] = serde_json::json!("acme/klein-preview");
+        assert!(
+            check_native_servable("acme/klein-preview", "acme/klein-preview/image", &renamed_klein, false, false).is_ok(),
+            "renamed active native Strassen package must stay servable"
+        );
 
         machines.close();
         calcifer.close();

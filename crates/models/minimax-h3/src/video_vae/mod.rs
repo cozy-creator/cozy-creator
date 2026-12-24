@@ -27,7 +27,7 @@ pub use tiling::{
     FRAME_PRE_PADDING, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, H3SpatialDecodePlan,
     LatentStats, MIN_OVERLAP, PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO,
     TEMPORAL_WINDOW_TOKENS, TILE_SIZE, TOKEN_DROP, TOKEN_OVERLAP, TOKENS_CHUNK_SIZE,
-    TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan, TilePlan, blend_f32,
+    TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan, AxisTilePlan, blend_f32,
     concat_axis_f32, denormalize_bf16_ncthw_bytes_to_rgb8_frames, denormalize_ncthw_to_rgb8_frames,
     f16_bits_to_f32, f32_to_f16_bits, h3_video_latent_stats, linear_blend_weights,
     normalize_rgb8_frames_to_ncthw, round_trip_f16_f32, round_trip_f16_slice,

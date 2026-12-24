@@ -2494,8 +2494,8 @@ mod tests {
             ) -> AuthorResult<Vec<crate::author::facade::HandleRecord>> {
                 self.inner.run_graph_handles(graph, input_handles)
             }
-            fn swap_lane_artifacts(&mut self, other: &mut Arc<std::sync::Mutex<crate::author::ArtifactStore>>) {
-                self.inner.swap_lane_artifacts(other)
+            fn swap_lane(&mut self, lane: &mut crate::author::facade::LaneState) {
+                self.inner.swap_lane(lane)
             }
             fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<crate::author::facade::HandleRecord> {
                 self.inner.import_host_tensor(tensor)

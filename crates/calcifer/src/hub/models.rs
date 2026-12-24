@@ -420,7 +420,7 @@ pub(super) async fn edit(
 
 /// `GET /v1/families`: the families TensorFS tells from a header, for an owner to pick from.
 pub(super) async fn families() -> Json<Families> {
-    Json(Families { families: tensorfs_tools::family::families().iter().map(|f| f.name.clone()).collect() })
+    Json(Families { families: tensorfs_tools::family::family_names().iter().map(|&s| s.to_owned()).collect() })
 }
 
 /// `POST /v1/models/{org}/{name}/releases`.
