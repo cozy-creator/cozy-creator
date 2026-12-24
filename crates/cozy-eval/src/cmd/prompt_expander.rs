@@ -206,7 +206,7 @@ impl PromptExpanderArgs {
             Ok((corpus, dir))
         } else {
             Err(EvalError::Config(
-                "a prompt-expander dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset stepfun-ai/gedit-bench-en@1.0.0` or `--dataset djghosh13/geneval@1.0.0`), or `--corpus-file <path.json>` for local development"
+                "a prompt-expander dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset black-forest-labs/kontext-bench@1.0.0` or `--dataset tencentqqgylab/dpg-bench@1.0.0`), or `--corpus-file <path.json>` for local development"
                     .into(),
             ))
         }
