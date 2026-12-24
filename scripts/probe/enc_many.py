@@ -333,7 +333,7 @@ for side in os.environ.get("SIDES", "rc mine").split():
             for at in range(32, len(b) - 24 - page + 1, 24 + page):
                 if b[at + 8:at + 16] != b[16:24]: break
                 if int.from_bytes(b[at + 4:at + 8], "big"): last = at + 24 + page
-            found, size = under(p, "project.db-wal"); say(f"{side} half {i}: the last save ends at {last} of {len(b)}")
+            want = 16 + len(b) + 28 * -(-len(b) // 4096); found = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]; say(f"{side} half {i}: the last save ends at {last} of {len(b)}")
             if len(found) != 1 or not last: say("  SKIPPED"); os.kill(h.pid(), signal.SIGCONT); q.kill(); q.wait(); db.close(); p.lock(); continue
             with open(found[0], "r+b") as f: f.seek(16 + (last - 1) // 4096 * 4124 + 40); old = f.read(8); f.seek(-8, 1); f.write(bytes(x ^ 255 for x in old)); f.flush(); os.fsync(f.fileno())
             sudo("sh", "-c", "echo 3 > /proc/sys/vm/drop_caches")
