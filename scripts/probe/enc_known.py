@@ -21,7 +21,7 @@ for n, tgz in enumerate(found):
 check("some were half saves", len(halves) >= 2, halves)
 for tgz in halves:
     # A project of this computer, known to its Calcifer; then its folder is as the RC left it, and broken while the RC has it unlocked, which can't open it anyway: this build opens it as soon as it unlocks it.
-    name = f"broken-{tgz.parent.name}-{tgz.stem}"; h.kill(signal.SIGTERM); switch(MINE); h.start(); ran(MINE); p = there(tgz, name); o = p.unlock(); l = p.lock(); say(f"{tgz.parent.name}/{tgz.stem}: known here: unlock {o.code} lock {l.code}")
+    name = f"broken-{tgz.parent.parent.name}-{tgz.parent.name}-{tgz.stem}"; h.kill(signal.SIGTERM); switch(MINE); h.start(); ran(MINE); p = there(tgz, name); o = p.unlock(); l = p.lock(); say(f"{tgz.parent.name}/{tgz.stem}: known here: unlock {o.code} lock {l.code}")
     h.kill(signal.SIGTERM); switch(RC); shutil.rmtree(T / "projects" / name); h.start(); ran(RC); p = there(tgz, name); o = p.unlock(); v = p.view(); say(f"  broken besides: the RC: unlock {o.code}", sorted(f.name for f in v.glob("project.db*")))
     # Every page of a table that the log has no newer version of. Its schema can't be read by SQLite as it is.
     b, w = raw(v / "project.db"), raw(v / "project.db-wal"); size = int.from_bytes(b[16:18], "big"); there_too = {int.from_bytes(w[i:i + 4], "big") for i in range(32, len(w) - 24, 24 + size)}

@@ -2,9 +2,11 @@
 p = "crates/cozy-runtime/src/server.rs"; s = open(p).read()
 def sub(a, b):
     global s; assert s.count(a) == 1, (a, s.count(a)); s = s.replace(a, b)
-sub("        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n",
-    "        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n        let mut said = String::new();\n        let mut faulted = false;\n        let mut broke = false;\n")
-sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {\n", '''                    HostBridgeMsg::Event(WasmHostEvent::Log { msg, .. }) if msg.contains("SAY ") => {
+NEW = "HostBridgeMsg::Event(" not in s  # Since #5620.
+OPENS = "        let mut io_err: Option<io::Error> = None;\n"; assert s.count(OPENS) >= 1; at = s.rindex(OPENS) if NEW else s.index("        let builtin_handler = self.config.builtin_handler.clone();\n" + OPENS)
+s = s[:at] + s[at:].replace(OPENS, OPENS + "        let mut said = String::new();\n        let mut faulted = false;\n        let mut broke = false;\n", 1)
+def of(text): return text.replace("HostBridgeMsg::Event(WasmHostEvent::Log { msg, .. })", "WasmHostEvent::Log { msg, .. }").replace("HostBridgeMsg::Event(WasmHostEvent::Log { level, msg })", "WasmHostEvent::Log { level, msg }") if NEW else text
+sub(of("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {\n"), of('''                    HostBridgeMsg::Event(WasmHostEvent::Log { msg, .. }) if msg.contains("SAY ") => {
                         let told: Value = serde_json::from_str(&msg).unwrap_or_default();
                         // What is asked now, without the conversation before it.
                         fn words_of(value: &Value) -> String {
@@ -56,7 +58,7 @@ sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg })
                         if io_err.is_some() { break; }
                     }
                     HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {
-''')
+'''))
 sub('''            Ok(outcome) => {
                 let max_result_bytes = MAX_RESULT_JSON_BYTES;
 ''', '''            Ok(_) if broke => Ok(Frame {
