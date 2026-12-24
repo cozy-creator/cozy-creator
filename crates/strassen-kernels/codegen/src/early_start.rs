@@ -1,0 +1,410 @@
+//! Checks the machine code of every kernel that may start before the previous one has ended (`cr-522`).
+//!
+//! Such a kernel must wait before its first global read or write, on every path. The source doesn't show whether it
+//! does: the compiler may move a read above the wait, and then results are wrong once in a while.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::BufRead;
+use std::path::Path;
+
+/// Every kernel launched through `strassen::launch` or `ggml_cuda_kernel_launch`.
+pub const EARLY_START_KERNELS: &[&str] = &[
+    // csrc/custom
+    "add_kernel",
+    "cast_kernel",
+    "moe_weighted_sum_f32_kernel",
+    "mul_kernel",
+    "scale_kernel",
+    "silu_kernel",
+    "unary_activation_kernel",
+    // llama.cpp
+    "dsv4_hc_comb_f32",
+    "dsv4_hc_post",
+    "dsv4_hc_pre",
+    "dsv4_hc_weights_f32",
+    "flash_attn_combine_results",
+    "flash_attn_ext_vec",
+    "gated_delta_net_cuda",
+    "k_get_rows_float",
+    "k_get_rows_float_vec",
+    "mul_mat_vec_q",
+    "mul_mat_vec_q_moe",
+    "quantize_mmq_few_f16",
+    "quantize_mmq_few_id_q8_1",
+    "quantize_mmq_few_nvfp4",
+    "quantize_mmq_few_q8_1",
+    "quantize_q8_1",
+    "rms_norm_mul_rope_f32",
+    "rope_multi",
+    "rope_neox",
+    "ssm_conv_f32",
+    "ssm_conv_state_f32",
+    "topk_moe_cuda",
+];
+
+/// Launches through a variable: file, variable, the kernels it stands for.
+const LAUNCHED_AS: &[(&str, &str, &[&str])] = &[
+    ("dsv4-hc.cu", "kernel", &["dsv4_hc_pre", "dsv4_hc_post"]),
+    ("fattn-common.cuh", "fattn_kernel", &["flash_attn_ext_vec"]),
+    ("fattn_vec_launcher.cuh", "kernel", &["flash_attn_ext_vec"]),
+];
+
+const LAUNCHERS: &[&str] = &["ggml_cuda_kernel_launch(", "strassen::launch("];
+
+/// A kernel as `cuobjdump -sass` prints it: address and instruction, predicate included.
+type Code = Vec<(u64, String)>;
+
+/// By kernel: each of its variants, with the mangled symbol.
+type Kernels = BTreeMap<String, Vec<(String, Code)>>;
+
+/// Reads `cuobjdump -sass` output. Returns every kernel's name, and the code of those `wanted`.
+pub fn read_sass(
+    sass: impl BufRead,
+    wanted: &[&str],
+) -> std::io::Result<(BTreeSet<String>, Kernels)> {
+    let (mut names, mut code) = (BTreeSet::new(), Kernels::new());
+    let mut into: Option<String> = None;
+    for line in sass.split(b'\n') {
+        let line = line?;
+        let line = String::from_utf8_lossy(&line);
+        if let Some((_, symbol)) = line.split_once("Function : ") {
+            let symbol = symbol.trim();
+            let name = kernel_name(symbol);
+            into = wanted.contains(&name).then(|| name.to_string());
+            if let Some(name) = &into {
+                code.entry(name.clone())
+                    .or_default()
+                    .push((symbol.to_string(), Code::new()));
+            }
+            names.insert(name.to_string());
+        } else if let Some(name) = &into
+            && let Some(instruction) = parse_instruction(&line)
+            && let Some((_, code)) = code.get_mut(name).and_then(|v| v.last_mut())
+        {
+            code.push(instruction);
+        }
+    }
+    Ok((names, code))
+}
+
+/// `/*0a10*/  @P0 LDG.E.64 R2, desc[UR4][R2.64] ;  /* 0x… */`
+fn parse_instruction(line: &str) -> Option<(u64, String)> {
+    let (address, rest) = line.trim_start().strip_prefix("/*")?.split_once("*/")?;
+    if address.len() < 4 || address.starts_with("0x") {
+        return None;
+    }
+    let (text, _) = rest.split_once(';')?;
+    Some((
+        u64::from_str_radix(address, 16).ok()?,
+        text.trim().to_string(),
+    ))
+}
+
+/// The function's own name in an Itanium-mangled symbol, without namespaces, template arguments and parameters.
+fn kernel_name(symbol: &str) -> &str {
+    let Some(rest) = symbol.strip_prefix("_Z") else {
+        return symbol;
+    };
+    let (nested, mut rest) = rest.strip_prefix('N').map_or((false, rest), |r| (true, r));
+    let mut name = symbol;
+    loop {
+        rest = rest.strip_prefix('L').unwrap_or(rest);
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let part = rest[..digits]
+            .parse()
+            .ok()
+            .and_then(|n| rest[digits..].split_at_checked(n));
+        let Some((part, after)) = part else {
+            return name;
+        };
+        (name, rest) = (part, after);
+        if !nested {
+            return name;
+        }
+    }
+}
+
+/// Whether an instruction reads or writes memory other kernels see (or prefetches it).
+fn touches_global(opcode: &str) -> bool {
+    let op = opcode.split('.').next().unwrap_or_default();
+    let op = op.strip_prefix('U').unwrap_or(op);
+    if matches!(op, "LDC" | "LDCU" | "LDL" | "STL" | "LDS" | "STS" | "ATOMS") {
+        return false;
+    }
+    op == "RED"
+        || [
+            "LD", "ST", "ATOM", "TEX", "TLD", "TXD", "TMA", "SULD", "SUST", "SUATOM", "CCTL",
+        ]
+        .iter()
+        .any(|p| op.starts_with(p))
+}
+
+/// Follows every path from the kernel's entry up to the wait, `ACQBULK`.
+fn check_code(code: &[(u64, String)]) -> Result<(), String> {
+    // What llama.cpp compiles where a card lacks a kernel's instructions (`NO_DEVICE_CODE`): it prints and stops the program.
+    let has = |wanted: fn(&str) -> bool| code.iter().any(|(_, t)| t.split(' ').any(wanted));
+    if has(|word| word.starts_with("BPT.TRAP")) && !has(touches_global) {
+        return Ok(());
+    }
+    let index: HashMap<u64, usize> = code.iter().enumerate().map(|(i, (a, _))| (*a, i)).collect();
+    let target = |body: &str| {
+        let hex = body.rsplit_once("0x")?.1;
+        let end = hex
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(hex.len());
+        index
+            .get(&u64::from_str_radix(&hex[..end], 16).ok()?)
+            .copied()
+    };
+    let barrier = |body: &str| {
+        body.split([' ', ','])
+            .find(|t| {
+                t.strip_prefix('B')
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            })
+            .map(str::to_string)
+    };
+    let (mut seen, mut todo, mut waits) = (vec![false; code.len()], vec![0], false);
+    while let Some(i) = todo.pop() {
+        if i >= code.len() || std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let (address, text) = &code[i];
+        let (predicate, body) = match text.strip_prefix('@').and_then(|t| t.split_once(' ')) {
+            Some((p, body)) => (!matches!(p, "PT" | "UPT"), body.trim_start()),
+            None => (false, text.as_str()),
+        };
+        let opcode = body.split(' ').next().unwrap_or_default();
+        let lost = || format!("{address:#x} `{text}`: this check can't follow it");
+        if touches_global(opcode) {
+            return Err(format!("{address:#x} `{text}` comes before the wait"));
+        }
+        match opcode.split('.').next().unwrap_or_default() {
+            "ACQBULK" if predicate => return Err(lost()),
+            "ACQBULK" => waits = true,
+            "BRA" | "JMP" => {
+                todo.push(target(body).ok_or_else(lost)?);
+                // `BRA P0, 0x…` and `BRA.U UP0, 0x…` fall through too
+                if predicate || body.contains(',') {
+                    todo.push(i + 1);
+                }
+            }
+            "BRX" | "JMX" => return Err(lost()),
+            "CALL" => todo.extend([target(body).ok_or_else(lost)?, i + 1]),
+            "RET" | "EXIT" | "KILL" if !predicate => {}
+            // `BSSY` names the meeting point, a thread gets there through a `BSYNC` or `BREAK` on the same register
+            "BSYNC" | "BREAK" => {
+                let register = barrier(body).ok_or_else(lost)?;
+                for (_, other) in code.iter().filter(|(_, t)| t.contains("BSSY")) {
+                    if barrier(other).as_ref() == Some(&register) {
+                        todo.push(target(other).ok_or_else(lost)?);
+                    }
+                }
+                todo.push(i + 1);
+            }
+            _ => todo.push(i + 1),
+        }
+    }
+    if waits {
+        Ok(())
+    } else {
+        Err("never waits".into())
+    }
+}
+
+/// Checks each listed kernel in `sass`. Returns how many variants were read, or everything that is wrong.
+pub fn check_sass(kernels: &[&str], code: &Kernels) -> Result<usize, String> {
+    let (mut read, mut wrong) = (0, Vec::new());
+    for kernel in kernels {
+        let variants = code.get(*kernel).map_or(&[][..], Vec::as_slice);
+        if variants.is_empty() {
+            wrong.push(format!("{kernel}: not in this library"));
+        }
+        for (symbol, code) in variants {
+            read += 1;
+            if let Err(why) = check_code(code) {
+                wrong.push(format!("{kernel}: {why} ({symbol})"));
+            }
+        }
+    }
+    if wrong.is_empty() {
+        Ok(read)
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+/// Every kernel launched early in `sources` must be listed, unless this library doesn't contain it.
+pub fn check_launches(
+    kernels: &[&str],
+    in_library: &BTreeSet<String>,
+    sources: &[(String, String)],
+) -> Result<(), String> {
+    let declared: BTreeSet<&str> = sources
+        .iter()
+        .flat_map(|(_, text)| declared_kernels(text))
+        .collect();
+    let (mut launches, mut wrong) = (0, Vec::new());
+    for (path, text) in sources {
+        let file = Path::new(path)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or(path);
+        for (at, launcher) in LAUNCHERS.iter().flat_map(|l| text.match_indices(l)) {
+            if text[..at].ends_with("void ") {
+                continue; // the launcher itself
+            }
+            let name = identifier(text[at + launcher.len()..].trim_start());
+            launches += 1;
+            let listed = |n: &str| kernels.contains(&n);
+            let variable = LAUNCHED_AS
+                .iter()
+                .find(|(f, v, _)| *f == file && *v == name);
+            if listed(name) || variable.is_some_and(|(_, _, names)| names.iter().all(|n| listed(n)))
+            {
+                continue;
+            }
+            if in_library.contains(name) {
+                wrong.push(format!(
+                    "{file} launches {name} early: add it to EARLY_START_KERNELS"
+                ));
+            } else if !declared.contains(name) {
+                wrong.push(format!(
+                    "{file} launches through `{name}`: name its kernels in LAUNCHED_AS"
+                ));
+            }
+        }
+    }
+    if launches == 0 {
+        wrong.push("no early launch found in the sources".into());
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+fn identifier(text: &str) -> &str {
+    &text[..text
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(text.len())]
+}
+
+fn declared_kernels(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices("__global__").filter_map(|(at, word)| {
+        let mut rest = &text[at + word.len()..];
+        loop {
+            rest = &rest[rest.find(|c: char| c.is_ascii_alphabetic() || c == '_')?..];
+            let name = identifier(rest);
+            rest = &rest[name.len()..];
+            if name == "__launch_bounds__" {
+                rest = &rest[rest.find(')')?..];
+            } else if rest.trim_start().starts_with('(') {
+                return Some(name);
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_names_are_unique_and_variables_stand_for_listed_kernels() {
+        let unique: BTreeSet<_> = EARLY_START_KERNELS.iter().collect();
+        assert_eq!(unique.len(), EARLY_START_KERNELS.len());
+        for name in LAUNCHED_AS.iter().flat_map(|(_, _, names)| *names) {
+            assert!(EARLY_START_KERNELS.contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn mangled_names() {
+        for (symbol, name) in [
+            (
+                "_Z13mul_mat_vec_qIL9ggml_type2ELi1ELb0ELb0ELb0EEvPKvS2_",
+                "mul_mat_vec_q",
+            ),
+            ("_ZL16dsv4_hc_comb_f32PKfS0_S0_Pfl", "dsv4_hc_comb_f32"),
+            (
+                "_ZN12_GLOBAL__N_111silu_kernelI13__nv_bfloat16EEvPKT_PS2_l",
+                "silu_kernel",
+            ),
+            ("_Z9by_struct4DescPf", "by_struct"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(kernel_name(symbol), name);
+        }
+    }
+
+    // testdata/early_start.cu, compiled by the pinned nvcc and printed by its cuobjdump.
+    const GOOD: &[&str] = &["waits_first", "waits_after_a_branch", "only_complains"];
+    const BROKEN: &[(&str, &str)] = &[
+        ("never_waits", "comes before the wait"),
+        ("reads_first", "comes before the wait"),
+        ("writes_first", "comes before the wait"),
+        ("waits_on_one_path", "comes before the wait"),
+        ("does_nothing", "never waits"),
+        ("complains_and_writes", "this check can't follow it"),
+    ];
+    const SASS: &[&str] = &[
+        include_str!("../testdata/early_start.sm90.sass"),
+        include_str!("../testdata/early_start.sm120.sass"),
+    ];
+
+    #[test]
+    fn a_kernel_that_does_not_wait_first_is_caught() {
+        for sass in SASS {
+            let all: Vec<&str> = GOOD
+                .iter()
+                .copied()
+                .chain(BROKEN.iter().map(|b| b.0))
+                .collect();
+            let (names, code) = read_sass(sass.as_bytes(), &all).unwrap();
+            assert_eq!(names.len(), all.len(), "{names:?}");
+            assert_eq!(check_sass(GOOD, &code), Ok(GOOD.len()));
+            for (kernel, why) in BROKEN {
+                let said = check_sass(&[*kernel], &code).unwrap_err();
+                assert!(said.contains(why), "{kernel}: {said}");
+            }
+            assert!(
+                check_sass(&["renamed"], &code)
+                    .unwrap_err()
+                    .contains("not in this library")
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_of_an_unlisted_kernel_is_caught() {
+        let check = |call: &str| {
+            let text = format!(
+                "template <typename T> __global__ void __launch_bounds__(256) listed_kernel(T* x) {{}}\n\
+                 static __global__ void new_kernel(float* x) {{}}\n__global__ void unused_kernel() {{}}\n{call}"
+            );
+            let library = ["listed_kernel", "new_kernel"].map(str::to_string).into();
+            check_launches(&["listed_kernel"], &library, &[("x/new.cu".into(), text)])
+        };
+        assert_eq!(
+            check("strassen::launch(listed_kernel<float>, 1, 256, s, x);"),
+            Ok(())
+        );
+        assert_eq!(
+            check("ggml_cuda_kernel_launch(\n  unused_kernel, lp);"),
+            Ok(())
+        );
+        assert!(
+            check("strassen::launch(new_kernel, 1, 256, s, x);")
+                .unwrap_err()
+                .contains("add it to")
+        );
+        assert!(
+            check("ggml_cuda_kernel_launch(kernel, lp);")
+                .unwrap_err()
+                .contains("LAUNCHED_AS")
+        );
+        assert!(check("").unwrap_err().contains("no early launch"));
+    }
+}

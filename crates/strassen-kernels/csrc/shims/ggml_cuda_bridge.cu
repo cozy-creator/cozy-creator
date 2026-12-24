@@ -23,6 +23,7 @@
 #include "lightning-indexer.cuh"
 #include "ggml/exceptions.hpp"
 #include "ggml/internal.cuh"
+#include "launch.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -122,11 +123,11 @@ bool ggml_cuda_pool_debug_enabled() {
 }
 
 #if defined(GGML_CUDA_USE_PDL)
+// Asked right before each launch through `ggml_cuda_kernel_launch`. The kernels upstream launches that way all wait
+// (`EARLY_START_KERNELS`); the others never ask.
 bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
     (void) kernel;
-    // Disabled intentionally so vendored ggml-cuda kernels never overlap via Hopper/Blackwell
-    // PDL with Cozy's non-PDL custom kernels on the shared compute stream.
-    return false;
+    return strassen::next_kernel_may_start_early();
 }
 #endif
 

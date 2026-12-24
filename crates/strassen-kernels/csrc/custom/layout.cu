@@ -4,6 +4,7 @@
 
 #include "cuda_common.cuh"
 #include "kernel_table.hpp"
+#include "launch.cuh"
 
 using namespace strassen_kernels_detail;
 
@@ -181,6 +182,8 @@ __global__ void cast_kernel(
     const SrcT* src,
     DstT* dst,
     int64_t count) {
+    strassen::let_next_kernel_start();
+    strassen::wait_for_previous_kernel();
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < count;
@@ -536,45 +539,35 @@ STRASSEN_EXPORT int cast(
     const int pair = src_dtype * 3 + dst_dtype;
     switch (pair) {
         case 0:  // F32 -> F32
-            cast_kernel<float, float><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<float, float>, blocks, kThreads, stream,
                 static_cast<const float*>(src), static_cast<float*>(dst), count);
-            break;
         case 1:  // F32 -> BF16
-            cast_kernel<float, __nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<float, __nv_bfloat16>, blocks, kThreads, stream,
                 static_cast<const float*>(src), static_cast<__nv_bfloat16*>(dst), count);
-            break;
         case 2:  // F32 -> FP16
-            cast_kernel<float, __half><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<float, __half>, blocks, kThreads, stream,
                 static_cast<const float*>(src), static_cast<__half*>(dst), count);
-            break;
         case 3:  // BF16 -> F32
-            cast_kernel<__nv_bfloat16, float><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<__nv_bfloat16, float>, blocks, kThreads, stream,
                 static_cast<const __nv_bfloat16*>(src), static_cast<float*>(dst), count);
-            break;
         case 4:  // BF16 -> BF16
-            cast_kernel<__nv_bfloat16, __nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<__nv_bfloat16, __nv_bfloat16>, blocks, kThreads, stream,
                 static_cast<const __nv_bfloat16*>(src), static_cast<__nv_bfloat16*>(dst), count);
-            break;
         case 5:  // BF16 -> FP16
-            cast_kernel<__nv_bfloat16, __half><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<__nv_bfloat16, __half>, blocks, kThreads, stream,
                 static_cast<const __nv_bfloat16*>(src), static_cast<__half*>(dst), count);
-            break;
         case 6:  // FP16 -> F32
-            cast_kernel<__half, float><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<__half, float>, blocks, kThreads, stream,
                 static_cast<const __half*>(src), static_cast<float*>(dst), count);
-            break;
         case 7:  // FP16 -> BF16
-            cast_kernel<__half, __nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<__half, __nv_bfloat16>, blocks, kThreads, stream,
                 static_cast<const __half*>(src), static_cast<__nv_bfloat16*>(dst), count);
-            break;
         case 8:  // FP16 -> FP16
-            cast_kernel<__half, __half><<<blocks, kThreads, 0, stream>>>(
+            return strassen::launch(cast_kernel<__half, __half>, blocks, kThreads, stream,
                 static_cast<const __half*>(src), static_cast<__half*>(dst), count);
-            break;
         default:
             return static_cast<int>(cudaErrorInvalidValue);
     }
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int copy_strided(

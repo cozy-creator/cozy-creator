@@ -27,6 +27,10 @@ libnvvm_path = "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.51-archive.zi
 libnvvm_sha256 = "ef2a24cf40f9394e2f13df5a8a7315c65325103006a53692cd12b8c48431e372"
 libnvfatbin_path = "libnvfatbin/windows-x86_64/libnvfatbin-windows-x86_64-13.2.51-archive.zip"
 libnvfatbin_sha256 = "f566db14bf16c4a0400e2f93378e2adb11cfac63da2cefc34274093326f30b5a"
+cuda_cuobjdump_path = "cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-13.2.51-archive.zip"
+cuda_cuobjdump_sha256 = "85df7d24fa3dc534be028b655d77ec778f854eb3d9cef82b004bea65fe320976"
+cuda_nvdisasm_path = "cuda_nvdisasm/windows-x86_64/cuda_nvdisasm-windows-x86_64-13.2.51-archive.zip"
+cuda_nvdisasm_sha256 = "6d0e586686edf08164d1ef4b1af0defb9b65fc3dc27c19dec226b7e50a3c7a13"
 cudnn_version = "9.29.0.40"
 
 [macos]
