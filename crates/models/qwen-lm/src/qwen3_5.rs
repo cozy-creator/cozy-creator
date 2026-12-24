@@ -923,7 +923,6 @@ pub const MODEL: Lm = Lm {
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
-        auto: true,
     }),
 };
 

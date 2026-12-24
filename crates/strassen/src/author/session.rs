@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::HostTensor;
 use crate::author::llm::{
-    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, RecordedLmGraph,
+    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, ModelState, RecordedLmGraph,
 };
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
@@ -1220,7 +1220,7 @@ impl AuthorSession {
     pub(crate) fn lookup_llm_prefix(
         &mut self,
         query: &LlmPrefixQuery,
-    ) -> Option<crate::author::llm::CachedPrefixHit> {
+    ) -> Option<(usize, ModelState<DeviceTensorId>)> {
         self.llm_prefix_cache.lookup_best(query)
     }
 

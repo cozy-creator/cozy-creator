@@ -640,8 +640,8 @@ fn m1_qwen3_chat_64_tokens_crossing_256_cell_boundary_zero_rerecords() {
         "expected exactly 3 structural recordings (prefill, decode@256, decode@512), got {stats:?}"
     );
     assert_eq!(
-        stats.graph_reuses, 61,
-        "expected 61 warm graph reuses across 63 decode forwards, got {stats:?}"
+        stats.graph_reuses, 62,
+        "decode@256 is recorded before the prompt is read, decode@512 on its way: {stats:?}"
     );
     assert_eq!(
         stats.kv_grows, 1,
