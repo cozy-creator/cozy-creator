@@ -960,6 +960,7 @@ mod tests {
                             code: String::new(),
                             message: String::new(),
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics::default()),
                         ..Default::default()
@@ -1077,6 +1078,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         })));
         assert!(invoke.ok && invoke.quiescent);
 
@@ -1380,6 +1382,7 @@ mod tests {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
+                    resume_checkpoint: None,
                 })),
                 &mut Baseline,
             )

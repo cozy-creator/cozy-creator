@@ -15,7 +15,7 @@ pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 10] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "enhanced", "approved", "takes", "rev"];
+pub const KEYS: [&str; 11] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "rewriter", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -116,7 +116,7 @@ pub struct Applied {
     /// What it fixed and went on: a value clamped into its range, a mention of nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Said>,
-    /// What it left as it is: a take's own fields, which are read-only.
+    /// What it left as it is: a take's own fields and a rewritten prompt, which are read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Said>,
     /// What the project changed since a node's rev that the file left as it was: the project's stands, and the file is rewritten to say so.
@@ -229,19 +229,11 @@ pub fn schema(tools: &[Tool]) -> Value {
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
         ("attached_to".to_owned(), json!({"type": ["string", "null"], "description": "Text node only: host node name to attach beside on the canvas (layout metadata only; never a generation input)"})),
         ("collapsed".to_owned(), json!({"type": "boolean", "description": "Text node only: collapse the note to a compact strip on the canvas"})),
+        ("rewriter".to_owned(), json!({"type": ["string", "null"], "description": "What rewrites its prompt before a render: `off` sends the prompt as you wrote it, `qwen4` or `native` picks one, null leaves it to Settings"})),
         ("enhanced".to_owned(), json!({
             "type": ["object", "null"],
-            "description": "Per-model enhanced prompts keyed by model identity (`<tool>` or `<tool>@<checkpoint>`). A render sends the active model's draft only while the node shows it (`active`) and it was written from the node's current original prompt and references (`basis`); otherwise the original prompt runs.",
-            "additionalProperties": {
-                "type": ["object", "null"],
-                "properties": {
-                    "prompt": {"type": ["string", "null"], "description": "Enhanced positive prompt for this model"},
-                    "negative_prompt": {"type": ["string", "null"], "description": "Enhanced negative prompt for this model"},
-                    "active": {"type": ["boolean", "null"], "description": "The node shows this draft instead of the original prompt"},
-                    "basis": {"type": ["string", "null"], "description": "What the draft was written from: the node's `basis` then. A different one makes it stale"}
-                },
-                "additionalProperties": false
-            }
+            "readOnly": true,
+            "description": "What the rewriter wrote from the prompt, by model (`<tool>` or `<tool>@<checkpoint>`). A render doesn't send one that says `active: false`: something it was written from has changed, or the box skips the rewrite or uses another model. It isn't for writing your own: put your own words in the prompt and set `rewriter: off`",
         })),
         ("approved".to_owned(), json!({"type": ["integer", "null"], "minimum": 1, "description": "The take it stands on"})),
         ("takes".to_owned(), json!({"type": "array", "items": {"$ref": "#/$defs/take"}})),
@@ -428,7 +420,8 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),
         row("collapsed", "text node only: true to collapse on the canvas"),
         row("<tool id>", "the tool's id IS the YAML key (not `tool:`), mapping to its fields, model slots and loras: cozy explain <tool id>"),
-        row("enhanced", "per-model enhanced prompts ({<model_key>: {prompt, negative_prompt, active, basis}})"),
+        row("rewriter", "off sends the prompt as you wrote it; null leaves rewriting it to Settings"),
+        row("enhanced", "read-only: what the rewriter wrote from the prompt, by model. active: false is one a render won't send"),
         row("approved", "a take number, or null"),
         row("takes", "read-only; an entry with only file: imports that file as the next take"),
         row("rev", "read-only: what apply merges against"),

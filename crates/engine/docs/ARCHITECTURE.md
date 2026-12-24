@@ -97,7 +97,7 @@ code is still not sandboxed.
 | `native_executor.rs` | Native Rust executor discovery and dispatch (`cozy __cozy_runtime` for Strassen/LLM models and `.wasm` plugins, isolated `cozy __cozy_wasm_gpu_worker` for custom GPU kernels) | `NativeExecutor`, `ResolvedRuntime` | E |
 | `registry.rs` | Runtime self-description registry (`cozy __cozy_runtime --describe` -> `GET /v1/packages`) | `Builtins` | D1 |
 | `machine/` | Launch grant, lifetime identity, readiness receipt, idle lifecycle (a rental's release, this computer's exit), supervision, SSH, runtime/sidecar updates (`update.rs`, `local_sidecars.rs`), RC auto-update, peer pairing (`pair.rs`), and the direct player endpoint (`player.rs`) | `Grant`, `Readiness`, `Lifecycle` | D2 |
-| `scheduler/` | Zero-CUDA deterministic Option B multi-GPU scheduler (`Core::apply`), WAL event log (`cozy machine replay`), elastic gang placement, preemption, and host budget | `Core`, `Event`, `Command` | D2 |
+| `scheduler/` | Zero-CUDA deterministic Option B unified GPU scheduler (`allocate.rs`, `core.rs`, `shell.rs`), WAL event log (`cozy machine replay`), unified gang resize/pause (`W -> 0..K`), and host budget | `Core`, `Event`, `Command`, `plan_allocation` | D2 |
 | `catalog.rs` | Immutable package environment generations and their holds | `Catalog`, `Generation`, `HeldGeneration` | D1 |
 | `service.rs` | Sole dispatch policy (CPU parallelism, one GPU slot, startup GPU fences) | `Service` | B2 |
 | `calls.rs` | Child calls (the seam broker): each call a run, canceled with its parent; each attempt's weights grant | `Calls`, `Caller` | G |

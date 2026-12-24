@@ -4024,6 +4024,16 @@ impl Held<'_> {
     }
 }
 
+/// The tokens that begin and end a call.
+fn call_tokens(tok: &Tokenizer) -> Option<(u32, u32)> {
+    tok.token_to_id(CALL).zip(tok.token_to_id(CALL_END))
+}
+
+/// Whether `bytes` go on with the character `begun`: any others are kept as U+FFFD, which isn't what was held to the rules.
+fn spells(begun: &[u8], bytes: &[u8]) -> bool {
+    (begun.is_empty() && bytes.is_ascii()) || std::str::from_utf8(&[begun, bytes].concat()).map_or_else(|e| e.error_len().is_none(), |_| true)
+}
+
 /// Leaves the `most` likeliest tokens (0: all) after which an answer that fits is still possible.
 fn keep_to(
     logits: &mut [f32],
@@ -4036,7 +4046,7 @@ fn keep_to(
     const LIKELY: usize = 1024;
     let (op, tags) = match held {
         Held::Schema(_) => ("Grammar::JsonSchema", None),
-        Held::Calls(_) => ("Grammar::Calls", tok.token_to_id(CALL).zip(tok.token_to_id(CALL_END))),
+        Held::Calls(_) => ("Grammar::Calls", call_tokens(tok)),
     };
     let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
     let written = stream.written();
@@ -4044,9 +4054,10 @@ fn keep_to(
     let ends = end_token_ids(tok);
     // The newlines after a thought aren't kept, so they make no room for more blanks.
     let skips = stream.skip_newlines && written.is_empty();
+    let begun = std::str::from_utf8(&written).err().map_or(&[][..], |e| &written[e.valid_up_to()..]);
     let fits = |bytes: &[u8], tags: bool| {
         let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
-        read.with(&bytes[skipped..], tags).is_some()
+        spells(begun, bytes) && read.with(&bytes[skipped..], tags).is_some()
     };
     // Qwen3's template leaves it to the model to begin its thought.
     let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
@@ -4649,6 +4660,17 @@ impl StreamAccumulator {
                 break;
             }
         }
+    }
+
+    /// Feeds one committed token: [`Self::push_bytes`] with its words.
+    fn push_token(&mut self, id: u32, tok: &Tokenizer, host: Option<&mut (dyn RequestHost + '_)>) -> Option<String> {
+        let words = tok.decode_token_bytes(id).unwrap_or_else(|| tok.id_to_token(id).unwrap_or("").as_bytes().to_vec());
+        if self.calls.is_some() && !self.in_thinking && [CALL.as_bytes(), CALL_END.as_bytes()].contains(&words.as_slice()) {
+            self.holdback.push_str(&String::from_utf8_lossy(&std::mem::take(&mut self.utf8_pending)));
+            let before = self.written().len();
+            self.calls.iter_mut().for_each(|calls| calls.tag(before));
+        }
+        self.push_bytes(&words, host)
     }
 
     /// Feed raw decoded bytes for one committed token. Returns `Some(matched_stop)` if a stop
@@ -10316,7 +10338,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         matches!(self.opts.stream, Stream::Parts),
                     );
                     let stream_acc = StreamAccumulator {
-                        calls: self.prompt.calls.clone().map(CallReader::new),
+                        calls: self.prompt.calls.clone().map(|calls| CallReader::new(calls, matches!(self.opts.grammar, Some(Grammar::Calls(Some(_)))), call_tokens(&tok).is_some())),
                         ..stream_acc
                     };
                     // About half of the tokens there is room for are kept for ending the thought and the answer.
@@ -10587,14 +10609,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             st.ttft_us = Some(st.gen_t0.elapsed().as_micros() as u64);
                         }
 
-                        let piece_bytes = st.tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
-                            st.tok
-                                .id_to_token(next_tok)
-                                .unwrap_or("")
-                                .as_bytes()
-                                .to_vec()
-                        });
-                        let matched_stop = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                        let matched_stop = st.stream_acc.push_token(next_tok, &st.tok, Some(host));
                         st.stream_acc.drain_new_events(out_events);
                         if st.first_visible_text_us.is_none()
                             && !st.stream_acc.visible_text.is_empty()
@@ -10668,15 +10683,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 .push_generated_id(first_tok, TokenKind::Text);
                             self.session.pending_token = Some(first_tok);
                             st.ttft_us = Some(st.gen_t0.elapsed().as_micros() as u64);
-                            let piece_bytes =
-                                st.tok.decode_token_bytes(first_tok).unwrap_or_else(|| {
-                                    st.tok
-                                        .id_to_token(first_tok)
-                                        .unwrap_or("")
-                                        .as_bytes()
-                                        .to_vec()
-                                });
-                            let matched_stop = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                            let matched_stop = st.stream_acc.push_token(first_tok, &st.tok, Some(host));
                             st.stream_acc.drain_new_events(out_events);
                             if st.first_visible_text_us.is_none()
                                 && !st.stream_acc.visible_text.is_empty()
@@ -11086,17 +11093,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         if verify_argmax.is_none() {
                                             probe_history_ids.push(target_tok);
                                         }
-                                        let piece_bytes = st
-                                            .tok
-                                            .decode_token_bytes(target_tok)
-                                            .unwrap_or_else(|| {
-                                                st.tok
-                                                    .id_to_token(target_tok)
-                                                    .unwrap_or("")
-                                                    .as_bytes()
-                                                    .to_vec()
-                                            });
-                                        if let Some(s) = probe_stream.push_bytes(&piece_bytes, None)
+                                        if let Some(s) = probe_stream.push_token(target_tok, &st.tok, None)
                                         {
                                             terminated_on_match = Some(StopReason::StopString(s));
                                             break;
@@ -11390,15 +11387,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             self.session
                                 .history
                                 .push_generated_id(acc_tok, TokenKind::Text);
-                            let piece_bytes =
-                                st.tok.decode_token_bytes(acc_tok).unwrap_or_else(|| {
-                                    st.tok
-                                        .id_to_token(acc_tok)
-                                        .unwrap_or("")
-                                        .as_bytes()
-                                        .to_vec()
-                                });
-                            let _ = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                            let _ = st.stream_acc.push_token(acc_tok, &st.tok, Some(host));
                             if st.first_visible_text_us.is_none()
                                 && !st.stream_acc.visible_text.is_empty()
                             {
@@ -11428,15 +11417,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 .history
                                 .push_generated_id(next_tok, TokenKind::Text);
                             self.session.pending_token = Some(next_tok);
-                            let piece_bytes =
-                                st.tok.decode_token_bytes(next_tok).unwrap_or_else(|| {
-                                    st.tok
-                                        .id_to_token(next_tok)
-                                        .unwrap_or("")
-                                        .as_bytes()
-                                        .to_vec()
-                                });
-                            let matched_stop = st.stream_acc.push_bytes(&piece_bytes, Some(host));
+                            let matched_stop = st.stream_acc.push_token(next_tok, &st.tok, Some(host));
                             st.stream_acc.drain_new_events(out_events);
                             if st.first_visible_text_us.is_none()
                                 && !st.stream_acc.visible_text.is_empty()
@@ -12938,6 +12919,36 @@ Reasoning effort is set to xhigh. Please think carefully through the task
         assert_eq!(off25.generation_prefix(), "");
     }
 
+    #[test]
+    fn a_call_is_told_by_its_tokens_wherever_they_come() {
+        let call = "\n{\"name\": \"f\"}\n";
+        let words = ["<unk>", "</think>", CALL, CALL_END, "\n", "<tool", "_call>", call, "</tool", "Well.", "<tool_call>?"];
+        let tok = Tokenizer::from_whitespace_vocab(&words);
+        let function = Function { name: "f".into(), description: String::new(), parameters: serde_json::Value::Null, strict: Some(false) };
+        let tools = Tools { functions: vec![function], choice: ToolChoice::Auto, allowed: Vec::new(), parallel: true };
+        // A stop string that begins with a newline has the stream hold newlines back.
+        for stops in [vec![], vec!["\n\nUser:".to_owned()]] {
+            let made = |ids: &[u32]| {
+                let mut stream = StreamAccumulator::new(0, "<think>\n", stops.clone(), false);
+                stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, CallForm::Json).unwrap()), false, call_tokens(&tok).is_some()));
+                ids.iter().for_each(|&id| assert_eq!(stream.push_token(id, &tok, None), None));
+                (0..words.len()).for_each(|_| assert_eq!(stream.push_bytes(b"", None), None));
+                stream.parts.iter().filter(|part| matches!(part, Part::ToolCall { .. })).count()
+            };
+            assert_eq!(made(&[2, 7, 3, 1, 4, 4, 2, 7, 3]), 1, "one in the thought is none");
+            assert_eq!(made(&[1, 9, 4, 2, 7, 3, 4, 2, 7, 3]), 2);
+            assert_eq!(made(&[1, 9, 5, 6, 7, 8, 6]), 0, "spelled by other tokens");
+            assert_eq!(made(&[1, 10, 5, 6, 4, 2, 7, 3]), 1);
+        }
+    }
+
+    #[test]
+    fn a_held_answer_goes_on_only_with_whole_characters() {
+        let e = "é".as_bytes();
+        assert!(spells(&[], b"a") && spells(&[], &e[..1]) && spells(&e[..1], &e[1..]) && spells(&e[..1], &[e[1], b'"']));
+        assert!(!spells(&[], &e[1..]) && !spells(&[], &[b'a', e[1]]) && !spells(&e[..1], b"\""));
+    }
+
     /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
     #[test]
     fn a_calls_tags_may_come_only_where_it_begins_and_ends() {
@@ -12947,7 +12958,7 @@ Reasoning effort is set to xhigh. Please think carefully through the task
             let function = Function { name: "f".into(), description: String::new(), parameters: parameters.clone(), strict: None };
             let tools = Tools { functions: vec![function], choice, allowed: Vec::new(), parallel: true };
             let mut stream = StreamAccumulator::new(0, "<think>\n", Vec::new(), false);
-            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap())));
+            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap()), answer.is_some(), false));
             stream.push_bytes(format!("{thought}{written}").as_bytes(), None);
             let mut logits = vec![0.0; tok.vocab_size()];
             let grammar = Grammar::Calls(answer.map(ToString::to_string));

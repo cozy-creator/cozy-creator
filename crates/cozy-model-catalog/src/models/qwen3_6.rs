@@ -1,9 +1,16 @@
 //! Built-in model specification for `_/qwen3.6`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, RuntimeKind,
+    SlotKind, SlotSpec, StagedMedia, entrypoint_spec,
+};
 use serde_json::Value;
 
-use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
+use crate::shared::{
+    LLM_PROMPTS_TYPE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, OPT_JSON_MAP_TYPE_JSON,
+    Q4K_Q80_WEIGHTS_OUTPUTS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON, TEXTS_RESULT_JSON,
+    quantize_entrypoint,
+};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -14,7 +21,7 @@ pub struct AskInput {
     pub images: Vec<StagedMedia>,
     #[cozy(staged_media(video), default, max_items = 16)]
     pub videos: Vec<StagedMedia>,
-    #[cozy(default, max_length = 64, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":1048576,\"min_length\":1},\"name\":\"text\",\"type\":\"str\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
+    #[cozy(default, max_length = 64, type_json = LLM_PROMPTS_TYPE_JSON)]
     pub prompts: Vec<Value>,
     #[cozy(default = "", max_length = 1048576)]
     pub system: String,
@@ -32,17 +39,17 @@ pub struct AskInput {
     pub presence_penalty: f64,
     #[cozy(default, max_length = 32)]
     pub stop: Vec<String>,
-    #[cozy(gt = 0.0, le = 30.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, le = 30.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub fps: Option<f64>,
-    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(2..=768), type_json = OPT_INT_TYPE_JSON)]
     pub min_frames: Option<i64>,
-    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(2..=768), type_json = OPT_INT_TYPE_JSON)]
     pub max_frames: Option<i64>,
-    #[cozy(range(32..=4096), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(32..=4096), type_json = OPT_INT_TYPE_JSON)]
     pub max_edge: Option<i64>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub video_end: Option<f64>,
-    #[cozy(type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
+    #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub schema: Option<Value>,
 }
 
@@ -55,7 +62,7 @@ pub struct CaptionInput {
     pub images: Vec<StagedMedia>,
     #[cozy(staged_media(video), default, max_items = 16)]
     pub videos: Vec<StagedMedia>,
-    #[cozy(default, max_length = 64, type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"max_length\":1048576,\"min_length\":1},\"name\":\"text\",\"type\":\"str\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"images\",\"type\":{\"list\":{\"asset\":\"image\"}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":16},\"default\":[],\"name\":\"videos\",\"type\":{\"list\":{\"asset\":\"video\"}},\"wire\":\"optional\"}]}}")]
+    #[cozy(default, max_length = 64, type_json = LLM_PROMPTS_TYPE_JSON)]
     pub prompts: Vec<Value>,
     #[cozy(default = "", max_length = 1048576)]
     pub system: String,
@@ -73,15 +80,15 @@ pub struct CaptionInput {
     pub presence_penalty: f64,
     #[cozy(default, max_length = 32)]
     pub stop: Vec<String>,
-    #[cozy(gt = 0.0, le = 30.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, le = 30.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub fps: Option<f64>,
-    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(2..=768), type_json = OPT_INT_TYPE_JSON)]
     pub min_frames: Option<i64>,
-    #[cozy(range(2..=768), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(2..=768), type_json = OPT_INT_TYPE_JSON)]
     pub max_frames: Option<i64>,
-    #[cozy(range(32..=4096), type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(32..=4096), type_json = OPT_INT_TYPE_JSON)]
     pub max_edge: Option<i64>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub video_end: Option<f64>,
 }
 
@@ -106,149 +113,38 @@ pub struct WriteInput {
     pub seed: Option<u64>,
 }
 
-const ASK_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("qwen/qwen3.6-35b-a3b@0.1.0"),
-        class: Some("VisionLM"),
-        components: &["model"],
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const CAPTION_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("qwen/qwen3.6-35b-a3b@0.1.0"),
-        class: Some("VisionLM"),
-        components: &["model"],
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const WRITE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("qwen/qwen3.6-35b-a3b@0.1.0"),
-        class: Some("VisionLM"),
-        components: &["model"],
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "q4_k",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q8_0",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
+const SLOTS: &[SlotSpec] = &[SlotSpec {
+    name: "model",
+    kind: SlotKind::VisionEncoder,
+    required: true,
+    default_ref: Some("qwen/qwen3.6-35b-a3b@0.1.0"),
+    class: Some("VisionLM"),
+    components: &["model"],
+    component_use: &[("ask", &["model"])],
+    phase: Some("decode"),
+    min_bits: Some(4),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+}];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<AskInput>(OutputKind::Text)
-        .with_slots(ASK_SLOTS)
+        .with_slots(SLOTS)
         .with_module("qwen3_6")
         .with_memoize(true, &[])
         .with_result_json(TEXTS_RESULT_JSON),
     entrypoint_spec::<CaptionInput>(OutputKind::Text)
-        .with_slots(CAPTION_SLOTS)
+        .with_slots(SLOTS)
         .with_module("qwen3_6")
         .with_memoize(true, &[])
         .with_result_json(TEXTS_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
     entrypoint_spec::<WriteInput>(OutputKind::Text)
-        .with_slots(WRITE_SLOTS)
+        .with_slots(SLOTS)
         .with_module("qwen3_6")
         .with_memoize(true, &["seed"])
         .with_tool("Write", "text")
         .with_result_json(TEXT_RESULT_JSON),
-];
-
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "q8_0",
-        lane: "q8_0",
-        export: "Q8_0",
-        fingerprint: "sha256:eeee2d26a862347e194afe9590ab0096d04da5033545ab0e676ec91451aee3dc",
-        calibrate: None,
-        model_class: "VisionLM",
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight", "model.mtp.layers.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "q4_k",
-        lane: "q4_k",
-        export: "Q4_K",
-        fingerprint: "sha256:83f85c044bc851f505900ef730b91067469115e0a053f4d3fa5e95d482092e9d",
-        calibrate: None,
-        model_class: "VisionLM",
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight", "model.mtp.layers.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("model.model.language_model.layers.*.mlp.*", "ggml.q4_k"),
-                ("model.mtp.layers.*.mlp.*", "ggml.q4_k"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-];
-
-const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
-    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
 ];
 
 /// Canonical specification for `_/qwen3.6`.
@@ -264,12 +160,12 @@ pub const SPEC: ModelSpec = ModelSpec {
     family: "llm",
     application: "qwen3_6:app",
     entrypoints: ENTRYPOINTS,
-    slots: ASK_SLOTS,
+    slots: SLOTS,
     parallel_degrees: &[1],
     canvas: None,
     prompting: PromptingSpec::NONE,
     prompting_profiles: &[],
     prompt_guide: None,
-    recipes: RECIPES,
-    retired_fields: RETIRED_FIELDS,
+    recipes: super::qwen3::RECIPES,
+    retired_fields: RETIRED_INSTRUCTIONS,
 };

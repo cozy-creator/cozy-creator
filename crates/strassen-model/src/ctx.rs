@@ -306,6 +306,11 @@ pub struct InvokeMeta {
     pub operation_name: Option<String>,
     /// Explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
     pub authority_scope: Option<String>,
+    /// Optional host checkpoint bytes loaded from `Invoke.resume_checkpoint` (`cr-497`).
+    pub resume_checkpoint: Option<Arc<[u8]>>,
+    /// Target file path inside the active invocation's spool dir where rank 0 atomically writes
+    /// its step-boundary checkpoint on `Request::finish_paused` (`cr-497`).
+    pub pause_checkpoint_path: Option<PathBuf>,
 }
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -122,7 +122,6 @@ export interface EnhanceAssetResponse {
   prompt?: string
   rewriter?: string | null
   rewriter_label?: string | null
-  manual?: boolean
   reused?: boolean
   timing_ms?: number
   note?: string

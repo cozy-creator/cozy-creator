@@ -20,9 +20,10 @@
 //! What the model thinks is a `reasoning` item before its message, streamed as `response.reasoning_text.delta`; it's never in the answer.
 //! `tools` are functions the model may call, also in a `namespace`, and Cozy runs none of them: an answer's `function_call` items are the
 //! app's to run, and the conversation goes on with a `function_call_output` for each, in `input` or after `previous_response_id`.
-//! `tool_choice` and `parallel_tool_calls` hold as they say, and a function's arguments to its schema unless it says `strict: false`. A
-//! call is said whole once the run ends: what can't be read as one is words. OpenAI's own tools aren't here: a request for one is
-//! refused, but web search, which agents ask for with every request, is left out. The response's `tools` are those the model was given.
+//! `tool_choice` and `parallel_tool_calls` hold as they say. A function's arguments are held to its schema, but for `strict: false`, or no
+//! `strict` and a schema with a rule that can't be held (`pattern`, `oneOf`): those are as the model wrote them. A call is said whole once
+//! the run ends: what can't be read as one is words. OpenAI's own tools aren't here: a request for one is refused, but web search, which
+//! agents ask for with every request, is left out. The response's `tools` are those the model was given.
 mod functions;
 
 use std::{collections::VecDeque, convert::Infallible, sync::Arc};

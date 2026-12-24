@@ -27,6 +27,8 @@ const FAR: f64 = (1u128 << 64) as f64;
 /// Ways kept at once. `anyOf` inside itself can double them at each level until a later property tells
 /// them apart; past this the first ones go on, so an answer still fits but has fewer shapes to choose from.
 const MAX_WAYS: usize = 32;
+/// Schemas inside each other, `$ref` by `$ref` too.
+const MAX_DEPTH: usize = 256;
 
 static ANYTHING: LazyLock<Value> = LazyLock::new(|| Value::Object(Map::new()));
 
@@ -44,7 +46,7 @@ impl JsonSchema {
         let root: Value = serde_json::from_str(text)
             .map_err(|e| Refused::Invalid(format!("invalid JSON schema: {e}")))?;
         let mut met = Vec::new();
-        check(&root, &root, "$", &mut met)?;
+        check(&root, &root, "$", 0, &mut met)?;
         if let Some(at) = endless(&root, &met) {
             return Err(Refused::Invalid(format!("an answer that fits would never end at '{at}'")));
         }
@@ -96,10 +98,7 @@ pub(crate) fn unquoted(root: &Value, name: &str, text: &str) -> Value {
         let named = rules.get("properties").and_then(|named| named.get(name));
         named.or_else(|| rules.get("additionalProperties").filter(|rules| rules.is_object()))
     });
-    let mut kinds = Vec::new();
-    if let Some(rules) = rules {
-        kinds_of(root, rules, 0, &mut kinds);
-    }
+    let kinds = rules.map(|rules| kinds_of(root, rules)).unwrap_or_default();
     let words = Value::from(text);
     let json = match text.trim() {
         "True" => Some(true.into()),
@@ -121,43 +120,46 @@ pub(crate) fn unquoted(root: &Value, name: &str, text: &str) -> Value {
 }
 
 /// The kinds of value `rules` name, in their order; none if they don't say.
-fn kinds_of<'s>(root: &'s Value, rules: &'s Value, depth: u8, kinds: &mut Vec<&'s str>) {
-    const DEEPEST: u8 = 8;
-    if depth > DEEPEST {
-        return;
+fn kinds_of<'s>(root: &'s Value, rules: &'s Value) -> Vec<&'s str> {
+    let (mut left, mut met, mut kinds) = (vec![rules], HashSet::new(), Vec::new());
+    while let Some(rules) = left.pop() {
+        if !met.insert(ptr::from_ref(rules)) {
+            continue;
+        }
+        if rules.get("type").is_some() {
+            kinds.extend(types(rules));
+        } else if rules.get("properties").is_some() {
+            kinds.push("object");
+        } else if rules.get("items").is_some() {
+            kinds.push("array");
+        } else {
+            let listed = rules.get("enum").and_then(Value::as_array).into_iter().flatten().chain(rules.get("const"));
+            kinds.extend(listed.map(|value| match value {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }));
+            let any = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| rules.get(*key)?.as_array()).flatten();
+            let inner: Vec<_> = rules.get("$ref").and_then(|to| referred(root, to)).into_iter().chain(any).collect();
+            left.extend(inner.into_iter().rev());
+        }
     }
-    let inner = |kinds: &mut Vec<&'s str>| {
-        let target = rules.get("$ref").and_then(|to| referred(root, to));
-        let any = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| rules.get(*key)?.as_array()).flatten();
-        target.into_iter().chain(any).for_each(|rules| kinds_of(root, rules, depth + 1, kinds));
-    };
-    let listed = rules.get("enum").and_then(Value::as_array).into_iter().flatten().chain(rules.get("const"));
-    if rules.get("type").is_some() {
-        kinds.extend(types(rules));
-    } else if rules.get("properties").is_some() {
-        kinds.push("object");
-    } else if rules.get("items").is_some() {
-        kinds.push("array");
-    } else {
-        inner(kinds);
-        kinds.extend(listed.map(|value| match value {
-            Value::Null => "null",
-            Value::Bool(_) => "boolean",
-            Value::Number(_) => "number",
-            Value::String(_) => "string",
-            Value::Array(_) => "array",
-            Value::Object(_) => "object",
-        }));
-    }
+    kinds
 }
 
 /// Everything in `schema` is followed by [`Reading`], and some value fits it: any other is refused
 /// before the model runs. Leaves each schema it `met`, and where.
-fn check<'s>(root: &'s Value, schema: &'s Value, at: &str, met: &mut Vec<(&'s Value, String)>) -> Result<(), Refused> {
+fn check<'s>(root: &'s Value, schema: &'s Value, at: &str, depth: usize, met: &mut Vec<(&'s Value, String)>) -> Result<(), Refused> {
     let invalid = |why: &str| Err(Refused::Invalid(format!("{why} at '{at}'")));
     let Some(rules) = schema.as_object() else {
         return invalid("a JSON schema must be an object");
     };
+    if depth > MAX_DEPTH {
+        return Err(Refused::Unsupported(format!("the JSON schema has more than {MAX_DEPTH} schemas inside each other")));
+    }
     met.push((schema, at.into()));
     const NOTES: &[&str] = &[
         "$schema", "$id", "$comment", "$defs", "definitions", "title", "description", "default",
@@ -200,12 +202,12 @@ fn check<'s>(root: &'s Value, schema: &'s Value, at: &str, met: &mut Vec<(&'s Va
             "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties"
             | "maxProperties" => rule.is_u64(),
             "items" => {
-                check(root, rule, &format!("{at}.items"), met)?;
+                check(root, rule, &format!("{at}.items"), depth + 1, met)?;
                 true
             }
             "additionalProperties" => {
                 if !rule.is_boolean() {
-                    check(root, rule, &format!("{at}.additionalProperties"), met)?;
+                    check(root, rule, &format!("{at}.additionalProperties"), depth + 1, met)?;
                 }
                 true
             }
@@ -214,13 +216,13 @@ fn check<'s>(root: &'s Value, schema: &'s Value, at: &str, met: &mut Vec<(&'s Va
                     return invalid("'properties' must be an object");
                 };
                 for (name, rule) in named {
-                    check(root, rule, &format!("{at}.properties.{name}"), met)?;
+                    check(root, rule, &format!("{at}.properties.{name}"), depth + 1, met)?;
                 }
                 true
             }
             "anyOf" => {
                 for (n, rule) in rule.as_array().into_iter().flatten().enumerate() {
-                    check(root, rule, &format!("{at}.{key}[{n}]"), met)?;
+                    check(root, rule, &format!("{at}.{key}[{n}]"), depth + 1, met)?;
                 }
                 list(&|_| true)
             }
@@ -229,7 +231,7 @@ fn check<'s>(root: &'s Value, schema: &'s Value, at: &str, met: &mut Vec<(&'s Va
                     return Err(Refused::Unsupported(format!("'$ref' {rule} at '{at}' isn't in this schema")));
                 };
                 if !met.iter().any(|(one, _)| ptr::eq(*one, target)) {
-                    check(root, target, &format!("{at}.$ref"), met)?;
+                    check(root, target, &format!("{at}.$ref"), depth + 1, met)?;
                 }
                 true
             }
@@ -628,9 +630,13 @@ fn is_a(value: &Value, kind: &str) -> bool {
 
 /// The only values `rules` allow, if they list them: those that meet every other rule too.
 fn listed_values<'s>(root: &Value, rules: &'s Value) -> Option<Vec<&'s Value>> {
-    let one = rules.get("const").map(std::slice::from_ref);
-    let all = one.or_else(|| rules.get("enum").and_then(Value::as_array).map(Vec::as_slice))?;
-    Some(all.iter().filter(|value| fits(root, rules, value)).collect())
+    let listed = rules.get("enum").and_then(Value::as_array);
+    let all: &[Value] = match rules.get("const") {
+        Some(only) if listed.is_some_and(|all| !all.contains(only)) => &[],
+        Some(only) => std::slice::from_ref(only),
+        None => listed?.as_slice(),
+    };
+    Some(all.iter().filter(|value| meets(root, rules, value)).collect())
 }
 
 fn spellings(root: &Value, rules: &Value) -> Option<Vec<String>> {
@@ -640,41 +646,45 @@ fn spellings(root: &Value, rules: &Value) -> Option<Vec<String>> {
 /// Whether `value`, whole, meets every rule.
 pub(crate) fn fits(root: &Value, rules: &Value, value: &Value) -> bool {
     choices(root, rules).into_iter().any(|rules| {
-        let sized = |size: usize, least: &str, most: &str| {
-            let limit = |key: &str| rules.get(key).and_then(Value::as_u64);
-            (limit(least).unwrap_or(0)..=limit(most).unwrap_or(u64::MAX)).contains(&(size as u64))
-        };
-        let meets = match value {
-            Value::Number(n) => {
-                let to = |key: &str| rules.get(key).and_then(Value::as_number).map(|bound| compare(n, bound));
-                to("minimum").is_none_or(Ordering::is_ge)
-                    && to("maximum").is_none_or(Ordering::is_le)
-                    && to("exclusiveMinimum").is_none_or(Ordering::is_gt)
-                    && to("exclusiveMaximum").is_none_or(Ordering::is_lt)
-            }
-            Value::String(text) => sized(text.chars().count(), "minLength", "maxLength"),
-            Value::Array(all) => {
-                sized(all.len(), "minItems", "maxItems")
-                    && rules.get("items").is_none_or(|rules| all.iter().all(|one| fits(root, rules, one)))
-            }
-            Value::Object(held) => {
-                sized(held.len(), "minProperties", "maxProperties")
-                    && required(rules).all(|name| held.contains_key(name))
-                    && held.iter().all(|(name, one)| {
-                        match rules.get("properties").and_then(|named| named.get(name)).or(rules.get("additionalProperties")) {
-                            Some(Value::Bool(any)) => *any,
-                            Some(rules) => fits(root, rules, one),
-                            None => true,
-                        }
-                    })
-            }
-            _ => true,
-        };
-        meets
-            && types(rules).any(|kind| is_a(value, kind))
+        meets(root, rules, value)
             && rules.get("const").is_none_or(|only| only == value)
             && rules.get("enum").and_then(Value::as_array).is_none_or(|all| all.contains(value))
     })
+}
+
+/// Whether `value` meets the rules beside a list of values, in `rules` without a `$ref` or `anyOf`.
+fn meets(root: &Value, rules: &Value, value: &Value) -> bool {
+    let sized = |size: usize, least: &str, most: &str| {
+        let limit = |key: &str| rules.get(key).and_then(Value::as_u64);
+        (limit(least).unwrap_or(0)..=limit(most).unwrap_or(u64::MAX)).contains(&(size as u64))
+    };
+    let within = match value {
+        Value::Number(n) => {
+            let to = |key: &str| rules.get(key).and_then(Value::as_number).map(|bound| compare(n, bound));
+            to("minimum").is_none_or(Ordering::is_ge)
+                && to("maximum").is_none_or(Ordering::is_le)
+                && to("exclusiveMinimum").is_none_or(Ordering::is_gt)
+                && to("exclusiveMaximum").is_none_or(Ordering::is_lt)
+        }
+        Value::String(text) => sized(text.chars().count(), "minLength", "maxLength"),
+        Value::Array(all) => {
+            sized(all.len(), "minItems", "maxItems")
+                && rules.get("items").is_none_or(|rules| all.iter().all(|one| fits(root, rules, one)))
+        }
+        Value::Object(held) => {
+            sized(held.len(), "minProperties", "maxProperties")
+                && required(rules).all(|name| held.contains_key(name))
+                && held.iter().all(|(name, one)| {
+                    match rules.get("properties").and_then(|named| named.get(name)).or(rules.get("additionalProperties")) {
+                        Some(Value::Bool(any)) => *any,
+                        Some(rules) => fits(root, rules, one),
+                        None => true,
+                    }
+                })
+        }
+        _ => true,
+    };
+    within && types(rules).any(|kind| is_a(value, kind))
 }
 
 /// Which is greater, without rounding a whole number to an `f64`.
@@ -936,6 +946,8 @@ fn first_step(bound: &Value, whole: bool, flip: bool, past: bool) -> i128 {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn ends(schema: &str, answer: &str) -> bool {
@@ -1066,6 +1078,20 @@ mod tests {
         let (deep, schema) = (r#"{"l":"#.repeat(12), JsonSchema::parse(sums).unwrap());
         assert!(schema.begin().with(deep.as_bytes()).unwrap().ways.len() <= MAX_WAYS);
         assert!(ends(sums, &format!("{deep}1{}", r#","r":1,"op":"+"}"#.repeat(12))));
+    }
+
+    #[test]
+    fn schemas_nested_without_end_are_refused_before_they_fill_the_stack() {
+        let chain = |links: usize| {
+            let next = |n: usize| if n + 1 == links { json!({"type": "null"}) } else { json!({"$ref": format!("#/$defs/{}", n + 1)}) };
+            json!({"$ref": "#/$defs/0", "$defs": (0..links).map(|n| (n.to_string(), next(n))).collect::<Map<_, _>>()}).to_string()
+        };
+        assert!(JsonSchema::parse(&chain(200)).is_ok());
+        assert!(matches!(JsonSchema::parse(&chain(50_000)), Err(Refused::Unsupported(_))));
+        let again: Value = serde_json::from_str(&chain(50_000)).unwrap();
+        assert_eq!(kinds_of(&again, &again), ["null"]);
+        let itself = json!({"anyOf": vec![json!({"$ref": "#"}); 1000]});
+        assert!(kinds_of(&itself, &itself).is_empty());
     }
 
     #[test]
