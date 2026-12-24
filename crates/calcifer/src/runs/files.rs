@@ -232,12 +232,22 @@ type Ranges = Vec<(u64, u64)>;
 static UPLOADS: LazyLock<Mutex<HashMap<(PathBuf, Digest), Begun>>> = LazyLock::new(Mutex::default);
 type Begun = (u64, Weak<Upload>);
 
+/// This computer's TensorFS store. A test process has its own beside its binary: this computer's is the user's, and one process has it at a time.
+#[cfg(not(test))]
+fn store_root() -> tensorfs::err::Result<PathBuf> {
+    tensorfs::home::resolve(None)
+}
+#[cfg(test)]
+fn store_root() -> tensorfs::err::Result<PathBuf> {
+    Ok(std::env::current_exe().unwrap().with_extension(format!("store-{}", std::process::id())))
+}
+
 /// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active,
 /// or a standalone active [`StoreWriter`] kept alive for the lifetime of the returned handle. Waits while a machine
 /// that starts or stops takes the store or gives it back.
 pub(crate) fn store() -> Result<StoreHandle, Error> {
     if let Some(w) = shared_writer() { return Ok(StoreHandle::from_shared(w)); }
-    let root = tensorfs::home::resolve(None).map_err(|e| {
+    let root = store_root().map_err(|e| {
         Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {e}."))
     })?;
     let threaded = tokio::runtime::Handle::try_current()
@@ -360,7 +370,7 @@ pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
         if let Some(path) = held_in(&store, digest) {
             return Some(path);
         }
-        let default_root = tensorfs::home::resolve(None).ok()?;
+        let default_root = store_root().ok()?;
         let same_root = platform::durable::canonical(&default_root)
             .map_or_else(|_| store.root() == default_root.as_path(), |canon| store.root() == canon.as_path());
         if !same_root {
@@ -368,7 +378,7 @@ pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
         }
         return None;
     }
-    read_only_held(&tensorfs::home::resolve(None).ok()?, digest)
+    read_only_held(&store_root().ok()?, digest)
 }
 
 fn hold_with(handle: &StoreHandle, bytes: &[u8]) -> Result<Digest, Error> {
