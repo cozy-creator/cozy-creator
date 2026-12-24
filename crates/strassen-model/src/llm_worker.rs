@@ -340,7 +340,7 @@ impl WorkerLlmHost {
         let store = Arc::new(CheckpointWeightStore::new());
         store.clear_adapters();
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
 
         let mut default_slot = if plan.default_slot.is_empty() {
             WeightSlot::DEFAULT.to_owned()
@@ -432,7 +432,7 @@ impl WorkerLlmHost {
         native_llm_slot: Option<(String, MountedNativeLlm)>,
     ) -> Result<Self> {
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
         let mut declared_roles: BTreeSet<String> = slot_configs.keys().cloned().collect();
         declared_roles.extend(tokenizers.keys().cloned());
         let mut session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();

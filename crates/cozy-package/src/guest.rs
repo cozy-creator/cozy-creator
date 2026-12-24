@@ -245,6 +245,11 @@ impl FunctionBuilder {
         self
     }
 
+    pub fn result_field(mut self, field: FieldBuilder) -> Self {
+        self.result_fields.push(field.build());
+        self
+    }
+
     pub fn calls(mut self, package: impl Into<String>, function: impl Into<String>) -> Self {
         self.calls.push(json!({
             "package": package.into(),
@@ -265,7 +270,7 @@ impl FunctionBuilder {
             obj.insert("tool".into(), json!({ "label": label }));
         }
         if let Some(summary) = self.summary {
-            obj.insert("summary".into(), Value::String(summary));
+            obj.insert("description".into(), Value::String(summary));
         }
         obj.insert("accelerator".into(), Value::Bool(self.accelerator));
         obj.insert("request".into(), json!({ "fields": self.fields }));
@@ -292,19 +297,23 @@ pub struct FieldBuilder {
 
 impl FieldBuilder {
     pub fn string(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("string".into()))
+        Self::new(name, Value::String("str".into()))
     }
 
     pub fn integer(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("integer".into()))
+        Self::new(name, Value::String("int".into()))
     }
 
     pub fn number(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("number".into()))
+        Self::new(name, Value::String("float".into()))
     }
 
     pub fn boolean(name: impl Into<String>) -> Self {
-        Self::new(name, Value::String("boolean".into()))
+        Self::new(name, Value::String("bool".into()))
+    }
+
+    pub fn null(name: impl Into<String>) -> Self {
+        Self::new(name, Value::String("null".into()))
     }
 
     pub fn asset(name: impl Into<String>, kind: impl Into<String>) -> Self {
@@ -344,14 +353,15 @@ impl FieldBuilder {
         let mut obj = Map::new();
         obj.insert("name".into(), Value::String(self.name));
         obj.insert("type".into(), self.ty);
-        if self.required {
-            obj.insert("required".into(), Value::Bool(true));
-        }
+        obj.insert(
+            "wire".into(),
+            Value::String(if self.required { "required" } else { "optional" }.into()),
+        );
         if let Some(default) = self.default {
             obj.insert("default".into(), default);
         }
         if let Some(desc) = self.description {
-            obj.insert("description".into(), Value::String(desc));
+            obj.insert("extra".into(), json!({ "doc": desc }));
         }
         Value::Object(obj)
     }
