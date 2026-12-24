@@ -481,6 +481,9 @@ struct EnhanceAssetRequest {
     /// Asked for by Refresh: written again whatever is saved.
     #[serde(default)]
     force: bool,
+    /// The machines it may use. None named: Calcifer picks.
+    #[serde(default)]
+    on: Vec<::api::calcifer::On>,
 }
 
 fn resolve_tool_interface(
@@ -714,7 +717,7 @@ pub(super) async fn enhance_asset(
                 canonical: &canonical,
                 mode,
                 project_id: Some(&project.id),
-                on: Vec::new(),
+                on: asked.on,
                 hub,
                 agreed: None,
                 speculative: asked.speculative,

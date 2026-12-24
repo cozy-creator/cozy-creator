@@ -114,7 +114,8 @@ use crate::{
 use folder::{Ask, Coming, Failed, Files, Folder, Lock, Pending, Take, Target, Tried, Version};
 use format::{ALL, Doc, Standing, State as Stand, Tool};
 use graph::name_key;
-use host::{Host, Package, Renderer};
+pub(crate) use host::Package;
+use host::{Host, Renderer};
 use jobs::{Going, Jobs, Told};
 use walker::{End, Frozen, Graph, Kind as JobKind, Named, Node, Turn};
 use tools::Canvas;
@@ -1293,12 +1294,37 @@ fn owes_work(root: &FsPath) -> bool {
     read().unwrap_or(false)
 }
 
-/// Starts the project's walker, or tells the one going that something was asked. Its board begins once the last walk's end is told.
-fn walk(api: &Arc<Api>, project: &Arc<Project>) {
+/// Takes up what `store`'s project owed when the Calcifer before this one stopped.
+pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(), Error> {
+    let project = store.project();
     let mut walking = project.walking.lock().expect("walking lock");
-    walk_under(api, project, &mut walking);
+    if !*walking {
+        owe_unsent(store)?;
+    }
+    if project.folder.lock()?.owes() {
+        walk_under(api, project, &mut walking);
+    }
+    drop(walking);
+    chat_work::go_on(api, project);
+    Ok(())
 }
 
+/// A take is noted as sent just before its run is recorded: one without a run, when no walk is going, never was, and is owed again.
+fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
+    let folder = &store.project().folder;
+    let mut unsent = vec![];
+    for (key, _) in folder.walk_now()?.pending.into_iter().filter(|(_, pending)| pending.run == 0) {
+        if store.keyed(&key).map_err(|e| Error::new(Kind::Unavailable, "project_journal", e.to_string()))?.is_none() {
+            unsent.push(key);
+        }
+    }
+    match unsent.is_empty() {
+        true => Ok(()),
+        false => folder.update_walk(|walk| unsent.iter().for_each(|key| walk.owe_again(key))),
+    }
+}
+
+/// Starts the project's walker, or tells the one going that something was asked. Its board begins once the last walk's end is told.
 fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
     if std::mem::replace(walking, true) {
         return project.asked.notify_one();
@@ -6838,7 +6864,7 @@ impl Walk {
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
             let take_verify_plan = next.take.as_ref().is_some_and(|t| t.verify_plan);
             let waited = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited);
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, waited, verify_plan: take_verify_plan, stopped: false };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, waited, verify_plan: take_verify_plan, stopped: false, take: next.take.clone() };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -7081,7 +7107,7 @@ impl Walk {
         // Its number now, whichever of several lands first, in the same write that records it pending.
         let listed = self.folder().lock()?.listed_number(&name);
         let mut stopped = false;
-        self.folder().update_walk(|walk| match stands(&walk.walk) {
+        self.folder().note_walk(|walk| match stands(&walk.walk) {
             true => {
                 let last = walk.walk.numbered.entry(name_key(&name)).or_default();
                 *last = (*last).max(listed) + 1;
@@ -7119,7 +7145,8 @@ impl Walk {
             }
         };
         crate::private_io::diagnose(&self.folder().dir, || format!("{key} ({name}) sent to {}: run {}", run.machine.as_deref().unwrap_or("-"), run.number));
-        self.folder().update_walk(|walk| match walk.pending.get_mut(key) {
+        // Lost with this computer's power, it is made again: the run is found under its key.
+        self.folder().note_walk(|walk| match walk.pending.get_mut(key) {
             Some(pending) => {
                 pending.run = run.number;
                 walk.walk.runs.insert(run.number, None);
@@ -8147,24 +8174,17 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
     }
 }
 
-/// Where `cozy run` of `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
+/// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103). Also each copy's
 /// offers, and a line for each machine that didn't answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str, release: &str, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
-    let host = Host::new(api);
-    // Its models, for placement, read as a quote reads them: nothing started, moved or updated on the first of `set` (cl-1115), which
-    // may not be where it goes; what its needs rules say `request` needs (cl-1103).
-    let first = set.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
-    let read = host.read_published(hub, &format!("{package}@{release}"), &first).await.ok();
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+    // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
-    let models = match &read {
-        Some(read) => fit::checkpoints(api, hub, read, function, &made, request).await,
-        None => vec![],
-    };
-    let named = format!("{package}/{function}@{release}");
-    let cost = match read.as_ref().zip(request) {
-        Some((read, req)) => {
+    let models = fit::checkpoints(api, hub, read, function, &made, request).await;
+    let named = read.estimated(function);
+    let cost = match request {
+        Some(req) => {
             let admitted = read.admitted().clone();
             let function = function.to_owned();
             let req = req.clone();
@@ -8176,7 +8196,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str,
         .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
-    let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), hub, read.as_ref(), function, &made).await;
+    let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), hub, Some(read), function, &made).await;
     (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said)
 }
 

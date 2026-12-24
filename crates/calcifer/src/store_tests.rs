@@ -8,7 +8,7 @@ fn store() -> Arc<Store> {
             idle: Mutex::new((0..READERS).map(|_| Connection::open_in_memory().unwrap()).collect()),
             returned: std::sync::Condvar::new(),
         },
-        durable: Durable::sqlite(),
+        durable: Durable::for_path(std::path::PathBuf::new(), false),
         path: std::path::PathBuf::from(":memory:"),
     })
 }
