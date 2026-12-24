@@ -10209,7 +10209,7 @@ mod option_b_pool_tests {
         locked.execute_batch("BEGIN IMMEDIATE").unwrap();
         let result = crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
         let error = engine.finish(&run, Outcome::Completed(result)).unwrap_err();
-        settle(&machine.service.pool().unwrap(), engine, &run, &error).unwrap();
+        settle(&machine.service.pool().unwrap(), engine, &run, &error).unwrap_err();
         engine.notify_activity();
         assert_eq!(engine.get(&run).unwrap().state, State::Running);
         locked.execute_batch("ROLLBACK").unwrap();
