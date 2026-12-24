@@ -1326,17 +1326,34 @@ impl Runs {
         }
     }
 
-    /// Refuses another caller's run that reads a checkpoint by its hash and uploads what it makes: the output keeps each weight it
-    /// didn't change as it was.
-    fn reads_no_local(&self, spec: &Spec) -> Result<(), Refused> {
+    /// Refuses another caller's run that uploads what it makes of the owner's weights: the output keeps each weight it didn't
+    /// change as it was. It asks what the run's models came to, however each was named: by hash, by a Hub, by a slot's default,
+    /// or in an adapter view. What the run `imported` from the sources it names is its caller's own.
+    fn reads_no_local(&self, spec: &Spec, plan: &Plan, imported: &[String]) -> Result<(), Refused> {
+        if spec.by_owner || spec.weights_destination.is_empty() {
+            return Ok(());
+        }
         let store = self.publisher.store();
-        let adapters = spec.models.iter().flat_map(|choice| &choice.adapters);
-        let read: Vec<ObjectRef> = (spec.models.iter())
-            .filter(|choice| choice.source.is_empty())
-            .filter_map(|choice| choice.manifest.as_ref().map(|manifest| tensorfs::sha256::hex(&manifest.digest)))
-            .chain(adapters.filter(|adapter| adapter.source.is_empty() && !adapter.manifest.is_empty()).map(|adapter| adapter.manifest.clone()))
-            .filter_map(|hash| crate::storage::held(store, &hash).ok())
-            .collect();
+        let mut ids: Vec<String> = plan.sources.iter().map(|source| source.manifest.clone()).collect();
+        for slot in &plan.slots {
+            match &slot.view {
+                Some(recipe) => ids.extend(recipe.parts()),
+                None => ids.push(slot.binding.snapshot.clone()),
+            }
+        }
+        let (mut seen, mut read) = (BTreeSet::new(), vec![]);
+        while let Some(id) = ids.pop() {
+            if imported.contains(&id) || !seen.insert(id.clone()) {
+                continue;
+            }
+            match crate::storage::view(&id) {
+                Some(view) => ids.extend(view.recipe.parts()),
+                None => read.push(crate::storage::held(store, &id).map_err(|error| {
+                    tracing::warn!("reading what a run's models are made of: {error}");
+                    refused("model_store", "this machine couldn't read its models")
+                })?),
+            }
+        }
         self.sends_no_local(spec, store, &read)
     }
 
@@ -1650,7 +1667,7 @@ impl Runs {
         // Only the installed interface says which child slots a native entrypoint runs itself: `grants` scopes them.
         let choices = if install_only { &[][..] } else { &spec.models };
         // Its plan's models are held from their resolution (`Prepared::{held,holds}`) until its call's fetch holds them (tfs-302).
-        let crate::published::Prepared { installation, plan, warnings: precision, held: resolved, holds: prepared_holds } = self.resolve(
+        let crate::published::Prepared { installation, plan, warnings: precision, imported, held: resolved, holds: prepared_holds } = self.resolve(
             actor,
             id,
             held,
@@ -1667,7 +1684,9 @@ impl Runs {
             })),
             Some(&stoppable.stop),
         )?;
-        self.reads_no_local(&spec)?;
+        if let Some(plan) = &plan {
+            self.reads_no_local(&spec, plan, &imported)?;
+        }
         let interface: Value = serde_json::from_slice(&installation.interface)
             .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
         let declared = api::interface::entrypoint(&interface, &spec.entrypoint);
@@ -3157,8 +3176,18 @@ mod model_need_tests {
     }
 
     /// The same by the machine's owner or another caller, uploading what it makes to `destination`.
+    fn asked_of(function: &str, input: Value, models: &[stored::ModelChoice], (by_owner, destination): (bool, &str)) -> Spec {
+        Spec {
+            local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
+            entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
+            attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
+            priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
+            owner: String::new(), by_owner, application: String::new(), digest: String::new(), journaled: vec![],
+        }
+    }
+
     fn prepared_for(
-        runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], (by_owner, destination): (bool, &str),
+        runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], caller: (bool, &str),
     ) -> Result<(Plan, String), Refused> {
         static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3166,14 +3195,7 @@ mod model_need_tests {
         let engine = &runs.service.engine;
         let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
         let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
-        let spec = Spec {
-            local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
-            entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
-            attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
-            priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
-            owner: String::new(), by_owner, application: String::new(), digest: String::new(), journaled: vec![],
-        };
-        runs.prepare("actor", &run, spec, &engine.stoppable(&run))?;
+        runs.prepare("actor", &run, asked_of(function, input, models, caller), &engine.stoppable(&run))?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
         let said = engine.logs(&run).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
         Ok((serde_json::from_slice(&plan.document).unwrap(), said))
@@ -3234,6 +3256,44 @@ mod model_need_tests {
             assert_eq!(ask("run", lora, (peer, "")), Ok(()), "it may run them");
             assert_eq!(ask("owner", lora, (true, hub)), Ok(()), "they are the owner's");
         }
+
+        // An adapter view of them, named by the id a run of the peer's own showed it.
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(trunks.map(|slot| local_choice(slot, "base", &["look"])));
+        let (plan, _) = prepared_for(&runs, "generate", json!({}), &models, (peer, "")).unwrap();
+        let slot = plan.slots.iter().find(|slot| slot.view.is_some()).unwrap();
+        let view = crate::storage::held(store, &slot.binding.snapshot).unwrap();
+        let digest = crate::products::unhex(&view.sha256).unwrap();
+        let choice = stored::ModelChoice { model: String::new(), manifest: Some(stored::Ref { digest, length: view.length }), ..local_choice("source", "", &[]) };
+        let sent = |models: &[stored::ModelChoice]| prepared_for(&runs, "quantize", json!({"recipe": ""}), models, (peer, hub)).map(|_| ()).map_err(|refused| refused.code);
+        assert_eq!(sent(&[choice]), Err("local_model_owner_only".into()));
+
+        // What the run imported from the sources it names is the peer's own, each part of a view by itself.
+        let parts: Vec<String> = slot.view.iter().flat_map(|view| view.parts()).chain(["text_encoder", "turbo_lora"].map(|_| crate::storage::local(store, "local/other").unwrap().unwrap().header.id())).collect();
+        let spec = asked_of("generate", json!({}), &models, (peer, hub));
+        assert!(runs.reads_no_local(&spec, &plan, &parts).is_ok());
+        assert_eq!(runs.reads_no_local(&spec, &plan, &parts[1..]).unwrap_err().code, "local_model_owner_only");
+    }
+
+    /// Nor through a slot whose default is one of them, though the peer's run names no model.
+    #[test]
+    fn a_peers_upload_is_made_of_no_local_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let mut card = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let quantize = card["functions"].as_array_mut().unwrap().iter_mut().find(|function| function["name"] == "quantize").unwrap();
+        let slot = quantize["models"].as_array_mut().unwrap().iter_mut().find(|slot| slot["path"] == "quantize.models.source").unwrap();
+        slot["default"] = "local/base".into();
+        let generation = "b".repeat(32);
+        let native = crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime"));
+        crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "_/minimax-h3", "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        runs.service.engine.bind_installation(Installation {
+            actor: "actor".into(), alias: "held".into(), generation, package: "_/minimax-h3".into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        let ask = |caller| prepared_for(&runs, "quantize", json!({"recipe": ""}), &[], caller).map(|_| ()).map_err(|refused| refused.code);
+        assert_eq!(ask((true, "someone/copy")), Ok(()), "it is the owner's");
+        assert_eq!(ask((false, "someone/copy")), Err("local_model_owner_only".into()), "whether planned anew or held");
     }
 
     #[test]
