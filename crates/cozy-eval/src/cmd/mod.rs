@@ -80,7 +80,7 @@ impl SuiteArgs {
                 Ok((suite, dir))
             }
             None => Err(EvalError::Config(
-                "a benchmark dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset fidika/dpg-bench@1.0.0` or `--dataset fidika/kontext-bench@1.0.0`), or `--manifest <path.json>` for local development"
+                "a benchmark dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset tencentqqgylab/dpg-bench@1.0.0` or `--dataset black-forest-labs/kontext-bench@1.0.0`), or `--manifest <path.json>` for local development"
                     .into(),
             )),
         }

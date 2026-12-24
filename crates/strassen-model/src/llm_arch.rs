@@ -208,6 +208,15 @@ pub trait LlmArchSpec: Send + Sync + 'static {
     /// Linked pure-math Strassen language model definition (`&'static Lm`).
     fn model(&self) -> &'static Lm;
 
+    /// Whether this architecture is qualified for in-process native diffusion text-encoder
+    /// dispatch inside `varena` (`cr-445`, `cl-1499`).
+    ///
+    /// Defaults to `false` (fail closed) until headless hidden-state extraction passes real-GPU
+    /// parity qualification.
+    fn supports_native_text_encoder(&self) -> bool {
+        false
+    }
+
     /// Optional default video sampling FPS for multimodal checkpoints of this architecture.
     fn default_video_sample_fps(&self) -> Option<f64> {
         None

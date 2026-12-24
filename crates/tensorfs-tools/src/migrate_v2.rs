@@ -1521,7 +1521,7 @@ fn untile_cublas_128x4(
 }
 
 /// Fold PyTorch `weight_norm` along dim 0 using f64 accumulation (matching
-/// `strassen_components::bigvgan::fold_weight_norm_dim0`).
+/// `minimax_h3::audio_vae::fold_weight_norm_dim0`).
 pub fn fold_weight_norm_dim0(
     weight_g: &[f32],
     weight_v: &[f32],
@@ -3107,8 +3107,10 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
                 .map(|s| s[0])
         })
         .unwrap_or(2048);
+    // `block_count` counts the MTP head's layers too.
+    let mtp_layers = gguf_u64("nextn_predict_layers");
     let num_hidden_layers = cfg_u64(text_cfg, &["num_hidden_layers"])
-        .or_else(|| gguf_u64("block_count"))
+        .or_else(|| gguf_u64("block_count").map(|all| all.saturating_sub(mtp_layers.unwrap_or(0))))
         .or_else(|| count_indexed(&shapes, "blk."))
         .unwrap_or(1);
     let head_dim = cfg_u64(text_cfg, &["head_dim"])
@@ -3252,6 +3254,9 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
         cfg_u64(text_cfg, &["hc_count"]).or_else(|| gguf_u64("hyper_connection.count"))
     {
         out.insert("hc_count".into(), json!(v));
+    }
+    if let Some(v) = mtp_layers {
+        out.insert("mtp_num_hidden_layers".into(), json!(v));
     }
     for passthrough in [
         "mtp_num_hidden_layers",
@@ -3724,16 +3729,16 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("circlestone-labs/anima@1.0.0", "anima"),
     ("conradlocke/identity-edit@0.1.0", "krea-2"),
     ("darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0", "qwen-image-2"),
-    ("deepinsight/buffalo-l@0.1.0", "sdxl"),
+    ("deepinsight/buffalo-l@0.1.1", "sdxl"),
     ("dreamfast/qwen3-vl-4b-heretic@0.1.2", "krea-2"),
     ("dreamfast/qwen3-vl-4b-heretic-fibo@0.2.0", "fibo-2"),
     ("dreamfast/qwen3-vl-4b-heretic-klein@0.2.0", "flux.3-klein"),
     ("efficient-large-model/open-h3-regenerate-2k@0.1.0", "minimax-h3"),
-    ("fal/auraface@0.1.0", "face-identity"),
+    ("fal/auraface@0.1.1", "face-identity"),
     ("fal/flux-2-dev-turbo@0.2.0", "flux-2"),
     ("google/gemma-4-e2b-it@0.2.0", "ltx-2.5"),
-    ("h94/ip-adapter-faceid-plusv2-sdxl@0.1.0", "sdxl"),
-    ("h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.0", "sdxl"),
+    ("h94/ip-adapter-faceid-plusv2-sdxl@0.1.1", "sdxl"),
+    ("h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.1", "sdxl"),
     ("h94/ip-adapter-plus-sdxl-vit-h@0.1.0", "sdxl"),
     ("hidream-ai/hidream-o1@0.1.0", "hidream-o1"),
     ("hidream-ai/hidream-o1-dev@0.1.0", "hidream-o1"),
@@ -3756,7 +3761,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("minimaxai/minimax-h3@1.0.0-rc.8", "minimax-h3"),
     ("minimaxai/minimax-h3-image@0.1.1", "minimax-h3-image"),
     ("minimaxai/minimax-h3-image-pe@0.1.0", "minimax-h3-image"),
-    ("opencv/yunet-2023mar@0.1.0", "face-identity"),
+    ("opencv/yunet-2023mar@0.1.1", "face-identity"),
     ("openmoss-team/moss-image@0.1.1", "moss-image"),
     ("openuncensored/qwen4-35b-a3b-uncensored@0.2.0", "qwen4"),
     ("patil/depth-control@0.1.0", "krea-2"),
@@ -3772,7 +3777,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("tencent/hunyuan-image-3-instruct-distil@0.1.1", "hunyuan-image-3"),
     ("tencent/hy-nomas@0.1.0", "hy-nomas"),
     ("tencent/hy-nomas-qwen2-5-vl-7b@0.1.0", "hy-nomas"),
-    ("the-database/illustrationjanai-v3detail-dat2@0.1.0", "upscale-models"),
+    ("the-database/illustrationjanai-v3detail-dat2@0.1.1", "upscale-models"),
     ("thedeoxen/moss-image-canny-controlnet@0.1.0", "moss-image"),
     ("thedeoxen/moss-image-depth-controlnet@0.1.0", "moss-image"),
     ("thedeoxen/moss-image-lineart-controlnet@0.1.0", "moss-image"),
@@ -4380,7 +4385,8 @@ mod tests {
         // 6. GGUF KV config in v1 -> complete canonical cozy config in v2
         let mut cfg = Config::new();
         cfg.insert("general.architecture".into(), json!("qwen35"));
-        cfg.insert("qwen35.block_count".into(), json!(1));
+        cfg.insert("qwen35.block_count".into(), json!(2));
+        cfg.insert("qwen35.nextn_predict_layers".into(), json!(1));
         cfg.insert("qwen35.embedding_length".into(), json!(64));
         cfg.insert("qwen35.attention.head_count".into(), json!(2));
         cfg.insert("qwen35.attention.key_length".into(), json!(32));
@@ -4437,6 +4443,7 @@ mod tests {
         let out_cfg = &v2_ck.component("model").unwrap().config;
         assert_eq!(out_cfg.get("hidden_size"), Some(&json!(64)));
         assert_eq!(out_cfg.get("num_hidden_layers"), Some(&json!(1)));
+        assert_eq!(out_cfg.get("mtp_num_hidden_layers"), Some(&json!(1)));
         assert_eq!(out_cfg.get("linear_conv_kernel_dim"), Some(&json!(4)));
 
         let parity = report.parity.unwrap();

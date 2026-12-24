@@ -849,9 +849,15 @@ Calcifer crash, a known ID whose reply is unavailable returns a typed interrupti
 or expired-result error, so the client does not repeat a possibly committed
 storage change. The user can inspect vault status and start a new operation.
 
-Completed private replies are held in memory for at most 15 minutes and can be
-discarded sooner with `DELETE` on the operation URL. Locking revokes their
-recovery secrets and old view paths. These events never go through global SSE,
+Completed private replies are held in memory for at most 15 minutes, time asleep
+included and a clock set back not counted, and can be discarded sooner with
+`DELETE` on the operation URL. The app and `cozy` send it once they have read the
+reply; `cozy` keeps one with a new recovery secret until it has shown the secret or
+saved it to `--recovery-out`. A lock discards a reply too, unless it holds a new
+recovery secret, which no other reply does: that one keeps the secret and loses the
+view path and file names. An encryption or key change that has replaced the keys
+answers `completed`: `unfinished` says what couldn't be done after it, such as
+reopening the project. These events never go through global SSE,
 history, outboxes or the ordinary response cache. The original JSON
 `POST /v1/projects/{id}/vault` remains supported for older clients.
 

@@ -22,10 +22,10 @@ macro_rules! ensure_cfg {
 pub const COMPONENT_NAME: &str = "model";
 
 /// Default DAT2 model identifier for illustrations / drawings (`se-151`).
-pub const ART_MODEL_ID: &str = "the-database/illustrationjanai-v3detail-dat2@0.1.0";
+pub const ART_MODEL_ID: &str = "the-database/illustrationjanai-v3detail-dat2@0.1.1";
 
 /// Default DAT2 model identifier for photographs (`se-151`).
-pub const PHOTO_MODEL_ID: &str = "phhofm/4xbhi-dat2-real@0.1.0";
+pub const PHOTO_MODEL_ID: &str = "phhofm/4xbhi-dat2-real@0.1.1";
 
 /// Residual connection tail used at the end of each `ResidualGroup` and `conv_after_body`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

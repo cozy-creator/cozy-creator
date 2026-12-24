@@ -776,6 +776,10 @@ pub struct ResidentModel {
     /// still advertising its Host-RAM residency tier.
     #[serde(skip_serializing_if = "is_false")]
     pub needs_load: bool,
+    /// Letting go of it gives the computer RAM back (cr-514): it is parked there, keeps the weights a LoRA was worked
+    /// into there, or its GPU has no memory of its own.
+    #[serde(skip_serializing_if = "is_false")]
+    pub holds_ram: bool,
 }
 
 /// Evict all in-memory transient caches associated with an encrypted/private project
@@ -2287,25 +2291,27 @@ mod tests {
         .expect("decode empty snapshot");
         assert_eq!(empty.resident_models, Some(vec![]));
 
-        // Full multi-GPU snapshot round-trips every tier and `needs_load`.
+        // Full multi-GPU snapshot round-trips every tier and flag.
         let entries = vec![
             ResidentModel {
                 construction: "gpu-h3".into(),
                 gpu: 0,
                 tier: ResidencyTier::Gpu,
-                needs_load: false,
+                holds_ram: true,
+                ..Default::default()
             },
             ResidentModel {
                 construction: "gpu-qwen".into(),
                 gpu: 1,
                 tier: ResidencyTier::Ram,
                 needs_load: true,
+                ..Default::default()
             },
             ResidentModel {
                 construction: "gpu-flux".into(),
                 gpu: 0,
                 tier: ResidencyTier::Cold,
-                needs_load: false,
+                ..Default::default()
             },
         ];
         let frame = Frame {

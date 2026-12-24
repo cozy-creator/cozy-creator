@@ -529,6 +529,7 @@ mod tests {
             prompt_guide: None,
             recipes: &[],
             retired_fields: &[],
+            capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
         };
         let mut ops = OperationRegistry::new();
         ops.register(&RENDER_REGISTRATION).unwrap();

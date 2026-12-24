@@ -502,11 +502,35 @@ pub fn build_h3_image_packed_layout_with_offsets(
                 "reference latent grid ({rh}x{rw}) must be positive even multiples"
             )));
         }
-        reference_rows += ((rh / ph) * (rw / pw)) as usize;
+        let r_rows = usize::try_from(rh / ph)
+            .ok()
+            .and_then(|h| usize::try_from(rw / pw).ok().and_then(|w| h.checked_mul(w)))
+            .ok_or_else(|| {
+                MinimaxH3Error::Geometry(format!("reference latent grid ({rh}x{rw}) overflows usize"))
+            })?;
+        reference_rows = reference_rows
+            .checked_add(r_rows)
+            .ok_or_else(|| MinimaxH3Error::Geometry("total reference rows overflow usize".into()))?;
     }
     let texts = text_tags.len();
-    let target_rows = ((target_latent_h / ph) * (target_latent_w / pw)) as usize;
-    let total_tokens = texts + reference_rows + target_rows;
+    let target_rows = usize::try_from(target_latent_h / ph)
+        .ok()
+        .and_then(|h| usize::try_from(target_latent_w / pw).ok().and_then(|w| h.checked_mul(w)))
+        .ok_or_else(|| {
+            MinimaxH3Error::Geometry(format!(
+                "target latent grid ({target_latent_h}x{target_latent_w}) overflows usize"
+            ))
+        })?;
+    let total_tokens = texts
+        .checked_add(reference_rows)
+        .and_then(|v| v.checked_add(target_rows))
+        .ok_or_else(|| MinimaxH3Error::Geometry("packed layout total_tokens overflows usize".into()))?;
+    const MAX_H3_IMAGE_PACKED_TOKENS: usize = 4_000_000;
+    if total_tokens > MAX_H3_IMAGE_PACKED_TOKENS {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "packed layout total_tokens ({total_tokens}) exceeds bound {MAX_H3_IMAGE_PACKED_TOKENS}"
+        )));
+    }
     let mut position_ids = vec![[0.0f64; 3]; total_tokens];
     for (i, slot) in position_ids.iter_mut().enumerate().take(texts) { slot[0] = i as f64; }
     let (mut cursor, mut time) = (texts, texts as f64);

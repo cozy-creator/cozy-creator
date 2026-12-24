@@ -105,6 +105,11 @@ pub(crate) fn json<T: Serialize + ?Sized>(document: &T) {
     anstream::println!("{}", format_json(document));
 }
 
+/// [`json`], and whether stdout was still open for it.
+pub(crate) fn try_json<T: Serialize + ?Sized>(document: &T) -> Result<StdoutState, Error> {
+    write_line(&format_json(document), &mut anstream::stdout().lock())
+}
+
 /// Print a structured document in the selected output format.
 pub(crate) fn document<T: Serialize + ?Sized>(ctx: &Context, value: &T) -> Result<(), Error> {
     if ctx.json {
@@ -283,7 +288,10 @@ pub(crate) fn write_ndjson<T: Serialize + ?Sized>(
     event: &T,
     out: &mut impl std::io::Write,
 ) -> Result<StdoutState, Error> {
-    let line = format_ndjson(event);
+    write_line(&format_ndjson(event), out)
+}
+
+fn write_line(line: &str, out: &mut impl std::io::Write) -> Result<StdoutState, Error> {
     stdout_state(writeln!(out, "{line}").and_then(|()| out.flush()))
         .map_err(|error| Error::internal("stdout_write", format!("Could not write event output: {error}")))
 }
@@ -372,6 +380,11 @@ pub(crate) fn say(ctx: &Context, message: &str) {
     if !ctx.json {
         anstream::eprintln!("{}", shown(message));
     }
+}
+
+/// [`say`], and whether stderr was still open for it.
+pub(crate) fn try_say(ctx: &Context, message: &str) -> bool {
+    !ctx.json && matches!(write_line(&shown(message), &mut anstream::stderr().lock()), Ok(StdoutState::Open))
 }
 
 /// A warning on stderr: the command goes on. Silent with `--json`.
