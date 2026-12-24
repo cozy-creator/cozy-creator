@@ -6492,15 +6492,15 @@ fn private_copy<'r>(
 }
 
 /// Gives every kept value room for `cap` tokens, and those the step writes to a buffer no fork or
-/// saved prefix shares.
+/// saved prefix shares. Says whether that took new buffers.
 fn ready_state<'r>(
     host: &mut (dyn RequestHost + '_),
     state: &mut State<Tensor<'r>>,
     kept: &[Kept],
     cap: usize,
     wrap: &Wrap<'_, 'r>,
-) -> AuthorResult<()> {
-    let (mut grew, mut copied) = (false, false);
+) -> AuthorResult<bool> {
+    let (mut grew, mut copied, mut fresh) = (false, false, false);
     // First, so that a value left larger by a failure here is never copied into a smaller one.
     state.cap = cap;
     for k in kept {
@@ -6518,14 +6518,15 @@ fn ready_state<'r>(
                 copied = true;
             }
         }
-        let fresh = private_copy(host, &k.desc, now, wrap)?;
-        state.kept.insert(k.key, (k.keep, fresh));
+        fresh = true;
+        let own = private_copy(host, &k.desc, now, wrap)?;
+        state.kept.insert(k.key, (k.keep, own));
     }
     if grew {
         host.record_llm_stat(LlmStatEvent::KvGrow);
     }
     host.record_llm_stat(if copied { LlmStatEvent::CowKvWrite } else { LlmStatEvent::InPlaceKvWrite });
-    Ok(())
+    Ok(fresh)
 }
 
 /// The graph of a step of this shape with room for `cap` tokens, recorded once. `direct` is for
@@ -6749,14 +6750,17 @@ fn run_step<'r>(
             Some(strides) if copies => Some(Undo::Copies(strides)),
             _ => Some(Undo::Before(session.state_read_by(head)?.latest())),
         };
+        let mut fresh = false;
         for (key, desc) in recorded.kept.iter().filter_map(|k| Some((k.key, &k.copies.as_ref()?.0))) {
             if session.copies.get(&key).is_none_or(|t| t.desc() != desc) {
                 session.copies.insert(key, private_copy(host, desc, None, wrap)?);
+                fresh = true;
             }
         }
-        ready_state(host, session.state_read_by(head)?, &recorded.kept, cap, wrap)?;
+        fresh |= ready_state(host, session.state_read_by(head)?, &recorded.kept, cap, wrap)?;
+        // Making room may have moved some off the card.
         if !direct
-            || session.state_read_by(head)?.values().all(|t| on_card(host, t))
+            || (!fresh || session.state_read_by(head)?.values().all(|t| on_card(host, t)))
                 && (!copies || session.copies.values().all(|t| on_card(host, t)))
         {
             break (recorded, undo);
@@ -6879,13 +6883,8 @@ fn keep_step<'r>(
             }
         }
         if host_inputs.len() + places.len() == inputs.len() {
-            replayed = host.try_replay_warm_decode_graph(
-                graph.fingerprint,
-                &host_inputs,
-                &places,
-                &[],
-                &[],
-            )?;
+            replayed =
+                host.try_replay_warm_decode_graph(graph.fingerprint, &host_inputs, &places)?;
         }
     }
     let (bytes, outs) = match replayed {
@@ -7184,6 +7183,8 @@ const DRAFT_PREFIX_MAX_REREAD_TOKENS: usize = 1024;
 /// Measured on `qwen3.5-9b` and an RTX 4090 (cr-454): two tokens a round are fastest over eight kinds
 /// of answer, and pay from about 0.35 kept. Three gain 2% in sampled code and lose elsewhere, and
 /// changing over costs about 0.4 s, so there is no other step.
+/// `qwen4-35b-a3b` on an RTX 5090 (cr-503) agrees: two beat one everywhere and pay from about 0.35,
+/// three gain 8% in code and lose 2% in prose.
 #[derive(Debug, Clone)]
 struct AutoDraftController {
     current_k: usize,
@@ -9055,7 +9056,6 @@ mod video_encoding_tests {
 mod mtp_auto_tests {
     use super::*;
     use crate::author::facade::{SessionRequestHost, with_request};
-    use crate::author::media::ArtifactStore;
     use crate::author::ops::{Attn, Causal};
     use crate::author::pending::block_on;
     use crate::author::pipeline::{OperationId, RequestSpec};

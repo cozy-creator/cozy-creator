@@ -869,8 +869,6 @@ struct WarmGraphFastEntry {
     check_receipt: crate::exec::check::CheckReceipt,
     host_input_slices: Vec<(ValId, ArenaSlice)>,
     direct_input_vals: Vec<(ValId, u64)>,
-    device_input_slices: Vec<(ValId, ArenaSlice)>,
-    device_output_slices: Vec<(ValId, ArenaSlice)>,
     single_host_output: Option<ArenaSlice>,
 }
 
@@ -2533,25 +2531,17 @@ impl LiveExecBackend {
 
     /// Zero-allocation warm CUDA Graph single-token decode fast path: replays the exact last
     /// captured plan directly without rebuilding `BTreeMap` bindings, re-validating schedule
-    /// invariants, hashing 300 pinned weight VAs, or allocating/freeing recurrent `DeviceBuf`s
-    /// (`cr-445`). Supports both pure-KV models and unaliased hybrid recurrent models (`Qwen3.5`).
+    /// invariants or hashing 300 pinned weight VAs (`cr-445`). Only for steps whose kept values are
+    /// all written in place.
     pub(crate) fn try_replay_warm_decode_graph(
         &mut self,
         fingerprint: GraphFingerprint,
         host_inputs: &[&[u8]],
         direct_handles: &[&DeviceTensorId],
-        recurrent_in_handles: &[&DeviceTensorId],
-        recurrent_out_handles: &[&DeviceTensorId],
     ) -> Result<Option<Vec<u8>>, ExecError> {
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (
-                fingerprint,
-                host_inputs,
-                direct_handles,
-                recurrent_in_handles,
-                recurrent_out_handles,
-            );
+            let _ = (fingerprint, host_inputs, direct_handles);
             return Ok(None);
         }
         #[cfg(feature = "cuda")]
@@ -2564,7 +2554,7 @@ impl LiveExecBackend {
             }
             super::cancel::check()?;
 
-            let (slot_idx, out_slice, rec_in_copies, rec_out_copies) = {
+            let (slot_idx, out_slice) = {
                 let Some(s) = self.cuda_state.as_ref() else {
                     return Ok(None);
                 };
@@ -2581,8 +2571,6 @@ impl LiveExecBackend {
                     || entry.arena_va != arena_va
                     || entry.host_input_slices.len() != host_inputs.len()
                     || entry.direct_input_vals.len() != direct_handles.len()
-                    || entry.device_input_slices.len() != recurrent_in_handles.len()
-                    || entry.device_output_slices.len() != recurrent_out_handles.len()
                     || !s.captured_plans.is_fingerprint_live(fingerprint, |lease| {
                         self.engine.is_graph_slot_live(lease)
                     })
@@ -2612,36 +2600,10 @@ impl LiveExecBackend {
                 if d_hash != entry.direct_va_hash {
                     return Ok(None);
                 }
-                let mut rec_in = Vec::with_capacity(recurrent_in_handles.len());
-                for (handle, &(_, slice)) in recurrent_in_handles
-                    .iter()
-                    .zip(entry.device_input_slices.iter())
-                {
-                    let Ok(ptr) = self
-                        .tensor_store
-                        .cuda_device_ptr_len_only(handle, slice.len)
-                    else {
-                        return Ok(None);
-                    };
-                    rec_in.push((arena_va.saturating_add(slice.offset), ptr, slice.len as usize));
-                }
-                let mut rec_out = Vec::with_capacity(recurrent_out_handles.len());
-                for (handle, &(_, slice)) in recurrent_out_handles
-                    .iter()
-                    .zip(entry.device_output_slices.iter())
-                {
-                    let Ok(ptr) = self
-                        .tensor_store
-                        .cuda_device_ptr_len_only(handle, slice.len)
-                    else {
-                        return Ok(None);
-                    };
-                    rec_out.push((ptr, arena_va.saturating_add(slice.offset), slice.len as usize));
-                }
-                (entry.slot_idx, out_slice, rec_in, rec_out)
+                (entry.slot_idx, out_slice)
             };
             // A chat that is answering is not idle: another's memory leaves before its.
-            for handle in direct_handles.iter().chain(recurrent_in_handles).chain(recurrent_out_handles) {
+            for handle in direct_handles {
                 self.tensor_store.touch_handle(handle);
             }
 
@@ -2708,25 +2670,8 @@ impl LiveExecBackend {
                 }
             }
 
-            let mut d2d_bytes = 0u64;
-            for &(dst, src, len) in &rec_in_copies {
-                if len > 0 {
-                    cuda.dtod_async(dst, src, len)
-                        .map_err(|e| map_strassen_err("warm_decode_fast_rec_in", len as u64, e))?;
-                    d2d_bytes = d2d_bytes.saturating_add(len as u64);
-                }
-            }
-
             cuda.launch_graph(slot_idx)
                 .map_err(|e| map_strassen_err("warm_decode_fast_launch", 0, e))?;
-
-            for &(dst, src, len) in &rec_out_copies {
-                if len > 0 {
-                    cuda.dtod_async(dst, src, len)
-                        .map_err(|e| map_strassen_err("warm_decode_fast_rec_out", len as u64, e))?;
-                    d2d_bytes = d2d_bytes.saturating_add(len as u64);
-                }
-            }
 
             let out_off = out_slice.offset as usize;
             let out_len = out_slice.len as usize;
@@ -2749,7 +2694,7 @@ impl LiveExecBackend {
                 out
             };
 
-            self.stats.device_to_device_bytes_last_run = d2d_bytes;
+            self.stats.device_to_device_bytes_last_run = 0;
             self.stats.host_to_device_input_bytes_last_run = uploaded_h2d;
             self.stats.device_to_host_output_bytes_last_run = out_len as u64;
             self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
@@ -2772,11 +2717,10 @@ impl LiveExecBackend {
         let mut d_hash: u64 = 0xcbf29ce484222325;
         let mut host_input_slices = Vec::new();
         let mut direct_input_vals = Vec::new();
-        let mut device_input_slices = Vec::new();
-        let mut missing_input = false;
+        let mut others = false;
         for &v in &graph.inputs {
             let Some(&slice) = plan.arena.value_slices.get(&v) else {
-                missing_input = true;
+                others = true;
                 continue;
             };
             match inputs.get(&v) {
@@ -2792,42 +2736,16 @@ impl LiveExecBackend {
                     }
                     direct_input_vals.push((v, slice.len));
                 }
-                Some(ExecInput::Device(_)) => {
-                    device_input_slices.push((v, slice));
-                }
-                None => {
-                    missing_input = true;
-                }
+                Some(ExecInput::Device(_)) | None => others = true,
             }
         }
-        let mut device_output_slices = Vec::new();
-        let mut outputs_ok = !missing_input && !graph.outputs.is_empty();
-        let single_host_output = if outputs_ok {
-            let out0 = graph.outputs[0];
-            let is_host0 = matches!(
-                output_bindings.get(&out0),
-                None | Some(ExecOutputBinding::Host)
-            );
-            for &out_v in &graph.outputs[1..] {
-                if matches!(output_bindings.get(&out_v), Some(ExecOutputBinding::Device))
-                    && let Some(&sl) = plan.arena.value_slices.get(&out_v)
-                {
-                    device_output_slices.push((out_v, sl));
-                } else {
-                    outputs_ok = false;
-                    break;
-                }
-            }
-            if is_host0
-                && outputs_ok
-                && device_input_slices.len() == device_output_slices.len()
+        let single_host_output = match graph.outputs.as_slice() {
+            [out] if !others
+                && !matches!(output_bindings.get(out), Some(ExecOutputBinding::Device)) =>
             {
-                plan.arena.value_slices.get(&out0).copied()
-            } else {
-                None
+                plan.arena.value_slices.get(out).copied()
             }
-        } else {
-            None
+            _ => None,
         };
         WarmGraphFastEntry {
             graph_fingerprint: plan.graph_fingerprint,
@@ -2839,8 +2757,6 @@ impl LiveExecBackend {
             check_receipt,
             host_input_slices,
             direct_input_vals,
-            device_input_slices,
-            device_output_slices,
             single_host_output,
         }
     }
