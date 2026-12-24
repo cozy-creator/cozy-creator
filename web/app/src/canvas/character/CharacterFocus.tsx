@@ -97,7 +97,7 @@ function Sheet({ label, sha, original }: { label: string; sha: string; original?
 }
 
 function Focus({ name, view, character }: Props & { character: Character }) {
-  const { client } = useConnection()
+  const connection = useConnection()
   const store = useCanvasStore()
   const [active, setActive] = useState("default")
   const [renaming, setRenaming] = useState<string>()
@@ -143,7 +143,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   }
 
   async function prepare() {
-    const id = await generate(store, view, character, look, client)
+    const id = await generate(store, view, character, look, connection)
     // Completing in another tab must not change what is being previewed.
     if (id) setViewed((v) => v[look.id] && v[look.id] !== picked ? v : { ...v, [look.id]: id })
   }
