@@ -1680,7 +1680,7 @@ impl Project {
             }
         }
         self.folder.update_walk(|walk| walk.walk.asks.clone_from(&asks))?;
-        for job in self.names_moved(&[(from.to_owned(), to.to_owned())], &asks, read) {
+        for job in self.names_moved(self.walker.lock().expect("walker lock"), &[(from.to_owned(), to.to_owned())], &asks, read) {
             keep_job(&self.folder, Some(job));
         }
         self.asked.notify_one();
@@ -1689,8 +1689,7 @@ impl Project {
 
     /// The walk in memory, and the board, by the names the project has from now on: `names` as they moved, `(was, is)`, and `read`, each snapshot of
     /// `asks` renamed, by its new digest. The board's rows that ended, to keep.
-    fn names_moved(&self, names: &[(String, String)], asks: &[Ask], read: Vec<(String, Doc)>) -> Vec<Job> {
-        let mut walker = self.walker.lock().expect("walker lock");
+    fn names_moved(&self, mut walker: std::sync::MutexGuard<'_, Walker>, names: &[(String, String)], asks: &[Ask], read: Vec<(String, Doc)>) -> Vec<Job> {
         for (was, is) in names {
             walker.graph.renamed(was, is);
             walker.renamed.insert(name_key(was), is.clone());
@@ -1704,17 +1703,22 @@ impl Project {
         names.iter().flat_map(|(was, is)| self.jobs.renamed(was, is)).collect()
     }
 
-    /// `merge`, which commits another computer's changes to the project, and says the names it gave before it does: a walk going goes on by
-    /// them. As a rename is made: under `walking`, then in the writer's turn.
-    fn merged<R>(&self, merge: impl FnOnce(&mut dyn FnMut(db::Moved)) -> Result<R, Error>) -> Result<R, Error> {
+    /// `merge`, which commits another computer's changes to the project, with a walk going on by the names it gave. As a rename is made: under
+    /// `walking`, then in the writer's turn.
+    fn merged<R>(&self, merge: impl FnOnce(&mut db::Follow<'_>) -> Result<R, Error>) -> Result<R, Error> {
         let _read = vault::read_gate_blocking(&self.root)?;
         let walking = self.walking.lock().expect("walking lock");
         let mut ended = vec![];
-        let merged = merge(&mut |moved| {
-            if *walking {
-                let read = moved.read.into_iter().filter_map(|(digest, written)| Some((digest, Doc::asked(&self.folder, &written).ok()?))).collect();
-                ended = self.names_moved(&moved.names, &moved.asks, read);
+        let merged = merge(&mut |moved, commit| {
+            if !*walking {
+                return commit();
             }
+            let read = moved.read.into_iter().filter_map(|(digest, written)| Some((digest, Doc::asked(&self.folder, &written).ok()?))).collect();
+            // Held from before it commits until the walk has the new names: whoever looks finds both by the old ones, or both by the new.
+            let walker = self.walker.lock().expect("walker lock");
+            commit()?;
+            ended = self.names_moved(walker, &moved.names, &moved.asks, read);
+            Ok(())
         })?;
         drop(walking);
         ended.into_iter().for_each(|job| keep_job(&self.folder, Some(job)));
@@ -3065,6 +3069,12 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     lock.untombstone(from);
     let key = name_key(from);
     let move_pickup = |pickup: &mut api::calcifer::project::Pickup| pickup.take = written::text_renamed(&pickup.take, &|name| graph::mention_moved(name, from, to));
+    let move_take = |take: &mut Take| {
+        take.pickup.iter_mut().for_each(move_pickup);
+        if name_key(&take.asset) == key {
+            take.asset = to.into();
+        }
+    };
     let move_snapshot = |version: &mut Version| {
         if let Some(fields) = &mut version.fields {
             fields.iter_mut().for_each(|(key, value)| written::rename_field_mentions(key, value, &|name| graph::mention_moved(name, from, to)));
@@ -3086,18 +3096,13 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     }
     for pending in lock.pending.values_mut() {
         move_snapshot(&mut pending.version);
+        pending.take.iter_mut().for_each(|take| move_take(take));
         if name_key(&pending.asset) == key {
             pending.asset = to.into();
-            pending.take.iter_mut().for_each(|take| take.asset = to.into());
         }
     }
     for ask in &mut lock.walk.asks {
-        for take in &mut ask.takes {
-            take.pickup.iter_mut().for_each(move_pickup);
-            if name_key(&take.asset) == key {
-                take.asset = to.into();
-            }
-        }
+        ask.takes.iter_mut().for_each(move_take);
         if ask.sent.remove(&key) {
             ask.sent.insert(name_key(to));
         }
@@ -7125,6 +7130,7 @@ impl Walk {
         self.folder().note_walk(|walk| match stands(&walk.walk) {
             true => {
                 pending.asset = self.called(&job, &name);
+                pending.take.iter_mut().for_each(|take| take.asset.clone_from(&pending.asset));
                 let last = walk.walk.numbered.entry(name_key(&pending.asset)).or_default();
                 *last = (*last).max(listed) + 1;
                 pending.version.number = *last;

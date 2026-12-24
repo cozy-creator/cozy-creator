@@ -108,15 +108,27 @@ fn open_with(api: &Arc<crate::api::Api>, dir: &FsPath) -> (Arc<Project>, PathBuf
 
 impl Fixture {
     /// `sync`, of a project Cozy has open.
-    async fn sync_open(&self, dir: &FsPath, project: &Arc<Project>) -> api::calcifer::project::VaultSyncResult {
+    async fn sync_open(&self, dir: &FsPath, project: &Arc<Project>) -> Result<api::calcifer::project::VaultSyncResult, api::error::Error> {
         let keybag = self.created.keybag.to_bytes().unwrap();
-        super::super::super::sync_project_dir_with_gate(super::super::super::Project::Plain(&keybag, Some(project)), dir, self.keys(), "nas", &self.client).await.unwrap()
+        super::super::super::sync_project_dir_with_gate(super::super::super::Project::Plain(&keybag, Some(project)), dir, self.keys(), "nas", &self.client).await
     }
 }
 
 fn take(key: &str, name: &str) -> Take {
     let pickup = api::calcifer::project::Pickup { take: format!("<{name}.1>"), out_frame: 8 };
     Take { key: key.to_owned(), asset: name.to_owned(), approve: true, pickup: Some(pickup), ..Take::default() }
+}
+
+/// Take `key` of `hero` asked, and the walk that is to make it going.
+fn queue(project: &Project, key: &str) {
+    let (digest, snapshot) = project.folder.written().unwrap().snapshot();
+    let ask = Ask { id: id_of('d', 1), digest: digest.clone(), takes: vec![take(key, "hero")], ..Default::default() };
+    project.folder.act(|| {
+        project.folder.keep_snapshot(&digest, &snapshot)?;
+        project.folder.update_walk(|walk| walk.walk.asks.push(ask.clone()))
+    }).unwrap();
+    project.join(&project.folder.lock().unwrap());
+    *project.walking.lock().unwrap() = true;
 }
 
 /// Its run is going: what it makes lands as take `key` of `name`.
@@ -352,9 +364,10 @@ async fn a_take_on_its_way_lands_in_its_own_box() {
             f.clone_to(&c).await;
             f.sync(&c).await;
         }
-        f.sync_open(&b, &project).await;
+        f.sync_open(&b, &project).await.unwrap();
         let pending = project.folder.walk_now().unwrap().pending[&key].clone();
         assert_eq!((pending.asset.as_str(), &pending.version.fields.unwrap()["prompt"]), ("hero_2", &json!("<hero_2>")));
+        assert_eq!(*pending.take.unwrap(), take(&key, "hero_2"));
         land(&api, &project, &key);
         // One that read its box's name just before the merge lists nothing in the box that took it.
         let refused = Walk::new(&api, &project).record(Some(&late), "hero", "image", Version { id: late.clone(), ..Default::default() }, "version", true, |_, _| {}).unwrap_err();
@@ -397,7 +410,7 @@ async fn a_take_on_its_way_follows_a_rename_that_arrives() {
             put_box(&f.a, new.clone(), "first", "a new one");
         }
         f.sync(&f.a).await;
-        f.sync_open(&b, &project).await;
+        f.sync_open(&b, &project).await.unwrap();
         land(&api, &project, &key);
         settled(&f, &[&b, &f.a]).await;
         let held = takes(&f.a);
@@ -416,16 +429,9 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     add_hero(&f.b, B);
     let (api, project, b) = open(&f, &f.b);
     let key = id_of('c', 1);
-    let (digest, snapshot) = project.folder.written().unwrap().snapshot();
-    let ask = Ask { id: id_of('d', 1), digest: digest.clone(), takes: vec![take(&key, "hero")], ..Default::default() };
-    project.folder.act(|| {
-        project.folder.keep_snapshot(&digest, &snapshot)?;
-        project.folder.update_walk(|walk| walk.walk.asks.push(ask.clone()))
-    }).unwrap();
-    project.join(&project.folder.lock().unwrap());
-    *project.walking.lock().unwrap() = true;
+    queue(&project, &key);
     f.sync(&f.a).await;
-    f.sync_open(&b, &project).await;
+    f.sync_open(&b, &project).await.unwrap();
 
     let walk = project.folder.walk_now().unwrap().walk;
     let asked = &walk.asks[0];
@@ -447,6 +453,62 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     settled(&f, &[&b, &f.a]).await;
     let held = takes(&f.a);
     assert_eq!((held.get(&hero(A)), held.get(&hero(B))), (None, Some(&vec![key])));
+}
+
+/// A walk that wakes as the merge commits, or after it couldn't, drops nothing: it and the project have the old names, or both the new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_and_the_walk_change_names_as_one() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    add_hero(&f.a, A);
+    add_hero(&f.b, B);
+    let (api, project, b) = open(&f, &f.b);
+    let key = id_of('c', 1);
+    queue(&project, &key);
+    f.sync(&f.a).await;
+    let called = || {
+        let walker = project.walker.lock().unwrap();
+        let asks = project.folder.walk_now().unwrap().walk.asks;
+        (walker.graph.jobs[walker.graph.id(&key).unwrap()].asset.clone(), asks[0].takes.iter().map(|take| take.asset.clone()).collect::<Vec<_>>())
+    };
+
+    // A row nothing may refer to, which SQLite looks for as it commits.
+    let conn = db::open(&b.join(db::DB)).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE never (id INTEGER PRIMARY KEY);
+         CREATE TABLE stop (id INTEGER REFERENCES never (id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER stopped AFTER INSERT ON walk BEGIN INSERT INTO stop VALUES (1); END;",
+    ).unwrap();
+    let refused = f.sync_open(&b, &project).await.unwrap_err();
+    assert!(refused.message.contains("FOREIGN KEY"), "{}", refused.message);
+    conn.execute_batch("DROP TRIGGER stopped; DROP TABLE stop; DROP TABLE never;").unwrap();
+    assert!(!Walk::new(&api, &project).deletions().unwrap());
+    assert_eq!(called(), ("hero".to_owned(), vec!["hero".to_owned()]));
+
+    // What a wake would find, if it could look now.
+    let look = |when: &str| {
+        let Ok(walker) = project.walker.try_lock() else { return };
+        let (names, asks) = (project.folder.written().unwrap().names(), project.folder.walk_now().unwrap().walk.asks);
+        assert!(walker.graph.open_names().all(|name| names.contains(name)), "{when}: a box it makes is gone");
+        assert!(asks.iter().all(|ask| walker.readings.contains_key(&ask.digest)), "{when}: what it was asked on is gone");
+    };
+    look("before the merge");
+    let theirs = db::read_sync_snapshot(&f.a.join(db::DB)).unwrap().doc.doc.save();
+    project.merged(|follow| {
+        let cursor = Default::default();
+        db::apply_synced_merge(&b.join(db::DB), &[theirs], &[], &BTreeMap::new(), None, None, &cursor, &mut |moved, commit| {
+            follow(moved, Box::new(|| {
+                look("before it commits");
+                commit()?;
+                look("once it has");
+                Ok(())
+            }))
+        })
+    }).unwrap();
+    look("after the merge");
+    assert_eq!(called(), ("hero_2".to_owned(), vec!["hero_2".to_owned()]));
+    *project.walking.lock().unwrap() = false;
+    settled(&f, &[&b, &f.a]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -472,7 +534,7 @@ async fn an_undo_after_a_merge_changes_its_own_box() {
     assert_eq!(ours.len(), 2);
 
     f.sync(&f.a).await;
-    f.sync_open(&b, &project).await;
+    f.sync_open(&b, &project).await.unwrap();
     assert_eq!(boxed(&b, &shot(B)).1, "7 <hero_2> at dawn");
     let mut undone = vec![];
     for _ in 0..2 {

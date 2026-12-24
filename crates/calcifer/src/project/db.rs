@@ -1404,6 +1404,11 @@ pub(super) struct Moved {
     pub read: Vec<(String, Written)>,
 }
 
+pub(super) type Commit<'c> = Box<dyn FnOnce() -> Result<(), Error> + 'c>;
+
+/// Commits a merge, and tells the walk in memory what it moved.
+pub(super) type Follow<'f> = dyn FnMut(Moved, Commit<'_>) -> Result<(), Error> + 'f;
+
 /// What this computer's boxes, `before` a merge, are called `after` it.
 fn moved_names(before: &crdt::Names, after: &crdt::Names) -> Vec<(String, String)> {
     let taken: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
@@ -1466,7 +1471,7 @@ fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTree
 
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,
 /// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The walk goes on by the names the merge gave:
-/// `follow` tells it in memory, before the merge commits.
+/// `follow` commits the merge, and tells it in memory.
 pub(super) fn apply_synced_merge(
     path: &Path,
     automerge_chunks: &[Vec<u8>],
@@ -1475,7 +1480,7 @@ pub(super) fn apply_synced_merge(
     project_code: Option<&str>,
     project_key: Option<&str>,
     cursor: &super::vault_sync::PeerSyncCursor,
-    follow: impl FnOnce(Moved),
+    follow: &mut Follow<'_>,
 ) -> Result<(SyncDbSnapshot, bool, Vec<VaultRenamed>), Error> {
     let e = |error: rusqlite::Error| sql(path, error);
     let mut conn = open(path)?;
@@ -1605,10 +1610,11 @@ pub(super) fn apply_synced_merge(
     let project_key = keys(&tx).last().cloned();
     let sync_meta = meta(&tx, "vault_sync:v1");
     let names = moved_names(&before, &after);
-    if !names.is_empty() && let Some(moved) = walk_renamed(&tx, names, &held).map_err(e)? {
-        follow(moved);
+    let moved = if names.is_empty() { None } else { walk_renamed(&tx, names, &held).map_err(e)? };
+    match moved {
+        Some(moved) => follow(moved, Box::new(|| tx.commit().map_err(e)))?,
+        None => tx.commit().map_err(e)?,
     }
-    tx.commit().map_err(e)?;
     Ok((
         SyncDbSnapshot {
             doc,

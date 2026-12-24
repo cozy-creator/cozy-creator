@@ -927,7 +927,7 @@ async fn sync_project_dir_with_gate(
         (snapshot, had_local_crdt_changes, renamed) =
             tokio::task::spawn_blocking(move || {
                 let _read = read.map(vault::Read::here);
-                let merge = |follow: &mut dyn FnMut(db::Moved)| {
+                let merge = |follow: &mut db::Follow<'_>| {
                     folder.beside(|| {
                         let merged = db::apply_synced_merge(
                             &folder.db(),
@@ -945,7 +945,7 @@ async fn sync_project_dir_with_gate(
                 };
                 match open {
                     Some(project) => project.merged(merge),
-                    None => merge(&mut |_| ()),
+                    None => merge(&mut |_, commit| commit()),
                 }
             })
             .await
