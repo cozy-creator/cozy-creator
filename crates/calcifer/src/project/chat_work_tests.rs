@@ -529,16 +529,7 @@ fn a_question_names_the_boxes_there_are() {
             assert_eq!(status, 202, "{said}");
             let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
             let sent = || store.run_by_number(number).unwrap().and_then(|run| run.spec.payload);
-            for _ in 0..3000 {
-                if sent().is_some() { break; }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            if sent().is_none() {
-                let walk = chat.project.folder.walk_now().unwrap();
-                let runs = store.runs(&crate::store::RunFilter { limit: 5, ..Default::default() }).unwrap();
-                let held: Vec<_> = chat.project.folder.lock().unwrap().asset("chat").map(|held| held.versions.iter().map(|v| (v.number, v.failure.clone())).collect()).unwrap_or_default();
-                panic!("asks {:?}\npending {:?}\nruns {:?} {} {:?}\nversions {held:?}", walk.walk.asks, walk.pending, runs.0.iter().map(|r| (r.number, r.target.clone())).collect::<Vec<_>>(), runs.1, runs.2);
-            }
+            chat.till(|_| sent().is_some()).await;
             let key = chat.project.folder.walk_now().unwrap().pending.keys().next().unwrap().clone();
             Walk::new(&chat.api, &chat.project).land(&key, &ended(RunStatus::Completed, Some("All right."))).unwrap();
             serde_json::from_str::<Value>(sent().unwrap().get()).unwrap()

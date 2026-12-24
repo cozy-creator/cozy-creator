@@ -281,6 +281,9 @@ fn an_earlier_response_is_its_own_projects() {
 async fn response_in_its_project() {
     let root = tempfile::tempdir().unwrap();
     let (api, project) = chat_in(root.path(), json!({})).await;
+    // Sent to this computer, it would hold the one store of the home while other tests want it.
+    super::plain_tests::rental(&api, root.path());
+    project.folder.set_machines(&["rental".into()]).unwrap();
     let mine = project.id.clone();
     drop(project);
     let other = {
