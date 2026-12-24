@@ -163,6 +163,21 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await page.getByRole("button", { name: "Back to canvas" }).click()
     await waitForCanvasReady(page)
     await shots.snap(page, "on_the_canvas")
+
+    // 11. Another app on this computer needs only the project's address, whatever it sends as a key (cl-1485).
+    await page.getByRole("button", { name: "Menu" }).click()
+    await page.getByRole("menuitem", { name: "Project settings" }).click()
+    const address = (await page.locator(".sect", { hasText: "Use in other apps" }).locator("code").innerText()).trim()
+    await page.locator(".sect", { hasText: "Use in other apps" }).scrollIntoViewIfNeeded()
+    await shots.snap(page, "address_for_apps")
+    const app = await fetch(`${address}/responses`, {
+      method: "POST",
+      headers: { authorization: "Bearer anything", "content-type": "application/json" },
+      body: JSON.stringify({ model: CHAT_TOOL, input: "What is the capital of France? One word.", reasoning: { effort: "none" } }),
+    })
+    const said = await app.text()
+    expect(app.status, said).toBe(200)
+    expect(said).toContain("Paris")
     health.assertClean("UI-6")
   } finally {
     proj.cleanup()
