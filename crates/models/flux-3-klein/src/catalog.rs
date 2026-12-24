@@ -7,7 +7,7 @@ use cozy_plugin_spec::{
     NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind,
     PackageAssetBundle, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec,
     RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind,
-    SlotSpec, StagedMedia, entrypoint_spec,
+    SlotSpec, StagedMedia, ToolRole, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -110,6 +110,7 @@ const fn klein_slot(
     default_ref: &'static str,
     required: bool,
     needs: Option<&'static str>,
+    label: Option<&'static str>,
 ) -> SlotSpec {
     SlotSpec {
         name,
@@ -123,6 +124,8 @@ const fn klein_slot(
         loras: Some(&["transformer"]),
         needs,
         encoded_leaves: Some("accept"),
+        label,
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -137,6 +140,7 @@ const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
     component_use: &[("encode", &["text_encoder"])],
     loras: Some(&[]),
     encoded_leaves: Some("accept"),
+    label: Some("Text encoder"),
     ..SlotSpec::EMPTY
 };
 
@@ -153,6 +157,7 @@ const EXPANDER_SLOT: SlotSpec = SlotSpec {
     phase: Some("decode"),
     min_bits: Some(4),
     encoded_leaves: Some("accept"),
+    label: Some("Prompt helper"),
     ..SlotSpec::EMPTY
 };
 
@@ -160,22 +165,25 @@ const BASE_REF: &str = "black-forest-labs/flux-3-klein-base@0.1.0";
 const TURBO_REF: &str = "black-forest-labs/flux-3-klein@0.1.0";
 
 const SLOTS: &[SlotSpec] = &[
-    klein_slot("model", BASE_REF, true, None),
+    klein_slot("model", BASE_REF, true, None, None),
     TEXT_ENCODER_SLOT,
     EXPANDER_SLOT,
 ];
 const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    klein_slot("model", TURBO_REF, true, None),
+    klein_slot("model", TURBO_REF, true, None, None),
     TEXT_ENCODER_SLOT,
     EXPANDER_SLOT,
 ];
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    klein_slot("full", BASE_REF, false, Some("!request.turbo")),
-    klein_slot("model", TURBO_REF, false, Some("request.turbo")),
+    klein_slot("full", BASE_REF, false, Some("!request.turbo"), Some("Full model")),
+    klein_slot("model", TURBO_REF, false, Some("request.turbo"), Some("Fast model")),
     TEXT_ENCODER_SLOT,
     EXPANDER_SLOT,
 ];
-const UPSCALE_SLOTS: &[SlotSpec] = &[klein_slot("model", TURBO_REF, true, None), TEXT_ENCODER_SLOT];
+const UPSCALE_SLOTS: &[SlotSpec] = &[
+    klein_slot("model", TURBO_REF, true, None, None),
+    TEXT_ENCODER_SLOT,
+];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
@@ -199,6 +207,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("FLUX.3 Klein", "image")
+        .with_router_priority(80)
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
@@ -207,6 +216,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];
 

@@ -2056,11 +2056,11 @@ fn validate_with_dropped(
     let package = target
         .rsplit_once('/')
         .map_or(target, |(package, _)| package);
-    if !api::calcifer::tool::supports_instruction_edit(package) && document_has_edit_role(document) {
+    if !callable.supports_instruction_edit() && document_has_edit_role(document) {
         return Err(Error::new(
             Kind::Validation,
             "edit_unsupported",
-            format!("{target}: base SDXL models do not support instruction-based image editing."),
+            format!("{target}: this model does not support instruction-based image editing."),
         )
         .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
     }

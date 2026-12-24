@@ -631,6 +631,10 @@ export type ClientRun = {
  */
 function?: string,
 /**
+ * Single-authority human-readable display label computed once in Calcifer; empty for encrypted runs.
+ */
+display_label?: string,
+/**
  * The computer that sent it, as it names itself; empty: unnamed.
  */
 client?: string,
@@ -900,6 +904,11 @@ run_ms: number,
  * Both times, in a line: `On this computer's RTX 4070 this takes about 38 min; on a rented RTX 5090, about 6 min.`
  */
 line: string, rent: RentFor, };
+
+/**
+ * Semantic UI role of a [`ToolField`] emitted from `cozy.package/1` metadata.
+ */
+export type FieldRole = "prompt" | "negative_prompt" | "chat_history" | "resolution" | "duration" | "shape" | "seed";
 
 /**
  * The control a box draws for a field.
@@ -2311,7 +2320,12 @@ speculative?: boolean,
 /**
  * Human-readable label for a speculative preload (e.g. `Qwen-4`, or a model/package name).
  */
-label?: string, };
+label?: string,
+/**
+ * Single-authority human-readable display label computed once in Calcifer
+ * (consulting built-ins, installed `.wasm` packages, and component roles).
+ */
+display_label?: string, };
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows
@@ -2853,6 +2867,11 @@ export type Readied = { id: string, state: string, readiness?: Readiness | null,
  */
 label?: string,
 /**
+ * Single-authority human-readable display label computed once in Calcifer
+ * (consulting built-ins, installed `.wasm` packages, and component roles).
+ */
+display_label?: string,
+/**
  * Model repository slug being preloaded, when known (e.g. `openuncensored/qwen4-35b-a3b-uncensored`).
  */
 model?: string,
@@ -3170,7 +3189,12 @@ name: string,
  * One another client of this account sent, as the machine it runs on numbers it: read there,
  * never held here.
  */
-machine_number?: number | null, kind: RunKind, target: string, hub: string, machine: string | null,
+machine_number?: number | null, kind: RunKind, target: string,
+/**
+ * Single-authority human-readable model/tool display label computed once in Calcifer
+ * (consulting built-ins and installed `.wasm` packages). Empty for redacted outsider runs.
+ */
+display_label?: string, hub: string, machine: string | null,
 /**
  * The name of the project its outputs land in; none for what is no person's run.
  */
@@ -3817,7 +3841,40 @@ models?: Array<ToolModel>,
 /**
  * Optional native prompt rewriter / expander exposed by this tool.
  */
-native_rewriter?: ToolRewriter | null, };
+native_rewriter?: ToolRewriter | null,
+/**
+ * Declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+ */
+role?: ToolRole,
+/**
+ * Canvas palette category (`image`, `upscale_image`, `video`, `upscale_video`, `audio`, `timeline`, `chat`, `llm`).
+ */
+category?: string,
+/**
+ * Omit this tool from the Canvas palette and node switcher (e.g. workflow-only utilities or `cozy/auto`).
+ */
+hidden_in_palette?: boolean,
+/**
+ * Disable automatic prompt enhancement for this tool.
+ */
+no_enhance?: boolean,
+/**
+ * Ephemeral / lightweight tool execution hint.
+ */
+ephemeral?: boolean,
+/**
+ * Explicit instruction-edit capability (`<edit:...>`), derived from `cozy.package/1`.
+ */
+supports_edit?: boolean | null,
+/**
+ * Deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+ */
+router_priority?: number,
+/**
+ * Optional per-media-kind field lists for multi-kind tools (`cozy/auto`: `"image"`, `"video"`, `"audio"`),
+ * allowing `GET /v1/tools` to emit a single unique `cozy/auto` descriptor without colliding IDs.
+ */
+kind_fields?: { [key in string]: Array<ToolField> }, };
 
 /**
  * One thing a box asks for: a field of its tool's struct.
@@ -3898,7 +3955,19 @@ members?: Array<ToolField>,
 /**
  * A group of rows rather than one block.
  */
-list?: boolean, min_items?: number | null, max_items?: number | null, };
+list?: boolean, min_items?: number | null, max_items?: number | null,
+/**
+ * Semantic UI role (`prompt`, `negative_prompt`, `chat_history`, `resolution`, `duration`, `shape`, `seed`).
+ */
+role?: FieldRole | null,
+/**
+ * Promote this control into the Focus model bar (e.g. `megapixels`).
+ */
+promoted?: boolean,
+/**
+ * Declarative visibility predicate evaluated by Canvas UI (`"has_image_refs"`, `"!has_image_refs"`, etc.).
+ */
+visible_when?: string | null, };
 
 /**
  * One tool this computer would run poorly.
@@ -3954,7 +4023,27 @@ class?: string | null,
 /**
  * This slot reads raw weights rather than constructing a model.
  */
-weights?: boolean, };
+weights?: boolean,
+/**
+ * Human-readable label for Canvas `ModelPicker` (computed from manifest metadata).
+ */
+label?: string | null,
+/**
+ * Primary slot promoted out of "More components" in Canvas `ModelPicker` and preferred by Auto routing.
+ */
+primary?: boolean,
+/**
+ * Hide this slot from the Canvas `ModelPicker` UI.
+ */
+hidden?: boolean,
+/**
+ * Checkpoint or LoRA identities (`org/name`) incompatible with this slot in Canvas `ModelPicker`.
+ */
+incompatible_models?: Array<string>,
+/**
+ * Declarative visibility predicate for Canvas `ModelPicker` (`"has_image_refs"`, `"!has_image_refs"`, etc.).
+ */
+visible_when?: string | null, };
 
 /**
  * A tool's native prompt rewriter / expander that can replace Cozy's default Qwen-4 rewriter.
@@ -3976,6 +4065,11 @@ description?: string | null,
  * Model slot(s) in `Tool.models` backing this native rewriter.
  */
 slots?: Array<string>, };
+
+/**
+ * Declarative functional role of a callable / canvas tool in `cozy.package/1`.
+ */
+export type ToolRole = "generate" | "edit" | "upscale" | "remove_background" | "face" | "orbit" | "post_process" | "utility" | "llm";
 
 /**
  * `GET /v1/tools`: the same for every machine, and told changed on `/v1/events` (`tools.changed`).

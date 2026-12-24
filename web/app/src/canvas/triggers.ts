@@ -2,6 +2,7 @@ import { useQueries } from "@tanstack/react-query"
 import type { Chosen, Tool } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import type { CanvasStore } from "./CanvasStore"
+import { lookupTool } from "./autoRoute"
 import { mainText } from "./controls"
 
 // A LoRA's triggers (Paul, 11-12): its Hub card's, shown on its row beneath the box and drawn in a token colour wherever a prompt of that
@@ -142,7 +143,8 @@ async function retrigger(store: CanvasStore, id: string | undefined, name: strin
   const now = chosenOf(store.get(current)?.asset?.chosen ?? [])
   const adding = cards.filter(([model]) => brought.includes(model) && now.includes(model)).flatMap(([, words]) => added(words))
   const removing = cards.filter(([model]) => left.includes(model) && !now.includes(model)).flatMap(([, words]) => words)
-  const field = promptOf(store.tools.get().get(store.get(current)?.asset?.tool ?? ""))
+  const currentAsset = store.get(current)?.asset
+  const field = promptOf(lookupTool(store.tools.get(), currentAsset?.tool, currentAsset?.kind))
   if (!field) return
   const said = store.valueOf(current, field)
   const text = typeof said === "string" ? said : ""

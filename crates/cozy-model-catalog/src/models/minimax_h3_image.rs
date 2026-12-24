@@ -36,6 +36,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     },
     SlotSpec {
@@ -51,6 +52,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         loras: Some(&[]),
         needs: Some("request.prompt.references.exists(r, r.type == \"image\")"),
         encoded_leaves: Some("accept"),
+        label: Some("VAE encoder"),
         ..SlotSpec::EMPTY
     },
     SlotSpec {
@@ -65,6 +67,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         ],
         loras: Some(&[]),
         encoded_leaves: Some("accept"),
+        label: Some("Text encoder"),
         ..SlotSpec::EMPTY
     },
     SlotSpec {
@@ -84,6 +87,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
+        label: Some("Prompt helper"),
         ..SlotSpec::EMPTY
     },
 ];
@@ -103,6 +107,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("MiniMax-H3-Image", "image")
+        .with_router_priority(60)
         .with_result_json(IMAGE_RESULT_JSON),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
 ];

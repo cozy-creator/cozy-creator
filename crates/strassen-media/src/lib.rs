@@ -34,6 +34,7 @@ pub mod mux;
 pub mod rational;
 pub mod resize;
 pub mod tiling;
+pub mod video;
 
 use thiserror::Error;
 
@@ -159,3 +160,9 @@ pub use tiling::{
     split_tiles_aligned, stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
     temporal_blend_weights, tile_spans_1d,
 };
+pub use video::{
+    DecodedResampledVideo, center_crop_rgb8_frames, extract_stereo_audio_window,
+    resample_frame_indices, resample_inline_video_rgb8, trim_stereo_audio_to_frames,
+};
+#[cfg(feature = "ffmpeg")]
+pub use video::{decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8};

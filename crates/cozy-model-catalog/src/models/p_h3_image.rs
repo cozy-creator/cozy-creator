@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/p-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON,
@@ -51,6 +51,7 @@ const MODEL_SLOT: SlotSpec = SlotSpec {
     lora_target: Some("transformer"),
     loras: Some(&["transformer"]),
     encoded_leaves: Some("accept"),
+    primary: Some(true),
     ..SlotSpec::EMPTY
 };
 
@@ -69,6 +70,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
+        label: Some("Prompt helper"),
         ..SlotSpec::EMPTY
     },
 ];
@@ -98,6 +100,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];
 

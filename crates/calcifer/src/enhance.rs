@@ -133,15 +133,6 @@ impl CacheState {
     }
 }
 
-/// Built-in LLM packages that should never recursively enhance their own prompts.
-pub(crate) fn is_llm_package(package: &str) -> bool {
-    let short = package
-        .trim()
-        .strip_prefix("_/")
-        .unwrap_or(package.trim());
-    matches!(short, "qwen4" | "qwen3" | "qwen3.5" | "qwen3.6")
-}
-
 /// Memoized, in-flight coalesced prompt enhancement service owned by [`Api`].
 #[derive(Default)]
 pub(crate) struct EnhancerService {
@@ -315,7 +306,7 @@ impl EnhancerService {
     ) -> Result<EnhanceOutcome, Error> {
         if req.mode == EnhancerMode::Off
             || req.canonical.prompt.trim().is_empty()
-            || is_llm_package(req.package)
+            || !req.callable.allows_prompt_enhancement()
         {
             return Ok(EnhanceOutcome::Off);
         }

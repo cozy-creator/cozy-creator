@@ -5,7 +5,7 @@ use cozy_plugin_spec::{
     NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec,
     PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec,
     RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia,
-    WeightsOutputSpec, entrypoint_spec,
+    ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -114,6 +114,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
+        label: Some("Prompt helper"),
         ..SlotSpec::EMPTY
     },
 ];
@@ -133,6 +134,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("LTX-2.5", "video")
+        .with_router_priority(90)
         .with_result_json(VIDEO_RESULT_JSON),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<RetakeInput>(OutputKind::Video)
@@ -141,6 +143,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("LTX-2.5 Retake", "retake")
+        .with_role(ToolRole::PostProcess)
         .with_result_json(VIDEO_RESULT_JSON),
 ];
 

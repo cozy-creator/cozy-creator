@@ -17,12 +17,13 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use strassen::adapter::{InferenceProfile, LoraSet};
-use strassen::author::CheckpointWeightStore;
+use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet};
+use strassen::author::{CheckpointWeightStore, WeightResolver};
 use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
@@ -30,15 +31,15 @@ use strassen_media::fit::{cover_within_aspect, fit_resampled_rgb8_frames};
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_mp4_packet_copy,
 };
+use strassen_media::video::{
+    center_crop_rgb8_frames, decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
+    extract_stereo_audio_window, resample_inline_video_rgb8,
+};
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY,
     ModelError, PeftParseOptions, ResolvedRequestAdapters, Result as ModelResult,
     TextEncodeRefMedia, TextEncodeRgbImage, TextEncodeVideoClip, VARIANT_NAME_RESOURCE_KEY,
-    WeightSlots, center_crop_rgb8_frames, decode_audio_file_stereo_f32,
-    decode_video_file_resampled_rgb8, extract_stereo_audio_window,
-    load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora, prefetch_checkpoint_needs,
-    readback_tensor_bf16_bytes, recover_streaming_mp4_writer_on_oom, resample_inline_video_rgb8,
-    resolve_work_dir_on_request, verify_mp4_mux_summary,
+    WeightSlots, parse_checkpoint_peft_lora, prefetch_checkpoint_needs,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -73,7 +74,8 @@ use crate::plugin::{
 use crate::plugin_video_req::{
     H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
     MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
-    build_orbit_h3_request, prepare_orbit_plan,
+    build_orbit_h3_request, h3_regenerate_sparse_schedule, h3_regular_sparse_schedule,
+    h3_turbo_sparse_schedule, prepare_orbit_plan,
 };
 use crate::ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
@@ -87,10 +89,15 @@ use crate::regenerate::{
     mount_latent_resizer_3d,
 };
 use crate::runner::{
-    H3AdalnSource, H3DenoiseOutcome, H3TextCondInput, PrecomputedAdalnTables, canonical_f32_bits,
-    denoise_h3_ref2va_on_request, denoise_h3_ref2va_resumable_on_request, detect_outlier_key_blocks,
+    H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
+    canonical_f32_bits, denoise_h3_ref2va_on_request, denoise_h3_ref2va_resumable_on_request,
+    detect_outlier_key_blocks, load_h3_block_norm_weights_from_store,
 };
 use crate::story as h3_story;
+use crate::video_io::{
+    load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes,
+    recover_streaming_mp4_writer_on_oom, resolve_work_dir_on_request, verify_mp4_mux_summary,
+};
 use crate::video_vae::decoder::{
     H3DecoderMode, H3ViTDecoderConfig, Rgb8FrameChunk, decode_h3_video_temporal_plan,
     decode_h3_vit_video_follower_slice, decode_h3_vit_video_slice_streaming_rgb8,
@@ -534,10 +541,12 @@ pub(crate) struct H3VideoSessionMeta {
     pub model_cfg: MinimaxH3Config,
     pub fallback_variant: String,
     pub outlier_key_blocks: Vec<bool>,
+    pub block_norm_weights: Option<Vec<(Vec<f32>, Vec<f32>)>>,
     pub video_enc_cfg: H3VaeEncoderConfig,
     pub video_enc_dtype: DType,
     pub video_dec_cfg: H3ViTDecoderConfig,
     pub video_dec_dtype: DType,
+    pub has_decoder_proj_in: bool,
     pub audio_cfg: H3AudioVaeConfig,
     pub has_audio_vae: bool,
     pub latent_resizer: Option<(LatentResizer3DConfig, DType)>,
@@ -588,6 +597,8 @@ pub(crate) fn mount_h3_video_slots(
     // onto ONE unified `CheckpointWeightStore`!
     mount_h3_dit_on_store(store, "model", Arc::clone(primary_ck), trunk_name)?;
     let outlier_key_blocks = detect_outlier_key_blocks(store, "model", cfg.num_layers);
+    let block_norm_weights =
+        load_h3_block_norm_weights_from_store(store, "model", cfg.num_layers, cfg.hidden_size as usize);
 
     let video_enc_dtype =
         mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(vae_ck), vae_comp_name)
@@ -595,6 +606,7 @@ pub(crate) fn mount_h3_video_slots(
     let video_dec_dtype =
         mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name)
             .map_err(|e| ModelError::Weights(format!("mount H3ViTDecoder: {e}")))?;
+    let has_decoder_proj_in = store.contains(VAE_DECODER_SLOT, "decoder.proj_in.weight");
     let video_dec_cfg = vae_ck
         .component(vae_comp_name)
         .ok()
@@ -644,10 +656,12 @@ pub(crate) fn mount_h3_video_slots(
             model_cfg: cfg,
             fallback_variant,
             outlier_key_blocks,
+            block_norm_weights,
             video_enc_cfg: H3VaeEncoderConfig::canonical(),
             video_enc_dtype,
             video_dec_cfg,
             video_dec_dtype,
+            has_decoder_proj_in,
             audio_cfg,
             has_audio_vae,
             latent_resizer,
@@ -981,13 +995,16 @@ async fn encode_h3_qwen3vl_on_request<'r>(
             TextEncodeRefMedia::Audio => {
                 audio_idx += 1;
                 formatted.push_str(&format!("<Audio {audio_idx}>: "));
-                let handle = req.register_audio_placeholder(H3_AUDIO_SAMPLING_RATE, 2)?;
-                media_items.push(Media::Audio(handle));
+                media_items.push(req.stage_media(HostMedia::AudioPlaceholder {
+                    sample_rate: H3_AUDIO_SAMPLING_RATE,
+                    channels: 2,
+                })?);
             }
             TextEncodeRefMedia::Image(img) => {
                 pic_idx += 1;
                 formatted.push_str(&format!("<Picture {pic_idx}>: <__media__>"));
-                let handle = req.register_image_rgb8(img.width, img.height, img.rgb.clone())?;
+                let handle =
+                    req.stage_host_image(HostImage::from_rgb8(img.width, img.height, img.rgb.clone())?)?;
                 media_items.push(Media::Image(handle));
             }
             TextEncodeRefMedia::Video(vid) => {
@@ -1013,18 +1030,15 @@ async fn encode_h3_qwen3vl_on_request<'r>(
                         .map(|i| (i as f64) / fps_f64)
                         .collect(),
                 };
-                let video_handle = req.register_video_frames_rgb8(
-                    first.width,
-                    first.height,
-                    fps,
-                    frames_rgb,
-                    vid.has_audio,
-                )?;
-                media_items.push(Media::Video {
-                    video: video_handle,
-                    fps: vid.sample_fps as f32,
+                media_items.push(req.stage_media(HostMedia::VideoRgb8 {
+                    width: first.width,
+                    height: first.height,
+                    source_fps: fps,
+                    sample_fps: vid.sample_fps as f32,
+                    frames: frames_rgb,
                     frame_times,
-                });
+                    has_audio: vid.has_audio,
+                })?);
             }
         }
     }
@@ -1492,7 +1506,7 @@ pub(crate) fn decode_video_source(
             max_aspect_ratio,
             |w, h| {
                 resolve_video_source_grid(w, h, target_width, target_height, is_guide)
-                    .map_err(ModelError::from)
+                    .map_err(|e| strassen_media::MediaError::Config(e.to_string()))
             },
         )
         .map_err(|e| Error::Config(e.to_string()))?,
@@ -1880,15 +1894,16 @@ async fn run_h3_video_vae_follower_after_probe(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
 ) -> AuthorResult<()> {
-    let rank_cfg = req.ulysses_rank();
+    let rank_cfg = req.distributed().rank();
     let world_size = rank_cfg.world_size;
     let local_ready = u8::from(
-        meta.video_dec_cfg.mode == H3DecoderMode::Video3d
-            && req.has_weight(VAE_DECODER_SLOT, "decoder.proj_in.weight"),
+        meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in,
     );
-    let _ = req.ulysses_gather_bytes_ragged(&[local_ready], &vec![1usize; world_size])?;
+    let _ = req
+        .distributed()
+        .gather_bytes_ragged(&[local_ready], &vec![1usize; world_size])?;
 
-    let raw = req.ulysses_broadcast_bytes(None)?;
+    let raw = req.distributed().broadcast_bytes(None)?;
     let Some(pkt) = H3VaeDecodePacket::unpack(&raw)
         .map_err(|e| invalid_op("unpack_h3_vae_decode_packet", e))?
     else {
@@ -1903,7 +1918,7 @@ async fn run_h3_video_vae_follower_after_probe(
         return Ok(());
     }
 
-    req.stage_phase("decoding", "peak_decode");
+    req.stage("decoding");
     let z_denorm = HostTensor::from_raw(
         TensorDesc::contiguous(pkt.shape.to_vec(), pkt.act_dtype),
         pkt.z_denorm_bytes,
@@ -1911,15 +1926,22 @@ async fn run_h3_video_vae_follower_after_probe(
     .to_f32()?;
     let pix_h = pkt.shape[3].saturating_mul(dec_cfg.patch_size_s.max(1));
     let pix_w = pkt.shape[4].saturating_mul(dec_cfg.patch_size_s.max(1));
-    if meta.is_cuda {
-        req.release_ephemera();
-    }
-    let mut free_vram = req.free_vram_bytes();
+    let mut free_vram = req
+        .memory_phase(if meta.is_cuda {
+            MemoryPhase::ReleaseEphemera
+        } else {
+            MemoryPhase::Inspect
+        })
+        .free_vram_bytes;
     let min_tiled_bytes =
         estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, pkt.spatial_plan, 0);
     if meta.is_cuda && free_vram > 0 && free_vram < min_tiled_bytes {
-        req.relieve_vram_for_decode(min_tiled_bytes, true);
-        free_vram = req.free_vram_bytes();
+        free_vram = req
+            .memory_phase(MemoryPhase::PreDecode {
+                min_free_bytes: min_tiled_bytes,
+                aggressive: true,
+            })
+            .free_vram_bytes;
     }
 
     let mut retried = false;
@@ -1948,8 +1970,12 @@ async fn run_h3_video_vae_follower_after_probe(
                     error = %err,
                     "H3ViTDecoder follower hit VRAM OOM; relieving VRAM aggressively and retrying local slice"
                 );
-                req.relieve_vram_for_decode(min_tiled_bytes, true);
-                free_vram = req.free_vram_bytes();
+                free_vram = req
+                    .memory_phase(MemoryPhase::PreDecode {
+                        min_free_bytes: min_tiled_bytes,
+                        aggressive: true,
+                    })
+                    .free_vram_bytes;
             }
             Err(other) => return Err(other),
         }
@@ -1957,7 +1983,7 @@ async fn run_h3_video_vae_follower_after_probe(
     drop(z_denorm);
 
     if meta.is_cuda {
-        req.release_ephemera();
+        let _ = req.memory_phase(MemoryPhase::ReleaseEphemera);
     }
     send_h3_video_follower_slice(
         req,
@@ -1974,7 +2000,7 @@ async fn run_h3_video_vae_follower_on_request(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
 ) -> AuthorResult<()> {
-    let raw = req.ulysses_broadcast_bytes(None)?;
+    let raw = req.distributed().broadcast_bytes(None)?;
     match H3VaeControl::unpack(&raw)
         .map_err(|e| invalid_op("unpack_h3_vae_control_packet", e))?
     {
@@ -2008,10 +2034,13 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
     // keeping all warm pinned DiT + Video VAE weights resident: gives `H3ViTDecoder` full tile
     // batching (`eff_batch=24–27`), cuts idle end-of-request VRAM by ~4.4 GiB, and avoids
     // pre-TE arena reclamation on the next prompt.
-    if meta.is_cuda {
-        req.release_ephemera();
-    }
-    let mut free_vram = req.free_vram_bytes();
+    let mut free_vram = req
+        .memory_phase(if meta.is_cuda {
+            MemoryPhase::ReleaseEphemera
+        } else {
+            MemoryPhase::Inspect
+        })
+        .free_vram_bytes;
     let plan = select_h3_video_decode_tiling(dec_cfg, pix_h, pix_w, free_vram);
     let needed_bytes =
         estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, plan, free_vram);
@@ -2019,8 +2048,12 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
         estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, plan, 0);
 
     if meta.is_cuda && free_vram > 0 && free_vram < min_tiled_bytes {
-        req.relieve_vram_for_decode(min_tiled_bytes, true);
-        free_vram = req.free_vram_bytes();
+        free_vram = req
+            .memory_phase(MemoryPhase::PreDecode {
+                min_free_bytes: min_tiled_bytes,
+                aggressive: true,
+            })
+            .free_vram_bytes;
     }
 
     tracing::info!(
@@ -2038,19 +2071,19 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
     let z_denorm = denormalize_h3_video_latents_f32(dec_cfg, z_host_f32)
         .map_err(|e| e.into_author_error("h3_vit_video_denorm"))?;
 
-    let rank_cfg = req.ulysses_rank();
+    let rank_cfg = req.distributed().rank();
     let distributed_win_plan = if rank_cfg.is_distributed() && rank_cfg.rank == 0 {
         let can_parallel = dec_cfg.mode == H3DecoderMode::Video3d
             && latent_shape[0] == 1
             && temporal_plan.windows.len() >= 2
-            && req.has_weight(VAE_DECODER_SLOT, "decoder.proj_in.weight");
+            && meta.has_decoder_proj_in;
         if !can_parallel {
             let skip_pkt = match broadcast_mode {
                 H3VaeBroadcastMode::Standard => H3VaeControl::Skip.pack(),
                 H3VaeBroadcastMode::Upscale => pack_h3_upscale_done_packet(),
             }
             .map_err(|e| invalid_op("pack_h3_vae_skip_packet", e))?;
-            let _ = req.ulysses_broadcast_bytes(Some(&skip_pkt))?;
+            let _ = req.distributed().broadcast_bytes(Some(&skip_pkt))?;
             None
         } else {
             let probe_pkt = match broadcast_mode {
@@ -2058,9 +2091,10 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                 H3VaeBroadcastMode::Upscale => pack_h3_upscale_vae_probe_packet(),
             }
             .map_err(|e| invalid_op("pack_h3_vae_probe_packet", e))?;
-            let _ = req.ulysses_broadcast_bytes(Some(&probe_pkt))?;
-            let gathered =
-                req.ulysses_gather_bytes_ragged(&[1u8], &vec![1usize; rank_cfg.world_size])?;
+            let _ = req.distributed().broadcast_bytes(Some(&probe_pkt))?;
+            let gathered = req
+                .distributed()
+                .gather_bytes_ragged(&[1u8], &vec![1usize; rank_cfg.world_size])?;
             let all_ready = gathered.as_deref().is_some_and(|flags| {
                 flags.len() == rank_cfg.world_size && flags.iter().all(|&b| b == 1)
             });
@@ -2071,7 +2105,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                 );
                 let skip_dec = H3VaeDecodePacket::pack_skip()
                     .map_err(|e| invalid_op("pack_h3_vae_skip_decode_packet", e))?;
-                let _ = req.ulysses_broadcast_bytes(Some(&skip_dec))?;
+                let _ = req.distributed().broadcast_bytes(Some(&skip_dec))?;
                 None
             } else {
                 let z_wire = HostTensor::from_f32_as(
@@ -2086,7 +2120,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                     z_wire.bytes(),
                 )
                 .map_err(|e| invalid_op("pack_h3_vae_decode_packet", e))?;
-                let _ = req.ulysses_broadcast_bytes(Some(&dec_pkt))?;
+                let _ = req.distributed().broadcast_bytes(Some(&dec_pkt))?;
                 let win_plan =
                     H3TemporalWindowPlan::build(temporal_plan.windows.len(), rank_cfg.world_size);
                 tracing::info!(
@@ -2157,7 +2191,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
 
     if let Some(win_plan) = distributed_win_plan {
         if meta.is_cuda {
-            req.release_ephemera();
+            let _ = req.memory_phase(MemoryPhase::ReleaseEphemera);
         }
         return gather_and_emit_h3_video_follower_slices(
             req,
@@ -2265,106 +2299,147 @@ impl MinimaxH3ExecOutput {
 
 /// Execute a standard MiniMax-H3 request on ONE unified [`Request<'_>`] (ZERO `ModelSession`,
 /// ZERO `dit_host`/`aux_host` split!).
-pub async fn execute_minimax_h3_on_request(
+struct RetakeExecutionPlan {
+    plan: RetakePlan,
+    source: DecodedRefMedia,
+    prefix_frames: u32,
+    replacement_frames: u32,
+    sample_frames: u32,
+}
+
+struct H3FreshDecodedInputs {
+    decoded_refs: Vec<DecodedRefMedia>,
+    decoded_guide: Option<DecodedRefMedia>,
+    decoded_first: Option<TextEncodeRgbImage>,
+    decoded_last: Option<TextEncodeRgbImage>,
+    retake_exec: Option<RetakeExecutionPlan>,
+}
+
+struct H3EncodedPrompt<'r> {
+    hidden: Tensor<'r>,
+    token_tags: Vec<u8>,
+}
+
+struct H3EncodedGuide {
+    shape: [usize; 5],
+    video: Vec<f32>,
+    audio: Option<Vec<f32>>,
+}
+
+struct H3EncodedConditions {
+    effective_num_frames: u32,
+    plate_num_frames: Option<usize>,
+    carried_context: Option<AVContext>,
+    suffix_context: Option<AVContext>,
+    ref_entries: Vec<RefLayoutEntry>,
+    owned_vis_conds: Vec<([usize; 5], Vec<f32>)>,
+    owned_aud_conds: Vec<Vec<f32>>,
+    owned_guide: Option<H3EncodedGuide>,
+    owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)>,
+}
+
+/// Complete denoise-ready pipeline state connecting Stages 1–4 (or the `cr-497` resume fast-path)
+/// to Stage 5 (`run_h3_denoise_or_pause`).
+struct H3PreparedDenoiseState<'r> {
+    plan: Ref2VaPackedPlan,
+    clip_rows: ClipRows,
+    schedule: H3DualSchedule,
+    start_step: usize,
+    encoded_hidden: Option<Tensor<'r>>,
+    cached_hs_bf16: Option<Vec<u8>>,
+    post_meta: H3PostDenoiseMeta,
+}
+
+enum H3InputPreparation<'r> {
+    Resumed(H3PreparedDenoiseState<'r>),
+    Fresh(H3FreshDecodedInputs),
+}
+
+struct H3DenoiseStageResult {
+    denoise_out: H3DenoiseOutput,
+    steps: usize,
+    post_meta: H3PostDenoiseMeta,
+}
+
+struct H3DecodedMuxResult {
+    mp4_bytes: Vec<u8>,
+    has_audio: bool,
+    final_out_num_frames: u32,
+    video_ncthw_f32: Vec<f32>,
+    f_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+}
+
+/// Stage 0: Multi-GPU Ulysses follower path — receive broadcast plan and participate cleanly in
+/// lockstep SP denoising, pause checkpointing, and distributed temporal Video VAE decode.
+async fn run_h3_ulysses_follower(
     req: &mut Request<'_>,
-    h3_req: &MinimaxH3Request,
+    meta: &H3VideoSessionMeta,
+    adapters: &H3RequestAdapterBundle,
+    attn_policy: &AttentionPolicy,
 ) -> AuthorResult<MinimaxH3ExecOutput> {
-    req.check_cancelled()?;
-    let meta = req
-        .host_resource::<H3VideoSessionMeta>(H3_VIDEO_META_RESOURCE_KEY)
-        .ok_or_else(|| {
-            invalid_op("execute_minimax_h3", "missing mounted H3VideoSessionMeta host resource")
-        })?;
-    let adapters = req
-        .host_resource::<H3RequestAdapterBundle>(H3_ADAPTER_BUNDLE_RESOURCE_KEY)
-        .map(|a| (*a).clone())
-        .unwrap_or_default();
-
-    let mut eff_req = h3_req.clone();
-    eff_req.profile = req.inference_profile();
-    eff_req.attention_backend = req.attention_backend().or(h3_req.attention_backend);
-
-    let cfg = &meta.model_cfg;
-    let rank_cfg = req.ulysses_rank();
-    let is_distributed = rank_cfg.is_distributed();
-
-    // Multi-GPU Ulysses follower path: receive broadcast plan & participate cleanly in SP denoise.
-    if is_distributed && rank_cfg.rank > 0 {
-        let raw = req.ulysses_broadcast_bytes(None)?;
-        let (mut plan, mut clip_rows, schedule, hidden_states_bf16, start_step, _) =
-            unpack_h3_broadcast_packet_with_step(&raw)
-                .map_err(|e| invalid_op("unpack_h3_broadcast_packet", e))?;
-        let adaln_source = resolve_adaln_source_on_request(
-            req,
-            &meta,
-            adapters.adaln_tables.clone(),
-            &plan,
-            &schedule,
-        )
-        .await?;
-        let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
-        let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-        match denoise_h3_ref2va_resumable_on_request(
-            req,
-            cfg,
-            &mut plan,
-            clips_opt,
-            &schedule,
-            H3TextCondInput::HostBf16(&hidden_states_bf16),
-            adapters.pdd8_heads.as_deref(),
-            &adaln_source,
-            &attn_policy,
-            &meta.outlier_key_blocks,
-            false,
-            start_step,
-            true,
-        )
-        .await?
-        {
-            H3DenoiseOutcome::FollowerPaused {
-                next_step,
-                total_steps,
-            } => {
-                req.finish_paused(&[], next_step, total_steps)?;
-                return Ok(MinimaxH3ExecOutput::follower_completed(0));
-            }
-            H3DenoiseOutcome::FollowerCompleted => {}
-            H3DenoiseOutcome::Completed(_) | H3DenoiseOutcome::Paused { .. } => {
-                return Err(AuthorError::InvalidOp {
-                    op: "denoise_h3_ref2va_follower".into(),
-                    detail: "follower rank returned rank-0 denoise outcome".into(),
-                });
-            }
-        }
-        req.check_cancelled()?;
-        run_h3_video_vae_follower_on_request(req, &meta).await?;
-        req.check_cancelled()?;
-        return Ok(MinimaxH3ExecOutput::follower_completed(0));
-    }
-
-    let (work_dir, _tmp_dir) = resolve_work_dir_on_request(req)?;
-    let v_channels = cfg.in_channels as usize;
-    let a_channels = cfg.audio_in_channels as usize;
-    let text_dim = cfg.text_dim as usize;
-    let patch_u32 = [
-        cfg.patch_size[0] as u32,
-        cfg.patch_size[1] as u32,
-        cfg.patch_size[2] as u32,
-    ];
-
-    // Resume fast path (`cr-497`): when `Invoke.resume_checkpoint` is present on rank 0, skip
-    // front-end reference decoding, Qwen3-VL text encoding, reference VAE encoding, and noise
-    // generation completely, broadcast that exact buffer to any W' > 1 followers, and enter
-    // denoising directly at `start_step`!
-    let (
-        mut plan,
-        mut clip_rows,
-        schedule,
+    let raw = req.distributed().broadcast_bytes(None)?;
+    let (mut plan, mut clip_rows, schedule, hidden_states_bf16, start_step, _) =
+        unpack_h3_broadcast_packet_with_step(&raw)
+            .map_err(|e| invalid_op("unpack_h3_broadcast_packet", e))?;
+    let adaln_source = resolve_adaln_source_on_request(
+        req,
+        meta,
+        adapters.adaln_tables.clone(),
+        &plan,
+        &schedule,
+    )
+    .await?;
+    let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+    match denoise_h3_ref2va_resumable_on_request(
+        req,
+        &meta.model_cfg,
+        &mut plan,
+        clips_opt,
+        &schedule,
+        H3TextCondInput::HostBf16(&hidden_states_bf16),
+        adapters.pdd8_heads.as_deref(),
+        &adaln_source,
+        attn_policy,
+        &meta.outlier_key_blocks,
+        meta.block_norm_weights.as_deref(),
+        false,
         start_step,
-        encoded_hidden_opt,
-        cached_hs_bf16,
-        post_meta,
-    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+        true,
+    )
+    .await?
+    {
+        H3DenoiseOutcome::FollowerPaused {
+            next_step,
+            total_steps,
+        } => {
+            req.finish_paused(&[], next_step, total_steps)?;
+            return Ok(MinimaxH3ExecOutput::follower_completed(0));
+        }
+        H3DenoiseOutcome::FollowerCompleted => {}
+        H3DenoiseOutcome::Completed(_) | H3DenoiseOutcome::Paused { .. } => {
+            return Err(AuthorError::InvalidOp {
+                op: "denoise_h3_ref2va_follower".into(),
+                detail: "follower rank returned rank-0 denoise outcome".into(),
+            });
+        }
+    }
+    req.check_cancelled()?;
+    run_h3_video_vae_follower_on_request(req, meta).await?;
+    req.check_cancelled()?;
+    Ok(MinimaxH3ExecOutput::follower_completed(0))
+}
+
+/// Stage 1: Either restore a `cr-497` step-boundary resume checkpoint (skipping Stages 2–4 and
+/// broadcasting verbatim to Ulysses followers) or decode public references, anchors, and retake plan.
+fn prepare_or_resume_h3_inputs<'r>(
+    req: &mut Request<'r>,
+    eff_req: &MinimaxH3Request,
+    profile: InferenceProfile,
+    is_distributed: bool,
+) -> AuthorResult<H3InputPreparation<'r>> {
+    if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let (plan, clip_rows, schedule, hidden_states_bf16, start_step, post_meta_opt) =
             unpack_h3_broadcast_packet_with_step(&resume_bytes).map_err(|e| {
                 AuthorError::InvalidOp {
@@ -2379,40 +2454,42 @@ pub async fn execute_minimax_h3_on_request(
             ..Default::default()
         });
         if is_distributed {
-            let _ = req.ulysses_broadcast_bytes(Some(&resume_bytes))?;
+            let _ = req.distributed().broadcast_bytes(Some(&resume_bytes))?;
         }
-        (
+        return Ok(H3InputPreparation::Resumed(H3PreparedDenoiseState {
             plan,
             clip_rows,
             schedule,
             start_step,
-            None,
-            Some(hidden_states_bf16),
+            encoded_hidden: None,
+            cached_hs_bf16: Some(hidden_states_bf16),
             post_meta,
-        )
-    } else {
+        }));
+    }
 
-    // 1. Decode public references, keyframe anchors, and retake window plan.
-    let default_ref_short_edge = match eff_req.profile {
+    let default_ref_short_edge = match profile {
         InferenceProfile::Quality | InferenceProfile::Exact => H3_REFERENCE_IMAGE_SHORT_EDGE,
         _ => H3_DEFAULT_REF_IMAGE_SHORT_EDGE,
     };
-    // Only an implicit picture needs the guide before text encoding. Keep the
-    // full video out of this phase when a separate reference was supplied.
-    let decode_guide = |src: &MediaSource| {
-        let frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames;
-        decode_video_source(
-            src,
-            eff_req.width,
-            eff_req.height,
-            true,
-            true,
-            Some(frame_cap as usize),
-        )
-    };
     let guide = eff_req.guide_video.as_ref().filter(|_| eff_req.retake.is_none());
-    let needs_opening = eff_req.references.iter().any(|r| matches!(r.source, MediaSource::PlateOpening));
-    let decoded_guide = guide.filter(|_| needs_opening).map(decode_guide).transpose()?;
+    let needs_opening = eff_req
+        .references
+        .iter()
+        .any(|r| matches!(r.source, MediaSource::PlateOpening));
+    let decoded_guide = guide
+        .filter(|_| needs_opening)
+        .map(|src| {
+            let frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames;
+            decode_video_source(
+                src,
+                eff_req.width,
+                eff_req.height,
+                true,
+                true,
+                Some(frame_cap as usize),
+            )
+        })
+        .transpose()?;
     let decoded_refs = decode_all_reference_media(
         &eff_req.references,
         decoded_guide.as_ref(),
@@ -2429,13 +2506,6 @@ pub async fn execute_minimax_h3_on_request(
         None => None,
     };
 
-    struct RetakeExecutionPlan {
-        plan: RetakePlan,
-        source: DecodedRefMedia,
-        prefix_frames: u32,
-        replacement_frames: u32,
-        sample_frames: u32,
-    }
     let retake_exec: Option<RetakeExecutionPlan> = if let Some(ref retake) = eff_req.retake {
         let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
         let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
@@ -2514,9 +2584,25 @@ pub async fn execute_minimax_h3_on_request(
         None
     };
 
-    // Build Qwen3-VL references (plate `guide_video` is NEVER sent to Qwen3-VL).
-    let mut llm_refs: Vec<TextEncodeRefMedia> = Vec::with_capacity(decoded_refs.len() + 2);
-    for dr in &decoded_refs {
+    Ok(H3InputPreparation::Fresh(H3FreshDecodedInputs {
+        decoded_refs,
+        decoded_guide,
+        decoded_first,
+        decoded_last,
+        retake_exec,
+    }))
+}
+
+/// Stage 2: Build multimodal Qwen3-VL prompt references (never including plate `guide_video`)
+/// and encode text + reference hidden states on device.
+async fn encode_h3_prompt_conditioning<'r>(
+    req: &mut Request<'r>,
+    eff_req: &MinimaxH3Request,
+    fresh: &H3FreshDecodedInputs,
+    text_dim: usize,
+) -> AuthorResult<H3EncodedPrompt<'r>> {
+    let mut llm_refs: Vec<TextEncodeRefMedia> = Vec::with_capacity(fresh.decoded_refs.len() + 2);
+    for dr in &fresh.decoded_refs {
         match dr.kind {
             RefKind::Image => {
                 llm_refs.push(TextEncodeRefMedia::Image(TextEncodeRgbImage::new(
@@ -2557,33 +2643,34 @@ pub async fn execute_minimax_h3_on_request(
             }
         }
     }
-    let qwen_mode = eff_req.qwen3vl_mode_str();
-    if qwen_mode == "fl2va" {
-        if let Some(ref img) = decoded_first {
+    if eff_req.qwen3vl_mode_str() == "fl2va" {
+        if let Some(ref img) = fresh.decoded_first {
             llm_refs.push(TextEncodeRefMedia::Image(img.clone()));
         }
-        if let Some(ref img) = decoded_last {
+        if let Some(ref img) = fresh.decoded_last {
             llm_refs.push(TextEncodeRefMedia::Image(img.clone()));
         }
     }
 
-    // 2. Encode Qwen3-VL text + visual references directly via `req.encode_text` (keeping
-    //    `encoded_hidden` on-device for single-GPU rank 0!).
-    let (encoded_hidden, token_tags) =
+    let (hidden, token_tags) =
         encode_h3_qwen3vl_on_request(req, &eff_req.effective_prompt, &llm_refs, text_dim).await?;
     req.check_cancelled()?;
 
     if req.tap_enabled() {
-        let hs_f32 = req.readback(&encoded_hidden).await?.to_f32()?;
-        req.tap_host_f32(
-            TAP_TEXT_HIDDEN,
-            None,
-            encoded_hidden.shape().to_vec(),
-            &hs_f32,
-        );
+        let hs_f32 = req.readback(&hidden).await?.to_f32()?;
+        req.tap_host_f32(TAP_TEXT_HIDDEN, None, hidden.shape().to_vec(), &hs_f32);
     }
+    Ok(H3EncodedPrompt { hidden, token_tags })
+}
 
-    // 3. Prepare CPU visual/audio reference & context conditions with `H3ReferenceMemo`.
+/// Stage 3: Prepare CPU visual/audio conditioning inputs with `H3ReferenceMemo` and run any
+/// uncached Video VAE / Audio VAE conditioning encodes on the unified request.
+async fn prepare_and_encode_h3_conditions(
+    req: &mut Request<'_>,
+    meta: &H3VideoSessionMeta,
+    eff_req: &MinimaxH3Request,
+    fresh: H3FreshDecodedInputs,
+) -> AuthorResult<(H3EncodedConditions, Option<RetakeExecutionPlan>)> {
     struct PreparedRefItem {
         kind: RefKind,
         visual: Option<PreparedVisualCondition>,
@@ -2600,6 +2687,42 @@ pub async fn execute_minimax_h3_on_request(
         num_frames: usize,
     }
 
+    async fn finish_context_video_on_request(
+        ctx_vid: PreparedContextVideo,
+        meta: &H3VideoSessionMeta,
+        a_channels: usize,
+        req: &mut Request<'_>,
+    ) -> AuthorResult<AVContext> {
+        let (v_shape, v_lat) = finish_visual_condition_on_request(ctx_vid.visual, meta, req).await?;
+        let carried_audio = if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
+            let raw = encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?;
+            let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
+            Some(AVContextAudio {
+                shape: [a_data.len() / a_channels, a_channels],
+                data: a_data,
+            })
+        } else {
+            None
+        };
+        AVContext::new(
+            Some(AVContextVideo {
+                shape: v_shape,
+                data: v_lat,
+            }),
+            carried_audio,
+            Rational::new(0, 1).expect("0/1 rational"),
+            ctx_vid.provenance,
+        )
+        .map_err(|e| {
+            invalid_op(
+                "AVContext::new",
+                format!("build {} AVContext: {e}", ctx_vid.provenance),
+            )
+        })
+    }
+
+    let v_channels = meta.model_cfg.in_channels as usize;
+    let a_channels = meta.model_cfg.audio_in_channels as usize;
     let memo_stats_before = meta
         .reference_memo
         .lock()
@@ -2608,6 +2731,14 @@ pub async fn execute_minimax_h3_on_request(
     let enc_dtype = meta.video_enc_dtype;
     let is_cuda = meta.is_cuda;
     let vae_id_str = &meta.vae_identity;
+
+    let H3FreshDecodedInputs {
+        decoded_refs,
+        decoded_guide,
+        decoded_first,
+        decoded_last,
+        retake_exec,
+    } = fresh;
 
     if !decoded_refs.is_empty() {
         let has_ref_video = decoded_refs.iter().any(|r| r.kind == RefKind::Video);
@@ -2618,9 +2749,22 @@ pub async fn execute_minimax_h3_on_request(
         });
     }
 
+    let guide = eff_req.guide_video.as_ref().filter(|_| eff_req.retake.is_none());
     let decoded_guide = match decoded_guide {
         Some(plate) => Some(plate),
-        None => guide.map(decode_guide).transpose()?,
+        None => guide
+            .map(|src| {
+                let frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames;
+                decode_video_source(
+                    src,
+                    eff_req.width,
+                    eff_req.height,
+                    true,
+                    true,
+                    Some(frame_cap as usize),
+                )
+            })
+            .transpose()?,
     };
     let guide_window = decoded_guide.as_ref().map(|g| {
         H3GuideWindow::resolve(
@@ -2905,46 +3049,15 @@ pub async fn execute_minimax_h3_on_request(
 
     let plate_num_frames = prep_guide.as_ref().map(|g| g.num_frames);
 
-    // 4. Finalize uncached visual/audio VAE conditioning encodes on ONE unified Request!
-    async fn finish_context_video_on_request(
-        ctx_vid: PreparedContextVideo,
-        meta: &H3VideoSessionMeta,
-        a_channels: usize,
-        req: &mut Request<'_>,
-    ) -> AuthorResult<AVContext> {
-        let (v_shape, v_lat) = finish_visual_condition_on_request(ctx_vid.visual, meta, req).await?;
-        let carried_audio = if let Some((ref l, ref r)) = ctx_vid.audio_pcm {
-            let raw = encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?;
-            let a_data = trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS);
-            Some(AVContextAudio {
-                shape: [a_data.len() / a_channels, a_channels],
-                data: a_data,
-            })
-        } else {
-            None
-        };
-        AVContext::new(
-            Some(AVContextVideo {
-                shape: v_shape,
-                data: v_lat,
-            }),
-            carried_audio,
-            Rational::new(0, 1).expect("0/1 rational"),
-            ctx_vid.provenance,
-        )
-        .map_err(|e| invalid_op("AVContext::new", format!("build {} AVContext: {e}", ctx_vid.provenance)))
-    }
-
     let carried_context = if let Some(ctx_v3) = prep_carried_ctx {
         Some(ctx_v3)
     } else if let Some(ctx_vid) = prep_carried_vid {
-        Some(finish_context_video_on_request(ctx_vid, &meta, a_channels, req).await?)
+        Some(finish_context_video_on_request(ctx_vid, meta, a_channels, req).await?)
     } else {
         None
     };
-
     let suffix_context = if let Some(suf_vid) = prep_suffix_vid {
-        Some(finish_context_video_on_request(suf_vid, &meta, a_channels, req).await?)
+        Some(finish_context_video_on_request(suf_vid, meta, a_channels, req).await?)
     } else {
         None
     };
@@ -2965,7 +3078,7 @@ pub async fn execute_minimax_h3_on_request(
             RefKind::Image => {
                 let (shape, latents) = finish_visual_condition_on_request(
                     prep_ref.visual.expect("image ref visual"),
-                    &meta,
+                    meta,
                     req,
                 )
                 .await?;
@@ -2975,7 +3088,7 @@ pub async fn execute_minimax_h3_on_request(
             RefKind::Video => {
                 let (shape, latents) = finish_visual_condition_on_request(
                     prep_ref.visual.expect("video ref visual"),
-                    &meta,
+                    meta,
                     req,
                 )
                 .await?;
@@ -3018,13 +3131,8 @@ pub async fn execute_minimax_h3_on_request(
         }
     }
 
-    struct EncodedGuide {
-        shape: [usize; 5],
-        video: Vec<f32>,
-        audio: Option<Vec<f32>>,
-    }
-    let owned_guide: Option<EncodedGuide> = if let Some(g) = prep_guide {
-        let (g_shape, g_lat) = finish_visual_condition_on_request(g.visual, &meta, req).await?;
+    let owned_guide = if let Some(g) = prep_guide {
+        let (g_shape, g_lat) = finish_visual_condition_on_request(g.visual, meta, req).await?;
         let g_aud = if let Some((ref l, ref r)) = g.audio_pcm {
             let enc = encode_audio_condition_on_request(req, &meta.audio_cfg, l, r).await?;
             Some(trim_stereo_audio_latent_ticks(
@@ -3035,7 +3143,7 @@ pub async fn execute_minimax_h3_on_request(
         } else {
             None
         };
-        Some(EncodedGuide {
+        Some(H3EncodedGuide {
             shape: g_shape,
             video: g_lat,
             audio: g_aud,
@@ -3046,11 +3154,11 @@ pub async fn execute_minimax_h3_on_request(
 
     let mut owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)> = Vec::new();
     if let Some(pf) = prep_first {
-        let (shape, lat) = finish_visual_condition_on_request(pf, &meta, req).await?;
+        let (shape, lat) = finish_visual_condition_on_request(pf, meta, req).await?;
         owned_anchors.push((shape, lat, KeyframeAnchor::First));
     }
     if let Some(pl) = prep_last {
-        let (shape, lat) = finish_visual_condition_on_request(pl, &meta, req).await?;
+        let (shape, lat) = finish_visual_condition_on_request(pl, meta, req).await?;
         owned_anchors.push((shape, lat, KeyframeAnchor::Last));
     }
 
@@ -3069,35 +3177,71 @@ pub async fn execute_minimax_h3_on_request(
         );
     }
 
-    // 5. Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order.
+    Ok((
+        H3EncodedConditions {
+            effective_num_frames,
+            plate_num_frames,
+            carried_context,
+            suffix_context,
+            ref_entries,
+            owned_vis_conds,
+            owned_aud_conds,
+            owned_guide,
+            owned_anchors,
+        },
+        retake_exec,
+    ))
+}
+
+/// Stage 4: Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order, guide/carried row
+/// alignment, `ClipRows` thinning, `H3DualSchedule`, delivery metadata, and rank-0 Ulysses broadcast.
+async fn assemble_h3_denoise_plan<'r>(
+    req: &mut Request<'r>,
+    cfg: &MinimaxH3Config,
+    eff_req: &MinimaxH3Request,
+    prompt: H3EncodedPrompt<'r>,
+    conds: H3EncodedConditions,
+    retake_exec: Option<&RetakeExecutionPlan>,
+    is_distributed: bool,
+) -> AuthorResult<H3PreparedDenoiseState<'r>> {
+    let v_channels = cfg.in_channels as usize;
+    let a_channels = cfg.audio_in_channels as usize;
+    let patch_u32 = [
+        cfg.patch_size[0] as u32,
+        cfg.patch_size[1] as u32,
+        cfg.patch_size[2] as u32,
+    ];
+
     let mut plan = Ref2VaPackedPlan::build(
-        &token_tags,
-        &ref_entries,
+        &prompt.token_tags,
+        &conds.ref_entries,
         eff_req.width,
         eff_req.height,
-        effective_num_frames,
+        conds.effective_num_frames,
         patch_u32,
         cfg.video_patch_dim() as usize,
         a_channels,
     )
     .map_err(|e| invalid_op("Ref2VaPackedPlan::build", e))?;
 
-    let vis_views: Vec<VisualConditionLatent<'_>> = owned_vis_conds
+    let vis_views: Vec<VisualConditionLatent<'_>> = conds
+        .owned_vis_conds
         .iter()
         .map(|(shape, data)| VisualConditionLatent {
             shape: *shape,
             data: data.as_slice(),
         })
         .collect();
-    let aud_views: Vec<&[f32]> = owned_aud_conds.iter().map(Vec::as_slice).collect();
-    let guide_view = owned_guide.as_ref().map(|g| GuideLatentInput {
+    let aud_views: Vec<&[f32]> = conds.owned_aud_conds.iter().map(Vec::as_slice).collect();
+    let guide_view = conds.owned_guide.as_ref().map(|g| GuideLatentInput {
         video: VisualConditionLatent {
             shape: g.shape,
             data: g.video.as_slice(),
         },
         audio_rows: g.audio.as_deref(),
     });
-    let anchor_views: Vec<AnchorLatentInput<'_>> = owned_anchors
+    let anchor_views: Vec<AnchorLatentInput<'_>> = conds
+        .owned_anchors
         .iter()
         .map(|(shape, lat, anchor)| AnchorLatentInput {
             video: VisualConditionLatent {
@@ -3124,20 +3268,20 @@ pub async fn execute_minimax_h3_on_request(
         plan.unprotect_guide(anchor_rows, guide_rows)
             .map_err(|e| invalid_op("unprotect_guide", e))?;
     }
-    if let Some(ref ctx_v3) = carried_context {
+    if let Some(ref ctx_v3) = conds.carried_context {
         align_context_rows(
             &mut plan,
             ctx_v3,
             patch_u32,
-            suffix_context.as_ref(),
-            effective_num_frames,
+            conds.suffix_context.as_ref(),
+            conds.effective_num_frames,
         )
         .map_err(|e| invalid_op("align_context_rows", e))?;
-        unprotect_carried(&mut plan, ctx_v3, patch_u32, suffix_context.as_ref())
+        unprotect_carried(&mut plan, ctx_v3, patch_u32, conds.suffix_context.as_ref())
             .map_err(|e| invalid_op("unprotect_carried", e))?;
     }
 
-    let mut clip_rows = ClipRows::new(&plan, &ref_entries, guide_rows + anchor_rows)
+    let mut clip_rows = ClipRows::new(&plan, &conds.ref_entries, guide_rows + anchor_rows)
         .map_err(|e| invalid_op("ClipRows::new", e))?;
     if clip_rows.releases() {
         clip_rows
@@ -3150,85 +3294,86 @@ pub async fn execute_minimax_h3_on_request(
     plan.build_timestep_plan(&schedule)
         .map_err(|e| invalid_op("build_timestep_plan", e))?;
 
-    let (deliver_start_frame, deliver_end_frame) = if let Some(ref rexec) = retake_exec {
-        let actual_prefix = carried_context
+    let (deliver_start_frame, deliver_end_frame) = if let Some(rexec) = retake_exec {
+        let actual_prefix = conds
+            .carried_context
             .as_ref()
             .map_or(rexec.prefix_frames, |c| c.carry().frames);
         let lo = actual_prefix as usize;
         let hi = (actual_prefix + rexec.replacement_frames) as usize;
-        let clamped_hi = hi.min(effective_num_frames as usize);
+        let clamped_hi = hi.min(conds.effective_num_frames as usize);
         (lo.min(clamped_hi), clamped_hi)
-    } else if let Some(plate_n) = plate_num_frames
+    } else if let Some(plate_n) = conds.plate_num_frames
         && plate_n > 0
         && eff_req.retake.is_none()
     {
-        (0, (effective_num_frames as usize).min(plate_n))
+        (0, (conds.effective_num_frames as usize).min(plate_n))
     } else {
-        (0, effective_num_frames as usize)
+        (0, conds.effective_num_frames as usize)
     };
-    let carried_in = carried_context
+    let carried_in = conds
+        .carried_context
         .as_ref()
         .map(AVContext::carry)
         .unwrap_or(Carry::NONE);
     let post_meta = H3PostDenoiseMeta {
-        effective_num_frames,
+        effective_num_frames: conds.effective_num_frames,
         deliver_start_frame,
         deliver_end_frame,
         carried_frames: carried_in.frames,
         carried_audio: carried_in.audio,
         retake_splice: retake_exec
-            .as_ref()
             .map(|rexec| (rexec.plan.start, rexec.plan.end, rexec.source.num_frames as u32)),
         retake_warnings: retake_exec
-            .as_ref()
             .map(|rexec| rexec.plan.warnings.clone())
             .unwrap_or_default(),
     };
-    let cached_hs = if is_distributed {
-        let hs_bf16 = readback_tensor_bf16_bytes(req, &encoded_hidden).await?;
+    let cached_hs_bf16 = if is_distributed {
+        let hs_bf16 = readback_tensor_bf16_bytes(req, &prompt.hidden).await?;
         let pkt =
             pack_h3_broadcast_packet_with_step(&plan, &clip_rows, &schedule, &hs_bf16, 0, None)
                 .map_err(|e| AuthorError::InvalidOp {
                     op: "pack_h3_broadcast_packet".into(),
                     detail: e.to_string(),
                 })?;
-        let _ = req.ulysses_broadcast_bytes(Some(&pkt))?;
+        let _ = req.distributed().broadcast_bytes(Some(&pkt))?;
         Some(hs_bf16)
     } else {
         None
     };
 
-    (
+    Ok(H3PreparedDenoiseState {
         plan,
         clip_rows,
         schedule,
-        0usize,
-        Some(encoded_hidden),
-        cached_hs,
+        start_step: 0,
+        encoded_hidden: Some(prompt.hidden),
+        cached_hs_bf16,
         post_meta,
-    )
-    };
+    })
+}
 
-    let effective_num_frames = post_meta.effective_num_frames;
-    let deliver_start_frame = post_meta.deliver_start_frame;
-    let deliver_end_frame = post_meta.deliver_end_frame;
-
-    // 6. Resolve AdaLN modulation tables (pruned side tables or `.reusable()` hoisted tables).
+/// Stage 5: Resolve AdaLN tables, execute resumable 50-block DiT denoising, persist compact
+/// `cr-497` step checkpoints on cooperative pause, and emit optional latent taps.
+async fn run_h3_denoise_or_pause<'r>(
+    req: &mut Request<'r>,
+    meta: &H3VideoSessionMeta,
+    adapters: &H3RequestAdapterBundle,
+    attn_policy: &AttentionPolicy,
+    mut state: H3PreparedDenoiseState<'r>,
+) -> AuthorResult<H3DenoiseStageResult> {
     let adaln_source = resolve_adaln_source_on_request(
         req,
-        &meta,
+        meta,
         adapters.adaln_tables.clone(),
-        &plan,
-        &schedule,
+        &state.plan,
+        &state.schedule,
     )
     .await?;
 
-    // 7. Execute 50-block DiT denoising on ONE unified Request (with optional multi-GPU Ulysses
-    //    and cooperative step-boundary pause/resume).
     req.stage("denoising");
-    let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
     let denoise_outcome = {
-        let text_cond = match (&encoded_hidden_opt, &cached_hs_bf16) {
+        let text_cond = match (&state.encoded_hidden, &state.cached_hs_bf16) {
             (Some(dev), _) => H3TextCondInput::Device(dev),
             (None, Some(bytes)) => H3TextCondInput::HostBf16(bytes.as_slice()),
             (None, None) => {
@@ -3238,20 +3383,21 @@ pub async fn execute_minimax_h3_on_request(
                 ));
             }
         };
-        let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+        let clips_opt = state.clip_rows.releases().then_some(&mut state.clip_rows);
         denoise_h3_ref2va_resumable_on_request(
             req,
-            cfg,
-            &mut plan,
+            &meta.model_cfg,
+            &mut state.plan,
             clips_opt,
-            &schedule,
+            &state.schedule,
             text_cond,
             adapters.pdd8_heads.as_deref(),
             &adaln_source,
-            &attn_policy,
+            attn_policy,
             &meta.outlier_key_blocks,
+            meta.block_norm_weights.as_deref(),
             true,
-            start_step,
+            state.start_step,
             true,
         )
         .await?
@@ -3265,12 +3411,14 @@ pub async fn execute_minimax_h3_on_request(
             target_video_f32,
             target_audio_f32,
         } => {
-            plan.set_target_latents(&target_video_f32, &target_audio_f32)
+            state
+                .plan
+                .set_target_latents(&target_video_f32, &target_audio_f32)
                 .map_err(|e| invalid_op("set_target_latents", e))?;
-            let hs_bf16 = match cached_hs_bf16 {
+            let hs_bf16 = match state.cached_hs_bf16 {
                 Some(bytes) => bytes,
                 None => {
-                    let dev = encoded_hidden_opt.as_ref().ok_or_else(|| {
+                    let dev = state.encoded_hidden.as_ref().ok_or_else(|| {
                         invalid_op(
                             "pack_h3_step_checkpoint",
                             "missing text conditioning tensor when checkpointing",
@@ -3280,12 +3428,12 @@ pub async fn execute_minimax_h3_on_request(
                 }
             };
             let pkt_bytes = pack_h3_broadcast_packet_with_step(
-                &plan,
-                &clip_rows,
-                &schedule,
+                &state.plan,
+                &state.clip_rows,
+                &state.schedule,
                 &hs_bf16,
                 next_step,
-                Some(post_meta),
+                Some(state.post_meta),
             )
             .map_err(|e| invalid_op("pack_h3_step_checkpoint", e))?;
             req.finish_paused(&pkt_bytes, next_step, total_steps)?;
@@ -3303,43 +3451,65 @@ pub async fn execute_minimax_h3_on_request(
     };
 
     req.check_cancelled()?;
-
-    let target_video_packed_f32 = denoise_out.target_video_f32;
-    let target_audio_packed_f32 = denoise_out.target_audio_f32;
-    let target_audio_rows = denoise_out.target_audio_rows;
-    let target_audio_cols = denoise_out.target_audio_cols;
-
     if req.tap_enabled() {
         req.tap_host_f32(
             TAP_LATENT_FINAL,
             None,
-            vec![target_video_packed_f32.len()],
-            &target_video_packed_f32,
+            vec![denoise_out.target_video_f32.len()],
+            &denoise_out.target_video_f32,
         );
         req.tap_host_f32(
             TAP_AUDIO_LATENT_FINAL,
             None,
-            vec![target_audio_rows, target_audio_cols],
-            &target_audio_packed_f32,
+            vec![denoise_out.target_audio_rows, denoise_out.target_audio_cols],
+            &denoise_out.target_audio_f32,
         );
     }
+
+    Ok(H3DenoiseStageResult {
+        denoise_out,
+        steps: state.schedule.num_evaluations(),
+        post_meta: state.post_meta,
+    })
+}
+
+/// Stage 6: Unpatchify latents, decode 32 kHz stereo audio + canonical tiled video with OOM retry
+/// and zero-duplicate MP4 writer reset, mux BT.709 H.264+AAC MP4, and packet-copy splice retakes.
+async fn decode_and_mux_h3_video_audio(
+    req: &mut Request<'_>,
+    meta: &H3VideoSessionMeta,
+    eff_req: &MinimaxH3Request,
+    work_dir: &Path,
+    denoise_out: &H3DenoiseOutput,
+    post_meta: &H3PostDenoiseMeta,
+) -> AuthorResult<H3DecodedMuxResult> {
+    let v_channels = meta.model_cfg.in_channels as usize;
+    let effective_num_frames = post_meta.effective_num_frames;
+    let deliver_start_frame = post_meta.deliver_start_frame;
+    let deliver_end_frame = post_meta.deliver_end_frame;
 
     let f_lat = video_latent_num_frames(effective_num_frames)
         .map_err(|e| invalid_op("video_latent_num_frames", e))? as usize;
     let h_lat = (eff_req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
     let w_lat = (eff_req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
-    let video_ncthw_f32 =
-        unpatchify_video_latents(&target_video_packed_f32, v_channels, f_lat, h_lat, w_lat)
-            .map_err(|e| invalid_op("unpatchify_video_latents", e))?;
+    let video_ncthw_f32 = unpatchify_video_latents(
+        &denoise_out.target_video_f32,
+        v_channels,
+        f_lat,
+        h_lat,
+        w_lat,
+    )
+    .map_err(|e| invalid_op("unpatchify_video_latents", e))?;
 
-    let low_vram_budget =
-        req.vram_budget_bytes() > 0 && req.vram_budget_bytes() <= H3_LOW_VRAM_BUDGET_BYTES;
-    if low_vram_budget {
-        req.relieve_vram_for_decode(0, true);
+    let mem = req.memory_phase(MemoryPhase::Inspect);
+    if mem.vram_budget_bytes > 0 && mem.vram_budget_bytes <= H3_LOW_VRAM_BUDGET_BYTES {
+        let _ = req.memory_phase(MemoryPhase::PreDecode {
+            min_free_bytes: 0,
+            aggressive: true,
+        });
     }
 
-    // 8. Decode 32 kHz stereo audio (`H3AudioVae` strict FP32 on ONE unified Request!).
-    req.stage_phase("decoding", "peak_decode");
+    req.stage("decoding");
     if !meta.has_audio_vae {
         return Err(AuthorError::MissingWeight {
             slot: H3_AUDIO_VAE_SLOT.into(),
@@ -3349,9 +3519,9 @@ pub async fn execute_minimax_h3_on_request(
     let (audio_left, audio_right) = decode_audio_stereo_on_request(
         req,
         &meta.audio_cfg,
-        &target_audio_packed_f32,
-        target_audio_rows,
-        target_audio_cols,
+        &denoise_out.target_audio_f32,
+        denoise_out.target_audio_rows,
+        denoise_out.target_audio_cols,
     )
     .await?;
 
@@ -3363,7 +3533,6 @@ pub async fn execute_minimax_h3_on_request(
         req.tap_host_f32(TAP_AUDIO_WAV, None, vec![2, n], &wav_probe);
     }
 
-    // 9. Stream decoded video frames into BT.709 H.264+AAC MP4.
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
     if !ffmpeg_available() {
         return Err(invalid_op(
@@ -3384,13 +3553,12 @@ pub async fn execute_minimax_h3_on_request(
     );
 
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
-
     let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
     let capture_tap = req.tap_enabled();
     decode_h3_video_with_canonical_tiling_and_oom_retry_on_request(
         req,
-        &meta,
+        meta,
         &video_ncthw_f32,
         latent_shape,
         H3VaeBroadcastMode::Standard,
@@ -3490,109 +3658,214 @@ pub async fn execute_minimax_h3_on_request(
     let mp4_bytes = fs::read(&final_mp4_path).map_err(|e| invalid_op("read_mp4", e))?;
     req.progress(1, 1, "decoding");
 
-    // 10. Export `AVContext` v3 `.safetensors` sidecar when enabled & geometry permits.
-    let (av_context_safetensors, av_context_provenance) = if eff_req.export_av_context
+    Ok(H3DecodedMuxResult {
+        mp4_bytes,
+        has_audio: summary.has_audio,
+        final_out_num_frames,
+        video_ncthw_f32,
+        f_lat,
+        h_lat,
+        w_lat,
+    })
+}
+
+/// Stage 7: Export `AVContext` v3 `.safetensors` continuation sidecar + provenance metadata.
+fn export_h3_av_context_sidecar(
+    cfg: &MinimaxH3Config,
+    eff_req: &MinimaxH3Request,
+    adapters: &H3RequestAdapterBundle,
+    denoise_out: &H3DenoiseOutput,
+    decoded: &H3DecodedMuxResult,
+    post_meta: &H3PostDenoiseMeta,
+) -> AuthorResult<(Option<Vec<u8>>, Option<String>)> {
+    let v_channels = cfg.in_channels as usize;
+    let a_channels = cfg.audio_in_channels as usize;
+    let effective_num_frames = post_meta.effective_num_frames;
+    if !(eff_req.export_av_context
         && carries(eff_req.height, eff_req.width)
         && v_channels == 24
         && a_channels == 32
-        && effective_num_frames > eff_req.successor_carry_frames
+        && effective_num_frames > eff_req.successor_carry_frames)
     {
-        let carried_in = if post_meta.carried_frames > 0 {
-            Carry::new(post_meta.carried_frames, post_meta.carried_audio).map_err(|e| {
-                AuthorError::InvalidOp {
-                    op: "Carry::new".into(),
-                    detail: e.to_string(),
-                }
-            })?
-        } else {
-            Carry::NONE
-        };
-        let successor = Carry::new(eff_req.successor_carry_frames, eff_req.successor_carry_audio)
-            .map_err(|e| invalid_op("Carry::new", e))?;
-        let delivered_frames = effective_num_frames.saturating_sub(carried_in.frames);
-        if let Ok(cont_plan) =
-            ContinuationPlan::new(delivered_frames, carried_in, successor, Carry::NONE, 0)
-        {
-            let n_aud = target_audio_packed_f32.len() / (2 * a_channels);
-            let mut audio_c_t = vec![0.0f32; 2 * a_channels * n_aud];
-            for ch in 0..2 {
-                for t in 0..n_aud {
-                    let row = ch * n_aud + t;
-                    for c in 0..a_channels {
-                        audio_c_t[(ch * a_channels + c) * n_aud + t] =
-                            target_audio_packed_f32[row * a_channels + c];
-                    }
-                }
+        return Ok((None, None));
+    }
+    let carried_in = if post_meta.carried_frames > 0 {
+        Carry::new(post_meta.carried_frames, post_meta.carried_audio).map_err(|e| {
+            AuthorError::InvalidOp {
+                op: "Carry::new".into(),
+                detail: e.to_string(),
             }
-            let model_manifest = format!(
-                "sha256:{}",
-                hex_digest(
-                    format!(
-                        "minimax-h3:{}:{}:{}",
-                        eff_req.target_trunk().component_name(),
-                        cfg.hidden_size,
-                        cfg.num_layers
-                    )
-                    .as_bytes()
-                )
-            );
-            let turbo_manifest = if eff_req.turbo {
-                if let Some(ref manifest) = adapters.pdd8_manifest_sha256 {
-                    manifest.clone()
-                } else {
-                    format!(
-                        "sha256:{}",
-                        hex_digest(crate::pdd::H3_PDD8_DEFAULT_REF.as_bytes())
-                    )
-                }
-            } else {
-                String::new()
-            };
-            let provenance = RenderProvenance::new(model_manifest, turbo_manifest)
-                .map_err(|e| invalid_op("RenderProvenance::new", e))?
-                .to_json_string()
-                .map_err(|e| e.into_author_error("RenderProvenance::to_json_string"))?;
-            if let Ok(Some(exported)) = export_context(
-                &video_ncthw_f32,
-                [1, v_channels, f_lat, h_lat, w_lat],
-                &audio_c_t,
-                [2, a_channels, n_aud],
-                &cont_plan,
-                provenance.clone(),
-            ) {
-                let encoded = exported
-                    .encode_safetensors()
-                    .map_err(|e| invalid_op("AVContext::encode_safetensors", e))?;
-                (Some(encoded), Some(provenance))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        }
+        })?
     } else {
-        (None, None)
+        Carry::NONE
+    };
+    let successor = Carry::new(eff_req.successor_carry_frames, eff_req.successor_carry_audio)
+        .map_err(|e| invalid_op("Carry::new", e))?;
+    let delivered_frames = effective_num_frames.saturating_sub(carried_in.frames);
+    let Ok(cont_plan) =
+        ContinuationPlan::new(delivered_frames, carried_in, successor, Carry::NONE, 0)
+    else {
+        return Ok((None, None));
     };
 
-    let mut out_warnings = eff_req.warnings.clone();
-    out_warnings.extend(post_meta.retake_warnings.iter().cloned());
+    let target_audio = &denoise_out.target_audio_f32;
+    let n_aud = target_audio.len() / (2 * a_channels);
+    let mut audio_c_t = vec![0.0f32; 2 * a_channels * n_aud];
+    for ch in 0..2 {
+        for t in 0..n_aud {
+            let row = ch * n_aud + t;
+            for c in 0..a_channels {
+                audio_c_t[(ch * a_channels + c) * n_aud + t] = target_audio[row * a_channels + c];
+            }
+        }
+    }
+    let model_manifest = format!(
+        "sha256:{}",
+        hex_digest(
+            format!(
+                "minimax-h3:{}:{}:{}",
+                eff_req.target_trunk().component_name(),
+                cfg.hidden_size,
+                cfg.num_layers
+            )
+            .as_bytes()
+        )
+    );
+    let turbo_manifest = if eff_req.turbo {
+        if let Some(ref manifest) = adapters.pdd8_manifest_sha256 {
+            manifest.clone()
+        } else {
+            format!(
+                "sha256:{}",
+                hex_digest(crate::pdd::H3_PDD8_DEFAULT_REF.as_bytes())
+            )
+        }
+    } else {
+        String::new()
+    };
+    let provenance = RenderProvenance::new(model_manifest, turbo_manifest)
+        .map_err(|e| invalid_op("RenderProvenance::new", e))?
+        .to_json_string()
+        .map_err(|e| e.into_author_error("RenderProvenance::to_json_string"))?;
+    if let Ok(Some(exported)) = export_context(
+        &decoded.video_ncthw_f32,
+        [1, v_channels, decoded.f_lat, decoded.h_lat, decoded.w_lat],
+        &audio_c_t,
+        [2, a_channels, n_aud],
+        &cont_plan,
+        provenance.clone(),
+    ) {
+        let encoded = exported
+            .encode_safetensors()
+            .map_err(|e| invalid_op("AVContext::encode_safetensors", e))?;
+        Ok((Some(encoded), Some(provenance)))
+    } else {
+        Ok((None, None))
+    }
+}
+
+/// Execute a standard MiniMax-H3 request on ONE unified [`Request<'_>`] by coordinating
+/// Stages 0–7 via [`H3PreparedDenoiseState`].
+pub async fn execute_minimax_h3_on_request(
+    req: &mut Request<'_>,
+    h3_req: &MinimaxH3Request,
+) -> AuthorResult<MinimaxH3ExecOutput> {
+    req.check_cancelled()?;
+    let meta = req
+        .host_resource::<H3VideoSessionMeta>(H3_VIDEO_META_RESOURCE_KEY)
+        .ok_or_else(|| {
+            invalid_op("execute_minimax_h3", "missing mounted H3VideoSessionMeta host resource")
+        })?;
+    let adapters = req
+        .host_resource::<H3RequestAdapterBundle>(H3_ADAPTER_BUNDLE_RESOURCE_KEY)
+        .map(|a| (*a).clone())
+        .unwrap_or_default();
+
+    let attn_policy = req.attention_policy(AttentionPolicyRequest::Sparse {
+        schedule: if h3_req.turbo {
+            h3_turbo_sparse_schedule
+        } else {
+            h3_regular_sparse_schedule
+        },
+        override_backend: h3_req.attention_backend,
+    })?;
+    let rank_cfg = req.distributed().rank();
+    let is_distributed = rank_cfg.is_distributed();
+
+    // Stage 0: Multi-GPU Ulysses follower path.
+    if is_distributed && rank_cfg.rank > 0 {
+        return run_h3_ulysses_follower(req, &meta, &adapters, &attn_policy).await;
+    }
+
+    let (work_dir, _tmp_dir) = resolve_work_dir_on_request(req)?;
+    let cfg = &meta.model_cfg;
+
+    // Stages 1–4: Resume from `cr-497` checkpoint OR decode -> encode -> assemble denoise plan.
+    let prepared = match prepare_or_resume_h3_inputs(req, h3_req, attn_policy.profile, is_distributed)?
+    {
+        H3InputPreparation::Resumed(state) => state,
+        H3InputPreparation::Fresh(fresh) => {
+            let prompt =
+                encode_h3_prompt_conditioning(req, h3_req, &fresh, cfg.text_dim as usize).await?;
+            let (conds, retake_exec) =
+                prepare_and_encode_h3_conditions(req, &meta, h3_req, fresh).await?;
+            assemble_h3_denoise_plan(
+                req,
+                cfg,
+                h3_req,
+                prompt,
+                conds,
+                retake_exec.as_ref(),
+                is_distributed,
+            )
+            .await?
+        }
+    };
+
+    // Stage 5: Resumable 50-block DiT denoising (+ cooperative pause checkpointing).
+    let denoise_res =
+        run_h3_denoise_or_pause(req, &meta, &adapters, &attn_policy, prepared).await?;
+
+    // Stage 6: Decode 32 kHz stereo audio + canonical tiled video, mux MP4, splice retakes.
+    let decoded = decode_and_mux_h3_video_audio(
+        req,
+        &meta,
+        h3_req,
+        &work_dir,
+        &denoise_res.denoise_out,
+        &denoise_res.post_meta,
+    )
+    .await?;
+
+    // Stage 7: Export `AVContext` v3 `.safetensors` continuation sidecar.
+    let (av_context_safetensors, av_context_provenance) = export_h3_av_context_sidecar(
+        cfg,
+        h3_req,
+        &adapters,
+        &denoise_res.denoise_out,
+        &decoded,
+        &denoise_res.post_meta,
+    )?;
+
+    let mut out_warnings = h3_req.warnings.clone();
+    out_warnings.extend(denoise_res.post_meta.retake_warnings.iter().cloned());
 
     Ok(MinimaxH3ExecOutput {
-        mp4_bytes,
-        has_audio: summary.has_audio,
-        width: eff_req.width,
-        height: eff_req.height,
-        num_frames: final_out_num_frames,
+        mp4_bytes: decoded.mp4_bytes,
+        has_audio: decoded.has_audio,
+        width: h3_req.width,
+        height: h3_req.height,
+        num_frames: decoded.final_out_num_frames,
         fps: H3_FPS,
-        duration_s: f64::from(final_out_num_frames) / f64::from(H3_FPS),
+        duration_s: f64::from(decoded.final_out_num_frames) / f64::from(H3_FPS),
         av_context_safetensors,
         av_context_provenance,
-        effective_prompt: eff_req.effective_prompt.clone(),
-        plate_mode: eff_req.plate,
+        effective_prompt: h3_req.effective_prompt.clone(),
+        plate_mode: h3_req.plate,
         plate_adapter: adapters.plate_adapter_receipt,
-        turbo: eff_req.turbo,
-        steps: schedule.num_evaluations(),
-        seed: eff_req.seed,
+        turbo: h3_req.turbo,
+        steps: denoise_res.steps,
+        seed: h3_req.seed,
         adapter_names: adapters.applied_names,
         warnings: out_warnings,
         ..Default::default()
@@ -3606,21 +3879,23 @@ pub fn emit_minimax_h3_video_on_request(
     out: MinimaxH3ExecOutput,
 ) -> AuthorResult<Video> {
     if out.follower_completed {
-        return Ok(req.follower_video());
+        return Ok(Video::follower_noop());
     }
-    req.set_video_meta("has_audio", json!(out.has_audio));
-    req.set_video_meta("num_frames", json!(out.num_frames));
-    req.set_video_meta("fps", json!(out.fps));
-    req.set_video_meta("duration_s", json!(out.duration_s));
-    req.set_video_meta("seed", json!(out.seed));
-    req.set_video_meta("audio_sample_rate", json!(H3_AUDIO_SAMPLING_RATE));
+    let mut video_meta = BTreeMap::new();
+    video_meta.insert("has_audio".into(), json!(out.has_audio));
+    video_meta.insert("num_frames".into(), json!(out.num_frames));
+    video_meta.insert("fps".into(), json!(out.fps));
+    video_meta.insert("duration_s".into(), json!(out.duration_s));
+    video_meta.insert("seed".into(), json!(out.seed));
+    video_meta.insert("audio_sample_rate".into(), json!(H3_AUDIO_SAMPLING_RATE));
 
+    let mut sidecars = Vec::new();
     if let Some(ctx_bytes) = out.av_context_safetensors {
         let mut extra_fields = BTreeMap::new();
         extra_fields.insert("filename".into(), json!("tensor-av_context.safetensors"));
         extra_fields.insert("version".into(), json!(3));
         extra_fields.insert("provenance".into(), json!(out.av_context_provenance));
-        req.emit_sidecar(SidecarArtifactSpec {
+        sidecars.push(SidecarArtifactSpec {
             output_id: "av_context".into(),
             ref_name: "av_context.safetensors".into(),
             spool_filename: "tensor-av_context.safetensors".into(),
@@ -3631,43 +3906,47 @@ pub fn emit_minimax_h3_video_on_request(
         });
     }
 
-    req.set_output_meta("prompt", json!(out.effective_prompt));
-    req.set_output_meta("width", json!(out.width));
-    req.set_output_meta("height", json!(out.height));
-    req.set_output_meta("num_frames", json!(out.num_frames));
-    req.set_output_meta("fps", json!(out.fps));
-    req.set_output_meta("turbo", json!(out.turbo));
-    req.set_output_meta("steps", json!(out.steps));
-    req.set_output_meta("seed", json!(out.seed));
+    let mut output_meta = BTreeMap::new();
+    output_meta.insert("prompt".into(), json!(out.effective_prompt));
+    output_meta.insert("width".into(), json!(out.width));
+    output_meta.insert("height".into(), json!(out.height));
+    output_meta.insert("num_frames".into(), json!(out.num_frames));
+    output_meta.insert("fps".into(), json!(out.fps));
+    output_meta.insert("turbo".into(), json!(out.turbo));
+    output_meta.insert("steps".into(), json!(out.steps));
+    output_meta.insert("seed".into(), json!(out.seed));
     if let Some(mode) = out.plate_mode {
-        req.set_output_meta("plate", json!(mode));
+        output_meta.insert("plate".into(), json!(mode));
     }
     if let Some(receipt) = out.plate_adapter {
-        req.set_output_meta("plate_adapter", receipt);
+        output_meta.insert("plate_adapter".into(), receipt);
     }
     if !out.adapter_names.is_empty() {
-        req.set_output_meta("adapters", json!(out.adapter_names));
+        output_meta.insert("adapters".into(), json!(out.adapter_names));
     }
     if !out.warnings.is_empty() {
-        req.set_output_meta("warnings", json!(out.warnings));
+        output_meta.insert("warnings".into(), json!(out.warnings));
     }
     if let Some(res) = out.upscale_resolution {
-        req.set_output_meta("resolution", json!(res));
+        output_meta.insert("resolution".into(), json!(res));
     }
     if let Some(st) = out.upscale_strength {
-        req.set_output_meta("denoise", json!(st));
+        output_meta.insert("denoise".into(), json!(st));
     }
-    req.set_model_override(active_variant_name);
 
-    req.video_from_encoded(
-        out.mp4_bytes,
-        "video/mp4",
-        out.width,
-        out.height,
-        RationalFps::new(out.fps.max(1), 1),
-        out.num_frames,
-        out.has_audio,
-    )
+    req.emit_encoded_video(EncodedVideoOutput {
+        bytes: out.mp4_bytes,
+        media_type: "video/mp4".into(),
+        width: out.width,
+        height: out.height,
+        fps: RationalFps::new(out.fps.max(1), 1),
+        frame_count: out.num_frames,
+        has_audio: out.has_audio,
+        video_meta,
+        output_meta,
+        model_override: Some(active_variant_name),
+        sidecars,
+    })
 }
 
 // ============================================================================
@@ -3936,22 +4215,21 @@ pub async fn execute_minimax_h3_upscale_on_request(
         .map(|a| (*a).clone())
         .unwrap_or_default();
 
-    let mut eff_req = up_req.clone();
-    eff_req.profile = req.inference_profile();
-    eff_req.attention_backend = req.attention_backend().or(up_req.attention_backend);
-
+    let attn_policy = req.attention_policy(AttentionPolicyRequest::Sparse {
+        schedule: h3_regenerate_sparse_schedule,
+        override_backend: up_req.attention_backend,
+    })?;
     let cfg = &meta.model_cfg;
-    let rank_cfg = req.ulysses_rank();
+    let rank_cfg = req.distributed().rank();
     let is_distributed = rank_cfg.is_distributed();
 
     // Multi-GPU Ulysses follower path: receive broadcast passes from rank 0 & participate cleanly
     // in SP denoise (handling passthrough short-circuit, single-window, and multi-window
     // refinement in exact lockstep with rank 0).
     if is_distributed && rank_cfg.rank > 0 {
-        let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
         let mut cached_hs_bf16: Vec<u8> = Vec::new();
         loop {
-            let raw = req.ulysses_broadcast_bytes(None)?;
+            let raw = req.distributed().broadcast_bytes(None)?;
             match unpack_h3_upscale_broadcast_packet(&raw)
                 .map_err(|e| invalid_op("unpack_h3_upscale_broadcast_packet", e))?
             {
@@ -3988,6 +4266,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
                         &adaln_source,
                         &attn_policy,
                         &meta.outlier_key_blocks,
+                        meta.block_norm_weights.as_deref(),
                         false,
                     )
                     .await?;
@@ -4001,22 +4280,22 @@ pub async fn execute_minimax_h3_upscale_on_request(
         return Ok(MinimaxH3ExecOutput::follower_completed(0));
     }
 
-    let seed = eff_req.effective_seed();
-    let mut warnings = eff_req.warnings.clone();
-    let src = decode_upscale_source_video(&eff_req.video)?;
+    let seed = up_req.effective_seed();
+    let mut warnings = up_req.warnings.clone();
+    let src = decode_upscale_source_video(&up_req.video)?;
     let (work_dir, _tmp_dir) = resolve_work_dir_on_request(req)?;
 
     // 1. Short-circuit if video is already at or above requested resolution.
-    let target_short = target_short_edge_for_resolution(eff_req.resolution);
+    let target_short = target_short_edge_for_resolution(up_req.resolution);
     if target_short > 0 && src.orig_width.min(src.orig_height) >= target_short {
         if is_distributed {
             let done_pkt = pack_h3_upscale_done_packet()
                 .map_err(|e| invalid_op("pack_h3_upscale_done_packet", e))?;
-            let _ = req.ulysses_broadcast_bytes(Some(&done_pkt))?;
+            let _ = req.distributed().broadcast_bytes(Some(&done_pkt))?;
         }
         warnings.push(format!(
             "this video is {}x{}, already {:?}: it comes back as it is",
-            src.orig_width, src.orig_height, eff_req.resolution
+            src.orig_width, src.orig_height, up_req.resolution
         ));
         let mp4_bytes = if let Some(raw) = src.raw_mp4_bytes {
             raw
@@ -4045,16 +4324,16 @@ pub async fn execute_minimax_h3_upscale_on_request(
             num_frames: src.orig_frames as u32,
             fps: src.fps,
             duration_s: (src.orig_frames as f64) / f64::from(src.fps.max(1)),
-            effective_prompt: eff_req.prompt.clone(),
+            effective_prompt: up_req.prompt.clone(),
             seed,
             warnings,
-            upscale_resolution: Some(eff_req.resolution),
-            upscale_strength: Some(eff_req.strength),
+            upscale_resolution: Some(up_req.resolution),
+            upscale_strength: Some(up_req.strength),
             ..Default::default()
         });
     }
 
-    if meta.latent_resizer.is_none() && eff_req.resolution != RegenerateResolution::R768p {
+    if meta.latent_resizer.is_none() && up_req.resolution != RegenerateResolution::R768p {
         return Err(AuthorError::MissingWeight {
             slot: LATENT_UPSCALER_SLOT.into(),
             key: "upscaler".into(),
@@ -4069,11 +4348,11 @@ pub async fn execute_minimax_h3_upscale_on_request(
         cfg.patch_size[1] as u32,
         cfg.patch_size[2] as u32,
     ];
-    let mut draft_hw = resolve_upscale_draft_hw(src.orig_height, src.orig_width, eff_req.resolution);
+    let mut draft_hw = resolve_upscale_draft_hw(src.orig_height, src.orig_width, up_req.resolution);
 
-    let mut effective_prompt = eff_req.prompt.clone();
+    let mut effective_prompt = up_req.prompt.clone();
     let (mut lat_shape, mut lat_vals): ([usize; 5], Vec<f32>) = if let Some(ref lat_src) =
-        eff_req.latents
+        up_req.latents
     {
         match read_media_raw_bytes(lat_src).and_then(|b| load_upscale_input_latents(&b, v_channels))
         {
@@ -4109,9 +4388,9 @@ pub async fn execute_minimax_h3_upscale_on_request(
     let plan = Regenerate2kPlan::build(
         lat_shape[2],
         draft_hw,
-        eff_req.resolution,
-        eff_req.strength,
-        eff_req.preset,
+        up_req.resolution,
+        up_req.strength,
+        up_req.preset,
     )
     .map_err(|e| invalid_op("Regenerate2kPlan::build", e))?;
 
@@ -4182,7 +4461,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
     let frame_stride = rows_per_frame * patch_dim;
     req.stage("denoising");
 
-    let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
     let hs_bf16: Option<Vec<u8>> = if is_distributed {
         Some(readback_tensor_bf16_bytes(req, &hs_dev).await?)
     } else {
@@ -4205,7 +4483,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
         hs_dev: &Tensor<'r>,
         broadcast_hs_slice: Option<&[u8]>,
         outer_step: Option<(usize, usize)>,
-        attn_policy: &strassen::adapter::AttentionPolicy,
+        attn_policy: &AttentionPolicy,
         report_steps: bool,
     ) -> AuthorResult<Vec<f32>> {
         let mut packed_plan = Ref2VaPackedPlan::build(
@@ -4240,7 +4518,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
                 outer_step,
             )
             .map_err(|e| invalid_op("pack_h3_upscale_denoise_packet", e))?;
-            let _ = req.ulysses_broadcast_bytes(Some(&pkt))?;
+            let _ = req.distributed().broadcast_bytes(Some(&pkt))?;
         }
         let out = denoise_h3_ref2va_on_request(
             req,
@@ -4253,6 +4531,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
             &adaln_src,
             attn_policy,
             &meta.outlier_key_blocks,
+            meta.block_norm_weights.as_deref(),
             report_steps,
         )
         .await?
@@ -4331,7 +4610,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
             cur_rows =
                 blend_temporal_windows(&plan.windows, &win_slices, latent_frames, frame_stride)
                     .map_err(|e| invalid_op("blend_temporal_windows", e))?;
-            req.progress_with_sigma(step_idx + 1, total_steps, Some(f64::from(plan.sigmas[step_idx])));
+            req.progress(step_idx + 1, total_steps, "denoising");
             req.maybe_yield(step_idx, total_steps)?;
         }
         cur_rows
@@ -4359,7 +4638,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
     )
     .map_err(|e| invalid_op("unpatchify_video_latents", e))?;
 
-    req.stage_phase("decoding", "peak_decode");
+    req.stage("decoding");
     let out_mp4_path = work_dir.join("minimax-h3-upscale.mp4");
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
         .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
@@ -4432,8 +4711,8 @@ pub async fn execute_minimax_h3_upscale_on_request(
         seed,
         adapter_names: adapters.applied_names,
         warnings,
-        upscale_resolution: Some(eff_req.resolution),
-        upscale_strength: Some(eff_req.strength),
+        upscale_resolution: Some(up_req.resolution),
+        upscale_strength: Some(up_req.strength),
         ..Default::default()
     })
 }
@@ -4458,7 +4737,7 @@ pub async fn execute_orbit_on_request(
     let h3_req = build_orbit_h3_request(orbit_req, &plan, &srgb, sw, sh)?;
     let h3_out = execute_minimax_h3_on_request(req, &h3_req).await?;
     if h3_out.follower_completed {
-        return Ok(req.follower_video());
+        return Ok(Video::follower_noop());
     }
 
     let raw_mp4_path = work_dir.join("orbit_raw_h3.mp4");
@@ -4515,38 +4794,43 @@ pub async fn execute_orbit_on_request(
     req.progress(1, 1, "muxing");
 
     let orbit_meta = orbit_metadata_json();
-    req.set_video_meta("num_frames", json!(loop_frame_count as u32));
-    req.set_video_meta("fps", json!(24));
-    req.set_video_meta("has_audio", json!(false));
-    req.set_video_meta("keyframe_interval", json!(1));
-    req.set_video_meta("seed", json!(orbit_req.seed));
-    req.set_video_meta("metadata", orbit_meta.clone());
+    let mut video_meta = BTreeMap::new();
+    video_meta.insert("num_frames".into(), json!(loop_frame_count as u32));
+    video_meta.insert("fps".into(), json!(24));
+    video_meta.insert("has_audio".into(), json!(false));
+    video_meta.insert("keyframe_interval".into(), json!(1));
+    video_meta.insert("seed".into(), json!(orbit_req.seed));
+    video_meta.insert("metadata".into(), orbit_meta.clone());
 
-    req.set_output_meta("orbit", orbit_meta["orbit"].clone());
-    req.set_output_meta("backdrop", json!(plan.backdrop.as_str()));
-    req.set_output_meta(
-        "loop_mode",
+    let mut output_meta = BTreeMap::new();
+    output_meta.insert("orbit".into(), orbit_meta["orbit"].clone());
+    output_meta.insert("backdrop".into(), json!(plan.backdrop.as_str()));
+    output_meta.insert(
+        "loop_mode".into(),
         json!(match orbit_req.loop_mode {
             OrbitLoopMode::Pinned => "pinned",
             OrbitLoopMode::Bridged => "bridged",
         }),
     );
-    req.set_output_meta("seam_psnr_db", json!(seam_psnr_db));
-    req.set_output_meta("caption", json!(plan.caption));
-    req.set_output_meta("seed", json!(orbit_req.seed));
+    output_meta.insert("seam_psnr_db".into(), json!(seam_psnr_db));
+    output_meta.insert("caption".into(), json!(plan.caption));
+    output_meta.insert("seed".into(), json!(orbit_req.seed));
     let active_variant =
         minimax_h3_active_variant_name(&meta.fallback_variant, MinimaxH3Variant::Ref2va);
-    req.set_model_override(active_variant);
 
-    req.video_from_encoded(
-        mp4_bytes,
-        "video/mp4",
-        probe.width,
-        probe.height,
-        RationalFps::new(24, 1),
-        loop_frame_count as u32,
-        false,
-    )
+    req.emit_encoded_video(EncodedVideoOutput {
+        bytes: mp4_bytes,
+        media_type: "video/mp4".into(),
+        width: probe.width,
+        height: probe.height,
+        fps: RationalFps::new(24, 1),
+        frame_count: loop_frame_count as u32,
+        has_audio: false,
+        video_meta,
+        output_meta,
+        model_override: Some(active_variant),
+        sidecars: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -4620,7 +4904,7 @@ mod tests {
         let frame_bytes = 64 * 64 * 3;
 
         let mut cancelled_flag = false;
-        let frames_out = strassen_model::retry_streaming_mp4_on_typed_oom(
+        let frames_out = crate::video_io::retry_streaming_mp4_on_typed_oom(
             &mut cancelled_flag,
             |c| *c,
             &mp4_cfg,
@@ -4708,7 +4992,7 @@ mod tests {
             let mut attempts = 0usize;
             let mut resets = 0usize;
             let mut cancelled_flag = false;
-            let res: AuthorResult<usize> = strassen_model::retry_streaming_mp4_on_typed_oom(
+            let res: AuthorResult<usize> = crate::video_io::retry_streaming_mp4_on_typed_oom(
                 &mut cancelled_flag,
                 |c| *c,
                 &mp4_cfg,

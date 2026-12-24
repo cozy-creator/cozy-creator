@@ -27,8 +27,8 @@ use strassen_model::entrypoint_pkg::{
     TypedEntrypointPackage, WarmSessionKeySpec,
 };
 use strassen_model::{
-    BoundaryWirePolicy, ModelError, Result as ModelResult, TypedPrepareCtx, WeightSlots,
-    align_checkpoint_tensors_on_store, resolve_prepared_or,
+    BoundaryWirePolicy, ModelError, Result as ModelResult, TypedPrepareCtx, WORK_DIR_RESOURCE_KEY,
+    WeightSlots, align_checkpoint_tensors_on_store, resolve_prepared_or,
 };
 use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;
@@ -392,8 +392,8 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     let is_bypass = fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted;
 
     let tmp_dir_guard;
-    let work_dir: PathBuf = match req.work_dir() {
-        Some(dir) => dir,
+    let work_dir: PathBuf = match req.host_resource::<PathBuf>(WORK_DIR_RESOURCE_KEY) {
+        Some(dir) => (*dir).clone(),
         None => {
             let td = tempfile::tempdir().map_err(|e| {
                 AuthorError::Strassen(strassen::Error::Runtime(format!(
@@ -603,30 +603,37 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     };
     let total_frames = n_frames as u32;
 
-    req.set_video_meta("has_audio", json!(has_audio));
-    req.set_video_meta("num_frames", json!(total_frames));
-    req.set_video_meta("fps", json!(fps));
-    req.set_video_meta("seed", json!(plan.seed));
+    let video_meta = BTreeMap::from([
+        ("has_audio".into(), json!(has_audio)),
+        ("num_frames".into(), json!(total_frames)),
+        ("fps".into(), json!(fps)),
+        ("seed".into(), json!(plan.seed)),
+    ]);
+    let output_meta = BTreeMap::from([
+        ("resolution".into(), json!(plan.resolution.as_str())),
+        ("keyframes_generated".into(), json!(keyframes_generated)),
+        ("warnings".into(), json!(warnings)),
+        ("width".into(), json!(out_w)),
+        ("height".into(), json!(out_h)),
+        ("num_frames".into(), json!(total_frames)),
+        ("frame_count".into(), json!(total_frames)),
+        ("fps".into(), json!(fps)),
+        ("seed".into(), json!(plan.seed)),
+    ]);
 
-    req.set_output_meta("resolution", json!(plan.resolution.as_str()));
-    req.set_output_meta("keyframes_generated", json!(keyframes_generated));
-    req.set_output_meta("warnings", json!(warnings));
-    req.set_output_meta("width", json!(out_w));
-    req.set_output_meta("height", json!(out_h));
-    req.set_output_meta("num_frames", json!(total_frames));
-    req.set_output_meta("frame_count", json!(total_frames));
-    req.set_output_meta("fps", json!(fps));
-    req.set_output_meta("seed", json!(plan.seed));
-
-    req.video_from_encoded(
-        mp4_bytes,
-        "video/mp4",
-        out_w,
-        out_h,
-        rat_fps,
-        total_frames,
+    req.emit_encoded_video(EncodedVideoOutput {
+        bytes: mp4_bytes,
+        media_type: "video/mp4".into(),
+        width: out_w,
+        height: out_h,
+        fps: rat_fps,
+        frame_count: total_frames,
         has_audio,
-    )
+        video_meta,
+        output_meta,
+        model_override: None,
+        sidecars: Vec::new(),
+    })
 }
 
 // ============================================================================
