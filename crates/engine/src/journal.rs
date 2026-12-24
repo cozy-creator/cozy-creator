@@ -2760,7 +2760,9 @@ impl Journal {
                 code: "preparation_interrupted".into(),
                 message: "the machine restarted while this run was preparing; run it again".into(),
             };
-            self.end_preparation(&id, Outcome::Failed(failure))?;
+            if let Err(error) = self.end_preparation(&id, Outcome::Failed(failure)) {
+                tracing::warn!(run = %id, "an interrupted preparation can't be read, and stays: {error}");
+            }
         }
         Ok(())
     }
