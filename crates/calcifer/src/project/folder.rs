@@ -1602,6 +1602,18 @@ impl Folder {
     /// `project_busy`. A use that asks for the project's gate mid-operation is refused behind a closing transition, and ends at an
     /// encrypt's or a rotate's bound, so this never waits in a circle (`vault::Gate`).
     pub(crate) fn close_connections(&self, checkpoint: bool, until: Instant) -> Result<(), Error> {
+        self.while_closed(checkpoint, until, || Ok(()))
+    }
+
+    /// The database's log, or its index, couldn't be read or written: closed, mended and opened again, by whoever uses it next (cl-1527).
+    fn mended(&self) -> Result<(), Error> {
+        let database = self.shared.key.1.join(db::DB);
+        if !platform::durable::sealed::failed(&database) { return Ok(()); }
+        self.while_closed(false, Instant::now() + db::WAIT, || super::vault::mend(&self.shared.key.0, &database))
+    }
+
+    /// `close_connections`, and `then` before anything can open it again.
+    fn while_closed(&self, checkpoint: bool, until: Instant, then: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
         let busy = || Error::new(api::error::Kind::Conflict, "project_busy", "Cozy is still working on this project's database. Try again in a moment.");
         // In the one order every path takes them, writing, held, reading, journal (`held()` takes held then reading, a write writing
         // then held), each tried and all let go when one isn't free: none waited on with another held, as a read between its `held`
@@ -1640,13 +1652,14 @@ impl Folder {
         let writing = writer.take();
         self.shared.durable.reset_dir_sync();
         *held = None;
+        drop(writing);
+        let done = then();
         drop(reader);
         drop(held);
         drop(writer);
-        drop(writing);
         *self.shared.book.lock().expect("history cache") = None;
         self.shared.films.lock().expect("film cache").clear();
-        Ok(())
+        done
     }
 
     /// `stamp` of the project in `dir` while anything holds it. Of one nothing does, its transactions' count, read with nothing opened:
@@ -1677,6 +1690,7 @@ impl Folder {
     /// copy must receive its own identity before deciding whether its inherited walk belongs here.
     pub(crate) fn open_with<T>(dir: &Path, home: &Home, inspect: impl FnOnce(&Self) -> Result<T, Error>) -> Result<(Self, T), Error> {
         let folder = Self { dir: dir.to_owned(), tools: home.tools(), shared: shared(dir), unsaved: Mutex::default() };
+        folder.mended()?;
         drop(folder.held()?);
         let inspected = inspect(&folder)?;
         folder.unbind_elsewhere()?;
@@ -2114,6 +2128,7 @@ impl Folder {
     fn writer_turn(&self) -> Result<WriterTurn<'_>, Error> {
         let root = self.shared.key.0.clone();
         let read = super::vault::read_for_writer(&root)?;
+        self.mended()?;
         let guard = self.shared.writing.lock();
         WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
         Ok(WriterTurn { guard: Some(guard), root, _read: read })

@@ -2063,7 +2063,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
     state.covered = covered;
     state.unsent = project.unsent.lock().expect("unsent lock").clone();
     state.warnings.extend(project.said.lock().expect("said lock").drain(..).map(ProjectWarning::of_project));
-    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).map(ProjectWarning::of_project));
+    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).chain(vault::damaged_logs(&project.folder.dir)).map(ProjectWarning::of_project));
     copy_told(&project.root);
     Ok(Json(state))
 }

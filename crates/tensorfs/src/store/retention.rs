@@ -96,12 +96,17 @@ fn file_header(root: &FileRoot) -> Option<Option<Header>> {
     }
 }
 
-/// The lines of `path` (none when absent).
-fn lines(path: &Path) -> Result<Option<BTreeSet<String>>> {
+/// What the use at `path` keeps. None when absent, or when it can't be read: uses aren't flushed, so a power loss may leave one empty,
+/// which in an encrypted project can't even be opened (cl-1527). It only says what to keep longest, and the next use writes it again.
+fn lines(path: &Path) -> Option<BTreeSet<String>> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text.lines().map(str::to_owned).collect())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(fail("read", path)(e)),
+        Ok(text) => Some(text.lines().map(str::to_owned).collect()),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!("tensorfs: ignoring a record of use that can't be read, {}: {e}", path.display());
+            }
+            None
+        }
     }
 }
 
@@ -139,7 +144,7 @@ impl Store {
             return Err(invalid(&path, "a use is named by a digest"));
         }
         let _uses = self.uses_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = lines(&path)?;
+        let old = lines(&path);
         let mut keep = old.clone().unwrap_or_default();
         keep.extend(objects.into_iter().map(|o| o.sha256.clone()));
         if old.as_ref() == Some(&keep) {
@@ -238,7 +243,7 @@ impl Store {
             let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| is_digest(n)) else {
                 continue;
             };
-            let Some(digests) = lines(&path)? else { continue };
+            let Some(digests) = lines(&path) else { continue };
             let used = if roots.contains(name) {
                 if touch_rooted {
                     touch(&path)?;

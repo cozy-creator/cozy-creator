@@ -1642,7 +1642,8 @@ fn status(root: &FsPath) -> VaultStatus {
             .unwrap_or_else(|| vec!["close applications using the project, then lock again".into()]),
         _ => vec![],
     };
-    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept: kept_copies(root) }
+    let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).collect();
+    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept }
 }
 
 fn milliseconds(seconds: u64) -> i64 { i64::try_from(seconds).unwrap_or(i64::MAX).saturating_mul(1000) }
@@ -1884,6 +1885,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     drop(took);
     let supervisor_birth = mounted.supervisor_birth().clone();
     let canonical_view = platform::durable::canonical(mounted.view()).map_err(provider)?;
+    mend(root, &canonical_view.join(super::db::DB))?;
     match mounted.ender() {
         Ok(ender) => { ENDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_owned(), ender); }
         Err(e) => tracing::warn!("{}: a stop past its deadline can't end this view: {e}", root.display()),
@@ -2141,6 +2143,7 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 live_nonces.insert(record.mount_nonce.clone());
                 continue;
             };
+            if let Err(e) = mend(&record.root, &canonical_view.join(super::db::DB)) { tracing::warn!("{}", e.message); }
             let (worker_scope, sync_keys, unlocked_remote_scopes) = match load_remote_scope_full(&canonical_view, &keybag) {
                 Some((scope, sync, unlocked)) => (Some(scope), sync, unlocked),
                 None => (None, None, BTreeMap::new()),
@@ -4059,6 +4062,24 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
         let kind = if copy.unencrypted { "an unencrypted copy of this project from before it was encrypted" } else { "a copy of this project from before its keys changed" };
         copy.found(root).map(|path| format!("Cozy kept {kind}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", path.display()))
     }).collect()
+}
+
+/// Puts right a project's database if the end of its log can't be read, unless anything has it open (`platform::durable::sealed`).
+pub(super) fn mend(root: &FsPath, database: &FsPath) -> Result<(), Error> {
+    let kept = platform::durable::sealed::mend(database).map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("The end of what {} saved last can't be read, and Cozy couldn't set it aside: {e}.", root.display()))
+        .remedy(match e.kind() {
+            std::io::ErrorKind::ResourceBusy => "Close whatever else has this project open, then try again. Nothing was changed.",
+            _ => "Make room on its disk, then try again. Nothing was deleted.",
+        }))?;
+    if let Some(kept) = kept { tracing::warn!("{}: the end of its database's log couldn't be read, so it goes on from the last whole save before it; that log is kept: {}", root.display(), kept.display()); }
+    Ok(())
+}
+
+/// What to tell the person of each log put aside in the open project at `view` (`mend`, and the engine's own), for as long as it's there.
+pub(super) fn damaged_logs(view: &FsPath) -> Vec<String> {
+    let of = |file: &str, what: &str| platform::durable::sealed::damaged(&view.join(file)).into_iter()
+        .map(|path| format!("The end of {what} couldn't be read, after a full disk or a power loss. What was being saved at that moment may be missing. Cozy kept the damaged part: {}. Check the project, then delete that file.", path.display())).collect::<Vec<_>>();
+    [of(super::db::DB, "what this project saved last"), of(&format!("{}/objects.sqlite3", api::machine::project_area::DIR), "this project's records of its runs")].concat()
 }
 
 /// A killed conversion's target view can outlive its provider as a dead mount inside the
