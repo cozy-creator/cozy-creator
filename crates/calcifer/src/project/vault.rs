@@ -3912,6 +3912,13 @@ fn conversion(root: &FsPath) -> Result<Option<Conversion>, Error> {
     if fs::symlink_metadata(&path).map_err(io)?.file_type().is_symlink() { return Err(error("vault_recovery", "conversion receipt cannot be a symlink")); }
     let bytes = fs::read(path).map_err(io)?;
     let mut record: Conversion = serde_json::from_slice(&bytes).map_err(|_| error("vault_recovery", "invalid conversion receipt"))?;
+    // The same folder, renamed since by Cozy or by hand: what the receipt names in it went with it.
+    if record.internal && record.root != root && record.root_id == Some(directory_id(root)?) {
+        for path in [&mut record.staged, &mut record.saved] {
+            if let Ok(inside) = path.strip_prefix(&record.root) { *path = root.join(inside); }
+        }
+        record.root = root.to_owned();
+    }
     // RC 0.25's earlier transition receipt put these identities on the outer record.
     if let Some(plain) = &mut record.plain {
         plain.ready |= record.ready;
@@ -4019,10 +4026,9 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
         }
         // First, so that no stop and no lost reply leaves a copy the person isn't told of.
         let mut copies = kept(root);
-        copies.retain(|copy| copy.found(root).is_some());
-        copies.push(KeptCopy { path: aside.clone(), unencrypted });
-        let bytes = serde_json::to_vec(&copies).map_err(|why| error("vault_recovery", why))?;
-        platform::durable::replace(&root.join(KEPT_COPIES), &bytes, 0o600).map_err(provider)?;
+        copies.retain(|copy| !copy.gone(root));
+        copies.push(KeptCopy { path: aside.clone(), unencrypted, id: directory_id(&record.saved)? });
+        keep(root, &copies)?;
         step()?;
         fs::rename(&record.saved, &aside).map_err(|why| error("vault_cleanup_pending", format!("couldn't move the project's earlier copy out of {}: {why}", record.saved.display())))?;
         step()?;
@@ -4038,14 +4044,24 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
 
 /// A copy of the project from before a storage change, moved out beside it by [`finish_or_set_aside`].
 #[derive(serde::Serialize, serde::Deserialize)]
-struct KeptCopy { path: PathBuf, unencrypted: bool }
+struct KeptCopy { path: PathBuf, unencrypted: bool, id: [u64; 2] }
 
 impl KeptCopy {
-    /// Where it is now: where it was put, or still beside the project if the folder they share has moved. None once it's gone.
+    /// Where it is now: where it was put, or still beside the project if the folder they share has moved. It's the folder moved
+    /// there, or, both of them copied to another disk, one that holds this project; any other of its name isn't it.
     fn found(&self, root: &FsPath) -> Option<PathBuf> {
+        let project = |at: &FsPath| project_id(at).or_else(|| plain_project_id(at));
         let beside = self.path.file_name().map(|name| root.with_file_name(name));
-        // One that can't be looked at may be there.
-        [Some(self.path.clone()), beside].into_iter().flatten().find(|path| exists(path).unwrap_or(true))
+        [Some(self.path.clone()), beside].into_iter().flatten().find(|path| match exists(path) {
+            Ok(there) => there && (directory_id(path).is_ok_and(|id| id == self.id) || project(path).is_some_and(|id| project(root) == Some(id))),
+            // One that can't be looked at may be there.
+            Err(_) => true,
+        })
+    }
+
+    /// Not where it was put, in a folder that can be looked in: a disk that isn't there now may still hold it.
+    fn gone(&self, root: &FsPath) -> bool {
+        self.found(root).is_none() && self.path.parent().is_some_and(FsPath::is_dir)
     }
 }
 
@@ -4053,12 +4069,51 @@ fn kept(root: &FsPath) -> Vec<KeptCopy> {
     fs::read(root.join(KEPT_COPIES)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-/// What to tell the person of each copy Cozy moved out beside the project, for as long as it's there.
+fn keep(root: &FsPath, copies: &[KeptCopy]) -> Result<(), Error> {
+    let path = root.join(KEPT_COPIES);
+    if copies.is_empty() { return fs::remove_file(path).map_err(io); }
+    let bytes = serde_json::to_vec(copies).map_err(|why| error("vault_recovery", why))?;
+    platform::durable::replace(&path, &bytes, 0o600).map_err(provider)
+}
+
+/// What a copy from before a storage change is.
+fn earlier(unencrypted: bool) -> &'static str {
+    if unencrypted { "an unencrypted copy of the project from before it was encrypted" }
+    else { "a copy of the project from before its keys changed, which the old passphrase and recovery secret still open" }
+}
+
+/// The original a finished storage change hasn't removed from the project's folder yet, with its receipt.
+fn leftover(root: &FsPath) -> Option<Conversion> {
+    let record = conversion(root).ok().flatten().filter(|record| record.plain.is_none())?;
+    let switched = Keybag::load(&root.join(KEYBAG_FILE)).is_ok_and(|bag| bag.info().key_id == record.key_id);
+    (switched && !emptied(&record.saved).unwrap_or(false)).then_some(record)
+}
+
+/// What to tell the person of each copy from an earlier storage change, for as long as it's there: one still in the project's folder,
+/// and each one Cozy moved out beside it.
 pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
-    kept(root).iter().filter_map(|copy| {
-        let kind = if copy.unencrypted { "an unencrypted copy of this project from before it was encrypted" } else { "a copy of this project from before its keys changed" };
-        copy.found(root).map(|path| format!("Cozy kept {kind}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", path.display()))
-    }).collect()
+    let copies = kept(root);
+    // Its record goes once it has. While a storage change is going, a copy is recorded before it's there.
+    if copies.iter().any(|copy| copy.gone(root)) && let Some(_operation) = operating_now(root) && !receipt_path(root).exists() {
+        let mut copies = kept(root);
+        copies.retain(|copy| !copy.gone(root));
+        if let Err(why) = keep(root, &copies) { once(root, "kept", &why.code, || format!("{}: {}", root.display(), why.message)); }
+    }
+    let inside = leftover(root).map(|record| {
+        let then = if record.verified { "to remove it" } else { "and Cozy removes it, or moves it out beside the project if it can't be checked" };
+        format!("Cozy hasn't yet removed {}: {}. Unlock the project {then}.", earlier(record.source_key.is_none()), record.saved.display())
+    });
+    inside.into_iter().chain(copies.iter().filter_map(|copy| copy.found(root).map(|path| {
+        format!("Cozy kept {}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", earlier(copy.unencrypted), path.display())
+    }))).collect()
+}
+
+/// What to tell the person of those copies as the project goes to the trash, and the record of them with it.
+pub(super) fn copies_left_by_deleting(root: &FsPath) -> Vec<String> {
+    let inside = leftover(root).map(|record| format!("Also in the trash, in the project's folder: {}. Empty the trash to remove it.", earlier(record.source_key.is_none())));
+    inside.into_iter().chain(kept(root).iter().filter_map(|copy| copy.found(root).map(|path| {
+        format!("Not in the trash: {}. Cozy had kept it, {}. Delete it too if you don't want it.", path.display(), earlier(copy.unencrypted))
+    }))).collect()
 }
 
 /// A killed conversion's target view can outlive its provider as a dead mount inside the

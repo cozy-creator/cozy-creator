@@ -2851,7 +2851,7 @@ async fn name(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Resu
     let id = vault::project_id(&root).or_else(|| vault::plain_project_id(&root)).unwrap_or_else(|| project_id(&root));
     let next = root.with_file_name(&wanted);
     if next == root {
-        return Ok(Json(ProjectMoved { id, name: wanted, path: root, trashed: None }));
+        return Ok(Json(ProjectMoved { id, name: wanted, path: root, trashed: None, kept: vec![] }));
     }
     // Another folder there is never taken: case alone differing is the same name on most disks, and that's this folder.
     if std::fs::symlink_metadata(&next).is_ok() && !next.to_string_lossy().eq_ignore_ascii_case(&root.to_string_lossy()) {
@@ -2869,7 +2869,7 @@ async fn name(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Resu
         }
     }
     crate::events::projects_changed();
-    Ok(Json(ProjectMoved { id, name: wanted, path: next, trashed: None }))
+    Ok(Json(ProjectMoved { id, name: wanted, path: next, trashed: None, kept: vec![] }))
 }
 
 /// `DELETE /v1/projects/{id}` (cl-1097): its folder moved to the OS trash, whole, never deleted: what's in it, encrypted or not, isn't
@@ -2878,12 +2878,13 @@ async fn name(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Resu
 async fn delete_project(State(api): State<Arc<Api>>, Path(named): Path<String>) -> Result<Json<ProjectMoved>, Refusal> {
     let root = vault::location(&api, &named).map_err(Refusal)?;
     let id = vault::project_id(&root).or_else(|| vault::plain_project_id(&root)).unwrap_or_else(|| project_id(&root));
+    let kept = vault::copies_left_by_deleting(&root);
     let trashed = tokio::task::block_in_place(|| vault::relocate(&api, &root, &vault::Relocation::Trash)).map_err(Refusal)?;
     // The index lets it go as for any folder gone: its row, its routes, and the local machine's records of it.
     indexed(&api).map_err(Refusal)?;
     crate::events::project_deleted(&id, &root);
     crate::events::projects_changed();
-    Ok(Json(ProjectMoved { id, name: folder_name(&root), path: root, trashed }))
+    Ok(Json(ProjectMoved { id, name: folder_name(&root), path: root, trashed, kept }))
 }
 
 /// Asset `from` called `to`, as `POST rename` has it, in one transaction.

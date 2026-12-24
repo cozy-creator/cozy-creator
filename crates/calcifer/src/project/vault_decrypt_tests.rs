@@ -634,6 +634,29 @@ impl Replacing {
             && if self.rekeyed { at.join(KEYBAG_FILE).is_file() } else { plain_project_id(at).as_deref() == Some(&self.id) }
     }
 
+    /// Its original, still in its folder, is said to be there, and what it is.
+    fn names_its_original_inside(&self) {
+        let kept = status(&self.root).kept;
+        assert!(kept.len() == 1 && kept[0].contains(self.record.saved.to_str().unwrap()) && kept[0].contains("Unlock the project"), "{kept:?}");
+        assert_eq!(kept[0].contains("an unencrypted copy"), !self.rekeyed, "{kept:?}");
+    }
+
+    /// Its record of them goes as it's looked at, unless the vault clock is looking at it too: then the next time.
+    fn forgets_its_copies(&self) -> bool {
+        (0..100).any(|_| {
+            if !self.root.join(KEPT_COPIES).exists() { return true; }
+            std::thread::sleep(Duration::from_millis(20));
+            kept_copies(&self.root);
+            false
+        })
+    }
+
+    /// Of the folder it's in, sent as a package, nothing is its or its copy's.
+    fn is_no_package_source(&self) {
+        let sent = api::code::source_files(self.root.parent().unwrap(), &mut vec![]).unwrap();
+        assert!(!sent.iter().any(|file| file.to_string_lossy().starts_with("film")), "{sent:?}");
+    }
+
     fn cleaned_up(&self) -> bool {
         !self.record.saved.exists() && !self.record.staged.exists() && !receipt_path(&self.root).exists()
             && ["encrypt", "decrypt", "rotate"].iter().all(|action| require_transition_ready(&self.root, action).is_ok())
@@ -699,10 +722,13 @@ async fn a_storage_change_stopped_while_copying_undoes_itself() {
 async fn a_locked_project_keeps_its_source_until_it_opens() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
     let project = Replacing::new(false);
+    assert!(status(&project.root).kept.is_empty(), "not switched: the original is the project");
     switch_storage(&project.record).unwrap();
     for _ in 0..2 {
         recover_conversion(&project.root).unwrap();
         assert!(project.original_is_whole(&project.record.saved));
+        assert!(status(&project.root).encrypted);
+        project.names_its_original_inside();
     }
     // Its database unreadable: nothing shows the source is no longer needed.
     project.open();
@@ -712,7 +738,31 @@ async fn a_locked_project_keeps_its_source_until_it_opens() {
     assert!(project.original_is_whole(&project.record.saved));
     fs::write(project.view.join(db::DB), database).unwrap();
     view(&project.root).unwrap();
-    assert!(project.cleaned_up());
+    assert!(project.cleaned_up() && status(&project.root).kept.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_renamed_before_its_cleanup_opens_and_finishes_it() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (rekeyed, by_hand, switched) in [(false, false, true), (true, false, true), (false, true, true), (false, true, false), (true, true, false)] {
+        let mut project = Replacing::new(rekeyed);
+        if switched { switch_storage(&project.record).unwrap(); }
+        let renamed = project.root.with_file_name("renamed");
+        if by_hand { fs::rename(&project.root, &renamed).unwrap(); }
+        else { tokio::task::block_in_place(|| relocate(&project.api, &project.root, &Relocation::Rename(renamed.clone()))).unwrap(); }
+        for path in [&mut project.record.staged, &mut project.record.saved] { *path = renamed.join(path.file_name().unwrap()); }
+        project.root = renamed.clone();
+
+        recover_conversion(&renamed).unwrap();
+        if switched {
+            project.names_its_original_inside();
+            project.open();
+            project.unlock().unwrap();
+        } else {
+            assert!(project.original_is_whole(&renamed), "put back where it is now");
+        }
+        assert!(project.cleaned_up() && status(&renamed).kept.is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -750,20 +800,107 @@ async fn a_copy_moved_out_is_told_of_until_it_is_gone_wherever_the_move_stopped(
             let aside = project.aside();
             let told = || status(&project.root).kept;
             if cut {
-                assert_eq!(told().len(), usize::from(aside.exists()), "step {after}: {:?}", told());
+                if aside.exists() { assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "step {after}: {:?}", told()); }
+                else if receipt_path(&project.root).exists() { project.names_its_original_inside(); }
                 moved += usize::from(aside.exists());
+                project.is_no_package_source();
                 project.unlock().unwrap();
             }
+            project.is_no_package_source();
             assert!(project.original_is_whole(&aside) && project.cleaned_up(), "step {after}");
             for _ in 0..2 {
                 assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "step {after}: {:?}", told());
             }
+            assert_eq!(told()[0].contains("which the old passphrase and recovery secret still open"), rekeyed);
             assert_eq!(project.unlock().unwrap().vault.kept, told());
             fs::remove_dir_all(&aside).unwrap();
-            assert!(told().is_empty());
+            assert!(told().is_empty() && project.forgets_its_copies());
             if !cut { break; }
         }
         assert!(moved >= 4, "{moved} stops after the move");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_copy_cozy_moved_out_is_called_that() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let mut after = 0;
+    let project = loop {
+        let project = Replacing::unverified(false);
+        project.used();
+        assert!(stopped(after, || project.unlock().map(drop)));
+        if project.root.join(KEPT_COPIES).exists() && !project.aside().exists() { break project; }
+        after += 1;
+    };
+    let told = || status(&project.root).kept;
+    // Someone's own folder takes the name first.
+    let (theirs, second) = (project.aside(), project.root.with_file_name("film-unencrypted-copy-2"));
+    fs::create_dir(&theirs).unwrap();
+    fs::write(theirs.join("mine.txt"), b"not Cozy's").unwrap();
+    project.names_its_original_inside();
+    project.unlock().unwrap();
+    assert!(told().len() == 1 && told()[0].contains(second.to_str().unwrap()), "{:?}", told());
+    assert!(project.original_is_whole(&second) && theirs.join("mine.txt").is_file());
+
+    // Both on another disk now, so neither folder is the one it was: the copy still holds this project.
+    let copied = project.root.with_file_name("copied");
+    fs::rename(&second, &copied).unwrap();
+    fs::create_dir(&second).unwrap();
+    copy_tree(&copied, &second).unwrap();
+    assert!(told().len() == 1 && told()[0].contains(second.to_str().unwrap()), "{:?}", told());
+
+    fs::remove_dir_all(&second).unwrap();
+    assert!(told().is_empty() && project.forgets_its_copies());
+    fs::create_dir(&second).unwrap();
+    assert!(told().is_empty());
+}
+
+/// A project in a folder that is a package: the package is captured, as publishing does, without it and without what Cozy kept of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_is_captured_without_the_project_in_its_folder() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::unverified(false);
+    let folder = project.root.parent().unwrap();
+    fs::write(folder.join("cozy.toml"), b"[package]\nname = \"fixture\"\n").unwrap();
+    // Only what this test put there is the package's.
+    let package = folder.join("package");
+    fs::create_dir(&package).unwrap();
+    project.used();
+    project.unlock().unwrap();
+    project.close();
+    for at in [folder.join("cozy.toml"), project.root.clone(), project.aside()] { fs::rename(&at, package.join(at.file_name().unwrap())).unwrap(); }
+
+    let headers = axum::http::HeaderMap::from_iter([(header::AUTHORIZATION, HeaderValue::from_static("Bearer vault-locking-test"))]);
+    let ask = serde_json::from_value(serde_json::json!({ "path": package })).unwrap();
+    let code = crate::maintenance_source::capture(State(project.api.clone()), headers, axum::Json(ask)).await.map_err(|why| why.0.message.clone()).unwrap();
+    let plan = api::code::plan(&package).unwrap();
+    assert_eq!(plan.files().collect::<Vec<_>>(), [package.join("cozy.toml")]);
+    assert_eq!(plan.stage(None).unwrap().code().tree, code.0.tree);
+}
+
+/// In a process of its own, so that what it deletes goes to a trash of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_project_names_the_copies_its_record_goes_with() {
+    let Some(trash) = std::env::var_os("COZY_TRASH_FIXTURE").map(PathBuf::from) else {
+        let trash = tempfile::tempdir().unwrap();
+        let name = "project::vault::decrypt_tests::deleting_a_project_names_the_copies_its_record_goes_with";
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"])
+            .env("COZY_TRASH_FIXTURE", trash.path()).env("XDG_DATA_HOME", trash.path()).output().unwrap();
+        assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        return assert!(trash.path().join("Trash/files/film").is_dir());
+    };
+    for (inside, rekeyed) in [(true, false), (false, false), (false, true)] {
+        let project = if inside { Replacing::new(rekeyed) } else { Replacing::unverified(rekeyed) };
+        if inside { switch_storage(&project.record).unwrap(); } else { project.used(); project.unlock().unwrap(); project.close(); }
+        project.api.calcifer.store().project_opened(&project.id, "film", &project.root, None, None).unwrap();
+        let named = Path(project.root.to_str().unwrap().to_owned());
+        let deleted = super::super::delete_project(State(project.api.clone()), named).await.map_err(|why| why.0.message.clone()).unwrap().0;
+        assert!(deleted.trashed.unwrap().starts_with(&trash) && !project.root.exists());
+        let [told] = deleted.kept.as_slice() else { panic!("{:?}", deleted.kept) };
+        assert_eq!(told.contains("an unencrypted copy"), !rekeyed, "{told}");
+        assert_eq!(told.contains("Also in the trash"), inside, "{told}");
+        assert!(inside || told.contains(project.aside().to_str().unwrap()) && project.original_is_whole(&project.aside()), "{told}");
     }
 }
 
@@ -774,19 +911,19 @@ async fn what_was_kept_beside_a_project_outlives_its_storage_changes_and_moves()
     let folder = project.root.parent().unwrap();
     let aside = folder.join("film-old-keys-copy");
     fs::create_dir(&aside).unwrap();
-    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false }]).unwrap()).unwrap();
+    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false, id: directory_id(&aside).unwrap() }]).unwrap()).unwrap();
     let copied = folder.join("copied");
     fs::create_dir(&copied).unwrap();
     copy_tree(&project.root, &copied).unwrap();
     assert!(copied.join("clip.mp4").is_file() && !copied.join(KEPT_COPIES).exists());
     switch_storage(&project.record).unwrap();
-    assert_eq!(kept_copies(&project.root).len(), 1);
+    let names = |root: &FsPath, aside: &FsPath| kept_copies(root).iter().filter(|line| line.contains(aside.to_str().unwrap())).count();
+    assert_eq!(names(&project.root, &aside), 1);
 
     let moved = folder.join("moved");
     fs::create_dir(&moved).unwrap();
     for at in [&project.root, &aside] { fs::rename(at, moved.join(at.file_name().unwrap())).unwrap(); }
-    let told = kept_copies(&moved.join("film"));
-    assert!(told.len() == 1 && told[0].contains(moved.join("film-old-keys-copy").to_str().unwrap()), "{told:?}");
+    assert_eq!(names(&moved.join("film"), &moved.join("film-old-keys-copy")), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
