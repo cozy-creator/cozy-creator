@@ -32,7 +32,7 @@ irm https://tensorhub.com/install.ps1 | iex
 ```
 
 The installer places `cozy` in `~/.local/bin` (state in `~/.cozy`, caches in `~/.cache/cozy` on Linux,
-`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy` on Windows) and runs `cozy doctor --fix` to set
+`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows) and runs `cozy doctor --fix` to set
 up encrypted-project support (FUSE on Linux, WinFsp on Windows; macOS uses native encrypted APFS
 sparsebundles), `git`, and `ffmpeg`.
 
@@ -98,8 +98,9 @@ Useful flags:
 cozy machine ls                # local, paired, and active rented GPUs
 cozy machine rent              # list available GPU SKUs, then: cozy machine rent <sku>
 cozy machine end <name>        # terminate a rental
-cozy model ls                  # interactive keyboard browser for Hub & local models
-cozy lora ls                   # browse LoRA adapters
+cozy model ls                  # list & search Hub and local models
+cozy lora ls                   # list & search LoRA adapters
+cozy top                       # live interactive TUI for running jobs & GPU utilization
 cozy doctor                    # check Calcifer, machine daemon, GPUs, and tools (`--fix` repairs)
 ```
 
@@ -109,17 +110,17 @@ cozy doctor                    # check Calcifer, machine daemon, GPUs, and tools
 
 All active built-in packages run natively in Rust on Strassen (no Python workers):
 
-| Package (`_/` optional on CLI) | Entrypoints | Capabilities |
+| Package (`_/` optional on CLI) | Public Entrypoints | Capabilities |
 |---|---|---|
 | `flux.3-klein` | `image`, `generate`, `generate_turbo`, `upscale` | FLUX.3 Klein T2I, multi-reference editing, dynamic 3-ch / 4-ch AlphaVAE RGBA pipeline |
 | `qwen-image-2` | `image`, `generate`, `generate_turbo`, `upscale` | Qwen-Image 2.1 4 MP generation, multi-reference editing & restoration |
-| `minimax-h3` | `generate`, `edit`, `retake`, `upscale`, `regenerate_shot`, `fl2va_segment`, `ref2va_segment` | MiniMax H3 joint audio-video (5–15 s) with multi-GPU Ulysses sequence parallelism |
+| `minimax-h3` | `generate`, `edit`, `retake`, `upscale` | MiniMax H3 joint audio-video (5–15 s) with multi-GPU Ulysses sequence parallelism |
 | `orbit` | `orbit` | 360° camera orbit synthesis (MiniMax H3 + ORB360) |
 | `minimax-h3-image` | `generate` | MiniMax-H3-Image 6-step 4–20 MP T2I & up to 16-reference editing |
 | `p-h3-image` | `generate`, `upscale` | P-H3-Image 8-step 4–8 MP T2I & up to 8-reference editing |
 | `birefnet` | `remove_background` | Foreground matting (transparent RGBA PNG/WebP, white backdrop, or alpha mask) |
-| `upscale-models` (`upscale-dat2`) | `upscale_image` (`upscale`) | DAT2 tiled 4× RGBA-preserving super-resolution |
-| `qwen3` / `qwen3.5` / `qwen4` | `ask`, `caption`, `write`, `quantize` | Native Rust Qwen3, Qwen3-VL, Qwen3.5 & Qwen4-35B-A3B MoE/GDN LLMs & VLMs (JSON schema constraints, reasoning budgets, MTP drafting) |
+| `upscale-models` (`upscale-dat2`) | `upscale_image` | DAT2 tiled 4× RGBA-preserving super-resolution |
+| `qwen3` / `qwen3.5` / `qwen4` | `ask`, `caption`, `write` | Native Rust Qwen3, Qwen3-VL, Qwen3.5 & Qwen4-35B-A3B MoE/GDN LLMs & VLMs (JSON schema constraints, reasoning budgets, MTP drafting) |
 
 Zero-GPU project tools built into Calcifer: `cozy/edit` (timeline video cutting & `.otio` export) and `cozy/frame` (frame extraction).
 
@@ -144,8 +145,9 @@ cozy explain --guide                       # inspect schema & authoring rules (`
   and encrypted media blobs without exposing plaintext keys.
 - **OpenAI Responses API:** Every open project exposes `POST /v1/projects/{id}/openai/responses` and
   `GET /v1/projects/{id}/openai/models` on Calcifer's loopback address (`http://127.0.0.1:8818/v1/projects/<id>/openai`)
-  under OS-user socket auth, letting OpenAI-compatible SDKs and apps converse directly against project chat
-  nodes and local/rented Qwen models.
+  under OS-user socket auth, letting OpenAI-compatible SDKs and apps run plain-text conversations against
+  local or rented Qwen models scoped to the project (chaining turns via `previous_response_id` or caller
+  message history).
 
 Detailed references:
 [PROJECT.md](crates/calcifer/docs/PROJECT.md) ·
@@ -169,7 +171,7 @@ no ambient filesystem, network, or process access:
 
 ## Build & Local Development
 
-Requires the pinned Rust toolchain in `rust-toolchain.toml` (`1.99`, edition 2024) and `pnpm` (`11.x`) for `web/app`:
+Requires the pinned Rust toolchain in `rust-toolchain.toml` (`1.99.1`, edition 2024) and `pnpm` (`11.x`) for `web/app`:
 
 ```sh
 # Local unpinned release build (official release builds supply Sigstore-attested COZY_KERNEL_PINS_FILE)
@@ -190,7 +192,7 @@ cargo build --release -p cozy --features dev-unpinned-kernels
 
 - **Local Linux watch loop:** `scripts/dev-local.sh` (requires `watchexec`, `pnpm`, `jq`, `curl`) builds incrementally, installs into `~/.local/bin/cozy`, and restarts `cozy-calcifer.service` once idle (`--once` for a single build).
 - **Browser HMR:** Put `dev = true` at the top of `~/.cozy/config.toml` and `development_web = "127.0.0.1:5173"` under `[calcifer]`, restart Calcifer, run `pnpm --dir web/app dev`, and open via `cozy open`. Calcifer proxies Vite + HMR on its own origin; Vite serves no `/v1`.
-- **Remote GPU hot-swap:** `cozy machine update <pod> --source .` or `scripts/dev-remote.sh <pod> [--with-engine] [--watch] [--ssh]` builds and atomically swaps binaries on a warm rented GPU pod.
+- **Remote GPU hot-swap:** `cozy machine update <pod> --source .` (requires `dev = true` in `~/.cozy/config.toml`) or `scripts/dev-remote.sh <pod> [--with-engine] [--watch] [--ssh]` builds and atomically swaps binaries on a warm rented GPU pod.
 
 See [crates/cli/DEV.md](crates/cli/DEV.md) for more development details.
 
@@ -245,7 +247,7 @@ Cozy's native Rust inference library (`crates/strassen`) is named **Strassen** f
    multi-GPU collectives so individual model crates stay thin and free of low-level GPU plumbing.
 
 For the complete architecture — `strassen::author` & `strassen::exec`, C-ABI kernel sidecars
-(`csrc/include/strassen_kernels_abi.h`), unified `varena` VRAM management, single-writer TensorFS &
+(`crates/strassen-kernels/csrc/include/strassen_kernels_abi.h`), unified `varena` VRAM management, single-writer TensorFS &
 `cozytensors/2`, unified `Engine::NodeScheduler`, native `qwen-lm`, `.wasm` sandboxing, and verification
 journeys — see [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -258,7 +260,7 @@ Strassen, `varena`, and Cozy's native models draw on ideas from the following re
 - **Breakable CUDA graphs:** Frederik Gossen (Meta, 2026), *Breakable CUDA Graphs*, PyTorch Conference
   North America 2026 ([`meta-pytorch/breakable-cuda-graphs`](https://github.com/meta-pytorch/breakable-cuda-graphs),
   building on SGLang's breakable CUDA graphs) — informed Strassen's segmented CUDA graphlet engine
-  (`exec/graphlets.rs`), partitioning compiled schedules into captured compute segments that interleave
+  (`crates/strassen/src/exec/graphlets.rs`), partitioning compiled schedules into captured compute segments that interleave
   cleanly with async H2D weight transfers, host syncs, and multi-GPU Ulysses NCCL collectives over
   fixed-VA `varena` slabs.
 - **CUDA graph memory safety & NCCL resilience:** Frank Lin (NVIDIA, 2026), *Memory Management in CUDA Graphs*,
