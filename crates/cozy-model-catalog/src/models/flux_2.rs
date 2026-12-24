@@ -4,7 +4,7 @@ use cozy_plugin_spec::{
     AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind,
     PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec,
     RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec,
-    StagedMedia, WeightsOutputSpec, entrypoint_spec,
+    StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
 
 use crate::shared::{
@@ -91,6 +91,7 @@ const MODEL_SLOT: SlotSpec = SlotSpec {
     lora_target: Some("transformer"),
     loras: Some(&["transformer"]),
     encoded_leaves: Some("accept"),
+    primary: Some(true),
     ..SlotSpec::EMPTY
 };
 
@@ -107,6 +108,8 @@ const fn turbo_lora_slot(needs: Option<&'static str>) -> SlotSpec {
         needs,
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
+        label: Some("Speed-up LoRA"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -140,6 +143,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_tool("FLUX.2 Klein", "image")
+        .with_router_priority(100)
         .with_result_json(IMAGE_RESULT_JSON),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
@@ -148,6 +152,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_tool("Upscale", "image")
+        .with_role(ToolRole::Upscale)
         .with_result_json(IMAGE_RESULT_JSON),
 ];
 

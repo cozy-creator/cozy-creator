@@ -28,7 +28,6 @@ pub mod native_llm;
 pub mod pdd;
 pub mod prepare;
 pub mod text_encoder;
-pub mod video_sample;
 pub mod weights;
 
 pub use crate::adapters::{
@@ -117,30 +116,21 @@ pub use crate::pdd::{
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
-    PlannedImageDitGeometry, ResolvedImageRef, check_retired_fields, image_dit_package,
-    normalize_reference_maps, normalize_request_for_spec, plan_image_dit_geometry,
-    resolve_prepared_or, resolved_ref_digests,
+    PlannedImageDitGeometry, ResolvedImageRef, StagedImageReferenceBatch, check_retired_fields,
+    image_dit_package, normalize_reference_maps, normalize_request_for_spec,
+    plan_image_dit_geometry, resolve_prepared_or, resolved_ref_digests, stage_image_references,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
-};
-pub use crate::video_sample::{
-    DecodedResampledVideo, UlyssesRowShardPlan, build_local_row_runs, canonical_f32_bits,
-    center_crop_rgb8_frames, decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
-    extract_stereo_audio_window, gather_row_runs_f32, load_safetensors_5d_latents_f32,
-    readback_tensor_bf16_bytes, recover_streaming_mp4_writer_on_oom, resample_frame_indices,
-    resample_inline_video_rgb8, resolve_work_dir_on_request, retry_streaming_mp4_on_typed_oom,
-    scatter_rank_shards_f32, stitch_host_tiles, trim_stereo_audio_to_frames,
-    ulysses_broadcast_f32_slices, verify_mp4_mux_summary,
 };
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
     BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,
     INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
-    WeightSlots, align_checkpoint_tensors_on_store, load_checkpoint_tokenizer,
-    mount_typed_checkpoint_component, prefetch_checkpoint_needs,
+    WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
+    load_checkpoint_tokenizer, mount_typed_checkpoint_component, prefetch_checkpoint_needs,
     serialize_component_tensors_to_safetensors,
 };
 
@@ -415,5 +405,172 @@ mod tests {
         );
         r.finish().unwrap();
         assert!(BinaryPacketReader::open::<serde_json::Value>(&pkt[..2]).is_err());
+    }
+
+    #[test]
+    fn sample_streams_dual_schedules_regime_cache_frozen_stream_and_yield_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use strassen::prelude::{MultiStreamSampler, StreamUpdateSchedule};
+
+        let make_shift = |shift: f32, steps: usize| -> (Vec<f32>, Vec<f32>) {
+            let sigs: Vec<f32> = (0..=steps)
+                .map(|i| {
+                    let b = if i == steps {
+                        0.0
+                    } else {
+                        1.0 - (i as f32) / (steps as f32)
+                    };
+                    (shift * b) / (1.0 + (shift - 1.0) * b)
+                })
+                .collect();
+            let ts: Vec<f32> = sigs[..steps].iter().map(|&s| 1.0 - s).collect();
+            (sigs, ts)
+        };
+        let (v_sigs, v_ts) = make_shift(12.0, 4);
+        let (a_sigs, a_ts) = make_shift(3.0, 4);
+        let v_sched = StreamUpdateSchedule::from_dataward_euler(&v_sigs, &v_ts).unwrap();
+        let a_sched = StreamUpdateSchedule::from_dataward_euler(&a_sigs, &a_ts).unwrap();
+        let table_rows: Vec<HostTensor> = (0..4)
+            .map(|s| HostTensor::from_f32(&[(s + 1) as f32; 4], [2, 2]).unwrap())
+            .collect();
+
+        let sampler = MultiStreamSampler::new(vec![v_sched.clone(), a_sched.clone()])
+            .unwrap()
+            .with_tensor_table("row", table_rows)
+            .unwrap()
+            .with_step_regimes(vec![0, 0, 1, 1])
+            .unwrap()
+            .with_step_window(4, 8)
+            .unwrap()
+            .with_progress_stage(Some("denoising"));
+
+        let gate = StepYieldGate::new_arc();
+        let handle = gate.request_yield();
+        let waiter = thread::spawn(move || {
+            let outcome = handle.wait_until_yielded();
+            handle.release_yield();
+            outcome
+        });
+
+        let mut harness = LocalRunHarness::new().with_yield_gate(Arc::clone(&gate));
+        let mut host = HostAuthorSession::open_cpu(
+            Arc::clone(&harness.engine),
+            Arc::new(CheckpointWeightStore::new()),
+        )
+        .unwrap();
+        let record_count = Arc::new(AtomicUsize::new(0));
+        let record_count_cb = Arc::clone(&record_count);
+        let sampler_run = sampler.clone();
+
+        let (out_v, out_a) = {
+            let mut ctx = harness.ctx().unwrap();
+            host.run_request(&mut ctx, 8, move |req| {
+                Box::pin(async move {
+                    let v0 = req
+                        .import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2])?)
+                        .await?;
+                    let a0 = req
+                        .import(HostTensor::from_f32(&[-1.0, 0.5], [1, 2])?)
+                        .await?;
+                    let finals = req
+                        .sample_streams(vec![v0, a0], &sampler_run, &(), |ops, xs, st, ()| {
+                            record_count_cb.fetch_add(1, Ordering::Relaxed);
+                            let mult = if st.regime() == 0 { 1.0_f32 } else { 2.0_f32 };
+                            let v_pred = ops.scale(st.tensor("row")?, mult)?;
+                            let a_pred = if st.stream_active(1) {
+                                Some(ops.scale(xs[1], mult)?)
+                            } else {
+                                None
+                            };
+                            Ok(vec![Some(v_pred), a_pred])
+                        })
+                        .await?;
+                    Ok((
+                        req.readback(&finals[0]).await?.to_f32()?,
+                        req.readback(&finals[1]).await?.to_f32()?,
+                    ))
+                })
+            })
+            .unwrap()
+        };
+
+        assert_eq!(record_count.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            harness
+                .sink
+                .progress_events
+                .iter()
+                .map(|(s, t, _)| (*s, *t))
+                .collect::<Vec<_>>(),
+            vec![(5, 8), (6, 8), (7, 8), (8, 8)]
+        );
+        assert_eq!(
+            waiter.join().unwrap(),
+            YieldWaitOutcome::Yielded {
+                step_idx: 4,
+                freed_vram_bytes: 0,
+            }
+        );
+
+        let mut exp_v = [1.0_f32, 2.0, 3.0, 4.0];
+        let mut exp_a = [-1.0_f32, 0.5];
+        for s in 0..4 {
+            let mult = if s < 2 { 1.0_f32 } else { 2.0_f32 };
+            let dt_v = v_sched.dt_at(s).unwrap();
+            let dt_a = a_sched.dt_at(s).unwrap();
+            let pred_v = ((s + 1) as f32) * mult;
+            for x in &mut exp_v {
+                *x += dt_v * pred_v;
+            }
+            for x in &mut exp_a {
+                *x += dt_a * (*x * mult);
+            }
+        }
+        assert_eq!(
+            out_v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            exp_v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            out_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            exp_a.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+
+        let frozen_sampler = MultiStreamSampler::new(vec![
+            v_sched.clone(),
+            StreamUpdateSchedule::frozen(4).unwrap(),
+        ])
+        .unwrap()
+        .with_progress_stage(None);
+        let mut harness2 = LocalRunHarness::new();
+        let (fv, fa) = {
+            let mut ctx = harness2.ctx().unwrap();
+            host.run_request(&mut ctx, 4, move |req| {
+                Box::pin(async move {
+                    let v0 = req.import(HostTensor::from_f32(&[2.0, -3.0], [1, 2])?).await?;
+                    let a0 = req.import(HostTensor::from_f32(&[7.5, -9.25], [1, 2])?).await?;
+                    let finals = req
+                        .sample_streams(vec![v0, a0], &frozen_sampler, &(), |ops, xs, st, ()| {
+                            assert!(!st.stream_active(1));
+                            Ok(vec![Some(ops.scale(xs[0], 0.5)?), None])
+                        })
+                        .await?;
+                    Ok((
+                        req.readback(&finals[0]).await?.to_f32()?,
+                        req.readback(&finals[1]).await?.to_f32()?,
+                    ))
+                })
+            })
+            .unwrap()
+        };
+        assert!(harness2.sink.progress_events.is_empty());
+        assert_eq!(fa, vec![7.5, -9.25]);
+        let mut exp_fv = [2.0_f32, -3.0];
+        for s in 0..4 {
+            let dt = v_sched.dt_at(s).unwrap();
+            for x in &mut exp_fv {
+                *x += dt * (*x * 0.5);
+            }
+        }
+        assert_eq!(fv, exp_fv);
     }
 }

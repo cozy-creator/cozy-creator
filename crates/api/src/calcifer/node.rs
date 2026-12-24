@@ -241,13 +241,21 @@ pub fn schema(tools: &[Tool]) -> Value {
     ]);
     let mut patterns = Map::new();
     let mut dependent = Map::new();
-    let ids: Vec<&str> = tools.iter().map(|tool| tool.id.as_str()).collect();
+    let mut unique_ids: Vec<&str> = Vec::with_capacity(tools.len());
     for tool in tools {
+        if !unique_ids.contains(&tool.id.as_str()) {
+            unique_ids.push(tool.id.as_str());
+        }
+    }
+    for tool in tools {
+        if defs.contains_key(&tool.id) {
+            continue;
+        }
         let def = pointer(&tool.id);
         defs.insert(tool.id.clone(), block_schema(tool));
         properties.insert(tool.id.clone(), json!({"$ref": format!("#/$defs/{def}")}));
         patterns.insert(format!("^{}@[^/@]+$", regex_escaped(&tool.id)), json!({"$ref": format!("#/$defs/{def}")}));
-        let others: Vec<Value> = ids.iter().filter(|id| **id != tool.id).map(|id| json!({"required": [id]})).collect();
+        let others: Vec<Value> = unique_ids.iter().filter(|id| **id != tool.id).map(|id| json!({"required": [id]})).collect();
         let mut tie = if tool.id == AUTO {
             json!({"properties": {"kind": {"enum": ["image", "video", "audio"]}}})
         } else {
@@ -666,5 +674,28 @@ fn or_list(words: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calcifer::tool::{auto_tool_unified, edit};
+
+    #[test]
+    fn schema_with_unified_auto_has_no_duplicate_defs_or_dependent_schemas() {
+        let tools = vec![edit(), auto_tool_unified()];
+        let doc = schema(&tools);
+        let auto_props = doc["$defs"]["cozy/auto"]["properties"]
+            .as_object()
+            .expect("cozy/auto schema properties");
+        for field in ["prompt", "aspect_ratio", "megapixels", "duration", "seed"] {
+            assert!(auto_props.contains_key(field), "cozy/auto schema missing {field}");
+        }
+        let edit_not = doc["$defs"]["node"]["dependentSchemas"]["cozy/edit"]["not"]["anyOf"]
+            .as_array()
+            .expect("edit dependentSchema anyOf");
+        assert_eq!(edit_not.len(), 1);
+        assert_eq!(edit_not[0], json!({"required": ["cozy/auto"]}));
     }
 }

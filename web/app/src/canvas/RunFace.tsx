@@ -8,9 +8,10 @@ import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, useInstalling, useWaitsOn } from "../panels/machines/activity"
 import { ordinal } from "../panels/format"
-import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, targetModelName, waitFor, waitReason, waitWords } from "../panels/runs/words"
+import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
 import { isRenderAsked, isRenderCanceling, type NodeRecord } from "./CanvasStore"
+import { lookupTool } from "./autoRoute"
 import { useCanvasStore, useElement } from "./context"
 import { shownOf, watched } from "./shown"
 
@@ -200,7 +201,7 @@ function faceNow(seen: Seen): Face {
   // and its drawer say.
   if (waiting) return face("queued", waitFor(run.waiting))
   if (progress?.stage || progress?.total) {
-    const { words, count } = stageParts(progress, targetModelName(run.target))
+    const { words, count } = stageParts(progress, run.display_label || undefined)
     const phase = bytesKind(progress) === "download" ? "download" : /install/i.test(progress.stage) ? "install" : "work"
     const numbers = [count, progress.bytes_per_s ? rateWords(progress.bytes_per_s) : ""].filter(Boolean).join(" · ")
     return face(phase, count || !numbers ? words : `${words},`, where, numbers || undefined)
@@ -242,7 +243,7 @@ export function RunFace({ view, name, number, above = false }: { view: NodeRecor
   // Waiting for what it reads, it says that, and nothing of a machine's work for another box.
   const onItsWay = making || Boolean(view.ui.queued) || isRenderAsked(view)
   const waits = making || !onItsWay ? null : store.waitsFor(name)
-  const installsOf = asset?.tool ? tools.get(asset.tool) : undefined
+  const installsOf = asset?.tool ? lookupTool(tools, asset.tool, asset.kind) : undefined
   const installing = useInstalling(run || waits ? undefined : installsOf && (installsOf.installs ?? installsOf.package), store.projectId)
   useElement(store.mentionOf(waits ?? name, "")?.name ?? name)
   useSignal(store.ahead)

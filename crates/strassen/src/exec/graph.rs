@@ -1365,6 +1365,8 @@ pub enum OpTag {
     DeltaNet,
     GdnDecayGate,
     PleGateValue,
+    GatedStreamSum,
+    GatedStreamAdd,
     QsaIndexMask,
     TimestepEmbedding,
     Tap,
@@ -1435,6 +1437,8 @@ impl OpTag {
         Self::DeltaNet,
         Self::GdnDecayGate,
         Self::PleGateValue,
+        Self::GatedStreamSum,
+        Self::GatedStreamAdd,
         Self::QsaIndexMask,
         Self::TimestepEmbedding,
         Self::Tap,
@@ -1505,6 +1509,8 @@ impl OpTag {
             Self::DeltaNet => "delta_net",
             Self::GdnDecayGate => "gdn_decay_gate",
             Self::PleGateValue => "ple_gate_value",
+            Self::GatedStreamSum => "gated_stream_sum",
+            Self::GatedStreamAdd => "gated_stream_add",
             Self::QsaIndexMask => "qsa_index_mask",
             Self::TimestepEmbedding => "timestep_embedding",
             Self::Tap => "tap",
@@ -1909,6 +1915,16 @@ pub enum OpKind {
     /// `s = dot(key[t,h], query[t,h]) / sqrt(d)`, `gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`,
     /// `out[t,h,c] = value[t,c] * gate` (`inputs = [key, query, value]`, `outputs = [out]`).
     PleGateValue,
+    /// `out[t] = scale * sum_s(x[t, s] * sigmoid(gate[t, s]))` over `inputs = [x, gate]`, both
+    /// `[T, S, D]`; summed in F32 and rounded once.
+    GatedStreamSum {
+        scale: CanonicalF32,
+    },
+    /// `out[t, s] = x[t, s] + scale * sigmoid(gate[t, s]) * y[t]` over `inputs = [x: [T, S, D],
+    /// y: [T, D], gate: [T, S]]`; added in F32 and rounded once.
+    GatedStreamAdd {
+        scale: CanonicalF32,
+    },
     /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
     QsaIndexMask {
         n_idx_heads: usize,
@@ -2044,6 +2060,8 @@ impl OpKind {
             Self::DeltaNet { .. } => OpTag::DeltaNet,
             Self::GdnDecayGate { .. } => OpTag::GdnDecayGate,
             Self::PleGateValue => OpTag::PleGateValue,
+            Self::GatedStreamSum { .. } => OpTag::GatedStreamSum,
+            Self::GatedStreamAdd { .. } => OpTag::GatedStreamAdd,
             Self::QsaIndexMask { .. } => OpTag::QsaIndexMask,
             Self::TimestepEmbedding { .. } => OpTag::TimestepEmbedding,
             Self::Tap { .. } => OpTag::Tap,
@@ -2131,6 +2149,8 @@ impl OpKind {
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => None,
         }
@@ -2289,6 +2309,8 @@ impl OpKind {
             | Self::KvAttention { .. }
             | Self::DeltaNet { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::TimestepEmbedding { .. }
             | Self::Tap { .. } => {}
         }
@@ -2365,6 +2387,8 @@ impl OpKind {
             | Self::DeltaNet { .. }
             | Self::GdnDecayGate { .. }
             | Self::PleGateValue
+            | Self::GatedStreamSum { .. }
+            | Self::GatedStreamAdd { .. }
             | Self::QsaIndexMask { .. }
             | Self::Conv1d { .. }
             | Self::ConvTranspose1d { .. }
@@ -3274,6 +3298,9 @@ impl CanonicalHasher {
                 self.write_weight_ref(dt_bias);
             }
             OpKind::PleGateValue => {}
+            OpKind::GatedStreamSum { scale } | OpKind::GatedStreamAdd { scale } => {
+                self.write_u32(scale.to_bits());
+            }
             OpKind::QsaIndexMask {
                 n_idx_heads,
                 idx_dim,

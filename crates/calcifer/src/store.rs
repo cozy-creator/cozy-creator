@@ -3735,6 +3735,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
         machine_number: None,
         kind: row.kind,
         target: row.target.clone(),
+        display_label: String::new(),
         hub: row.hub.clone().map(String::from).unwrap_or_default(),
         project: None,
         project_id: None,

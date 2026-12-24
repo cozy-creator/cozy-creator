@@ -862,8 +862,16 @@ async fn tool(at: &At<'_>, asked: &str) -> Result<Tool, Error> {
 async fn list_tools(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let kind = args.named("kind");
     let (mut rows, mut size, mut more) = (vec![], 0, 0);
-    for tool in tools(at).await?.iter().filter(|tool| kind.is_none_or(|kind| tool.makes == kind)) {
-        let row = json!({"tool": tool.id, "makes": tool.makes, "name": format!("{} · {}", tool.package_title, tool.label), "about": tool.description.lines().next().unwrap_or_default()});
+    for tool in tools(at)
+        .await?
+        .iter()
+        .filter(|tool| kind.is_none_or(|kind| tool.makes == kind || tool.kind_fields.contains_key(kind)))
+    {
+        let makes = match kind {
+            Some(k) if tool.kind_fields.contains_key(k) => k,
+            _ => tool.makes.as_str(),
+        };
+        let row = json!({"tool": tool.id, "makes": makes, "name": format!("{} · {}", tool.package_title, tool.label), "about": tool.description.lines().next().unwrap_or_default()});
         size += row.to_string().len() + 1;
         if size <= WHOLE { rows.push(row) } else { more += 1 }
     }
