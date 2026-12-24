@@ -84,7 +84,7 @@ class Project:
         s.new = o; s.info = o.json()
         if o.code != 0: check(f"{name}: created", False, o)
     def cozy(s, *a, **k): return s.h.cozy(*a, cwd=s.dir, **k)
-    def echo(s, text, fn="echo", *more): return s.cozy("run", f"{T}/pkg/{fn}", f"text={text}", "--json", *more)
+    def echo(s, text, fn="echo", *more): return s.cozy("run", f"{T}/pkg/module.wasm/{fn}", f"text={text}", "--json", *more)
     def lock(s): return s.cozy("lock", "--json")
     def unlock(s): return s.cozy("unlock", "--passphrase-file", s.passfile, "--json")
     def vault(s): return s.cozy("vault", "status", "--json").json() or {}

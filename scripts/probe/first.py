@@ -46,7 +46,7 @@ check("2 locked right after 12 runs", not any("right after" in f for f in FAILS)
 # 2: at any moment of a run
 said = {}
 for i in range(24):
-    r = h.popen("run", f"{T}/pkg/echo", f"text={word(f'any{i}')}", "--json", cwd=p.dir)
+    r = h.popen("run", f"{T}/pkg/module.wasm/echo", f"text={word(f'any{i}')}", "--json", cwd=p.dir)
     time.sleep(i * 0.05); l = p.lock()
     out, err = r.communicate(timeout=120); u = p.unlock()
     said[f"{i*50} ms"] = (r.returncode, round(l.ms))
