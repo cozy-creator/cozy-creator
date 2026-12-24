@@ -169,32 +169,50 @@ def unreadable(root):
         except OSError as e: bad[str(f.relative_to(root))] = str(e)
     return bad
 
-AGES = {}
-def made(side, name, convert):
-    """A new encrypted project, or an existing plain one encrypted now, which was on the disk whole before."""
-    if not convert: p = Project(HOMES[side], name); note(p, "kept", 3000); return p
-    p = Project(HOMES[side], name, True); [note(p, f"old{n}", 3000) for n in range(3)]; subprocess.run(["sync", "-f", str(p.dir)]); o = p.cozy("vault", "encrypt", "--passphrase-file", p.passfile, "--recovery-out", p.recovery, "--json", timeout=120); say(f"  {name}: encrypted: {o.code}", (o.err or o.out)[-200:].strip() if o.code else ""); return p
-def config(p): return [(f.name, f.stat().st_size) for f in p.dir.glob("project.vault.data/.config*")]
+AGES = {}; OLD = {"old0", "old1", "old2"}; KINDS = ("a new project", "an existing one encrypted", "a new key")
+def ready(side, name, kind):
+    """What the change starts from, on the disk whole: nothing, a plain project, or an encrypted one."""
+    if kind == KINDS[0]: return None
+    p = Project(HOMES[side], name, kind == KINDS[1]); [note(p, f"old{n}", 3000) for n in range(3)]
+    (p.dir if kind == KINDS[1] else p.view()).joinpath("footage.bin").write_bytes(os.urandom(24 << 20)); return p
+def change(side, name, kind, p):
+    """The change itself, and whether it said it was done."""
+    try:
+        if kind == KINDS[0]: p = Project(HOMES[side], name); return p, p.new.code == 0 and note(p, "old0", 3000)[0] == 0
+        o = p.cozy("vault", "encrypt", "--passphrase-file", p.passfile, "--recovery-out", T / f"{name}.new", "--json", timeout=120) if kind == KINDS[1] else p.cozy("vault", "rotate", "--passphrase-file", p.passfile, "--recovery-out", T / f"{name}.new", "--json", timeout=120)
+        if o.code: say(f"  {name}: {kind}: {o.code}", (o.err or o.out)[-250:].strip())
+        return p, o.code == 0
+    except Exception as e: say(f"  {name}: {kind}: {e!r}"[:300]); return p, False
 for side in os.environ.get("SIDES", "rc mine").split():
-    h = HOMES[side]; h.start()
-    for i in range(int(os.environ.get("REPEATS", 3))):
-        all = []
-        for n, wait in enumerate((random.uniform(8, 14), random.uniform(3, 8), random.uniform(3, 8), random.uniform(1, 4), random.uniform(0, 2), random.uniform(0, 2))): p = made(side, f"{side}-{i}-{n}", n % 2); all.append((p, time.time(), n % 2)); time.sleep(wait)
-        cut(); at = time.time(); h.kill()
+    h = HOMES[side]
+    for i in range(int(os.environ.get("REPEATS", 6))):
+        h.start(); todo = [(kind, f"{side}-{i}-{n}-{k}") for n in range(3) for k, kind in enumerate(KINDS)]; first = {name: ready(side, name, kind) for kind, name in todo}; subprocess.run(["sync"]); ends = {}
+        def do(kind, name): began = time.time(); r = change(side, name, kind, first[name]); ends[name] = (began, time.time(), *r)
+        for kind, name in todo[:6]: do(kind, name); time.sleep(random.uniform(0, 3))
+        last = [threading.Thread(target=do, args=a) for a in todo[6:]]; [t.start() for t in last]; time.sleep(random.uniform(0.05, 3.5)); at = time.time(); cut(); h.kill()
+        for t in last: t.join(130)
         for pid, cmd in processes("securefs", str(T / "projects")) + processes("__cozy_vault_supervisor"):
             try: os.kill(pid, signal.SIGKILL)
             except OSError: pass
         time.sleep(0.3)
-        for v in T.glob("projects/*/.vault-runtime/*/view"): subprocess.run(["fusermount3", "-uz", str(v)], capture_output=True)
+        for v in [*T.glob("projects/*/.vault-runtime/*/view"), *T.glob("projects/*/.cozy-vault-stage-*/.vault-runtime/*/view")]: subprocess.run(["fusermount3", "-uz", str(v)], capture_output=True)
         for _ in range(20):
             o = sudo("umount", T / "projects")
             if o.returncode == 0: break
             time.sleep(0.3)
         m = sudo("mount", "-o", "loop", image, T / "projects"); say(f"{side} {i}: unmounted {o.returncode} {o.stderr.strip()}, mounted {m.returncode} {m.stderr.strip()}"); h.start()
-        for p, born, convert in all:
-            size = config(p); o = p.unlock(); names, err = boxes(p); want = {"old0", "old1", "old2"} if convert else {"kept"}; ok = o.code == 0 and want <= set(names or []); kind = "an existing project, encrypted" if convert else "a new encrypted project"; AGES.setdefault((side, kind), []).append((round(at - born, 1), ok))
-            say(f"  {side}, {kind} {at - born:.1f} s before the cut: {'it opens, with its boxes' if ok else 'LOST: ' + (o.err or o.out or err)[-330:].strip()} | {size} | {names} | in its folder: {sorted(f.name for f in p.dir.iterdir())}"); p.lock()
-        for p, _, _ in all: shutil.rmtree(p.dir, ignore_errors=True)
-    h.kill(signal.SIGTERM)
-for (side, kind), ages in AGES.items(): say(f"{side}, {kind}: {sum(ok for _, ok in ages)} of {len(ages)} left; seconds before the cut:", sorted(ages)); check(f"{side}, {kind}: none is lost", all_ok := not [1 for _, ok in ages if not ok], f"{sum(not ok for _, ok in ages)} of {len(ages)} lost")
+        for kind, name in todo:
+            began, ended, p, done = ends.get(name, (at, None, first[name], False)); done = done and ended < at
+            if p is None: p = Project.__new__(Project); p.h, p.dir, p.passfile = h, T / "projects" / name, T / f"{name}.pass"
+            if kind == KINDS[0] and not done: say(f"  {side}, {kind}: cut while it was made: {sorted(f.name for f in p.dir.iterdir()) if p.dir.is_dir() else 'no folder'}"); continue
+            sizes = [(f.name, f.stat().st_size) for f in p.dir.glob("project.vault.data/.config*")]; enc = (p.dir / "project.vault.keys.json").exists() or any(p.dir.glob(".cozy-*")); o = p.unlock() if enc else None; names, err = boxes(p); want = {"old0"} if kind == KINDS[0] else OLD; big = None
+            if kind != KINDS[0] and names is not None:
+                try: big = len(((p.view() if enc and p.view() else p.dir) / "footage.bin").read_bytes()) == 24 << 20
+                except Exception as e: big = repr(e)[:120]
+            ok = names is not None and want <= set(names) and big in (None, True); when = f"done {at - ended:.1f} s before the cut" if done else f"cut {at - began:.1f} s into it"
+            AGES.setdefault((side, kind, "after it" if done else "during it"), []).append(ok); say(f"  {side}, {kind}, {when}: {'it opens whole' if ok else 'LOST: ' + ((o and (o.err or o.out)) or err)[-330:].strip()} | {sizes} | {names} {big} | in its folder: {sorted(f.name for f in p.dir.iterdir())}")
+            if enc: p.lock()
+        h.kill(signal.SIGTERM)
+        for kind, name in todo: shutil.rmtree(T / "projects" / name, ignore_errors=True)
+for (side, kind, when), oks in AGES.items(): say(f"{side}, {kind}, cut {when}: {sum(oks)} of {len(oks)} open whole"); check(f"{side}, {kind}, cut {when}: none is lost", not oks.count(False), f"{oks.count(False)} of {len(oks)} lost")
 finish()
