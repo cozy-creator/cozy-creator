@@ -12,13 +12,14 @@ use automerge::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::{
     db::{CardRow, OpRow, Stored},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
-    format::{SELECTED_VERSION, SELECTED_VERSION_ID},
-    graph::name_key,
-    written::{Boxed, Written},
+    format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
+    graph::{mention, mention_moved, mentions_in, name_key, strip_role},
+    written::{Boxed, Written, rename_field_mentions},
 };
 
 pub(super) const FORMAT: i64 = 1;
@@ -40,7 +41,7 @@ pub(super) type Splice = api::calcifer::project::Splice;
 type Projection = BTreeMap<String, Group>;
 type Records = BTreeMap<String, Arc<Value>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Group {
     Value(Arc<Value>),
     Records(Arc<Records>),
@@ -311,6 +312,78 @@ impl Document {
         Ok(true)
     }
 
+    /// Each box's name, by its id.
+    pub(super) fn names(&self) -> Names {
+        names_in(&self.projection)
+    }
+
+    /// Boxes two computers gave one name parted, and what names a box still the box's it was written for. Of the boxes with one name, that of the
+    /// lowest id keeps it, and each other takes a free one (`one_2`). What a name meant is read off the project as each computer had it, `sides`
+    /// being the heads their changes merged from, so every computer that merges them makes the same of it. What each box parted here was called; none, if nothing changed.
+    pub(super) fn settle_names(&mut self, sides: &[ChangeHash]) -> Result<Option<Names>, Error> {
+        let mut names = self.names();
+        // As the project's reader compares them.
+        let read = |name: &str| name_key(&format::read_as(name));
+        // Gone ones count, so that one brought back finds its name.
+        let mut taken: BTreeSet<String> = ["boxes", "assets"].into_iter()
+            .flat_map(|key| record_entries(&self.projection, key)).map(|(_, row)| read(&text(row, "name"))).collect();
+        let (mut held, mut parted) = (BTreeSet::new(), Names::new());
+        for (id, name) in &mut names {
+            if !held.insert(read(name)) {
+                let is = format::free_of(|name| taken.contains(&read(name)), &Lock::default(), &format::read_as(name));
+                taken.insert(read(&is));
+                parted.insert(id.clone(), std::mem::replace(name, is));
+            }
+        }
+        if parted.is_empty() && !self.named_apart(&names, sides)? {
+            return Ok(None);
+        }
+        let mut sides = sides.to_vec();
+        sides.sort_unstable();
+        let sides = sides.iter().map(|head| Side::of(&self.doc.fork_at(&[*head]).map_err(invalid)?, &names)).collect::<Result<Vec<_>, _>>()?;
+        let next = settled(&self.projection, &sides, &names);
+        if next == *self.projection {
+            return Ok(None);
+        }
+        self.write_alike(next)?;
+        Ok(Some(parted))
+    }
+
+    /// Whether any of `sides` has a box's name from another edit than the rest.
+    fn named_apart(&self, names: &Names, sides: &[ChangeHash]) -> Result<bool, Error> {
+        let Some((_, boxes)) = self.doc.get(ROOT, "boxes").map_err(invalid)? else { return Ok(false) };
+        for id in names.keys().filter(|_| sides.len() > 1) {
+            let Some((_, row)) = self.doc.get(&boxes, id.as_str()).map_err(invalid)? else { continue };
+            let mut first = None;
+            for side in sides {
+                let Some((_, by)) = self.doc.get_at(&row, "name", std::slice::from_ref(side)).map_err(invalid)? else { continue };
+                if *first.get_or_insert_with(|| by.clone()) != by {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// `next`, which follows from the document alone. Computers that merge the same changes at once each write it, as one and the same change, which
+    /// the document holds once: as two, each would put its `_2` into the same words. So its writer is named by the build, where it starts from
+    /// and what it leaves.
+    fn write_alike(&mut self, next: Projection) -> Result<(), Error> {
+        let mut writer = Sha256::new_with_prefix(api::COMMIT);
+        let mut heads = self.doc.get_heads();
+        heads.sort_unstable();
+        heads.iter().for_each(|head| writer.update(head));
+        for key in next.keys() {
+            root_value(&next, key).into_iter().for_each(|value| writer.update(value.to_string()));
+            record_entries(&next, key).for_each(|(id, row)| writer.update(format!("{id}{row}")));
+        }
+        let own = self.doc.get_actor().clone();
+        self.doc.set_actor(ActorId::from(writer.finalize().as_slice()));
+        self.update_projection(next)?;
+        self.doc.set_actor(own);
+        Ok(())
+    }
+
     /// Whether this document already contains the canonical `ROOT["assets"]` CRDT namespace.
     pub(super) fn has_assets_namespace(&self) -> bool {
         self.projection.contains_key("assets")
@@ -454,7 +527,7 @@ impl Document {
         let merged_records = merged_asset_records_from_doc(&self.doc)?;
         let mut next = (*self.projection).clone();
         next.insert("assets".into(), Group::Records(Arc::new(merged_records)));
-        self.update_projection(next)?;
+        self.write_alike(next)?;
         Ok(true)
     }
 
@@ -663,14 +736,7 @@ impl Document {
     }
 
     pub(super) fn ops(&self) -> Result<Vec<OpRow>, Error> {
-        let mut rows = Vec::new();
-        for (uid, record) in record_entries(&self.projection, "history").filter(|(_, record)| present(record)) {
-            let mut row = decode::<OpRow>(&record["record"])?;
-            row.uid.clone_from(uid);
-            rows.push(row);
-        }
-        rows.sort_by(|a, b| (&a.id, &a.uid).cmp(&(&b.id, &b.uid)));
-        Ok(rows)
+        ops_in(&self.projection)
     }
 
     /// The heads `rev` (`api::calcifer::node::rev_of`) stands for: these, or those right after one change of its history.
@@ -710,6 +776,153 @@ impl Document {
             ..Default::default()
         })
     }
+}
+
+/// Box names: by box id, or what each is called now by the key of what it was.
+pub(super) type Names = BTreeMap<String, String>;
+
+fn names_in(projection: &Projection) -> Names {
+    record_entries(projection, "boxes").filter(|(_, row)| present(row)).map(|(id, row)| (id.clone(), text(row, "name"))).collect()
+}
+
+/// The project as one computer had it before a merge.
+struct Side {
+    projection: Projection,
+    /// What each box it had is called now, by the key of its name there.
+    called: Names,
+    /// Its history's changes, by entry, where they say another name now.
+    history: BTreeMap<String, String>,
+}
+
+impl Side {
+    fn of(doc: &AutoCommit, names: &Names) -> Result<Self, Error> {
+        let projection = project(doc, &mut Vec::new())?;
+        let mut called = Names::new();
+        for (id, was) in names_in(&projection) {
+            if let Some(is) = names.get(&id) {
+                called.entry(name_key(&was)).or_insert_with(|| is.clone());
+            }
+        }
+        let history = super::history::renamed_in(ops_in(&projection)?, called.clone());
+        Ok(Self { projection, called, history })
+    }
+
+    fn at(&self, space: &str, id: &str, path: &[&str]) -> Option<&Value> {
+        path.iter().try_fold(root_records(&self.projection, space)?.get(id)?.as_ref(), |at, key| at.get(key))
+    }
+
+    /// `said`, a mention or a bare name as this side meant it, by its box's name now. None: it stands.
+    fn now(&self, said: &str) -> Option<String> {
+        let read = mention(said)?;
+        let (key, whole) = (name_key(read.name), name_key(strip_role(said).1));
+        // A name from before they couldn't hold a `.` is all of it, not a take of another box.
+        if whole != key && let Some(is) = self.called.get(&whole) {
+            return (name_key(is) != whole).then(|| format!("{}{is}", read.written_prefix()));
+        }
+        self.called.get(&key).filter(|is| name_key(is) != key).and_then(|is| mention_moved(said, &key, is))
+    }
+}
+
+/// `merged` with each box called what `names` says, and what names one following the box it meant on the side that wrote it.
+fn settled(merged: &Projection, sides: &[Side], names: &Names) -> Projection {
+    let held: BTreeSet<String> = names.values().map(|name| name_key(name)).collect();
+    // `said` in the merged words, by what each side says `there`.
+    let moved = |said: &str, there: &dyn Fn(&Side) -> Vec<String>| -> Option<String> {
+        let there: Vec<(&Side, Vec<String>)> = sides.iter().map(|side| (side, there(side))).collect();
+        let says: Vec<_> = there.iter().filter(|(_, words)| words.iter().any(|word| word == said)).map(|(side, _)| side.now(said)).collect();
+        if !says.is_empty() {
+            // One that several say stays with the box that keeps the name.
+            return says.into_iter().collect::<Option<Vec<_>>>()?.into_iter().next();
+        }
+        if mention(said).is_none_or(|read| held.contains(&name_key(read.name))) {
+            return None;
+        }
+        // Said by none, and no box's: two renames of one mention, written into each other (`<one_2_2>`).
+        let words = there.iter().flat_map(|(side, words)| words.iter().map(move |word| (side, word)));
+        let (side, word) = words.filter(|(_, word)| said.starts_with(word.as_str())).max_by_key(|(_, word)| word.len())?;
+        Some(side.now(word).unwrap_or_else(|| word.clone()))
+    };
+    let mentions = |key: &str, value: &mut Value, there: &dyn Fn(&Side) -> Option<&Value>| {
+        rename_field_mentions(key, value, &|said| moved(said, &|side| there(side).map(mentions_in).unwrap_or_default()));
+    };
+    let bare = |value: Option<&mut Value>, there: &dyn Fn(&Side) -> Vec<String>| {
+        if let Some(value) = value && let Some(is) = value.as_str().and_then(|name| moved(name, there)) {
+            *value = is.into();
+        }
+    };
+    let mut next = merged.clone();
+    if let Some(mut head) = root_value(merged, "head").and_then(Value::as_object).cloned() {
+        head.iter_mut().for_each(|(key, value)| mentions(key, value, &|side| root_value(&side.projection, "head")?.get(key)));
+        set_value(&mut next, "head", Value::Object(head));
+    }
+    for space in ["boxes", "canvas", "assets", "history"] {
+        if root_records(merged, space).is_none() {
+            continue;
+        }
+        for (id, held) in records_mut(&mut next, space).iter_mut().filter(|(_, row)| present(row)) {
+            let mut row = (**held).clone();
+            match space {
+                "boxes" => {
+                    row["name"] = names[id].clone().into();
+                    for (key, value) in row.get_mut("fields").and_then(Value::as_object_mut).into_iter().flatten() {
+                        mentions(key, value, &|side| side.at("boxes", id, &["fields", key]));
+                    }
+                }
+                "canvas" => {
+                    let host = ["record", "card", "attached_to"];
+                    bare(row.pointer_mut("/record/card/attached_to"), &|side| side.at("canvas", id, &host).and_then(Value::as_str).map(str::to_owned).into_iter().collect());
+                    if let Some(name) = names.get(id).filter(|name| text(&row, "key") != name_key(name)) {
+                        row["key"] = name_key(name).into();
+                        row["record"]["name"] = name.clone().into();
+                    }
+                }
+                // What each take was made with, which the next one starts from.
+                "assets" => {
+                    for (take, saved) in row.get_mut("versions").and_then(Value::as_object_mut).into_iter().flatten() {
+                        for (key, value) in saved.get_mut("fields").and_then(Value::as_object_mut).into_iter().flatten() {
+                            mentions(key, value, &|side| side.at("assets", id, &["versions", take, "fields", key]));
+                        }
+                        for key in ["clips", "pickup"] {
+                            if let Some(value) = saved.get_mut(key) {
+                                mentions(key, value, &|side| side.at("assets", id, &["versions", take, key]));
+                            }
+                        }
+                        let pieces = |side: &Side| {
+                            let left = side.at("assets", id, &["versions", take, "without"]).and_then(Value::as_array);
+                            left.into_iter().flatten().map(|left| text(left, "piece")).collect()
+                        };
+                        for left in saved.get_mut("without").and_then(Value::as_array_mut).into_iter().flatten() {
+                            bare(left.get_mut("piece"), &pieces);
+                        }
+                    }
+                }
+                _ => {
+                    let changes = ["record", "changes"];
+                    let says = sides.iter().filter(|side| side.at("history", id, &changes) == Some(&row["record"]["changes"]));
+                    let says = says.map(|side| side.history.get(id)).collect::<Option<Vec<_>>>();
+                    if let Some(is) = says.and_then(|says| says.into_iter().next()) {
+                        row["record"]["changes"] = is.clone().into();
+                    }
+                }
+            }
+            if row != **held {
+                *held = Arc::new(row);
+            }
+        }
+    }
+    next
+}
+
+/// The history `projection` holds, oldest first.
+fn ops_in(projection: &Projection) -> Result<Vec<OpRow>, Error> {
+    let mut rows = Vec::new();
+    for (uid, record) in record_entries(projection, "history").filter(|(_, record)| present(record)) {
+        let mut row = decode::<OpRow>(&record["record"])?;
+        row.uid.clone_from(uid);
+        rows.push(row);
+    }
+    rows.sort_by(|a, b| (&a.id, &a.uid).cmp(&(&b.id, &b.uid)));
+    Ok(rows)
 }
 
 /// The boxes and head sections `projection` holds, in their order.

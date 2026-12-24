@@ -2062,9 +2062,21 @@ pub struct VaultSyncResult {
     pub remote_bytes: u64,
     pub remote_quota_bytes: u64,
     pub synced_at_ms: i64,
+    /// Boxes with another name since this sync, because another box has theirs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed: Vec<VaultRenamed>,
     /// What the copy opens with now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<VaultCopyKeys>,
+}
+
+/// A box a sync renamed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRenamed {
+    pub from: String,
+    pub to: String,
+    /// This computer had it before the sync; else it came with it.
+    pub ours: bool,
 }
 
 /// Per-peer sync cursor and remote usage summary reported by `GET /v1/projects/{id}/vault/status`.
