@@ -805,7 +805,7 @@ impl CudaDriver {
     }
 
     /// Free a `cuMemHostAlloc` pointer on ANY host thread (even threads with no current CUDA
-    /// context, such as Tokio RPC / `varena-ahead-*` / `RetainedAsyncFill` retirement threads).
+    /// context, such as Tokio RPC / `varena-ahead-*` threads).
     ///
     /// Ensures a valid CUDA context is current before calling `cuMemFreeHost`, retaining and
     /// balancing the owning device's primary context when needed so `cuMemFreeHost` never fails

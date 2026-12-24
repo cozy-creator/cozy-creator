@@ -4702,6 +4702,7 @@ impl ExecutorSession {
         if !invoke_settled_failed_or_cancelled(frame) {
             return;
         }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         let poisoned = self.is_cuda_poisoned();
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if !poisoned
@@ -4916,11 +4917,9 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain_excluding_construction(name);
         }
-        let poisoned = self.is_cuda_poisoned();
-        let has_active_gpu = self.has_active_gpu_construction();
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        if !poisoned {
-            if !has_active_gpu {
+        if !self.is_cuda_poisoned() {
+            if !self.has_active_gpu_construction() {
                 for &dev in &session_devs {
                     reclaim_gpu_idle(dev);
                 }
@@ -6565,8 +6564,6 @@ impl ExecutorSession {
             {
                 mgr.set_vram_cap(self.vram_cap_bytes.map(|b| b as usize));
             }
-        }
-        if changed {
         }
     }
 
