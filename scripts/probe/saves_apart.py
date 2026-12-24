@@ -25,7 +25,7 @@ for plain in (True, False):
         for side in (("rc", "mine") if turn % 2 else ("mine", "rc")):
             p = PS[side, plain]; subprocess.run(["sync"]); before = io(HOMES[side]); bad = 0
             for n in range(N // 4):
-                began = time.time(); code, why = note(p, f"note{n % 20}", 10 + n * 37 % 600); TOOK.setdefault((kind, side), []).append((time.time() - began) * 1e3); bad += code != 0; code and say(why)
+                began = time.time(); code, why = note(p, f"note{turn}x{n}", 10 + n * 37 % 600); TOOK.setdefault((kind, side), []).append((time.time() - began) * 1e3); bad += code != 0; code and say(why)
             time.sleep(1); say(f"{kind} {side} {turn}: {N // 4} edits, {(io(HOMES[side]) - before) / 1e6:.2f} MB written, log {log(p) >> 10} KiB"); check(f"{kind} {side} {turn}: saved", bad == 0)
     for side in ("rc", "mine"):
         t = sorted(TOOK[kind, side]); say(f"{kind}, {side}: an edit takes {statistics.median(t):.1f} ms (median), p90 {t[int(len(t) * .9)]:.1f}, mean {statistics.mean(t):.1f}, of {len(t)}")
