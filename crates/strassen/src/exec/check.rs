@@ -3520,6 +3520,12 @@ fn verify_decode_fusions(
         if cp.seq_len != 1 {
             return Err(err(&sub, "F_GDN_F32 requires conv seq_len == 1".to_owned()));
         }
+        if cp.snap_out.is_some() {
+            return Err(err(
+                &sub,
+                "the step must leave a copy of the convolution's history, which F_GDN_F32 doesn't write".to_owned(),
+            ));
+        }
         let Some(dp) = df.fused_gdn_decay_beta.get(&gdn.op_decay) else {
             return Err(err(
                 &sub,

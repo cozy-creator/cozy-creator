@@ -208,3 +208,44 @@
   color: var(--mute);
   font-size: var(--small);
 }
+.chat-turn[data-went-on] {
+  margin-top: 8px;
+}
+.chat-did {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--mute);
+  font-size: 0.9em;
+}
+.chat-did [data-failed] {
+  color: var(--ink);
+}
+.chat-asks {
+  width: fit-content;
+  max-width: 82%;
+  margin-top: 8px;
+  padding: 11px 14px;
+  border: 1px solid var(--line2);
+  border-radius: 14px;
+}
+.chat-asks p {
+  margin: 0 0 8px;
+}
+.chat-asks-say {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+.chat-note > .tb {
+  margin-left: 8px;
+}
+.chat-lets {
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.chat-lets p {
+  margin: 4px 0 0;
+}

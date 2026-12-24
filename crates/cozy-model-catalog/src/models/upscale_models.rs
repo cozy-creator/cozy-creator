@@ -16,7 +16,7 @@ const UPSCALE_IMAGE_SLOTS: &[SlotSpec] = &[
         name: "model",
         kind: SlotKind::Checkpoint,
         required: true,
-        default_ref: Some("the-database/illustrationjanai-v3detail-dat2@0.1.0"),
+        default_ref: Some("the-database/illustrationjanai-v3detail-dat2@0.1.1"),
         class: Some("UpscaleNetwork"),
         components: &["model"],
         component_use: &[

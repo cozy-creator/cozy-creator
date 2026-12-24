@@ -31,6 +31,8 @@ import type {
   ToolField as BoxField,
   VersionMoved,
   VersionPrefix,
+  WorkNow,
+  WorkSay,
 } from "../api/calcifer"
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
@@ -52,7 +54,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
-import { branch, chatField, endOf, type Turn, turnsOf } from "./chat"
+import { branch, chatField, endOf, ownFunctions, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -3134,16 +3136,59 @@ export class CanvasStore {
     }
   }
 
-  /** Stops `turn` being answered. What it said stays; with nothing said yet, its question does. */
+  /** Stops `turn` being answered. What it said stays; with nothing said yet, its question does, if someone asked one. */
   stopAsking(name: string, turn: Turn) {
     const rec = this.get(name)
     if (!rec) return
-    if (!rec.ui.chat?.sent?.some((one) => one.take === turn.id) && turn.asked) {
+    if (wentOn(turn)) {
+      this.patchUi(name, { chat: { ...rec.ui.chat, end: turn.after } })
+    } else if (!rec.ui.chat?.sent?.some((one) => one.take === turn.id) && turn.asked) {
       const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
       this.patchUi(name, { chat: { ...rec.ui.chat, sent: [...(rec.ui.chat?.sent ?? []), { take: turn.id, asked: turn.asked, after: turn.after, at }] } })
     }
     if (turn.waits) this.patchUi(name, { waiting: undefined, newOpen: undefined })
     else this.cancelTake(name, { id: turn.id, run: turn.run })
+  }
+
+  /** Lists functions of Cozy's in chat `name`, beside those its app wrote out: those it had when it last lost them, else `names`. No `names`: it loses them (cl-1486). */
+  giveFunctions(name: string, names: string[]) {
+    const rec = this.get(name)
+    if (!rec) return
+    const key = rec.localName
+    const was = (valueIn(rec, "tools") ?? {}) as { [setting: string]: JsonValue }
+    const had = names.length ? rec.ui.hadTools : undefined
+    const own = had ? ownFunctions(had) : names
+    const theirs = ((was.functions ?? []) as JsonValue[]).filter((one) => typeof one !== "string")
+    const tools = own.length || theirs.length ? { ...had, ...was, functions: [...own, ...theirs] } : null
+    this.patchUi(name, { hadTools: names.length ? undefined : was })
+    const edit = this.step(names.length ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
+    this.over(
+      key,
+      { fields: { ...rec.asset?.fields, tools: tools as JsonValue } },
+      (served, write) => this.client.patchAsset(this.projectId!, served, { fields: { tools: tools as JsonValue } }, write),
+      "change that",
+      edit,
+    )
+  }
+
+  /** Says `said` to chat `name` as it works on the project: what it's doing then, or nothing when it was refused, which is said. */
+  async sayToChat(name: string, said: WorkSay): Promise<WorkNow[] | undefined> {
+    if (!this.projectId) return
+    try {
+      return await this.client.chatWork(this.projectId, this.servedName(name), said)
+    } catch (error) {
+      this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
+    }
+  }
+
+  /** Stops chat `name` working on the project from its answer `turn`, and whatever it has asked its model since. */
+  async stopWork(turn: string) {
+    if (!this.projectId) return
+    try {
+      await this.client.cancelTakes(this.projectId, [turn])
+    } catch (error) {
+      this.note("Couldn't stop it", error)
+    }
   }
 
   /** Keeps why the question `take` asked wasn't sent, with it. */
@@ -3961,7 +4006,8 @@ export class CanvasStore {
     if (!rec || !asset || !project) return
     if (take.id && suppressedTakesOf(rec).has(take.id)) return
     const id = rec.id
-    const run = take.run
+    // A chat's answer by its take: that also stops what it calls for, and offers to go on (cl-1486).
+    const run = take.id && this.chatOf(name) ? undefined : take.run
     const priorRun = run !== undefined ? (this.runs.get(run) ?? (rec.run?.number === run ? rec.run : undefined)) : undefined
     if (priorRun && (priorRun.cancel_requested || settled(priorRun))) return
 
@@ -4553,6 +4599,7 @@ export class CanvasStore {
         edit,
         done: (answer) => {
           this.typedAnswered(id, answer, fields, Boolean(opts.typed))
+          if (asked && !Object.keys({ ...asked.fields, ...asked.typed?.fields }).length) this.history.unmade(edit)
           const ackSeq = nextProjectOrder()
           this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer.etag })
           for (const warning of answer.warnings ?? []) this.note(warning)
