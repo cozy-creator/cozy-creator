@@ -159,7 +159,7 @@ export async function prepareCharacter(
     }
   }
   // Selecting another outfit should never start a chain of edits to edited faces.
-  const [original, wide, ...expressions] = sources?.length ? sources : [from?.face, from?.body]
+  const [original, wide, ...expressions] = sources?.length ? sources : from ? [from.face, from.body] : []
   if (!original || !wide) throw new Error("The starting Look has no usable identity or clothing reference.")
   const head = evidence?.find((v) => v.role === "upscaled")?.digest ?? original
   const refs = [...new Set([from?.body ?? wide, head, ...(from ? [from.face] : [])])]
