@@ -1596,7 +1596,6 @@ impl Calcifer {
             };
         }
         run.stalled=owned.then(||self.stalled(&run)).flatten();
-        if !owned && row.state!=State::Settled {run.waiting=Some("copied from another project's history, so it won't resume here".into());run.progress=None;run.queue_position=None;}
         let project = (!row.owner.is_empty()).then_some(row.owner.as_str());
         self.enrich_run_leases(project, &mut run);
         Ok(run)
