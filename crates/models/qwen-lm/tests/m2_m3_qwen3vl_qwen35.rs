@@ -383,7 +383,9 @@ mod user_pkg {
                 } else {
                     format!("blk.{}.nextn.shared_head_norm", cfg.trunk_layers)
                 };
-                let h_out = oracle_rms(&s, &head_norm, y, cfg)?;
+                // A head without a norm of its own takes the model's.
+                let own = s.has_weight(&format!("{head_norm}.weight"));
+                let h_out = oracle_rms(&s, if own { &head_norm } else { "output_norm" }, y, cfg)?;
                 let last_row = s.slice(h_out, 1, seq_len - 1, 1)?;
                 let logits = s.linear("output", last_row, cfg.vocab_size)?;
                 Ok(vec![k_out, v_out, logits])
@@ -2299,9 +2301,18 @@ fn p4_3_speculative_repair_failure_emits_zero_uncommitted_deltas_or_grammar_adva
 
 #[test]
 fn p4_4_shifted_mtp_prompt_catchup_first_proposal_and_post_rejection_kv_match_oracle() {
-    let cfg = tiny_qwen35_config(true, true);
+    for (hf_style, own_norm) in [(true, true), (false, true), (false, false)] {
+        shifted_mtp_matches_oracle(hf_style, own_norm);
+    }
+}
+
+fn shifted_mtp_matches_oracle(hf_style: bool, own_norm: bool) {
+    let cfg = tiny_qwen35_config(hf_style, true);
     let store = Arc::new(CheckpointWeightStore::new());
-    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    populate_qwen35_weights(&store, "qwen35", &cfg, hf_style);
+    if !own_norm {
+        assert!(store.remove_override("qwen35", &format!("blk.{}.nextn.shared_head_norm.weight", cfg.trunk_layers)));
+    }
     let tok = make_vl_tokenizer();
 
     let mut session = make_cpu_session(Arc::clone(&store));

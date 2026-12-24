@@ -1196,13 +1196,13 @@ mod tests {
         let own_layers = ["token_embd.weight", "output.weight", "blk.0.attn_norm.weight", "blk.1.attn_norm.weight"];
         let one_more = [&own_layers[..], &["blk.2.attn_norm.weight"]].concat();
         let err = mount(&cfg, &one_more).err().expect("a third layer of the model").to_string();
-        assert!(err.contains("blk.2 should be the MTP head"), "{err}");
+        assert!(err.contains("it says that blk.2 is the MTP head"), "{err}");
         let head = ["blk.2.attn_norm.weight", "blk.2.nextn.enorm.weight", "blk.2.nextn.eh_proj.weight"];
         let mut head_counted_in = cfg.clone();
         head_counted_in["text_config"]["num_hidden_layers"] = json!(3);
         head_counted_in["text_config"]["mtp_num_hidden_layers"] = json!(0);
         let err = mount(&head_counted_in, &[&own_layers[..], &head].concat()).err().expect("a head as a layer").to_string();
-        assert!(err.contains("blk.2 is an MTP head"), "{err}");
+        assert!(err.contains("it counts blk.2 as a layer"), "{err}");
     }
 
     #[test]

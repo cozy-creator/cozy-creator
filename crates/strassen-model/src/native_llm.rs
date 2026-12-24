@@ -996,14 +996,14 @@ pub fn resolve_mtp_draft(
     if retained == declared {
         if declares_head && is_layer(declared) && !is_head(declared) {
             return Err(Error::Config(format!(
-                "blk.{declared} should be the MTP head, but is a layer of the model: \
-                 block_count has to count the layers of nextn_predict_layers too"
+                "this model file's header is wrong: it says that blk.{declared} is the MTP head, but that is a layer \
+                 of the model. `block_count` has to include the head's layers"
             )));
         }
         if let Some(last) = declared.checked_sub(1).filter(|&n| is_head(n)) {
             return Err(Error::Config(format!(
-                "blk.{last} is an MTP head, but is counted as a layer of the model: \
-                 nextn_predict_layers has to count it"
+                "this model file's header is wrong: it counts blk.{last} as a layer of the model, but that is an MTP \
+                 head. `nextn_predict_layers` has to say how many layers the head has"
             )));
         }
     }
