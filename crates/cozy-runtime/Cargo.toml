@@ -50,7 +50,7 @@ clap.workspace = true
 cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 cozy-wasm-host = { workspace = true }
-platform = { workspace = true, features = ["seams-core"] }
+platform = { workspace = true, features = ["allocator"] }
 strassen = { path = "../strassen" }
 strassen-media.workspace = true
 strassen-model.workspace = true

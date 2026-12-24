@@ -1113,6 +1113,12 @@ impl WarmEntrypointSession {
         Some(self.host.has_mapped_gpu_weights())
     }
 
+    /// Whether it keeps anything in the computer's RAM besides the GPU.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn keeps_host_ram(&self) -> bool {
+        self.host.keeps_host_ram()
+    }
+
     /// Resident GPU weight bytes currently held by this session on `dev` (covering both
     /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
     #[cfg_attr(
