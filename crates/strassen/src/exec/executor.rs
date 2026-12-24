@@ -2,7 +2,7 @@
 //! and the `1P` proof suite (`strassen::exec::executor`, D0/D1/D17).
 //!
 //! Invariants enforced on every run:
-//! 1. [`execute_plan`] ALWAYS runs [`verify_schedule`] before executing a single op.
+//! 1. [`execute_plan`] never runs an op of a plan [`CompiledPlan::verify`] hasn't passed.
 //! 2. Zero unplanned device allocations are allowed between `Ready` (after [`ExecBackend::prepare`])
 //!    and `TerminalJoin` (asserted via [`ExecBackend::allocations_since_ready`]).
 //! 3. [`OomStepDownRunner`] executes tier 0 (fastest optimistic plan) first; ONLY on
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::exec::check::{CheckError, CheckReceipt, verify_schedule};
+use crate::exec::check::{CheckError, CheckReceipt};
 use crate::exec::graph::{
     DType, ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, OpNode, SlotId, TensorDesc,
     ValId, WeightRef,
@@ -614,7 +614,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
     build_ordered: bool,
 ) -> Result<BoundExecOutput, ExecError> {
     // 1. Always verify schedule safety before touching backend resources.
-    let check_receipt = verify_schedule(graph, plan)?;
+    let check_receipt = plan.verify(graph)?;
 
     // 2. Validate required graph inputs upfront (host lengths + device generation/descriptor)
     //    before prepare() mutates warm backend state. Refuse device bindings on tiled tiers
@@ -2731,6 +2731,7 @@ fn erf(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::check::verify_schedule;
     use crate::exec::check::AliasHazard;
     use crate::exec::graph::{
         Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams,

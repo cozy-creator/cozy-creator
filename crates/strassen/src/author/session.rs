@@ -24,6 +24,7 @@ use crate::author::pipeline::{
     ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for_with_policy,
 };
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
+use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
@@ -34,6 +35,7 @@ use crate::exec::tensor_store::{
     SliceUndoRegion, StateSlot, StateSlotId,
 };
 use crate::engine::Engine;
+use crate::telemetry;
 
 /// Default maximum compiled plans retained in [`AuthorSession`]'s bounded LRU cache.
 pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 64;
@@ -1608,6 +1610,15 @@ impl AuthorSession {
         }
     }
 
+    fn executable_key(&self, graph: &OpGraph) -> ExecutableKey {
+        ExecutableKey::new(
+            graph.fingerprint,
+            &self.spec.hw_budget,
+            self.spec.streaming_block_threshold_bytes,
+            self.target(),
+        )
+    }
+
     fn resolve_compiled(
         &mut self,
         graph: &OpGraph,
@@ -1617,12 +1628,7 @@ impl AuthorSession {
         }
         self.sync_store_if_mutated();
         let target = self.target();
-        let key = ExecutableKey::new(
-            graph.fingerprint,
-            &self.spec.hw_budget,
-            self.spec.streaming_block_threshold_bytes,
-            target,
-        );
+        let key = self.executable_key(graph);
         if let Some(hit) = self.plan_cache.get(&key) {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
@@ -1762,6 +1768,31 @@ impl AuthorSession {
     }
 
     pub(super) fn execute_bound_with_parent(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        allow_graph_capture: bool,
+        parent: Option<&mut AuthorSession>,
+    ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        let attentions = match self.plan_cache.entries.contains_key(&self.executable_key(graph)) {
+            true => BTreeSet::new(),
+            false => cached_attentions(graph, inputs),
+        };
+        if attentions.is_empty() {
+            return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent);
+        }
+        let (engine, counters) = (Arc::clone(self.backend.engine()), telemetry::current_scope());
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let _counted = counters.as_ref().map(|counters| counters.enter());
+                build_plans(&engine, &attentions);
+            });
+            self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent)
+        })
+    }
+
+    fn plan_and_execute(
         &mut self,
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
@@ -1993,6 +2024,7 @@ mod tests {
             ulysses_plan: None,
             schedule: Vec::new(),
             segment_opts: Vec::new(),
+            verified: Default::default(),
         };
         let ladder = PlanLadder {
             graph_fingerprint: fp,
