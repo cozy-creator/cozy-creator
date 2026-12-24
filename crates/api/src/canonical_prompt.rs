@@ -104,6 +104,9 @@ pub struct CanonicalPrompt {
     /// Ordered 1-indexed media attachments (`slot == 1..=N`, edit promoted to slot 1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<CanonicalMedia>,
+    /// Selected operation on a video plate, when the caller supplies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_mode: Option<String>,
     /// Optional negative prompt authored by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
@@ -113,35 +116,19 @@ pub struct CanonicalPrompt {
 }
 
 impl CanonicalPrompt {
-    /// Deterministic SHA-256 memoization key over `(model_target, mode, prompt, ordered media
-    /// digests/roles/labels, negative_prompt, aspect_ratio, guide_sha256)`.
+    /// Memoize the complete canonical request together with its model, enhancer and guide.
     pub fn cache_key(
         &self,
         model_target: &str,
         mode: EnhancerMode,
         guide_sha256: &str,
     ) -> String {
-        let media_fingerprint: Vec<_> = self
-            .media
-            .iter()
-            .map(|m| {
-                json!({
-                    "slot": m.slot,
-                    "role": m.role,
-                    "kind": m.kind,
-                    "label": m.label,
-                    "asset": m.asset,
-                })
-            })
-            .collect();
+        // The rewriter sees the full request, including roles and descriptions.
         let envelope = json!({
-            "v": 1,
+            "v": 2,
             "model_target": model_target.trim(),
             "mode": mode.as_str(),
-            "prompt": self.prompt,
-            "media": media_fingerprint,
-            "negative_prompt": self.negative_prompt,
-            "aspect_ratio": self.aspect_ratio,
+            "request": self,
             "guide_sha256": guide_sha256,
         });
         sha256_hex(envelope.to_string().as_bytes())
@@ -612,6 +599,7 @@ mod tests {
                 },
             ],
             negative_prompt: None,
+            edit_mode: None,
             aspect_ratio: Some("16:9".into()),
         }
     }
@@ -684,6 +672,7 @@ mod tests {
                 },
             ],
             negative_prompt: None,
+            edit_mode: None,
             aspect_ratio: None,
         };
 
@@ -734,6 +723,7 @@ mod tests {
                 },
             ],
             negative_prompt: None,
+            edit_mode: None,
             aspect_ratio: None,
         };
 
@@ -795,6 +785,7 @@ mod tests {
                 },
             ],
             negative_prompt: None,
+            edit_mode: None,
             aspect_ratio: None,
         };
         assert_eq!(
@@ -874,6 +865,7 @@ mod tests {
                 label: label.into(), asset: "sha256:1111".into(), description: None,
             }],
             negative_prompt: None,
+            edit_mode: None,
             aspect_ratio: None,
         }
     }
@@ -900,7 +892,7 @@ mod tests {
         assert_eq!(validate_enhanced_output(&canonical, &format!("{para}\n\n{para}")).unwrap(), para);
         assert_eq!(validate_enhanced_output(&canonical, &format!("{para} {para}")).unwrap(), para);
 
-        let t2va = CanonicalPrompt { prompt: "A street musician plays guitar.".into(), media: Vec::new(), negative_prompt: None, aspect_ratio: Some("16:9".into()) };
+        let t2va = CanonicalPrompt { prompt: "A street musician plays guitar.".into(), media: Vec::new(), edit_mode: None, negative_prompt: None, aspect_ratio: Some("16:9".into()) };
         let video = "integrated_multimodal_description: [Shot 1] Wide shot of a narrow cobblestone alley at night.\n\noverall_soundscape: Steady rain and acoustic guitar.\n\nnon_diegetic_music: N/A";
         assert_eq!(validate_enhanced_output(&t2va, video).unwrap(), video);
     }
@@ -910,6 +902,7 @@ mod tests {
         let t2i = CanonicalPrompt {
             prompt: "a red fox in snow".into(),
             media: Vec::new(),
+            edit_mode: None,
             negative_prompt: None,
             aspect_ratio: Some("1:1".into()),
         };
