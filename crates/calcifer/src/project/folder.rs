@@ -332,9 +332,9 @@ impl Version {
         self.failure.is_some()
     }
 
-    /// Every file it needs: its own, and what its question mentions.
+    /// Every file it needs: its own, and a chat's turn's.
     pub(crate) fn kept(&self) -> impl Iterator<Item = &String> {
-        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::files))
+        self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::kept))
     }
 
     /// Whether it's a chat's answer, which the chat can go on from.
@@ -436,6 +436,9 @@ pub(crate) struct Pending {
     pub words: Option<String>,
     /// Where it goes.
     pub target: Target,
+    /// Someone stopped it. Landing all the same, as it had ended by then, it does nothing its answer calls for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -686,6 +689,9 @@ pub(crate) struct Owed {
     /// What those landed so far, each output's newest: what its next revision takes the place of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landing: Vec<RunFile>,
+    /// The chats' answers whose calls of Cozy's own functions are being done (cl-1486), by the answer's id, until their model is asked on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub works: BTreeMap<String, super::chat_work::Work>,
 }
 
 /// What a walk owes: what it sent and what its renders asked. Kept apart from the project, so it changes as often as it likes.
@@ -755,14 +761,14 @@ impl WalkFile {
         self.walk.runs.insert(number, None);
     }
 
-    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number.
+    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number, unless someone stopped it.
     pub(crate) fn owe_again(&mut self, key: &str) {
         let Some(pending) = self.pending.remove(key) else { return };
         let name = name_key(&pending.asset);
         if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
             *last -= 1;
         }
-        if let (Some(take), Some(ask)) = (pending.take, self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
+        if let (Some(take), Some(ask)) = (pending.take.filter(|_| !pending.stopped), self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
             ask.sent.remove(&name);
             ask.takes.push(Take { asset: pending.asset, ..*take });
         }
@@ -811,7 +817,7 @@ fn is_zero_f(n: &f64) -> bool {
 
 impl Owed {
     pub(crate) fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty()
+        self.asks.is_empty() && self.asked.is_empty() && self.renames.is_empty() && self.runs.is_empty() && self.works.is_empty()
     }
 }
 
@@ -1789,6 +1795,22 @@ impl Folder {
             if db::meta(conn, &k).is_some() {
                 db::set_meta(conn, &self.db(), &k, Some(&json))?;
             }
+            Ok(())
+        })
+    }
+
+    /// What becomes of job `id` is kept from here (`keep_action_job`), past its render's board.
+    pub(super) fn track_job(&self, id: &str) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((format!("render-job:{id}"), Some(String::new())));
+            Ok(())
+        })
+    }
+
+    /// What became of job `id` has been read, and is kept no more.
+    pub(super) fn untrack_job(&self, id: &str) -> Result<(), Error> {
+        self.act(|| {
+            acting(self.id()).expect("in its act").extra.borrow_mut().meta.push((format!("render-job:{id}"), None));
             Ok(())
         })
     }
