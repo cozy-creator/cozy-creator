@@ -568,7 +568,7 @@ fn canonical_non_sdxl_family(raw: &str) -> Option<&'static str> {
         "minimax-h3" | "minimaxh3" | "h3" => Some("minimax-h3"),
         "ltx-2.5" | "ltx-2-5" | "ltx25" => Some("ltx-2.5"),
         "kandinsky-6" | "kandinsky6" | "kandinsky-6.0" => Some("kandinsky-6"),
-        "hy-nomas" | "hynomas" | "steppe-h3-video" => Some("hy-nomas"),
+        "hy-nomas" | "hynomas" => Some("hy-nomas"),
         _ => None,
     }
 }

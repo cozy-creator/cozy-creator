@@ -818,18 +818,6 @@ pub struct PresignedUpload {
     pub required_headers: BTreeMap<String, String>,
 }
 
-/// A release's finalization: its state, and why it failed.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct PackageFinalization {
-    /// queued, running, committed or failed.
-    pub state: String,
-    /// Why it failed: the Hub's refusal.
-    pub error: Option<Value>,
-    #[serde(deserialize_with = "null_is_empty")]
-    pub warnings: Vec<String>,
-}
-
 /// A yank or un-yank: `changed` false when the release already was.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]

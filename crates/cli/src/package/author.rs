@@ -275,15 +275,12 @@ pub(crate) async fn publish(
     if ctx.json {
         output::json(&result);
     } else {
-        let mut record = output::Record::new()
+        output::Record::new()
             .field("package", format!("{}@{}", result.package, result.release))
             .field("status", &result.status)
             .field("uploaded", output::bytes(result.uploaded_bytes))
-            .field("hub", &result.hub);
-        for warning in &result.warnings {
-            record = record.note(format!("warning: {warning}"));
-        }
-        record.print(ctx);
+            .field("hub", &result.hub)
+            .print(ctx);
     }
     if !result.changed {
         output::say(ctx, "bump `version` in cozy.toml and run `cozy package build` to publish a new release");
