@@ -100,7 +100,9 @@ class Project:
         for r in s.runs():
             n = str(r.get("number") or r.get("id"))
             show, watch = s.cozy("run", "show", n, "--json"), s.cozy("run", "watch", n, "--once", "--json")
-            snap[n] = {"ls": r, "show": show.json() if show.code == 0 else str(show), "watch": watch.out if watch.code in (0, 1) else str(watch)}
+            for o in (show, watch):
+                if o.json() is None or "error" in (o.json() or {}): check(f"run {n} is readable", False, o)
+            snap[n] = {"ls": r, "show": [show.code, show.json()], "watch": [watch.code, watch.out]}
         return snap
 
 def leaks(root, *needles):
