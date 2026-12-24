@@ -3771,7 +3771,15 @@ character_look?: string | null,
 /**
  * Queued, and none of the machines it may go to can run it, or what it waits for: why.
  */
-why?: string | null, };
+why?: string | null,
+/**
+ * A chat's: its model is summing up older messages first, as the conversation no longer fits it.
+ */
+summing?: boolean,
+/**
+ * A chat's: the summary it goes on from in place of older messages, made for it.
+ */
+summary?: string | null, };
 
 /**
  * Bytes make_room took of one class (F, O, S, N, D, W, P).
@@ -4370,6 +4378,10 @@ asked?: Question | null,
  * A chat's: the id of the answer it goes on from. None: it opens a conversation.
  */
 after?: string | null,
+/**
+ * A chat's: the summary its question goes on from in place of older messages, made for it. Those stay, and so does going on from them.
+ */
+summary?: string | null,
 /**
  * A chat's: the functions its answer calls.
  */
