@@ -322,6 +322,7 @@ mod tests {
             mem_available: 231 * GIB as i64,
             bound: 504 * GIB as i64,
             active: 0,
+            mapped: 0,
             charged: (504 - 122) * GIB as i64,
         };
         let b = budget_from_memory(mem, Some(242 * GIB), 0);

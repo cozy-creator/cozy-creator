@@ -2991,6 +2991,12 @@ impl ExecutorSession {
                 self.emit_residency_report(writer, true)?;
                 Ok(None)
             }
+            Command::ReclaimHostRam(asked) => {
+                if self.on_reclaim_host_ram(asked.bytes) {
+                    self.emit_residency_report(writer, true)?;
+                }
+                Ok(None)
+            }
             Command::Prewarm(prewarm) => {
                 self.on_prewarm(*prewarm);
                 Ok(None)
@@ -5378,7 +5384,33 @@ impl ExecutorSession {
     /// Same as [`Self::enforce_host_ram_budget`], while protecting `exclude` (e.g. the incoming
     /// construction about to be invoked) from both prewarm-slab dropping and host-RAM eviction.
     fn enforce_host_ram_budget_excluding(&mut self, exclude: Option<&str>) -> usize {
-        let budget = self.effective_host_ram_budget_bytes();
+        self.fit_host_ram(self.effective_host_ram_budget_bytes(), exclude)
+    }
+
+    /// The host is short of `bytes` of RAM (cr-514): gives back weights staged for a run to come, then pinned host
+    /// copies and models parked in RAM, the least recently used first. A model on a GPU stays there; one that
+    /// streams reads its blocks from the store again. Returns whether anything went.
+    fn on_reclaim_host_ram(&mut self, bytes: u64) -> bool {
+        if self.is_cuda_poisoned() {
+            return false;
+        }
+        let pinned = || varena::global_pinned_host_budget().used_bytes() as u64;
+        let before = pinned();
+        let staged = self.prewarm.clear_retained_except(None);
+        let mut left = bytes.saturating_sub(before.saturating_sub(pinned()));
+        let copies = strassen::internal::weights::evict_pinned_host_slabs_to_fit(usize::try_from(left).unwrap_or(usize::MAX));
+        left = left.saturating_sub(copies as u64);
+        let parked = if left > 0 { self.fit_host_ram(self.retained_host_ram_bytes().saturating_sub(left), None) } else { 0 };
+        let gave = staged > 0 || copies > 0 || parked > 0;
+        if gave {
+            tracing::info!(asked_mib = bytes >> 20, staged, copies_mib = copies >> 20, parked, pinned_before_mib = before >> 20,
+                pinned_after_mib = pinned() >> 20, "gave host RAM back: the computer is short of it");
+        }
+        gave
+    }
+
+    /// Gives back retained host RAM past `budget`, sparing `exclude`. Returns how many parked models went.
+    fn fit_host_ram(&mut self, budget: u64, exclude: Option<&str>) -> usize {
         let exclude_cache_ptr = exclude
             .and_then(|ex| self.constructions.get(ex))
             .map(|c| Arc::as_ptr(&c.warm_runner) as usize);
@@ -5735,6 +5767,11 @@ impl ExecutorSession {
         } else {
             parse_all_cuda_devices(&self.devices)
         };
+        #[cfg(feature = "cuda")]
+        let gpu_free_mib: Vec<_> = session_devs.iter().map(|&dev| varena::query_nvml_free_bytes(dev).map(|free| free >> 20)).collect();
+        #[cfg(not(feature = "cuda"))]
+        let gpu_free_mib = Vec::<Option<u64>>::new();
+        tracing::info!(?constructions, ?gpu_free_mib, "releasing loaded models: Engine asked");
         let mut removed_owners: Vec<String> = Vec::new();
         for name in constructions {
             self.worker_state.release_construction_leases(name);
@@ -5878,6 +5915,7 @@ impl ExecutorSession {
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
                 let outcome = loaded.demote_warm_runner_to_ram(!any_other_gpu);
+                tracing::info!(construction = %map.construction, ?outcome, "moving a loaded model off the GPU: Engine asked for it in RAM");
                 match outcome {
                     WarmDemoteOutcome::EvictedToCold(dev) => Some(dev),
                     WarmDemoteOutcome::DemotedToHostRam(_)
@@ -10871,7 +10909,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
             ReaderMsg::Command(cmd) => {
                 if matches!(
                     cmd,
-                    Command::Release(_) | Command::Map(_) | Command::Invoke(_) | Command::Start(_)
+                    Command::Release(_) | Command::ReclaimHostRam(_) | Command::Map(_) | Command::Invoke(_) | Command::Start(_)
                 ) {
                     session.wait_for_active_concurrent_llm();
                 }
@@ -17738,6 +17776,43 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(!slot_b.is_present(), "releasing last occupied construction must evict its pinned host slabs");
         assert!(!slot_orphan.is_present(), "Cold sibling must not block full sweep of orphaned pinned host slabs");
         assert_eq!(host_budget.used_bytes(), 0, "host budget must drop to 0 once zero occupied constructions remain");
+    }
+
+    /// cr-514: a host short of RAM gets back the host copies used least recently, then the models parked in RAM. What
+    /// is on the GPU stays, however much is asked.
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn reclaiming_host_ram_leaves_the_model_on_the_gpu() {
+        use crate::warm_cache::WarmRunnerKey;
+        use strassen::internal::weights::{EvictablePinnedEntry, EvictablePinnedSlot, GlobalPinnedHostBudget};
+        const MIB: usize = 1024 * 1024;
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "flux_3_klein:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let budget = GlobalPinnedHostBudget::with_limit(16 * MIB);
+        let slots = [("on-gpu", build_synthetic_klein_base_header_cbor()), ("parked", build_synthetic_flux2_header_cbor())].map(|(name, header)| {
+            let path = dir.path().join(name);
+            fs::write(&path, header).unwrap();
+            let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
+            load.construction = name.into();
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+            session.constructions[name].warm_runner.insert(WarmRunnerKey::new("flux3-klein", 0, name, "", strassen::adapter::QuantPolicy::auto()), ());
+            let slot = Arc::new(EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(name, "transformer", "denoise"), 8 * MIB));
+            strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&slot) as std::sync::Weak<dyn EvictablePinnedEntry>);
+            slot.set(Arc::new(budget.try_reserve(8 * MIB).unwrap()));
+            slot
+        });
+        assert!(session.constructions["parked"].warm_runner.demote_to_ram().is_some());
+        let mut reclaim = |bytes: u64| {
+            let _ = session.handle_command(Command::ReclaimHostRam(executor_api::ReclaimHostRam { bytes }));
+            let on = |name: &str| session.constructions[name].warm_runner.residency();
+            (slots.each_ref().map(|slot| slot.is_present()), on("on-gpu"), on("parked"))
+        };
+        assert_eq!(reclaim(8 * MIB as u64), ([false, true], Some(WarmResidency::Gpu), Some(WarmResidency::HostRam)));
+        assert_eq!(reclaim(1 << 40), ([false, false], Some(WarmResidency::Gpu), None));
     }
 
     #[test]

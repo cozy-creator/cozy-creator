@@ -1784,7 +1784,11 @@ impl Pool {
             let observations = pool.clone();
             let woke = move |woke| match (observations.upgrade(), woke) {
                 (Some(pool), memory::Woke::Gpu) => pool.memory_changed(),
-                (Some(pool), memory::Woke::HostShort) => pool.host_short(),
+                (Some(pool), memory::Woke::HostShort) => {
+                    if let Some(host) = &pool.host {
+                        pool.host_short(host.found());
+                    }
+                }
                 (None, _) => {}
             };
             let events = match sources.is_empty() {
@@ -1893,10 +1897,7 @@ impl Pool {
                     .name("host-ledger".into())
                     .spawn(move || {
                         table.supervise_until(&stop, |_| {
-                            pool.upgrade().map(|pool| {
-                                pool.end_idle_deviceless(|_| true)
-                                    || pool.scheduler.evict_idle_workers() > 0
-                            })
+                            pool.upgrade().map(|pool| pool.end_idle_deviceless(|_| true))
                         })
                     });
                 match watching {
@@ -1941,16 +1942,15 @@ impl Pool {
         }
     }
 
-    /// The host is short of what its running calls must keep free: end an idle deviceless worker
-    /// or release idle constructions on permanent workers.
-    fn host_short(&self) {
-        let ended = match () {
-            () if self.end_idle_deviceless(|_| true) => "deviceless",
-            () if self.scheduler.evict_idle_workers() > 0 => "gpu",
-            () => "",
-        };
-        self.notes
-            .note(serde_json::json!({"event": "host_short", "ended": ended}));
+    /// The host is short of RAM: end an idle deviceless worker, else have the idle GPU workers give
+    /// back what they keep in it. A model on a GPU holds next to none and stays (cr-514).
+    fn host_short(&self, look: memory::Look) {
+        let missing = look.room().min(0).unsigned_abs();
+        let ended = self.end_idle_deviceless(|_| true);
+        let asked = if ended { vec![] } else { self.scheduler.reclaim_idle_host_ram(missing) };
+        tracing::info!(missing_mib = missing >> 20, ?look, ended_deviceless = ended, asked_gpus = ?asked, "the host is short of RAM");
+        self.notes.note(serde_json::json!({"event": "host_short", "missing": missing, "look": look,
+            "ended": if ended { "deviceless" } else { "" }, "asked": asked}));
     }
 
     /// Current minimum driver free bytes, used for diagnostics and prewarm VRAM margin checks.
@@ -2123,7 +2123,7 @@ impl Pool {
         cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let (mut confirmed, mut reclaimed) = (Vec::new(), 0u64);
         for (_, name, est) in cands {
-            if !self.release_constructions(pid, std::slice::from_ref(&name)) {
+            if !self.release_constructions(pid, std::slice::from_ref(&name), "its GPU memory is needed") {
                 tracing::warn!(gpu = %gpu, ordinal, pid, construction = %name, "idle permanent construction release unconfirmed; keeping accounting charged");
                 continue;
             }
@@ -2913,7 +2913,7 @@ impl Pool {
         self.end_idle_executors(|worker| {
             !worker.loaded.keys().any(|construction| members.contains(construction))
         });
-        let _ = self.scheduler.evict_idle_workers();
+        let _ = self.scheduler.evict_idle_workers_confirmed("the machine exits idle");
     }
     /// A warm set keeps something in memory here (a member at `imported` or above that binds a
     /// model), so this computer's machine stays up for it instead of exiting idle.
@@ -3045,11 +3045,11 @@ impl Pool {
     /// Tells executor `pid` its idle constructions `which` go, their models' holds with them (`tfs-303`).
     /// Returns `true` ONLY when release was confirmed (managed permanent workers must acknowledge
     /// via FIFO `Hello` barrier; unconfirmed/failed releases keep accounting & bytes charged).
-    pub(crate) fn release_constructions(&self, pid: u32, which: &[String]) -> bool {
+    pub(crate) fn release_constructions(&self, pid: u32, which: &[String], why: &'static str) -> bool {
         if self.models.lock().unwrap().get(&pid).is_some_and(|e| which.iter().any(|c| e.live.contains_key(c))) {
             return false;
         }
-        let standalone = match self.scheduler.release_constructions_outcome(pid, which) {
+        let standalone = match self.scheduler.release_constructions_outcome(pid, which, why) {
             SchedulerReleaseOutcome::Confirmed => false,
             SchedulerReleaseOutcome::Unconfirmed => return false,
             SchedulerReleaseOutcome::NotManaged => true,
@@ -6775,7 +6775,7 @@ impl Pool {
     /// terminates idle deviceless workers without disturbing active foreground runs.
     pub(crate) fn evict_idle(&self) -> io::Result<api::machine::Evicted> {
         self.halt_all_ahead();
-        let confirmed_gpus = self.scheduler.evict_idle_workers_confirmed();
+        let confirmed_gpus = self.scheduler.evict_idle_workers_confirmed("asked to evict what is idle");
         let mut evicted_executors = confirmed_gpus.len() as u32;
         for o in self.scheduler.gpu_occupancy().into_iter().filter(|o| !o.out_of_service) {
             let Some(released) = confirmed_gpus.get(&o.gpu) else {
@@ -9690,7 +9690,7 @@ mod option_b_pool_tests {
         use crate::scheduler::shell::{SpawnedWorker, WorkerSpawner};
         use std::sync::atomic::AtomicU64;
 
-        struct EvictTestSpawner { inc: AtomicU64, fail_load: Arc<Mutex<BTreeSet<String>>>, released: Arc<Mutex<Vec<Vec<String>>>>, root: PathBuf }
+        struct EvictTestSpawner { inc: AtomicU64, fail_load: Arc<Mutex<BTreeSet<String>>>, released: Arc<Mutex<Vec<Vec<String>>>>, host_ram_asked: Arc<Mutex<Vec<u64>>>, root: PathBuf }
         impl WorkerSpawner for EvictTestSpawner {
             fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
             fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
@@ -9698,7 +9698,7 @@ mod option_b_pool_tests {
                 let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
                 let worker_root = self.root.join(format!("w-{inc}"));
                 fs::create_dir_all(&worker_root)?;
-                let (fail_set, released, gpu_str) = (Arc::clone(&self.fail_load), Arc::clone(&self.released), gpu.0.clone());
+                let (fail_set, released, host_ram_asked, gpu_str) = (Arc::clone(&self.fail_load), Arc::clone(&self.released), Arc::clone(&self.host_ram_asked), gpu.0.clone());
                 std::thread::spawn(move || {
                     let (mut reader, mut active_leases) = (crate::seam::FrameReader::default(), BTreeMap::<String, Vec<String>>::new());
                     let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
@@ -9717,6 +9717,7 @@ mod option_b_pool_tests {
                                 for c in &rel.constructions { active_leases.remove(c); }
                                 released.lock().unwrap().push(rel.constructions);
                             }
+                            executor_api::Command::ReclaimHostRam(asked) => host_ram_asked.lock().unwrap().push(asked.bytes),
                             executor_api::Command::Hello => {
                                 let leases: Vec<String> = active_leases.values().flatten().cloned().collect();
                                 let _ = send(&executor_api::Frame {
@@ -9759,7 +9760,8 @@ mod option_b_pool_tests {
             driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
         }];
         let released = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-        let spawner = Arc::new(EvictTestSpawner { inc: AtomicU64::new(0), fail_load: Arc::new(Mutex::new(BTreeSet::from(["c-prewarm-fail".to_owned()]))), released: Arc::clone(&released), root: dir.path().join("workers") });
+        let host_ram_asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let spawner = Arc::new(EvictTestSpawner { inc: AtomicU64::new(0), fail_load: Arc::new(Mutex::new(BTreeSet::from(["c-prewarm-fail".to_owned()]))), released: Arc::clone(&released), host_ram_asked: Arc::clone(&host_ram_asked), root: dir.path().join("workers") });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner)).expect("pool");
         pool.set_store_writer(Arc::clone(&writer));
         let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
@@ -9824,7 +9826,9 @@ mod option_b_pool_tests {
 
         // cr-514: the host is short of RAM between two runs. The model on the idle GPU holds none, so it stays.
         released.lock().unwrap().clear();
-        pool.host_short();
+        let look = memory::Look { available: 20 << 30, need: 0, outside: 3 << 30, reserve: 4 << 30 };
+        pool.host_short(look);
+        wait_pred(Box::new(|| host_ram_asked.lock().unwrap().as_slice() == [1 << 30]));
         assert_eq!((released.lock().unwrap().clone(), lease_counts(&writer)), (vec![], (1, 4096)), "a host shortage took a loaded model off the GPU");
         pool.evict_idle().expect("evict_idle");
         assert_eq!(lease_counts(&writer), (0, 0));

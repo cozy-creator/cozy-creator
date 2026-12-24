@@ -124,11 +124,11 @@ fn parse_cgroup_number(text: &str) -> Option<u64> {
     text.parse::<u64>().ok().filter(|&n| n < (1 << 60))
 }
 
-/// (reclaimable, active, `shmem`) from a cgroup's `memory.stat`: the page cache the kernel gives
+/// (reclaimable, active, `shmem`, mapped file pages) from a cgroup's `memory.stat`: the page cache the kernel gives
 /// back before it OOM-kills is its inactive file pages less those still dirty or under writeback
 /// (active ones may not go in time, dirty ones wait on the disk); active is the clean active file
 /// pages beside it; v1 states its subtree's under `total_`.
-fn stat(cgroup: &Path) -> Option<(u64, u64, u64)> {
+fn stat(cgroup: &Path) -> Option<(u64, u64, u64, u64)> {
     let text = fs::read_to_string(cgroup.join("memory.stat")).ok()?;
     let row = |names: &[&str]| -> u64 {
         let find = |key: &str| {
@@ -143,7 +143,7 @@ fn stat(cgroup: &Path) -> Option<(u64, u64, u64)> {
     let unwritten = row(&["file_dirty", "dirty"]) + row(&["file_writeback", "writeback"]);
     let inactive = row(&["inactive_file"]);
     let active = row(&["active_file"]).saturating_sub(unwritten.saturating_sub(inactive));
-    Some((inactive.saturating_sub(unwritten), active, row(&["shmem"])))
+    Some((inactive.saturating_sub(unwritten), active, row(&["shmem"]), row(&["file_mapped", "mapped_file"])))
 }
 
 /// A process's memory cgroup and every parent up to the controller root, innermost first, with
@@ -234,6 +234,7 @@ pub(super) fn read() -> HostMemory {
         mem_available,
         bound: info.mem_total,
         active: 0,
+        mapped: 0,
         charged,
     };
     let Some((path, limits, usage)) = cgroups() else {
@@ -244,7 +245,7 @@ pub(super) fn read() -> HostMemory {
             continue;
         };
         let used = number(&cgroup.join(usage)).unwrap_or(0);
-        let (cache, active, shmem) = stat(&cgroup).unwrap_or((0, 0, 0));
+        let (cache, active, shmem, mapped) = stat(&cgroup).unwrap_or((0, 0, 0, 0));
         let room = bound.saturating_sub(used.saturating_sub(cache)) as i64;
         if best.available < 0 || room < best.available {
             best = HostMemory {
@@ -253,6 +254,7 @@ pub(super) fn read() -> HostMemory {
                 mem_available,
                 bound: bound as i64,
                 active: active as i64,
+                mapped: mapped as i64,
                 charged: used as i64,
             };
         }
@@ -296,11 +298,12 @@ pub(crate) fn available_outside() -> i64 {
     available
 }
 
-/// What `cgroup` may still take before its limit; None without one.
+/// [`HostMemory::room`] of `cgroup`'s own limit; None without one.
 fn room(cgroup: &Path, limits: &[&str], usage: &str) -> Option<i64> {
     let bound = limits.iter().filter_map(|name| number(&cgroup.join(name))).min()?;
     let used = number(&cgroup.join(usage)).unwrap_or(0);
-    let (cache, _, _) = stat(cgroup).unwrap_or((0, 0, 0));
+    let (inactive, active, _, mapped) = stat(cgroup).unwrap_or((0, 0, 0, 0));
+    let cache = inactive.saturating_add(active.saturating_sub(mapped));
     Some(bound.saturating_sub(used.saturating_sub(cache)) as i64)
 }
 

@@ -250,6 +250,9 @@ pub enum Command {
     /// Constructions no call of its needs go (tfs-303); consumed out of band, without a reply. Sent
     /// only to an executor whose hello says `releases`.
     Release(Release),
+    /// The host is short of RAM (cr-514): an idle executor gives back what it keeps there for later runs. What is
+    /// on a GPU stays. Consumed out of band, without a reply; a residency report follows once anything went.
+    ReclaimHostRam(ReclaimHostRam),
     /// Out-of-band background pre-pack & optional secondary-stream H2D pre-upload hint for the
     /// next queued construction while the active GPU model is denoising (#4301); consumed out of
     /// band, without a reply. Sent only to an executor whose hello says `prewarms`. An empty
@@ -277,7 +280,7 @@ pub enum Command {
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 18] = [
         "hello",
         "start",
         "load",
@@ -288,6 +291,7 @@ impl Command {
         "map",
         "preview",
         "release",
+        "reclaim_host_ram",
         "prewarm",
         "forget_project",
         "mint_nccl_unique_id",
@@ -316,6 +320,7 @@ impl Command {
             "map" => Command::Map(one(fields)?),
             "preview" => Command::Preview(one(fields)?),
             "release" => Command::Release(one(fields)?),
+            "reclaim_host_ram" => Command::ReclaimHostRam(one(fields)?),
             "prewarm" => Command::Prewarm(Box::new(one(fields)?)),
             "forget_project" => Command::ForgetProject(one(fields)?),
             "mint_nccl_unique_id" => Command::MintNcclUniqueId(one(fields)?),
@@ -340,6 +345,7 @@ impl Command {
             Self::Map(_) => "map",
             Self::Preview(_) => "preview",
             Self::Release(_) => "release",
+            Self::ReclaimHostRam(_) => "reclaim_host_ram",
             Self::Prewarm(_) => "prewarm",
             Self::ForgetProject(_) => "forget_project",
             Self::MintNcclUniqueId(_) => "mint_nccl_unique_id",
@@ -492,6 +498,13 @@ pub struct Preview {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Release {
     pub constructions: Vec<String>,
+}
+
+/// How much host RAM the computer is short of (cr-514).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReclaimHostRam {
+    pub bytes: u64,
 }
 
 /// Out-of-band background pre-pack & optional secondary-stream H2D pre-upload hint for the next

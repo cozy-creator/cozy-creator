@@ -460,6 +460,7 @@ Any non-canonical wire encoding (such as ComfyUI `high_first` / `cublas_128x4` N
 - **Single-Writer Store (`StoreWriter` in `writer_daemon.rs`):** Only the node daemon (`Engine` / `Calcifer`) creates, downloads, converts, or garbage-collects files in the local TensorFS store. Every GPU worker opens checkpoints strictly read-only.
 - **Durable Read-Only Worker Leases:** Before mapping a checkpoint, a worker obtains a `WorkerLeaseRecord` persisted durably to disk (`persist_lease`). Across daemon restarts, `StoreWriter` loads `prior_leases` via `load_durable_leases` and reconciles live worker heartbeats (`reconcile_lease`), guaranteeing background disk reclamation can never unlink or overwrite files still mapped by a running worker.
 - **Single Machine `HostMemoryBudget` (`cozytensors/src/host_budget.rs`):** Coordinates pinned CUDA host staging slabs, CPU weight caches, and concurrent download/decompression buffers across Engine and all worker processes under one node-wide host-RAM budget.
+- **A host short of RAM (`cr-514`):** Clean page cache is room, never a shortage, inside a container as outside one. A real shortage ends an idle worker without a GPU first, then asks the GPU workers idle the longest for the host copies they keep (staged weights, pinned slabs, models parked in RAM). A model on a GPU holds 128 MiB of staging buffers in RAM, so it is never dropped for it.
 
 ```text
   StoreWriter (Engine / Calcifer — SOLE Writer)           Permanent GPU Workers (Read-Only)

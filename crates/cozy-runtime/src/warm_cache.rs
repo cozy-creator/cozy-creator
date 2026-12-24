@@ -638,6 +638,9 @@ impl<T> WarmRunnerCache<T> {
             }
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
+        if let Some(entry) = &stale {
+            tracing::info!(held = ?entry.key, wanted = ?key, "a loaded model leaves the GPU: another is wanted in its place");
+        }
         drop(stale);
         if let Some(ref runner) = matched {
             runner.on_checkout();
@@ -692,6 +695,9 @@ impl<T> WarmRunnerCache<T> {
             }
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
+        if let Some(entry) = &stale {
+            tracing::info!(held = ?entry.key, wanted = ?key, "a loaded model leaves the GPU: another is wanted in its place");
+        }
         drop(stale);
         if let Some(ref lease) = matched
             && let Some(ref runner) = lease.value
@@ -984,6 +990,7 @@ impl<T: WarmCacheValue> Drop for WarmLease<'_, T> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else {
@@ -1051,6 +1058,7 @@ impl<T: WarmCacheValue, U> Drop for TypedWarmLease<'_, T, U> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else if let Some(u) = val {

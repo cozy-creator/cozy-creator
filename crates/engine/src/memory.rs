@@ -386,16 +386,41 @@ impl Drop for Reacting {
     }
 }
 
+/// What a look at the host found, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub(crate) struct Look {
+    /// Before the tightest limit on this machine, page cache counted in; -1 when unreadable.
+    pub available: i64,
+    /// What the running calls must keep free.
+    pub need: i64,
+    /// Outside this machine, on a shared computer, and what its other programs keep of it; -1 where neither counts.
+    pub outside: i64,
+    pub reserve: i64,
+}
+
+impl Look {
+    /// What is left past both. Negative: the host is short of that much.
+    pub(crate) fn room(&self) -> i64 {
+        let room = if self.available < 0 { i64::MAX } else { self.available.saturating_sub(self.need) };
+        // A person's computer keeps its reserve for its own programs with no call running too: an idle executor's
+        // pinned pages are what gives it back.
+        if self.outside < 0 { room } else { room.min(self.outside - self.reserve) }
+    }
+}
+
 /// The host rule (#1851) on the platform's watcher: each pressure event, or a nudge (Engine's
 /// own events, where the kernel gives none), is a look. What the calls running on these GPUs
 /// must keep free, each process's measured anonymous peak less its anonymous bytes now plus
 /// the growth seen past it ([`Growth`]), against the live budget, page cache counted as room.
-/// Short, the events thread hears it ([`Woke::HostShort`]): the pool ends one idle process, and
+/// Short, the events thread hears it ([`Woke::HostShort`]): the pool ends one idle process without a
+/// GPU, or has those with one give back the host RAM they keep (never what is on the GPU), and
 /// the next event looks again. Another is ended only once the last end measurably raised the
 /// budget: when ending cannot help (a growing call alone exceeds the host), the call meets its
 /// own limit and the idle processes stay. A look that is not short starts over. No timer.
 pub(crate) struct Host {
     short: Arc<Signal>,
+    /// The look that signalled short last.
+    found: Arc<Mutex<Look>>,
     nudge: Nudge,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -412,7 +437,8 @@ impl Host {
         let nudge = pressure.nudge();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let (signal, notes) = (short.clone(), log.clone());
+        let found = Arc::new(Mutex::new(Look::default()));
+        let (signal, seen, notes) = (short.clone(), found.clone(), log.clone());
         let watching = std::thread::Builder::new().name("host-pressure".into()).spawn(move || {
             let mut keep = Keep::default();
             // The room when short was last signalled: the next signal needs more than it.
@@ -446,17 +472,17 @@ impl Host {
                     noted = named;
                 }
                 let need = i64::try_from(keep.look(calls)).unwrap_or(i64::MAX);
-                let available = host_memory::read().available;
-                let mut room = if available < 0 { i64::MAX } else { available.saturating_sub(need) };
-                // A person's computer keeps its reserve for its own programs with no call running
-                // too: an idle executor's pinned pages are what gives it back.
-                let outside = host_memory::available_outside();
-                if mode == HostMode::Shared && outside >= 0 {
-                    room = room.min(outside - i64::try_from(reserve).unwrap_or(i64::MAX));
-                }
+                let look = Look {
+                    available: host_memory::read().room(),
+                    need,
+                    outside: if mode == HostMode::Shared { host_memory::available_outside() } else { -1 },
+                    reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
+                };
+                let room = look.room();
                 if room >= 0 {
                     signalled = None;
                 } else if signalled.is_none_or(|was| room > was) {
+                    *seen.lock().unwrap_or_else(PoisonError::into_inner) = look;
                     signal.set();
                     signalled = Some(room);
                 }
@@ -469,7 +495,7 @@ impl Host {
                 return None;
             }
         };
-        Some(Arc::new(Host { short, nudge, stop, thread: Mutex::new(Some(thread)) }))
+        Some(Arc::new(Host { short, found, nudge, stop, thread: Mutex::new(Some(thread)) }))
     }
 
     /// Signals the `host-pressure` watcher thread to exit and joins it.
@@ -491,6 +517,11 @@ impl Host {
     /// Whether a look found the host short since this was last asked (the events thread asks).
     pub(crate) fn short(&self) -> bool {
         self.short.clear()
+    }
+
+    /// The look that signalled short last.
+    pub(crate) fn found(&self) -> Look {
+        *self.found.lock().unwrap_or_else(PoisonError::into_inner)
     }
     #[cfg(test)]
     pub(crate) fn is_joined(&self) -> bool {

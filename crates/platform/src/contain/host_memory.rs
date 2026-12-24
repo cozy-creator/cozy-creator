@@ -29,8 +29,22 @@ pub struct HostMemory {
     /// Clean active page cache charged where that limit is, left out of `available`: the kernel
     /// takes it back under pressure once it has aged it. 0 where `available` is the host's own.
     pub active: i64,
+    /// File pages processes map where that limit is: in use, whatever list they are on. 0 as for `active`.
+    pub mapped: i64,
     /// All that limit charges, page cache included (the host's: `MemTotal − MemFree`).
     pub charged: i64,
+}
+
+impl HostMemory {
+    /// `available`, with the clean cache no process maps counted in, active or not, as `MemAvailable` counts the
+    /// host's: a checkpoint read twice fills a container with active pages, and nothing is short (cr-514).
+    pub fn room(&self) -> i64 {
+        if self.available < 0 {
+            return -1;
+        }
+        let room = self.available + (self.active - self.mapped).max(0);
+        if self.mem_available < 0 { room } else { room.min(self.mem_available) }
+    }
 }
 
 /// Physical memory; -1 when unreadable.
