@@ -288,7 +288,6 @@ mod tests {
 
     #[cfg(unix)]
     fn write_describe_script(path: &Path, counter_path: &Path, expect_multi_call: bool, payload: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let check = if expect_multi_call {
             format!(
                 "[ \"$1\" = \"{RUNTIME_SUBCOMMAND}\" ] && [ \"$2\" = \"--describe\" ]"
@@ -307,8 +306,7 @@ mod tests {
             counter_path.display(),
             payload.replace('\'', "'\\''"),
         );
-        fs::write(path, script).expect("write mock describe binary");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        crate::program(path, &script);
     }
 
     #[cfg(unix)]

@@ -634,9 +634,15 @@ mod pin_regression_tests {
         }
 
         engine.reroot_objects(&[]).unwrap();
-        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
-        for (obj, manifest, _) in &retained {
-            assert!(!store.holds(obj) && !store.holds(manifest));
+        // What a read had open just now is left to the next collection: a process another test is starting holds a copy of its lock.
+        let held = || retained.iter().any(|(obj, manifest, _)| store.holds(obj) || store.holds(manifest));
+        for _ in 0..200 {
+            let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+            if !held() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(!held());
     }
 }

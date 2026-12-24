@@ -564,7 +564,7 @@ impl UnlockedScope {
             let data = state.journal.serialize_db()?;
             (Zeroizing::new(data.to_vec()), state.flush_gen)
         };
-        self.write_serialized_journal(serialized)?;
+        self.write_serialized_journal(serialized).map_err(|error| crate::journal::not_written(&error))?;
         let mut state = self.journal.lock().unwrap();
         if snapshot_gen > state.flushed_gen {
             state.flushed_gen = snapshot_gen;
@@ -586,7 +586,7 @@ impl UnlockedScope {
             let data = state.journal.serialize_db()?;
             (Zeroizing::new(data.to_vec()), state.flush_gen)
         };
-        self.write_serialized_journal(serialized)?;
+        self.write_serialized_journal(serialized).map_err(|error| crate::journal::not_written(&error))?;
         let mut state = self.journal.lock().unwrap();
         if snapshot_gen > state.flushed_gen {
             state.flushed_gen = snapshot_gen;
