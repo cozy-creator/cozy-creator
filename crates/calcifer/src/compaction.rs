@@ -367,3 +367,96 @@ pub(crate) async fn compact<'a>(mut talk: Talk<'a>, run: &'a (dyn Fn(Map<String,
     }
     done.map(Some).ok_or_else(|| failed("its older messages are too long to be summed up"))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use futures_util::FutureExt as _;
+
+    use super::*;
+
+    /// Tokens, about four bytes each.
+    fn tokens(said: &Value) -> u64 {
+        weight(said) / 4
+    }
+
+    fn all(messages: &[Value]) -> u64 {
+        messages.iter().map(tokens).sum()
+    }
+
+    /// A model that reads `limit` tokens and writes as much as it may, and what each of its runs was asked.
+    struct Model {
+        limit: u64,
+        asked: Mutex<Vec<Map<String, Value>>>,
+    }
+
+    impl Model {
+        fn answers(&self, input: Map<String, Value>) -> Result<Value, Error> {
+            let read = all(input["messages"].as_array().unwrap()) + tokens(&json!({"text": input["prompt"]}));
+            let most = input["max_tokens"].as_u64().unwrap();
+            self.asked.lock().unwrap().push(input);
+            if read + most > self.limit {
+                return Err(Error::new(Kind::Unavailable, TOO_LONG, format!("the conversation is {read} tokens and this model reads at most {}.", self.limit)));
+            }
+            let text = format!("[file 1] shows the boat. {}", "word ".repeat(most as usize / 3));
+            Ok(json!({"text": text, "finish_reason": "stop"}))
+        }
+    }
+
+    /// At any limit, what's kept, the summary, the next question and its answer have room. A call is never parted from what it returned, what
+    /// the last ones returned stays, and no function can be called instead of writing.
+    #[tokio::test]
+    async fn a_conversation_fits_again_at_any_limit() {
+        for limit in [4_096, 8_192, 40_960, 262_144, 1_048_576] {
+            // A turn that calls two functions, and one that asks and answers, `size` tokens or so together.
+            let size = (limit / 24).min(8_192);
+            let words = |tokens: u64| "word ".repeat(tokens as usize * 4 / 5);
+            let turn = |n: u64| {
+                let call = |i: u64| json!({"id": format!("call_{n}_{i}"), "name": "look_at", "arguments": "{}"});
+                let mut asked = json!({"role": "user", "text": {"text": format!("Question {n} {}", words(size / 4)), "references": []}});
+                if n == 0 {
+                    asked["text"] = json!({"text": format!("My boat, <boat>. {}", words(size / 4)), "references": [{"key": "boat", "type": "image", "file": "sha256:b0a7"}]});
+                }
+                [
+                    asked,
+                    json!({"role": "assistant", "text": "", "calls": [call(0), call(1)], "thinking": "Hm."}),
+                    json!({"role": "tool", "call": format!("call_{n}_0"), "text": words(size / 4)}),
+                    json!({"role": "tool", "call": format!("call_{n}_1"), "text": words(size / 4)}),
+                    json!({"role": "assistant", "text": words(size / 4)}),
+                ]
+            };
+            let mut messages: Vec<Value> = vec![];
+            for n in 0.. {
+                messages.extend(turn(n));
+                if (Room { tokens: all(&messages), limit }).tight() {
+                    break;
+                }
+            }
+            // Its last answer is still to come.
+            messages.pop();
+            let room = Room { tokens: all(&messages), limit };
+            let model = Model { limit, asked: Mutex::default() };
+            let run = |input| std::future::ready(model.answers(input)).boxed();
+            let input = json!({"system": "", "prompt": {"text": "Half a thought", "references": []}, "tools": {"functions": [], "choice": "auto"}, "schema": {}, "seed": 4});
+            let input = input.as_object().unwrap();
+            let talk = Talk { input, prompt: Some("prompt"), max_tokens: true, messages: messages.clone(), asked: "Question".into(), room, next: None, reads: limit };
+            let Compacted { summary, from } = compact(talk, &run).await.unwrap().unwrap();
+
+            let kept: Vec<Value> = std::iter::once(summary.opening("")).chain(messages[from..].iter().cloned()).collect();
+            let now = Room { tokens: all(&kept), limit };
+            assert!(!now.tight(), "{limit}: {now:?} of {room:?}, from {from} of {}", messages.len());
+            assert!(all(&messages[from..]) <= limit / 4 && all(&messages[from..]) <= KEPT.1 + size, "{limit}");
+            assert!(begins(&messages[from]) && messages[from]["role"] != "tool");
+            assert!(messages[from..].iter().any(|message| !calls(message).is_empty()) && messages.last().unwrap()["role"] == "tool");
+            assert_eq!(files(&kept[0]).map(|(_, kind, sha256)| (kind, sha256)).collect::<Vec<_>>(), [("image", "sha256:b0a7")]);
+            assert!(opens(self::words(&kept[0])) && self::words(&kept[0]).contains("[file 1] <file_1>"));
+
+            let asked = model.asked.into_inner().unwrap();
+            assert_eq!(asked[0]["messages"].as_array().unwrap()[..], messages[..]);
+            for asked in &asked {
+                assert_eq!((&asked["tools"]["choice"], asked.get("schema"), asked.get("seed")), (&json!("closed"), None, None));
+            }
+        }
+    }
+}
