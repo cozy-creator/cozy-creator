@@ -23,7 +23,7 @@
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
     "react-qr-code": "2.2.0",
-    "react-router-dom": "7.18.2"
+    "react-router-dom": "7.18.8"
   },
   "devDependencies": {
     "@types/node": "^24",
@@ -31,6 +31,6 @@
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^6",
     "typescript": "~6",
-    "vite": "^8"
+    "vite": "^8.3.7"
   }
 }
