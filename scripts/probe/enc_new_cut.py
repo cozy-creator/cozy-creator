@@ -173,7 +173,7 @@ AGES = {}; OLD = {"old0", "old1", "old2"}; KINDS = ("a new project", "an existin
 def ready(side, name, kind):
     """What the change starts from, on the disk whole: nothing, a plain project, or an encrypted one."""
     if kind == KINDS[0]: return None
-    p = Project(HOMES[side], name, kind == KINDS[1]); [note(p, f"old{n}", 3000) for n in range(3)]
+    p = Project(HOMES[side], name, kind == KINDS[1]); made = [note(p, f"old{n}", 3000) for n in range(3)]; check(f"{name}: it has its boxes", not any(c for c, _ in made), made) if any(c for c, _ in made) else None
     (p.dir if kind == KINDS[1] else p.view()).joinpath("footage.bin").write_bytes(os.urandom(24 << 20)); return p
 def change(side, name, kind, p):
     """The change itself, and whether it said it was done."""
@@ -184,7 +184,7 @@ def change(side, name, kind, p):
         return p, o.code == 0
     except Exception as e: say(f"  {name}: {kind}: {e!r}"[:300]); return p, False
 for side in os.environ.get("SIDES", "rc mine").split():
-    h = HOMES[side]
+    h = HOMES[side]; h.start(); installed(h, Project(h, f"plain-{side}", True))
     for i in range(int(os.environ.get("REPEATS", 6))):
         h.start(); todo = [(kind, f"{side}-{i}-{n}-{k}") for n in range(3) for k, kind in enumerate(KINDS)]; first = {name: ready(side, name, kind) for kind, name in todo}; subprocess.run(["sync"]); ends = {}
         def do(kind, name): began = time.time(); r = change(side, name, kind, first[name]); ends[name] = (began, time.time(), *r)
