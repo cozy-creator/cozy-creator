@@ -3124,10 +3124,13 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         unanswered = settle_unanswered(api, root, None)?;
         // Give cancelled runs a bounded window to settle cleanly before draining saves and closing,
         // so locking a project with in-process runs normally completes in `"locked"`.
+        let until = Instant::now() + LOCK_DRAIN;
         if !ended.is_empty() && !unanswered {
             progress.phase("ending its runs");
-            stirred_until(Instant::now() + LOCK_DRAIN, || runs_settled(api, root));
+            stirred_until(until, || runs_settled(api, root));
         }
+        // A run that settled just before isn't among those it ended, and its driver may still be handing on: `close` refuses until then.
+        if let Some(id) = project_id(root) { stirred_until(until, || api.calcifer.settling_into(&id).is_none()); }
         // Stop active exporters cleanly without dropping partials or failing runs (`cl-1374` §6);
         // any write batch in flight finishes when `transition` takes the exclusive project gate.
         (cut, deferred) = stop_saves(api, root)?;
