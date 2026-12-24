@@ -80,7 +80,7 @@ class Project:
         s.h = home; s.dir = T / "projects" / name; s.dir.parent.mkdir(exist_ok=True)
         s.passfile = T / f"{name}.pass"; s.passfile.write_text(f"probe-{os.urandom(8).hex()}")
         s.recovery = T / f"{name}.recovery"
-        o = home.cozy("new", s.dir, "--plain", "--no-open", "--json") if plain else home.cozy("new", s.dir, "--passphrase-file", s.passfile, "--recovery-out", s.recovery, "--no-open", "--json")
+        o = home.cozy("new", s.dir, "--unencrypted", "--no-open", "--json") if plain else home.cozy("new", s.dir, "--passphrase-file", s.passfile, "--recovery-out", s.recovery, "--no-open", "--json")
         s.new = o; s.info = o.json()
         if o.code != 0: check(f"{name}: created", False, o)
     def cozy(s, *a, **k): return s.h.cozy(*a, cwd=s.dir, **k)
