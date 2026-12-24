@@ -156,6 +156,8 @@ pub fn is_scratch_in_ptr_consumer(op: &OpKind) -> bool {
             | OpKind::Expand { .. }
             | OpKind::Permute { .. }
             | OpKind::GdnDecayGate { .. }
+            | OpKind::GatedStreamSum { .. }
+            | OpKind::GatedStreamAdd { .. }
             | OpKind::RopePos { .. }
             | OpKind::KvAttention { .. }
             | OpKind::Argmax

@@ -5200,6 +5200,93 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
+    /// Sum `S` parallel streams under a gate per element, `scale * sum_s(x[t, s] * sigmoid(gate[t, s]))`:
+    /// `x` and `gate` are `[T, S, D]`, the result `[T, D]`.
+    pub fn gated_stream_sum(
+        &self,
+        x: Value<'p>,
+        gate: Value<'p>,
+        scale: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let (xd, gd) = (self.desc(x)?, self.desc(gate)?);
+        let op = self.anon_op_name("gated_stream_sum");
+        let [t, _, d] = stream_shape(&op, &xd)?;
+        if gd.shape != xd.shape || gd.dtype != xd.dtype {
+            return Err(AuthorError::InvalidShape {
+                op,
+                detail: format!(
+                    "gate {:?} {} must match x {:?} {}",
+                    gd.shape, gd.dtype, xd.shape, xd.dtype
+                ),
+            });
+        }
+        let scale = CanonicalF32::new(scale);
+        self.push_stream_op(
+            op,
+            OpKind::GatedStreamSum { scale },
+            &[x, gate],
+            vec![t, d],
+            xd.dtype,
+        )
+    }
+
+    /// Add `y: [T, D]` to each of the `S` streams of `x: [T, S, D]` under one gate per stream,
+    /// `x[t, s] + scale * sigmoid(gate[t, s]) * y[t]`, with `gate: [T, S]`.
+    pub fn gated_stream_add(
+        &self,
+        x: Value<'p>,
+        y: Value<'p>,
+        gate: Value<'p>,
+        scale: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let (xd, yd, gd) = (self.desc(x)?, self.desc(y)?, self.desc(gate)?);
+        let op = self.anon_op_name("gated_stream_add");
+        let [t, s, d] = stream_shape(&op, &xd)?;
+        if yd.shape != [t, d] || gd.shape != [t, s] || yd.dtype != xd.dtype || gd.dtype != xd.dtype
+        {
+            return Err(AuthorError::InvalidShape {
+                op,
+                detail: format!(
+                    "x {:?} {} takes y [{t}, {d}] and gate [{t}, {s}] of its dtype, got {:?} {} and {:?} {}",
+                    xd.shape, xd.dtype, yd.shape, yd.dtype, gd.shape, gd.dtype
+                ),
+            });
+        }
+        let scale = CanonicalF32::new(scale);
+        self.push_stream_op(
+            op,
+            OpKind::GatedStreamAdd { scale },
+            &[x, y, gate],
+            xd.shape,
+            xd.dtype,
+        )
+    }
+
+    /// The kernels read BF16 and F32, so FP16 operands are worked out in F32.
+    fn push_stream_op(
+        &self,
+        op_name: String,
+        op: OpKind,
+        inputs: &[Value<'p>],
+        out_shape: Vec<usize>,
+        dtype: DType,
+    ) -> AuthorResult<Value<'p>> {
+        let half = dtype == DType::Fp16;
+        let work = if half { DType::F32 } else { dtype };
+        let mut ids = Vec::with_capacity(inputs.len());
+        for &v in inputs {
+            ids.push(if half { self.cast(v, work)? } else { v }.id);
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let out = vec![(
+            format!("{op_name}.out"),
+            TensorDesc::contiguous(out_shape, work),
+        )];
+        let outs = self.sink.push_op(op_name, op, ids, out, prec, &[], &[]);
+        let out = self.wrap_val(outs[0]);
+        if half { self.cast(out, dtype) } else { Ok(out) }
+    }
+
     /// Qwen4Exp QSA sparse lightning-indexer cache update + top-k additive mask builder.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qsa_index_mask(
@@ -5780,6 +5867,19 @@ fn validate_mod_shape_and_dtype(
         }
     }
     Ok(())
+}
+
+fn stream_shape(op: &str, x: &TensorDesc) -> AuthorResult<[usize; 3]> {
+    match x.shape[..] {
+        [t, s, d] if t > 0 && s > 0 && d > 0 => Ok([t, s, d]),
+        _ => Err(AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!(
+                "streams are [T, S, D] with no empty axis, got {:?}",
+                x.shape
+            ),
+        }),
+    }
 }
 
 fn validate_gate_shape_and_dtype(

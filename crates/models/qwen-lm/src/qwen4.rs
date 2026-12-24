@@ -620,9 +620,8 @@ fn hc_mix_core<'g>(
     };
     let gate_2d = o.linear(&format!("{prefix}_up"), o.silu(lo)?, hc_dim)?;
     let gate = o.reshape(gate_2d, [seq_len, hc, d])?;
-    let weighted = o.mul(xn, o.sigmoid(gate)?)?;
-    let mixed = hc_stream_mean(o, weighted, seq_len, hc, d)?;
-    Ok((mixed, raw_inject))
+    let mixed = o.gated_stream_sum(xn, gate, inv_hc)?;
+    Ok((o.reshape(mixed, [1, seq_len, d])?, raw_inject))
 }
 
 /// Low-rank gated Hyper-Connection pre-block mixer returning `(mixed: [1, T, d], raw_inject: [T, hc])`.
@@ -646,13 +645,10 @@ fn hc_combine<'g>(
     block_out_1td: Value<'g>,
     raw_inject: Value<'g>,
     seq_len: usize,
-    hc: usize,
     d: usize,
 ) -> AuthorResult<Value<'g>> {
-    let gate = o.scale(o.sigmoid(raw_inject)?, 2.0_f32)?;
-    let gate_exp = o.expand(o.reshape(gate, [seq_len, hc, 1])?, &[seq_len, hc, d])?;
-    let blk_exp = o.expand(o.reshape(block_out_1td, [seq_len, 1, d])?, &[seq_len, hc, d])?;
-    o.add(res_hc, o.mul(blk_exp, gate_exp)?)
+    let block_out = o.reshape(block_out_1td, [seq_len, d])?;
+    o.gated_stream_add(res_hc, block_out, raw_inject, 2.0_f32)
 }
 
 /// Final Hyper-Connection head mixer (`output_hc_{norm,down,up}`, no `inject`).
@@ -954,11 +950,11 @@ pub fn forward<'g>(
                 } else {
                     qsa_attn(b, i, attn_in, p, kv, &c, &attn_cfg)?
                 };
-                cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, hc, d)?;
+                cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
                 let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
                 let ffn_out = moe_ffn(b, ffn_in, &c)?;
-                hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)
+                hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)
             })?;
 
             if !p.needs_logits() {
@@ -1053,11 +1049,11 @@ pub fn draft_forward<'g>(
 
         let (attn_in, attn_inj) = hc_mix(b, "hc_attn", cur, seq_len, hc, &c)?;
         let attn_out = qsa_attn(b, 0, attn_in, p, kv, &c, &attn_cfg)?;
-        cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, hc, d)?;
+        cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
         let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
         let ffn_out = moe_ffn(b, ffn_in, &c)?;
-        hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)
+        hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)
     })?;
 
     let head_prefix = if o.has_weight("nextn.hc_head_norm.weight") {
