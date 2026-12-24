@@ -36,7 +36,7 @@ enum Commands {
     /// Compare a baseline and candidate `scores.json` report for regressions & CI release gates.
     Compare(cmd::compare::CompareArgs),
     /// 3-Arm Prompt-Expander Benchmark (#4457, #4543): compare Arm 1 (Raw draft) vs Arm 2 (Official PE)
-    /// vs Arm 3 (4-bit Qwen4-35B + `rewrite.rs` profiles) across Track 1 (T2I), Track 2 (Image-Edit),
+    /// vs Arm 3 (Calcifer's universal Qwen-4) across Track 1 (T2I), Track 2 (Image-Edit),
     /// and Track 3 (Image-Reference), emitting JSON + side-by-side HTML + Markdown reports with
     /// GenEval, DPG-Bench (presence + absence), OCR, GEdit-Bench, DINOv2-I, and
     /// position-swap de-biased Bradley-Terry Elo (95% bootstrap CIs).
