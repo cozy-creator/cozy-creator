@@ -363,7 +363,17 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
         return Ok(ExitCode::SUCCESS);
     };
     if node::KINDS.contains(&asked) {
-        let matching: Vec<Tool> = tools.into_iter().filter(|tool| node::kind_of(&tool.makes, Some(&tool.id)) == asked).collect();
+        let matching: Vec<Tool> = tools
+            .into_iter()
+            .filter_map(|mut tool| {
+                if let Some(scoped_fields) = tool.kind_fields.get(asked).cloned() {
+                    tool.makes = asked.to_owned();
+                    tool.fields = scoped_fields;
+                    return Some(tool);
+                }
+                (node::kind_of(&tool.makes, Some(&tool.id)) == asked).then_some(tool)
+            })
+            .collect();
         if args.schema {
             output::json(&node::schema(&matching));
         } else if ctx.json {
@@ -661,6 +671,9 @@ fn offline_tool_catalog(kind: Option<&str>) -> ToolCatalog {
                 package_title: t.package_title.clone(),
                 makes: node::kind_of(&t.makes, Some(&t.id)).to_owned(),
                 description: t.description.clone(),
+                role: t.role,
+                supports_edit: t.supports_edit,
+                router_priority: t.router_priority,
                 supports_negative_prompt: t.fields.iter().any(|f| f.field == "negative_prompt"),
                 default_model,
                 family,

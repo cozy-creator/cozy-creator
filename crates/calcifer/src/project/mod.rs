@@ -6768,7 +6768,7 @@ impl Walk {
             let mut enhance_note: Option<String> = None;
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
-                && !crate::enhance::is_llm_package(&package.name)
+                && callable.allows_prompt_enhancement()
             {
                 let iface = package.interface();
                 let eligible = ::api::builtins::find(&package.name).is_some()

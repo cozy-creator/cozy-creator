@@ -2329,6 +2329,11 @@ mod tests {
             components: vec![],
             component_use: BTreeMap::new(),
             loras: None,
+            label: None,
+            primary: None,
+            hidden: false,
+            incompatible_models: vec![],
+            visible_when: None,
         }
     }
 

@@ -20,7 +20,7 @@ use std::{
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -282,10 +282,18 @@ pub(crate) struct InstallInput {
     pub origin: Option<String>,
 }
 
+type IndexStamp = Option<(Option<SystemTime>, u64)>;
+
+struct CachedManifests {
+    stamp: IndexStamp,
+    entries: Arc<BTreeMap<String, (String, Arc<Interface>)>>,
+}
+
 /// Atomic content-addressed store for locally installed `.wasm` packages under `~/.cozy/packages/`.
 pub(crate) struct PackagesStore {
     root: PathBuf,
     write_lock: Mutex<()>,
+    manifest_cache: RwLock<Option<CachedManifests>>,
 }
 
 impl PackagesStore {
@@ -293,7 +301,75 @@ impl PackagesStore {
         Self {
             root,
             write_lock: Mutex::new(()),
+            manifest_cache: RwLock::new(None),
         }
+    }
+
+    fn index_stamp(&self) -> IndexStamp {
+        let meta = fs::symlink_metadata(self.root.join(INDEX_FILE)).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((meta.modified().ok(), meta.len()))
+    }
+
+    fn invalidate_manifest_cache(&self) {
+        *self
+            .manifest_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Cached snapshot of installed `.wasm` package titles and parsed [`Interface`] documents,
+    /// keyed by `installed.json` `(mtime, len)` and explicitly invalidated on `install`/`uninstall`.
+    pub(crate) fn installed_manifests(&self) -> Arc<BTreeMap<String, (String, Arc<Interface>)>> {
+        let stamp = self.index_stamp();
+        {
+            let guard = self
+                .manifest_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.stamp == stamp
+            {
+                return Arc::clone(&cached.entries);
+            }
+        }
+        let mut guard = self
+            .manifest_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && cached.stamp == stamp
+        {
+            return Arc::clone(&cached.entries);
+        }
+        let mut map = BTreeMap::new();
+        if let Ok(index) = self.read_index() {
+            for record in index.packages.values() {
+                if let Some(interface) = self.load_interface(record) {
+                    map.insert(
+                        record.package.clone(),
+                        (tool::title(&record.package, &record.summary), Arc::new(interface)),
+                    );
+                }
+            }
+        }
+        let entries = Arc::new(map);
+        *guard = Some(CachedManifests {
+            stamp,
+            entries: Arc::clone(&entries),
+        });
+        entries
+    }
+
+    /// Look up one installed `.wasm` package's `(canonical_name, human_title, interface)` from
+    /// the in-memory manifest cache without disk reads or `Interface` cloning.
+    pub(crate) fn cached_package(&self, package: &str) -> Option<(String, String, Arc<Interface>)> {
+        let canonical = validate_package_name(package).ok()?;
+        let manifests = self.installed_manifests();
+        let (title, iface) = manifests.get(&canonical)?;
+        Some((canonical, title.clone(), Arc::clone(iface)))
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -610,6 +686,13 @@ impl PackagesStore {
         Some((record.package.clone(), interface))
     }
 
+    /// Human-readable title for an installed `.wasm` package, served from the in-memory manifest cache.
+    pub(crate) fn installed_title(&self, package: &str) -> Option<String> {
+        let canonical = validate_package_name(package).ok()?;
+        let manifests = self.installed_manifests();
+        manifests.get(&canonical).map(|(title, _)| title.clone())
+    }
+
     /// Resolve a locally installed `.wasm` package (`~/.cozy/packages/<sha256>/`) with its verified
     /// `module.wasm` path, `interface.json`, and optional `signature.json` for execution.
     pub(crate) fn resolve_installed(&self, package: &str) -> Option<InstalledWasm> {
@@ -886,7 +969,9 @@ impl PackagesStore {
         let bytes = serde_json::to_vec_pretty(index)
             .map_err(|e| Error::internal("package_index_encode", e.to_string()))?;
         durable::replace(&path, &bytes, 0o600)
-            .map_err(|e| Error::unavailable("package_store_io", e.to_string()))
+            .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
+        self.invalidate_manifest_cache();
+        Ok(())
     }
 
     fn remove_blob_dir(&self, sha256: &str) -> Result<(), Error> {

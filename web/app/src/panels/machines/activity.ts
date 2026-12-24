@@ -3,7 +3,7 @@ import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, Readied, Run } from "../../api/calcifer"
 import { incompleteFraction, leftWords, shown, span } from "../format"
-import { byteProgress, formatModelSlug, rateWords, runName as runLabel, settled, size, stageLine, target, targetModelName } from "../runs/words"
+import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
 import { holdWords } from "./words"
 
 /** One thing a machine is doing: a package installing, weights arriving, a run, a run of another project or of the open one while it's
@@ -208,63 +208,12 @@ export function segmentByGpu<T>(
   return out
 }
 
-/** `qwen/qwen-image-2.1-turbo`, or a Hugging Face source of it, as people say it: `Qwen Image 2.1 Turbo`. Anything else is said as it is. */
-export function modelWords(subject: string): string {
-  const repository = subject.replace(/^hf:\/\//, "").match(/^[\w.-]+\/([\w.-]+)(@|\/|$)/)?.[1]
-  if (!repository) return subject
-  return formatModelSlug(repository)
-}
-
 /** A package as a box says it: this computer's own without its `local/`, the Hub's own without its `_/`. */
 export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
-const TUNING_NOISE = new Set(["instruct", "ultra", "uncensored", "heretic", "abliterated", "native", "mtp", "preserved"])
-
-function shortenTextEncoderName(name: string): string {
-  const tokens = name.split(/\s+/).filter(Boolean)
-  if (tokens.length <= 3) return name
-  const kept = tokens.filter((token) => !TUNING_NOISE.has(token.toLowerCase()))
-  return kept.length ? kept.join(" ") : name
-}
-
-/** Disambiguate auxiliary model downloads by single-component role (e.g. `vae_encoder`, `text_encoder`, `fl2va_turbo`)
- *  so two downloads for the same family never show identical ambiguous names (Owner decision 2026-12-18). */
-export function disambiguateModelName(name: string, components?: readonly string[] | null): string {
-  if (!name || !components || components.length !== 1) return name
-  const lower = name.toLowerCase()
-  const component = components[0]
-  if (component === "text_encoder" || component === "text_encoder_2") {
-    if (lower.includes("text encoder")) return name
-    return `${shortenTextEncoderName(name)} (Text Encoder)`
-  }
-  if (component === "vae_encoder" && !lower.includes("vae")) return `${name} (VAE Encoder)`
-  if (component === "vae_decoder" && !lower.includes("vae")) return `${name} (VAE Decoder)`
-  if (component === "vae" && !lower.includes("vae")) return `${name} (VAE)`
-  if (component === "audio_vae" && !lower.includes("vae")) return `${name} (Audio VAE)`
-  if (component === "upscaler" && !lower.includes("upscaler")) return `${name} (Upscaler)`
-  if ((component === "fl2va_turbo" || component === "ref2va_turbo" || component === "fl2va_regenerate") && !lower.includes("lora")) {
-    return `${name} LoRA`
-  }
-  return name
-}
-
-/** Whether `subject` names an auxiliary model (LoRA, PE, VAE, upscaler, text encoder) that a collapsed parent `label` omitted. */
-function preferSubjectLabel(label: string, subject: string): boolean {
-  if (!label || !subject) return false
-  const subj = subject.toLowerCase()
-  const lbl = label.toLowerCase()
-  if (subj.includes("lora") && !lbl.includes("lora")) return true
-  if (/(?:^|[-_/])pe(?:$|[-_/@])/.test(subj) && !lbl.includes("pe") && !lbl.includes("enhancer")) return true
-  if (subj.includes("upscaler") && !lbl.includes("upscaler")) return true
-  if (subj.includes("text-encoder") && !lbl.includes("text encoder")) return true
-  if (subj.includes("vae") && !lbl.includes("vae")) return true
-  return false
-}
-
+/** Human-readable name for a download or install operation, computed once by Calcifer (`operation.display_label`). */
 export const operationName = (operation: Operation) =>
-  operation.kind === "download"
-    ? disambiguateModelName(modelWords(operation.subject), operation.components)
-    : packageWords(operation.subject)
+  operation.display_label || (operation.kind === "download" ? operation.subject : packageWords(operation.subject))
 
 /** An active speculative preload (`PUT /v1/prepare`): shown in the machine card dropdown
  *  without counting as an active user run or extending the rental's idle timer. */
@@ -323,17 +272,14 @@ export function speculativeOf(machine: Machine | undefined, project: string | nu
       return false
     })
     if (op) matchedOps.add(op.id)
-    const subject = op?.subject || model || item.label || ""
+    const subject = op?.subject || model || item.display_label || item.label || ""
     const kind: "download" | "install" = op?.kind === "install" || stage === "installing" ? "install" : "download"
-    const rawLabel = item.label || op?.label || ""
-    const fallbackLabel = op
-      ? operationName(op)
-      : subject
-        ? (kind === "download" ? modelWords(subject) : packageWords(subject))
-        : "Model"
-    const label = rawLabel && !preferSubjectLabel(rawLabel, subject)
-      ? disambiguateModelName(rawLabel, op?.components)
-      : fallbackLabel
+    const label =
+      op?.display_label ||
+      item.display_label ||
+      item.label ||
+      op?.label ||
+      (op ? operationName(op) : subject ? (kind === "download" ? subject : packageWords(subject)) : "Model")
     const bytesDone = op ? op.bytes_done : (item.readiness?.done ?? 0)
     const bytesTotal = op ? op.bytes_total : (item.readiness?.total ?? 0)
     out.push({
@@ -355,9 +301,7 @@ export function speculativeOf(machine: Machine | undefined, project: string | nu
   for (const op of speculativeOps) {
     if (matchedOps.has(op.id)) continue
     const kind: "download" | "install" = op.kind === "install" ? "install" : "download"
-    const label = op.label && !preferSubjectLabel(op.label, op.subject)
-      ? disambiguateModelName(op.label, op.components)
-      : operationName(op)
+    const label = op.display_label || op.label || operationName(op)
     out.push({
       key: op.id,
       label,
@@ -553,10 +497,10 @@ export const clientFrom = (other: ClientRun) => `From ${other.client || "another
 export function clientWords(other: ClientRun, now: number): string {
   if (!other.running) {
     if (!other.bytes_left) return "Queued"
-    const models = (other.models ?? []).map(modelWords).join(", ")
+    const models = other.display_label || (other.models ?? []).join(", ")
     return `Waiting for ${size(other.bytes_left)}${models ? ` of ${models}` : ""} to download`
   }
-  const model = targetModelName(other.function) ?? (other.models?.length ? other.models.map(modelWords).join(", ") : undefined)
+  const model = other.display_label || (other.models?.length ? other.models.join(", ") : undefined)
   const said = other.stage || other.steps ? stageLine({ stage: other.stage ?? "", completed: other.step, total: other.steps, bytes_done: 0, bytes_total: 0, step_ms: 0, step_steady_ms: 0, at_ms: 0 }, model) : "Running"
   return other.started_at_ms ? `${said} · ${span((now - other.started_at_ms) / 1000)}` : said
 }
@@ -564,13 +508,11 @@ export function clientWords(other: ClientRun, now: number): string {
 /** How far its steps are, for a bar; none before it says. */
 export const clientFraction = (other: ClientRun) => (other.running && other.steps ? incompleteFraction(other.step, other.steps) : undefined)
 
-/** What a run's row is called: its box, where the open project has it, else a friendly label for built-in VLM rewrites, else what it runs. */
+/** What a run's row is called: its box, where the open project has it, else Calcifer's `display_label`, else what it runs. */
 export const runName = (run: Run, boxes: Map<number, string>) => {
   const box = run.project_id ? boxes.get(run.number) : undefined
   if (box) return box
-  const label = target(run)
-  if (label === "qwen4/ask" || label === "qwen3.5/ask") return "Prompt Enhancer"
-  return label
+  return run.display_label || target(run)
 }
 
 /** One unsettled run that this client can cancel via Calcifer's run cancel API. */

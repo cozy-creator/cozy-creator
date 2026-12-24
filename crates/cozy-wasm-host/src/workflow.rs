@@ -824,6 +824,18 @@ mod runtime {
             Ok(Resource::new_own(id))
         }
 
+        fn crop_image(
+            &mut self,
+            img: Resource<wit_media::Image>,
+            x: u32,
+            y: u32,
+            width: u32,
+            height: u32,
+        ) -> Result<Resource<wit_media::Image>, String> {
+            let id = self.media.crop_image(img.rep(), x, y, width, height)?;
+            Ok(Resource::new_own(id))
+        }
+
         fn encode_image(
             &mut self,
             img: Resource<wit_media::Image>,
