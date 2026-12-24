@@ -358,16 +358,84 @@ fn a_shot_reads_the_picture_it_joined() {
 
         let pending = project.folder.walk_now().unwrap().pending;
         let walk = super::Walk::new(&api, &project);
-        for (take, fill) in [(&pictures[1], "e"), (&pictures[0], "d")] {
-            let (going, sha) = (&pending[take], format!("sha256:{}", fill.repeat(64)));
-            landed(&project, "Frame", going.version.number, fill);
-            walk.select_read(&going.ask, going.job_of(take), "Frame", going.version.number, &sha).unwrap();
+        for take in [&pictures[1], &pictures[0]] {
+            let path = root.path().join(take);
+            std::fs::write(&path, take).unwrap();
+            let output = json!({"id": "42/image", "name": "image", "index": 0, "rev": 1, "length": take.len(), "media_type": "image/png", "status": "completed"});
+            let output = api::calcifer::OutputItem { path: Some(path), ..serde_json::from_value(output).unwrap() };
+            walk.land(take, &super::Run { result: Some(json!({})), output: vec![output], ..super::audit_tests::sample_run(super::RunStatus::Completed, None) }).unwrap();
         }
         let walk = project.folder.walk_now().unwrap().walk;
         let shot = walk.asks.iter().find(|ask| ask.takes.iter().any(|take| take.asset == "shot")).unwrap();
         let doc = Doc::asked(&project.folder, &project.folder.asked(shot).unwrap()).unwrap();
         let read = doc.stand(&project.folder.lock().unwrap())[doc.find("Frame").unwrap()].version();
         assert_eq!(read, Some(pending[&pictures[0]].version.number));
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot is asked with a frame another render owes, then the frame is moved: the shot reads the frame it was asked with, though the
+/// moved one is made last. FFmpeg is a script that writes the time it is asked for.
+#[cfg(unix)]
+#[test]
+fn a_shot_reads_the_frame_it_joined() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let tools = platform::tools::ffmpeg_dir(&api.machines.hubs.home().tools());
+        std::fs::create_dir_all(&tools).unwrap();
+        for name in ["ffmpeg", "ffprobe"] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = r#"#!/bin/sh
+case "$*" in
+*-encoders*) echo ' V libx264 x'; echo 'ffmpeg version 9.0.2' >&2 ;;
+*) for o; do [ "$p" = -ss ] && at=$o; p=$o; done; printf 'the frame at %s' "$at" > "$o" ;;
+esac
+"#;
+            std::fs::write(tools.join(name), script).unwrap();
+            std::fs::set_permissions(tools.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let nodes = json!({"nodes": {"Clip": {TOOL: {"prompt": "A train leaves."}, "rewriter": "off"}}});
+        apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap();
+        let frame = json!({"name": "Frame", "exact": true, "tool": "cozy/frame", "fields": {"video": "<Clip>", "at": 1.0}});
+        assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(frame.to_string()))).await.unwrap();
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        asked(&api, &project, json!({"names": ["Clip", "Frame"]})).await.unwrap();
+        let sent = async {
+            while !project.folder.walk_now().unwrap().pending.values().any(|clip| clip.run > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the clip was never sent");
+        let shot = asked(&api, &project, json!({"names": ["Clip", "Frame", "shot"]})).await.unwrap();
+        assert_eq!(shot.added, 1);
+        let moved = Bytes::from(json!({"fields": {"at": 2.0}}).to_string());
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Frame".to_owned())), Ok(moved)).await.unwrap();
+        asked(&api, &project, json!({"names": ["Clip", "Frame"]})).await.unwrap();
+
+        let walk = super::Walk::new(&api, &project);
+        let (take, clip) = project.folder.walk_now().unwrap().pending.into_iter().next().unwrap();
+        let (sha, path) = (format!("sha256:{}", "f".repeat(64)), format!("files/{}.mp4", "f".repeat(64)));
+        std::fs::write(project.folder.dir.join(&path), "a clip").unwrap();
+        project.folder.update_lock(|lock| {
+            lock.files.insert(sha.clone(), folder::File { sha256: sha.clone(), path, here: true, ..Default::default() });
+            let files = folder::Files::from([("video".into(), sha.clone())]);
+            lock.asset_mut("Clip", "video").versions.push(folder::Version { number: 1, id: take.clone(), files, ..Default::default() });
+        }).unwrap();
+        walk.select_read(&clip.ask, clip.job_of(&take), "Clip", 1, &sha).unwrap();
+        let asks = project.folder.walk_now().unwrap().walk.asks;
+        let frames: Vec<_> = asks.iter().filter(|ask| ask.takes.iter().any(|take| take.asset == "Frame")).collect();
+        assert_eq!(frames.len(), 2);
+        for ask in frames {
+            let (doc, lock) = (Doc::asked(&project.folder, &project.folder.asked(ask).unwrap()).unwrap(), project.folder.lock().unwrap());
+            walk.tool(ask, &doc, &doc.stand(&lock), &lock, doc.find("Frame").unwrap()).await.unwrap();
+        }
+
+        let shot = project.folder.walk_now().unwrap().walk.asks.into_iter().find(|ask| ask.takes.iter().any(|take| take.asset == "shot")).unwrap();
+        let (doc, lock) = (Doc::asked(&project.folder, &project.folder.asked(&shot).unwrap()).unwrap(), project.folder.lock().unwrap());
+        let read = &doc.stand(&lock)[doc.find("Frame").unwrap()];
+        let file = lock.files.get(folder::main_of(read.files.as_ref().unwrap()).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(project.folder.dir.join(&file.path)).unwrap().starts_with("the frame at 0.9"));
         api.down().await.unwrap();
     });
 }

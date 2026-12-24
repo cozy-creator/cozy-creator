@@ -7599,9 +7599,10 @@ impl Walk {
         version.number = number.get();
         let selected = version.main().cloned();
         let approve = ask.takes.iter().any(|take| name_key(&take.asset) == name_key(&name) && take.approve);
+        let job = version.id.clone();
         self.record_free(&name, &asset.kind, version, noun(doc, lock, i), approve)?;
         if let Some(sha256) = selected {
-            self.select_asked(&ask.id, &name, number.get(), &sha256)?;
+            self.select_read(&ask.id, &job, &name, number.get(), &sha256)?;
         }
         Ok(())
     }
