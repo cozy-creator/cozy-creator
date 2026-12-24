@@ -15,6 +15,7 @@
 .character-main {
   grid-column: 2;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
@@ -38,29 +39,56 @@
   overflow: auto;
   overscroll-behavior: contain;
 }
+.character-sheets {
+  display: grid;
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.character-sheet {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+}
 .character-sheet h3 {
   margin: 0 0 8px;
   font: 600 var(--body) / 1.4 var(--sans);
   color: var(--mute);
 }
-.character-sheet + .character-sheet {
-  margin-top: 18px;
-}
 .character-sheet button {
   display: block;
-  width: 100%;
+  min-width: 0;
+  min-height: 0;
   padding: 0;
+  background: transparent;
   overflow: hidden;
   border-radius: var(--round2);
   cursor: zoom-in;
 }
-.character-sheet button[aria-pressed=true] {
-  width: 200%;
-  cursor: zoom-out;
-}
 .character-sheet img {
   display: block;
   width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.character-sheets:has([aria-pressed=true]) {
+  display: block;
+}
+.character-sheets:has([aria-pressed=true]) .character-sheet {
+  display: block;
+}
+.character-sheets:has([aria-pressed=true]) .character-sheet:has([aria-pressed=false]) {
+  display: none;
+}
+.character-sheet button[aria-pressed=true] {
+  min-width: 100%;
+  width: max-content;
+  cursor: zoom-out;
+}
+.character-sheet button[aria-pressed=true] img {
+  margin-inline: auto;
+  width: auto;
+  height: auto;
 }
 .character-draft {
   grid-row: 2 / -1;
@@ -113,4 +141,8 @@
   resize: vertical;
   max-height: 25vh;
   width: 100%;
+}
+.character-sheet button img[hidden],
+.character-sheet button:has(.sheet-original:not([hidden])) img:not(.sheet-original) {
+  display: none;
 }
