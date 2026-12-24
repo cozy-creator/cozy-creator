@@ -478,7 +478,7 @@ struct EnhanceAssetRequest {
     /// True for background blur/idle pre-enhancement (Speculative priority, never rents a GPU).
     #[serde(default)]
     speculative: bool,
-    /// Bypass cache and overwrite manual edits when explicitly refreshing.
+    /// Asked for by Refresh: written again whatever is saved.
     #[serde(default)]
     force: bool,
     /// The machines it may use. None named: Calcifer picks.
@@ -513,14 +513,13 @@ fn resolve_tool_interface(
 }
 
 /// Atomically persists an enhanced prompt into project CRDT state under `enhanced[model_key]`,
-/// guarding against overwriting newer prompt edits (`expected_basis`) or manual user edits.
+/// guarding against overwriting newer prompt edits (`expected_basis`).
 pub(super) fn persist_enhanced_prompt(
     folder: &folder::Folder,
     canonical_name: &str,
     model_key: &str,
     expected_basis: Option<&str>,
     entry: format::EnhancedPrompt,
-    overwrite_manual: bool,
 ) -> Result<bool, Error> {
     if model_key.trim().is_empty() {
         return Ok(false);
@@ -541,13 +540,6 @@ pub(super) fn persist_enhanced_prompt(
             return Ok(false);
         }
         let mut map = doc.assets[idx].enhanced.clone();
-        if !overwrite_manual
-            && map
-                .get(&key_owned)
-                .is_some_and(|cur| cur.manual == Some(true) && cur.basis == entry.basis)
-        {
-            return Ok(false);
-        }
         map.insert(key_owned, entry);
         folder.edit(|written| {
             written
@@ -637,8 +629,7 @@ pub(super) async fn enhance_asset(
 
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
-            && (existing.manual == Some(true)
-                || existing.rewriter.as_deref() == Some(mode.as_str()))
+            && existing.rewriter.as_deref() == Some(mode.as_str())
         {
             return Ok(Json(json!({
                 "status": "cached",
@@ -646,7 +637,6 @@ pub(super) async fn enhance_asset(
                 "prompt": existing.prompt_non_empty().unwrap_or_default(),
                 "rewriter": existing.rewriter,
                 "rewriter_label": existing.rewriter_label,
-                "manual": existing.manual == Some(true),
                 "reused": true,
                 "timing_ms": 0,
             })));
@@ -755,7 +745,6 @@ pub(super) async fn enhance_asset(
                     &model_key,
                     current_basis.as_deref(),
                     entry,
-                    asked.force,
                 );
             }
             Ok(Json(json!({

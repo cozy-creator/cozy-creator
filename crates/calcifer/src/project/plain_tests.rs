@@ -15,7 +15,7 @@ use crate::{
 
 /// A project with a text box called Slogan and a picture called Performer (answered with its file's hash), and a machine still
 /// booting: a run is recorded and waits for it.
-async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, String) {
+pub(super) async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, String) {
     let api = build_test_api(root);
     let dir = root.join("project");
     std::fs::create_dir(&dir).unwrap();
@@ -42,31 +42,33 @@ async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, String) {
     (api, project, sha)
 }
 
+/// The first run of `project` to be recorded: what it runs, and its payload.
+pub(super) async fn first_run(api: &Arc<Api>, project: &Project) -> (String, Value) {
+    loop {
+        let store = api.projects.store(api, &project.id).await.unwrap();
+        let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
+        if let Some(row) = rows.into_iter().next() {
+            return (row.target, serde_json::from_str(row.spec.payload.as_ref().unwrap().get()).unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The payload of the run `asked` records.
 async fn sent(api: &Arc<Api>, project: &Project, asked: impl Future<Output = String> + Send + 'static) -> Value {
     let mut asking = tokio::spawn(asked);
-    let recorded = async {
-        loop {
-            let store = api.projects.store(api, &project.id).await.unwrap();
-            let (rows, ..) = store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap();
-            if let Some(row) = rows.into_iter().next() {
-                return row;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let row = tokio::select! {
-        row = recorded => row,
+    let (target, payload) = tokio::select! {
+        ran = first_run(api, project) => ran,
         ended = &mut asking => panic!("no run was recorded: {}", ended.unwrap()),
         () = tokio::time::sleep(Duration::from_secs(60)) => panic!("no run was recorded"),
     };
     asking.abort();
-    assert!(row.target.contains("qwen4/ask"), "{}", row.target);
-    serde_json::from_str(row.spec.payload.as_ref().unwrap().get()).unwrap()
+    assert!(target.contains("qwen4/ask"), "{target}");
+    payload
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run needs in a debug build (`serve::runtime`, cl-1069).
-fn deep(test: impl Future<Output = ()> + Send + 'static) {
+pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
     runtime.block_on(async { tokio::spawn(test).await.unwrap() });
 }

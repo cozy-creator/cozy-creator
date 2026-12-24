@@ -1510,6 +1510,102 @@ pub fn pad_rgba8(
     pad_interleaved_u8(rgba, 4, src_size, dst_size, offset, mode, "pad_rgba8")
 }
 
+/// Result of fitting and padding an RGBA8 reference image onto a patch-aligned canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaddedReferenceRgba {
+    pub rgba8: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// `(left, top, right, bottom)` crop box of the fitted image inside the padded canvas.
+    pub crop_box: Option<(u32, u32, u32, u32)>,
+}
+
+fn validate_rgba8_dims(rgba8: &[u8], width: u32, height: u32, label: &str) -> Result<()> {
+    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| MediaError::Geometry(format!("{label} dimensions overflow")))?;
+    if width == 0 || height == 0 || rgba8.len() != expected {
+        return Err(MediaError::Geometry(format!("{label} RGBA8 buffer len {} != {expected} ({width}x{height})", rgba8.len())));
+    }
+    Ok(())
+}
+
+/// Compute `((fit_w, fit_h), (canvas_w, canvas_h))` downscaling (never upscaling) within
+/// `max_pixels` and `[min_side, max_side]`, rounding the canvas up to `grid`.
+pub fn fit_padded_grid_dims(
+    width: u32, height: u32, grid: u32, min_side: u32, max_side: u32, max_pixels: u64,
+) -> Result<((u32, u32), (u32, u32))> {
+    if width == 0 || height == 0 || grid == 0 || min_side == 0 || max_side < min_side || max_pixels == 0 {
+        return Err(MediaError::Geometry(format!("fit_padded_grid_dims invalid: {width}x{height}, grid={grid}, sides=[{min_side}..={max_side}]")));
+    }
+    let floor_side = grid.clamp(min_side, max_side);
+    if u64::from(floor_side).saturating_mul(u64::from(floor_side)) > max_pixels {
+        return Err(MediaError::Geometry(format!("fit_padded_grid_dims min canvas {floor_side}x{floor_side} > {max_pixels}")));
+    }
+    let mut scale = 1.0_f64
+        .min((max_pixels as f64 / (f64::from(width) * f64::from(height))).sqrt())
+        .min(f64::from(max_side) / f64::from(width.max(height)));
+    loop {
+        let fit_w = (f64::from(width) * scale).round_ties_even().max(1.0) as u32;
+        let fit_h = (f64::from(height) * scale).round_ties_even().max(1.0) as u32;
+        let canvas_w = (fit_w.div_ceil(grid) * grid).clamp(min_side, max_side);
+        let canvas_h = (fit_h.div_ceil(grid) * grid).clamp(min_side, max_side);
+        if u64::from(canvas_w) * u64::from(canvas_h) <= max_pixels {
+            return Ok(((fit_w, fit_h), (canvas_w, canvas_h)));
+        }
+        scale *= 0.995;
+    }
+}
+
+/// Compute `((scaled_w, scaled_h), (crop_w, crop_h))` downscaling under `max_pixels` and
+/// floor-snapping to multiples of `grid`.
+pub fn fit_cropped_grid_dims(width: u32, height: u32, grid: u32, max_pixels: u64) -> Result<((u32, u32), (u32, u32))> {
+    if width == 0 || height == 0 || grid == 0 || max_pixels == 0 {
+        return Err(MediaError::Geometry(format!("fit_cropped_grid_dims invalid: {width}x{height}, grid={grid}")));
+    }
+    let (mut w, mut h) = (width, height);
+    if u64::from(w) * u64::from(h) > max_pixels {
+        let scale = (max_pixels as f64 / (f64::from(w) * f64::from(h))).sqrt();
+        (w, h) = (((f64::from(w) * scale) as u32).max(grid), ((f64::from(h) * scale) as u32).max(grid));
+    }
+    let (cw, ch) = ((w / grid) * grid, (h / grid) * grid);
+    if cw == 0 || ch == 0 {
+        return Err(MediaError::Geometry(format!("reference image {width}x{height} smaller than grid {grid}")));
+    }
+    Ok(((w, h), (cw, ch)))
+}
+
+/// Downscale (never upscale) RGBA8 via premultiplied Lanczos-3 and reflect/symmetric-pad onto a
+/// `grid`-aligned canvas bounded by `[min_side, max_side]` and `max_pixels`.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_pad_rgba8_to_grid(
+    rgba8: &[u8], width: u32, height: u32, grid: u32, min_side: u32, max_side: u32, max_pixels: u64,
+) -> Result<PaddedReferenceRgba> {
+    validate_rgba8_dims(rgba8, width, height, "fit_pad_rgba8_to_grid")?;
+    let ((fit_w, fit_h), (canvas_w, canvas_h)) =
+        fit_padded_grid_dims(width, height, grid, min_side, max_side, max_pixels)?;
+    let fitted = if (fit_w, fit_h) != (width, height) {
+        resize_lanczos_rgba8_premultiplied(rgba8, width as usize, height as usize, fit_w as usize, fit_h as usize, RoundingMode::HalfAwayFromZero)?
+    } else { rgba8.to_vec() };
+    if (canvas_w, canvas_h) == (fit_w, fit_h) {
+        return Ok(PaddedReferenceRgba { rgba8: fitted, width: canvas_w, height: canvas_h, crop_box: None });
+    }
+    let (left, top) = ((canvas_w - fit_w) / 2, (canvas_h - fit_h) / 2);
+    let mode = if fit_w.min(fit_h) > grid { PadMode::Reflect } else { PadMode::Symmetric };
+    let padded = pad_rgba8(&fitted, (fit_w, fit_h), (canvas_w, canvas_h), (left, top), mode)?;
+    Ok(PaddedReferenceRgba { rgba8: padded, width: canvas_w, height: canvas_h, crop_box: Some((left, top, left + fit_w, top + fit_h)) })
+}
+
+/// Downscale RGBA8 under `max_pixels` via premultiplied Lanczos-3 and center-crop to `grid`.
+pub fn fit_crop_rgba8_to_grid(rgba8: &[u8], width: u32, height: u32, grid: u32, max_pixels: u64) -> Result<(Vec<u8>, u32, u32)> {
+    validate_rgba8_dims(rgba8, width, height, "fit_crop_rgba8_to_grid")?;
+    let ((scaled_w, scaled_h), (crop_w, crop_h)) = fit_cropped_grid_dims(width, height, grid, max_pixels)?;
+    let buf = if (scaled_w, scaled_h) != (width, height) {
+        resize_lanczos_rgba8_premultiplied(rgba8, width as usize, height as usize, scaled_w as usize, scaled_h as usize, RoundingMode::HalfAwayFromZero)?
+    } else { rgba8.to_vec() };
+    if (crop_w, crop_h) == (scaled_w, scaled_h) { return Ok((buf, scaled_w, scaled_h)); }
+    Ok((center_crop_rgba_u8(&buf, scaled_w, scaled_h, crop_w, crop_h)?, crop_w, crop_h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1780,5 +1876,12 @@ mod tests {
         let (sw, sh, semi_out) = fit_resize_rgba8_lanczos(semi, 12, 8, 6).unwrap();
         assert_eq!((sw, sh), (6, 4));
         assert!(semi_out.chunks_exact(4).all(|px| px == [40, 120, 220, 128]));
+
+        // Patch-grid fit/pad/crop bounds validation (zero grid / impossible pixel ceiling refused).
+        assert!(fit_padded_grid_dims(64, 64, 0, 64, 4096, 4096).is_err());
+        assert!(fit_padded_grid_dims(64, 64, 16, 64, 4096, 1024).is_err());
+        assert!(fit_cropped_grid_dims(8, 8, 16, 4096).is_err());
+        assert_eq!(fit_padded_grid_dims(40, 36, 16, 64, 4096, 4 * 1024 * 1024).unwrap(), ((40, 36), (64, 64)));
+        assert_eq!(fit_cropped_grid_dims(40, 36, 16, 1024 * 1024).unwrap(), ((40, 36), (32, 32)));
     }
 }

@@ -6,17 +6,19 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use cozy_plugin_spec::{AspectRatio, ImageFormat, PromptInput, StagedMedia};
 use strassen::adapter::AttentionPolicy;
 use strassen::prelude::*;
 use strassen::{DenoiseGeometry, QuantLane};
-use strassen_media::edit_frame::EditFrame;
+use strassen_media::edit_frame::{
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, aspect_ratio_mismatches,
+    prepare_edit_frame_with_options,
+};
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
 };
+use strassen_model::diffusion::{apply_flow_outpaint_velocity, prepare_flow_outpaint_from_host};
 use strassen_model::entrypoint_pkg::{
     CustomSlotMountFn, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
     SlotMountKind, StagedMediaRegistration, WarmSessionKeySpec,
@@ -62,36 +64,19 @@ pub(crate) fn invalid_op(op: &str, detail: impl ToString) -> AuthorError {
     AuthorError::InvalidOp { op: op.into(), detail: detail.to_string() }
 }
 
-pub(crate) fn resolve_prepared_or_fallback<L: Send + Sync + 'static>(
-    req: &Request<'_>,
-    op: &str,
-    build: impl FnOnce() -> ModelResult<L>,
-) -> AuthorResult<Arc<L>> {
-    match req.prepared::<L>() {
-        Some(l) => Ok(l),
-        None => build().map(Arc::new).map_err(|e| invalid_op(op, e)),
-    }
-}
-
 pub(crate) fn parse_prompt_references(
-    mut prompt: PromptInput,
+    prompt: PromptInput,
     max_pics: usize,
     label: &str,
 ) -> ModelResult<(String, Vec<PreparedImageReference>, bool)> {
-    if prompt.references.len() > max_pics {
-        return Err(ModelError::InvalidInput(format!(
-            "{label} accepts at most {max_pics} reference pictures (got {})",
-            prompt.references.len()
-        )));
-    }
-    let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
-    let pictures = prompt
-        .references
+    let (text, refs, edit) = strassen_model::media::take_edit_references(prompt, label, max_pics)?;
+    let has_edit = edit.is_some();
+    let pictures = refs
         .into_iter()
         .enumerate()
-        .map(|(idx, r)| PreparedImageReference { media: r.media, is_edit: edit && idx == 0 })
+        .map(|(idx, media)| PreparedImageReference { media, is_edit: has_edit && idx == 0 })
         .collect();
-    Ok((prompt.text, pictures, edit))
+    Ok((text, pictures, has_edit))
 }
 
 pub(crate) fn stage_prepared_image_refs(
@@ -137,13 +122,34 @@ pub(crate) async fn open_staged_references(
     Ok(images)
 }
 
-pub(crate) fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<Option<EditFrame>> {
-    raw.map(|f| {
-        let frame = EditFrame { x: f.x, y: f.y, w: f.w, h: f.h };
-        frame.validate().map_err(ModelError::InvalidInput)?;
-        Ok(frame)
-    })
-    .transpose()
+pub(crate) fn apply_h3_edit_frame(
+    edit_frame: Option<EditFrame>,
+    ref_decoded: &mut [(u32, u32, Vec<u8>)],
+    target_width: u32,
+    target_height: u32,
+    vae_grid: u32,
+    fill: OutpaintFill,
+) -> strassen::Result<(Option<Vec<u8>>, Option<(u32, u32, u32, u32)>)> {
+    let Some(frame) = edit_frame else {
+        return Ok((None, None));
+    };
+    let (mut mask, mut overlap_tok_rect) = (None, None);
+    if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
+        && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
+    {
+        let p = prepare_edit_frame_with_options(
+            rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
+        )
+        .map_err(strassen::Error::Config)?;
+        if p.mask_gray.is_some() {
+            let (ox, oy, ow, oh) = p.overlap_rect;
+            overlap_tok_rect =
+                Some((ox / vae_grid, oy / vae_grid, ow.div_ceil(vae_grid), oh.div_ceil(vae_grid)));
+        }
+        mask = p.mask_gray;
+        (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
+    }
+    Ok((mask, overlap_tok_rect))
 }
 
 pub(crate) fn parse_megapixels_and_aspect(
@@ -491,7 +497,7 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                 .map_err(|e| invalid_op("pack_step_tensors", e))
         })
         .collect::<AuthorResult<Vec<_>>>()?;
-    let mut sampler = build_h3_times_sampler(params.sigmas, step_adalns, params.pdd_heads)?;
+    let sampler = build_h3_times_sampler(params.sigmas, step_adalns, params.pdd_heads)?;
 
     let (cos_f32, sin_f32) = build_h3_rope_tables(
         params.position_ids, params.dit_cfg.rope_freq_dim, params.dit_cfg.rope_theta,
@@ -525,18 +531,22 @@ pub(crate) async fn sample_h3_image_dit<'r>(
         }
     };
 
-    let latent_blend = if matches!(params.mode, H3ImageSampleMode::PddSingle { .. })
+    let (sampler, latent_blend) = if matches!(params.mode, H3ImageSampleMode::PddSingle { .. })
         && let Some(spec) = params.latent_outpaint.as_ref()
-        && spec.z_orig_rows_f32.len() == v_elems
-        && spec.keep_weights_f32.len() == params.target_len
     {
-        let steps_vec: Vec<StepInfo> = sampler.steps().collect();
-        sampler = strassen_model::diffusion::attach_flow_outpaint_tables(sampler, &steps_vec, true)?;
-        let z0_dev = req.import(HostTensor::from_f32(spec.z_orig_rows_f32, vec![params.target_len, patch_dim])?).await?;
-        let kw_dev = req.import(HostTensor::from_f32(spec.keep_weights_f32, vec![params.target_len, 1])?).await?;
-        Some((z0_dev, init_latent.clone(), kw_dev))
+        prepare_flow_outpaint_from_host(
+            req,
+            sampler,
+            spec.z_orig_rows_f32,
+            &init_latent,
+            spec.keep_weights_f32,
+            params.target_len,
+            patch_dim,
+            true,
+        )
+        .await?
     } else {
-        None
+        (sampler, None)
     };
 
     let cond = (&cond_dev, refined_text, &cos_dev, &sin_dev, &latent_blend);
@@ -604,14 +614,7 @@ pub(crate) async fn sample_h3_image_dit<'r>(
                         )?;
                         cast_if_needed(ops, pred, DType::F32)?
                     };
-                    if let Some((z0, eps0, kw)) = lb {
-                        strassen_model::diffusion::blend_flow_outpaint_velocity(
-                            ops, v_pred, v_x, z0, eps0, kw, st.tensor("op_w_z0")?,
-                            st.tensor("op_w_eps0")?, st.tensor("op_inv_dt")?, st.tensor("op_str")?,
-                        )
-                    } else {
-                        Ok(v_pred)
-                    }
+                    apply_flow_outpaint_velocity(ops, v_pred, v_x, st, lb)
                 }
                 H3ImageSampleMode::CoupledAudio { audio_rows, audio_dim } => {
                     let v_pred = cast_if_needed(
@@ -716,6 +719,8 @@ pub(crate) fn unpatchify_h3_target_rows(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use strassen::author::CheckpointWeightStore;
     use strassen_model::{HostAuthorSession, LocalRunHarness};
 

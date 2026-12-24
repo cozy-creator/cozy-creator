@@ -376,6 +376,7 @@ mod tests {
                 code: code.into(),
                 message: message.into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -470,6 +471,7 @@ mod tests {
                 code: "execution_failed".into(),
                 message: "device poisoned; reservations retained: sticky GPU fault".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };

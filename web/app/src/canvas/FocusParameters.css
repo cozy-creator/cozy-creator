@@ -1079,25 +1079,25 @@
   gap: 6px;
   margin-top: 6px;
 }
-.enhanced-drawer-input {
-  width: 100%;
-  min-height: 76px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--round);
-  background: var(--float);
+.enhanced-drawer-text {
+  margin: 0;
+  max-height: 16em;
+  overflow-y: auto;
   color: var(--ink);
   font: 400 var(--small) / 1.45 var(--sans);
-  resize: vertical;
-}
-.enhanced-drawer-input:focus {
-  outline: 2px solid var(--ember);
-  outline-offset: 1px;
+  white-space: pre-wrap;
+  user-select: text;
 }
 .enhanced-drawer-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.enhanced-drawer-skip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--small);
 }
 .enhanced-drawer-note {
   margin: 0;

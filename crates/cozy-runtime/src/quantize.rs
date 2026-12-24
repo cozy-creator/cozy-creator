@@ -1160,6 +1160,7 @@ mod tests {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
+                    resume_checkpoint: None,
                 })),
             )
             .unwrap();

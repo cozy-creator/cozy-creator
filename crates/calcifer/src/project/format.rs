@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use api::{
+    canonical_prompt::EnhancerMode,
     error::{Error, Kind},
     calcifer::project::{Read, Timeline, Track, Warning},
     calcifer::tool::EDIT,
@@ -67,8 +68,6 @@ pub(crate) struct EnhancedPrompt {
     pub reused: Option<bool>,
     /// Preparation latency in milliseconds (`cl-1425` / `cl-1426`).
     pub timing_ms: Option<u64>,
-    /// True when the user manually edited the Enhanced prompt (authoritative; never overwritten).
-    pub manual: Option<bool>,
 }
 
 impl EnhancedPrompt {
@@ -112,9 +111,6 @@ impl EnhancedPrompt {
         }
         if let Some(ms) = self.timing_ms {
             map.insert("timing_ms".to_owned(), json!(ms));
-        }
-        if self.manual == Some(true) {
-            map.insert("manual".to_owned(), json!(true));
         }
         Value::Object(map)
     }
@@ -219,14 +215,9 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
                 },
-                "manual" => match v {
-                    Value::Null => {}
-                    Value::Bool(b) => ep.manual = Some(*b),
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.manual must be a boolean or null."))),
-                },
-                // Legacy pre-#5100 multi-beat enhancement entries stored `enhanced.<key>.beats`.
-                // Ignore and drop it on read so existing projects open cleanly instead of failing `Doc::of`.
-                "beats" => {}
+                // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
+                // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
+                "beats" | "manual" => {}
                 other => {
                     return Err(invalid(
                         ENHANCED,
@@ -307,6 +298,8 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
                 _ => Ok(Some(trimmed.to_owned())),
             }
         }
+        // How YAML 1.1 reads `rewriter: off`.
+        Some(Value::Bool(false)) => Ok(Some("off".to_owned())),
         Some(_) => Err(invalid(
             REWRITER,
             "rewriter must be \"auto\", \"native\", \"qwen4\", \"off\", a model reference, or null.".into(),
@@ -507,6 +500,11 @@ impl Asset {
         }
         let key = model_key(tool, self.made.get("models"));
         (!key.is_empty()).then_some(key)
+    }
+
+    /// The box says its prompt goes as written, whatever Settings say.
+    pub(crate) fn skips_rewrite(&self) -> bool {
+        self.rewriter.as_deref().and_then(EnhancerMode::parse_lenient) == Some(EnhancerMode::Off)
     }
 
     /// The active model's Enhanced draft when the box shows it instead of Original (raw, un-inlined).
@@ -1021,9 +1019,9 @@ impl Doc {
         stand.get(i).filter(|now| now.enhanced).and_then(|_| self.assets[i].shown_enhanced_effective())
     }
 
-    /// Asset `i` shows an Enhanced draft that was written from another Original or other references: Original's words go instead.
+    /// Asset `i` has a rewrite of another Original or other references, which a render doesn't send.
     pub(crate) fn enhanced_stale(&self, i: usize, stand: &[Standing]) -> bool {
-        self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
+        !self.assets[i].skips_rewrite() && self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
     }
 
     /// What an Enhanced draft of asset `i` is written from: its Original prompt,
@@ -1390,11 +1388,7 @@ impl Doc {
         let asset = &self.assets[i];
         let reads = self.reading(i, lock, done);
         let basis = reads.as_ref().and_then(|reads| self.basis(i, reads));
-        let disabled = asset
-            .rewriter
-            .as_deref()
-            .is_some_and(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "off" | "raw" | "none"));
-        let enhanced = !disabled
+        let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
                 .is_some_and(|ep| ep.basis.is_some() && ep.basis == basis);
@@ -2277,9 +2271,12 @@ mod tests {
         assert!(doc1.text(shot1, true).unwrap().contains("score_9, cinematic 35mm grain"));
         assert!(!doc1.text(shot1, true).unwrap().contains("Original intent"));
         // A new Original makes the draft stale.
-        let edited = build("sdxl/image", Some(pony_models.clone()), pony("score_4, blurry", &basis), "Edited intent referencing <other>");
+        let mut edited = build("sdxl/image", Some(pony_models.clone()), pony("score_4, blurry", &basis), "Edited intent referencing <other>");
         let shot_edited = edited.find("shot").unwrap();
         assert!(edited.enhanced_stale(shot_edited, &edited.stand(&lock)));
+        // Nothing to say of it where the box skips the rewrite.
+        edited.assets[shot_edited].rewriter = Some("off".into());
+        assert!(!edited.enhanced_stale(shot_edited, &edited.stand(&lock)));
 
         // Non-bracket Enhanced prompt still preserves Original's `<hero>` in `upstream`, `reads`,
         // and the memo key so regenerating `<hero>` marks the shot stale.

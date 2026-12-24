@@ -336,6 +336,7 @@ impl From<&AuthorError> for ErrorInfo {
             AuthorError::Check(_) => "schedule_check_error",
             AuthorError::Exec(_) => "exec_error",
             AuthorError::Cancelled => "cancelled",
+            AuthorError::Paused { .. } => "paused",
             AuthorError::ChildCancelled { .. } => "child_cancelled",
             AuthorError::ContextLengthExceeded { .. } => "context_length_exceeded",
             AuthorError::ResourceExhausted(_) => "resource_exhausted",

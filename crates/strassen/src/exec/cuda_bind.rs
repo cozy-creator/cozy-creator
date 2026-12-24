@@ -837,6 +837,11 @@ fn check_operands(
                             x.dtype
                         )
                     })?;
+                    // Even `gemm_nvfp4` (which needs zero workspace for plain `Linear`) requires
+                    // a scratch workspace for `SwiGluLinear`'s `silu_mul_bf16` intermediate.
+                    ensure(has_workspace, || {
+                        format!("{kernel_id} SwiGluLinear needs a scratch workspace")
+                    })?;
                     check_quant_weight(
                         kernel_id,
                         enc,
@@ -3574,5 +3579,41 @@ mod tests {
                 "{enc} bad alignment refusal: {detail}"
             );
         }
+    }
+
+    #[test]
+    fn nvfp4_swiglu_linear_binds_with_workspace_and_refuses_zero_workspace() {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_shaped("model", "ff.net.2.weight", vec![32, 64], WeightEncoding::NvFp4)
+            .unwrap();
+        let g = Net::record(&[("x", bf16(&[4, 128]))], &r, |net, xs| {
+            net.sub("ff.net")
+                .swiglu_linear("2", xs[0], false, 32, BiasMode::None)
+        })
+        .unwrap();
+
+        let plan = plan_on_sm120(&g).expect("nvfp4 swiglu plans on sm_120");
+        assert_eq!(plan.arena.kernel_choices[0].kernel_id, "gemm_nvfp4");
+        assert_eq!(
+            plan.arena.kernel_choices[0].workspace_query.as_deref(),
+            Some("swiglu_linear_workspace_bytes")
+        );
+        bind_cuda_plan(&g, &plan).expect("nvfp4 swiglu binds with workspace");
+
+        let zero_ws_budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let zero_plan =
+            compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &zero_ws_budget, |_, _| Ok(0))
+                .expect("zero-ws ladder")
+                .primary()
+                .expect("tier 0")
+                .clone();
+        let err = bind_cuda_plan(&g, &zero_plan).unwrap_err().to_string();
+        assert!(err.contains("needs a scratch workspace"), "{err}");
     }
 }

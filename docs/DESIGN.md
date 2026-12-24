@@ -576,15 +576,15 @@ Cozy's "Option B" multi-GPU architecture cleanly isolates control-plane scheduli
 - **VMM Remap Protection (`var-047`, `crates/strassen/src/nccl_ffi.rs`):** Because `varena` dynamically unmaps and remaps 2 MiB CUDA VMM slabs, NCCL's graph/local buffer registration caches stale VA->PA translations and causes silent corruption or Xid faults. Engine's pre-`exec` worker launch seal (`SEALED_ENV_NAMES`) enforces **`NCCL_GRAPH_REGISTER=0`**, **`NCCL_LOCAL_REGISTER=0`**, and **`NCCL_RUNTIME_CONNECT=0`** unconditionally, while `NcclProcessRankComm` enforces the per-GPU live communicator cap (`LiveCommLimiter`) and debits NCCL communicator GPU memory via `ncclCommMemStats` (falling back cleanly to `cuMemGetInfo` delta / conservative estimate on older NCCL builds) directly into `GpuMemoryManager`.
 - **Single-Rank Reclaim & Fault Isolation (`M09`):** Each GPU runs in its own OS process with its own `GpuMemoryManager`. If a nonzero NCCL rank terminates mid-run, `NodeScheduler` issues `AbortNcclComm` to tear down only the affected gang cleanly while independent jobs on healthy GPUs continue to completion.
 
-### 6.3 Eight-Step Interactive Gang Preemption (`cl-1445`)
+### 6.3 Unified Priority Scheduling, Gang Resizing & Step Checkpoints (`cr-497`)
 
-Long background video renders never block interactive studio actions (`cozy route`, prompt enhancement, canvas previews):
+Long background video renders never block interactive studio actions (`cozy route`, prompt enhancement, canvas previews), and multi-GPU gangs seamlessly shrink, pause, or expand at denoising step boundaries:
 
-1. Interactive requests arrive with `RequestPriority::Interactive` (`POST /v1/prompts/route`, interactive LLM/VLM calls).
-2. `NodeScheduler` signals a yieldable running video gang via `StepYieldGate`.
-3. Participating workers pause cleanly at the next denoising step boundary (`<= 8` steps), preserving latent state and trimming transient scratch (Rung 1/3) so interactive weights fit cleanly.
-4. The interactive request executes directly on the contended machine (`J6b` verifies placement on the contended machine rather than escaping to an idle host — `M07`, `M08`).
-5. When interactive work completes, the paused gang resumes from its exact step index and completes with zero lost progress.
+1. Jobs are classified into **3 priority tiers** (`High`, `Regular`, `Flex`) by one pure deterministic allocator (`crates/engine/src/scheduler/allocate.rs`).
+2. When higher-priority work arrives or GPUs free up, `NodeScheduler` sends a single `Command::Yield` to rank 0. Rank 0 broadcasts a 1-byte decision to followers at the next denoising step boundary.
+3. Rank 0 writes a tiny between-step checkpoint (`~5–50 MiB` latent + RNG + step index, zero weights) and ALL participating ranks exit `Invoke` cleanly (`terminal == "paused"`), immediately freeing the permanent workers for any incoming job (no parked threads, no standalone-borrower side paths).
+4. Interactive work executes directly on the contended machine (`J6b` verifies placement on the contended machine — `M07`, `M08`).
+5. When GPUs become available (at the original width, a shrunk width, or an expanded width), `NodeScheduler` dispatches `Invoke { resume_checkpoint }` on rank 0, which restores the step checkpoint, broadcasts to any resized gang, and finishes seamlessly with zero lost progress.
 
 ```text
   Studio / CLI           Engine::NodeScheduler (Zero CUDA)        Worker GPU 0        Worker GPU 1
@@ -593,12 +593,12 @@ Long background video renders never block interactive studio actions (`cozy rout
                            Core::apply() -> InitNcclComm(g0,g1) ─▶ comm init   ◀────▶ comm init
                            Core::apply() -> Dispatch(video) ─────▶ denoise s=1 ◀────▶ denoise s=1
                                                                    (StepGraph)        (StepGraph)
-  cozy route             ▶ Core::apply() -> RequestYield(gang) ──▶ StepYieldGate ───▶ StepYieldGate
-  (Interactive)            [<= 8 steps]  ◀─ GangYielded(s=k) ───── pause & trim       pause & trim
-                           Core::apply() -> Dispatch(route, g0) ─▶ run route
-  ◀── route JSON ───────── Core::apply() ◀─ JobCompleted(route) ── done
-                           Core::apply() -> ResumeGang(video,k) ─▶ denoise s=k ◀────▶ denoise s=k
-  ◀── video MP4 ────────── Core::apply() ◀─ JobCompleted(video) ── done               done
+  cozy route             ▶ Core::apply() -> Yield(rank 0) ───────▶ step ckpt   ──1B─▶ exit Invoke
+  (High / Interactive)     Core::apply() ◀─ JobPaused(ckpt, s=k) ─ exit Invoke        (free!)
+                           Core::apply() -> Dispatch(route, g1) ─────────────────────▶ run route
+                           Core::apply() -> Dispatch(video,g0,k) ▶ resume s=k (1-GPU)
+  ◀── route JSON ───────── Core::apply() ◀─ JobFinished(route) ─────────────────────── done
+  ◀── video MP4 ────────── Core::apply() ◀─ JobFinished(video) ── done
 ```
 
 ---
@@ -705,7 +705,7 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | **`UI-5`** | Playwright CPU | Machines Drawer telemetry stability, Library pages, Vault lock/unlock texture cleanup, NoteList. |
 | **`UI-6`** | Playwright `@gpu` | A chat box on a real model: streamed, stopped, asked again, a question edited, a new conversation, a reload (`cl-1462`). Not yet run by `journeys.yaml`. |
 
-**Chat (Owner decision 2026-12-23, `cl-1462`):** people chat in a box on the web canvas, and programs through `/v1/openai/responses` or `cozy run`; the CLI has no chat command. A box whose tool reads `messages` is a chat, and each of its versions is one turn: the question, the answer, and the version it goes on from (`Version.turn`), so asking again or editing a question makes a branch and nothing is stored twice. The box's prompt field is only its composer: a render carries its own `question`, put into the snapshot it's planned on. Every turn sends the whole conversation, spelled as it was first asked, so the model goes on from its saved K/V. A stopped answer is kept as far as it got, marked `cut_short`.
+**Chat (Owner decision 2026-12-23, `cl-1462`):** people chat in a box on the web canvas, and programs through the project's address for apps (`/v1/projects/<id>/openai`, no key, `cl-1485`) or `cozy run`; the CLI has no chat command. A box whose tool reads `messages` is a chat, and each of its versions is one turn: the question, the answer, and the version it goes on from (`Version.turn`), so asking again or editing a question makes a branch and nothing is stored twice. The box's prompt field is only its composer: a render carries its own `question`, put into the snapshot it's planned on. Every turn sends the whole conversation, spelled as it was first asked, so the model goes on from its saved K/V. A stopped answer is kept as far as it got, marked `cut_short`.
 
 **Chat qualification (`cozy-journeys chat`, `cr-445`):** asks a shipped LLM on a real machine through `cozy run` and the Responses API only, keeping each conversation itself and sending it whole every turn, and writes every question and answer to `chat.md` and `chat.json`. Its automatic checks find empty, looping, leaking, wrong-language and missing answers; a pass never replaces reading them. A run that fails fails its check, and what it had said by then is kept. A Responses answer must come from the machine and checkpoint under test. The long conversations use the model's published sampling, so an answer there that misses a fact or slips a script is asked four times more: it fails if two of those go wrong as well, and is otherwise a note to read. A change to the LLM path or the shared fusions merges only after the short size passes on a GPU and its answers were read.
 

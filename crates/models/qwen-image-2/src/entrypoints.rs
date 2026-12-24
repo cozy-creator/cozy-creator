@@ -10,22 +10,23 @@ use std::sync::Arc;
 use cozy_model_catalog::models::qwen_image_2::{
     GenerateInput, GenerateTurboInput, ImageInput, SPEC as QWEN_IMAGE_2_SPEC, UpscaleInput,
 };
+use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
+use qwen_lm::qwen3_vl;
 use strassen::Error;
 use strassen::prelude::*;
-use strassen_components::media::SourceImage;
 use strassen_components::vae::{
     QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
     qwen_image_vae_decode_packed_on_request, qwen_image_vae_encode_packed_on_request,
 };
-use qwen_lm::qwen3_vl;
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
 };
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
-    STAGE_DECODING, STAGE_DENOISING, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
+    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, compute_aspect_snapped_size,
     concat_optional_tensors, enter_text_encode_stage, finish_rgba8_webp_output, import_rope_pair,
-    reference_conditioned_torch_cpu_noise, resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
+    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
+    resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
 };
 use strassen_model::geometry::validate_megapixels;
 use strassen_model::media::{
@@ -35,14 +36,12 @@ use strassen_model::prepare::positive_steps;
 use strassen_model::{
     BoundaryOverrides, BoundaryWirePolicy, EntrypointPrepareHints, ImageCanvasSpec,
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
-    ImageDitResolvedLayout, ImageDitVaeKind, ModelError, PddPlan, ResolvedImageRef,
-    TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, image_dit_package, plan_image_dit_geometry,
-    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgba8, resolve_prepared_or,
+    ImageDitResolvedLayout, ImageDitVaeKind, ModelError, PDD_SLOT, PddPlan, TextEncodeRefMedia,
+    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, image_dit_package,
+    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
 };
 
 use crate::model::{forward_prefix, forward_step};
-use crate::pdd::QWEN2_PDD_SLOT;
 use crate::{
     QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_SIZE_MULTIPLE, QwenImage2Config,
     QwenImage2SchedulerConfig, build_joint_layout, build_qwen2_schedule, qwen2_model_timestep,
@@ -81,15 +80,6 @@ const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
 pub const QWEN_IMAGE_2_SYS_PREFIX: &str =
     "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
 
-/// Canonical Qwen-Image 2.1 tap selection: pre-final-norm (`l_out-35` on 36-layer 8B/4B).
-pub fn qwen_image_2_taps(num_layers: u32) -> Taps {
-    if num_layers == 0 {
-        Taps::pre_final_norm()
-    } else {
-        Taps::single(Tap::BlockOut(num_layers - 1))
-    }
-}
-
 /// Format a prompt + `num_images` ordered reference images into the exact Qwen-Image 2.1 ChatML
 /// template (`QWEN_IMAGE_2_SYS_PREFIX` + `<|im_start|>user\n<image1><__media__>...{body}<|im_end|>\n<|im_start|>assistant\n`).
 pub fn format_qwen_image_2_prompt(prompt: &str, num_images: usize) -> String {
@@ -118,47 +108,6 @@ pub fn format_qwen_image_2_prompt(prompt: &str, num_images: usize) -> String {
     out
 }
 
-/// Build an on-device raw Qwen-Image 2.1 [`TextEncode`] specification from a pre-formatted
-/// [`format_qwen_image_2_prompt`] string, preserving exact system-prefix drop, assistant suffix,
-/// ordered `<imageN><__media__>` framing, `image_pad_mask`, and `Tap::PreFinalNorm`.
-pub fn qwen_image_2_raw_encode<'a>(
-    formatted_prompt: &'a str,
-    media: &'a [Media],
-    drop_prefix: u32,
-    num_layers: u32,
-) -> TextEncode<'a> {
-    TextEncode::raw(&qwen3_vl::MODEL, formatted_prompt)
-        .with_media(media)
-        .with_taps(qwen_image_2_taps(num_layers))
-        .with_special(false, true)
-        .with_drop_prefix(drop_prefix)
-        .with_overflow(if media.is_empty() {
-            Overflow::Truncate
-        } else {
-            Overflow::Fail
-        })
-}
-
-/// Build a canonical Qwen-Image 2.1 [`TextEncode`] specification preserving ordered multi-reference
-/// media, system-prefix drop, and pre-final-norm tap.
-pub fn qwen_image_2_encode<'a>(
-    prompt: &'a str,
-    media: &'a [Media],
-    system_prompt: Option<&'a str>,
-    drop_prefix: u32,
-    num_layers: u32,
-) -> TextEncode<'a> {
-    let mut enc = TextEncode::chat(&qwen3_vl::MODEL, prompt)
-        .with_media(media)
-        .with_taps(qwen_image_2_taps(num_layers))
-        .with_special(false, true)
-        .with_drop_prefix(drop_prefix);
-    if let Some(sys) = system_prompt {
-        enc = enc.with_system(sys, true);
-    }
-    enc
-}
-
 // ============================================================================
 // Public Domain Helpers
 // ============================================================================
@@ -169,16 +118,6 @@ pub fn default_steps(turbo: bool) -> usize {
 
 pub fn estimate_qwen2_text_tokens(prompt: &str) -> u32 {
     (prompt.len().div_ceil(3).saturating_add(64) as u32).clamp(256, 8192)
-}
-
-pub fn resolve_qwen_image_2_size(
-    aspect_w: u32,
-    aspect_h: u32,
-    target_megapixels: f64,
-) -> std::result::Result<(u32, u32), String> {
-    QWEN2_CANVAS
-        .resolve_aspect_size("Qwen-Image 2.1", aspect_w, aspect_h, target_megapixels)
-        .map_err(|e| e.to_string())
 }
 
 pub fn calculate_qwen2_reference_dimensions(width: u32, height: u32) -> strassen::Result<(u32, u32)> {
@@ -238,8 +177,6 @@ pub fn qwen2_latent_noise_spec(
 // Immutable Resolved Request Layout Shared by Admission & Execution
 // ============================================================================
 
-/// Immutable resolved reference entry & request layout shared by admission and execution.
-pub type Qwen2ResolvedRef = ResolvedImageRef;
 pub type Qwen2ResolvedLayout = ImageDitResolvedLayout;
 
 // ============================================================================
@@ -287,7 +224,7 @@ async fn run_qwen2_entrypoint<'r>(
     let t_req0 = std::time::Instant::now();
     let cfg: QwenImage2Config = req.config(DIT_SLOT)?;
     let vae_cfg: QwenImage21VaeConfig = req.config(VAE_SLOT)?;
-    let pdd_plan: Option<PddPlan> = req.config(QWEN2_PDD_SLOT).ok();
+    let pdd_plan: Option<PddPlan> = req.config(PDD_SLOT).ok();
     if layout.turbo && pdd_plan.is_none() {
         return Err(AuthorError::InvalidOp {
             op: "qwen_image_2::turbo".into(),
@@ -304,52 +241,31 @@ async fn run_qwen2_entrypoint<'r>(
         });
     }
 
-    let edit_frame = layout.edit_frame_parsed("qwen_image_2::edit_frame")?;
     let (eff_w, eff_h) = (layout.width, layout.height);
 
     // 1. Preprocess staged references for VLM + 4-channel RGBA QwenImage21VAE + edit preservation.
-    let mut media_handles: Vec<Media> = Vec::with_capacity(layout.references.len());
-    let mut ref_tensors: Vec<HostTensor> = Vec::with_capacity(layout.references.len());
-    let mut ref_grids: Vec<(u32, u32)> = Vec::with_capacity(layout.references.len());
-    let mut ref_digests: Vec<String> = Vec::with_capacity(layout.references.len());
-    let mut raw_edit_source: Option<SourceImage> = None;
-    let mut outpaint_mask: Option<Vec<u8>> = None;
-
-    for (idx, r) in layout.references.iter().enumerate() {
-        let img_handle = req.staged_image(&r.artifact_id)?;
-        let host_img = req.open_image(&img_handle).await?;
-        let (w, h, rgba, tw, th) =
-            (host_img.width(), host_img.height(), host_img.to_rgba8()?, r.prep_width, r.prep_height);
-        ref_digests.push(r.digest.clone());
-
-        let (vlm_rgb, vae_rgba) = if let Some(ef) = active_primary_edit_frame(
-            idx, layout.upscale, layout.has_edit_target, edit_frame, (w, h), (eff_w, eff_h),
-        ) {
-            let fill = match QWEN2_OUTPAINT_STRATEGY {
-                OutpaintStrategy::PaddedCanvas { fill } => fill,
-                _ => OutpaintFill::White,
-            };
-            let framed = prepare_conditioned_edit_frame_rgba_with_fill(
-                &rgba, (w, h), (eff_w, eff_h), (tw, th), &ef,
-                layout.has_edit_target && QWEN2_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste,
-                fill, "qwen_image_2",
-            )?;
-            outpaint_mask = framed.outpaint_mask;
-            if framed.edit_source.is_some() {
-                raw_edit_source = framed.edit_source;
-            }
-            (framed.vlm_rgb, framed.vae_rgba)
-        } else {
+    let prep_refs = prepare_staged_image_references(
+        req,
+        layout,
+        ImageRefPrepPolicy {
+            op_prefix: "qwen_image_2",
+            vae_in_channels: vae_cfg.in_channels,
+            patch_px: vae_scale,
+            outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+            outpaint_blend: QWEN2_OUTPAINT_BLEND,
+            allow_pixel_preserve: layout.has_edit_target,
+            stage_vlm_media: true,
+        },
+        |r, _| Ok((r.prep_width, r.prep_height)),
+        |rgba, (w, h), r| {
             let (r_rgba, r_rgb) = resize_rgba8_and_white_rgb8(
-                &rgba, w, h, tw, th, RoundingMode::TiesToEven, "qwen_image_2",
+                rgba, w, h, r.prep_width, r.prep_height, RoundingMode::TiesToEven, "qwen_image_2",
             )?;
-            (r_rgb, r_rgba)
-        };
-        let vlm_img = req.stage_host_image(HostImage::from_rgb8(tw, th, vlm_rgb)?)?;
-        media_handles.push(Media::Image(vlm_img));
-        ref_tensors.push(bytes_to_vae_bf16_nchw(&vae_rgba, 4, vae_cfg.in_channels, tw, th, "qwen_image_2::vae_ref")?);
-        ref_grids.push((th / vae_scale, tw / vae_scale));
-    }
+            Ok((r_rgba, Some(r_rgb), r.prep_width, r.prep_height))
+        },
+    )
+    .await?;
+    let ref_digests = layout.ref_digests(false, false);
 
     // 2. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
     let has_native_te = enter_text_encode_stage(req, TE_SLOT);
@@ -360,14 +276,21 @@ async fn run_qwen2_entrypoint<'r>(
                 add_special_tokens: false, parse_special: true, max_tokens: None, pad_to: None,
             })?
             .len() as u32;
-        let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, media_handles.len());
-        req.reusable()
-            .encode_text(TE_SLOT, &qwen_image_2_raw_encode(&formatted, &media_handles, drop_prefix, 0))
-            .await?
+        let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
+        let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
+        let te_spec = TextEncode::raw(&qwen3_vl::MODEL, &formatted)
+            .with_media(&prep_refs.vlm_media)
+            .with_taps(Taps::pre_final_norm())
+            .with_special(false, true)
+            .with_drop_prefix(drop_prefix)
+            .with_overflow(overflow);
+        req.reusable().encode_text(TE_SLOT, &te_spec).await?
     } else {
-        req.reusable()
-            .encode_text(TE_SLOT, &qwen_image_2_encode(&layout.effective_prompt, &media_handles, None, 0, 0))
-            .await?
+        let te_spec = TextEncode::chat(&qwen3_vl::MODEL, &layout.effective_prompt)
+            .with_media(&prep_refs.vlm_media)
+            .with_taps(Taps::pre_final_norm())
+            .with_special(false, true);
+        req.reusable().encode_text(TE_SLOT, &te_spec).await?
     };
     let te_ms = t_te0.elapsed().as_secs_f64() * 1000.0;
     req.tap("text.hidden", &encoded.hidden)?;
@@ -378,15 +301,15 @@ async fn run_qwen2_entrypoint<'r>(
     let has_padded_tokens = encoded.meta.kinds.iter().any(|&k| k == TokenKind::Pad);
 
     // 3. Encode optional reference images on device via unified Qwen-Image VAE.
-    let mut enc_refs = Vec::with_capacity(ref_tensors.len());
-    for ht in &ref_tensors {
+    let mut enc_refs = Vec::with_capacity(prep_refs.vae_inputs.len());
+    for ht in &prep_refs.vae_inputs {
         enc_refs.push(qwen_image_vae_encode_packed_on_request(req, VAE_SLOT, ht, &vae_cfg).await?);
     }
     let ref_latents = concat_optional_tensors(req, enc_refs, 1).await?;
 
     // 4. Derive 3-axis interleaved M-RoPE (`NdRope`) + block-causal prefix KV cache.
     let joint = build_joint_layout(
-        text_seq_len, (eff_h / vae_scale, eff_w / vae_scale), &ref_grids,
+        text_seq_len, (eff_h / vae_scale, eff_w / vae_scale), &prep_refs.grids,
         encoded.meta.image_pad_mask.as_deref(), has_padded_tokens, cfg.axes_dims_rope,
     )
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::build_joint_layout".into(), detail: e.to_string() })?;
@@ -473,8 +396,8 @@ async fn run_qwen2_entrypoint<'r>(
     let (out_w, out_h) = (decoded.width, decoded.height);
     let rgba = if layout.has_edit_target && !layout.upscale {
         preserve_outpaint_rgba8(
-            decoded.into_rgba8(), out_w, out_h, outpaint_mask.as_deref(),
-            raw_edit_source.as_ref(), "qwen_image_2::edit_preserve",
+            decoded.into_rgba8(), out_w, out_h, prep_refs.outpaint_mask.as_deref(),
+            prep_refs.edit_source.as_ref(), "qwen_image_2::edit_preserve",
         )?
     } else {
         decoded.into_rgba8()
@@ -496,18 +419,14 @@ async fn run_qwen2_entrypoint<'r>(
 // Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage` (0 Raw JSON!)
 // ============================================================================
 
-fn ef_rect(ef: &Option<cozy_model_catalog::shared::EditFrame>) -> Option<[f64; 4]> {
-    ef.as_ref().map(|e| [e.x, e.y, e.w, e.h])
-}
-
 fn qwen2_from_generate(i: &GenerateInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, false, ef_rect(&i.edit_frame))
+    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, false, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
 }
 fn qwen2_from_turbo(i: &GenerateTurboInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, true, ef_rect(&i.edit_frame))
+    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, true, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
 }
 fn qwen2_from_image(i: &ImageInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, ef_rect(&i.edit_frame))
+    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(CatalogEditFrame::to_rect))
 }
 fn qwen2_from_upscale(i: &UpscaleInput) -> ImageDitRequestInput {
     ImageDitRequestInput {
@@ -943,20 +862,20 @@ mod tests {
 
         let rev0 = store.revision();
         let slot_revs0 = store.slot_revisions();
-        assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
+        assert!(store.resolve(PDD_SLOT, "pdd_head.0.weight").is_err());
         let bad_first_lora = make_proj_lora("pdd_bad_first", 8, 8, 5.0);
         let bad_first_heads = make_heads(9.0);
         assert!(
             host.sync_loras_with_dim0_slices(
                 &bad_first_lora,
-                Some((QWEN2_PDD_SLOT, "pdd_head", Some(&bad_first_heads))),
-                Some((QWEN2_PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
+                Some((PDD_SLOT, "pdd_head", Some(&bad_first_heads))),
+                Some((PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
             )
             .is_err()
         );
         assert_eq!(store.revision(), rev0);
         assert_eq!(store.slot_revisions(), slot_revs0);
-        assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
+        assert!(store.resolve(PDD_SLOT, "pdd_head.0.weight").is_err());
         assert_eq!(
             eval_with_loras(&mut host, &mut harness, &empty),
             vec![1.0, 2.0, 3.0, 4.0]
@@ -966,8 +885,8 @@ mod tests {
         let heads_a = make_heads(2.0);
         host.sync_loras_with_dim0_slices(
             &lora_a,
-            Some((QWEN2_PDD_SLOT, "pdd_head", Some(&heads_a))),
-            Some((QWEN2_PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
+            Some((PDD_SLOT, "pdd_head", Some(&heads_a))),
+            Some((PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
         )
         .unwrap();
         let rev_a = store.revision();
@@ -983,8 +902,8 @@ mod tests {
         assert!(
             host.sync_loras_with_dim0_slices(
                 &lora_b_bad,
-                Some((QWEN2_PDD_SLOT, "pdd_head", Some(&heads_b))),
-                Some((QWEN2_PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
+                Some((PDD_SLOT, "pdd_head", Some(&heads_b))),
+                Some((PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
             )
             .is_err()
         );
@@ -995,7 +914,7 @@ mod tests {
             vec![2.0, 2.0, 3.0, 4.0]
         );
         let h0_after = store
-            .load_weight_bytes(QWEN2_PDD_SLOT, "pdd_head.0.weight")
+            .load_weight_bytes(PDD_SLOT, "pdd_head.0.weight")
             .unwrap();
         let vals_after: Vec<f32> = h0_after
             .chunks_exact(4)
@@ -1008,8 +927,8 @@ mod tests {
         assert!(
             host.sync_loras_with_dim0_slices(
                 &good_lora_b,
-                Some((QWEN2_PDD_SLOT, "pdd_head", Some(&bad_heads))),
-                Some((QWEN2_PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
+                Some((PDD_SLOT, "pdd_head", Some(&bad_heads))),
+                Some((PDD_SLOT, Some(serde_json::to_value(make_plan(4)).unwrap()))),
             )
             .is_err()
         );
@@ -1021,11 +940,11 @@ mod tests {
 
         host.sync_loras_with_dim0_slices(
             &empty,
-            Some((QWEN2_PDD_SLOT, "pdd_head", None)),
-            Some((QWEN2_PDD_SLOT, None)),
+            Some((PDD_SLOT, "pdd_head", None)),
+            Some((PDD_SLOT, None)),
         )
         .unwrap();
-        assert!(store.resolve(QWEN2_PDD_SLOT, "pdd_head.0.weight").is_err());
+        assert!(store.resolve(PDD_SLOT, "pdd_head.0.weight").is_err());
         assert_eq!(
             eval_with_loras(&mut host, &mut harness, &empty),
             vec![1.0, 2.0, 3.0, 4.0]

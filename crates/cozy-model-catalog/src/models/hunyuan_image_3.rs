@@ -1,23 +1,36 @@
 //! Built-in model specification for `_/hunyuan-image-3`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec,
+    NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec,
+    PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec,
+    RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia,
+    WeightsOutputSpec, entrypoint_spec,
+};
 use serde_json::Value;
 
-use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXT_RESULT_JSON};
+use crate::shared::{
+    IMAGE_RESULT_JSON, NATURAL_VISUAL_EDIT_RULES, NATURAL_VISUAL_RULES, OPT_FLOAT_TYPE_JSON,
+    OPT_INT_TYPE_JSON, RATIO_4_EXTRA_JSON, RETIRED_INSTRUCTIONS_KEEP_UNCHANGED, TEXT_RESULT_JSON,
+    quantize_entrypoint, weights_output,
+};
+
+const HY3_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}";
+const HY3_PICTURES_TYPE_JSON: &str = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 3, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, type_json = HY3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
+    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = HY3_PICTURES_TYPE_JSON)]
     pub pictures: Vec<Value>,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
-    #[cozy(ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(ge = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub guidance: Option<f64>,
     pub seed: Option<u64>,
 }
@@ -25,16 +38,16 @@ pub struct GenerateTurboInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 3, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, type_json = HY3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = "{\"list\":{\"fields\":[{\"name\":\"name\",\"type\":\"str\"},{\"name\":\"image\",\"type\":{\"asset\":\"image\"}}],\"name\":\"Picture\"}}")]
+    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images", type_json = HY3_PICTURES_TYPE_JSON)]
     pub pictures: Vec<Value>,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
-    #[cozy(ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(ge = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub guidance: Option<f64>,
     pub seed: Option<u64>,
 }
@@ -42,11 +55,11 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 3, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"图{n}\"}],\"max\":3,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 3, default, type_json = HY3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
+    #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choices(1, 2, 4, 8, 16), default = 4)]
     pub megapixels: i64,
@@ -65,126 +78,57 @@ pub struct ThinkInput {
     pub max_tokens: i64,
     #[cozy(default = true)]
     pub thinking: bool,
-    #[cozy(type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(type_json = OPT_FLOAT_TYPE_JSON)]
     pub temperature: Option<f64>,
-    #[cozy(type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(type_json = OPT_FLOAT_TYPE_JSON)]
     pub top_p: Option<f64>,
     pub seed: Option<u64>,
 }
 
-const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("tencent/hunyuan-image-3-instruct-distil@0.1.1"),
-        class: Some("HunyuanImage3"),
-        components: &["model"],
-        component_use: &[
-            ("paint", &["model"]),
-            ("pick_size", &["model"]),
-            ("think", &["model"]),
-        ],
-        lora_target: Some("model"),
-        loras: Some(&["model"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+const DISTIL_REF: &str = "tencent/hunyuan-image-3-instruct-distil@0.1.1";
+const INSTRUCT_REF: &str = "tencent/hunyuan-image-3-instruct@0.1.1";
+
+const HY3_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("paint", &["model"]),
+    ("pick_size", &["model"]),
+    ("think", &["model"]),
 ];
 
-const GENERATE_SLOTS: &[SlotSpec] = &[
+const fn hy3_slot(
+    name: &'static str,
+    required: bool,
+    default_ref: &'static str,
+    component_use: &'static [(&'static str, &'static [&'static str])],
+    needs: Option<&'static str>,
+) -> SlotSpec {
     SlotSpec {
-        name: "model",
+        name,
         kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("tencent/hunyuan-image-3-instruct@0.1.1"),
+        required,
+        default_ref: Some(default_ref),
         class: Some("HunyuanImage3"),
         components: &["model"],
-        component_use: &[
-            ("paint", &["model"]),
-            ("pick_size", &["model"]),
-            ("think", &["model"]),
-        ],
+        component_use,
         lora_target: Some("model"),
         loras: Some(&["model"]),
+        needs,
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
-    },
-];
+    }
+}
 
+const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[hy3_slot("model", true, DISTIL_REF, HY3_COMPONENT_USE, None)];
+const GENERATE_SLOTS: &[SlotSpec] = &[hy3_slot("model", true, INSTRUCT_REF, HY3_COMPONENT_USE, None)];
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "full",
-        kind: SlotKind::Checkpoint,
-        required: false,
-        default_ref: Some("tencent/hunyuan-image-3-instruct@0.1.1"),
-        class: Some("HunyuanImage3"),
-        components: &["model"],
-        component_use: &[
-            ("paint", &["model"]),
-            ("pick_size", &["model"]),
-            ("think", &["model"]),
-        ],
-        lora_target: Some("model"),
-        loras: Some(&["model"]),
-        needs: Some("!request.turbo"),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: false,
-        default_ref: Some("tencent/hunyuan-image-3-instruct-distil@0.1.1"),
-        class: Some("HunyuanImage3"),
-        components: &["model"],
-        component_use: &[
-            ("paint", &["model"]),
-            ("pick_size", &["model"]),
-            ("think", &["model"]),
-        ],
-        lora_target: Some("model"),
-        loras: Some(&["model"]),
-        needs: Some("request.turbo"),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    hy3_slot("full", false, INSTRUCT_REF, HY3_COMPONENT_USE, Some("!request.turbo")),
+    hy3_slot("model", false, DISTIL_REF, HY3_COMPONENT_USE, Some("request.turbo")),
 ];
-
-const THINK_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("tencent/hunyuan-image-3-instruct-distil@0.1.1"),
-        class: Some("HunyuanImage3"),
-        components: &["model"],
-        component_use: &[
-            ("think", &["model"]),
-        ],
-        lora_target: Some("model"),
-        loras: Some(&["model"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
+const THINK_SLOTS: &[SlotSpec] = &[hy3_slot("model", true, DISTIL_REF, &[("think", &["model"])], None)];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "nvfp4",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "w4a8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
+    weights_output("int8"),
+    weights_output("nvfp4"),
+    weights_output("w4a8"),
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
@@ -212,13 +156,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("hunyuan_image_3")
         .with_memoize(true, &["seed"])
         .with_result_json(TEXT_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -235,8 +173,8 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                 summary: Some("83B MoE think-and-paint text-to-image and multi-picture editing with HunyuanImage 3.0 Instruct and Distil."),
                 capabilities: &["t2i", "edit", "ref", "typography"],
                 styles: &["realistic", "illustration", "cinematic", "typography"],
-                rules: "You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).\nWrite crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.\nWhen reference images are attached, cite EVERY attached image naturally as `image 1`, `image 2`, ... (NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions.\nNever add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.",
-                edit_rules: Some("You are an image-editing prompt writer for modern flow-matching and diffusion image models (FLUX.2, FLUX.2-Klein, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).\nWrite a crisp, direct, concise single-paragraph editing instruction (typically 1-3 tight sentences — never bloated prose or a multi-paragraph scene essay):\n1. Cite EVERY attached image naturally as `image 1`, `image 2`, ... (with `image 1` as the edited target; NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` / `<edit:name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. Lead directly with the requested edit in concrete visual terms (target element, new material/color/action, lighting integration) and briefly state what remains unchanged (subject identity, pose, framing, untouched background and lighting).\n2. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.\n3. For text edits, quote the new text verbatim without echoing the replaced old wording as present in the image. Focus strictly on the requested edit and what to preserve — NEVER invent extraneous scene clutter, unrequested clothing/outfits, accessories, unrequested props, unsolicited signage, unsolicited text labels/captions, or empty buzzwords ('8k', 'masterpiece').\n4. Medium / style conversion & pose-only references: when the draft asks to change the visual medium (e.g., \"make it realistic\", \"real photo\", \"live action\", or the reverse), describe the finished result explicitly in the requested medium (for photorealism: a candid real-world camera photograph with natural skin texture, authentic fabrics, and physical lighting — explicitly NOT anime, an illustration, a 3D render, or CGI), list what stays (subject identity, pose, expression, clothing, framing, setting), and NEVER carry over or lock the source image’s original medium. When a picture is used solely as a pose or composition guide, explicitly state that `image N` is used ONLY as a pose/composition guide and forbid copying its drawing/rendering style, clothing, background, or face. Output only the prompt text."),
+                rules: NATURAL_VISUAL_RULES,
+                edit_rules: Some(NATURAL_VISUAL_EDIT_RULES),
                 ref_template: None,
                 t2v_template: None,
                 output: "text",
@@ -265,85 +203,45 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        export: "INT8",
-        fingerprint: "sha256:9f0d0f8772e927848304964f3348e48c550c1fd952b97e29a8d8e6292f4a1c01",
-        calibrate: None,
-        model_class: "HunyuanImage3",
-        component_use: &[
-            ("paint", &["model"]),
-            ("pick_size", &["model"]),
-            ("think", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["model"],
-            include: &["model.model.layers.*.self_attn.qkv_proj.weight", "model.model.layers.*.self_attn.o_proj.weight", "model.model.layers.*.mlp.shared_mlp.*_proj.weight", "model.model.layers.*.mlp.experts.*.*_proj.weight", "model.lm_head.weight"],
-            exclude: &[],
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "nvfp4",
-        lane: "nvfp4",
-        export: "NVFP4",
-        fingerprint: "sha256:4a90d6e095a93e6126c16465cf487779f59d7023c42a3db9d51b2c7c8949e902",
-        calibrate: None,
-        model_class: "HunyuanImage3",
-        component_use: &[
-            ("paint", &["model"]),
-            ("pick_size", &["model"]),
-            ("think", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["model"],
-            include: &["model.model.layers.*.self_attn.qkv_proj.weight", "model.model.layers.*.self_attn.o_proj.weight", "model.model.layers.*.mlp.shared_mlp.*_proj.weight", "model.model.layers.*.mlp.experts.*.*_proj.weight", "model.lm_head.weight"],
-            exclude: &[],
-            encodings: &[
-                ("model.model.layers.*.mlp.experts.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "w4a8",
-        lane: "w4a8",
-        export: "W4A8",
-        fingerprint: "sha256:88f4c17a65c1b299272b85f2b67c5c75a8a730b65c38b0a1a5f42228430b8303",
-        calibrate: None,
-        model_class: "HunyuanImage3",
-        component_use: &[
-            ("paint", &["model"]),
-            ("pick_size", &["model"]),
-            ("think", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["model"],
-            include: &["model.model.layers.*.self_attn.qkv_proj.weight", "model.model.layers.*.self_attn.o_proj.weight", "model.model.layers.*.mlp.shared_mlp.*_proj.weight", "model.model.layers.*.mlp.experts.*.*_proj.weight", "model.lm_head.weight"],
-            exclude: &[],
-            encodings: &[
-                ("model.model.layers.*.mlp.experts.*", "w4a8.convrot"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+const HY3_INCLUDE: &[&str] = &[
+    "model.model.layers.*.self_attn.qkv_proj.weight",
+    "model.model.layers.*.self_attn.o_proj.weight",
+    "model.model.layers.*.mlp.shared_mlp.*_proj.weight",
+    "model.model.layers.*.mlp.experts.*.*_proj.weight",
+    "model.lm_head.weight",
 ];
 
-const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
-    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
-    RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
+const fn hy3_recipe(
+    name: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encodings: &'static [(&'static str, &'static str)],
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane: name,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "HunyuanImage3",
+        component_use: HY3_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding: "int8.convrot",
+            components: &["model"],
+            include: HY3_INCLUDE,
+            exclude: &[],
+            encodings,
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
+const RECIPES: &[RecipeSpec] = &[
+    hy3_recipe("int8", "INT8", "sha256:9f0d0f8772e927848304964f3348e48c550c1fd952b97e29a8d8e6292f4a1c01", &[]),
+    hy3_recipe("nvfp4", "NVFP4", "sha256:4a90d6e095a93e6126c16465cf487779f59d7023c42a3db9d51b2c7c8949e902", &[("model.model.layers.*.mlp.experts.*", "nvfp4")]),
+    hy3_recipe("w4a8", "W4A8", "sha256:88f4c17a65c1b299272b85f2b67c5c75a8a730b65c38b0a1a5f42228430b8303", &[("model.model.layers.*.mlp.experts.*", "w4a8.convrot")]),
 ];
 
 /// Canonical specification for `_/hunyuan-image-3`.
@@ -388,5 +286,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: None,
     recipes: RECIPES,
-    retired_fields: RETIRED_FIELDS,
+    retired_fields: RETIRED_INSTRUCTIONS_KEEP_UNCHANGED,
 };

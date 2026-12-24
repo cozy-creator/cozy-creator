@@ -6,6 +6,7 @@ import { appearanceQuery, projectQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useProjectId } from "../app/project"
 import { say } from "../ui/notes"
+import { Copyable } from "../ui/Copyable"
 import { DrawerFrame } from "./Drawer"
 import { vaultQuery, VaultBody } from "./ProjectVault"
 import { AppearanceChoice } from "./Settings"
@@ -68,6 +69,20 @@ function Look({ id, locked }: { id: string; locked: boolean }) {
   )
 }
 
+/** Where an app that speaks OpenAI's Responses API uses its models (cl-1485). */
+function Apps({ id }: { id: string }) {
+  const { client } = useConnection()
+  // Opened from another computer, this page's own address isn't Calcifer's.
+  if (client.transport.channel) return null
+  return (
+    <Section title="Use in other apps">
+      <p className="muted">Give an app on this computer this address as its OpenAI base URL, and chat with this project's models from there. If it asks for an API key, type anything.</p>
+      <Copyable text={`${window.location.origin}/v1/projects/${encodeURIComponent(id)}/openai`} />
+      <p className="muted">It works while Cozy is running. Its answers are saved in this project, and one made on a rented machine costs money.</p>
+    </Section>
+  )
+}
+
 /** Its folder moved to the trash, whole, after an in-place confirm that names it (cl-1097). A locked one needs no passphrase. */
 function Delete({ id, path }: { id: string; path: string }) {
   const { client, status } = useConnection()
@@ -110,6 +125,7 @@ export function ProjectSettings() {
       <Name id={id} path={vault.path} encryptedOpen={vault.encrypted && !locked} />
       <Look id={id} locked={locked} />
       <Section title="Encryption"><VaultBody key={id} id={id} /></Section>
+      <Apps id={id} />
       <Delete id={id} path={vault.path} />
     </DrawerFrame>
   )
