@@ -108,7 +108,7 @@ function sourceKey(store: CanvasStore, view: NodeRecord, c: Character, look: Loo
     if (!imageRaw(store, view.localName, raw)) throw new Error("Remove the non-image reference " + raw + " before preparing this Character.")
     return pin
   })
-  return JSON.stringify([look.prompt, pins])
+  return JSON.stringify(pins)
 }
 
 export async function generate(store: CanvasStore, view: NodeRecord, character: Character, look: Look, connection: Connection) {
