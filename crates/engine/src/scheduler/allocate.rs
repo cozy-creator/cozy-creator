@@ -978,7 +978,7 @@ fn feasible_widths(
         .filter(|g| {
             let s = gpu_by_id[*g];
             s.total_vram_bytes >= job.per_rank_vram_bytes
-                && (!s.idle || s.avail_vram_bytes >= job.free_vram_bytes)
+                && s.avail_vram_bytes >= job.free_vram_bytes
         })
         .cloned()
         .collect();
@@ -1460,7 +1460,7 @@ fn find_drain_target(
         .filter(|g| {
             let s = gpu_by_id[*g];
             s.total_vram_bytes >= job.per_rank_vram_bytes
-                && (!s.idle || s.avail_vram_bytes >= job.free_vram_bytes)
+                && s.avail_vram_bytes >= job.free_vram_bytes
         })
         .cloned()
         .collect();

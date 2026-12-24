@@ -467,9 +467,6 @@ pub(crate) const ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES: u64 = 400 * 1024 * 1024
 /// this working floor while isolated custom-GPU workers demand their real weights + runtime
 /// footprint (bounded by usable GPU capacity) (`P1-10`, `B5`).
 const STRASSEN_STREAMING_ADMISSION_CAP_BYTES: u64 = 4 << 30;
-/// What an idle GPU has free at least for a model run to be sent there: with less, no worker has room for CUDA and its reserve.
-/// A run starts with this little only where waiting would bring no more (`Core::asks`), and its worker knows what it really needs.
-const LEAST_VRAM_BYTES: u64 = 512 << 20;
 const STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES: u64 = 512 << 20;
 const STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES: u64 = 4 << 30;
 
@@ -2374,7 +2371,7 @@ impl Pool {
             let read = |gpu: &PhysicalGpuId| {
                 let (asked, read) = platform::gpu::reading_asked(gpu.as_str())?;
                 let ours = read.processes.and_then(|processes| processes.get(workers.get(gpu)?).copied());
-                Some((gpu.clone(), FreeMemory { asked, free: read.free, others: ours.map(|ours| read.used.saturating_sub(ours)) }))
+                Some((gpu.clone(), FreeMemory { asked, free: read.free, used: read.used, others: ours.map(|ours| read.used.saturating_sub(ours)) }))
             };
             pool.scheduler.free_memory_read(pool.gpu_ids.iter().filter_map(read).collect());
         };
@@ -3269,14 +3266,15 @@ impl Pool {
         }
         let job_id = self.host_budget.alloc_job_id();
         let (tx, rx) = std::sync::mpsc::channel();
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
         let spec = JobSpec {
             id: job_id,
             priority: JobPriority::Background,
             model_key: plan.construction.clone(),
             allowed_widths: vec![1],
             is_gang_capable: false,
-            per_rank_vram_bytes: self
-                .plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref()),
+            per_rank_vram_bytes,
+            needs_vram_bytes: Some(per_rank_vram_bytes),
             concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, held.record.native_executor.as_ref()),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
@@ -4619,7 +4617,6 @@ impl Pool {
             allowed_widths,
             is_gang_capable,
             per_rank_vram_bytes,
-            least_vram_bytes: Some(LEAST_VRAM_BYTES.min(per_rank_vram_bytes)),
             needs_vram_bytes: record.needs_vram,
             concurrent_vram_bytes,
             per_rank_host_ram_bytes,
@@ -6689,16 +6686,15 @@ impl Pool {
                     }
                     let job_id = pool.host_budget.alloc_job_id();
                     let (tx, rx) = std::sync::mpsc::channel();
+                    let per_rank_vram_bytes = pool.plan_per_rank_vram_bytes(&plan, held.record.native_executor.as_ref());
                     let spec = JobSpec {
                         id: job_id,
                         priority: JobPriority::Background,
                         model_key: plan.construction.clone(),
                         allowed_widths: vec![1],
                         is_gang_capable: false,
-                        per_rank_vram_bytes: pool.plan_per_rank_vram_bytes(
-                            &plan,
-                            held.record.native_executor.as_ref(),
-                        ),
+                        per_rank_vram_bytes,
+                        needs_vram_bytes: Some(per_rank_vram_bytes),
                         concurrent_vram_bytes: plan_concurrent_vram_bytes(
                             &plan,
                             held.record.native_executor.as_ref(),
@@ -10147,7 +10143,7 @@ mod option_b_pool_tests {
 
         // Strassen streaming admission is capped at 4 GiB per rank; uncapped demand adds activation overhead (`B5`).
         let h3_spec = pool48.build_job_spec(&engine, &accept("r-h3", api::machine::RequestPriority::Background), &held_h3, &mk_plan(&held_h3, 24 * GIB));
-        assert_eq!((h3_spec.per_rank_vram_bytes, h3_spec.least_vram_bytes, h3_spec.concurrent_vram_bytes), (4 * GIB, Some(GIB / 2), 27 * GIB));
+        assert_eq!((h3_spec.per_rank_vram_bytes, h3_spec.concurrent_vram_bytes), (4 * GIB, 27 * GIB));
         let h3_cap6 = pool6.build_job_spec(&engine, &accept("r-h3-6g", api::machine::RequestPriority::Background), &held_h3, &mk_plan(&held_h3, 24 * GIB));
         assert_eq!(h3_cap6.per_rank_vram_bytes, 4 * GIB);
 
@@ -10269,7 +10265,7 @@ mod option_b_pool_tests {
         }
         /// The monitor read the GPU: what is free there, and what other programs hold if the driver tells.
         fn reads(&self, free: u64, others: Option<u64>) {
-            self.service.pool().unwrap().scheduler().free_memory_read(vec![(PhysicalGpuId::new("GPU-one"), FreeMemory { asked: Instant::now(), free, others })]);
+            self.service.pool().unwrap().scheduler().free_memory_read(vec![(PhysicalGpuId::new("GPU-one"), FreeMemory { asked: Instant::now(), free, used: others.unwrap_or(0), others })]);
         }
         fn waits(&self, id: &str, why: &str) {
             let until = Instant::now() + std::time::Duration::from_secs(10);

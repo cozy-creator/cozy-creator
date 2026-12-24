@@ -111,7 +111,8 @@ pub(crate) struct FreeMemory {
     /// Just before the driver was asked.
     pub(crate) asked: std::time::Instant,
     pub(crate) free: u64,
-    /// What other programs than its worker hold; none: the driver doesn't say.
+    pub(crate) used: u64,
+    /// What other programs than its worker hold; none: the driver doesn't list the worker.
     pub(crate) others: Option<u64>,
 }
 
@@ -249,10 +250,8 @@ pub struct JobSpec {
     pub cold_load_ms: u64,
     /// What each of its GPUs has for it, as long as one in service may.
     pub per_rank_vram_bytes: u64,
-    /// What it starts with when every GPU in service is idle and has less than that; none: it waits.
-    #[serde(default)]
-    pub least_vram_bytes: Option<u64>,
-    /// What its worker said each of its GPUs must have for it, once one refused it for less.
+    /// What each of its GPUs must have for it: its worker said so, once one refused it for less. None: it starts with less than the
+    /// above where waiting would bring no more.
     #[serde(default)]
     pub needs_vram_bytes: Option<u64>,
     /// Uncapped per-rank VRAM demand (weights + KV cache / activation & runtime overhead).
@@ -301,7 +300,6 @@ impl Default for JobSpec {
             workload_tokens: 0,
             cold_load_ms: 0,
             per_rank_vram_bytes: 0,
-            least_vram_bytes: None,
             needs_vram_bytes: None,
             concurrent_vram_bytes: 0,
             per_rank_host_ram_bytes: 0,

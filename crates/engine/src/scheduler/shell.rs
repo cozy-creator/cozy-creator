@@ -2075,11 +2075,12 @@ impl Reactor {
     /// Gives the core the latest reading of each GPU that no job is on, unless its worker reported since: what is free and what
     /// the worker can give back count together only as of one moment.
     fn take_readings(&mut self) {
-        for (gpu, FreeMemory { asked, free, others }) in self.readings.clone() {
+        for (gpu, FreeMemory { asked, free, used, others }) in self.readings.clone() {
             let Some(r) = self.core.gpus.get(&gpu).filter(|r| !matches!(r.state, GpuState::Busy { .. })) else { continue };
             let clear_reclaimable = self.releasing(&gpu);
-            // While a worker lets go of memory, what it still holds isn't known.
-            let others_bytes = others.filter(|_| !clear_reclaimable);
+            // The driver lists a worker once it uses the GPU: until its first report it holds nothing. While it lets go of memory,
+            // what it still holds isn't known.
+            let others_bytes = others.or((!r.worker_reported).then_some(used)).filter(|_| !clear_reclaimable);
             let same = r.nvml_free == Some(free) && r.others == others_bytes;
             if same || r.nvml_free.is_some() && self.known.get(&gpu).is_some_and(|at| *at >= asked) {
                 continue;
@@ -6195,15 +6196,15 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == GIB)));
 
         let (reply, rx) = mpsc::channel();
-        let spec = JobSpec { id: JobId(1), model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, ..JobSpec::default() };
+        let spec = JobSpec { id: JobId(1), model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, needs_vram_bytes: Some(9 * GIB), ..JobSpec::default() };
         let meta = JobMeta { request_id: "held".into(), ..Default::default() };
         sched.submit_job(spec, meta, JobAction::GangInvoke { payload: make_gang_payload("held", "qwen4"), reply });
         assert!(wait_until(Duration::from_secs(2), || !sched.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
 
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 6 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 6 * GIB, used: 6 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "it started without the memory it needs");
         assert_eq!(sched.short_of_memory(JobId(1)), Some((gpu_id(0), 8 * GIB, 9 * GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 7 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 7 * GIB, used: 5 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("the queued job never started").expect("the queued job failed").ok);
         sched.stop();
     }
@@ -6217,7 +6218,7 @@ mod tests {
         let sends = Arc::clone(&sched);
         let send = move || {
             let (reply, rx) = mpsc::channel();
-            let spec = JobSpec { id: JobId(1), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, ..JobSpec::default() };
+            let spec = JobSpec { id: JobId(1), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, needs_vram_bytes: Some(9 * GIB), ..JobSpec::default() };
             sends.submit_job(spec, JobMeta { request_id: "r1".into(), ..Default::default() }, JobAction::GangInvoke { payload: make_gang_payload("r1", "m"), reply });
             rx
         };
@@ -6231,11 +6232,11 @@ mod tests {
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
         sp.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: 20 * GIB, quiescent: true, ..Default::default() });
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 20 * GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, used: 22 * GIB, others: None })]);
         let rx = send();
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent to a GPU another program holds");
         assert_eq!(sched.short_of_memory(JobId(1)), Some((gpu_id(0), 2 * GIB, 9 * GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, used: 4 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
         sched.stop();
     }
@@ -6248,10 +6249,10 @@ mod tests {
         let asked = Instant::now();
         sp.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: GIB, varena_reclaimable_bytes: 7 * GIB, quiescent: true, ..Default::default() });
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: asked, free: 8 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: asked, free: 8 * GIB, used: 16 * GIB, others: None })]);
         let rx = send();
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent with 8 GiB, and it needs 9");
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, used: 22 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
         sched.stop();
     }
@@ -6265,11 +6266,24 @@ mod tests {
         sched.free_memory_read(vec![]);
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent before anyone knew what is free");
         sp.before_first_reading.store(false, Ordering::Release);
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, used: 22 * GIB, others: None })]);
         assert!(wait_until(Duration::from_secs(3), || sched.short_of_memory(JobId(1)) == Some((gpu_id(0), 2 * GIB, 9 * GIB))));
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "sent to a GPU another program holds");
-        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, others: None })]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, used: 4 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sched.stop();
+    }
+
+    /// The driver doesn't list a worker that hasn't used its GPU: what a run may need there is known all the same.
+    #[test]
+    fn a_job_no_card_can_hold_ends_before_any_job_ran() {
+        let (_sp, sched, _) = one_gpu(false);
+        let (reply, rx) = mpsc::channel();
+        let spec = JobSpec { id: JobId(1), model_key: "m".into(), allowed_widths: vec![1], needs_vram_bytes: Some(23 * GIB), ..JobSpec::default() };
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, used: 2 * GIB, others: None })]);
+        sched.submit_job(spec, JobMeta { request_id: "r1".into(), ..Default::default() }, JobAction::GangInvoke { payload: make_gang_payload("r1", "m"), reply });
+        let ended = rx.recv_timeout(Duration::from_secs(3)).expect("it waits for what no card has").unwrap_err().to_string();
+        assert!(ended.contains("it needs 23.00 GiB free, and 22.00 GiB is the most"), "{ended}");
         sched.stop();
     }
 
@@ -6285,7 +6299,7 @@ mod tests {
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)));
         let send = |id: u64, need: u64, payload: Box<GangInvokePayload>| {
             let (reply, rx) = mpsc::channel();
-            let spec = JobSpec { id: JobId(id), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: need, ..JobSpec::default() };
+            let spec = JobSpec { id: JobId(id), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: need, needs_vram_bytes: Some(need), ..JobSpec::default() };
             let meta = JobMeta { request_id: format!("r{id}"), ..Default::default() };
             sched.submit_job(spec, meta, JobAction::GangInvoke { payload, reply });
             rx
@@ -6314,7 +6328,7 @@ mod tests {
                 sampler.update_warm_models(gpu_id(0), 1, vec![]);
                 assert!(wait_until(Duration::from_secs(2), || at.load(Ordering::Acquire) == 2), "the scheduler didn't stop");
             }
-            sampler.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 9 * GIB, others: None })]);
+            sampler.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 9 * GIB, used: 15 * GIB, others: None })]);
             if !behind {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -6350,7 +6364,7 @@ mod tests {
         assert!(sp.hello_hooks.lock().unwrap().is_empty(), "the worker let go of nothing");
         // The other program ends.
         assert!(wait_until(Duration::from_secs(2), || {
-            sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, others: None })]);
+            sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, used: 4 * GIB, others: None })]);
             sched.short_of_memory.read().unwrap().is_empty()
         }), "{how:?}, behind={behind}: never started");
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
@@ -6429,6 +6443,7 @@ mod tests {
                 model_key: "flux3-klein".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 10 * GIB,
+                needs_vram_bytes: Some(10 * GIB),
                 per_rank_host_ram_bytes: 2 * GIB,
                 ..JobSpec::default()
             },
@@ -6799,6 +6814,7 @@ mod tests {
                 model_key: "oversized-grandchild".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 10 * GIB,
+                needs_vram_bytes: Some(10 * GIB),
                 per_rank_host_ram_bytes: 2 * GIB,
                 ..JobSpec::default()
             },
@@ -6824,8 +6840,8 @@ mod tests {
             }
         };
         assert!(
-            big_err.contains("insufficient free VRAM"),
-            "expected insufficient free VRAM refusal, got: {big_err}"
+            big_err.contains("insufficient GPU memory"),
+            "expected insufficient GPU memory refusal, got: {big_err}"
         );
 
         // Smaller grandchild (4 GiB <= 6 GiB free) with Background priority runs cleanly as
