@@ -355,12 +355,17 @@ fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeS
     project.folder.reading_lock(|lock| {
         let (mut known, mut refused) = (Known::default(), BTreeSet::new());
         let Some((held, last)) = lock.asset(name).and_then(|held| Some((held, held.by_id(answer)?))) else { return (known, refused) };
-        for (_, turn) in chat::line(held, last).0.iter().rev() {
+        let line = chat::line(held, last).0;
+        // It has read a box as long as it's still sent that.
+        let summed = line.len() - chat::sent(&line, None).0.len();
+        for (at, (_, turn)) in line.iter().rev().enumerate() {
             if turn.asks() {
                 refused.clear();
             }
             for (call, did) in turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))) {
-                known.learns(did);
+                if at >= summed {
+                    known.learns(did);
+                }
                 refused.extend(did.refused.iter().map(|name| (call.name.clone(), name_key(name))));
             }
         }

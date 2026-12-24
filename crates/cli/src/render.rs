@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn durable_recovery_requires_the_same_take() {
         let mut job = shot("requested", None);
-        let pending = TakeNow { id: job.id.clone(), number: None, run: Some(9), queued: true, asked: None, after: None, character_look: None };
+        let pending = TakeNow { id: job.id.clone(), number: None, run: Some(9), queued: true, asked: None, after: None, character_look: None, summing: false, summary: None };
         assert!(!recovered(&mut job, &[pending], &[]).unwrap());
         assert_eq!(job.run, Some(9));
         let mut version: VersionPrefix = serde_json::from_value(json!({
