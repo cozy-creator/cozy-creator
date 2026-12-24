@@ -51,7 +51,7 @@ const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 /// Standard WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 /// Default WIT contract version recorded when none is explicitly provided.
-pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:plugin@0.2.0";
+pub(crate) const DEFAULT_WIT_VERSION: &str = "cozy:package@0.3.0";
 
 const INDEX_FILE: &str = "installed.json";
 const MODULE_FILE: &str = "module.wasm";
@@ -210,7 +210,8 @@ impl InstalledWasm {
         let package = format!("local/{pkg_name}");
         let (interface_doc, interface) = match sibling_interface {
             Some(path) => {
-                let doc = PackagesStore::read_local_interface(path)?;
+                let mut doc = PackagesStore::read_local_interface(path)?;
+                default_weightless_wasm_accelerator(&mut doc);
                 let iface = validate_interface(&doc)?;
                 (doc, iface)
             }
@@ -236,6 +237,31 @@ impl InstalledWasm {
             interface,
             signature: None,
         })
+    }
+}
+
+fn default_weightless_wasm_accelerator(doc: &mut Value) {
+    if api::interface::uses_custom_gpu_kernels(doc) {
+        return;
+    }
+    for key in ["functions", "entrypoints"] {
+        if let Some(list) = doc.get_mut(key).and_then(Value::as_array_mut) {
+            for func in list {
+                let Some(obj) = func.as_object_mut() else {
+                    continue;
+                };
+                if obj.contains_key("accelerator") {
+                    continue;
+                }
+                let has_models = obj
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .is_some_and(|m| !m.is_empty());
+                if !has_models {
+                    obj.insert("accelerator".into(), Value::Bool(false));
+                }
+            }
+        }
     }
 }
 
@@ -1326,7 +1352,7 @@ mod tests {
                 wasm_bytes: wasm.clone(),
                 expected_sha256: Some(expected_sha.clone()),
                 interface_doc: sample_interface(),
-                wit_version: Some("cozy:plugin@0.2.0".into()),
+                wit_version: Some("cozy:package@0.3.0".into()),
                 signature: Some(json!({ "alg": "ml-dsa-65", "sig": "deadbeef" })),
                 origin: Some("local".into()),
             })
@@ -1556,7 +1582,7 @@ mod tests {
                 wasm_bytes: sample_wasm(),
                 expected_sha256: None,
                 interface_doc: sample_interface(),
-                wit_version: Some("cozy:plugin@0.2.0".into()),
+                wit_version: Some("cozy:package@0.3.0".into()),
                 signature: None,
                 origin: Some("local".into()),
             })

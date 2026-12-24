@@ -644,23 +644,45 @@ impl Runs {
                 );
             }
             if let Some(value) = &mut value {
-                rewrite_assets(
-                    value,
-                    api::interface::result(declaration)
-                        .ok_or_else(|| Error::internal("custody_corrupt", "The package did not declare a result schema for this entrypoint."))?,
-                    "",
-                    stored::RunProductOp::Set,
-                    0,
-                    &references,
-                    &mut products,
-                )?;
+                if let Some(result_schema) = api::interface::result(declaration) {
+                    rewrite_assets(
+                        value,
+                        result_schema,
+                        "",
+                        stored::RunProductOp::Set,
+                        0,
+                        &references,
+                        &mut products,
+                    )?;
+                } else if !references.is_empty() {
+                    return Err(Error::internal(
+                        "custody_corrupt",
+                        "The package did not declare a result schema for this entrypoint.",
+                    ));
+                }
             }
         }
-        let output_entries = output_entries(&products)?;
         // The log's published products keep their sequences; the result publishes only what
         // the log does not already show, after them.
         let mut events = self.product_events(record)?;
         let shown: Vec<_> = events.iter().filter_map(|e| e.product.clone()).collect();
+        let mut manifest_products = products.clone();
+        let mut latest_shown: BTreeMap<(String, i32, u32), stored::RunProduct> = BTreeMap::new();
+        for p in &shown {
+            let idx = if p.op == stored::RunProductOp::Append as i32 { p.index } else { 0 };
+            latest_shown.insert((p.output.clone(), p.op, idx), p.clone());
+        }
+        for ((out, op, idx), p) in latest_shown {
+            let present = manifest_products.iter().any(|existing| {
+                existing.output == out
+                    && existing.op == op
+                    && (existing.op != stored::RunProductOp::Append as i32 || existing.index == idx)
+            });
+            if !present {
+                manifest_products.push(p);
+            }
+        }
+        let output_entries = output_entries(&manifest_products)?;
         // An observer that last saw it queued still sees it start before it ends.
         if record.running_revision > 0 {
             events.push(stored::LogEvent {
@@ -826,13 +848,58 @@ impl Runs {
         output: &str,
         index: Option<u32>,
     ) -> Result<OutputSnapshot, Error> {
-        let absent = || Error::not_found("output_not_found", "this machine has no such run or output");
         let record = self.record(actor, id)?;
+        self.open_output_record(&record, output, index)
+    }
+
+    /// One output of an internal child execution owned by `actor` (used by in-process `.wasm`).
+    pub(crate) fn open_output_for_actor(
+        &self,
+        actor: &str,
+        exec_id: &str,
+        output: &str,
+        index: Option<u32>,
+    ) -> Result<OutputSnapshot, Error> {
+        let record = self.service.engine.get(exec_id).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Error::not_found("output_not_found", "this machine has no such run or output"),
+            _ => problem(error),
+        })?;
+        if record.submission.as_ref().is_some_and(|s| !s.actor.is_empty() && s.actor != actor) {
+            return Err(Error::not_found("output_not_found", "this machine has no such run or output"));
+        }
+        if !scope_allows(&record) {
+            return Err(Error::forbidden("private_storage_scope", "the run belongs to another project storage scope"));
+        }
+        self.open_output_record(&record, output, index)
+    }
+
+    /// Decode the terminal [`v1::Outcome`] (including `result` and `outputs`) of child `exec_id`.
+    pub(crate) fn child_outcome(&self, exec_id: &str) -> Result<v1::Outcome, Error> {
+        let record = self.service.engine.get(exec_id).map_err(problem)?;
+        let page = self.terminal(&record)?;
+        let mut log = Log::default();
+        for event in page.events {
+            if let Some(ev) = log.event(event) {
+                if let v1::Event::Outcome(outcome) = ev.event {
+                    return Ok(outcome);
+                }
+            }
+        }
+        Err(Error::internal("custody_corrupt", "child terminal page missing outcome event"))
+    }
+
+    fn open_output_record(
+        &self,
+        record: &Execution,
+        output: &str,
+        index: Option<u32>,
+    ) -> Result<OutputSnapshot, Error> {
+        let absent = || Error::not_found("output_not_found", "this machine has no such run or output");
         let terminal = record.state.terminal();
         let events = if terminal {
-            self.terminal(&record)?.events
+            self.terminal(record)?.events
         } else {
-            self.product_events(&record)?
+            self.product_events(record)?
         };
         let (op, position) = match index {
             Some(index) => (
@@ -1870,7 +1937,7 @@ pub(super) mod lease_tests {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
-            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            wasm_memo: Default::default(),
             need_fetches: Default::default(),
         };
         (runs, pool)

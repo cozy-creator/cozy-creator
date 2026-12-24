@@ -687,7 +687,7 @@ pub(crate) fn wire_runs(
             .map_err(|e| io::Error::other(e.0))?,
         contexts: Default::default(),
         projection: Default::default(),
-        workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+        wasm_memo: Default::default(),
         need_fetches: Default::default(),
     });
     service.engine.on_settled(Box::new({
@@ -699,9 +699,6 @@ pub(crate) fn wire_runs(
         }
     }));
     crate::calls::Calls::configure(service, machine.clone(), Some(&runs))?;
-    if let Err(error) = runs.workflows.sweep_stale_leases(&service.engine) {
-        tracing::warn!("startup workflow lease sweep failed: {error}");
-    }
     if service.engine.sealed_vault().is_none() {
         runs.restore_warm_sets()?;
         crate::runs::resume(&runs)?;
@@ -747,32 +744,6 @@ fn start_api(
     })?;
     crate::machine::identity::write_atomic(&root.join("api-ready.json"), &ready, 0o600)?;
     let runtime = machine_runtime()?;
-    if service.engine.sealed_vault().is_some() {
-        // Sealed-vault scopes unlock asynchronously after boot (`POST /v1/vault-scopes/{scope}/unlock`,
-        // which signals `activity::status_changed()`). Sweep orphaned `wf-*` leases from earlier
-        // crashed Engine sessions once per newly unlocked scope.
-        let mut status_rx = crate::activity::status_changes();
-        let engine_weak = Arc::downgrade(&service.engine);
-        let workflows_weak = Arc::downgrade(&runs.workflows);
-        runtime.spawn(async move {
-            while status_rx.changed().await.is_ok() {
-                let (Some(engine), Some(workflows)) =
-                    (engine_weak.upgrade(), workflows_weak.upgrade())
-                else {
-                    break;
-                };
-                if !workflows.has_unswept_scopes(&engine) {
-                    continue;
-                }
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(error) = workflows.sweep_stale_leases(&engine) {
-                        tracing::warn!("sealed-scope workflow lease sweep failed: {error}");
-                    }
-                })
-                .await;
-            }
-        });
-    }
     std::thread::Builder::new()
         .name("machine-api".into())
         .spawn(move || {

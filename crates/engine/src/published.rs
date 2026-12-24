@@ -1491,7 +1491,7 @@ impl Publisher {
 
     /// Install a `.wasm` package generation from a controller-pushed object (`request.wasm_object`)
     /// or Hub download URL, verifying `\0asm` magic, 32 MiB cap, and exact SHA-256 before binding
-    /// `NativeExecutor::StrassenWasm`.
+    /// `NativeExecutor::InProcessWasm` (for weightless packages) or `NativeExecutor::StrassenWasm`.
     fn install_wasm(
         &self,
         service: &Service,
@@ -1526,38 +1526,59 @@ impl Publisher {
         })?;
         let uses_custom_gpu_kernels = artifact_tier.requires_isolated_gpu_worker()
             || api::interface::uses_custom_gpu_kernels(&card.interface);
-        let runtime = crate::native_executor::NativeDiscovery::from_env()
-            .select_runtime_for_wasm(&request.package)
-            .map_err(|refusal| (refusal.code, refusal.detail))?;
+        let weightless = !uses_custom_gpu_kernels && is_weightless_wasm_interface(&card.interface);
         let origin = request.origin();
-        let mut id_doc = json!({
-            "native": if uses_custom_gpu_kernels {
-                "cozy-wasm-gpu-worker"
-            } else {
-                "cozy-runtime-wasm"
-            },
-            "binary": runtime.binary,
-            "package": request.package,
-            "release": release,
-            "interface": card.interface,
-            "wasm_sha256": expected_sha,
-            "hub": origin,
-        });
-        if runtime.multi_call {
-            id_doc["multi_call"] = json!(true);
-        }
-        if uses_custom_gpu_kernels {
-            id_doc["uses_custom_gpu_kernels"] = json!(true);
-        }
-        let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
-        let gen_dir = service.catalog.root().join(&identity);
-        let wasm_dest = gen_dir.join("module.wasm");
-        let native = crate::native_executor::NativeExecutor::StrassenWasm {
-            binary: runtime.binary,
-            multi_call: runtime.multi_call,
-            wasm_module: wasm_dest.clone(),
-            wasm_sha256: expected_sha.clone(),
-            uses_custom_gpu_kernels,
+        let (identity, gen_dir, wasm_dest, native) = if weightless {
+            let id_doc = json!({
+                "native": "engine-wasm-in-process",
+                "package": request.package,
+                "release": release,
+                "interface": card.interface,
+                "wasm_sha256": expected_sha,
+                "hub": origin,
+            });
+            let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
+            let gen_dir = service.catalog.root().join(&identity);
+            let wasm_dest = gen_dir.join("module.wasm");
+            let native = crate::native_executor::NativeExecutor::InProcessWasm {
+                wasm_module: wasm_dest.clone(),
+                wasm_sha256: expected_sha.clone(),
+            };
+            (identity, gen_dir, wasm_dest, native)
+        } else {
+            let runtime = crate::native_executor::NativeDiscovery::from_env()
+                .select_runtime_for_wasm(&request.package)
+                .map_err(|refusal| (refusal.code, refusal.detail))?;
+            let mut id_doc = json!({
+                "native": if uses_custom_gpu_kernels {
+                    "cozy-wasm-gpu-worker"
+                } else {
+                    "cozy-runtime-wasm"
+                },
+                "binary": runtime.binary,
+                "package": request.package,
+                "release": release,
+                "interface": card.interface,
+                "wasm_sha256": expected_sha,
+                "hub": origin,
+            });
+            if runtime.multi_call {
+                id_doc["multi_call"] = json!(true);
+            }
+            if uses_custom_gpu_kernels {
+                id_doc["uses_custom_gpu_kernels"] = json!(true);
+            }
+            let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
+            let gen_dir = service.catalog.root().join(&identity);
+            let wasm_dest = gen_dir.join("module.wasm");
+            let native = crate::native_executor::NativeExecutor::StrassenWasm {
+                binary: runtime.binary,
+                multi_call: runtime.multi_call,
+                wasm_module: wasm_dest.clone(),
+                wasm_sha256: expected_sha.clone(),
+                uses_custom_gpu_kernels,
+            };
+            (identity, gen_dir, wasm_dest, native)
         };
         let alias = self.native_release_alias(request, release, &native);
         if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
@@ -3850,6 +3871,19 @@ fn installation_supports_multi_gpu_group(
 /// Installation alias for a native Rust executor (`cozy-runtime`) at `(origin, package, release)`.
 /// Versioned as `native-v1:` so stale cached native installations are invalidated for both pinned
 /// and unpinned requests.
+fn is_weightless_wasm_interface(interface: &Value) -> bool {
+    api::interface::entrypoints(interface).all(|ep| {
+        let explicit_accel = ep
+            .get("accelerator")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_constructed_models = api::interface::models(ep)
+            .iter()
+            .any(crate::gpu_service::constructed);
+        !explicit_accel && !has_constructed_models
+    })
+}
+
 fn native_release_alias_for(
     origin: &str,
     package: &str,
@@ -4047,7 +4081,7 @@ mod tests {
             "wasm": {
                 "sha256": wasm_sha,
                 "length": wasm_bytes.len(),
-                "wit_version": "cozy:plugin@0.2.0",
+                "wit_version": "cozy:package@0.3.0",
                 "url": "",
             }
         });
@@ -4968,7 +5002,7 @@ mod tests {
                 "module": {
                     "sha256": wasm_hex,
                     "length": 4096,
-                    "world": "cozy:plugin@0.2.0"
+                    "world": "cozy:package@0.3.0"
                 },
                 "functions": []
             },
@@ -4998,7 +5032,7 @@ mod tests {
         assert_eq!(wasm.sha256, wasm_hex);
         assert_eq!(wasm.length, 4096);
         assert_eq!(wasm.url, "https://cdn.example/module.wasm");
-        assert_eq!(wasm.wit_version, "cozy:plugin@0.2.0");
+        assert_eq!(wasm.wit_version, "cozy:package@0.3.0");
 
         let card = Card {
             interface,

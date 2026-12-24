@@ -167,8 +167,8 @@ pub(crate) struct Runs {
     pub contexts: Mutex<HashMap<RunKey, RunContext>>,
     /// Held while a finished run's log is made: one maker of an output's custody at a time.
     pub projection: Mutex<()>,
-    /// Detached sandboxed `.wasm` workflow manager (`WORKFLOWS_V1`, RAM-only).
-    pub workflows: Arc<crate::workflows::WorkflowManager>,
+    /// Bounded actor-scoped memo index for in-process `cozy:package@0.3.0` `.wasm` runs (`cl-1497`).
+    pub wasm_memo: Arc<Mutex<crate::memo::MemoStore>>,
     /// Coalesced on-demand `model_need` fetches with ref-counted `Stop` across waiters (`cr-358`).
     pub(crate) need_fetches: NeedFetchCoordinator,
 }
@@ -2908,6 +2908,131 @@ impl Runs {
             }
         }
         Ok(record)
+    }
+
+    /// Direct local child run dispatched by an in-process `cozy:package@0.3.0` `.wasm` package
+    /// (`cl-1497`): enforces `MAX_CHILD_DEPTH = 4`, inherits the parent's scope and access context,
+    /// resolves locally installed packages or built-in/Hub releases, and submits onto the unified
+    /// `Runs` table with `parent = parent.id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn child_package_call(
+        self: &Arc<Self>,
+        parent: &Execution,
+        request: &str,
+        intent: &str,
+        package: &str,
+        release: Option<&str>,
+        entrypoint: &str,
+        input: Value,
+        inputs: Vec<InputFile>,
+    ) -> Result<Execution, Refused> {
+        let scope = self.service.engine.private_storage(&parent.id)?;
+        if crate::private_io::current() != scope {
+            return crate::private_io::within(scope, || {
+                self.child_package_call(
+                    parent, request, intent, package, release, entrypoint, input, inputs,
+                )
+            });
+        }
+        let actor = parent
+            .submission
+            .as_ref()
+            .map(|s| s.actor.clone())
+            .unwrap_or_default();
+        if let Some(existing) = self.existing(&actor, request, intent)? {
+            return Ok(existing);
+        }
+        const MAX_CHILD_DEPTH: usize = 4;
+        let mut depth = 1usize;
+        let mut ancestor_id = parent.invocation.parent.clone();
+        while !ancestor_id.is_empty() && depth <= MAX_CHILD_DEPTH {
+            depth += 1;
+            match self.service.engine.get(&ancestor_id) {
+                Ok(ancestor) => ancestor_id = ancestor.invocation.parent,
+                Err(_) => break,
+            }
+        }
+        if depth > MAX_CHILD_DEPTH {
+            return Err(refused(
+                "child_depth_exceeded",
+                format!("child call nesting depth exceeds maximum of {MAX_CHILD_DEPTH}"),
+            ));
+        }
+
+        let parent_key = self.service.engine.run_key(&parent.id);
+        let context = self.contexts.lock().unwrap().get(&parent_key).cloned();
+
+        // Prefer a matching local actor installation if present (enabling `.wasm` -> `.wasm`
+        // and offline local-package child calls without requiring a Hub round-trip).
+        let matching_install = self
+            .service
+            .engine
+            .installations(&actor)
+            .ok()
+            .and_then(|list| {
+                list.into_iter().find(|inst| {
+                    inst.package == package
+                        && release.is_none_or(|rel| rel.is_empty() || inst.release == rel)
+                })
+            });
+        let source = match matching_install {
+            Some(inst) => Source::Installation(inst.alias),
+            None => Source::Release {
+                package: package.to_owned(),
+                release: release.unwrap_or_default().to_owned(),
+                digest: String::new(),
+                card: String::new(),
+            },
+        };
+
+        let priority = effective_priority(
+            context
+                .as_ref()
+                .map_or(api::machine::RequestPriority::Background, |c| c.priority),
+            package,
+            entrypoint,
+        );
+        let spec = Spec {
+            local_private: self.service.engine.private_storage(&parent.id)?,
+            remove: false,
+            warm: false,
+            set: None,
+            parent: parent.id.clone(),
+            source,
+            entrypoint: entrypoint.to_owned(),
+            input,
+            inputs,
+            models: Vec::new(),
+            attention_kernel: context
+                .as_ref()
+                .map(|c| c.attention_kernel.clone())
+                .unwrap_or_default(),
+            attention_capture: context
+                .as_ref()
+                .map(|c| c.attention_capture.clone())
+                .unwrap_or_default(),
+            verify_plan: context.as_ref().is_some_and(|c| c.verify_plan),
+            project_scope: context.as_ref().and_then(|c| c.project_scope.clone()),
+            gpus: context.as_ref().map_or(0, |c| c.gpus),
+            lane: String::new(),
+            priority,
+            hub: context.as_ref().and_then(|c| c.hub.clone()),
+            providers: context
+                .as_ref()
+                .map(|c| c.providers.clone())
+                .unwrap_or_default(),
+            tensorfs: context.as_ref().and_then(|c| c.tensorfs.clone()),
+            weights_destination: String::new(),
+            owner: context
+                .as_ref()
+                .map(|c| c.owner.clone())
+                .unwrap_or_default(),
+            application: String::new(),
+            digest: intent.to_owned(),
+            by_owner: false,
+            journaled: Vec::new(),
+        };
+        self.submit(&actor, request, spec)
     }
 
     /// Validates that `application` (if non-empty) matches `installed`'s generation application.

@@ -183,21 +183,24 @@ class _MockCalciferHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"released": []})
             return
 
-        if self.path == "/v1/workflows":
-            self._send_json(
-                201,
-                {
-                    "id": "wf-py-1",
-                    "name": str(body.get("name", "demo.wasm")),
-                    "status": "running",
-                    "wasm_sha256": str(body.get("wasm_sha256", "a" * 64)),
-                    "started_at_ms": 1000,
-                    "machine": "local",
-                    "outputs": [{"name": "final", "artifact_ref": "attempt:r1/image/0"}],
-                },
-            )
+        path_only = self.path.split("?")[0]
+        if path_only == "/v1/project-files/held":
+            self._send_json(200, {"held": []})
             return
 
+        self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
+
+    def do_PUT(self) -> None:
+        from urllib.parse import unquote
+
+        path_only = unquote(self.path.split("?")[0])
+        if path_only.startswith("/v1/project-files/sha256:"):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b""
+            digest = path_only.rsplit("/", 1)[-1]
+            ctype = self.headers.get("Content-Type", "application/octet-stream")
+            self._send_json(200, {"digest": digest, "length": len(raw), "media_type": ctype})
+            return
         self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
 
     def do_GET(self) -> None:
@@ -217,85 +220,11 @@ class _MockCalciferHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
-        if self.path == "/v1/workflows":
-            self._send_json(
-                200,
-                {
-                    "workflows": [
-                        {
-                            "id": "wf-py-1",
-                            "status": "succeeded",
-                            "wasm_sha256": "a" * 64,
-                            "started_at_ms": 1000,
-                        }
-                    ]
-                },
-            )
-            return
-
-        if self.path == "/v1/workflows/wf-py-1":
-            accept = self.headers.get("Accept", "")
-            if "text/event-stream" in accept:
-                ev1 = json.dumps({"seq": 1, "at_ms": 1001, "event": "progress", "stage": "gen"})
-                ev2 = json.dumps(
-                    {
-                        "seq": 2,
-                        "at_ms": 1002,
-                        "event": "done",
-                        "state": {
-                            "id": "wf-py-1",
-                            "status": "succeeded",
-                            "wasm_sha256": "a" * 64,
-                            "started_at_ms": 1000,
-                        },
-                    }
-                )
-                payload = f"id: 1\ndata: {ev1}\n\nid: 2\ndata: {ev2}\n\n".encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            self._send_json(
-                200,
-                {
-                    "id": "wf-py-1",
-                    "status": "succeeded",
-                    "wasm_sha256": "a" * 64,
-                    "started_at_ms": 1000,
-                },
-            )
-            return
-
-        if self.path == "/v1/workflows/wf-py-1/outputs/final":
-            data = b"PY_WORKFLOW_BYTES"
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
-
-    def do_DELETE(self) -> None:
-        if self.path == "/v1/workflows/wf-py-1":
-            self._send_json(
-                200,
-                {
-                    "id": "wf-py-1",
-                    "status": "canceled",
-                    "wasm_sha256": "a" * 64,
-                    "started_at_ms": 1000,
-                },
-            )
-            return
         self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
 
 
 class CozyClientIntegrationTests(unittest.TestCase):
-    def test_join_all_memo_ask_json_models_raii_and_workflows(self) -> None:
+    def test_join_all_memo_ask_json_models_raii_and_run_wasm(self) -> None:
         state = _MockState()
 
         class BoundHandler(_MockCalciferHandler):
@@ -360,23 +289,16 @@ class CozyClientIntegrationTests(unittest.TestCase):
                 pass
             self.assertEqual(state.released_refs, ["lease-seed-202", "lease-seed-203"])
 
-            # 6. /v1/workflows rejects raw scripts and handles launch/list/watch/output/cancel
+            # 6. Unified /v1/runs run_wasm rejects raw scripts and submits .wasm + tree manifest
             with self.assertRaisesRegex(cozy.CozyError, "WebAssembly magic header"):
-                client.workflows.launch(b"#!/usr/bin/env python3\nprint('no')\n")
+                client.run_wasm(b"#!/usr/bin/env python3\nprint('no')\n")
 
             wasm_bytes = b"\x00asm\x01\x00\x00\x00"
-            launched = client.workflows.launch(wasm_bytes, name="demo.wasm")
-            self.assertEqual(launched.id, "wf-py-1")
-            listed = client.workflows.list()
-            self.assertEqual(len(listed), 1)
-            seen: list[str] = []
-            watched = client.workflows.watch("wf-py-1", on_event=lambda ev: seen.append(ev.event))
-            self.assertEqual(watched.status, "succeeded")
-            self.assertEqual(seen, ["progress", "done"])
-            out_bytes = client.workflows.download_output("wf-py-1", "final")
-            self.assertEqual(out_bytes, b"PY_WORKFLOW_BYTES")
-            canceled = client.workflows.cancel("wf-py-1")
-            self.assertEqual(canceled.status, "canceled")
+            wasm_run = client.run_wasm(wasm_bytes, {"prompt": "hello"}, name="demo.wasm")
+            self.assertEqual(wasm_run.run.status, "completed")
+            last_body = state.submitted_bodies[-1]
+            self.assertEqual(last_body["target"], "run")
+            self.assertEqual(last_body["code"]["at"], "demo.wasm")  # type: ignore[index]
         finally:
             server.shutdown()
             server.server_close()

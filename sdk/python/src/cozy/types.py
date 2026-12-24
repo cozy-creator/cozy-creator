@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, TypeAlias
+from typing import TypeAlias
 
 from .errors import CozyError
 
@@ -1291,123 +1291,9 @@ class PrefetchResult:
         )
 
 
-WorkflowStatus: TypeAlias = Literal["running", "succeeded", "failed", "canceled", "unknown"]
-
-
-def _as_workflow_status(value: object) -> WorkflowStatus:
-    if value == "running":
-        return "running"
-    if value == "succeeded":
-        return "succeeded"
-    if value == "failed":
-        return "failed"
-    if value == "canceled":
-        return "canceled"
-    return "unknown"
-
-
 @dataclass(frozen=True)
-class WorkflowOutput:
-    """One named output emitted by a detached `.wasm` workflow."""
+class LocalCodeRef:
+    """Content-addressed local `.wasm` tree reference (`api::code::LocalCode`)."""
 
-    name: str
-    artifact_ref: str
-
-    @classmethod
-    def from_wire(cls, data: JsonObject) -> WorkflowOutput:
-        return cls(
-            name=_as_str(data.get("name")),
-            artifact_ref=_as_str(data.get("artifact_ref")),
-        )
-
-
-@dataclass(frozen=True)
-class WorkflowState:
-    """Snapshot of a detached `.wasm` workflow (`POST`/`GET`/`DELETE /v1/workflows[/{id}]`)."""
-
-    id: str
-    status: WorkflowStatus
-    wasm_sha256: str
-    started_at_ms: int
-    name: str = ""
-    finished_at_ms: int | None = None
-    result: str | None = None
-    error_code: str | None = None
-    error_message: str | None = None
-    outputs: tuple[WorkflowOutput, ...] = ()
-    child_runs: tuple[str, ...] = ()
-    fuel_consumed: int = 0
-    machine: str | None = None
-    raw: JsonObject = field(default_factory=dict)
-
-    @property
-    def is_terminal(self) -> bool:
-        return self.status in ("succeeded", "failed", "canceled")
-
-    @classmethod
-    def from_wire(cls, data: JsonObject) -> WorkflowState:
-        raw_outputs = data.get("outputs")
-        outputs: list[WorkflowOutput] = []
-        if isinstance(raw_outputs, list):
-            for entry in raw_outputs:
-                if isinstance(entry, dict):
-                    outputs.append(WorkflowOutput.from_wire(_as_dict(entry)))
-        return cls(
-            id=_as_str(data.get("id")),
-            name=_as_str(data.get("name")),
-            status=_as_workflow_status(data.get("status")),
-            wasm_sha256=_as_str(data.get("wasm_sha256")),
-            started_at_ms=_as_int(data.get("started_at_ms")),
-            finished_at_ms=_as_opt_int(data.get("finished_at_ms")),
-            result=_as_opt_str(data.get("result")),
-            error_code=_as_opt_str(data.get("error_code")),
-            error_message=_as_opt_str(data.get("error_message")),
-            outputs=tuple(outputs),
-            child_runs=tuple(_as_str_list(data.get("child_runs"))),
-            fuel_consumed=_as_int(data.get("fuel_consumed")),
-            machine=_as_opt_str(data.get("machine")),
-            raw=dict(data),
-        )
-
-
-@dataclass(frozen=True)
-class WorkflowEvent:
-    """One RAM-only SSE event from `GET /v1/workflows/{id}` (`Accept: text/event-stream`)."""
-
-    seq: int
-    at_ms: int
-    event: str
-    state: WorkflowState | None = None
-    level: str | None = None
-    message: str | None = None
-    stage: str | None = None
-    fraction: float | None = None
-    detail: str | None = None
-    target: str | None = None
-    run_id: str | None = None
-    status: str | None = None
-    name: str | None = None
-    artifact_ref: str | None = None
-    raw: JsonObject = field(default_factory=dict)
-
-    @classmethod
-    def from_wire(cls, data: JsonObject) -> WorkflowEvent:
-        raw_state = data.get("state")
-        state = WorkflowState.from_wire(_as_dict(raw_state)) if isinstance(raw_state, dict) else None
-        return cls(
-            seq=_as_int(data.get("seq")),
-            at_ms=_as_int(data.get("at_ms")),
-            event=_as_str(data.get("event"), "unknown"),
-            state=state,
-            level=_as_opt_str(data.get("level")),
-            message=_as_opt_str(data.get("message")),
-            stage=_as_opt_str(data.get("stage")),
-            fraction=_as_opt_float(data.get("fraction")),
-            detail=_as_opt_str(data.get("detail")),
-            target=_as_opt_str(data.get("target")),
-            run_id=_as_opt_str(data.get("run_id")),
-            status=_as_opt_str(data.get("status")),
-            name=_as_opt_str(data.get("name")),
-            artifact_ref=_as_opt_str(data.get("artifact_ref")),
-            raw=dict(data),
-        )
+    tree: str
+    at: str

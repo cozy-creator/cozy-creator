@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import concurrent.futures
 import errno
 import hashlib
@@ -41,6 +40,7 @@ from .types import (
     HolderInfo,
     JsonObject,
     JsonValue,
+    LocalCodeRef,
     OutputItem,
     PrefetchResult,
     ProjectInfo,
@@ -52,8 +52,6 @@ from .types import (
     RunResult,
     ScopedArtifact,
     UploadedFile,
-    WorkflowEvent,
-    WorkflowState,
     extract_structured_json,
     normalize_target,
 )
@@ -72,12 +70,11 @@ InputValue: TypeAlias = (
 )
 
 EventCallback: TypeAlias = Callable[[RunEvent], None]
-WorkflowEventCallback: TypeAlias = Callable[[WorkflowEvent], None]
 RewriteDeltaCallback: TypeAlias = Callable[[JsonObject], None]
 _T = TypeVar("_T")
 _J = TypeVar("_J", bound=JsonValue)
 
-MAX_WORKFLOW_WASM_BYTES = 32 * 1024 * 1024
+MAX_WASM_PACKAGE_BYTES = 32 * 1024 * 1024
 _WASM_MAGIC = b"\x00asm"
 _MEMO_INVALID_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
@@ -755,7 +752,6 @@ class CozyClient:
         self._memo_lock = threading.Lock()
         self._memo_store: dict[str, JsonValue] = {}
         self._models_cache: CozyModels | None = None
-        self._workflows_cache: WorkflowsClient | None = None
 
     @property
     def models(self) -> CozyModels:
@@ -766,12 +762,74 @@ class CozyClient:
             self._models_cache = create_models(self)
         return self._models_cache
 
-    @property
-    def workflows(self) -> WorkflowsClient:
-        """Client for Calcifer / Engine's detached sandboxed `.wasm` workflow API (`/v1/workflows`)."""
-        if self._workflows_cache is None:
-            self._workflows_cache = WorkflowsClient(self)
-        return self._workflows_cache
+    def run_wasm(
+        self,
+        wasm: str | Path | os.PathLike[str] | bytes,
+        inputs: Mapping[str, object] | None = None,
+        *,
+        entrypoint: str = "run",
+        name: str | None = None,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+        **kwargs: InputValue,
+    ) -> RunResult:
+        """Upload a compiled `cozy:package@0.3.0` `.wasm` module and execute it on `/v1/runs`."""
+        inferred_name = name
+        if isinstance(wasm, bytes):
+            raw = wasm
+        else:
+            p = Path(wasm)
+            try:
+                raw = p.read_bytes()
+            except OSError as exc:
+                raise CozyError(
+                    f"Cannot read package file {p}: {exc}",
+                    kind="validation",
+                    code="package_file_unreadable",
+                ) from exc
+            if not inferred_name:
+                inferred_name = p.name
+
+        wasm_sha256 = _validate_wasm_bytes(raw)
+        raw_name = (inferred_name or "package.wasm").strip()
+        wasm_name = raw_name if raw_name.endswith(".wasm") else f"{raw_name}.wasm"
+
+        self.upload_file(raw, project=project, media_type="application/wasm")
+        manifest_bytes = json.dumps(
+            {
+                "entries": [
+                    {
+                        "blob": {"length": len(raw), "sha256": wasm_sha256},
+                        "kind": "file",
+                        "path": wasm_name,
+                    }
+                ]
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        tree_uploaded = self.upload_file(
+            manifest_bytes,
+            project=project,
+            media_type="application/vnd.cozy.tree-manifest",
+        )
+        return self.run(
+            entrypoint,
+            inputs,
+            code=LocalCodeRef(tree=tree_uploaded.digest, at=wasm_name),
+            project=project,
+            on=on,
+            hub=hub,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+            **kwargs,
+        )
 
     def _uses_holder(self) -> bool:
         return self._explicit_base_url is None and not os.environ.get("COZY_API_URL", "").strip()
@@ -1590,6 +1648,7 @@ class CozyClient:
         target: str,
         inputs: Mapping[str, object] | None = None,
         *,
+        code: LocalCodeRef | None = None,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
         hub: str | None = None,
@@ -1662,6 +1721,8 @@ class CozyClient:
             prepared_input["schema"] = dict(schema)
 
         body: JsonObject = {"target": canonical_target}
+        if code is not None:
+            body["code"] = {"tree": code.tree, "at": code.at}
         if prepared_input:
             body["input"] = prepared_input
         if on is not None:
@@ -2435,194 +2496,20 @@ def _validate_memo_key(key: str) -> None:
 def _validate_wasm_bytes(data: bytes) -> str:
     if len(data) < 8:
         raise CozyError(
-            "Workflow payload is smaller than the 8-byte WebAssembly header; only compiled .wasm modules are accepted.",
+            "Package payload is smaller than the 8-byte WebAssembly header; only compiled .wasm modules are accepted.",
             kind="validation",
             code="wasm_module_invalid",
         )
-    if len(data) > MAX_WORKFLOW_WASM_BYTES:
+    if len(data) > MAX_WASM_PACKAGE_BYTES:
         raise CozyError(
-            f"Workflow .wasm size {len(data)} bytes exceeds {MAX_WORKFLOW_WASM_BYTES // (1024 * 1024)} MiB limit.",
+            f"Package .wasm size {len(data)} bytes exceeds {MAX_WASM_PACKAGE_BYTES // (1024 * 1024)} MiB limit.",
             kind="validation",
             code="wasm_module_invalid",
         )
     if data[:4] != _WASM_MAGIC:
         raise CozyError(
-            "Missing WebAssembly magic header (\\0asm): only compiled sandboxed .wasm workflows are accepted.",
+            "Missing WebAssembly magic header (\\0asm): only compiled sandboxed .wasm packages are accepted.",
             kind="validation",
             code="wasm_module_invalid",
         )
     return hashlib.sha256(data).hexdigest()
-
-
-class WorkflowsClient:
-    """Client for Calcifer / Engine's detached sandboxed `.wasm` workflow API (`/v1/workflows`)."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def launch(
-        self,
-        wasm: str | Path | os.PathLike[str] | bytes,
-        *,
-        workflow_id: str | None = None,
-        name: str | None = None,
-        params: Mapping[str, JsonValue] | None = None,
-        inputs: Mapping[str, ScopedArtifact | ArtifactRef | Path | os.PathLike[str] | bytes | str] | None = None,
-        timeout_s: int | None = None,
-        machine: str | None = None,
-    ) -> WorkflowState:
-        """Validate `\\0asm` magic, stage local inputs, and launch a `.wasm` workflow (`POST /v1/workflows`)."""
-        inferred_name = name
-        if isinstance(wasm, bytes):
-            raw = wasm
-        else:
-            p = Path(wasm)
-            try:
-                raw = p.read_bytes()
-            except OSError as exc:
-                raise CozyError(
-                    f"Cannot read workflow file {p}: {exc}",
-                    kind="validation",
-                    code="workflow_file_unreadable",
-                ) from exc
-            if not inferred_name:
-                inferred_name = p.name
-
-        wasm_sha256 = _validate_wasm_bytes(raw)
-        wire_inputs: JsonObject = {}
-        if inputs:
-            for k, v in inputs.items():
-                if isinstance(v, ScopedArtifact):
-                    wire_inputs[k] = v.to_wire()
-                elif isinstance(v, ArtifactRef):
-                    wire_inputs[k] = v.to_wire()
-                elif isinstance(v, (Path, os.PathLike, bytes)):
-                    uploaded = self._client.upload_file(v)
-                    wire_inputs[k] = f"staged:{uploaded.digest}"
-                else:
-                    wire_inputs[k] = v
-
-        payload: JsonObject = {
-            "wasm_base64": base64.b64encode(raw).decode("ascii"),
-            "wasm_sha256": wasm_sha256,
-        }
-        if workflow_id:
-            payload["id"] = workflow_id
-        if inferred_name:
-            payload["name"] = inferred_name
-        if params:
-            payload["params"] = dict(params)
-        if wire_inputs:
-            payload["inputs"] = wire_inputs
-        if timeout_s is not None:
-            payload["timeout_s"] = timeout_s
-        if machine:
-            payload["machine"] = machine
-
-        data = self._client._request_json("POST", "/v1/workflows", payload=payload)
-        return WorkflowState.from_wire(data)
-
-    def list(self, *, machine: str | None = None) -> tuple[WorkflowState, ...]:
-        """List active and recent detached workflows (`GET /v1/workflows`)."""
-        query = {"machine": machine.strip()} if machine and machine.strip() else None
-        data = self._client._request_json("GET", "/v1/workflows", query=query)
-        raw_items = data.get("workflows")
-        out: list[WorkflowState] = []
-        if isinstance(raw_items, list):
-            for entry in raw_items:
-                if isinstance(entry, dict):
-                    out.append(WorkflowState.from_wire(_as_json_object(entry, "GET /v1/workflows")))
-        return tuple(out)
-
-    def get(self, workflow_id: str, *, machine: str | None = None) -> WorkflowState:
-        """Fetch the current snapshot of detached workflow `workflow_id` (`GET /v1/workflows/{id}`)."""
-        path = f"/v1/workflows/{_encode_segment(workflow_id)}"
-        query = {"machine": machine.strip()} if machine and machine.strip() else None
-        data = self._client._request_json("GET", path, query=query)
-        return WorkflowState.from_wire(data)
-
-    def stream_events(
-        self,
-        workflow_id: str,
-        *,
-        machine: str | None = None,
-        after: int = 0,
-        timeout: float | None = None,
-    ) -> Iterator[WorkflowEvent]:
-        """Stream live RAM-only SSE events for workflow `workflow_id` (`GET /v1/workflows/{id}`)."""
-        path = f"/v1/workflows/{_encode_segment(workflow_id)}"
-        query: dict[str, str] = {}
-        if machine and machine.strip():
-            query["machine"] = machine.strip()
-        if after > 0:
-            query["after"] = str(after)
-        extra_headers = {"Last-Event-ID": str(after)} if after > 0 else None
-        conn, resp = self._client._open_stream(
-            "GET",
-            path,
-            query=query or None,
-            extra_headers=extra_headers,
-            timeout=timeout,
-        )
-        try:
-            for frame in iter_sse_frames(resp):
-                if not frame.data.strip():
-                    continue
-                decoded: object = None
-                try:
-                    decoded = json.loads(frame.data)
-                except ValueError as exc:
-                    raise CozyError(
-                        f"Malformed workflow SSE event JSON on {path}: {exc}",
-                        kind="internal",
-                        code="invalid_sse_event",
-                    ) from exc
-                if isinstance(decoded, dict):
-                    yield WorkflowEvent.from_wire(_as_json_object(decoded, path))
-        finally:
-            conn.close()
-
-    def watch(
-        self,
-        workflow_id: str,
-        *,
-        machine: str | None = None,
-        after: int = 0,
-        on_event: WorkflowEventCallback | None = None,
-        timeout: float | None = None,
-    ) -> WorkflowState:
-        """Stream workflow events until terminal `done` and return the final `WorkflowState`."""
-        final_state: WorkflowState | None = None
-        for ev in self.stream_events(workflow_id, machine=machine, after=after, timeout=timeout):
-            if on_event is not None:
-                on_event(ev)
-            if ev.event == "done" and ev.state is not None:
-                final_state = ev.state
-        if final_state is not None:
-            return final_state
-        return self.get(workflow_id, machine=machine)
-
-    def cancel(self, workflow_id: str, *, machine: str | None = None) -> WorkflowState:
-        """Cancel workflow `workflow_id` and active child runs (`DELETE /v1/workflows/{id}`)."""
-        path = f"/v1/workflows/{_encode_segment(workflow_id)}"
-        query = {"machine": machine.strip()} if machine and machine.strip() else None
-        data = self._client._request_json("DELETE", path, query=query, idempotent=True)
-        return WorkflowState.from_wire(data)
-
-    def download_output(
-        self,
-        workflow_id: str,
-        name: str,
-        *,
-        machine: str | None = None,
-        dest: str | Path | None = None,
-    ) -> bytes:
-        """Download an emitted workflow output (`GET /v1/workflows/{id}/outputs/{name}`)."""
-        path = f"/v1/workflows/{_encode_segment(workflow_id)}/outputs/{_encode_segment(name)}"
-        query = {"machine": machine.strip()} if machine and machine.strip() else None
-        _status, _headers, raw = self._client._request_raw("GET", path, query=query, accept="*/*")
-        if dest is not None:
-            dest_path = Path(dest)
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(raw)
-        return raw

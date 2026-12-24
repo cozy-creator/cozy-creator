@@ -304,3 +304,40 @@ fn spooled(spool: &Path, local: &Path, length: u64) -> Option<Vec<u8>> {
     file.take(length + 1).read_to_end(&mut raw).ok()?;
     (raw.len() as u64 == length).then_some(raw)
 }
+
+/// Maximum actor-scoped `(actor, key) -> sha256:<hex>` entries tracked in RAM for `.wasm`
+/// package `memo-get`/`memo-put` calls (`cl-1497`).
+const MAX_PACKAGE_MEMO_ENTRIES: usize = 1024;
+
+/// Bounded actor-scoped index mapping `(actor, memo_key)` -> `sha256:<hex>` digest stored in
+/// Engine's `Objects` store for in-process `cozy:package@0.3.0` `.wasm` runs.
+#[derive(Default)]
+pub(crate) struct MemoStore {
+    order: std::collections::VecDeque<(String, String)>,
+    entries: HashMap<(String, String), String>,
+}
+
+impl MemoStore {
+    pub(crate) fn get(&self, actor: &str, key: &str) -> Option<String> {
+        self.entries
+            .get(&(actor.to_owned(), key.to_owned()))
+            .cloned()
+    }
+
+    pub(crate) fn put(&mut self, actor: &str, key: &str, digest: String) {
+        let map_key = (actor.to_owned(), key.to_owned());
+        if self.entries.contains_key(&map_key) {
+            self.entries.insert(map_key, digest);
+            return;
+        }
+        while self.entries.len() >= MAX_PACKAGE_MEMO_ENTRIES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(map_key.clone());
+        self.entries.insert(map_key, digest);
+    }
+}

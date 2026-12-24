@@ -60,7 +60,7 @@ pub struct CozyTomlPackage {
     /// One-line summary of the package.
     #[serde(default)]
     pub summary: String,
-    /// Optional WIT world override (defaults to `cozy:plugin@0.2.0` when `module.wasm` is built).
+    /// Optional WIT world override (defaults to `cozy:package@0.3.0` when `module.wasm` is built).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<String>,
 }

@@ -41,7 +41,6 @@ pub mod tools;
 pub mod tree;
 #[cfg(feature = "update")]
 pub mod update;
-pub mod workflow;
 pub mod yaml;
 
 pub use cozy_plugin_spec::{

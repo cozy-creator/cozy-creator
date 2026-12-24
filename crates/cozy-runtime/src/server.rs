@@ -65,9 +65,9 @@ use crate::warm_cache::{
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::WarmRunner;
 use cozy_wasm_host::{
-    CallOutcome, CancelSignal, CompiledPlugin, EventSink, GrantedBytes, GrantedInput, HostError,
-    MAX_RESULT_JSON_BYTES, PluginHostBackend, PluginInvokeContext, WIT_PLUGIN_CONTRACT_VERSION,
-    WasmError, WasmHostEvent, WasmSandboxConfig,
+    CallOutput, CallSpec, CancelSignal, CompiledPackage, EventSink, GrantedBytes, GrantedInput,
+    HostError, MAX_RESULT_JSON_BYTES, PackageHostBackend, PackageInvokeContext,
+    WIT_PACKAGE_CONTRACT_VERSION, WasmError, WasmHostEvent, WasmSandboxConfig,
 };
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
@@ -78,7 +78,7 @@ use strassen::{Error, Result};
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
-/// Optional in-process hook handling `cozy:plugin/host@0.2.0.call` when running outside
+/// Optional in-process hook handling `cozy:package/host@0.3.0.call` when running outside
 /// Engine's `ChildCall` broker (for example in standalone socket mode or contract tests).
 pub type BuiltinHandler =
     Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
@@ -117,7 +117,7 @@ pub struct ServerConfig {
     /// Sandbox resource limits (memory ceiling, fuel budget, epoch cancellation interval) for
     /// `.wasm` plugin invocations.
     pub wasm_sandbox: WasmSandboxConfig,
-    /// Optional host callback for `cozy:plugin/host@0.2.0.call` (overrides Engine `ChildCall`).
+    /// Optional host callback for `cozy:package/host@0.3.0.call` (overrides Engine `ChildCall`).
     pub builtin_handler: Option<BuiltinHandler>,
     /// When `true`, this process is an isolated custom-GPU-kernel `.wasm` child worker
     /// (`cozy __cozy_wasm_gpu_worker`, `#4591`) with its own dedicated CUDA/Metal context,
@@ -214,6 +214,18 @@ struct StartFields {
     wasm_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wasm_wit: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wasm_cache_hit: Option<bool>,
+}
+
+const MAX_CACHED_WASM_MODULES: usize = 64;
+
+#[derive(Clone)]
+struct CachedWasmPackage {
+    package: Arc<CompiledPackage>,
+    described_interface: Option<Value>,
+    described_uses_custom_gpu_kernels: bool,
+    last_used_seq: u64,
 }
 
 #[derive(Serialize)]
@@ -1701,8 +1713,10 @@ pub struct ExecutorSession {
     requested_attention_pins: BTreeMap<String, String>,
     plugin_host: Arc<crate::plugin_host::PluginHost>,
     active_llm_tasks: Arc<(Mutex<usize>, Condvar)>,
-    wasm_plugin: Option<Arc<CompiledPlugin>>,
-    wasm_constructions: BTreeSet<String>,
+    wasm_modules: HashMap<String, CachedWasmPackage>,
+    wasm_module_use_seq: u64,
+    active_wasm_sha256: Option<String>,
+    wasm_constructions: HashMap<String, String>,
     call_interfaces: Vec<executor_api::CallInterface>,
     request_seq: Arc<AtomicU64>,
     preview_deadlines: BTreeMap<String, Instant>,
@@ -1827,8 +1841,10 @@ impl ExecutorSession {
             requested_attention_pins: BTreeMap::new(),
             plugin_host: Arc::new(crate::plugin_host::PluginHost::default_builtin()),
             active_llm_tasks: Arc::new((Mutex::new(0), Condvar::new())),
-            wasm_plugin: None,
-            wasm_constructions: BTreeSet::new(),
+            wasm_modules: HashMap::new(),
+            wasm_module_use_seq: 0,
+            active_wasm_sha256: None,
+            wasm_constructions: HashMap::new(),
             call_interfaces: Vec::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
             preview_deadlines: BTreeMap::new(),
@@ -1879,11 +1895,135 @@ impl ExecutorSession {
         }
     }
 
+    fn wasm_package_for_construction(&self, construction: &str) -> Option<Arc<CompiledPackage>> {
+        let sha = self.wasm_constructions.get(construction)?;
+        self.wasm_modules.get(sha).map(|c| Arc::clone(&c.package))
+    }
+
+    fn resolve_or_compile_wasm_module(
+        &mut self,
+        wasm_path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> std::result::Result<(String, CachedWasmPackage, bool), (String, String)> {
+        let normalized_expected = match expected_sha256 {
+            Some(raw) => {
+                let hex = raw
+                    .trim()
+                    .strip_prefix("sha256:")
+                    .unwrap_or(raw.trim())
+                    .to_ascii_lowercase();
+                if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err((
+                        "wasm_invalid_module".into(),
+                        format!("invalid expected SHA-256 digest: {raw:?}"),
+                    ));
+                }
+                Some(hex)
+            }
+            None => None,
+        };
+
+        if let Some(ref sha) = normalized_expected
+            && let Some(cached) = self.wasm_modules.get_mut(sha)
+        {
+            self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+            cached.last_used_seq = self.wasm_module_use_seq;
+            return Ok((sha.clone(), cached.clone(), true));
+        }
+
+        let bytes = cozy_wasm_host::read_wasm_file_bounded(wasm_path)
+            .map_err(|err| (err.code().to_owned(), err.to_string()))?;
+        let actual_sha = hex_digest(&bytes);
+        if let Some(ref expected) = normalized_expected
+            && actual_sha != *expected
+        {
+            return Err((
+                "wasm_digest_mismatch".into(),
+                format!(
+                    "wasm module SHA-256 mismatch: expected {expected}, got {actual_sha}"
+                ),
+            ));
+        }
+        if let Some(cached) = self.wasm_modules.get_mut(&actual_sha) {
+            self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+            cached.last_used_seq = self.wasm_module_use_seq;
+            return Ok((actual_sha, cached.clone(), true));
+        }
+
+        let package = CompiledPackage::from_bytes(
+            &bytes,
+            Some(&actual_sha),
+            self.config.wasm_sandbox.clone(),
+        )
+        .map_err(|err| (err.code().to_owned(), err.to_string()))?;
+
+        // Always inspect `package.describe()` even when `Start.package_interface` was already
+        // provided so a stale or crafted host interface file can never hide
+        // `uses_custom_gpu_kernels: true`.
+        let mut described_interface = None;
+        let mut described_uses_custom_gpu_kernels = false;
+        match package.describe() {
+            Ok(Some(described)) => match serde_json::from_str::<Value>(&described) {
+                Ok(doc) => {
+                    if api::interface::uses_custom_gpu_kernels(&doc) {
+                        described_uses_custom_gpu_kernels = true;
+                    }
+                    described_interface = Some(doc);
+                }
+                Err(err) => {
+                    return Err((
+                        "wasm_describe_invalid".into(),
+                        format!("package describe() returned invalid JSON: {err}"),
+                    ));
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                return Err((
+                    err.code().to_owned(),
+                    format!("package describe() failed: {err}"),
+                ));
+            }
+        }
+
+        self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
+        let entry = CachedWasmPackage {
+            package: Arc::new(package),
+            described_interface,
+            described_uses_custom_gpu_kernels,
+            last_used_seq: self.wasm_module_use_seq,
+        };
+        if self.wasm_modules.len() >= MAX_CACHED_WASM_MODULES {
+            let referenced: BTreeSet<&str> = self
+                .wasm_constructions
+                .values()
+                .map(String::as_str)
+                .chain(self.active_wasm_sha256.as_deref())
+                .collect();
+            let victim = self
+                .wasm_modules
+                .iter()
+                .filter(|(sha, _)| !referenced.contains(sha.as_str()))
+                .min_by_key(|(_, cached)| cached.last_used_seq)
+                .or_else(|| {
+                    self.wasm_modules
+                        .iter()
+                        .min_by_key(|(_, cached)| cached.last_used_seq)
+                })
+                .map(|(sha, _)| sha.clone());
+            if let Some(victim) = victim {
+                self.wasm_modules.remove(&victim);
+            }
+        }
+        self.wasm_modules.insert(actual_sha.clone(), entry.clone());
+        Ok((actual_sha, entry, false))
+    }
+
     /// Resolve effective [`ConcurrencyMode`] for `invoke` from the construction's declarative
     /// [`EntrypointCapabilities`] (zero hardcoded family checks, `cl-1499`).
     fn invoke_concurrency_mode(&self, invoke: &executor_api::Invoke) -> ConcurrencyMode {
         if !self.is_cuda_poisoned()
-            && self.wasm_plugin.is_none()
+            && !self.wasm_constructions.contains_key(&invoke.construction)
             && invoke.entrypoint != api::interface::RECIPES
             && resolve_invoke_comm_key(invoke) == 0
             && self
@@ -1915,7 +2055,7 @@ impl ExecutorSession {
         for name in self
             .weightless_constructions
             .keys()
-            .chain(self.wasm_constructions.iter())
+            .chain(self.wasm_constructions.keys())
         {
             for &dev in &session_devs {
                 let Ok(gpu) = u32::try_from(dev) else {
@@ -2639,7 +2779,7 @@ impl ExecutorSession {
             .collect();
         let option_b_worker = u32::from(
             !self.config.isolated_custom_gpu_kernel_worker
-                && self.wasm_plugin.is_none()
+                && self.active_wasm_sha256.is_none()
                 && self.config.wasm_module.is_none(),
         );
         let runtime_version = if self.config.isolated_custom_gpu_kernel_worker {
@@ -2648,7 +2788,7 @@ impl ExecutorSession {
             format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION"))
         };
         let parallel_capabilities = if self.config.isolated_custom_gpu_kernel_worker
-            || self.wasm_plugin.is_some()
+            || self.active_wasm_sha256.is_some()
             || self.config.wasm_module.is_some()
         {
             Vec::new()
@@ -2910,13 +3050,9 @@ impl ExecutorSession {
         let wasm_sha256 = start
             .wasm_sha256
             .or_else(|| self.config.wasm_sha256.clone());
-        self.wasm_plugin = None;
-        self.wasm_constructions.clear();
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wasm
-            .clear();
+        // Preserve compiled `wasm_modules` and loaded `wasm_constructions` across `Start`
+        // package switches so switching packages never discards compiled Wasm modules (`cl-1497`).
+        self.active_wasm_sha256 = None;
         if self.config.isolated_custom_gpu_kernel_worker && wasm_path.is_none() {
             self.started = false;
             return refusal(
@@ -2926,50 +3062,22 @@ impl ExecutorSession {
             );
         }
         let mut described_uses_custom_gpu_kernels = false;
+        let mut wasm_cache_hit = None;
         if let Some(wasm_path) = wasm_path {
-            match CompiledPlugin::from_file(
-                &wasm_path,
-                wasm_sha256.as_deref(),
-                self.config.wasm_sandbox.clone(),
-            ) {
-                Ok(plugin) => {
-                    // Always inspect `plugin.describe()` even when `Start.package_interface` was
-                    // already provided so a stale or crafted host interface file can never hide
-                    // `uses_custom_gpu_kernels: true`.
-                    match plugin.describe() {
-                        Ok(Some(described)) => match serde_json::from_str::<Value>(&described) {
-                            Ok(doc) => {
-                                if api::interface::uses_custom_gpu_kernels(&doc) {
-                                    described_uses_custom_gpu_kernels = true;
-                                }
-                                if self.package_interface.is_none() {
-                                    self.package_interface = Some(doc);
-                                }
-                            }
-                            Err(err) => {
-                                self.started = false;
-                                return refusal(
-                                    "start",
-                                    "wasm_describe_invalid",
-                                    &format!("plugin describe() returned invalid JSON: {err}"),
-                                );
-                            }
-                        },
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.started = false;
-                            return refusal(
-                                "start",
-                                err.code(),
-                                &format!("plugin describe() failed: {err}"),
-                            );
-                        }
+            match self.resolve_or_compile_wasm_module(&wasm_path, wasm_sha256.as_deref()) {
+                Ok((sha, cached, hit)) => {
+                    described_uses_custom_gpu_kernels = cached.described_uses_custom_gpu_kernels;
+                    if self.package_interface.is_none()
+                        && let Some(doc) = cached.described_interface
+                    {
+                        self.package_interface = Some(doc);
                     }
-                    self.wasm_plugin = Some(Arc::new(plugin));
+                    self.active_wasm_sha256 = Some(sha);
+                    wasm_cache_hit = Some(hit);
                 }
-                Err(err) => {
+                Err((code, msg)) => {
                     self.started = false;
-                    return refusal("start", err.code(), &err.to_string());
+                    return refusal("start", &code, &msg);
                 }
             }
         }
@@ -2980,7 +3088,9 @@ impl ExecutorSession {
                     .as_ref()
                     .is_some_and(api::interface::uses_custom_gpu_kernels))
         {
-            self.wasm_plugin = None;
+            if let Some(refused_sha) = self.active_wasm_sha256.take() {
+                self.wasm_modules.remove(&refused_sha);
+            }
             self.started = false;
             return refusal(
                 "start",
@@ -3004,7 +3114,7 @@ impl ExecutorSession {
         self.ensure_external_vram_donor_registered();
         self.sync_prewarm_context();
         let kernels_absent =
-            if cfg!(any(feature = "cuda", feature = "metal")) || self.wasm_plugin.is_some() {
+            if cfg!(any(feature = "cuda", feature = "metal")) || self.active_wasm_sha256.is_some() {
                 String::new()
             } else {
                 "cozy-runtime built without `--features cuda` or `--features metal`; offline planning and IPC contract active"
@@ -3015,7 +3125,7 @@ impl ExecutorSession {
         let fields = serde_json::to_value(StartFields {
             executor: if self.config.isolated_custom_gpu_kernel_worker {
                 "cozy-wasm-gpu-worker"
-            } else if self.wasm_plugin.is_some() {
+            } else if self.active_wasm_sha256.is_some() {
                 "cozy-runtime-wasm"
             } else {
                 "cozy-runtime"
@@ -3025,8 +3135,12 @@ impl ExecutorSession {
             vram_cap_bytes: self.vram_cap_bytes,
             native_kernels: reg.descriptors().len(),
             fatbin_budget_mib: reg.total_estimated_fatbin_mib(),
-            wasm_sha256: self.wasm_plugin.as_ref().map(|p| p.sha256().to_owned()),
-            wasm_wit: self.wasm_plugin.as_ref().map(|_| WIT_PLUGIN_CONTRACT_VERSION),
+            wasm_sha256: self.active_wasm_sha256.clone(),
+            wasm_wit: self
+                .active_wasm_sha256
+                .as_ref()
+                .map(|_| WIT_PACKAGE_CONTRACT_VERSION),
+            wasm_cache_hit,
         })
         .unwrap_or(Value::Null);
         Frame {
@@ -3112,8 +3226,12 @@ impl ExecutorSession {
                 }
             }
         }
-        if self.wasm_plugin.is_some() {
-            let reused = !self.wasm_constructions.insert(load.construction);
+        if let Some(ref active_sha) = self.active_wasm_sha256 {
+            let reused = self
+                .wasm_constructions
+                .insert(load.construction, active_sha.clone())
+                .as_deref()
+                == Some(active_sha.as_str());
             return Frame {
                 reply: "load".into(),
                 ok: true,
@@ -3696,8 +3814,12 @@ impl ExecutorSession {
             self.requested_attention_pins
                 .insert(prep.request_id.clone(), pin_trimmed.to_owned());
         }
-        if self.wasm_plugin.is_some() {
-            if !self.wasm_constructions.contains(&prep.construction) {
+        if self.wasm_constructions.contains_key(&prep.construction)
+            || (self.active_wasm_sha256.is_some()
+                && !self.constructions.contains_key(&prep.construction)
+                && !self.weightless_constructions.contains_key(&prep.construction))
+        {
+            if !self.wasm_constructions.contains_key(&prep.construction) {
                 return refusal(
                     "prepare_request",
                     "unknown_construction",
@@ -4019,7 +4141,7 @@ impl ExecutorSession {
 
     fn on_invoke_wasm<W: Write + Send>(
         &mut self,
-        plugin: Arc<CompiledPlugin>,
+        package: Arc<CompiledPackage>,
         invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
@@ -4036,7 +4158,7 @@ impl ExecutorSession {
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
         }
 
-        if !self.wasm_constructions.contains(&invoke.construction) {
+        if !self.wasm_constructions.contains_key(&invoke.construction) {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             return Ok(refusal(
                 "invoke",
@@ -4112,21 +4234,8 @@ impl ExecutorSession {
             holds_gpu: bool,
             fallback_call_index: AtomicU64,
         }
-        impl PluginHostBackend for BridgeBackend {
-            fn call(
-                &mut self,
-                function: &str,
-                request_json: &str,
-            ) -> std::result::Result<String, HostError> {
-                self.call_with_grants(function, request_json)
-                    .map(|outcome| outcome.response_json)
-            }
-
-            fn call_with_grants(
-                &mut self,
-                function: &str,
-                request_json: &str,
-            ) -> std::result::Result<CallOutcome, HostError> {
+        impl PackageHostBackend for BridgeBackend {
+            fn call(&mut self, spec: CallSpec) -> std::result::Result<CallOutput, HostError> {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return Err(HostError::cancelled());
                 }
@@ -4134,28 +4243,28 @@ impl ExecutorSession {
                     return Err(HostError::timed_out());
                 }
                 if let Some(handler) = &self.builtin_handler {
-                    return handler(function, request_json)
-                        .map(|response_json| CallOutcome {
-                            response_json,
-                            grants: Vec::new(),
-                        })
-                        .map_err(|msg| HostError::new("call_failed", msg, false));
+                    let result_json = handler(&spec.target, &spec.input_json)
+                        .map_err(|msg| HostError::new("call_failed", msg, false))?;
+                    return Ok(CallOutput {
+                        result_json,
+                        artifacts: Vec::new(),
+                    });
                 }
                 let Some(dispatcher) = self.child_dispatcher.as_ref() else {
                     return Err(HostError::new(
                         "child_dispatcher_unavailable",
-                        format!("call({function:?}) requires an attached Engine IPC channel"),
+                        format!("call({:?}) requires an attached Engine IPC channel", spec.target),
                         false,
                     ));
                 };
                 let (module, export, schema_hash) = parse_child_call_target(
-                    function,
+                    &spec.target,
                     &self.call_interfaces,
                     self.package_interface.as_ref(),
                     &self.caller_entrypoint,
                 )
                 .map_err(HostError::invalid_input)?;
-                let parsed: Value = serde_json::from_str(request_json).map_err(|e| {
+                let parsed: Value = serde_json::from_str(&spec.input_json).map_err(|e| {
                     HostError::invalid_input(format!("child call request must be valid JSON: {e}"))
                 })?;
                 let payload_json = match parsed {
@@ -4211,15 +4320,8 @@ impl ExecutorSession {
                     .map_err(author_err_to_host_err);
                 let outcome = match submit_res {
                     Ok(mut pending) => {
-                        match await_pending_child(&mut pending, &self.cancel_flag, self.deadline) {
-                            Ok(response_json) => child_byte_grants_to_wasm(pending.byte_grants())
-                                .map(|grants| CallOutcome {
-                                    response_json,
-                                    grants,
-                                })
-                                .map_err(|msg| HostError::new("byte_grant_failed", msg, false)),
-                            Err(err) => Err(author_err_to_host_err(err)),
-                        }
+                        await_pending_child(&mut pending, &self.cancel_flag, self.deadline)
+                            .map_err(author_err_to_host_err)
                     }
                     Err(err) => Err(err),
                 };
@@ -4236,7 +4338,10 @@ impl ExecutorSession {
                         false,
                     ));
                 }
-                outcome
+                outcome.map(|result_json| CallOutput {
+                    result_json,
+                    artifacts: Vec::new(),
+                })
             }
         }
 
@@ -4248,7 +4353,7 @@ impl ExecutorSession {
                 .is_some_and(|dl| *dl > now);
 
         let caller_entrypoint = entrypoint.clone();
-        let ctx = PluginInvokeContext {
+        let ctx = PackageInvokeContext {
             request_id: invoke.request_id.clone(),
             entrypoint,
             request_json,
@@ -4256,8 +4361,10 @@ impl ExecutorSession {
             max_output_bytes: invoke.max_output_bytes,
             allowed_inputs,
             cancel: CancelSignal::from_flag(Arc::clone(&cancel_flag)),
+            timed_out: Arc::new(AtomicBool::new(false)),
             deadline,
             previews_enabled,
+            on_timeout: None,
         };
 
         let request_id = invoke.request_id.clone();
@@ -4286,7 +4393,7 @@ impl ExecutorSession {
                 holds_gpu,
                 fallback_call_index: AtomicU64::new(0),
             });
-            let worker = scope.spawn(move || plugin.invoke(ctx, sink, backend));
+            let worker = scope.spawn(move || package.invoke(ctx, sink, backend));
 
             while let Ok(event) = rx.recv() {
                 if cancel_flag.load(Ordering::Acquire) {
@@ -4515,6 +4622,7 @@ impl ExecutorSession {
                 let origin = match err {
                     WasmError::GuestError { .. }
                     | WasmError::FuelExhausted
+                    | WasmError::TimedOut
                     | WasmError::MemoryLimitExceeded(_)
                     | WasmError::OutputLimitExceeded(_)
                     | WasmError::Trap(_) => "author",
@@ -5102,7 +5210,7 @@ impl ExecutorSession {
             return frame;
         }
         if self.weightless_constructions.contains_key(&map.construction)
-            || (self.wasm_plugin.is_some() && self.wasm_constructions.contains(&map.construction))
+            || self.wasm_constructions.contains_key(&map.construction)
         {
             return Frame {
                 reply: "map".into(),
@@ -5469,14 +5577,15 @@ impl ExecutorSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .quantize
                 .contains_key(&invoke.request_id);
-        let target_family: Option<&str> = if self.wasm_plugin.is_some() || is_quantize {
+        let is_wasm_construction = self.wasm_constructions.contains_key(&invoke.construction);
+        let target_family: Option<&str> = if is_wasm_construction || is_quantize {
             None
         } else {
             self.constructions
                 .get(&invoke.construction)
                 .map(|c| c.family())
         };
-        let target_label = if self.wasm_plugin.is_some() {
+        let target_label = if is_wasm_construction {
             format!("wasm/{}", invoke.entrypoint)
         } else if let Some(fam) = target_family {
             format!("{fam}/{}", invoke.entrypoint)
@@ -5576,18 +5685,33 @@ impl ExecutorSession {
             );
         }
         self.apply_invoke_display_limit(&invoke.display_limit, &target_devs);
-        if let Some(plugin) = self.wasm_plugin.clone() {
+        if let Some(package) = self.wasm_package_for_construction(&invoke.construction) {
             let InvokeSink::Sync(writer) = sink else {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return finish_frame(
                     &mut sink,
                     refusal(
                         "invoke",
                         "invalid_request",
-                        "multiplexed invoke is unsupported for wasm plugins",
+                        "multiplexed invoke is unsupported for wasm packages",
                     ),
                 );
             };
-            return self.on_invoke_wasm(plugin, invoke, writer).map(Some);
+            return self.on_invoke_wasm(package, invoke, writer).map(Some);
+        }
+        if self.active_wasm_sha256.is_some()
+            && !self.constructions.contains_key(&invoke.construction)
+            && !self.weightless_constructions.contains_key(&invoke.construction)
+        {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return finish_frame(
+                &mut sink,
+                refusal(
+                    "invoke",
+                    "unknown_construction",
+                    &format!("construction {:?} is not loaded", invoke.construction),
+                ),
+            );
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let (prepared_app, prepared_quantize) = {

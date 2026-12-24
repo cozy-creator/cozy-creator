@@ -1264,7 +1264,7 @@ mod tests {
         let wasm_meta = json!({
             "url": "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm",
             "sha256": hub_sha,
-            "wit_version": "cozy:plugin@0.2.0"
+            "wit_version": "cozy:package@0.3.0"
         });
 
         // Empty or whitespace caller sha256/wit_version MUST NOT bypass Hub metadata.
@@ -1279,7 +1279,7 @@ mod tests {
         .unwrap();
         assert_eq!(url, "https://cdn.tensorhub.com/acme/filter/0.1.0/module.wasm");
         assert_eq!(sha.as_deref(), Some(hub_sha.as_str()));
-        assert_eq!(wit.as_deref(), Some("cozy:plugin@0.2.0"));
+        assert_eq!(wit.as_deref(), Some("cozy:package@0.3.0"));
 
         // Matching caller sha256 succeeds.
         let (_, sha, _, _) = resolve_hub_wasm_metadata(

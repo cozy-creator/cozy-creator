@@ -7,7 +7,6 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use base64::Engine as _;
 use futures_util::StreamExt as _;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -17,13 +16,12 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::artifact::{ArtifactBackend, ScopedArtifact};
-use crate::ctx::{CallOutput, LaunchWorkflowOptions};
+use crate::ctx::{CallOutput, LaunchWasmRunOptions};
 use crate::error::CozyError;
 use crate::types::{
     ArtifactRef, CallSpec, LOCAL_FILE_SENTINEL_KEY, LlmRequest, LlmResponse, LogLevel, MediaInput,
-    RewriteRequest, RewriteResponse, STAGED_INPUT_PREFIX, WorkflowEvent, WorkflowEventKind,
-    WorkflowList, WorkflowRequest, WorkflowState, extract_text_result, normalize_target,
-    validate_memo_key, validate_wasm_bytes,
+    RunEvent, RunList, RunState, extract_text_result, normalize_target, validate_memo_key,
+    validate_wasm_bytes,
 };
 
 const DEFAULT_MAX_BATCH_CONCURRENCY: usize = 8;
@@ -1060,11 +1058,6 @@ impl NativeBackend {
         })
     }
 
-    /// As in a workflow on a machine (`WorkflowDispatcher::rewrite`): a prompt is rewritten in its box, and here there is none.
-    pub(crate) async fn rewrite(&self, _req: RewriteRequest) -> Result<RewriteResponse, CozyError> {
-        Err(CozyError::host("unsupported", "only a render of a box rewrites a prompt; write the full prompt in the request", false))
-    }
-
     pub(crate) fn memo_get(&self, key: &str) -> Result<Option<Vec<u8>>, CozyError> {
         validate_memo_key(key)?;
         if let Some(hit) = self
@@ -1170,131 +1163,181 @@ impl NativeBackend {
         })
     }
 
-    pub(crate) async fn launch_workflow(
+    pub(crate) async fn write_output(
+        self: &Arc<Self>,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<ScopedArtifact, CozyError> {
+        let project = self.resolve_project(false).await?;
+        let digest = self.upload_bytes(bytes, mime, project.as_deref()).await?;
+        let mut art = ArtifactRef::from_sha256(&digest);
+        art.media_type = Some(mime.to_owned());
+        art.output = Some(name.to_owned());
+        art.length = Some(bytes.len() as u64);
+        self.emitted_outputs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned(), art.clone());
+        Ok(ScopedArtifact::new_native(
+            art,
+            Some(Arc::clone(self) as Arc<dyn ArtifactBackend>),
+        ))
+    }
+
+    pub(crate) async fn submit_wasm_run_bytes(
         &self,
-        req: WorkflowRequest,
-    ) -> Result<WorkflowState, CozyError> {
+        wasm_bytes: &[u8],
+        opts: LaunchWasmRunOptions,
+    ) -> Result<RunState, CozyError> {
+        let sha256 = validate_wasm_bytes(wasm_bytes)?;
+        let project = self.resolve_project(false).await?;
+        let raw_name = opts
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("package.wasm");
+        let file_name = if raw_name.ends_with(".wasm") {
+            raw_name.to_owned()
+        } else {
+            format!("{raw_name}.wasm")
+        };
+        let _wasm_digest = self
+            .upload_bytes(wasm_bytes, "application/wasm", project.as_deref())
+            .await?;
+        let tree_doc = json!({
+            "entries": [{
+                "blob": {
+                    "length": wasm_bytes.len() as u64,
+                    "sha256": sha256,
+                },
+                "kind": "file",
+                "path": file_name,
+            }]
+        });
+        let tree_bytes = serde_json::to_vec(&tree_doc)?;
+        let tree_digest = self
+            .upload_bytes(
+                &tree_bytes,
+                "application/vnd.cozy.tree-manifest",
+                project.as_deref(),
+            )
+            .await?;
+
+        let mut files_wire = Vec::new();
+        for (name, media) in opts.files {
+            let wire = match media {
+                MediaInput::Ref(r) => r,
+                MediaInput::LocalFile(p) => self.upload_file(&p, project.as_deref()).await?,
+            };
+            files_wire.push(json!({ "name": name, "file": wire }));
+        }
+
+        let mut payload = Map::new();
+        payload.insert(
+            "target".into(),
+            Value::String(opts.entrypoint.unwrap_or_default()),
+        );
+        payload.insert(
+            "code".into(),
+            json!({ "tree": tree_digest, "at": file_name }),
+        );
+        if !opts.input.is_empty() {
+            payload.insert("input".into(), Value::Object(opts.input.into_iter().collect()));
+        }
+        if !files_wire.is_empty() {
+            payload.insert("files".into(), Value::Array(files_wire));
+        }
+        if let Some(m) = opts.machine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert("on".into(), json!([m]));
+        }
+        if let Some(ref proj) = project {
+            payload.insert("project".into(), Value::String(proj.clone()));
+        }
+
+        let path = match project.as_deref() {
+            Some(p) => format!("/v1/projects/{}/runs/submit", encode_segment(p)),
+            None => "/v1/runs".to_owned(),
+        };
         let resp = self
             .send_checked(
                 self.http
-                    .post(self.url("/v1/workflows"))
+                    .post(self.url(&path))
                     .header(ACCEPT, "application/json")
-                    .json(&req),
+                    .header("Idempotency-Key", new_idempotency_key())
+                    .json(&Value::Object(payload)),
                 "POST",
-                "/v1/workflows",
+                &path,
             )
             .await?;
-        resp.json().await.map_err(|e| {
-            CozyError::validation(
-                "invalid_response",
-                format!("POST /v1/workflows invalid JSON: {e}"),
-            )
+        let val: Value = resp.json().await.map_err(|e| {
+            CozyError::validation("invalid_response", format!("POST {path} invalid JSON: {e}"))
+        })?;
+        let run_val = val.get("run").cloned().unwrap_or(val);
+        serde_json::from_value(run_val).map_err(|e| {
+            CozyError::validation("invalid_response", format!("POST {path} invalid RunState: {e}"))
         })
     }
 
-    pub(crate) async fn launch_workflow_bytes(
-        &self,
-        wasm_bytes: &[u8],
-        opts: LaunchWorkflowOptions,
-    ) -> Result<WorkflowState, CozyError> {
-        let sha256 = validate_wasm_bytes(wasm_bytes)?;
-        let project = self.resolve_project(false).await?;
-        let mut wire_inputs = BTreeMap::new();
-        for (name, media) in opts.inputs {
-            let wire = match media {
-                MediaInput::Ref(r) => r,
-                MediaInput::LocalFile(p) => {
-                    let digest = self.upload_file(&p, project.as_deref()).await?;
-                    format!("{STAGED_INPUT_PREFIX}{digest}")
-                }
-            };
-            wire_inputs.insert(name, wire);
-        }
-        let req = WorkflowRequest {
-            id: opts.id.unwrap_or_default(),
-            name: opts.name.unwrap_or_default(),
-            wasm_base64: base64::engine::general_purpose::STANDARD.encode(wasm_bytes),
-            wasm_sha256: Some(sha256),
-            params: opts.params,
-            inputs: wire_inputs,
-            timeout_s: opts.timeout_s,
-            machine: opts.machine,
-        };
-        self.launch_workflow(req).await
-    }
-
-    pub(crate) async fn list_workflows(
-        &self,
-        machine: Option<&str>,
-    ) -> Result<WorkflowList, CozyError> {
+    pub(crate) async fn list_runs(&self, machine: Option<&str>) -> Result<RunList, CozyError> {
         let mut req = self
             .http
-            .get(self.url("/v1/workflows"))
+            .get(self.url("/v1/runs"))
             .header(ACCEPT, "application/json");
         if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.query(&[("machine", m)]);
         }
-        let resp = self.send_checked(req, "GET", "/v1/workflows").await?;
-        resp.json().await.map_err(|e| {
-            CozyError::validation(
-                "invalid_response",
-                format!("GET /v1/workflows invalid JSON: {e}"),
-            )
-        })
+        let resp = self.send_checked(req, "GET", "/v1/runs").await?;
+        let val: Value = resp.json().await.map_err(|e| {
+            CozyError::validation("invalid_response", format!("GET /v1/runs invalid JSON: {e}"))
+        })?;
+        if val.is_array() {
+            let runs: Vec<RunState> = serde_json::from_value(val)?;
+            return Ok(RunList { runs });
+        }
+        serde_json::from_value(val).map_err(CozyError::Json)
     }
 
-    pub(crate) async fn get_workflow(
-        &self,
-        id: &str,
-        machine: Option<&str>,
-    ) -> Result<WorkflowState, CozyError> {
-        let path = format!("/v1/workflows/{}", encode_segment(id));
-        let mut req = self
-            .http
-            .get(self.url(&path))
-            .header(ACCEPT, "application/json");
-        if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.query(&[("machine", m)]);
-        }
-        let resp = self.send_checked(req, "GET", &path).await?;
+    pub(crate) async fn get_run(&self, id: &str) -> Result<RunState, CozyError> {
+        let path = format!("/v1/runs/{}", encode_segment(id));
+        let resp = self
+            .send_checked(
+                self.http.get(self.url(&path)).header(ACCEPT, "application/json"),
+                "GET",
+                &path,
+            )
+            .await?;
         resp.json().await.map_err(|e| {
             CozyError::validation("invalid_response", format!("GET {path} invalid JSON: {e}"))
         })
     }
 
-    pub(crate) async fn watch_workflow(
+    pub(crate) async fn watch_run(
         &self,
         id: &str,
-        machine: Option<&str>,
         after: u64,
-        mut on_event: impl FnMut(WorkflowEvent),
-    ) -> Result<WorkflowState, CozyError> {
-        let path = format!("/v1/workflows/{}", encode_segment(id));
+        mut on_event: impl FnMut(RunEvent),
+    ) -> Result<RunState, CozyError> {
+        let path = format!("/v1/runs/{}/events", encode_segment(id));
         let mut req = self
             .http
             .get(self.url(&path))
             .header(ACCEPT, "text/event-stream");
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
-            query.push(("machine", m.to_owned()));
-        }
         if after > 0 {
-            query.push(("after", after.to_string()));
-            req = req.header("Last-Event-ID", after.to_string());
+            req = req
+                .query(&[("starting_after", after.to_string())])
+                .header("Last-Event-ID", after.to_string());
         }
-        if !query.is_empty() {
-            req = req.query(&query);
-        }
-
         let resp = self.send_checked(req, "GET", &path).await?;
         let mut parser = SseParser::new();
-        let mut final_state: Option<WorkflowState> = None;
+        let mut final_state: Option<RunState> = None;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| {
                 CozyError::unavailable(
-                    "workflow_stream_interrupted",
-                    format!("workflow SSE error on {path}: {e}"),
+                    "run_stream_interrupted",
+                    format!("run SSE error on {path}: {e}"),
                     true,
                 )
             })?;
@@ -1302,14 +1345,16 @@ impl NativeBackend {
                 if frame.data.trim().is_empty() {
                     continue;
                 }
-                let ev: WorkflowEvent = serde_json::from_str(&frame.data).map_err(|e| {
+                let ev: RunEvent = serde_json::from_str(&frame.data).map_err(|e| {
                     CozyError::validation(
                         "invalid_sse_event",
-                        format!("malformed workflow SSE event on {path}: {e}"),
+                        format!("malformed run SSE event on {path}: {e}"),
                     )
                 })?;
-                if let WorkflowEventKind::Done { ref state } = ev.kind {
-                    final_state = Some(state.clone());
+                if let Some(ref run) = ev.run
+                    && run.status.is_terminal()
+                {
+                    final_state = Some(run.clone());
                 }
                 on_event(ev);
             }
@@ -1318,62 +1363,61 @@ impl NativeBackend {
             if frame.data.trim().is_empty() {
                 continue;
             }
-            let ev: WorkflowEvent = serde_json::from_str(&frame.data).map_err(|e| {
+            let ev: RunEvent = serde_json::from_str(&frame.data).map_err(|e| {
                 CozyError::validation(
                     "invalid_sse_event",
-                    format!("malformed workflow SSE event on {path}: {e}"),
+                    format!("malformed run SSE event on {path}: {e}"),
                 )
             })?;
-            if let WorkflowEventKind::Done { ref state } = ev.kind {
-                final_state = Some(state.clone());
+            if let Some(ref run) = ev.run
+                && run.status.is_terminal()
+            {
+                final_state = Some(run.clone());
             }
             on_event(ev);
         }
 
         match final_state {
             Some(state) => Ok(state),
-            None => self.get_workflow(id, machine).await,
+            None => self.get_run(id).await,
         }
     }
 
-    pub(crate) async fn cancel_workflow(
-        &self,
-        id: &str,
-        machine: Option<&str>,
-    ) -> Result<WorkflowState, CozyError> {
-        let path = format!("/v1/workflows/{}", encode_segment(id));
-        let mut req = self
-            .http
-            .delete(self.url(&path))
-            .header(ACCEPT, "application/json");
-        if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.query(&[("machine", m)]);
-        }
-        let resp = self.send_checked(req, "DELETE", &path).await?;
+    pub(crate) async fn cancel_run(&self, id: &str) -> Result<RunState, CozyError> {
+        let path = format!("/v1/runs/{}/cancel", encode_segment(id));
+        let resp = self
+            .send_checked(
+                self.http.post(self.url(&path)).header(ACCEPT, "application/json"),
+                "POST",
+                &path,
+            )
+            .await?;
         resp.json().await.map_err(|e| {
-            CozyError::validation("invalid_response", format!("DELETE {path} invalid JSON: {e}"))
+            CozyError::validation("invalid_response", format!("POST {path} invalid JSON: {e}"))
         })
     }
 
-    pub(crate) async fn download_workflow_output(
+    pub(crate) async fn download_run_output(
         &self,
         id: &str,
         name: &str,
-        machine: Option<&str>,
     ) -> Result<Vec<u8>, CozyError> {
         let path = format!(
-            "/v1/workflows/{}/outputs/{}",
+            "/v1/runs/{}/outputs/{}",
             encode_segment(id),
             encode_segment(name),
         );
-        let mut req = self.http.get(self.url(&path)).header(ACCEPT, "*/*");
-        if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.query(&[("machine", m)]);
-        }
-        let resp = self.send_checked(req, "GET", &path).await?;
-        let bytes = resp.bytes().await.map_err(|e| {
-            CozyError::Io(format!("failed reading workflow output {id}/{name}: {e}"))
-        })?;
+        let resp = self
+            .send_checked(
+                self.http.get(self.url(&path)).header(ACCEPT, "*/*"),
+                "GET",
+                &path,
+            )
+            .await?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CozyError::Io(format!("failed reading run output {id}/{name}: {e}")))?;
         Ok(bytes.to_vec())
     }
 
@@ -1383,6 +1427,11 @@ impl NativeBackend {
 
     pub(crate) fn progress(&self, stage: &str, fraction: Option<f32>, detail: Option<&str>) {
         let _ = (stage, fraction, detail);
+    }
+
+    pub(crate) fn report_preview(&self, mime: &str, bytes: &[u8]) -> Result<(), CozyError> {
+        let _ = (mime, bytes);
+        Ok(())
     }
 }
 
@@ -1548,4 +1597,3 @@ fn apply_run_sse_frame(
     said.hear(ev);
     Ok(())
 }
-
