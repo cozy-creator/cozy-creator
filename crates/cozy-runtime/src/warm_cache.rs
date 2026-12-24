@@ -100,6 +100,11 @@ pub trait WarmCacheValue {
         None
     }
 
+    /// Whether it keeps weights in the computer's RAM while its model is on the GPU (cr-514).
+    fn keeps_host_ram(&self) -> bool {
+        false
+    }
+
     /// Returns `true` when this shared runner (e.g. a concurrent `WorkerLlmHost`) currently has
     /// one or more active requests in flight and therefore MUST NOT be demoted or evicted.
     fn is_busy(&self) -> bool {
@@ -478,6 +483,15 @@ impl<T> WarmRunnerCache<T> {
             }
             WarmSlot::Leased(_) => Some(WarmResidency::Gpu),
         }
+    }
+
+    /// Whether letting go of it gives the computer RAM back: it is parked there, or keeps some while on the GPU.
+    pub fn holds_ram(&self) -> bool
+    where
+        T: WarmCacheValue,
+    {
+        self.residency() == Some(WarmResidency::HostRam)
+            || self.with_runner(T::keeps_host_ram) == Some(true)
     }
 
     /// Returns the monotonic last-use sequence number for LRU host-RAM eviction, if occupied.
@@ -1182,6 +1196,26 @@ impl WarmCacheValue for WarmRunner {
             Self::Entrypoint(_) => false,
             Self::LlmWorker(w) => w.is_busy(),
         }
+    }
+
+    fn keeps_host_ram(&self) -> bool {
+        let lora_bytes = match self {
+            Self::Entrypoint(s) => s.lora_host_bytes(),
+            Self::LlmWorker(w) => w.lora_host_bytes(),
+        };
+        #[cfg(feature = "cuda")]
+        let shares = |gpu: i32| {
+            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::shares_host_ram(gpu)
+                .unwrap_or(false)
+        };
+        // Metal: always.
+        #[cfg(not(feature = "cuda"))]
+        let shares = |_: i32| true;
+        lora_bytes > 0
+            || self
+                .engines()
+                .iter()
+                .any(|engine| shares(engine.device_ordinal()))
     }
 
     fn has_mapped_gpu_weights(&self) -> Option<bool> {

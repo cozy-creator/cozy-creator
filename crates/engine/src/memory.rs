@@ -411,10 +411,8 @@ impl Look {
 /// What is known of the shortage under way.
 #[derive(Default)]
 struct Shortage {
-    /// The look that found it last.
+    /// The look that found it last; empty once something was let go, until the next one.
     look: Look,
-    /// The room when something was last let go for it.
-    went: Option<i64>,
     /// It was logged as one nobody can relieve.
     told: bool,
 }
@@ -423,11 +421,9 @@ struct Shortage {
 /// own events, where the kernel gives none), is a look. What the calls running on these GPUs
 /// must keep free, each process's measured anonymous peak less its anonymous bytes now plus
 /// the growth seen past it ([`Growth`]), against the live budget, page cache counted as room.
-/// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool lets one
-/// idle holder of RAM go, a process without a GPU first. That and each run's end is a look too. Another goes only once the
-/// last one measurably raised the budget: when letting go cannot help (a growing call alone exceeds
-/// the host), the call meets its own limit and the idle ones stay. A look that is not short
-/// starts over. No timer.
+/// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool lets one idle holder of RAM
+/// go, a process without a GPU first. Only a look begun after that counts for the next one. That and each run's end is a
+/// look too. No timer.
 pub(crate) struct Host {
     short: Arc<Signal>,
     shortage: Arc<Mutex<Shortage>>,
@@ -492,8 +488,9 @@ impl Host {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                let look = read();
+                // Held while it reads: a look begun before something went is over before [`Host::went`] forgets it.
                 let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+                let look = read();
                 if look.room() >= 0 {
                     *known = Shortage::default();
                 } else {
@@ -533,16 +530,22 @@ impl Host {
         self.short.clear()
     }
 
-    /// What the last look was short of; None once it is over, or while what went last hasn't raised the room.
+    /// What the last look was short of, if it was.
     pub(crate) fn found(&self) -> Option<Look> {
-        let known = self.shortage.lock().unwrap_or_else(PoisonError::into_inner);
-        let room = known.look.room();
-        (room < 0 && known.went.is_none_or(|was| room > was)).then_some(known.look)
+        let look = self
+            .shortage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .look;
+        (look.room() < 0).then_some(look)
     }
 
-    /// Something was let go for `look`: looks again.
-    pub(crate) fn went(&self, look: Look) {
-        self.shortage.lock().unwrap_or_else(PoisonError::into_inner).went = Some(look.room());
+    /// Something was let go: looks again.
+    pub(crate) fn went(&self) {
+        self.shortage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .look = Look::default();
         self.nudge();
     }
 
@@ -634,5 +637,48 @@ impl MemoryLog {
         if let Err(error) = written {
             tracing::warn!("memory: {event} ({}: {error})", path.display());
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// cr-514: one holder goes per look until the shortage is over, though the first gives next to nothing back and the
+    /// shortage grows meanwhile.
+    #[test]
+    fn a_shortage_takes_one_holder_per_look_until_it_is_over() {
+        const GIB: i64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let computer = Arc::new(Mutex::new(Look {
+            available: 20 * GIB,
+            outside: 13 * GIB,
+            reserve: 14 * GIB,
+            ..Default::default()
+        }));
+        let seen = Arc::clone(&computer);
+        let host = Host::watch_with(
+            HostMode::Shared,
+            &MemoryLog::at(dir.path().to_owned()),
+            move || *seen.lock().unwrap(),
+        )
+        .expect("watch");
+        // What the computer has more after each, the last first.
+        let holders = Arc::new(Mutex::new(vec![8 * GIB, 3 * GIB, -GIB, 1 << 20]));
+        let (watched, idle) = (Arc::clone(&host), Arc::clone(&holders));
+        let events = react(vec![Source::Host(Arc::clone(&host))], move |_| {
+            if watched.found().is_some() {
+                computer.lock().unwrap().outside += idle.lock().unwrap().pop().expect("a holder");
+                watched.went();
+            }
+        })
+        .expect("react");
+        for _ in 0..50 {
+            host.nudge();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(events);
+        host.stop();
+        assert_eq!(*holders.lock().unwrap(), [8 * GIB]);
     }
 }

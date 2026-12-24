@@ -724,8 +724,8 @@ struct WorkerHandle {
     reader_thread: Option<JoinHandle<()>>,
     exit_thread: Option<JoinHandle<()>>,
     pending_nccl: Option<PendingNcclOp>,
-    /// The models its last report says it keeps in RAM, off the GPU.
-    parked: Vec<String>,
+    /// The models whose release gives the computer RAM back, by its last report.
+    holds_ram: Vec<String>,
     #[cfg(test)]
     reap_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -823,7 +823,6 @@ enum InboxMsg {
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
     ReleaseHostRam {
-        shared: Vec<PhysicalGpuId>,
         reply: mpsc::Sender<Option<PendingUnloadConfirm>>,
     },
     /// Released constructions the worker's `Hello` no longer lists.
@@ -1289,11 +1288,11 @@ impl NodeScheduler {
         self.evict_idle_workers_confirmed("test").len() as u32
     }
 
-    /// Has the worker idle the longest let go of the models that hold the computer's RAM: those parked in it, and all
-    /// of them on a GPU that has no memory of its own (`shared`). None when no idle worker has any.
-    pub(crate) fn release_host_ram(&self, shared: Vec<PhysicalGpuId>) -> Option<(PhysicalGpuId, Vec<String>)> {
+    /// Has the worker idle the longest let go of the models that hold the computer's RAM, and waits for its answer. None
+    /// when no idle worker has any.
+    pub(crate) fn release_host_ram(&self) -> Option<(PhysicalGpuId, Vec<String>)> {
         let (reply, rx) = mpsc::channel();
-        self.inbox.send(InboxMsg::ReleaseHostRam { shared, reply }).ok()?;
+        self.inbox.send(InboxMsg::ReleaseHostRam { reply }).ok()?;
         let pending = rx.recv().ok().flatten()?;
         let gone = (pending.gpu.clone(), pending.constructions.clone());
         self.confirm_unloads(vec![pending]);
@@ -1624,18 +1623,6 @@ impl Reactor {
         idle
     }
 
-    /// The models `w` has loaded, or has still to confirm it let go of.
-    fn held_by(&self, gpu: &PhysicalGpuId, w: &WorkerHandle) -> Vec<String> {
-        let Some(c) = &w.client else { return vec![] };
-        let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
-        let mut set: BTreeSet<String> = c.loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-        set.extend(c.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
-        set.extend(self.leases.resident_constructions(&owner));
-        set.extend(self.leases.unloading_constructions(&owner));
-        set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
-        set.into_iter().collect()
-    }
-
     fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool, why: &str) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
         if constructions.is_empty() { return None; }
@@ -1670,7 +1657,7 @@ impl Reactor {
                             continue;
                         }
                         if let Some(w) = self.workers.get_mut(gpu).filter(|w| w.incarnation == worker_incarnation) {
-                            w.parked = residency.resident_models.iter().filter(|m| m.tier == executor_api::ResidencyTier::Ram).map(|m| m.construction.clone()).collect();
+                            w.holds_ram = residency.resident_models.iter().filter(|m| m.holds_ram).map(|m| m.construction.clone()).collect();
                         }
                     }
                     if let CoreEvent::NcclUniqueIdMinted {
@@ -1971,20 +1958,32 @@ impl Reactor {
                         self.fail_unservable_queued_jobs();
                     }
                 }
-                InboxMsg::ReleaseHostRam { shared, reply } => {
+                InboxMsg::ReleaseHostRam { reply } => {
                     let step = self.idle_gpus().into_iter().find_map(|(_, gpu)| {
                         let w = self.workers.get(&gpu)?;
-                        let holds = if shared.contains(&gpu) { self.held_by(&gpu, w) } else { w.parked.clone() };
+                        let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
                         self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
                     });
                     let _ = reply.send(step);
                 }
                 InboxMsg::EvictIdle { why, reply } => {
-                    let pending = self.idle_gpus().into_iter().filter_map(|(_, gpu)| {
-                        let w = self.workers.get(&gpu)?;
-                        self.begin_worker_unload(&gpu, w, &self.held_by(&gpu, w), true, why)
-                    });
-                    let _ = reply.send(pending.collect());
+                    let mut pending = Vec::new();
+                    for (_, g) in self.idle_gpus() {
+                        let Some(w) = self.workers.get(&g) else { continue };
+                        let Some(c) = &w.client else { continue };
+                        let owner = WorkerLeaseOwner::Permanent { gpu: g.clone(), incarnation: w.incarnation };
+                        let mut set: BTreeSet<String> = c.loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+                        set.extend(c.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+                        set.extend(self.leases.resident_constructions(&owner));
+                        set.extend(self.leases.unloading_constructions(&owner));
+                        set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+                        let loaded: Vec<String> = set.into_iter().collect();
+                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true, why) {
+                            pending.push(confirm);
+                        }
+                    }
+                    let _ = reply.send(pending);
                 }
                 InboxMsg::UnloadsAnswered { client, gone } => {
                     client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !gone.contains(c));
@@ -2759,7 +2758,7 @@ impl Reactor {
                         reader_thread: None,
                         exit_thread: None,
                         pending_nccl: None,
-                        parked: vec![],
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: None,
                     },
@@ -2839,7 +2838,7 @@ impl Reactor {
                         reader_thread,
                         exit_thread,
                         pending_nccl: None,
-                        parked: vec![],
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: spawned.reap_hook,
                     },
@@ -4898,7 +4897,7 @@ mod tests {
                     construction: "gpu-flux2".into(),
                     gpu: 0,
                     tier: ResidencyTier::Gpu,
-                    needs_load: false,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -5415,8 +5414,8 @@ mod tests {
         sched.stop();
     }
 
-    /// cr-514: a computer short of RAM gets back what idle workers hold of it, one per look, the longest idle first:
-    /// the models parked in it, and those on a GPU that shares it. One in a card's own memory stays.
+    /// cr-514: a computer short of RAM gets back what idle workers say they hold of it, one per look, the longest idle
+    /// first, whatever the last one gave back. A model that holds none stays.
     #[test]
     fn a_computer_short_of_ram_lets_go_only_of_models_that_hold_it() {
         use super::super::leases::test_helpers::{lease_counts, open_active_writer};
@@ -5425,33 +5424,33 @@ mod tests {
         let blob = |byte: u8| writer.lock().unwrap().handle().put_bytes(&vec![byte; 4096]).expect("put").sha256;
         let (a, b) = (blob(0x77), blob(0x78));
         let gpus = (0..2).map(|n| GpuDeviceInfo { gpu: gpu_id(n), ordinal: n, total_vram_bytes: 80 * GIB }).collect();
-        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), MockSpawner::new()).expect("boot");
+        let spawner = MockSpawner::new();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
         sched.set_store_writer(Arc::clone(&writer));
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
         let run = |id: u64, gpu: u32, model: &str, sha: &String| {
             assert!(submit_c2_job(&sched, id, 1, vec![gpu_id(gpu)], make_leased_payload("run", model, BTreeSet::from([sha.clone()]), BTreeSet::new(), true), false).expect("run").ok);
             assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
         };
-        let report = |gpu: u32, model: &str, tier: ResidencyTier| sched.residency_report(gpu_id(gpu), 1, GpuResidency {
+        let report = |gpu: u32, model: &str, holds_ram: bool| sched.residency_report(gpu_id(gpu), 1, GpuResidency {
             gpu: gpu_id(gpu), local_ordinal: gpu, worker_incarnation: 1, nvml_free_bytes: 70 * GIB,
-            resident_models: vec![ResidentModel { construction: model.into(), gpu, tier, ..Default::default() }], ..Default::default()
+            resident_models: vec![ResidentModel { construction: model.into(), gpu, holds_ram, ..Default::default() }], ..Default::default()
         });
         let went = |gpu: u32, model: &str| Some((gpu_id(gpu), vec![model.to_owned()]));
 
         (run(1, 0, "model-a", &a), run(2, 1, "model-b", &b));
-        (report(0, "model-a", ResidencyTier::Gpu), report(1, "model-b", ResidencyTier::Gpu));
-        assert_eq!((sched.release_host_ram(vec![]), lease_counts(&writer)), (None, (2, 8192)), "on the cards");
-        report(1, "model-b", ResidencyTier::Ram);
-        assert_eq!((sched.release_host_ram(vec![]), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "parked");
-        report(1, "model-b", ResidencyTier::Cold);
-        assert_eq!((sched.release_host_ram(vec![]), lease_counts(&writer)), (None, (1, 4096)));
+        (report(0, "model-a", false), report(1, "model-b", false));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (None, (2, 8192)), "neither holds any");
+        report(1, "model-b", true);
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)));
 
         run(3, 1, "model-b", &b);
-        report(1, "model-b", ResidencyTier::Gpu);
-        let shared = || vec![gpu_id(0), gpu_id(1)];
-        assert_eq!((sched.release_host_ram(shared()), lease_counts(&writer)), (went(0, "model-a"), (1, 4096)), "in the RAM the GPUs share");
-        assert_eq!((sched.release_host_ram(shared()), lease_counts(&writer)), (went(1, "model-b"), (0, 0)));
-        assert_eq!(sched.release_host_ram(shared()), None);
+        (report(0, "model-a", true), report(1, "model-b", true));
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(0, "model-a"), (2, 8192)), "gives nothing back");
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "so the next one goes");
+        (report(0, "model-a", true), report(1, "model-b", false));
+        assert_eq!(sched.release_host_ram(), None, "it was asked already");
         sched.stop();
     }
 

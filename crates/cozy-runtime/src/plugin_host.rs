@@ -1111,6 +1111,12 @@ impl WarmEntrypointSession {
         Some(self.host.has_mapped_gpu_weights())
     }
 
+    /// What the weights a LoRA was worked into take of the computer's RAM.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn lora_host_bytes(&self) -> usize {
+        self.host.lora_host_bytes()
+    }
+
     /// Resident GPU weight bytes currently held by this session on `dev` (covering both
     /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
     #[cfg_attr(

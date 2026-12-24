@@ -321,6 +321,7 @@ pub struct WorkerLlmHost {
     resident_pinned_bytes: Arc<AtomicU64>,
     allocated_arena_bytes: Arc<AtomicU64>,
     resident_tensor_bytes: Arc<AtomicU64>,
+    baked_cache: Arc<BakedWeightCache>,
     worker_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -479,6 +480,7 @@ impl WorkerLlmHost {
         let w_arena = Arc::clone(&allocated_arena_bytes);
         let w_tensors = Arc::clone(&resident_tensor_bytes);
         let w_gate = Arc::clone(&reclaim_gate);
+        let w_baked = Arc::clone(&baked_cache);
 
         let handle = std::thread::Builder::new()
             .name("cozy-llm-worker".into())
@@ -549,7 +551,7 @@ impl WorkerLlmHost {
                 let state = WorkerLoopState {
                     engine: w_engine,
                     store,
-                    baked_cache,
+                    baked_cache: w_baked,
                     default_slot,
                     slot_configs,
                     session_resources,
@@ -620,6 +622,7 @@ impl WorkerLlmHost {
             resident_pinned_bytes,
             allocated_arena_bytes,
             resident_tensor_bytes,
+            baked_cache,
             worker_thread: Mutex::new(Some(handle)),
         })
     }
@@ -646,6 +649,11 @@ impl WorkerLlmHost {
     #[inline]
     pub fn resident_pinned_bytes(&self) -> u64 {
         self.resident_pinned_bytes.load(Ordering::Acquire)
+    }
+
+    /// What the weights a LoRA was worked into take of the computer's RAM.
+    pub fn lora_host_bytes(&self) -> usize {
+        self.baked_cache.stats().current_bytes
     }
 
     /// Whether this worker supports host-RAM demotion (releasing GPU pinned weights & arena

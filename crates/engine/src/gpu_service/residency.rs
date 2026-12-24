@@ -339,19 +339,19 @@ mod tests {
                 construction: "model-b".into(),
                 gpu: 0,
                 tier: ResidencyTier::Gpu,
-                needs_load: false,
+                ..Default::default()
             },
             ResidentModel {
                 construction: "model-a".into(),
                 gpu: 0,
                 tier: ResidencyTier::Ram,
-                needs_load: false,
+                ..Default::default()
             },
             ResidentModel {
                 construction: "model-c".into(),
                 gpu: 0,
                 tier: ResidencyTier::Cold,
-                needs_load: false,
+                ..Default::default()
             },
         ];
 

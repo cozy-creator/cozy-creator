@@ -1346,6 +1346,11 @@ impl HostAuthorSession {
         self.resident_pinned_bytes_atomic.load(Ordering::Acquire)
     }
 
+    /// What the weights a LoRA was worked into take of the computer's RAM.
+    pub fn lora_host_bytes(&self) -> usize {
+        self.baked_cache.stats().current_bytes
+    }
+
     /// True if this session currently holds resident pinned weights on the GPU.
     #[inline]
     pub fn has_resident_gpu_weights(&self) -> bool {

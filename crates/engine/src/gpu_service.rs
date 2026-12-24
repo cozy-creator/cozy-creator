@@ -1960,7 +1960,7 @@ impl Pool {
         let Some(look) = host.found() else { return };
         let gone = self.give_host_ram();
         if gone.is_some() {
-            host.went(look);
+            host.went();
         } else if !host.tell() {
             return;
         }
@@ -1970,14 +1970,13 @@ impl Pool {
     }
 
     /// Gets RAM back for the computer: ends an idle worker without a GPU, else has the GPU idle the longest let go of the
-    /// models that hold any, parked in it or on a GPU that shares it. One in a card's own memory holds next to none and
-    /// stays (cr-514). None when nobody idle holds any.
+    /// models that hold any, as its worker reports them. One only in a card's own memory stays (cr-514). None when nobody
+    /// idle holds any.
     fn give_host_ram(&self) -> Option<(&'static str, Vec<String>)> {
         if self.end_idle_deviceless(|_| true) {
             return Some(("deviceless", vec![]));
         }
-        let shared = self.config.inventory.iter().filter(|gpu| gpu.memory_class == "unified").map(|gpu| PhysicalGpuId::new(gpu.device_uuid.clone()));
-        self.scheduler.release_host_ram(shared.collect()).map(|(_, models)| ("gpu", models))
+        self.scheduler.release_host_ram().map(|(_, models)| ("gpu", models))
     }
 
     /// Current minimum driver free bytes, used for diagnostics and prewarm VRAM margin checks.
@@ -9713,6 +9712,10 @@ mod option_b_pool_tests {
         use std::sync::atomic::AtomicU64;
 
         struct EvictTestSpawner { inc: AtomicU64, fail_load: Arc<Mutex<BTreeSet<String>>>, released: Arc<Mutex<Vec<Vec<String>>>>, computer: Arc<Mutex<memory::Look>>, root: PathBuf }
+        fn report(gpu: &str, inc: u64, resident_models: Vec<executor_api::ResidentModel>) -> executor_api::Frame {
+            let residency = executor_api::GpuResidency { gpu: PhysicalGpuId::new(gpu), worker_incarnation: inc, nvml_free_bytes: 32 << 30, resident_models, ..Default::default() };
+            executor_api::Frame { event: Some(executor_api::Event::ResidencyReport), gpu_residency: vec![residency], ..Default::default() }
+        }
         impl WorkerSpawner for EvictTestSpawner {
             fn next_incarnation(&self, _: &PhysicalGpuId, min: u64) -> io::Result<u64> { Ok(self.inc.fetch_add(1, Ordering::AcqRel).saturating_add(1).max(min)) }
             fn spawn_worker(&self, gpu: &PhysicalGpuId, _: u32, inc: u64, _: bool) -> io::Result<Option<SpawnedWorker>> {
@@ -9752,6 +9755,7 @@ mod option_b_pool_tests {
                             executor_api::Command::Invoke(inv) => {
                                 let body = br#"{"outputs":{}}"#;
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
+                                let _ = send(&report(&gpu_str, inc, vec![executor_api::ResidentModel { construction: inv.construction, holds_ram: true, ..Default::default() }]));
                                 let _ = send(&executor_api::Frame {
                                     reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
                                     outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
@@ -9779,7 +9783,7 @@ mod option_b_pool_tests {
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
         cfg.inventory = vec![crate::machine::receipt::Gpu {
             device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-evict-0".into(),
-            driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "unified".into(),
+            driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
         }];
         let released = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let computer = Arc::new(Mutex::new(memory::Look::default()));
@@ -9894,8 +9898,8 @@ mod option_b_pool_tests {
         wait_pred(Box::new(|| lease_counts(&writer) == (1, 8192)));
         wait_idle();
 
-        // 5. cr-514: another program takes this computer's RAM, which its GPU shares. A model in use stays, however often
-        // it looks, and nobody else can help: logged once. The run's end is a look too, and the model goes.
+        // 5. cr-514: another program takes this computer's RAM, and the loaded model holds some. In use it stays, however
+        // often it looks, and nobody else can help: logged once. The run's end is a look too, and the model goes.
         released.lock().unwrap().clear();
         *computer.lock().unwrap() = memory::Look { available: 20 << 30, outside: 13 << 30, reserve: 14 << 30, ..Default::default() };
         let seen = Arc::clone(&computer);
