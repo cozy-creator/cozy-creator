@@ -1550,6 +1550,9 @@ mod tests {
         assert_eq!(h3_cost.size.values.get("seconds"), Some(&10.0));
         assert_eq!(h3_cost.size.values.get("segments"), None);
         assert_eq!(h3_cost.size.values.get("steps"), Some(&8.0));
+        // A pickup samples the frames it goes on from too.
+        let pickup = json!({"duration_s": 10.0, "pickup": {"take": {}, "out_frame": 90}, "carried_frames": 39});
+        assert_eq!(Cost::of(h3_gen, &pickup).size.values.get("seconds"), Some(&11.625));
 
         // Preserve `sum(list.map(...))` estimate comprehension coverage (multi-segment timing curve).
         let shot_seconds = "sum(request.clips.map(c, double(c.duration)))";

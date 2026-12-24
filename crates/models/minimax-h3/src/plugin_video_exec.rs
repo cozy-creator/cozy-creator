@@ -26,10 +26,11 @@ use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use strassen_media::fit::{cover_within_aspect, fit_resampled_rgb8_frames};
+use strassen_media::fit::{FrameFit, cover_within_aspect, fit_resampled_rgb8_frames};
 use strassen_media::mux::{
-    Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_mp4_packet_copy,
+    Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
 };
+use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY,
     ModelError, ResolvedRequestAdapters, Result as ModelResult, TextEncodeRefMedia,
@@ -37,7 +38,7 @@ use strassen_model::{
     center_crop_rgb8_frames, decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
     extract_stereo_audio_window, load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32,
     prefetch_checkpoint_needs, readback_tensor_bf16_bytes, recover_streaming_mp4_writer_on_oom,
-    resample_inline_video_rgb8, resolve_work_dir_on_request, verify_mp4_mux_summary,
+    resolve_work_dir_on_request, verify_mp4_mux_summary,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -1079,7 +1080,7 @@ async fn encode_h3_qwen3vl_on_request<'r>(
 // Multi-GPU Ulysses Broadcast Packet
 // ============================================================================
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct H3PostDenoiseMeta {
     #[serde(default)]
     effective_num_frames: u32,
@@ -1092,7 +1093,7 @@ struct H3PostDenoiseMeta {
     #[serde(default)]
     carried_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    retake_splice: Option<(u32, u32, u32)>,
+    splice: Option<SpliceAt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retake_warnings: Vec<String>,
 }
@@ -1446,94 +1447,76 @@ fn resolve_reference_image_short_edge(
     *candidates.last().unwrap_or(&256)
 }
 
-fn resolve_video_source_grid(
-    src_w: u32,
-    src_h: u32,
-    target_width: u32,
-    target_height: u32,
-    is_guide: bool,
-) -> Result<(u32, u32)> {
+/// What a video is decoded for, which decides the size of its frames.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum VideoFor {
+    /// Something to look at, at its own size.
+    Reference,
+    /// The motion of an edit, filling its canvas.
+    Guide(u32, u32),
+    /// A take to go on from or redo a part of: all of each frame, so that what is made lines up with it.
+    Take(u32, u32),
+}
+
+fn resolve_video_source_grid(src_w: u32, src_h: u32, video_for: VideoFor) -> Result<(u32, u32)> {
     if src_w == 0 || src_h == 0 {
         return Err(Error::Config(format!(
             "video source must have positive dimensions, got {src_w}x{src_h}"
         )));
     }
-    if is_guide {
-        if target_width == 0 || target_height == 0 {
-            return Err(Error::Config(format!(
-                "plate guide video target must have positive dimensions, got {target_width}x{target_height}"
-            )));
+    match video_for {
+        VideoFor::Guide(width, height) | VideoFor::Take(width, height) => {
+            if width == 0 || height == 0 {
+                return Err(Error::Config(format!(
+                    "a video's canvas must have positive dimensions, got {width}x{height}"
+                )));
+            }
+            Ok((width, height))
         }
-        Ok((target_width, target_height))
-    } else if src_w <= 64 && src_h <= 64 {
-        let (cw, ch) = within_ratio(src_w, src_h);
-        Ok((snap_to_32(cw), snap_to_32(ch)))
-    } else {
-        let (mh, mw) = clip_size(src_w, src_h, false)
-            .map_err(|e| Error::Config(format!("invalid reference video geometry: {e}")))?;
-        Ok((mw, mh))
+        VideoFor::Reference if src_w <= 64 && src_h <= 64 => {
+            let (cw, ch) = within_ratio(src_w, src_h);
+            Ok((snap_to_32(cw), snap_to_32(ch)))
+        }
+        VideoFor::Reference => {
+            let (mh, mw) = clip_size(src_w, src_h, false)
+                .map_err(|e| Error::Config(format!("invalid reference video geometry: {e}")))?;
+            Ok((mw, mh))
+        }
     }
 }
 
+/// Decode up to `max_frames` of a video from `from_s`, at H3's 24 fps.
 pub(crate) fn decode_video_source(
     src: &MediaSource,
-    target_width: u32,
-    target_height: u32,
-    is_guide: bool,
+    video_for: VideoFor,
     include_audio: bool,
-    max_frames_24fps: Option<usize>,
+    from_s: f64,
+    max_frames: usize,
 ) -> Result<DecodedRefMedia> {
-    let target_fps = f64::from(H3_FPS);
-    let max_aspect_ratio = (!is_guide).then_some(H3_MAX_CANVAS_RATIO);
-    let audio_sr = include_audio.then_some(H3_AUDIO_SAMPLING_RATE);
-    let decoded = match src {
-        MediaSource::InlineVideo {
-            width,
-            height,
-            rgb_frames,
-            num_frames,
-            fps,
-            audio_stereo,
-        } => {
-            let dst =
-                resolve_video_source_grid(*width, *height, target_width, target_height, is_guide)?;
-            resample_inline_video_rgb8(
-                rgb_frames,
-                *num_frames,
-                *fps,
-                (*width, *height),
-                dst,
-                target_fps,
-                max_frames_24fps,
-                max_aspect_ratio,
-                audio_stereo.clone(),
-                audio_sr,
-            )
-            .map_err(|e| Error::Config(e.to_string()))?
-        }
+    let path = match src {
+        MediaSource::Staged(path) => path,
         MediaSource::Ref { field, value } => {
             return Err(Error::Config(format!(
                 "input_not_staged: field `{field}` reference `{value}` was not staged"
             )));
         }
-        MediaSource::Staged(path) => decode_video_file_resampled_rgb8(
-            path,
-            target_fps,
-            max_frames_24fps,
-            audio_sr,
-            max_aspect_ratio,
-            |w, h| {
-                resolve_video_source_grid(w, h, target_width, target_height, is_guide)
-                    .map_err(ModelError::from)
-            },
-        )
-        .map_err(|e| Error::Config(e.to_string()))?,
-        _ => {
-            return Err(Error::Config(
-                "video reference must be a video file path or inline video frames".into(),
-            ));
-        }
+        _ => return Err(Error::Config("video reference must be a video file path".into())),
     };
+    let fit = match video_for {
+        VideoFor::Reference => FrameFit::CoverWithin(H3_MAX_CANVAS_RATIO),
+        VideoFor::Guide(..) => FrameFit::Cover,
+        VideoFor::Take(..) => FrameFit::Stretch,
+    };
+    let decoded = decode_video_file_resampled_rgb8(
+        path,
+        H3_FPS,
+        from_s,
+        max_frames,
+        include_audio.then_some(H3_AUDIO_SAMPLING_RATE),
+        fit,
+        |w, h| resolve_video_source_grid(w, h, video_for).map_err(ModelError::from),
+    )
+    .map_err(|e| Error::Config(e.to_string()))?;
     Ok(DecodedRefMedia {
         kind: RefKind::Video,
         width: decoded.width,
@@ -1562,8 +1545,6 @@ fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
 fn decode_all_reference_media(
     references: &[H3ReferenceInput],
     plate: Option<&DecodedRefMedia>,
-    target_width: u32,
-    target_height: u32,
     default_short_edge: u32,
 ) -> Result<Vec<DecodedRefMedia>> {
     enum RawRefSlot {
@@ -1596,11 +1577,10 @@ fn decode_all_reference_media(
             RefKind::Video => {
                 let vid = decode_video_source(
                     &r.source,
-                    target_width,
-                    target_height,
-                    false,
+                    VideoFor::Reference,
                     r.has_audio.unwrap_or(false),
-                    None,
+                    0.0,
+                    usize::MAX,
                 )?;
                 video_tokens = video_tokens.saturating_add(reference_video_vision_tokens(
                     vid.width,
@@ -2264,11 +2244,15 @@ fn mux_rgb8_mp4_bytes(
 pub struct MinimaxH3ExecOutput {
     pub mp4_bytes: Vec<u8>,
     pub has_audio: bool,
+    pub audio_sample_rate: u32,
     pub width: u32,
     pub height: u32,
     pub num_frames: u32,
-    pub fps: u32,
+    /// Frames a second, `(num, den)`.
+    pub fps: (u32, u32),
     pub duration_s: f64,
+    /// The frames the new part starts at, and where the video it went into goes on.
+    pub seams: Vec<u32>,
     pub av_context_safetensors: Option<Vec<u8>>,
     pub av_context_provenance: Option<String>,
     pub effective_prompt: String,
@@ -2436,11 +2420,10 @@ pub async fn execute_minimax_h3_on_request(
         let frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false).target_frames;
         decode_video_source(
             src,
-            eff_req.width,
-            eff_req.height,
+            VideoFor::Guide(eff_req.width, eff_req.height),
             true,
-            true,
-            Some(frame_cap as usize),
+            0.0,
+            frame_cap as usize,
         )
     };
     let guide = eff_req.guide_video.as_ref().filter(|_| eff_req.retake.is_none());
@@ -2449,8 +2432,6 @@ pub async fn execute_minimax_h3_on_request(
     let decoded_refs = decode_all_reference_media(
         &eff_req.references,
         decoded_guide.as_ref(),
-        eff_req.width,
-        eff_req.height,
         default_ref_short_edge,
     )?;
     let decoded_first = match eff_req.first_frame.as_ref() {
@@ -2464,7 +2445,9 @@ pub async fn execute_minimax_h3_on_request(
 
     struct RetakeExecutionPlan {
         plan: RetakePlan,
+        /// The frames of the take around the redo, the first of them its frame `source_from`.
         source: DecodedRefMedia,
+        source_from: usize,
         prefix_frames: u32,
         replacement_frames: u32,
         sample_frames: u32,
@@ -2473,9 +2456,10 @@ pub async fn execute_minimax_h3_on_request(
         let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
         let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
         if let Some(ref src_vid) = retake.source_video {
-            let source =
-                decode_video_source(src_vid, eff_req.width, eff_req.height, true, true, None)?;
-            let total_f = source.num_frames as u32;
+            let total_f = src_vid
+                .video_frames_at_24fps()
+                .ok_or_else(|| invalid_op("retake", "couldn't read the video to redo a part of"))?
+                as u32;
             if start_f >= total_f {
                 return Err(invalid_op(
                     "retake",
@@ -2515,12 +2499,21 @@ pub async fn execute_minimax_h3_on_request(
                 ));
             }
             let sample_frames = raw_sample.max(H3_MIN_FRAMES);
+            let source_from = (plan.start as usize).saturating_sub(CONTEXT_FRAMES[2] as usize);
+            let source_to = (plan.end + suffix_frames) as usize;
+            let source = decode_video_source(
+                src_vid,
+                VideoFor::Take(eff_req.width, eff_req.height),
+                true,
+                source_from as f64 / f64::from(H3_FPS),
+                source_to - source_from,
+            )?;
             if decoded_last.is_none()
                 && let Some(anchor_f) = plan.last_frame_anchor
                 && source.num_frames > 0
             {
                 let idx = (anchor_f as usize)
-                    .saturating_sub(1)
+                    .saturating_sub(1 + source_from)
                     .min(source.num_frames - 1);
                 let fb = (source.width as usize) * (source.height as usize) * 3;
                 decoded_last = Some(TextEncodeRgbImage::new(
@@ -2533,6 +2526,7 @@ pub async fn execute_minimax_h3_on_request(
             Some(RetakeExecutionPlan {
                 plan,
                 source,
+                source_from,
                 prefix_frames,
                 replacement_frames,
                 sample_frames,
@@ -2684,35 +2678,13 @@ pub async fn execute_minimax_h3_on_request(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let mid_shot_pickup_fallback = eff_req.continuation.is_some()
-            && eff_req
-                .pickup
-                .as_ref()
-                .and_then(|p| {
-                    p.take_video
-                        .as_ref()
-                        .and_then(MediaSource::probe_video_24fps_frame_count)
-                        .map(|(total_24, exact)| {
-                            if exact {
-                                (p.out_frame as usize) < total_24
-                            } else {
-                                (p.out_frame as usize) + 1 < total_24
-                            }
-                        })
-                })
-                .unwrap_or(false);
-
-        let (carried_context, carried_video) = if let Some(cont) = eff_req
-            .continuation
-            .as_ref()
-            .filter(|_| !mid_shot_pickup_fallback)
-        {
+        let (carried_context, carried_video) = if let Some(ref cont) = eff_req.continuation {
             let bytes = read_media_raw_bytes(&cont.source)?;
             let ctx_v3 = AVContext::decode_safetensors(&bytes)
                 .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?;
             (Some(ctx_v3), None)
         } else if let Some(ref rexec) = retake_exec {
-            let p_end = rexec.plan.start as usize;
+            let p_end = rexec.plan.start as usize - rexec.source_from;
             let p_start = p_end.saturating_sub(rexec.prefix_frames as usize);
             let carry_n = p_end - p_start;
             let fb = (rexec.source.width as usize) * (rexec.source.height as usize) * 3;
@@ -2744,14 +2716,18 @@ pub async fn execute_minimax_h3_on_request(
             .as_ref()
             .and_then(|p| p.take_video.as_ref().map(|v| (p, v)))
         {
-            let decoded =
-                decode_video_source(take_video, eff_req.width, eff_req.height, true, true, None)?;
-            let end = (pick.out_frame as usize).min(decoded.num_frames);
+            // Ending exactly at the pickup, wherever that falls between two of H3's frames.
+            let before = ((pick.start_s * f64::from(H3_FPS) + 1e-3) as usize).clamp(1, CONTEXT_FRAMES[2] as usize);
+            let decoded = decode_video_source(
+                take_video,
+                VideoFor::Take(eff_req.width, eff_req.height),
+                true,
+                (pick.start_s - before as f64 / f64::from(H3_FPS)).max(0.0),
+                before,
+            )?;
+            let end = decoded.num_frames;
             if end == 0 {
-                return Err(invalid_op(
-                    "pickup",
-                    "minimax-h3 pickup take decoded 0 frames before `out_frame`",
-                ));
+                return Err(invalid_op("pickup", "the take has no frames before the pickup"));
             }
             let fb = (decoded.width as usize) * (decoded.height as usize) * 3;
             let valid_carry = CONTEXT_FRAMES
@@ -2796,10 +2772,8 @@ pub async fn execute_minimax_h3_on_request(
 
         let suffix_video = if let Some(ref rexec) = retake_exec
             && rexec.plan.suffix
-            && (rexec.plan.end as usize) + (RETAKE_SUFFIX_FRAMES as usize)
-                <= rexec.source.num_frames
         {
-            let s_start = rexec.plan.end as usize;
+            let s_start = rexec.plan.end as usize - rexec.source_from;
             let s_end = s_start + (RETAKE_SUFFIX_FRAMES as usize);
             let fb = (rexec.source.width as usize) * (rexec.source.height as usize) * 3;
             let visual = prepare_visual_condition_cpu(
@@ -3183,35 +3157,42 @@ pub async fn execute_minimax_h3_on_request(
     plan.build_timestep_plan(&schedule)
         .map_err(|e| invalid_op("build_timestep_plan", e))?;
 
-    let (deliver_start_frame, deliver_end_frame) = if let Some(ref rexec) = retake_exec {
-        let actual_prefix = carried_context
-            .as_ref()
-            .map_or(rexec.prefix_frames, |c| c.carry().frames);
-        let lo = actual_prefix as usize;
-        let hi = (actual_prefix + rexec.replacement_frames) as usize;
-        let clamped_hi = hi.min(effective_num_frames as usize);
-        (lo.min(clamped_hi), clamped_hi)
-    } else if let Some(plate_n) = plate_num_frames
-        && plate_n > 0
-        && eff_req.retake.is_none()
-    {
-        (0, (effective_num_frames as usize).min(plate_n))
-    } else {
-        (0, effective_num_frames as usize)
-    };
     let carried_in = carried_context
         .as_ref()
         .map(AVContext::carry)
         .unwrap_or(Carry::NONE);
+    // The frames carried in are sampled again as the head of the new part. A part that goes into a
+    // video keeps one of them, and one after its end, for the sound to cross over.
+    let head = carried_in.head_frames() as usize;
+    let sampled = effective_num_frames as usize;
+    let one_frame_s = 1.0 / f64::from(H3_FPS);
+    let (deliver_start_frame, deliver_end_frame, splice) = if let Some(ref rexec) = retake_exec {
+        let last = head + rexec.replacement_frames as usize + 1;
+        // A redo that runs to the end ends past it, so none of the old footage is left there.
+        let end_f = if rexec.plan.suffix { rexec.plan.end } else { rexec.plan.end + 1 };
+        let at = SpliceAt {
+            start_s: f64::from(rexec.plan.start) / f64::from(H3_FPS),
+            end_s: Some(f64::from(end_f) / f64::from(H3_FPS)),
+            overlap_s: one_frame_s,
+        };
+        (head - 1, last.min(sampled), Some(at))
+    } else if let Some(pickup) = eff_req.pickup.as_ref().filter(|pickup| pickup.joined) {
+        let at = SpliceAt { start_s: pickup.start_s, end_s: None, overlap_s: one_frame_s };
+        (head - 1, sampled, Some(at))
+    } else if let Some(plate_n) = plate_num_frames
+        && plate_n > 0
+    {
+        (0, sampled.min(plate_n), None)
+    } else {
+        (head, sampled, None)
+    };
     let post_meta = H3PostDenoiseMeta {
         effective_num_frames,
         deliver_start_frame,
         deliver_end_frame,
         carried_frames: carried_in.frames,
         carried_audio: carried_in.audio,
-        retake_splice: retake_exec
-            .as_ref()
-            .map(|rexec| (rexec.plan.start, rexec.plan.end, rexec.source.num_frames as u32)),
+        splice,
         retake_warnings: retake_exec
             .as_ref()
             .map(|rexec| rexec.plan.warnings.clone())
@@ -3409,8 +3390,8 @@ pub async fn execute_minimax_h3_on_request(
         .with_metadata_tag("title", "cozy-runtime minimax-h3")
         .with_preset("ultrafast");
     mp4_cfg.fps = H3_FPS;
-    if eff_req.retake.is_some() {
-        mp4_cfg = mp4_cfg.with_keyframe_interval(1);
+    if post_meta.splice.is_some() {
+        mp4_cfg = mp4_cfg.for_splicing();
     }
     let mut mp4_writer = Some(
         Mp4StreamWriter::start(mp4_cfg.clone())
@@ -3493,39 +3474,28 @@ pub async fn execute_minimax_h3_on_request(
         .map_err(|e| invalid_op("Mp4StreamWriter::finish", e))?;
     verify_mp4_mux_summary(&summary, delivered_video_frames as usize, true, "check_mux")?;
 
-    let (final_mp4_path, final_out_num_frames) = if let Some(ref retake) = eff_req.retake
-        && let Some(MediaSource::Staged(ref src_video)) = retake.source_video
-    {
-        let spliced_path = work_dir.join("minimax-h3-spliced.mp4");
-        let (start_f, end_f, total_spliced_frames) =
-            if let Some((start_f, end_f, total_f)) = post_meta.retake_splice {
-                (start_f, end_f, total_f)
-            } else {
-                (
-                    (retake.start_s * f64::from(H3_FPS)).round() as u32,
-                    (retake.end_s * f64::from(H3_FPS)).round() as u32,
-                    delivered_video_frames,
-                )
-            };
-        splice_mp4_packet_copy(
-            src_video,
-            &raw_mp4_path,
-            &spliced_path,
-            start_f,
-            end_f,
-            H3_FPS,
-        )
-        .map_err(|e| invalid_op("splice_mp4_packet_copy", e))?;
-        (spliced_path, total_spliced_frames)
-    } else {
-        (raw_mp4_path, delivered_video_frames)
+    let (mp4_path, video, seams) = match post_meta.splice {
+        Some(at) => {
+            let source = eff_req
+                .spliced_into()
+                .ok_or_else(|| invalid_op("splice_video", "the video to put the new part into is gone"))?;
+            let path = work_dir.join("minimax-h3-spliced.mp4");
+            let spliced = splice_video(source, &raw_mp4_path, &path, at)
+                .map_err(|e| invalid_op("splice_video", e))?;
+            (path, spliced.video, spliced.seams)
+        }
+        None => {
+            let probe = Mp4Reader::probe(&raw_mp4_path).map_err(|e| invalid_op("probe", e))?;
+            (raw_mp4_path, probe, Vec::new())
+        }
     };
-
-    let mp4_bytes = fs::read(&final_mp4_path).map_err(|e| invalid_op("read_mp4", e))?;
+    let mp4_bytes = fs::read(&mp4_path).map_err(|e| invalid_op("read_mp4", e))?;
     req.progress(1, 1, "decoding");
 
-    // 10. Export `AVContext` v3 `.safetensors` sidecar when enabled & geometry permits.
+    // 10. Export `AVContext` v3 `.safetensors` sidecar when enabled & geometry permits. It is the end of the
+    //     sample, so only a video that ends there has one.
     let (av_context_safetensors, av_context_provenance) = if eff_req.export_av_context
+        && deliver_end_frame == effective_num_frames as usize
         && carries(eff_req.height, eff_req.width)
         && v_channels == 24
         && a_channels == 32
@@ -3613,12 +3583,14 @@ pub async fn execute_minimax_h3_on_request(
 
     Ok(MinimaxH3ExecOutput {
         mp4_bytes,
-        has_audio: summary.has_audio,
-        width: eff_req.width,
-        height: eff_req.height,
-        num_frames: final_out_num_frames,
-        fps: H3_FPS,
-        duration_s: f64::from(final_out_num_frames) / f64::from(H3_FPS),
+        has_audio: video.has_audio,
+        audio_sample_rate: video.audio_sample_rate.unwrap_or(H3_AUDIO_SAMPLING_RATE),
+        width: video.width,
+        height: video.height,
+        num_frames: video.frame_count.map_or(delivered_video_frames, |frames| frames as u32),
+        fps: (video.fps_num, video.fps_den),
+        duration_s: video.duration_secs.unwrap_or_default(),
+        seams,
         av_context_safetensors,
         av_context_provenance,
         effective_prompt: eff_req.effective_prompt.clone(),
@@ -3642,12 +3614,16 @@ pub fn emit_minimax_h3_video_on_request(
     if out.follower_completed {
         return Ok(req.follower_video());
     }
+    let fps = match out.fps {
+        (whole, 1) => json!(whole),
+        (num, den) => json!(RationalFps::new(num, den).as_f64()),
+    };
     req.set_video_meta("has_audio", json!(out.has_audio));
     req.set_video_meta("num_frames", json!(out.num_frames));
-    req.set_video_meta("fps", json!(out.fps));
+    req.set_video_meta("fps", fps.clone());
     req.set_video_meta("duration_s", json!(out.duration_s));
     req.set_video_meta("seed", json!(out.seed));
-    req.set_video_meta("audio_sample_rate", json!(H3_AUDIO_SAMPLING_RATE));
+    req.set_video_meta("audio_sample_rate", json!(out.audio_sample_rate));
 
     if let Some(ctx_bytes) = out.av_context_safetensors {
         let mut extra_fields = BTreeMap::new();
@@ -3669,7 +3645,10 @@ pub fn emit_minimax_h3_video_on_request(
     req.set_output_meta("width", json!(out.width));
     req.set_output_meta("height", json!(out.height));
     req.set_output_meta("num_frames", json!(out.num_frames));
-    req.set_output_meta("fps", json!(out.fps));
+    req.set_output_meta("fps", fps);
+    if !out.seams.is_empty() {
+        req.set_output_meta("seams", json!(out.seams));
+    }
     req.set_output_meta("turbo", json!(out.turbo));
     req.set_output_meta("steps", json!(out.steps));
     req.set_output_meta("seed", json!(out.seed));
@@ -3698,7 +3677,7 @@ pub fn emit_minimax_h3_video_on_request(
         "video/mp4",
         out.width,
         out.height,
-        RationalFps::new(out.fps.max(1), 1),
+        RationalFps::new(out.fps.0, out.fps.1),
         out.num_frames,
         out.has_audio,
     )
@@ -3764,7 +3743,7 @@ struct UpscaleSourceVideo {
     orig_width: u32,
     orig_height: u32,
     orig_frames: usize,
-    fps: u32,
+    fps: (u32, u32),
     rgb_frames: Vec<u8>,
     audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
     raw_mp4_bytes: Option<Vec<u8>>,
@@ -3772,29 +3751,6 @@ struct UpscaleSourceVideo {
 
 fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> {
     match src {
-        MediaSource::InlineVideo {
-            width,
-            height,
-            rgb_frames,
-            num_frames,
-            fps,
-            audio_stereo,
-        } => {
-            if *width == 0 || *height == 0 || *num_frames == 0 {
-                return Err(Error::Config(
-                    "minimax-h3/upscale inline video must have positive dimensions and frames".into(),
-                ));
-            }
-            Ok(UpscaleSourceVideo {
-                orig_width: *width,
-                orig_height: *height,
-                orig_frames: *num_frames,
-                fps: fps.round().max(1.0) as u32,
-                rgb_frames: rgb_frames.clone(),
-                audio_stereo: audio_stereo.clone(),
-                raw_mp4_bytes: None,
-            })
-        }
         MediaSource::Ref { field, value } => Err(Error::Config(format!(
             "input_not_staged: field `{field}` reference `{value}` was not staged"
         ))),
@@ -3824,7 +3780,7 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
                 orig_width: decoded.width,
                 orig_height: decoded.height,
                 orig_frames: decoded.frame_count,
-                fps: probe.fps().round().max(1.0) as u32,
+                fps: (probe.fps_num, probe.fps_den),
                 rgb_frames: decoded.data,
                 audio_stereo,
                 raw_mp4_bytes: fs::read(path).ok(),
@@ -3928,7 +3884,7 @@ async fn encode_upscale_draft_video_on_request(
         &indices,
         (src.orig_width, src.orig_height),
         (draft_w, draft_h),
-        None,
+        FrameFit::Cover,
     )
     .map_err(|e| invalid_op("fit_resampled_rgb8_frames", e))?;
     let ncthw = normalize_rgb8_frames_to_ncthw(
@@ -4061,7 +4017,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
             let mut mp4_cfg =
                 Mp4StreamWriterConfig::new(&passthrough_path, src.orig_width, src.orig_height)
                     .with_preset("ultrafast");
-            mp4_cfg.fps = src.fps.max(1);
+            mp4_cfg = mp4_cfg.with_fps_rational(src.fps.0, src.fps.1);
             if src.audio_stereo.is_none() {
                 mp4_cfg.audio = None;
             }
@@ -4076,11 +4032,12 @@ pub async fn execute_minimax_h3_upscale_on_request(
         return Ok(MinimaxH3ExecOutput {
             mp4_bytes,
             has_audio: src.audio_stereo.is_some(),
+            audio_sample_rate: H3_AUDIO_SAMPLING_RATE,
             width: src.orig_width,
             height: src.orig_height,
             num_frames: src.orig_frames as u32,
             fps: src.fps,
-            duration_s: (src.orig_frames as f64) / f64::from(src.fps.max(1)),
+            duration_s: (src.orig_frames as f64) / RationalFps::new(src.fps.0, src.fps.1).as_f64(),
             effective_prompt: eff_req.prompt.clone(),
             seed,
             warnings,
@@ -4405,7 +4362,7 @@ pub async fn execute_minimax_h3_upscale_on_request(
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
         .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
         .with_preset("ultrafast");
-    mp4_cfg.fps = src.fps.max(1);
+    mp4_cfg = mp4_cfg.with_fps_rational(src.fps.0, src.fps.1);
     if src.audio_stereo.is_none() {
         mp4_cfg.audio = None;
     }
@@ -4463,11 +4420,12 @@ pub async fn execute_minimax_h3_upscale_on_request(
     Ok(MinimaxH3ExecOutput {
         mp4_bytes,
         has_audio: summary.has_audio,
+        audio_sample_rate: H3_AUDIO_SAMPLING_RATE,
         width: kept_w,
         height: kept_h,
         num_frames: summary.frames_written as u32,
         fps: src.fps,
-        duration_s: (summary.frames_written as f64) / f64::from(src.fps.max(1)),
+        duration_s: (summary.frames_written as f64) / RationalFps::new(src.fps.0, src.fps.1).as_f64(),
         effective_prompt,
         steps: plan.num_steps(),
         seed,
@@ -5050,7 +5008,7 @@ mod tests {
             deliver_end_frame: 112,
             carried_frames: 12,
             carried_audio: true,
-            retake_splice: Some((24, 124, 240)),
+            splice: Some(SpliceAt { start_s: 1.0, end_s: Some(5.0 + 1.0 / 6.0), overlap_s: 1.0 / 24.0 }),
             retake_warnings: vec!["retake_snap".into()],
         };
         let hs_bf16 = vec![0x3c_u8, 0x00, 0xbe, 0x80, 0x40, 0x00, 0xbf, 0x80];

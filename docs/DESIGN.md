@@ -178,6 +178,12 @@ The output lane identifies a representation. A named recipe identifies the calle
 
 A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.
 
+### Video in and out
+
+Outside a model, a video is counted in its own frames: on the Canvas, in Calcifer and `cozy render`, in a pickup's `out_frame` and in a result's `seams`. A model on another clock converts by time: `decode_video_file_resampled_rgb8` gives it the frames its clock shows, by when they really come.
+
+`strassen_media::splice_video` makes every result that keeps part of a video (H3's pickup and retake). It lays the new part over the source's own frames, so their size, times, length and colours stay as they were, and encodes the whole once more (H.264, CRF 14): packets can only be copied from a keyframe on. The model hands over one of its frames more on each side of a join, for the sound to cross over, in a file written with `for_splicing`. A clip without colour tags is read as BT.709 from 720 lines up and as BT.601 below, as FFmpeg writes them.
+
 ### 2.1 Single-Declaration Schemas (`cozy-plugin-spec` -> `ALL_SPECS` -> Multi-Language Codegen)
 
 Quantization is a package operation. The caller can choose a local or published recipe package independently of the source checkpoint. `cozy model quantize MODEL --package PACKAGE --lane int8` preserves automatic selection. Add `--recipe klein_int8` to require that named recipe, for example when the FLUX.2 package offers both Dev and Klein for the same output lane. This selects an existing conversion. It has no effect on inference defaults, training targets or which layers an adapter updates.

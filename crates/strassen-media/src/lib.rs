@@ -14,8 +14,9 @@
 //! - [`tiling`]: All three exact 2D/3D tile planners & ramps (centered, open, endpoint),
 //!   causal temporal VAE decode/encode plans, and normalized temporal window blending.
 //! - [`mux`]: Linear RGB8 & equal-power stereo audio crossfaders, shot-cut detector, WAV PCM
-//!   decoder, and (under `feature = "ffmpeg"`) hardened BT.709 H.264/AAC [`Mp4StreamWriter`],
-//!   [`Mp4Reader`], and packet-copy [`splice_mp4_packet_copy`].
+//!   decoder, and (under `feature = "ffmpeg"`) hardened BT.709 H.264/AAC [`Mp4StreamWriter`] and
+//!   [`Mp4Reader`].
+//! - [`splice`]: [`splice_video`] puts a new part into a video, by time.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -33,6 +34,8 @@ pub mod mask;
 pub mod mux;
 pub mod rational;
 pub mod resize;
+#[cfg(feature = "ffmpeg")]
+pub mod splice;
 pub mod tiling;
 
 use thiserror::Error;
@@ -86,7 +89,7 @@ pub use edit_preserve::{
     preserve_unchanged_rgba8_masked,
 };
 pub use fit::{
-    DeliveredFrameSlicer, FrameGrid, SizeRule, VideoCanvasRule, clamp_aspect_dims, cover,
+    DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, clamp_aspect_dims, cover,
     cover_within_aspect, fit_resampled_rgb8_frames, resample_frame_count_at_fps,
     sample_uniform_video_frames, scaled_grid_size, video_canvas,
 };
@@ -133,8 +136,10 @@ pub use mux::{
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
-    ffprobe_available, splice_mp4_packet_copy,
+    ffprobe_available,
 };
+#[cfg(feature = "ffmpeg")]
+pub use splice::{SpliceAt, Spliced, splice_video};
 pub use rational::Rational;
 pub use resize::{
     CropRegion, PadMode, PaddedReferenceRgba, RoundingMode, bilinear_interpolate_planes_f32,

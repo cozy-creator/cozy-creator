@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use strassen::adapter::SafetensorsArchive;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::prelude::*;
-use strassen_media::fit::fit_resampled_rgb8_frames;
+use strassen_media::fit::{FrameFit, fit_resampled_rgb8_frames, resample_frame_count_at_fps};
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, try_decode_wav_stereo_f32,
 };
@@ -416,20 +416,15 @@ pub fn retry_streaming_mp4_on_typed_oom<E, S, T>(
     }
 }
 
-/// Nearest-frame temporal index resampling from `src_fps` to `target_fps`.
-pub fn resample_frame_indices(num_frames: usize, src_fps: f64, target_fps: f64) -> Vec<usize> {
-    if num_frames <= 1
-        || !src_fps.is_finite()
-        || src_fps <= 0.0
-        || !target_fps.is_finite()
-        || target_fps <= 0.0
-        || (src_fps - target_fps).abs() <= 0.05
-    {
-        return (0..num_frames).collect();
-    }
-    let target_frames = ((num_frames as f64) / src_fps * target_fps).round().max(1.0) as usize;
-    (0..target_frames)
-        .map(|t| (((t as f64) * src_fps / target_fps).round() as usize).min(num_frames - 1))
+/// The source frame shown at each of `count` ticks of a `target_fps` clock that starts at `from_s`.
+pub fn frames_shown(times: &[f64], src_fps: f64, target_fps: f64, from_s: f64, count: usize) -> Vec<usize> {
+    let half_frame = if src_fps.is_finite() && src_fps > 0.0 { 0.5 / src_fps } else { 0.0 };
+    (0..count)
+        .map(|tick| {
+            // The nearest one, the later of two as near, however the container's clock rounds them.
+            let until = from_s + tick as f64 / target_fps + half_frame + 2e-5;
+            times.partition_point(|&time| time <= until).saturating_sub(1)
+        })
         .collect()
 }
 
@@ -532,98 +527,58 @@ pub struct DecodedResampledVideo {
     pub audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
 }
 
-/// Resample and cover-fit an in-memory RGB8 frame buffer onto `target_fps` and `dst_size`,
-/// optionally trimming stereo PCM audio to the resampled frame count.
-#[allow(clippy::too_many_arguments)]
-pub fn resample_inline_video_rgb8(
-    raw_frames: &[u8],
-    num_frames: usize,
-    src_fps: f64,
-    src_size: (u32, u32),
-    dst_size: (u32, u32),
-    target_fps: f64,
-    max_target_frames: Option<usize>,
-    max_aspect_ratio: Option<u32>,
-    audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
-    audio_sample_rate: Option<u32>,
-) -> Result<DecodedResampledVideo> {
-    let mut indices = resample_frame_indices(num_frames, src_fps, target_fps);
-    if let Some(max_f) = max_target_frames {
-        indices.truncate(max_f);
-    }
-    let resampled_frames = indices.len();
-    let rgb_frames = fit_resampled_rgb8_frames(
-        raw_frames,
-        num_frames,
-        &indices,
-        src_size,
-        dst_size,
-        max_aspect_ratio,
-    )
-    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let trimmed_audio = audio_sample_rate.and_then(|sr| {
-        trim_stereo_audio_to_frames(audio_stereo, resampled_frames, target_fps, sr)
-    });
-    Ok(DecodedResampledVideo {
-        width: dst_size.0,
-        height: dst_size.1,
-        num_frames: resampled_frames,
-        fps: target_fps,
-        rgb_frames,
-        audio_stereo: trimmed_audio,
-    })
-}
-
-/// Probe and decode a staged video file, resampling onto `target_fps`, resolving target canvas via
-/// `resolve_dst_size(src_w, src_h)`, cover-fitting every frame, and optionally decoding & trimming
-/// stereo audio at `audio_sample_rate`.
+/// Decode up to `max_frames` of a video file as a `target_fps` clock from `from_s` shows them, each fitted to the
+/// size `resolve_dst_size(src_w, src_h)` gives, with their sound at `audio_sample_rate`.
 pub fn decode_video_file_resampled_rgb8(
     path: &Path,
-    target_fps: f64,
-    max_target_frames: Option<usize>,
+    target_fps: u32,
+    from_s: f64,
+    max_frames: usize,
     audio_sample_rate: Option<u32>,
-    max_aspect_ratio: Option<u32>,
+    fit: FrameFit,
     resolve_dst_size: impl FnOnce(u32, u32) -> Result<(u32, u32)>,
 ) -> Result<DecodedResampledVideo> {
-    let probe = Mp4Reader::probe(path).map_err(|e| {
-        ModelError::InvalidInput(format!("Mp4Reader::probe {} failed: {e}", path.display()))
+    let unreadable = |e| ModelError::InvalidInput(format!("couldn't read the video {}: {e}", path.display()));
+    let probe = Mp4Reader::probe(path).map_err(unreadable)?;
+    let times = Mp4Reader::video_frame_times(path).map_err(unreadable)?;
+    let fps = f64::from(target_fps);
+    let total = resample_frame_count_at_fps(times.len(), probe.fps(), target_fps).unwrap_or(0);
+    let left = total.saturating_sub((from_s * fps).round() as usize);
+    let mut shown = frames_shown(&times, probe.fps(), fps, from_s, max_frames.min(left));
+    let first = shown.first().copied().unwrap_or(0);
+    let count = shown.last().map_or(0, |last| last + 1 - first);
+    let decoded = Mp4Reader::read_video_frames_rgb8(path, first, Some(count)).map_err(unreadable)?;
+    let last = decoded.frame_count.checked_sub(1).ok_or_else(|| {
+        ModelError::InvalidInput(format!("the video {} has no frames", path.display()))
     })?;
-    let src_fps = probe.fps();
-    let max_src_frames = max_target_frames.map(|max_f| {
-        if !src_fps.is_finite() || src_fps <= 0.0 || (src_fps - target_fps).abs() <= 0.05 {
-            max_f
-        } else {
-            (((max_f as f64) * src_fps / target_fps).ceil() as usize).saturating_add(2)
-        }
-    });
-    let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, max_src_frames).map_err(|e| {
-        ModelError::InvalidInput(format!("Mp4Reader video decode {} failed: {e}", path.display()))
-    })?;
-    let dst_size = resolve_dst_size(decoded.width, decoded.height)?;
-    let mut video = resample_inline_video_rgb8(
+    shown.iter_mut().for_each(|frame| *frame = (*frame - first).min(last));
+    let (width, height) = resolve_dst_size(decoded.width, decoded.height)?;
+    let rgb_frames = fit_resampled_rgb8_frames(
         &decoded.data,
         decoded.frame_count,
-        src_fps,
+        &shown,
         (decoded.width, decoded.height),
-        dst_size,
-        target_fps,
-        max_target_frames,
-        max_aspect_ratio,
-        None,
-        None,
-    )?;
-    if let Some(sr) = audio_sample_rate
-        && probe.has_audio
-    {
-        let audio_dur =
-            max_target_frames.map(|_| ((video.num_frames as f64) / target_fps) + 0.1);
-        let aud = Mp4Reader::read_audio_stereo_f32(path, sr, None, audio_dur).map_err(|e| {
-            ModelError::InvalidInput(format!("Mp4Reader audio decode failed: {e}"))
-        })?;
-        video.audio_stereo =
-            trim_stereo_audio_to_frames(Some((aud.left, aud.right)), video.num_frames, target_fps, sr);
-    }
-    Ok(video)
+        (width, height),
+        fit,
+    )
+    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let audio_stereo = match audio_sample_rate.filter(|_| probe.has_audio) {
+        Some(rate) => {
+            let from = (from_s > 0.0).then_some(from_s);
+            let seconds = shown.len() as f64 / fps + 0.1;
+            let sound = Mp4Reader::read_audio_stereo_f32(path, rate, from, Some(seconds)).map_err(unreadable)?;
+            trim_stereo_audio_to_frames(Some((sound.left, sound.right)), shown.len(), fps, rate)
+        }
+        None => None,
+    };
+    Ok(DecodedResampledVideo {
+        width,
+        height,
+        num_frames: shown.len(),
+        fps,
+        rgb_frames,
+        audio_stereo,
+    })
 }
 
 // ============================================================================
@@ -852,6 +807,24 @@ mod tests {
     }
 
     #[test]
+    fn frames_shown_follow_the_clips_own_times() {
+        let steady = |fps: f64, frames: usize| -> Vec<f64> { (0..frames).map(|i| i as f64 / fps).collect() };
+        // A steady clip gives the frames its rate says, the later of two as near.
+        for fps in [24.0, 25.0, 30.0, 50.0, 60.0, 30_000.0 / 1_001.0] {
+            let want: Vec<usize> = (0..200).map(|t| (t as f64 * fps / 24.0).round() as usize).collect();
+            assert_eq!(frames_shown(&steady(fps, 600), fps, 24.0, 0.0, 200), want, "{fps}");
+        }
+        // 23.976 isn't 24: after a minute it is one and a half frames behind.
+        let film = 24_000.0 / 1_001.0;
+        assert_eq!(frames_shown(&steady(film, 2_000), film, 24.0, 60.0, 1), [1_439]);
+        // Half the rate for its middle second.
+        let mut slowed = steady(30.0, 30);
+        slowed.extend((0..15).map(|i| 1.0 + f64::from(i) / 15.0));
+        slowed.extend((0..30).map(|i| 2.0 + f64::from(i) / 30.0));
+        assert_eq!(frames_shown(&slowed, 25.0, 2.0, 0.5, 4), [15, 30, 37, 45]);
+    }
+
+    #[test]
     fn ulysses_row_shard_plan_ragged_degrees_and_5d_safetensors_roundtrip() {
         let global_seq = 137usize;
         let indices: Vec<usize> = (19..112).collect();
@@ -905,8 +878,6 @@ mod tests {
         assert!(load_safetensors_5d_latents_f32(&blob, "latents", 3).is_err());
 
         // Resampling, audio windowing, and RGB8 center-crop checks.
-        assert_eq!(resample_frame_indices(24, 24.0, 24.0).len(), 24);
-        assert_eq!(resample_frame_indices(30, 30.0, 24.0).len(), 24);
         let (wl, wr) = extract_stereo_audio_window(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], -1, 5);
         assert_eq!(wl, vec![0.0, 1.0, 2.0, 3.0, 0.0]);
         assert_eq!(wr, vec![0.0, 4.0, 5.0, 6.0, 0.0]);
