@@ -238,9 +238,9 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                 {isBase && <p>{images.length < character.raws.length
                   ? "Remove unavailable or non-image references before preparing. Use one clear foreground person per photo."
                   : "Drop photos here to create both sheets. Use one clear foreground person per photo."}</p>}
-                {(!isBase || character.raws.length > 0) &&
+                {!isBase &&
                   <textarea key={look.id} aria-label="Look instructions" rows={3}
-                    placeholder={isBase ? "Appearance notes (optional)" : "Describe the new Look…"}
+                    placeholder="Describe the new Look…"
                     value={look.prompt} onBlur={save}
                     onChange={(e) => {
                       const prompt = e.target.value
