@@ -427,23 +427,15 @@ pub(crate) struct Pending {
     /// Its run's number, once sent.
     #[serde(default)]
     pub run: u64,
-    /// Approved when it lands (`--approve`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub approve: bool,
+    /// The take it makes, as it was asked, owed again if its run was never recorded (`WalkFile::owe_again`). None: nobody asked for
+    /// it by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<Box<Take>>,
     /// A box of words: the field of its result they're in, which it lands as its version's file (xs-204).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
     /// Where it goes.
     pub target: Target,
-    /// Someone waits for its words as they're written (`chat::Next::waited`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub waited: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
-    /// The take it is sent for, owed again if its run was never recorded (`WalkFile::owe_again`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub take: Option<Take>,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -772,7 +764,7 @@ impl WalkFile {
         }
         if let (Some(take), Some(ask)) = (pending.take, self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
             ask.sent.remove(&name);
-            ask.takes.push(Take { asset: pending.asset, ..take });
+            ask.takes.push(Take { asset: pending.asset, ..*take });
         }
     }
 }
@@ -781,6 +773,11 @@ impl Pending {
     /// The job it is of, under the key `key` it is sent with.
     pub(crate) fn job_of<'a>(&'a self, key: &'a str) -> &'a str {
         if self.job.is_empty() { key } else { &self.job }
+    }
+
+    /// Approved when it lands (`--approve`).
+    pub(crate) fn approve(&self) -> bool {
+        self.take.as_ref().is_some_and(|take| take.approve)
     }
 }
 
@@ -841,10 +838,16 @@ pub(crate) struct Target {
 }
 
 /// One new version of `asset`, sent under `key`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Take {
     pub key: String,
     pub asset: String,
+    /// What its box was when asked, as a digest: its key without its rewrite, its rewriter, and what it read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked_as: String,
+    /// The takes it is to read, by their keys (`actions::answers`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reads: BTreeSet<String>,
     #[serde(flatten)]
     pub target: Target,
     /// Pinned when it lands (`--approve`).

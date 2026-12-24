@@ -2392,6 +2392,13 @@ struct EngineWorkflowBackend {
     dispatcher: Arc<dyn WorkflowDispatcher>,
 }
 
+/// The memo entry of a call with a key: its target's and input's too, and apart from `memo-put`'s entries, whose keys hold no space.
+fn call_memo(spec: &CallSpec) -> Option<String> {
+    let key = spec.memo_key.as_deref()?;
+    let call = serde_json::json!([key, spec.target.trim(), spec.input_json]).to_string();
+    Some(format!("call {}", tensorfs::sha256::hex_digest(call.as_bytes())))
+}
+
 impl EngineWorkflowBackend {
     fn authorize_memo_hit_outputs(&self, cached: &CachedCallOutput) {
         let mut memo_runs = BTreeSet::new();
@@ -2419,7 +2426,8 @@ impl EngineWorkflowBackend {
     }
 
     fn execute_one_call(&self, spec: CallSpec) -> Result<CallOutput, HostError> {
-        if let Some(ref key) = spec.memo_key {
+        let memo = call_memo(&spec);
+        if let Some(ref key) = memo {
             if let Ok(Some(bytes)) = self.dispatcher.memo_get(key) {
                 if let Ok(cached) = serde_json::from_slice::<CachedCallOutput>(&bytes) {
                     self.authorize_memo_hit_outputs(&cached);
@@ -2493,7 +2501,7 @@ impl EngineWorkflowBackend {
             }
         }
         let (_, output) = res?;
-        if let Some(ref key) = spec.memo_key {
+        if let Some(ref key) = memo {
             let cached = CachedCallOutput {
                 result_json: output.result_json.clone(),
                 artifacts: output
@@ -4567,7 +4575,10 @@ mod tests {
             artifacts: vec![(prior_ref.clone(), "image/png".into())],
         };
         let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-memo-2".into(), Arc::clone(&memo_store)));
-        dispatcher.memo_put("shared-step-key", &serde_json::to_vec(&cached).unwrap()).unwrap();
+        let call = |target: &str, input: &str| CallSpec { target: target.into(), input_json: input.into(), memo_key: Some("shared-step-key".into()) };
+        let entry = serde_json::to_vec(&cached).unwrap();
+        dispatcher.memo_put(&call_memo(&call("_/flux-2/image", "{}")).unwrap(), &entry).unwrap();
+        dispatcher.memo_put("own-key", &entry).unwrap();
 
         let (tx, _) = broadcast::channel(8);
         let record = Arc::new(Mutex::new(WorkflowRecord {
@@ -4583,9 +4594,15 @@ mod tests {
         };
 
         assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).unwrap_err().code, "unauthorized_artifact");
-        let out = backend.call(CallSpec { target: "_/flux-2/image".into(), input_json: "{}".into(), memo_key: Some("shared-step-key".into()) }).expect("memo hit");
+        // The same key on another target or input is another call, and `memo-put` answers none.
+        for other in [call("_/flux-2/edit", "{}"), call("_/flux-2/image", r#"{"seed":2}"#), CallSpec { memo_key: Some("own-key".into()), ..call("_/flux-2/image", "{}") }] {
+            backend.call(other).expect_err("no such call was kept");
+        }
+        let called = record.lock().unwrap().state.child_runs.len();
+        assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).unwrap_err().code, "unauthorized_artifact");
+        let out = backend.call(call("_/flux-2/image", "{}")).expect("memo hit");
         assert_eq!(out.artifacts[0].id, prior_ref);
-        assert!(record.lock().unwrap().state.child_runs.is_empty());
+        assert_eq!(record.lock().unwrap().state.child_runs.len(), called);
         assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).expect("memo-hit read"), payload_bytes);
         assert_eq!(backend.emit_output("hero", &prior_ref).expect("memo-hit emit"), prior_ref);
         assert_eq!(backend.read_artifact_bytes(&format!("run:{foreign_child}/outputs/image"), 4096).unwrap_err().code, "unauthorized_artifact");

@@ -411,7 +411,7 @@ impl CallSpec {
         Ok(Self::new(target, input))
     }
 
-    /// Attach an actor-scoped memoization key to this call.
+    /// Keep this call's result under `key`: the same call with it again (target and input) is answered from there.
     pub fn with_memo_key(mut self, key: impl Into<String>) -> Self {
         self.memo_key = Some(key.into());
         self

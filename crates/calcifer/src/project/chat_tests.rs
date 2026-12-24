@@ -50,8 +50,8 @@ fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
 fn sent(project: &Project, version: Version, approve: bool) -> String {
     let key = version.id.clone();
     let pending = Pending {
-        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42, approve,
-        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false, take: None,
+        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42,
+        take: Some(Box::new(folder::Take { approve, ..Default::default() })), words: Some("text".into()), target: folder::Target::default(),
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending.clone()))).unwrap();
     key
@@ -587,7 +587,7 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
         let key = sent(&project, Version { id: take.key.clone(), ..turn(number, u32::from(number), None, question) }, false);
         project.folder.update_walk(|walk| {
             let pending = walk.pending.get_mut(&key).unwrap();
-            (pending.run, pending.ask, pending.take) = (0, ask.id.clone(), Some(take.clone()));
+            (pending.run, pending.ask, pending.take) = (0, ask.id.clone(), Some(Box::new(take.clone())));
             walk.walk.numbered.insert("chat".into(), pending.version.number);
             let mine = walk.walk.asks.iter_mut().find(|mine| mine.id == ask.id).unwrap();
             mine.sent.insert("chat".into());
