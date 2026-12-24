@@ -155,6 +155,33 @@ impl QwenImage21VaeConfig {
         self.variant == QwenImageVaeVariant::QwenImage21 || self.out_channels == 4
     }
 
+    /// Validate execution [`DType`] against this VAE configuration (loudly refusing `DType::Fp16`
+    /// on 4-channel RGBA `AutoencoderKLQwenImage21` where transparent activations reach `~3.7e6`,
+    /// while permitting `DType::Fp16` on 3-channel RGB `AutoencoderKLQwenImage`).
+    #[inline]
+    pub fn validate_dtype(&self, dtype: DType) -> Result<()> {
+        if self.is_rgba() {
+            match dtype {
+                DType::Bf16 | DType::F32 => Ok(()),
+                DType::Fp16 => Err(Error::Config(
+                    "AutoencoderKLQwenImage21 refuses DType::Fp16: transparent RGBA decoder activations \
+                     reach ~3.7e6 (overflowing FP16 max 65504 to NaN); use DType::Bf16 or DType::F32"
+                        .into(),
+                )),
+                other => Err(Error::Config(format!(
+                    "AutoencoderKLQwenImage21 requires DType::Bf16 or DType::F32, got {other}"
+                ))),
+            }
+        } else {
+            match dtype {
+                DType::Bf16 | DType::Fp16 | DType::F32 => Ok(()),
+                other => Err(Error::Config(format!(
+                    "AutoencoderKLQwenImage requires DType::Bf16, DType::Fp16, or DType::F32, got {other}"
+                ))),
+            }
+        }
+    }
+
     #[inline]
     pub fn spatial_scale_factor(&self) -> u32 {
         let stages = self.dim_mult.len().saturating_sub(1);
