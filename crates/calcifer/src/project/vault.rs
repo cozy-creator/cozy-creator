@@ -62,7 +62,7 @@ static CONVERTING: LazyLock<Mutex<BTreeSet<PathBuf>>> = LazyLock::new(Mutex::def
 /// Each folder an operation holds, and the path it holds it by ([`guarded`]).
 static OPERATED: LazyLock<Mutex<HashMap<platform::durable::FileId, PathBuf>>> = LazyLock::new(Mutex::default);
 /// What wakes the vault clock (`start`) before its next deadline: a session began or is closing, its mount ended, work on its project
-/// began or ended (`stir`). A wall-clock alarm, which a suspend or a clock change doesn't put off.
+/// began or ended (`stir`), an operation's reply is ready. A wall-clock alarm, which a suspend or a clock change doesn't put off.
 static CLOCK: LazyLock<Option<platform::alarm::Alarm>> = LazyLock::new(|| {
     platform::alarm::Alarm::new().inspect_err(|e| tracing::warn!("vaults have no alarm, so the vault clock looks each second: {e}")).ok()
 });
@@ -82,7 +82,7 @@ pub(crate) fn stir() {
 }
 
 /// The vault clock looks again; nothing waiting on a project's holders is told (a transition's or an operation's own end).
-fn wake_clock() {
+pub(super) fn wake_clock() {
     if let Some(clock) = &*CLOCK { clock.wake(); }
 }
 
@@ -2899,8 +2899,8 @@ fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
 /// How long a forced close asks the machine to seal the project before it lets go of it, owed.
 const FORCE_ASK: Duration = Duration::from_secs(5);
 
-/// The vault clock: each open vault's idle and maximum clocks and its mount, looked at on its next deadline or a stir, never each
-/// second. With no vault open it waits for one.
+/// The vault clock: each open vault's idle and maximum clocks and its mount, and how long each operation's reply is kept, looked at on
+/// the next deadline or a stir, never each second. With none it waits for one.
 pub(crate) fn start(api: &Arc<Api>) {
     // A run created or settling holds or frees its project's vault.
     let mut runs = api.calcifer.subscribe();
@@ -2921,7 +2921,7 @@ pub(crate) fn start(api: &Arc<Api>) {
         loop {
             let Some(api) = api.upgrade() else { return };
             let roots: Vec<PathBuf> = SESSIONS.lock().expect("vault sessions").keys().cloned().collect();
-            let next = roots.into_iter().filter_map(|root| look(&api, &runtime, root)).min();
+            let next = roots.into_iter().filter_map(|root| look(&api, &runtime, root)).chain(vault_operation::expire()).min();
             drop(api);
             wait(next);
         }

@@ -83,7 +83,6 @@ crates/calcifer/src/project/vault.rs | relocate#2 | instant_deadline | LOCK_DRAI
 crates/calcifer/src/project/vault.rs | sync_supervisor | elapsed_cmp | 5s | n | periodic vault sync supervisor cadence
 crates/calcifer/src/project/vault.rs | try_transition | instant_deadline | LOCK_DRAIN | e | vault gate transition drain bound
 crates/calcifer/src/project/vault_operation.rs | Progress::report | elapsed_cmp | 250ms | n | UI progress report throttle interval
-crates/calcifer/src/project/vault_operation.rs | expire | elapsed_cmp | RESULT_LIFETIME | n | in-memory completed vault-operation status retention TTL
 crates/calcifer/src/rc.rs | Rc::now | elapsed_cmp | FRESH | n | RC update manifest cache freshness TTL
 crates/calcifer/src/rc.rs | Read::now | elapsed_cmp | FRESH | n | RC update read cache freshness TTL
 crates/calcifer/src/rc.rs | client | read_timeout | read_silence | a | per-call RC download read silence bound (resets on every byte)

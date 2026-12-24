@@ -146,6 +146,9 @@ pub(crate) enum VaultProgress<'a> {
     Notice { message: &'a str },
 }
 
+/// What a vault operation did. Calcifer keeps it until it's told it was read ([`Client::vault_read`]).
+pub(crate) struct VaultAnswer { pub changed: VaultChanged, pub operation: String }
+
 /// A run number is meaningful only inside the explicit project that owns it. `None` is
 /// independent maintenance, never a fallback after a project lookup failed. A run id is unique:
 /// inside a project, one the project doesn't know is one of Calcifer's jobs (a download, an update: cl-1028), named by its id.
@@ -370,7 +373,7 @@ impl Client {
         path: &str,
         request: &VaultAsk,
         mut progress: impl FnMut(VaultProgress<'_>),
-    ) -> Result<VaultChanged, Error> {
+    ) -> Result<VaultAnswer, Error> {
         let body = json_body(request)?;
         let operation = format!("{path}/operations/p3_{}", write_key());
         let mut reconnects = Backoff::transfer();
@@ -420,8 +423,11 @@ impl Client {
                                 last_progress = Some(point);
                             }
                         }
-                        VaultEvent::Completed { changed } => return Ok(changed),
-                        VaultEvent::Failed { error } => return Err(error),
+                        VaultEvent::Completed { changed } => return Ok(VaultAnswer { changed, operation }),
+                        VaultEvent::Failed { error } => {
+                            self.vault_read(&operation).await;
+                            return Err(error);
+                        }
                     }
                 }
                 // A healthy stream sends keepalives. Silence reattaches to the same recorded
@@ -435,6 +441,11 @@ impl Client {
             };
             self.vault_reconnect(&mut reconnects, moved, reason, &mut progress).await?;
         }
+    }
+
+    /// The answer of `operation` was read, so Calcifer keeps it no longer. Not told, it lets go of it in time.
+    pub(crate) async fn vault_read(&self, operation: &str) {
+        let _ = self.send(Ask::Write, |c, base| c.delete(format!("{base}{operation}"))).await;
     }
 
     async fn vault_reconnect(&self, reconnects: &mut Backoff, moved: bool, reason: &str, progress: &mut impl FnMut(VaultProgress<'_>)) -> Result<(), Error> {

@@ -1,7 +1,7 @@
 //! A vault mutation is received once and observed over a reconnectable private SSE stream.
 //! The durable receipt holds only an opaque ID, a binding digest and state. Credentials,
 //! filenames, progress and recovery secrets never enter that receipt or the global stream.
-use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
 use api::{calcifer::project::{VaultAsk, VaultChanged, VaultEvent}, error::{Error, Kind}};
 use axum::{Extension, body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}}};
 use futures_util::StreamExt as _;
@@ -16,7 +16,7 @@ mod tests;
 
 // A client acknowledges its terminal reply. A lost client cannot retain a recovery
 // secret indefinitely.
-const RESULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+const RESULT_LIFETIME_SECONDS: u64 = 15 * 60;
 static OPERATIONS: LazyLock<Mutex<HashMap<String, Arc<Operation>>>> = LazyLock::new(Mutex::default);
 
 struct Operation {
@@ -25,7 +25,8 @@ struct Operation {
     root: Mutex<Option<PathBuf>>,
     binding: String,
     events: watch::Sender<VaultEvent>,
-    finished: Mutex<Option<Instant>>,
+    /// When its reply was ready, by both clocks: one stops while the computer sleeps, the other can be set.
+    finished: Mutex<Option<(Instant, SystemTime)>>,
     readable: Mutex<Option<Arc<AtomicBool>>>,
     available: AtomicBool,
     locked: AtomicBool,
@@ -53,13 +54,16 @@ fn binding(named: &str, ask: &VaultAsk) -> String {
 }
 
 /// Drop completed replies after acknowledgment or expiry, or a lock ([`revoke`]); durable admission
-/// tombstones remain so a delayed retry can never perform the mutation twice.
-pub(super) fn expire() {
+/// tombstones remain so a delayed retry can never perform the mutation twice. When the next one expires, for the vault clock.
+pub(super) fn expire() -> Option<SystemTime> {
+    let mut next = None;
     OPERATIONS.lock().expect("vault operations").retain(|_, operation| {
-        let keep = operation.finished.lock().expect("vault result age").is_none_or(|at| at.elapsed() < RESULT_LIFETIME);
-        if !keep { retire(operation); }
+        let ends = operation.finished.lock().expect("vault result age").and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS));
+        let keep = ends.is_none_or(|ends| ends > SystemTime::now());
+        if keep { next = next.into_iter().chain(ends).min(); } else { retire(operation); }
         keep
     });
+    next
 }
 
 fn expired_result() -> VaultEvent {
@@ -159,14 +163,11 @@ pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(
             {
                 let _registry = OPERATIONS.lock().expect("vault operations");
                 sanitize(&mut event, &completed);
-                *completed.finished.lock().expect("vault result age") = Some(Instant::now());
+                *completed.finished.lock().expect("vault result age") = Some((Instant::now(), SystemTime::now()));
                 completed.events.send_replace(event);
             }
-            // Its reply goes once its lifetime is up, if no one acknowledged it first.
-            tokio::spawn(async {
-                tokio::time::sleep(RESULT_LIFETIME).await;
-                expire();
-            });
+            // The clock lets go of the reply once its lifetime is up, if no one acknowledged it first.
+            super::vault::wake_clock();
         });
     }
     let mut receiver = operation.events.subscribe();

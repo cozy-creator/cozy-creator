@@ -172,3 +172,27 @@ async fn a_new_recovery_secret_is_answered_whatever_fails_after_it() {
     let keybag = project_vault::Keybag::load(&vault.root.join(project_vault::KEYBAG_FILE)).unwrap();
     assert!(keybag.unlock(project_vault::Credential::Recovery(changed.recovery_secret.unwrap().into())).is_ok());
 }
+
+/// A reply goes once it was kept as long as it may be by either clock: one that stops while the computer sleeps, or one set back,
+/// keeps it no longer. The vault clock lets go of it, though no one asks for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_goes_in_time_though_a_clock_stopped_or_was_set_back() {
+    let home = tempfile::tempdir().unwrap();
+    let _api = crate::project::vault::locking_tests::make_api(home.path());
+    let kept = Duration::from_secs(RESULT_LIFETIME_SECONDS + 1);
+    for (case, ready) in [("asleep", (Instant::now(), SystemTime::now() - kept)), ("set back", (Instant::now() - kept, SystemTime::now() + kept))] {
+        let id = format!("p3_ready_{case}_{}", std::process::id());
+        let (events, mut said) = watch::channel(VaultEvent::Failed { error: Error::new(Kind::Conflict, "project_busy", "a request is still running") });
+        let operation = Arc::new(Operation { named: "/project".into(), action: "encrypt".into(), root: Mutex::new(None), binding: String::new(), events,
+            finished: Mutex::new(Some((Instant::now(), SystemTime::now()))), readable: Mutex::new(None), available: AtomicBool::new(true), locked: AtomicBool::new(false) });
+        OPERATIONS.lock().unwrap().insert(id.clone(), operation.clone());
+        assert!(expire().is_some_and(|next| next <= SystemTime::now() + kept), "{case}");
+        assert!(OPERATIONS.lock().unwrap().contains_key(&id), "{case}");
+
+        *operation.finished.lock().unwrap() = Some(ready);
+        crate::project::vault::wake_clock();
+        tokio::time::timeout(Duration::from_secs(10), said.changed()).await.expect(case).unwrap();
+        assert!(matches!(&*said.borrow(), VaultEvent::Failed { error } if error.code == "vault_operation_result_expired"), "{case}");
+        assert!(!OPERATIONS.lock().unwrap().contains_key(&id), "{case}");
+    }
+}
