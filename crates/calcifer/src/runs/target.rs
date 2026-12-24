@@ -139,16 +139,25 @@ fn resolve_local_wasm_with(
     })?;
 
     let stem = filename.strip_suffix(".wasm").unwrap_or("plugin");
-    let sibling_candidates = [
-        format!("{dir_prefix}{stem}.interface.json"),
-        format!("{dir_prefix}interface.json"),
-        manifest,
-    ];
-    let sibling_iface = sibling_candidates.iter().find_map(|key| {
-        let member = members.get(key)?;
-        let digest: api::ids::Digest = format!("sha256:{}", member.sha256).parse().ok()?;
+    let beside = |key: &str| {
+        let digest: api::ids::Digest = format!("sha256:{}", members.get(key)?.sha256).parse().ok()?;
         held(&digest)
+    };
+    // A `manifest.json` beside a module is often something else's: a web app's, or another module's.
+    let manifest = beside(&manifest).filter(|path| {
+        crate::packages_store::PackagesStore::read_local_interface(path)
+            .is_ok_and(|doc| doc["module"]["sha256"].as_str().map(|sha| sha.trim_start_matches("sha256:")) == Some(wasm_member.sha256.as_str()))
     });
+    if folder && manifest.is_none() {
+        return Err(Error::validation(
+            "package_manifest_mismatch",
+            "This folder's `manifest.json` wasn't built with its `module.wasm`.",
+        )
+        .remedy("Run `cozy package build` in it again."));
+    }
+    let sibling_iface = manifest
+        .or_else(|| beside(&format!("{dir_prefix}{stem}.interface.json")))
+        .or_else(|| beside(&format!("{dir_prefix}interface.json")));
 
     let installed = crate::packages_store::InstalledWasm::from_local_wasm_blob(
         &wasm_path,
@@ -950,6 +959,50 @@ mod wasm_target_tests {
             }
             _ => panic!("expected Resolved::Release with wasm"),
         }
+    }
+
+    /// `at` resolved in an uploaded tree of `files`, called for `invert`.
+    fn resolved_in(files: &[(&str, &[u8])], at: &str) -> Result<Option<Resolved>, Error> {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = |bytes: &[u8]| {
+            let digest = Digest::of(bytes);
+            std::fs::write(dir.path().join(digest.to_string().replace(':', "-")), bytes).unwrap();
+            digest
+        };
+        let members: BTreeMap<_, _> = files.iter().map(|(name, bytes)| {
+            let sha256 = keep(bytes).to_string().trim_start_matches("sha256:").to_owned();
+            ((*name).to_owned(), Member { length: bytes.len() as u64, sha256, executable: false })
+        }).collect();
+        let tree = keep(&api::tree::document(&members));
+        resolve_local_wasm_with(&LocalCode { tree, at: at.to_owned() }, Some("invert".to_owned()), |digest| {
+            Some(dir.path().join(digest.to_string().replace(':', "-"))).filter(|path| path.exists())
+        })
+    }
+
+    const MODULE: &[u8] = b"\0asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00";
+
+    /// A manifest of a module that isn't `MODULE`, with one function, `blur`.
+    fn manifest_of_another() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "format": "cozy.package/1", "package": "alice/blur", "release": "0.1.0",
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "functions": [{ "name": "blur", "request": { "fields": [] }, "result": { "fields": [] } }],
+        })).unwrap()
+    }
+
+    #[test]
+    fn a_bare_module_ignores_a_manifest_that_is_not_its_own() {
+        for manifest in [br#"{"name":"My web app","start_url":"/"}"#.to_vec(), manifest_of_another()] {
+            let found = resolved_in(&[("app/x.wasm", MODULE), ("app/manifest.json", &manifest)], "app/x.wasm").unwrap().unwrap();
+            let Resolved::Release { card, .. } = found;
+            assert_eq!(card.interface.callables.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["invert"]);
+        }
+    }
+
+    #[test]
+    fn a_folder_is_refused_when_its_module_changed_since_its_manifest() {
+        let err = resolved_in(&[("pkg/module.wasm", MODULE), ("pkg/manifest.json", &manifest_of_another())], "pkg").err().unwrap();
+        assert_eq!(err.code, "package_manifest_mismatch");
     }
 
     #[test]
