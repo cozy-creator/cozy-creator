@@ -167,11 +167,7 @@ fn renamed(path: &Path, bytes: &[u8], mode: u32, flush: Flush) -> Result<()> {
         match create_new(&temp) {
             Ok(file) => break (temp, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                // On a full disk an encrypted folder makes the file and then fails to begin it.
-                let _ = fs::remove_file(&temp);
-                return Err(Error::io("create", temp)(error));
-            }
+            Err(error) => return Err(Error::io("create", temp)(error)),
         }
     };
     let written = file
