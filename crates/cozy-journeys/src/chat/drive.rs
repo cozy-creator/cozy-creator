@@ -509,6 +509,34 @@ impl Responses {
         })
     }
 
+    fn route(&self, project: &ScratchProject, path: &str) -> String {
+        let at = project.path.to_string_lossy();
+        let id = percent_encoding::utf8_percent_encode(&at, percent_encoding::NON_ALPHANUMERIC);
+        format!("http://{}/v1/projects/{id}{path}", self.at.address)
+    }
+
+    /// What Calcifer answers `project`'s page at `path`: `body` sent, or read when there is none.
+    async fn page(
+        &self,
+        project: &ScratchProject,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, JourneyError> {
+        let at = self.route(project, path);
+        let request = match body {
+            Some(body) => self.http.post(at).json(&body),
+            None => self.http.get(at),
+        };
+        let failed = |e| http("Calcifer", &e);
+        let answer = request.bearer_auth(&self.at.token).send().await.map_err(failed)?;
+        let status = answer.status();
+        let said: Value = answer.json().await.map_err(failed)?;
+        match status.is_success() {
+            true => Ok(said),
+            false => Err(JourneyError::Assertion(format!("Calcifer answered {status}: {said}"))),
+        }
+    }
+
     /// One streamed answer to `messages`, greedy, in `project`.
     pub(super) async fn stream(
         &self,
@@ -539,17 +567,9 @@ impl Responses {
             "model": model, "input": input, "stream": true, "temperature": 0, "max_output_tokens": how.max_tokens,
             "reasoning": {"effort": if how.thinking { "medium" } else { "none" }}
         });
-        let id = percent_encoding::utf8_percent_encode(
-            &project.path.to_string_lossy(),
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
         let request = self
             .http
-            .post(format!(
-                "http://{}/v1/projects/{id}/openai/responses",
-                self.at.address
-            ))
+            .post(self.route(project, "/openai/responses"))
             .json(&body);
         let answer = request
             .send()
@@ -571,6 +591,96 @@ impl Responses {
             whole: None,
             reply: Reply::default(),
         })
+    }
+}
+
+/// A chat box on a canvas, asked as its page asks it. It keeps its own conversation.
+pub(super) struct ChatBox<'a> {
+    calcifer: &'a Responses,
+    target: &'a Target,
+    project: &'a ScratchProject,
+    name: &'a str,
+}
+
+/// What came of one question to a [`ChatBox`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct Said {
+    /// Its answer's number, to go on from.
+    pub(super) number: u64,
+    pub(super) reply: Reply,
+    /// The conversation's tokens, its answer included, and the most its model can hold here.
+    pub(super) tokens: u64,
+    pub(super) limit: u64,
+    /// The summary made for it, of the messages before.
+    pub(super) summary: Option<String>,
+}
+
+impl<'a> ChatBox<'a> {
+    /// A new one called `name`, with the target's model and no thinking.
+    pub(super) async fn new(
+        calcifer: &'a Responses,
+        target: &'a Target,
+        project: &'a ScratchProject,
+        name: &'a str,
+        system: &str,
+    ) -> Result<Self, JourneyError> {
+        let package = target.function.split('/').next().unwrap_or_default();
+        let mut fields = json!({"system": system, "thinking": false});
+        if let Some(model) = &target.model {
+            fields["models"] = json!({"model": model});
+        }
+        let made = json!({"name": name, "exact": true, "kind": "text", "tool": format!("{package}/write"), "fields": fields});
+        calcifer.page(project, "/assets", Some(made)).await?;
+        Ok(Self { calcifer, target, project, name })
+    }
+
+    async fn row(&self) -> Result<Value, JourneyError> {
+        let state = self.calcifer.page(self.project, "?assets=true", None).await?;
+        let rows = state["assets"].as_array().into_iter().flatten();
+        rows.into_iter()
+            .find(|row| row["name"] == self.name)
+            .cloned()
+            .ok_or_else(|| JourneyError::Assertion(format!("the project has no box {:?}", self.name)))
+    }
+
+    /// `question` after its answer `after`, or as a conversation's first, and what came of it.
+    pub(super) async fn ask(&self, question: &str, after: Option<u64>) -> Result<Said, JourneyError> {
+        let newest = |row: &Value| {
+            let versions = row["prefixes"].as_array().into_iter().flatten();
+            versions.max_by_key(|version| version["number"].as_u64()).cloned().unwrap_or_default()
+        };
+        let had = newest(&self.row().await?)["number"].as_u64();
+        let mut asked = json!({"names": [self.name], "on": [self.target.machine], "question": question});
+        if let Some(after) = after {
+            asked["pickup"] = json!({"take": format!("<{}.{after}>", self.name), "out_frame": 0});
+        }
+        let started = Instant::now();
+        self.calcifer.page(self.project, "/runs", Some(asked)).await?;
+        let answer = loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let row = self.row().await?;
+            let answer = newest(&row);
+            if answer["number"].as_u64() > had && row["takes"].as_array().is_none_or(Vec::is_empty) {
+                break answer;
+            }
+        };
+        let mut said = Said {
+            number: answer["number"].as_u64().unwrap_or_default(),
+            summary: answer["summary"].as_str().map(str::to_owned),
+            ..Said::default()
+        };
+        if let Some(run) = answer["run"].as_u64() {
+            let run = self.target.show(self.project, &run.to_string())?;
+            said.reply.settle(&run);
+            let count = |key: &str| run["result"]["context"][key].as_u64().unwrap_or(0);
+            (said.tokens, said.limit) = (count("tokens"), count("limit"));
+        }
+        if !answer["failure"].is_null() {
+            let of = |key: &str| answer["failure"][key].as_str().unwrap_or_default().to_owned();
+            said.reply.failure = Some(format!("[{}] {}", of("code"), of("message")));
+        }
+        said.reply.total_ms = ms(started.elapsed());
+        Ok(said)
     }
 }
 

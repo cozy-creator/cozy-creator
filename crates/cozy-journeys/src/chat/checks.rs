@@ -1,11 +1,11 @@
-//! The twelve checks. Each finds its own faults; what needs llama.cpp to judge is kept with its turn, and scored after.
+//! The thirteen checks. Each finds its own faults; what needs llama.cpp to judge is kept with its turn, and scored after.
 use std::{collections::BTreeSet, rc::Rc, time::Instant};
 
 use serde_json::{Value, json};
 
 use super::{
-    content::{Expected, Message, Talk, opening, passage, questions, short_chunks, talk},
-    drive::{How, Reply, Responses, Sse, Target},
+    content::{Expected, Message, Outgrown, Talk, book, opening, outgrown, passage, questions, short_chunks, talk},
+    drive::{ChatBox, How, Reply, Responses, Said, Sse, Target},
     judge::{Script, flags, holds, slips, starts},
     report::{Answer, Check, Other, Turn},
     schemas::{breaks, cases, object},
@@ -14,11 +14,11 @@ use crate::harness::{GpuLimitGuard, JourneyError, ScratchProject};
 
 type Done = Result<(), JourneyError>;
 
-pub(super) const ALL: std::ops::RangeInclusive<u8> = 1..=12;
+pub(super) const ALL: std::ops::RangeInclusive<u8> = 1..=13;
 /// What must pass before a change to the LLM path merges.
 pub(super) const SHORT: std::ops::RangeInclusive<u8> = 1..=3;
 
-const TITLES: [&str; 12] = [
+const TITLES: [&str; 13] = [
     "Ordinary questions",
     "Short last chunks",
     "One long conversation",
@@ -31,6 +31,7 @@ const TITLES: [&str; 12] = [
     "16, 12 and 8 GiB",
     "MTP on",
     "Answers under a JSON schema",
+    "A chat longer than its model reads",
 ];
 
 /// The turns whose cost is compared, and which llama.cpp scores.
@@ -286,7 +287,8 @@ impl Suite {
             9 => self.two_chats(&mut check),
             10 => self.small_memory(&mut check).await,
             11 => self.mtp(&mut check),
-            _ => self.schemas(&mut check),
+            12 => self.schemas(&mut check),
+            _ => self.outgrown(&mut check).await,
         };
         if let Err(error) = done {
             check.fail(error.to_string());
@@ -1200,6 +1202,97 @@ impl Suite {
                 id: format!("{limit}: {}", answer.id),
                 ..answer
             }));
+        Ok(())
+    }
+
+    /// 13. A chat box told what to remember, then filled with a book until its older messages were summed up twice. It's asked for what it
+    /// was told with all of its conversation, and after each summary. Then the limit it states is held to: a question nearly that long is
+    /// answered, and a longer one refused.
+    async fn outgrown(&mut self, check: &mut Check) -> Done {
+        let (told, mut book) = (outgrown()?, book());
+        let project = self.target.project("outgrown")?;
+        let calcifer = Responses::find()?;
+        let chat = ChatBox::new(&calcifer, &self.target, &project, "chat", &told.system).await?;
+        let mut last = Said::default();
+        for say in &told.turns {
+            last = chat.ask(say, Some(last.number).filter(|number| *number > 0)).await?;
+            check.answers.push(judged(&format!("Told {}", last.number), say, last.reply.clone(), &Expected::default(), say));
+        }
+        if last.limit == 0 {
+            return Err(JourneyError::Assertion("its answers don't say how long a conversation it reads".into()));
+        }
+        // Tokens to a word of the book, measured as it's read.
+        let (mut per_word, mut summed, mut whole, mut turns) = (1.5, 0, false, 0);
+        while summed < 2 {
+            turns += 1;
+            if turns > 80 {
+                return Err(JourneyError::Assertion(format!("{} of {} tokens, and it was summed up {summed} times", last.tokens, last.limit)));
+            }
+            let words = ((last.limit / 12).min(12_000) as f64 / per_word) as usize;
+            let say = format!("{} {}", told.fill, book.by_ref().take(words).collect::<Vec<_>>().join(" "));
+            let before = last.tokens;
+            last = chat.ask(&say, Some(last.number)).await?;
+            check.note(format!(
+                "Turn {}: {} prompt tokens, {} cached; {} of {} with its answer; {} ms{}",
+                last.number, last.reply.prompt_tokens, last.reply.cached_tokens, last.tokens, last.limit, last.reply.total_ms,
+                if last.summary.is_some() { ", its summary included" } else { "" }
+            ));
+            check.answers.push(judged(&format!("Read {}", last.number), &told.fill, last.reply.clone(), &Expected::default(), &say));
+            if last.reply.failure.is_some() {
+                return Ok(());
+            }
+            if let Some(summary) = &last.summary {
+                summed += 1;
+                let all = Expected { expect: told.recall.iter().flat_map(|asked| asked.expected.expect.clone()).collect(), ..Expected::default() };
+                let summary = Reply { text: summary.clone(), ..Reply::default() };
+                check.answers.push(judged(&format!("Summary {summed}"), "The summary its model goes on from", summary, &all, &say));
+                self.recalls(check, &chat, &told, last.number, &format!("after summary {summed}")).await?;
+            } else {
+                per_word = last.reply.prompt_tokens.saturating_sub(before).max(1) as f64 / words as f64;
+                if !whole && last.tokens * 2 > last.limit {
+                    whole = true;
+                    self.recalls(check, &chat, &told, last.number, "with all of it").await?;
+                }
+            }
+        }
+        check.number("the longest conversation it says it reads, tokens", last.limit);
+        for (name, twentieths) in [("near", 19), ("over", 21)] {
+            let edge = ChatBox::new(&calcifer, &self.target, &project, name, &told.system).await?;
+            let words = (last.limit * twentieths / 20) as f64 / per_word;
+            let say = format!("{} {}", told.fill, book.by_ref().take(words as usize).collect::<Vec<_>>().join(" "));
+            let said = edge.ask(&say, None).await?;
+            let failure = said.reply.failure.as_deref().unwrap_or("none");
+            let at = format!("a question of about {} tokens, where it says it reads {}", last.limit * twentieths / 20, last.limit);
+            match name {
+                "near" => check.require(said.reply.failure.is_none(), format!("{at}, failed: {failure}")),
+                _ => check.require(failure.contains("context_length_exceeded"), format!("{at}, wasn't refused as too long: {failure}")),
+            }
+            check.note(format!("{at}: {} read in {} ms, run {}; failure: {failure}", said.reply.prompt_tokens, said.reply.total_ms, said.reply.run));
+        }
+        Ok(())
+    }
+
+    /// What `chat` says of all it was `told`, each asked after its answer `number` and none after another. One that slipped is asked four
+    /// times more: it fails if two of those slip as well.
+    async fn recalls(&self, check: &mut Check, chat: &ChatBox<'_>, told: &Outgrown, number: u64, when: &str) -> Done {
+        for asked in told.recall.iter().chain([&told.untold]) {
+            let heard = format!("{} {}", told.turns.join(" "), asked.say);
+            let said = chat.ask(&asked.say, Some(number)).await?;
+            let mut answer = judged(&format!("Asked {when}: {}", asked.say), &asked.say, said.reply, &asked.expected, &heard);
+            if !answer.flags.is_empty() && answer.reply.failure.is_none() {
+                let mut wrong = 0;
+                for _ in 0..4 {
+                    let again = chat.ask(&asked.say, Some(number)).await?;
+                    wrong += usize::from(!flags(&again.reply, &asked.expected, &heard).is_empty());
+                }
+                let slip = format!("{}: {}; asked four times more, {wrong} went wrong", answer.id, answer.flags.join("; "));
+                if wrong < 2 {
+                    answer.flags.clear();
+                }
+                check.note(slip);
+            }
+            check.answers.push(answer);
+        }
         Ok(())
     }
 
