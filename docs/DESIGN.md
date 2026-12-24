@@ -602,6 +602,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **Positional Encoding** | In-place `rope` | `sk_ggml_cuda` | Eliminates intermediate Q/K copy before KV write |
 | **KV Cache Write & Attention** | `kv_scatter` + `fattn-vec` | `sk_exact` + `sk_ggml_cuda` | Zero-spill scatter into fixed-VA VMM `PersistentPool` + vectorized FlashAttention |
 | **Qwen4 Hybrid Recurrence** | `strassen_ggml_gdn` + `strassen_gdn_decay_gate` | `sk_ggml_cuda` + `sk_exact` | Gated DeltaNet linear recurrence + exact FP32 decay gate; a one-token step of a GGUF layer stays in F32 from its projection to `ssm_out` |
+| **Dense products of 2 to 8 rows** | `cuBLASLt`, one launch per row | vendor library | For a matrix of 64 to 256 rows, 1,024 or more wide and up to 2 MiB; one launch for all rows leaves most of the card idle (cr-521). Any model's |
 | **Hyper-Connections** | `strassen_ggml_hc_pre_gated` + `strassen_ggml_hc_post_add` (`gated_stream_sum`, `gated_stream_add`) | `sk_ggml_cuda` | Parallel streams to one and back, each one kernel that rounds once (cr-515) |
 | **Qwen4 Sparse Attention** | `strassen_ggml_qsa_sparse_mask` | `sk_exact` | Zero-spill top-K query-sparse mask generation |
 | **Qwen4 MoE & PLE** | `topk-moe` + `moe_weighted_sum` + `strassen_ple_gather_conv_f32` | `sk_ggml_cuda` + `sk_exact` | Top-K expert routing, zero-spill weighted combine, per-layer embedding conv |

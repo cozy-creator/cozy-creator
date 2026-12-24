@@ -3912,6 +3912,30 @@ pub enum CublasDataType {
     Fp8E4M3 = 28,
 }
 
+impl CublasDataType {
+    fn byte_size(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+            Self::I8 | Self::Fp8E4M3 => 1,
+        }
+    }
+}
+
+/// Whether `m` rows of `Y[M, N] = X[M, K] @ W[N, K]^T` are faster in a launch each. For so few and
+/// so long dot products cuBLASLt gives a product of several rows to a handful of blocks, while its
+/// product of one row uses the whole card.
+fn one_launch_per_row(m: usize, n: usize, k: usize, w_type: CublasDataType) -> bool {
+    (2..=8).contains(&m)
+        && (64..=256).contains(&n)
+        && k >= 1024
+        && n * k * w_type.byte_size() <= 2 << 20
+        && matches!(
+            w_type,
+            CublasDataType::F32 | CublasDataType::F16 | CublasDataType::Bf16
+        )
+}
+
 /// NVIDIA `cublasComputeType_t` numeric codes (CUDA 12/13 ABI).
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4956,6 +4980,11 @@ impl CublasLt {
             crate::DType::F32 => CublasDataType::F32,
             other => return Err(Error::Unsupported(format!("cuBLASLt linear on {other}"))),
         };
+        let m = if one_launch_per_row(m, n, k, io) {
+            1
+        } else {
+            m
+        };
         let key = CublasLtPlanKey {
             a_type: io,
             b_type: io,
@@ -5064,6 +5093,35 @@ impl CublasLt {
             return Err(Error::Kernel(format!(
                 "invalid cuBLASLt strides (x={x_stride}, w={w_stride}, y={y_stride}, trans_w={trans_w}) for M={m}, N={n}, K={k}"
             )));
+        }
+
+        if trans_w && one_launch_per_row(m, n, k, b_type) {
+            for row in 0..m {
+                self.linear_row_major_ex(
+                    a_type,
+                    b_type,
+                    out_type,
+                    compute_type,
+                    scale_type,
+                    trans_w,
+                    alpha,
+                    beta,
+                    x + (row * x_stride * a_type.byte_size()) as u64,
+                    x_stride,
+                    w,
+                    w_stride,
+                    y + (row * y_stride * out_type.byte_size()) as u64,
+                    y_stride,
+                    1,
+                    n,
+                    k,
+                    a_scale_ptr,
+                    b_scale_ptr,
+                    workspace,
+                    stream,
+                )?;
+            }
+            return Ok(());
         }
 
         let ws_ptr = if workspace.bytes() > 0 {
