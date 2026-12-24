@@ -247,9 +247,16 @@ fn store_root() -> tensorfs::err::Result<PathBuf> {
             let dir = binary.with_extension(format!("store-{n}"));
             std::fs::create_dir_all(&dir).unwrap();
             let lock = std::fs::File::create(dir.join("lock")).unwrap();
-            lock.try_lock().ok()?;
-            let _ = std::fs::remove_dir_all(dir.join("store"));
-            Some((lock, dir.join("store")))
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return None,
+                Err(std::fs::TryLockError::Error(error)) => panic!("{}: {error}", dir.display()),
+            }
+            let store = dir.join("store");
+            if store.exists() {
+                std::fs::remove_dir_all(&store).unwrap();
+            }
+            Some((lock, store))
         }).unwrap()
     });
     let root = tensorfs::home::resolve(None)?;
