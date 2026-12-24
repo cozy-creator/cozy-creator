@@ -19,7 +19,7 @@ import {
 import { NOT_YET, QUIET_RENDER } from "./state"
 import { clampCardBox, clampWorldPoint } from "./board/Camera"
 import { initialCharacter } from "./character/model"
-import { CHARACTER_TOOL, startingFields, TEXT_TOOL } from "./controls"
+import { CHARACTER_TOOL, startingFields, STORYBOARD_TOOL, TEXT_TOOL } from "./controls"
 import { type CopiedBox, copyOf } from "./copy"
 import { tile } from "./homes"
 import { asName, nameKey, stemName } from "./names"
@@ -158,6 +158,9 @@ export class Placer {
     const at = { x: bounded.x, y: bounded.y }
     if (tool.id === CHARACTER_TOOL.id) {
       return this.box("Character", { kind: "image", fields: { node_kind: "image", asset_type: "character", character: initialCharacter() } }, at, "Couldn’t place Character")
+    }
+    if (tool.id === STORYBOARD_TOOL.id) {
+      return this.box("Storyboard", { kind: "image", fields: { node_kind: "image", storyboard: { shots: [] } } }, at, "Couldn’t place Storyboard")
     }
     const text = tool.id === TEXT_TOOL.id
     const timeline = tool.fields.some((field) => field.type === "timeline") ? { fps: 24, tracks: [{ clips: [] }] } : undefined
