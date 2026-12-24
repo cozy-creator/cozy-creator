@@ -7032,7 +7032,7 @@ impl Walk {
         // Its number now, whichever of several lands first, in the same write that records it pending.
         let listed = self.folder().lock()?.listed_number(&name);
         let mut stopped = false;
-        self.folder().update_walk(|walk| match stands(&walk.walk) {
+        self.folder().note_walk(|walk| match stands(&walk.walk) {
             true => {
                 let last = walk.walk.numbered.entry(name_key(&name)).or_default();
                 *last = (*last).max(listed) + 1;
@@ -7070,7 +7070,8 @@ impl Walk {
             }
         };
         crate::private_io::diagnose(&self.folder().dir, || format!("{key} ({name}) sent to {}: run {}", run.machine.as_deref().unwrap_or("-"), run.number));
-        self.folder().update_walk(|walk| match walk.pending.get_mut(key) {
+        // Lost with this computer's power, it is made again: the run is found under its key.
+        self.folder().note_walk(|walk| match walk.pending.get_mut(key) {
             Some(pending) => {
                 pending.run = run.number;
                 walk.walk.runs.insert(run.number, None);
