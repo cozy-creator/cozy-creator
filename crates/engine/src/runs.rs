@@ -3321,6 +3321,40 @@ mod model_need_tests {
         assert_eq!(read(&parts[1..]), Err("local_model_owner_only".into()));
     }
 
+    /// A file written to two machines is one checkpoint, whose header says its name and neither machine's folder (tfs-327); another file
+    /// of that name is another.
+    #[test]
+    fn a_written_file_is_one_checkpoint_on_any_machine() {
+        let file = |value: u8| {
+            let head = br#"{"w":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+            [&(head.len() as u64).to_le_bytes()[..], head, &[value]].concat()
+        };
+        let [alice, bob] = ["alice", "bob"].map(|home| {
+            let dir = tempfile::Builder::new().prefix(home).tempdir().unwrap();
+            let (runs, _pool) = read::lease_tests::test_runs_and_pool(dir.path());
+            [7, 9].map(|value| {
+                let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file(value)));
+                runs.objects.carried("actor", &digest, &file(value)).unwrap();
+                let source = format!("object://{digest}/face.safetensors");
+                let choice = stored::ModelChoice { parameter: "model".into(), source, ..Default::default() };
+                let run = read::lease_tests::accept_claimed(&runs, "actor", &format!("run-{value}"), value.into(), "", 0).id;
+                let stoppable = runs.service.engine.stoppable(&run);
+                let made = runs.warm_models("actor", &run, &asked_of("", json!({}), &[choice], (true, "")), &|_, _, _| {}, &stoppable).unwrap();
+                let id = made[0]["checkpoint"].as_str().unwrap().to_owned();
+                let store = runs.publisher.store();
+                let bytes = store.read(&crate::storage::held(store, id.trim_start_matches("sha256:")).unwrap()).unwrap();
+                let said = String::from_utf8_lossy(&bytes);
+                for place in [home, "written-", dir.path().to_str().unwrap()] {
+                    assert!(!said.contains(place), "the header says {place}: {said}");
+                }
+                assert_eq!(Header::from_cbor(&bytes).unwrap().metadata["source"].as_str(), Some("face.safetensors"));
+                id
+            })
+        });
+        assert_eq!(alice, bob);
+        assert_ne!(alice[0], alice[1]);
+    }
+
     /// Nor through a slot whose default is one of them, though the peer's run names no model.
     #[test]
     fn a_peers_upload_is_made_of_no_local_default() {

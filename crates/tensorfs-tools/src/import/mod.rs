@@ -1573,6 +1573,74 @@ mod tests {
         assert_eq!(std::fs::read(out.join("vision/vision.gguf")).unwrap(), files[1].2);
     }
 
+    fn store(dir: &std::path::Path) -> (crate::store::StoreWriter, crate::store::Store) {
+        let mut writer = crate::store::StoreWriter::open_exclusive(dir).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
+        (writer, store)
+    }
+
+    /// One file, or one folder, is one checkpoint wherever it was imported from, and its header says no path of that computer (tfs-327).
+    #[test]
+    fn a_local_source_is_one_checkpoint_from_any_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = store(&dir.path().join("store"));
+        let import = |source: std::path::PathBuf| {
+            let request = Request { sources: &[source.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None,
+                access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
+            super::into_store(&store, &request, None).unwrap().0
+        };
+        let [alice, bob] = ["alice", "bob"].map(|home| {
+            let home = dir.path().join(home);
+            weights(&home.join("face.safetensors"), &["w"], 7);
+            weights(&home.join("toy/model.safetensors"), &["w"], 7);
+            let config = br#"{"width":2,"_name_or_path":"/home/author/toy","text_config":{"_name_or_path":"C:\\toy","depth":3},"vision_config":{"_name_or_path":"author/eye"}}"#;
+            std::fs::write(home.join("toy/config.json"), config).unwrap();
+            [import(home.join("face.safetensors")), import(home.join("toy"))]
+        });
+        assert_eq!(alice, bob);
+        let [face, toy] = alice.map(|id| {
+            let bytes = store.read(&id).unwrap();
+            let said = String::from_utf8_lossy(&bytes).into_owned();
+            for place in ["alice", "bob", dir.path().to_str().unwrap()] {
+                assert!(!said.contains(place), "the header says {place}: {said}");
+            }
+            crate::format::Header::from_cbor(&bytes).unwrap()
+        });
+        assert_eq!(face.metadata[super::SOURCE].as_str(), Some("face.safetensors"));
+        assert_eq!(toy.metadata[super::SOURCE].as_str(), Some("model.safetensors"));
+        // The author's own absolute paths are left out, and nothing else of theirs is.
+        let config = serde_json::json!({"width":2,"text_config":{"depth":3},"vision_config":{"_name_or_path":"author/eye"}});
+        assert_eq!(serde_json::Value::Object(toy.component("model").unwrap().config.clone()), config);
+    }
+
+    /// A header an earlier version wrote, with the path of a file in `source` and `composed`, is published without it.
+    #[tokio::test]
+    async fn an_older_header_is_published_without_its_paths() {
+        use crate::format::{Header, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = store(&dir.path().join("store"));
+        let chunk = store.put_bytes(&[7; 4096]).unwrap();
+        let (hub, path) = ("hf://org/base@0123", "/home/alice/My Models/written-00/face.safetensors");
+        let headed = |sources: [&str; 2], face: &str| {
+            let map = |entries: Vec<(&str, Value)>| Value::Map(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
+            let metadata = Metadata::from([
+                ("source".to_owned(), Value::List(sources.map(Value::from).to_vec())),
+                ("composed".to_owned(), map(vec![("base", map(vec![("model", "org/base".into())])), ("components", map(vec![("face", face.into())]))])),
+                // An author's file says what it says.
+                ("safetensors_metadata".to_owned(), map(vec![("face", map(vec![("trained_in", "/workspace/author".into())]))])),
+            ]);
+            Header::new(vec![chunk.clone()], None, vec![], metadata).unwrap()
+        };
+        let old = store.put_bytes(&headed([hub, path], &format!("{hub} {path}")).to_cbor().unwrap()).unwrap();
+        let config = crate::Config { cache_dir: store.root().to_path_buf(), ..crate::Config::from_env() };
+        let client = crate::Client::with_store(config, store.clone()).unwrap();
+        client.publish_checkpoint(&"local/face".parse().unwrap(), &old, "u8").await.unwrap();
+        let published = client.open("local/face", &crate::Open::default()).await.unwrap();
+        let wanted = headed([hub, "face.safetensors"], &format!("{hub} face.safetensors")).to_cbor().unwrap();
+        assert_eq!(store.read(published.id()).unwrap(), wanted);
+    }
+
     #[test]
     fn converter_refuses_wrapped_header_bytes_and_keeps_valid_payload() {
         let tmp = tempfile::tempdir().unwrap();
