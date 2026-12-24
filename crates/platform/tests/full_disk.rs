@@ -151,6 +151,11 @@ fn what_a_log_held_stays_at_every_step() {
         while save(&database).is_ok() {
             saved += 1;
         }
+        let lost = LOST.load(Ordering::Relaxed);
+        assert_eq!(
+            lost, 0,
+            "steps that touched what it held, {room} bytes free"
+        );
         assert!(saved > 5 || room < 30_000, "none saved in {room} bytes");
         assert_eq!(
             count(&sealed::open(&path, OpenFlags::default()).unwrap()),
