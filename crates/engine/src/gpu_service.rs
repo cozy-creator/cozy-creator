@@ -2333,6 +2333,16 @@ impl Pool {
         }));
     }
 
+    /// A run waiting for memory another program holds starts once that program gives it back (cl-1473).
+    pub(crate) fn watch_free_memory(self: &Arc<Self>) {
+        let pool = Arc::downgrade(self);
+        platform::gpu::after_each_sample(move || {
+            if let Some(pool) = pool.upgrade() {
+                pool.scheduler.free_memory_read(|gpu| platform::gpu::cached_reading(gpu.as_str()).map(|reading| reading.free));
+            }
+        });
+    }
+
     /// A stalled disk is named on the log of every run in progress (`disk`).
     pub(crate) fn watch_disks(self: &Arc<Self>) {
         let pool = Arc::downgrade(self);
