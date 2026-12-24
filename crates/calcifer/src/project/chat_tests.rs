@@ -301,7 +301,7 @@ async fn response_in_its_project() {
     // A plain project closes a moment after its last request, no page having it open.
     api.projects.close_lingering(std::time::Instant::now() + super::LINGER * 2);
     assert!(api.projects.open_now(&mine).is_none());
-    let ask = async |client: Client, project: Option<&str>| {
+    let ask_from = async |client: Client, project: Option<&str>, response: &str| {
         let mut headers = HeaderMap::new();
         if let Some(project) = project {
             headers.insert("OpenAI-Project", project.parse().unwrap());
@@ -314,16 +314,26 @@ async fn response_in_its_project() {
         let said = axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap();
         serde_json::from_slice::<Value>(&said).unwrap()["error"].take()
     };
+    let ask = async |client: Client, project: Option<&str>| ask_from(client, project, &response).await;
     let unnamed = ask(Client::Native, None).await;
     assert_eq!(unnamed["code"], "previous_response_not_found");
     assert!(unnamed["message"].as_str().unwrap().contains("Name its project"), "{unnamed}");
-    // An app names none either: its API key's is opened.
-    assert_eq!(ask(Client::App { project: mine.clone() }, None).await, Value::Null);
+    // An app names none: its API key's is opened.
+    let app = |project: &String| Client::App { project: project.clone() };
+    assert_eq!(ask(app(&mine), None).await, Value::Null);
     assert_eq!(ask(Client::Native, Some(&mine)).await, Value::Null);
     let store = api.projects.store(&api, &mine).await.unwrap();
     // Open, it still isn't another project's to read.
     assert!(api.projects.open_now(&mine).is_some());
     assert_eq!(ask(Client::Native, Some(&other)).await["code"], "previous_response_not_found");
+    // A key reaches no other project, open or not, and says the same of one that isn't here.
+    let named = ask(app(&other), Some(&mine)).await;
+    assert_eq!((&named["code"], &named["kind"]), (&json!("api_key_project"), &json!("forbidden")));
+    assert_eq!(named, ask(app(&other), Some("nowhere")).await);
+    let unheard = "resp_run-000000000000000000000000";
+    let answered = ask(app(&other), None).await;
+    assert_eq!((&answered["code"], &answered["kind"]), (&json!("api_key_project"), &json!("forbidden")));
+    assert_eq!(answered.to_string().replace(&response, unheard), ask_from(app(&other), None, unheard).await.to_string());
     let asked = store.run_by_number(2).unwrap().unwrap().spec.payload.unwrap();
     let asked: Value = serde_json::from_str(asked.get()).unwrap();
     assert_eq!(asked["prompt"]["text"], "And at night?");

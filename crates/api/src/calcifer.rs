@@ -2980,7 +2980,7 @@ pub const REFUSED: &str = "refused.json";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKey {
     pub name: String,
-    /// The id of the project its runs go in when a request names none.
+    /// The id of the one project it works in.
     pub project: String,
     /// That project's name now. None: it isn't on this computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2998,7 +2998,7 @@ pub struct ApiKeyList {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewApiKey {
     pub name: String,
-    /// The project its runs go in: its id, code or name.
+    /// The one project it works in: its id, code or name.
     pub project: String,
 }
 

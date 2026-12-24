@@ -5,8 +5,8 @@
 //! each as a server-sent event as it comes, else the Response is answered once the run ends. A client that leaves a streamed response
 //! cancels its run. It is one more route under Calcifer's one access rule: a program brings one of the owner's API keys (`api_keys.rs`).
 //!
-//! The project is `metadata.project`, else the `OpenAI-Project` header (the SDKs' `project`), else that of the response it goes on from,
-//! else its key's.
+//! The project is `metadata.project`, else the `OpenAI-Project` header (the SDKs' `project`), else that of the response it goes on from.
+//! One sent with an API key is its key's project's, and is refused if it names another.
 //! `model` is the function as `cozy run` names it, `[org/]pkg/fn[@release]`, and `:<checkpoint>` after it sets its model slot
 //! (`qwen3/write`, `qwen3/ask:huihui-ai/huihui-qwen3.5-0.8b-abliterated@0.1.0`). `input` is a string, one user message, or a whole
 //! conversation: messages of `input_text`, `input_image` and `input_video` parts (Cozy's, shaped as `input_image`, with `video_url`), and
@@ -288,6 +288,12 @@ fn invalid(code: &str, message: impl Into<String>) -> Refusal {
     Refusal(Error::new(Kind::Validation, code, message))
 }
 
+/// What a request with an API key hears when it names what isn't its project's. It never says whether another project has it.
+fn beyond_key(why: &str) -> Refusal {
+    let said = format!("This API key works only in the project it was made in, {why}.");
+    Refusal(Error::new(Kind::Forbidden, "api_key_project", said).remedy("Leave the project out, or use a key made in that project."))
+}
+
 /// The header the SDKs name a project in.
 const PROJECT: &str = "openai-project";
 
@@ -312,15 +318,18 @@ pub(crate) async fn create(
     let said = |name: &&str| !name.trim().is_empty();
     let in_body = asked.metadata.as_ref().and_then(|metadata| metadata.get("project")).and_then(Value::as_str).filter(said);
     let in_header = headers.get(PROJECT).and_then(|name| name.to_str().ok()).filter(said);
-    let project = in_body.or(in_header).map(str::to_owned);
-    let its_key = match client {
-        Client::App { project } => Some(project),
-        Client::Page | Client::Native => None,
-    };
-    let project = match (project, &asked.previous_response_id) {
-        (Some(project), _) => project,
-        (None, Some(id)) => ran_in(&api, id).or_else(|e| its_key.ok_or(e))?,
-        (None, None) => its_key.ok_or_else(|| invalid("project_required", "Name the project its run belongs to in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`."))?,
+    let keyed = matches!(client, Client::App { .. });
+    let project = match (client, in_body.or(in_header), &asked.previous_response_id) {
+        (Client::App { project }, ..) => {
+            let own = crate::project::known(&api, &project).map_err(Refusal)?;
+            if [in_body, in_header].into_iter().flatten().any(|named| !crate::project::names(named, &own)) {
+                return Err(beyond_key("and the request names another"));
+            }
+            project
+        }
+        (_, Some(project), _) => project.to_owned(),
+        (_, None, Some(id)) => ran_in(&api, id)?,
+        (_, None, None) => return Err(invalid("project_required", "Name the project its run belongs to in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`.")),
     };
     let answerer = api.clone();
     let asked = Arc::new(asked);
@@ -329,7 +338,13 @@ pub(crate) async fn create(
         let api = answerer;
         let (project_id, before) = {
             let store = api.projects.store(&api, &within).await.map_err(Refusal)?;
-            let before = asked.previous_response_id.as_deref().map(|id| previous(&api, &store, id)).transpose()?;
+            let before = asked.previous_response_id.as_deref().map(|id| {
+                previous(&api, &store, id).map_err(|refusal| match keyed && refusal.0.kind == Kind::NotFound {
+                    true => beyond_key(&format!("which has no answered response {id}")),
+                    false => refusal,
+                })
+            });
+            let before = before.transpose()?;
             (store.project_id().to_owned(), before)
         };
         let (q_api, q_project, q_asked) = (api.clone(), project_id.clone(), asked.clone());

@@ -27,6 +27,7 @@ use axum::{
     },
     routing::{delete, get, post, put},
 };
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use api::{
     calcifer::{CalciferActivity, CalciferStatus, Down, Event, Heard, News, PROCESS_HEADER, Run, RunList, Status},
     error::{Envelope, Error, Kind, STOPPING},
@@ -277,13 +278,8 @@ impl Api {
 
     /// The bearer, compared by digest so the time taken says nothing about the token.
     pub(crate) fn admits(&self, presented: &str) -> bool {
-        same(&Sha256::digest(presented), &self.bearer)
+        verify_slices_are_equal(&Sha256::digest(presented), &self.bearer).is_ok()
     }
-}
-
-/// Whether two digests are one, in a time that says nothing of where they differ.
-pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
 }
 
 pub(crate) fn router(api: Arc<Api>) -> Router {

@@ -17,7 +17,7 @@ pub(crate) struct Args {
 
 #[derive(clap::Subcommand, Debug)]
 enum Verb {
-    /// Make a key for an app. Its runs go in the current project.
+    /// Make a key for an app. It works only in the current project.
     New {
         /// What to call it, such as the app's name.
         name: String,
@@ -38,7 +38,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             let project = project::address(ctx).await?.id;
             let calcifer = ctx.calcifer().await?;
             let made: CreatedApiKey = calcifer
-                .post("/v1/api-keys", &NewApiKey { name, project }, None)
+                .private_post("/v1/api-keys", &NewApiKey { name, project })
                 .await?;
             if ctx.json {
                 output::json(&made);

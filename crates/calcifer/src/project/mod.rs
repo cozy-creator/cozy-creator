@@ -778,6 +778,12 @@ pub(crate) fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject,
     }
 }
 
+/// Whether `text` names `project`, as `known` reads it.
+pub(crate) fn names(text: &str, project: &crate::state::KnownProject) -> bool {
+    let text = text.trim();
+    text == project.id || code::parse(text).is_some_and(|code| code == project.code) || project.name.eq_ignore_ascii_case(text)
+}
+
 /// The files a run is `given`, each `(path, sha256)`, kept in its project unless they're there. What Calcifer holds in `uploads` is
 /// named by its content and linked; anything else is a person's file and is copied. Says what it couldn't keep.
 /// An encrypted project's transport uploads stay inside its mounted storage, never the shared plaintext CAS.

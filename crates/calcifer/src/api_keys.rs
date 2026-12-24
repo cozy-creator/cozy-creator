@@ -1,6 +1,6 @@
 //! The owner's API keys (cl-1464): what an app that speaks OpenAI's API keeps in its settings, as the lock record's bearer is new at every
-//! start. One opens `/v1/openai` and nothing else (`loopback::admitted`). Each has a name, so one app's is revoked alone, and the project
-//! its runs go in, as such an app names none. `~/.cozy/keys/api-keys.json` (0600) holds each one's SHA-256 digest, never the key, and is
+//! start. One opens `/v1/openai` and nothing else (`loopback::admitted`). Each has a name, so one app's is revoked alone, and the one
+//! project it works in, as such an app names none. `~/.cozy/keys/api-keys.json` (0600) holds each one's SHA-256 digest, never the key, and is
 //! read whenever one is brought, so one revoked is refused from then on.
 use std::{
     io::ErrorKind,
@@ -11,6 +11,7 @@ use ::api::{
     calcifer::{ApiKey, ApiKeyList, CreatedApiKey, NewApiKey},
     error::Error,
 };
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use axum::{
     Json,
     body::Bytes,
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tracing::warn;
 
-use crate::api::{Api, Refusal, parse, same};
+use crate::api::{Api, Refusal, parse};
 
 /// A key as its file holds it.
 #[derive(Serialize, Deserialize)]
@@ -66,14 +67,26 @@ fn change<T>(
     Ok(done)
 }
 
+/// `work` on the keys' file, away from the threads that answer requests.
+async fn on_disk<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Refusal> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(Error::internal("api_keys_task", e.to_string())))
+        .map_err(Refusal)
+}
+
 /// The project of the key `presented` is; None when it's none of them, or their file can't be read.
-pub(crate) fn project(home: &Home, presented: &str) -> Option<String> {
-    let held = read(home)
-        .inspect_err(|e| warn!(code = %e.code, "no API key is admitted: {}", e.message))
+pub(crate) async fn project(home: &Home, presented: &str) -> Option<String> {
+    let home = home.clone();
+    let held = on_disk(move || read(&home))
+        .await
+        .inspect_err(|e| warn!(code = %e.0.code, "no API key is admitted: {}", e.0.message))
         .ok()?;
     let presented = digest(presented);
     held.into_iter()
-        .find(|held| same(presented.as_bytes(), held.sha256.as_bytes()))
+        .find(|held| verify_slices_are_equal(presented.as_bytes(), held.sha256.as_bytes()).is_ok())
         .map(|held| held.key.project)
 }
 
@@ -90,13 +103,13 @@ fn listed(api: &Api, key: ApiKey) -> ApiKey {
 
 /// `GET /v1/api-keys`.
 pub(crate) async fn list(State(api): State<Arc<Api>>) -> Result<Json<ApiKeyList>, Refusal> {
-    let held = read(api.machines.hubs.home()).map_err(Refusal)?;
-    let api_keys = held
-        .into_iter()
-        .rev()
-        .map(|held| listed(&api, held.key))
-        .collect();
-    Ok(Json(ApiKeyList { api_keys }))
+    let api_keys = on_disk(move || {
+        let held = read(api.machines.hubs.home())?.into_iter().rev();
+        Ok(held.map(|held| listed(&api, held.key)).collect())
+    });
+    Ok(Json(ApiKeyList {
+        api_keys: api_keys.await?,
+    }))
 }
 
 /// `POST /v1/api-keys`: the one answer that says the key.
@@ -105,24 +118,26 @@ pub(crate) async fn create(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<CreatedApiKey>, Refusal> {
     let asked: NewApiKey = parse(&body?)?;
+    Ok(Json(on_disk(move || make(&api, &asked)).await?))
+}
+
+fn make(api: &Api, asked: &NewApiKey) -> Result<CreatedApiKey, Error> {
     let name = asked.name.trim();
     // A letter or digit: a URL can't name `..`, so nothing could revoke it.
     if name.chars().count() > 64
         || name.contains(char::is_control)
         || !name.contains(char::is_alphanumeric)
     {
-        return Err(Refusal(Error::validation(
+        return Err(Error::validation(
             "api_key_name_invalid",
             "An API key's name is one line of up to 64 characters, with a letter or a digit in it.",
-        )));
+        ));
     }
-    let project = crate::project::known(&api, asked.project.trim()).map_err(Refusal)?;
-    let address = api.browser_address.get().ok_or_else(|| {
-        Refusal(Error::unavailable(
-            "calcifer_starting",
-            "Calcifer isn't listening yet.",
-        ))
-    })?;
+    let project = crate::project::known(api, asked.project.trim())?;
+    let address = api
+        .browser_address
+        .get()
+        .ok_or_else(|| Error::unavailable("calcifer_starting", "Calcifer isn't listening yet."))?;
     let mut random = [0; 32];
     getrandom::fill(&mut random).expect("the OS provides randomness");
     // `sk-`: some apps take no OpenAI key without it.
@@ -147,17 +162,16 @@ pub(crate) async fn create(
             sha256: digest(&key),
         });
         Ok(())
-    })
-    .map_err(Refusal)?;
+    })?;
     let api_key = ApiKey {
         project_name: Some(project.name),
         ..made
     };
-    Ok(Json(CreatedApiKey {
+    Ok(CreatedApiKey {
         api_key,
         key,
         base_url: format!("http://{address}{}", crate::responses::BASE),
-    }))
+    })
 }
 
 /// `DELETE /v1/api-keys/{name}`: the key it was.
@@ -165,18 +179,20 @@ pub(crate) async fn revoke(
     State(api): State<Arc<Api>>,
     Path(name): Path<String>,
 ) -> Result<Json<ApiKey>, Refusal> {
-    let revoked = change(api.machines.hubs.home(), |held| {
-        match held.iter().position(|held| held.key.name == name) {
-            Some(at) => Ok(held.remove(at).key),
-            None => Err(Error::not_found(
-                "api_key_not_found",
-                format!("There's no API key called {name}."),
-            )
-            .next("cozy api-key ls")),
-        }
-    })
-    .map_err(Refusal)?;
-    Ok(Json(listed(&api, revoked)))
+    let revoked = on_disk(move || {
+        let revoked = change(api.machines.hubs.home(), |held| {
+            match held.iter().position(|held| held.key.name == name) {
+                Some(at) => Ok(held.remove(at).key),
+                None => Err(Error::not_found(
+                    "api_key_not_found",
+                    format!("There's no API key called {name}."),
+                )
+                .next("cozy api-key ls")),
+            }
+        })?;
+        Ok(listed(&api, revoked))
+    });
+    Ok(Json(revoked.await?))
 }
 
 #[cfg(test)]

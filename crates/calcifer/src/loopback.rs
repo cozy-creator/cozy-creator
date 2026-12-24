@@ -102,7 +102,7 @@ static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 pub(crate) static LOCALHOST: AtomicBool = AtomicBool::new(false);
 
 /// What sent a `/v1` request: Calcifer's own page, a program with the lock record's bearer (this computer's cozy), or an app with one of
-/// the owner's API keys (`api_keys.rs`) and the project its runs go in.
+/// the owner's API keys (`api_keys.rs`) and the one project it works in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Client {
     Page,
@@ -236,7 +236,7 @@ pub(crate) async fn admitted(api: &Api, peer: &Peer, method: &Method, path: &str
     own_user(peer).await?;
     let (code, said) = match (browser(method, path, headers), bearer(headers)) {
         (Some(None), _) => ("not_own_page", "Calcifer's API answers its own page only: not another site, another port, an extension, or a URL opened directly"),
-        (_, Some(token)) if openai && !api.admits(token) => match crate::api_keys::project(api.machines.hubs.home(), token) {
+        (_, Some(token)) if openai && !api.admits(token) => match crate::api_keys::project(api.machines.hubs.home(), token).await {
             Some(project) => return Ok(Client::App { project }),
             None => ("unauthenticated", "this isn't one of Cozy's API keys, or it was revoked: `cozy api-key new <name>` makes one"),
         },
