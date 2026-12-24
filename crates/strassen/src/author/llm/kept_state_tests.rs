@@ -468,14 +468,22 @@ fn a_held_answer_is_drafted_to_the_same_words() {
     };
     let calls = Arc::new(Calls::new(&tools, CallForm::Json).unwrap());
     let schema = Some(Grammar::JsonSchema(form.to_string()));
+    let free = Penalties::default();
+    let scarce = Penalties {
+        presence: 2.0,
+        frequency: 2.0,
+        ..free
+    };
     everywhere(|host, model| {
         with_request(host, |req| {
             let (mut drafted, mut kept_drafts) = (0, 0);
             for lead in [&[2, 9, 4][..], &[15, 10, 7, 6, 22], &[30]] {
+                let mut said = Vec::new();
                 // An object, and a call after words. Each begins where the script does.
-                for (before, grammar, calls) in [
-                    ("{", schema.clone(), None),
-                    ("so", None, Some(calls.clone())),
+                for (before, grammar, calls, penalties) in [
+                    ("{", schema.clone(), None, free),
+                    ("so", None, Some(calls.clone()), free),
+                    ("{", schema.clone(), None, scarce),
                 ] {
                     let begins = SCRIPT.iter().position(|word| *word == before).unwrap();
                     let mut prompt = Tokens::from_ids(lead);
@@ -484,14 +492,21 @@ fn a_held_answer_is_drafted_to_the_same_words() {
                     let greedy = |draft| GenerateOptions {
                         max_tokens: 60,
                         draft,
+                        penalties,
                         grammar: grammar.clone(),
                         ..GenerateOptions::default()
                     };
                     let mut plain = req.session("m");
                     let want =
                         answer(model, req, &mut plain, &prompt, &greedy(DraftPolicy::Off)).unwrap();
-                    assert_eq!(want.stop, StopReason::Eos, "{:?}", want.text);
+                    said.push(want.tokens.clone());
+                    assert!(
+                        want.stop == StopReason::Eos || penalties == scarce,
+                        "{:?}",
+                        want.text
+                    );
                     match &want.parts[..] {
+                        _ if penalties == scarce => {}
                         [Part::Text(text)] if grammar.is_some() => {
                             assert!(text.contains("tags"), "{text}")
                         }
@@ -553,6 +568,7 @@ fn a_held_answer_is_drafted_to_the_same_words() {
                         assert_as_if_read_once(model, req, &s, "held and sampled");
                     }
                 }
+                assert_ne!(said[0], said[2], "the penalties count");
             }
             assert!(
                 0 < kept_drafts && kept_drafts < drafted,

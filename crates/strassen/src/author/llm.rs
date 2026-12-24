@@ -10155,7 +10155,6 @@ Reasoning effort is set to xhigh. Please think carefully through the task
         assert!(!spells(&[], &e[1..]) && !spells(&[], &[b'a', e[1]]) && !spells(&e[..1], b"\""));
     }
 
-    /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
     #[test]
     fn the_likeliest_word_that_fits_is_found_wherever_it_ranks() {
         let rules = Rules::Schema(read_json_schema(r#"{"type": "integer"}"#).unwrap());
@@ -10172,6 +10171,7 @@ Reasoning effort is set to xhigh. Please think carefully through the task
         }
     }
 
+    /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
     #[test]
     fn a_calls_tags_may_come_only_where_it_begins_and_ends() {
         let tok = Tokenizer::from_whitespace_vocab(&["<unk>", "</s>", CALL, CALL_END, "a", "\n", "<"]);
