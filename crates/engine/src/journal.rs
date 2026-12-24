@@ -1498,9 +1498,13 @@ impl Journal {
         })
     }
 
-    /// Whether run `id`'s record takes a write now, found by one that changes nothing.
+    /// Whether run `id`'s record takes a write now, without waiting for a lock: found by a write that changes nothing.
     pub(crate) fn writable(&mut self, id: &str) -> io::Result<()> {
-        self.connection.execute("UPDATE executions SET state=state WHERE id=?1", [id]).map(drop).map_err(db_error)
+        let wait: u64 = self.connection.pragma_query_value(None, "busy_timeout", |row| row.get(0)).map_err(db_error)?;
+        self.connection.busy_timeout(std::time::Duration::ZERO).map_err(db_error)?;
+        let written = self.connection.execute("UPDATE executions SET state=state WHERE id=?1", [id]).map(drop).map_err(db_error);
+        self.connection.busy_timeout(std::time::Duration::from_millis(wait)).map_err(db_error)?;
+        written
     }
     #[cfg(test)]
     pub(crate) fn give_up_after(&self, wait: std::time::Duration) -> io::Result<()> {

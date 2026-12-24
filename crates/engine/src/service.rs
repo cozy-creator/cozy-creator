@@ -966,6 +966,7 @@ impl Service {
                     Err(error) => return Err(error),
                 }
             }
+            out.retain(|(scope, r)| !self.engine.ended_unwritten(&RunKey::new(scope.clone(), &r.id)));
             Ok(out)
         };
         let active = all_active()?;
@@ -1011,8 +1012,9 @@ impl Service {
                         }
                         crate::access::Ready::Failed(error) => {
                             let (code, reason) = crate::access::code_of(&error);
-                            self.engine.fail_unstarted(&record.id, code, reason.to_owned())?;
+                            let failed = self.engine.fail_unstarted(&record.id, code, reason.to_owned());
                             if let Some(calls) = &calls { calls.ended(&record.id); }
+                            failed?;
                         }
                     }
                     Ok(false)

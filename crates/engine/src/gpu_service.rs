@@ -4647,23 +4647,27 @@ impl Pool {
                             let result = result.and_then(|post| {
                                 post.map_or(Ok(()), |post| post.finish(&engine, &id))
                             });
-                            if let Err(error) = &result {
-                                settle(&pool_run, &engine, &id, error)?;
-                            }
+                            let settled = result.as_ref().map_or_else(|error| settle(&pool_run, &engine, &id, error), |()| Ok(()));
                             if let Some(calls) = &calls_run {
                                 calls.ended(&id);
                             }
                             pool_run.keep_all(&engine);
-                            result
+                            settled.and(result)
                         });
                         res
                     });
-                    if !matches!(claimed, Ok(true)) {
-                        // `dispatch_managed` declined (run was canceled/terminal before claim) or its claim
-                        // wasn't written, and then the next pass sends it again (`Submitted::left`).
-                        // `grant` was already dropped (or finishes below), freeing GPUs.
-                        if let Some(g) = grant_slot {
-                            g.finish(false, "claim declined");
+                    // Without a claim (the run was canceled, or it couldn't be written) its GPUs go free: the grant was dropped, or ends here.
+                    if let Some(g) = grant_slot {
+                        g.finish(false, "claim declined");
+                    }
+                    if let Err(error) = claimed {
+                        // One the journal couldn't take now is sent again once it can (`Submitted::left`). One it won't take fails the run.
+                        if !crate::journal::unwritten(&error) && crate::sealed_vault::downcast_locked(&error).is_none() {
+                            let _ = crate::sealed_vault::within_optional_scope(scope, || {
+                                let failed = engine_cb.fail_unstarted(&run_id, "scheduler_failed", format!("Couldn't record that this run started: {error}"));
+                                if let Some(calls) = &calls_cb { calls.ended(&run_id); }
+                                failed
+                            });
                         }
                     }
                 }
@@ -4721,13 +4725,11 @@ impl Pool {
         engine.dispatch_managed(&record.id, 0, move |engine, id| {
             let result = pool.execute_standalone_worker(&engine, &id, held, plan, None, calls.as_ref());
             let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
-            if let Err(error) = &result {
-                settle(&pool, &engine, &id, error)?;
-            }
+            let settled = result.as_ref().map_or_else(|error| settle(&pool, &engine, &id, error), |()| Ok(()));
             if let Some(calls) = &calls {
                 calls.ended(&id);
             }
-            result
+            settled.and(result)
         })
     }
 
@@ -10077,7 +10079,46 @@ mod option_b_pool_tests {
         assert_eq!(machine.service.engine.get(&run).unwrap().state, State::Running);
         locked.execute_batch("ROLLBACK").unwrap();
         machine.comes_to(&next, State::Completed);
-        assert!(machine.service.engine.get(&run).unwrap().state.terminal());
+        machine.comes_to(&run, State::Completed);
+    }
+
+    /// cl-1474: a run whose claim the journal refuses for good fails, and isn't sent over and over.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_claim_is_refused_fails() {
+        let machine = OneGpu::new();
+        machine.journal().execute_batch("CREATE TRIGGER refused BEFORE UPDATE ON executions WHEN NEW.state = 'starting' BEGIN SELECT RAISE(ABORT, 'not this one'); END").unwrap();
+        let run = machine.asks("refused", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Failed);
+        assert!(machine.service.engine.get(&run).unwrap().failure.unwrap().contains("not this one"));
+    }
+
+    /// cl-1474: a stop whose record can't be flushed still reaches the run, and one bound then is still sent.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_written_and_not_flushed_still_happens() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        engine.with_journal(|journal| { journal.committed().0.set_wal(true); Ok(()) }).unwrap();
+        let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
+        let away = log.with_extension("away");
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
+        let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: invocation.clone(), objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0.id;
+        let (bound, stopped) = (accept("bound"), accept("stopped"));
+        let stop = engine.run_stop(&stopped);
+        fs::rename(&log, &away).unwrap();
+        fs::create_dir(&log).unwrap();
+        assert!(engine.cancel(&stopped, "u").is_err(), "said to be on disk");
+        assert!(stop.is_cancelled(), "the run never heard of its stop");
+        engine.bind_prepared(&bound, invocation.clone(), "", Default::default(), None).unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while engine.get(&bound).unwrap().state == State::Queued {
+            assert!(Instant::now() < until, "a run bound then was never sent");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        engine.accept_runs("u", vec![crate::journal::Accepting { id: "late", digest: "sha256:late", invocation: invocation.clone(), objects: &[], spec: b"{}" }], true).unwrap();
+        fs::remove_dir(&log).unwrap();
+        fs::rename(&away, &log).unwrap();
     }
 
     /// cl-1474: a run whose end is written and can't be flushed is told of once it can.
