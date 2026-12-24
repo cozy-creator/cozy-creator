@@ -33,6 +33,7 @@ strassen-media.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+wat = "1.264.0"
 
 [lints]
 workspace = true

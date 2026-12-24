@@ -389,27 +389,21 @@ async fn called_and_returned() {
     let (response, call) = (format!("resp_{id}"), format!("call_{id}_1"));
 
     let tools = json!([{"type": "namespace", "name": "goals", "description": "", "tools": [{"type": "function", "name": "get_goal", "parameters": {"type": "object"}, "strict": null}]}]);
+    // Not sent: every test's machine would open the one store of this computer.
     let ask = async |mut body: Value| {
-        body.as_object_mut().unwrap().extend([("model".into(), json!(TOOL)), ("tools".into(), tools.clone()), ("stream".into(), json!(true))]);
-        let reply = crate::responses::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body.to_string()))).await.into_response();
-        let went = reply.status().is_success();
-        drop(reply);
-        went
+        body.as_object_mut().unwrap().extend([("model".into(), json!(TOOL)), ("tools".into(), tools.clone())]);
+        let asked = Arc::new(crate::responses::Asked::read(body.to_string().as_bytes())?);
+        crate::responses::run_of(&api, &project.id, &asked).await.map(|run| Value::Object(run.input.unwrap()))
     };
     let returned = json!({"type": "function_call_output", "call_id": call, "output": [{"type": "input_text", "text": "A nap."}]});
-    assert!(ask(json!({"previous_response_id": response, "input": [returned]})).await);
+    let went_on = ask(json!({"previous_response_id": response, "input": [returned]})).await.unwrap();
     let again = json!([
         {"role": "developer", "content": "Be brief."}, {"role": "user", "content": "My goal?"},
         {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "I'll look."}]},
         {"type": "function_call", "call_id": call, "namespace": "goals", "name": "get_goal", "arguments": "{}"}, returned,
     ]);
-    assert!(ask(json!({"input": again})).await);
-    assert!(!ask(json!({"input": [{"role": "user", "content": "Hi"}, returned]})).await);
-    let asked = |number: u32| -> Value {
-        let payload = store.run_by_number(number.into()).unwrap().unwrap().spec.payload.unwrap();
-        serde_json::from_str(payload.get()).unwrap()
-    };
-    let (went_on, again) = (asked(2), asked(3));
+    let again = ask(json!({"input": again})).await.unwrap();
+    assert!(ask(json!({"input": [{"role": "user", "content": "Hi"}, returned]})).await.is_err());
     for asked in [&went_on, &again] {
         assert_eq!(asked["messages"], went_on["messages"]);
         assert_eq!((&asked["system"], &asked["tools"]["functions"][0]["name"]), (&json!("Be brief."), &json!("goals.get_goal")));
