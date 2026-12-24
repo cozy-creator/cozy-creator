@@ -84,7 +84,7 @@ class Project:
         s.new = o; s.info = o.json()
         if o.code != 0: check(f"{name}: created", False, o)
     def cozy(s, *a, **k): return s.h.cozy(*a, cwd=s.dir, **k)
-    def echo(s, text, fn="echo", *more): return s.cozy("run", f"{T}/pkg/module.wasm/{fn}", f"text={text}", "--json", *more)
+    def echo(s, text, fn="echo", *more): return s.cozy("run", f"{T}/pkg/echo.wasm/{fn}", f"input={text}", "--json", *more)
     def lock(s): return s.cozy("lock", "--json")
     def unlock(s): return s.cozy("unlock", "--passphrase-file", s.passfile, "--json")
     def vault(s): return s.cozy("vault", "status", "--json").json() or {}
@@ -128,12 +128,10 @@ def differ(a, b, at=""):
     return [] if a == b else [f"{at}: {str(a)[:200]} != {str(b)[:200]}"]
 
 def package():
+    """A module with nothing beside it: `cozy run ./echo.wasm/<function> input=<text>`, no GPU, no Hub."""
     import wasmtime
     d = T / "pkg"; d.mkdir(exist_ok=True)
-    (d/"module.wasm").write_bytes(bytes(wasmtime.wat2wasm((HERE/"echo.wat").read_text())))
-    fn = lambda n: f'[[functions]]\nname = "{n}"\naccelerator = false\n[functions.request]\nfields = [{{ name = "text", type = "string", required = true }}]\n[functions.result]\nfields = [{{ name = "text", type = "string" }}]\n\n'
-    (d/"cozy.toml").write_text('[package]\nname = "journeys/echo"\nversion = "0.1.0"\nsummary = "Answers its request"\n\n' + fn("echo") + fn("spin"))
-    return d
+    (d/"echo.wasm").write_bytes(bytes(wasmtime.wat2wasm((HERE/"echo.wat").read_text())))
 
 def finish():
     say("=" * 60)
