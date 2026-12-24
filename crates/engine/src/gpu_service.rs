@@ -288,6 +288,13 @@ impl Plan {
             degree,
         }
     }
+    /// `message` with each of its LoRAs by the name the run gave it: a worker knows them by checkpoint.
+    pub(crate) fn named(&self, message: &str) -> String {
+        let loras = self.slots.iter().filter_map(|slot| slot.view.as_ref().zip(slot.adapted.as_ref()));
+        loras
+            .flat_map(|(view, adapted)| view.selections.iter().zip(&adapted.adapters))
+            .fold(message.to_owned(), |message, (chosen, lora)| message.replace(&chosen.checkpoint, &lora.model))
+    }
     /// The plan a journaled preparation binds.
     pub(crate) fn of(preparation: &Preparation) -> io::Result<Self> {
         let mut plan: Plan =
@@ -665,7 +672,7 @@ struct StandaloneWorker {
     start: usize,
     degree: u32,
     lease_incarnation: u64,
-    started: bool,
+    started_context: Option<Start>,
     touched_projects: BTreeSet<String>,
     loaded: BTreeMap<String, Level>,
     loaded_apps: BTreeMap<String, App>,
@@ -5037,6 +5044,13 @@ impl Pool {
             .map(|d| d.entry.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let record = engine.get(id)?;
+        let actor = record
+            .submission
+            .as_ref()
+            .map(|s| s.actor.clone())
+            .unwrap_or_default();
+        let installed_for_actor = engine.installations(&actor).unwrap_or_default();
         let interface_path = self.shared_interface_file(held)?;
         let wasm = held
             .record
@@ -5047,7 +5061,11 @@ impl Pool {
             devices: "0".into(),
             application: held.record.application.clone(),
             package_interface: interface_path.clone(),
-            call_interfaces: crate::calls::call_interfaces(held),
+            call_interfaces: crate::calls::call_interfaces_for(
+                held,
+                Some(plan.entrypoint.as_str()),
+                &installed_for_actor,
+            ),
             constructions: constructions(plan),
             memo: self.memo.as_ref().map(|_| executor_api::MemoSettings {
                 process_bytes: -1,
@@ -5062,12 +5080,6 @@ impl Pool {
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
 
-        let record = engine.get(id)?;
-        let actor = record
-            .submission
-            .as_ref()
-            .map(|s| s.actor.clone())
-            .unwrap_or_default();
         let store_root = self.store.root().to_string_lossy().into_owned();
         let load_sel: Vec<_> = plan
             .selections()
@@ -5606,7 +5618,7 @@ impl Pool {
                         &outcome.terminal,
                         &outcome.origin,
                         &outcome.code,
-                        &outcome.message,
+                        &plan.named(&outcome.message),
                     )),
                 )?;
                 if crate::machine::local_sidecars::is_sidecar_error(&msg) {
@@ -5938,7 +5950,7 @@ impl Pool {
             start,
             degree,
             lease_incarnation,
-            started: false,
+            started_context: None,
             touched_projects: BTreeSet::new(),
             loaded: BTreeMap::new(),
             loaded_apps: BTreeMap::new(),
@@ -5990,38 +6002,69 @@ impl Pool {
             reported_busy_without_progress: false,
         };
         let interface_path = self.shared_interface_file(held)?;
-        if !worker.started {
+        let wasm = held
+            .record
+            .native_executor
+            .as_ref()
+            .and_then(|n| n.wasm_module());
+        let installed_for_actor = engine
+            .get(id)
+            .ok()
+            .and_then(|r| r.submission.map(|s| s.actor))
+            .and_then(|actor| engine.installations(&actor).ok())
+            .unwrap_or_default();
+        let desired_start = Start {
+            devices: if degree > 0 { "0".into() } else { String::new() },
+            application: held.record.application.clone(),
+            package_interface: interface_path.clone(),
+            call_interfaces: crate::calls::call_interfaces_for(
+                held,
+                Some(plan.entrypoint.as_str()),
+                &installed_for_actor,
+            ),
+            constructions: constructions(plan),
+            memo: worker.executor.memo_settings(),
+            gpu_memory_limit: self.config.gpu_memory_limit,
+            shared: self.config.host.mode == HostMode::Shared,
+            display_limit: self.display_limit(&lane_str),
+            display_pace: self.display_pace(gpus),
+            dev: self.config.cuda_graph_replay_audit,
+            wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
+            wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
+        };
+        if worker.started_context.as_ref() != Some(&desired_start) {
             if !load_only {
                 say(engine, id, "starting the executor");
             }
-            let wasm = held
-                .record
-                .native_executor
-                .as_ref()
-                .and_then(|n| n.wasm_module());
-            let started = command_ok(worker.executor.command(
-                &Command::Start(Start {
-                    devices: if degree > 0 { "0".into() } else { String::new() },
-                    application: held.record.application.clone(),
-                    package_interface: interface_path.clone(),
-                    call_interfaces: crate::calls::call_interfaces(held),
-                    constructions: constructions(plan),
-                    memo: worker.executor.memo_settings(),
-                    gpu_memory_limit: self.config.gpu_memory_limit,
-                    shared: self.config.host.mode == HostMode::Shared,
-                    display_limit: self.display_limit(&lane_str),
-                    display_pace: self.display_pace(gpus),
-                    dev: self.config.cuda_graph_replay_audit,
-                    wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
-                    wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
-                }),
-                &mut callbacks,
-            )?)?;
-            worker.kernels_absent = started.kernels_absent;
-            if degree > 0 {
-                crate::slowed::started(&worker.kernels_absent);
+            let start_res = worker
+                .executor
+                .command(&Command::Start(desired_start.clone()), &mut callbacks)
+                .and_then(command_ok);
+            // `cozy-runtime::ExecutorSession::on_start` unconditionally clears `wasm_constructions`
+            // (even on later Start errors or actor/package switches) while keeping native constructions.
+            if wasm.is_some()
+                || worker
+                    .started_context
+                    .as_ref()
+                    .is_some_and(|prev| prev.wasm_module.is_some())
+            {
+                worker.loaded.clear();
+                worker.loaded_apps.clear();
+                worker.loaded_manifests.clear();
             }
-            worker.started = true;
+            match start_res {
+                Ok(started) => {
+                    worker.kernels_absent = started.kernels_absent;
+                    if degree > 0 {
+                        crate::slowed::started(&worker.kernels_absent);
+                    }
+                    worker.started_context = Some(desired_start);
+                }
+                Err(err) => {
+                    worker.started_context = None;
+                    return Err(err);
+                }
+            }
         }
         let construction = plan.construction.clone();
         let standalone_owner = WorkerLeaseOwner::Standalone {
@@ -6415,7 +6458,7 @@ impl Pool {
                         &outcome.terminal,
                         &outcome.origin,
                         &outcome.code,
-                        &outcome.message,
+                        &plan.named(&outcome.message),
                     )),
                 )?;
                 Ok(None)
@@ -8434,6 +8477,34 @@ mod option_b_pool_tests {
     use super::*;
     use super::test_helpers::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_failure_names_a_lora_as_the_run_did() {
+        let mut plan = Plan::weightless("generation", "application", "generate", 1);
+        plan.slots = vec![PlanSlot {
+            binding: Binding::default(),
+            lane: String::new(),
+            precision: String::new(),
+            selected_encoded_bytes: 0,
+            on_demand: false,
+            placeable: vec![],
+            adapted: Some(Adapted {
+                model: "org/base".into(),
+                adapters: vec![Applied { model: "org/lora@1.0".into(), strength: 1.0, components: vec![], layers: 1 }],
+            }),
+            view: Some(crate::adapter::Recipe {
+                base: "sha256:aa".into(),
+                selections: vec![crate::adapter::Chosen {
+                    checkpoint: "sha256:bb".into(),
+                    component: String::new(),
+                    source_component: String::new(),
+                    strength: 1.0,
+                    runs: vec![],
+                }],
+            }),
+        }];
+        assert_eq!(plan.named("merging LoRA sha256:bb into dit:x failed"), "merging LoRA org/lora@1.0 into dit:x failed");
+    }
 
     #[test]
     fn loading_models_stage_reports_count_size_and_gpu_lane() {

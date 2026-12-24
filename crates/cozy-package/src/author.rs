@@ -418,7 +418,7 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
         );
     }
 
-    let doc_value = Value::Object(doc);
+    let mut doc_value = Value::Object(doc);
     let mut errors = Vec::new();
     if let Err(errs) = PackageManifest::validate_for_publish(&doc_value) {
         errors.extend(errs);
@@ -431,6 +431,22 @@ pub fn compile_cozy_toml(input: BuildInput) -> Result<BuildOutput, BuildError> {
     errors.extend(needs::label_when_faults(&doc_value));
     if !errors.is_empty() {
         return Err(BuildError::ValidationFailed(errors));
+    }
+    // Stamp canonical 16-hex `schema_hash` on every compiled function missing one so `.wasm`
+    // and built-in manifests share identical strict schema validation parity (`cl-1497`).
+    if let Some(funcs) = doc_value.get_mut("functions").and_then(Value::as_array_mut) {
+        for func in funcs {
+            let has_hash = func
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !has_hash
+                && let Some(hash) = api::interface::function_schema_hash(&cfg.package.name, func)
+                && let Some(obj) = func.as_object_mut()
+            {
+                obj.insert("schema_hash".into(), Value::String(hash));
+            }
+        }
     }
     let manifest: PackageManifest = serde_json::from_value(doc_value.clone())
         .map_err(|e| BuildError::ValidationFailed(vec![format!("manifest parse: {e}")]))?;
@@ -490,8 +506,8 @@ name = "stylize"
 accelerator = false
 [functions.request]
 fields = [
-    { name = "prompt", type = { prompt = ["image"] }, required = true },
-    { name = "strength", type = "number", default = 0.75 },
+    { name = "prompt", type = { prompt = ["image"] }, wire = "required" },
+    { name = "strength", type = "float", default = 0.75, wire = "optional" },
 ]
 [functions.result]
 fields = [
@@ -613,5 +629,127 @@ digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             msg.contains("retired_fields") && msg.contains("strength"),
             "expected retired_fields overlap error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn field_builder_emits_canonical_wire_types_with_zero_unknown_and_schema_hash_parity() {
+        use crate::guest::{FieldBuilder, FunctionBuilder, PackageDescriptor};
+        use api::interface::{Interface, Type, Wire};
+
+        let desc = PackageDescriptor::new("acme/canonical-fields", "0.1.0")
+            .summary("Canonical wire field regression test")
+            .function(
+                FunctionBuilder::new("process")
+                    .label("Process")
+                    .summary("Exercise all FieldBuilder primitives")
+                    .accelerator(false)
+                    .field(
+                        FieldBuilder::string("title")
+                            .required()
+                            .description("Title text"),
+                    )
+                    .field(FieldBuilder::integer("steps").default(json!(20)))
+                    .field(FieldBuilder::number("strength").default(json!(0.75)))
+                    .field(FieldBuilder::boolean("flip").default(json!(false)))
+                    .field(FieldBuilder::null("marker"))
+                    .field(FieldBuilder::asset("source", "image").required())
+                    .field(FieldBuilder::prompt("prompt", json!(["image"])).required())
+                    .result_asset("image", "image")
+                    .result_field(FieldBuilder::string("caption").required()),
+            );
+
+        let described_json = desc.to_json_string();
+        let wasm = b"\0asm\x01\x00\x00\x00payload".to_vec();
+        let toml = r#"
+[package]
+name = "acme/canonical-fields"
+version = "0.1.0"
+cozy = ">=0.29.0"
+summary = "Canonical wire field regression test"
+"#;
+        let built = compile_cozy_toml(BuildInput {
+            cozy_toml: toml.into(),
+            cozy_lock: None,
+            described_json: Some(described_json),
+            module_wasm: Some(wasm),
+            kernel_bytes: BTreeMap::new(),
+        })
+        .expect("PackageDescriptor built with FieldBuilder must pass full publish validation");
+
+        let manifest_val: Value = serde_json::from_str(&built.manifest_json).unwrap();
+        let iface = Interface::parse(&manifest_val).expect("Interface::parse");
+        assert!(iface.unavailable.is_empty(), "unavailable: {:?}", iface.unavailable);
+        assert_eq!(iface.callables.len(), 1);
+        let callable = &iface.callables[0];
+        assert_eq!(callable.name, "process");
+        assert_eq!(callable.description, "Exercise all FieldBuilder primitives");
+
+        let fields = &callable.request.fields;
+        assert_eq!(fields.len(), 7);
+        for f in fields {
+            assert_ne!(f.ty, Type::Unknown, "field {:?} degraded to Type::Unknown", f.name);
+        }
+        assert_eq!(fields[0].ty, Type::Str);
+        assert_eq!(fields[0].wire, Wire::Required);
+        assert_eq!(fields[0].extra.get("doc"), Some(&json!("Title text")));
+        assert_eq!(fields[1].ty, Type::Int);
+        assert_eq!(fields[1].wire, Wire::Optional);
+        assert_eq!(fields[2].ty, Type::Float);
+        assert_eq!(fields[2].wire, Wire::Optional);
+        assert_eq!(fields[3].ty, Type::Bool);
+        assert_eq!(fields[3].wire, Wire::Optional);
+        assert_eq!(fields[4].ty, Type::Null);
+        assert_eq!(fields[4].wire, Wire::Optional);
+        assert_eq!(fields[5].ty, Type::Asset("image".into()));
+        assert_eq!(fields[5].wire, Wire::Required);
+        assert!(matches!(fields[6].ty, Type::Prompt(_)));
+        assert_eq!(fields[6].wire, Wire::Required);
+
+        assert_eq!(callable.result.fields.len(), 2);
+        assert_eq!(callable.result.fields[0].ty, Type::Asset("image".into()));
+        assert_eq!(callable.result.fields[1].ty, Type::Str);
+
+        // Stamped schema_hash matches canonical api::interface::function_schema_hash on raw describe().
+        let stamped = manifest_val["functions"][0]["schema_hash"]
+            .as_str()
+            .expect("compiled manifest must stamp schema_hash");
+        let raw_hash = api::interface::function_schema_hash(
+            "acme/canonical-fields",
+            &desc.functions[0],
+        )
+        .expect("canonical schema_hash from describe()");
+        assert_eq!(stamped, raw_hash);
+    }
+
+    #[test]
+    fn compile_cozy_toml_rejects_non_canonical_primitive_types_and_required_flag() {
+        let wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+        for bad_type in ["string", "integer", "number", "boolean", "bogus"] {
+            let bad_toml = SAMPLE_TOML.replace(r#"type = "float""#, &format!(r#"type = "{bad_type}""#));
+            let err = compile_cozy_toml(BuildInput {
+                cozy_toml: bad_toml,
+                cozy_lock: Some(SAMPLE_LOCK.into()),
+                described_json: None,
+                module_wasm: Some(wasm.clone()),
+                kernel_bytes: BTreeMap::new(),
+            })
+            .expect_err(&format!("must reject unknown primitive type {bad_type:?}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(bad_type),
+                "expected error mentioning {bad_type:?}, got: {msg}"
+            );
+        }
+
+        let legacy_required = SAMPLE_TOML.replace(r#"wire = "required""#, "required = true");
+        let err = compile_cozy_toml(BuildInput {
+            cozy_toml: legacy_required,
+            cozy_lock: Some(SAMPLE_LOCK.into()),
+            described_json: None,
+            module_wasm: Some(wasm),
+            kernel_bytes: BTreeMap::new(),
+        })
+        .expect_err("must reject legacy `required = true` on request field");
+        assert!(err.to_string().contains("wire"), "got: {err}");
     }
 }

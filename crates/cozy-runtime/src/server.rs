@@ -1702,8 +1702,8 @@ pub struct ExecutorSession {
     active_llm_tasks: Arc<(Mutex<usize>, Condvar)>,
     wasm_plugin: Option<Arc<CompiledPlugin>>,
     wasm_constructions: BTreeSet<String>,
+    call_interfaces: Vec<executor_api::CallInterface>,
     request_seq: Arc<AtomicU64>,
-    child_call_index: AtomicU64,
     preview_deadlines: BTreeMap<String, Instant>,
     cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     yield_registry: Arc<ActiveYieldRegistry>,
@@ -1828,8 +1828,8 @@ impl ExecutorSession {
             active_llm_tasks: Arc::new((Mutex::new(0), Condvar::new())),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
+            call_interfaces: Vec::new(),
             request_seq: Arc::new(AtomicU64::new(1)),
-            child_call_index: AtomicU64::new(0),
             preview_deadlines: BTreeMap::new(),
             cancelled_ids: Arc::new(Mutex::new(BTreeMap::new())),
             yield_registry: Arc::new(ActiveYieldRegistry::default()),
@@ -2863,6 +2863,7 @@ impl ExecutorSession {
         self.devices = start.devices;
         self.refresh_live_target_arch();
         self.application = start.application;
+        self.call_interfaces = start.call_interfaces;
         // Always reset `package_interface` on `Start` so stale state from an earlier session
         // cannot leak across invocations; fail closed on unreadable/invalid interface files.
         self.package_interface = None;
@@ -4083,17 +4084,8 @@ impl ExecutorSession {
 
         const WASM_HOST_BRIDGE_CAPACITY: usize = 16;
 
-        enum HostBridgeMsg {
-            Event(WasmHostEvent),
-            CallBuiltin {
-                target: String,
-                request_json: String,
-                reply_tx: mpsc::SyncSender<std::result::Result<String, String>>,
-            },
-        }
-
         struct BridgeSink {
-            tx: mpsc::SyncSender<HostBridgeMsg>,
+            tx: mpsc::SyncSender<WasmHostEvent>,
             cancel_flag: Arc<AtomicBool>,
         }
         impl EventSink for BridgeSink {
@@ -4101,13 +4093,21 @@ impl ExecutorSession {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return;
                 }
-                let _ = self.tx.send(HostBridgeMsg::Event(event));
+                let _ = self.tx.send(event);
             }
         }
 
         struct BridgeBackend {
-            tx: mpsc::SyncSender<HostBridgeMsg>,
+            child_dispatcher: Option<Arc<dyn strassen::author::ChildDispatcher>>,
+            builtin_handler: Option<Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>>,
+            call_interfaces: Vec<executor_api::CallInterface>,
+            package_interface: Option<Value>,
+            caller_entrypoint: String,
+            parent_cancel: strassen::author::CancelToken,
             cancel_flag: Arc<AtomicBool>,
+            deadline: Option<Instant>,
+            holds_gpu: bool,
+            fallback_call_index: AtomicU64,
         }
         impl PluginHostBackend for BridgeBackend {
             fn call(
@@ -4118,18 +4118,100 @@ impl ExecutorSession {
                 if self.cancel_flag.load(Ordering::Acquire) {
                     return Err(HostError::cancelled());
                 }
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                self.tx
-                    .send(HostBridgeMsg::CallBuiltin {
-                        target: function.to_owned(),
-                        request_json: request_json.to_owned(),
-                        reply_tx,
-                    })
-                    .map_err(|_| HostError::internal("wasm host bridge closed"))?;
-                reply_rx
-                    .recv()
-                    .map_err(|_| HostError::internal("wasm host builtin callback closed"))?
-                    .map_err(|msg| HostError::new("call_failed", msg, false))
+                if self.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(HostError::timed_out());
+                }
+                if let Some(handler) = &self.builtin_handler {
+                    return handler(function, request_json)
+                        .map_err(|msg| HostError::new("call_failed", msg, false));
+                }
+                let Some(dispatcher) = self.child_dispatcher.as_ref() else {
+                    return Err(HostError::new(
+                        "child_dispatcher_unavailable",
+                        format!("call({function:?}) requires an attached Engine IPC channel"),
+                        false,
+                    ));
+                };
+                let (module, export, schema_hash) = parse_child_call_target(
+                    function,
+                    &self.call_interfaces,
+                    self.package_interface.as_ref(),
+                    &self.caller_entrypoint,
+                )
+                .map_err(HostError::invalid_input)?;
+                let parsed: Value = serde_json::from_str(request_json).map_err(|e| {
+                    HostError::invalid_input(format!("child call request must be valid JSON: {e}"))
+                })?;
+                let payload_json = match parsed {
+                    Value::Object(mut map) => {
+                        let is_envelope = map.get("payload").is_some_and(Value::is_object)
+                            && map.get("models").is_some_and(Value::is_object)
+                            && map
+                                .keys()
+                                .all(|k| matches!(k.as_str(), "payload" | "models" | "assets"));
+                        if is_envelope {
+                            map.insert(
+                                crate::child_dispatch::SERVING_ENVELOPE_MARKER.into(),
+                                Value::Bool(true),
+                            );
+                        }
+                        serde_json::to_string(&Value::Object(map)).map_err(|e| {
+                            HostError::invalid_input(format!(
+                                "child call payload encode failed: {e}"
+                            ))
+                        })?
+                    }
+                    _ => {
+                        return Err(HostError::invalid_input(
+                            "child call request must be a JSON object",
+                        ));
+                    }
+                };
+                let gpu_permit = if self.holds_gpu {
+                    dispatcher.wait_permit()
+                } else {
+                    None
+                };
+                let gpu_guard = if let Some(ref permit) = gpu_permit {
+                    Some(permit.suspend_for_child_wait().map_err(|err| {
+                        HostError::new("gpu_release_refused", err.to_string(), false)
+                    })?)
+                } else {
+                    None
+                };
+                let call_index = dispatcher
+                    .next_call_index()
+                    .unwrap_or_else(|| self.fallback_call_index.fetch_add(1, Ordering::Relaxed));
+                let child_cancel = self.parent_cancel.child();
+                let submit_res = dispatcher
+                    .submit_checked(
+                        call_index,
+                        &module,
+                        &export,
+                        schema_hash,
+                        payload_json,
+                        child_cancel,
+                    )
+                    .map_err(author_err_to_host_err);
+                let outcome = match submit_res {
+                    Ok(mut pending) => await_pending_child(&mut pending, &self.cancel_flag, self.deadline)
+                        .map_err(author_err_to_host_err),
+                    Err(err) => Err(err),
+                };
+                // Explicitly release the wait-permit guard BEFORE returning so `gpu_reacquire`
+                // executes and any reacquire refusal is surfaced loudly rather than silently
+                // poisoning the permanent worker (`P1-1`).
+                drop(gpu_guard);
+                if let Some(ref permit) = gpu_permit
+                    && let Some(err) = permit.reacquire_error()
+                {
+                    return Err(HostError::new(
+                        "gpu_reacquire_failed",
+                        err.to_string(),
+                        false,
+                    ));
+                }
+                outcome
             }
         }
 
@@ -4140,6 +4222,7 @@ impl ExecutorSession {
                 .get(&invoke.request_id)
                 .is_some_and(|dl| *dl > now);
 
+        let caller_entrypoint = entrypoint.clone();
         let ctx = PluginInvokeContext {
             request_id: invoke.request_id.clone(),
             entrypoint,
@@ -4153,34 +4236,43 @@ impl ExecutorSession {
         };
 
         let request_id = invoke.request_id.clone();
+        let child_dispatcher = self.child_dispatcher.clone();
         let builtin_handler = self.config.builtin_handler.clone();
+        let call_interfaces = self.call_interfaces.clone();
+        let package_interface = self.package_interface.clone();
+        let holds_gpu = !invoke.gpus.is_empty();
         let mut io_err: Option<io::Error> = None;
 
         let exec_res = std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::sync_channel::<HostBridgeMsg>(WASM_HOST_BRIDGE_CAPACITY);
+            let (tx, rx) = mpsc::sync_channel::<WasmHostEvent>(WASM_HOST_BRIDGE_CAPACITY);
             let sink = Box::new(BridgeSink {
-                tx: tx.clone(),
-                cancel_flag: Arc::clone(&cancel_flag),
-            });
-            let backend = Box::new(BridgeBackend {
                 tx,
                 cancel_flag: Arc::clone(&cancel_flag),
             });
+            let backend = Box::new(BridgeBackend {
+                child_dispatcher,
+                builtin_handler,
+                call_interfaces,
+                package_interface,
+                caller_entrypoint,
+                parent_cancel: strassen::author::CancelToken::from_flag(Arc::clone(&cancel_flag)),
+                cancel_flag: Arc::clone(&cancel_flag),
+                deadline,
+                holds_gpu,
+                fallback_call_index: AtomicU64::new(0),
+            });
             let worker = scope.spawn(move || plugin.invoke(ctx, sink, backend));
 
-            while let Ok(msg) = rx.recv() {
+            while let Ok(event) = rx.recv() {
                 if cancel_flag.load(Ordering::Acquire) {
-                    if let HostBridgeMsg::CallBuiltin { reply_tx, .. } = msg {
-                        let _ = reply_tx.send(Err("cancelled".into()));
-                    }
                     break;
                 }
-                match msg {
-                    HostBridgeMsg::Event(WasmHostEvent::Progress {
+                match event {
+                    WasmHostEvent::Progress {
                         stage,
                         fraction,
                         detail,
-                    }) => {
+                    } => {
                         let frame = Frame {
                             event: Some(Event::Progress),
                             request_id: request_id.clone(),
@@ -4196,7 +4288,7 @@ impl ExecutorSession {
                             break;
                         }
                     }
-                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {
+                    WasmHostEvent::Log { level, msg } => {
                         let frame = Frame {
                             event: Some(Event::Progress),
                             request_id: request_id.clone(),
@@ -4211,7 +4303,7 @@ impl ExecutorSession {
                             break;
                         }
                     }
-                    HostBridgeMsg::Event(WasmHostEvent::Preview { mime, bytes }) => {
+                    WasmHostEvent::Preview { mime, bytes } => {
                         if !previews_enabled {
                             continue;
                         }
@@ -4236,37 +4328,6 @@ impl ExecutorSession {
                             break;
                         }
                     }
-                    HostBridgeMsg::CallBuiltin {
-                        target,
-                        request_json,
-                        reply_tx,
-                    } => {
-                        if let Some(handler) = &builtin_handler {
-                            let res = handler(&target, &request_json);
-                            let _ = reply_tx.send(res);
-                        } else {
-                            match self.call_builtin_via_ipc(
-                                &target,
-                                &request_json,
-                                &cancel_flag,
-                                deadline,
-                                writer,
-                            ) {
-                                Ok(resp) => {
-                                    let _ = reply_tx.send(Ok(resp));
-                                }
-                                Err(BuiltinIpcError::Guest(msg)) => {
-                                    let _ = reply_tx.send(Err(msg));
-                                }
-                                Err(BuiltinIpcError::Io(err)) => {
-                                    cancel_flag.store(true, Ordering::Release);
-                                    let _ = reply_tx.send(Err("IPC channel closed".into()));
-                                    io_err = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
@@ -4280,9 +4341,44 @@ impl ExecutorSession {
             })
         });
 
+        // Reacquire any GPU wait permit and surface sticky `gpu_reacquire` failures before
+        // returning quiescent to Engine (matching native `on_invoke`, `P1-1`).
+        let reacquire_res = if holds_gpu {
+            self.child_dispatcher
+                .as_ref()
+                .and_then(|d| d.wait_permit())
+                .map_or(Ok(()), |p| p.ensure_device_ready())
+        } else {
+            Ok(())
+        };
+
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
         if let Some(err) = io_err {
             return Err(err);
+        }
+        if let Err(err) = reacquire_res
+            && !matches!(exec_res, Err(WasmError::Cancelled))
+        {
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: false,
+                poisoned: format!("gpu_reacquire_failed: {err}"),
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: "gpu_reacquire_failed".into(),
+                    message: err.to_string(),
+                    traceback: String::new(),
+                    paused_checkpoint: None,
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            });
         }
 
         match exec_res {
@@ -4420,148 +4516,6 @@ impl ExecutorSession {
                     }),
                     ..Frame::default()
                 })
-            }
-        }
-    }
-
-    fn call_builtin_via_ipc<W: Write>(
-        &mut self,
-        target: &str,
-        request_json: &str,
-        cancel_flag: &AtomicBool,
-        deadline: Option<Instant>,
-        writer: &mut W,
-    ) -> std::result::Result<String, BuiltinIpcError> {
-        if cancel_flag.load(Ordering::Acquire)
-            || deadline.is_some_and(|dl| Instant::now() >= dl)
-        {
-            return Err(BuiltinIpcError::Guest("cancelled".into()));
-        }
-        let (module, export) = resolve_builtin_target(target).map_err(BuiltinIpcError::Guest)?;
-        let Some(answer_rx) = self.answer_rx.as_ref() else {
-            return Err(BuiltinIpcError::Guest(format!(
-                "builtin_unavailable: call-builtin({target:?}) requires an attached Engine IPC channel"
-            )));
-        };
-        let parsed: Value = serde_json::from_str(request_json)
-            .map_err(|e| BuiltinIpcError::Guest(format!("call-builtin request must be valid JSON: {e}")))?;
-        let serving_payload = match &parsed {
-            Value::Object(map) if map.get("payload").is_some_and(Value::is_object) => parsed,
-            Value::Object(_) => json!({ "payload": parsed, "models": {} }),
-            _ => return Err(BuiltinIpcError::Guest("call-builtin request must be a JSON object".into())),
-        };
-        let payload_str = serde_json::to_string(&serving_payload)
-            .map_err(|e| BuiltinIpcError::Guest(format!("call-builtin payload encode failed: {e}")))?;
-
-        let call_index = self.child_call_index.fetch_add(1, Ordering::Relaxed);
-        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
-        let frame = json!({
-            "event": "request",
-            "seq": seq,
-            "kind": "child_call",
-            "call_index": call_index,
-            "module": module,
-            "export": export,
-            "payload": payload_str,
-            "progress_label": target,
-        });
-        write_frame(&mut *writer, &frame).map_err(BuiltinIpcError::Io)?;
-
-        let mut answer = match recv_answer_for_seq(answer_rx, seq, cancel_flag, deadline) {
-            Ok(ans) => ans,
-            Err(RecvAnswerError::Cancelled) => {
-                send_child_cancel(&self.request_seq, call_index, writer)
-                    .map_err(BuiltinIpcError::Io)?;
-                return Err(BuiltinIpcError::Guest("cancelled".into()));
-            }
-            Err(RecvAnswerError::Disconnected) => {
-                return Err(BuiltinIpcError::Io(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "IPC channel closed while waiting for call-builtin answer",
-                )));
-            }
-        };
-        loop {
-            if !answer.ok {
-                return Err(BuiltinIpcError::Guest(format!(
-                    "{}: {}",
-                    if answer.code.is_empty() {
-                        "child_call_failed"
-                    } else {
-                        &answer.code
-                    },
-                    answer.detail
-                )));
-            }
-            match answer.state.as_str() {
-                "completed" | "succeeded" => {
-                    return Ok(if answer.result.is_empty() {
-                        "{}".to_owned()
-                    } else {
-                        answer.result
-                    });
-                }
-                "failed" | "canceled" | "cancelled" | "refused" => {
-                    return Err(BuiltinIpcError::Guest(format!(
-                        "builtin {target} {}: {}",
-                        answer.state,
-                        if answer.detail.is_empty() {
-                            &answer.code
-                        } else {
-                            &answer.detail
-                        }
-                    )));
-                }
-                _ => {
-                    if cancel_flag.load(Ordering::Acquire)
-                        || deadline.is_some_and(|dl| Instant::now() >= dl)
-                    {
-                        send_child_cancel(&self.request_seq, call_index, writer)
-                            .map_err(BuiltinIpcError::Io)?;
-                        return Err(BuiltinIpcError::Guest("cancelled".into()));
-                    }
-                    let sleep_dur = match deadline {
-                        Some(dl) => dl
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(20)),
-                        None => Duration::from_millis(20),
-                    };
-                    if !sleep_dur.is_zero() {
-                        std::thread::sleep(sleep_dur);
-                    }
-                    if cancel_flag.load(Ordering::Acquire)
-                        || deadline.is_some_and(|dl| Instant::now() >= dl)
-                    {
-                        send_child_cancel(&self.request_seq, call_index, writer)
-                            .map_err(BuiltinIpcError::Io)?;
-                        return Err(BuiltinIpcError::Guest("cancelled".into()));
-                    }
-                    let pseq = self.request_seq.fetch_add(1, Ordering::Relaxed);
-                    write_frame(
-                        &mut *writer,
-                        &json!({
-                            "event": "request",
-                            "seq": pseq,
-                            "kind": "child_poll",
-                            "call_index": call_index,
-                        }),
-                    )
-                    .map_err(BuiltinIpcError::Io)?;
-                    answer = match recv_answer_for_seq(answer_rx, pseq, cancel_flag, deadline) {
-                        Ok(ans) => ans,
-                        Err(RecvAnswerError::Cancelled) => {
-                            send_child_cancel(&self.request_seq, call_index, writer)
-                                .map_err(BuiltinIpcError::Io)?;
-                            return Err(BuiltinIpcError::Guest("cancelled".into()));
-                        }
-                        Err(RecvAnswerError::Disconnected) => {
-                            return Err(BuiltinIpcError::Io(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "IPC channel closed while waiting for call-builtin poll answer",
-                            )));
-                        }
-                    };
-                }
             }
         }
     }
@@ -9774,122 +9728,271 @@ impl Drop for CancelFlagGuard {
     }
 }
 
-enum BuiltinIpcError {
-    Guest(String),
-    Io(io::Error),
-}
-
-enum RecvAnswerError {
-    Cancelled,
-    Disconnected,
-}
-
-fn send_child_cancel<W: Write>(
-    request_seq: &AtomicU64,
-    call_index: u64,
-    writer: &mut W,
-) -> std::result::Result<(), io::Error> {
-    let cseq = request_seq.fetch_add(1, Ordering::Relaxed);
-    write_frame(
-        &mut *writer,
-        &json!({
-            "event": "request",
-            "seq": cseq,
-            "kind": "child_cancel",
-            "call_index": call_index,
-        }),
-    )
-}
-
-/// Resolve a `call-builtin` target strictly against this runtime's registered built-in
-/// packages (`describe::default_registry()`).
-///
-/// Accepts `<package>/<function>`, `<org>/<package>/<function>`, or `<module>:<export>`,
-/// rejecting any non-builtin, unmigrated, or internal callable so a `.wasm` guest can never
-/// escape the built-in Strassen/LLM registry or invoke arbitrary/self targets.
-pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, String), String> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return Err("call-builtin target must not be empty".into());
-    }
-    let registry = crate::describe::default_registry();
-    if let Some((module, export)) = trimmed.split_once(':') {
-        if module.is_empty() || export.is_empty() {
-            return Err(format!(
-                "invalid call-builtin target {target:?}; expected `<module>:<export>`"
-            ));
-        }
-        for pkg in &registry.packages {
-            for entry in api::interface::entrypoints(&pkg.interface) {
-                if api::interface::internal(entry) {
-                    continue;
-                }
-                if api::interface::callable(entry) == Some((module, export)) {
-                    return Ok((module.to_owned(), export.to_owned()));
-                }
+fn author_err_to_host_err(err: strassen::author::AuthorError) -> HostError {
+    match err {
+        strassen::author::AuthorError::Cancelled
+        | strassen::author::AuthorError::ChildCancelled { .. } => HostError::cancelled(),
+        strassen::author::AuthorError::ChildDispatch { code, detail } => {
+            if code == "workflow_timeout" {
+                HostError::timed_out()
+            } else {
+                HostError::new(code, detail, false)
             }
         }
-        return Err(format!(
-            "builtin_not_found: {target:?} does not match any public built-in Strassen/LLM callable"
-        ));
+        strassen::author::AuthorError::ChildSerialization(detail) => {
+            HostError::invalid_input(detail)
+        }
+        strassen::author::AuthorError::ResourceExhausted(detail) => {
+            HostError::new("resource_exhausted", detail, true)
+        }
+        other => HostError::new("call_failed", other.to_string(), false),
     }
-    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
-    let (pkg, func) = match parts.as_slice() {
-        [pkg, func] => (format!("_/{pkg}"), *func),
-        [org, pkg, func] => (format!("{org}/{pkg}"), *func),
-        _ => {
-            return Err(format!(
-                "invalid call-builtin target {target:?}; expected `<package>/<function>` or `<org>/<package>/<function>`"
-            ));
-        }
-    };
-    let Some(entry) = registry.find(&pkg) else {
-        return Err(format!(
-            "builtin_not_found: {target:?} does not match any installed built-in Strassen/LLM package"
-        ));
-    };
-    for func_entry in api::interface::entrypoints(&entry.interface) {
-        if api::interface::internal(func_entry) {
-            continue;
-        }
-        if api::interface::name(func_entry) == Some(func)
-            && let Some((module, export)) = api::interface::callable(func_entry)
-        {
-            return Ok((module.to_owned(), export.to_owned()));
-        }
-    }
-    Err(format!(
-        "builtin_entrypoint_not_found: {target:?} does not match any public entrypoint of {pkg}"
-    ))
 }
 
-fn recv_answer_for_seq(
-    rx: &mpsc::Receiver<Answer>,
-    expected_seq: u64,
+fn await_pending_child(
+    pending: &mut strassen::author::PendingChild,
     cancel_flag: &AtomicBool,
     deadline: Option<Instant>,
-) -> std::result::Result<Answer, RecvAnswerError> {
-    loop {
-        if cancel_flag.load(Ordering::Acquire)
-            || deadline.is_some_and(|dl| Instant::now() >= dl)
-        {
-            return Err(RecvAnswerError::Cancelled);
+) -> strassen::author::AuthorResult<String> {
+    struct Notify {
+        ready: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl std::task::Wake for Notify {
+        fn wake(self: Arc<Self>) {
+            *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.cv.notify_one();
         }
-        let timeout = match deadline {
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.cv.notify_one();
+        }
+    }
+
+    let notify = Arc::new(Notify {
+        ready: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&notify));
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            pending.cancel();
+            return Err(strassen::author::AuthorError::Cancelled);
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            pending.cancel();
+            return Err(strassen::author::AuthorError::ChildDispatch {
+                code: "workflow_timeout".into(),
+                detail: "child call exceeded invocation deadline".into(),
+            });
+        }
+        *notify.ready.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        if let std::task::Poll::Ready(outcome) = pending.poll_outcome(&mut cx) {
+            return outcome;
+        }
+        let wait_dur = match deadline {
             Some(dl) => dl
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(25)),
             None => Duration::from_millis(25),
         };
-        match rx.recv_timeout(timeout) {
-            Ok(ans) if ans.seq == expected_seq => return Ok(ans),
-            Ok(_) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(RecvAnswerError::Disconnected);
+        let guard = notify.ready.lock().unwrap_or_else(|e| e.into_inner());
+        if !*guard {
+            let _ = notify.cv.wait_timeout(guard, wait_dur);
+        }
+    }
+}
+
+fn canonical_pkg_or_builtin(raw: &str) -> String {
+    let norm = api::registry::normalize_package(raw);
+    api::builtins::find(&norm)
+        .map(|b| b.package.to_owned())
+        .unwrap_or(norm)
+}
+
+fn parse_schema_hash_u64(raw: &str) -> Option<u64> {
+    let norm = api::registry::normalize_schema_hash(raw)?;
+    u64::from_str_radix(&norm, 16).ok().filter(|&h| h != 0)
+}
+
+fn lookup_pinned_call_schema_hash(
+    package_interface: Option<&Value>,
+    caller_entrypoint: &str,
+    canonical_pkg: Option<&str>,
+    export: &str,
+) -> Option<u64> {
+    let iface = package_interface?;
+    let want_pkg = canonical_pkg?;
+    let caller_ep = caller_entrypoint.trim();
+    if caller_ep.is_empty() {
+        return None;
+    }
+    let entry = api::interface::entrypoint(iface, caller_ep)?;
+    let calls = entry.get("calls").and_then(Value::as_array)?;
+    for call in calls {
+        let Some(pkg) = call.get("package").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(func) = call.get("function").and_then(Value::as_str) else {
+            continue;
+        };
+        if func == export
+            && canonical_pkg_or_builtin(pkg) == want_pkg
+            && let Some(hash) = call
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .and_then(parse_schema_hash_u64)
+        {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+/// Parse a `.wasm` guest child call target (`<package>/<function>`, `<org>/<package>/<function>`,
+/// or `<module>:<export>`) into `(module, export, schema_hash)` without refusing non-builtins
+/// (`cl-1497`).
+///
+/// Looks up authorized `Start.call_interfaces` (and built-in module/alias normalizations from
+/// `describe::default_registry()`), scoping any caller-pinned `calls[].schema_hash` strictly to
+/// `caller_entrypoint`, and forwarding any syntactically valid `.wasm` or built-in target
+/// uniformly to Engine for authoritative resolution, allowlist, cycle, depth, actor, and strict
+/// `schema_hash` enforcement.
+pub fn parse_child_call_target(
+    target: &str,
+    call_interfaces: &[executor_api::CallInterface],
+    package_interface: Option<&Value>,
+    caller_entrypoint: &str,
+) -> std::result::Result<(String, String, u64), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+    {
+        return Err("child call target must be a non-empty identifier without whitespace".into());
+    }
+
+    let valid_segment = |seg: &str| {
+        !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('\\')
+    };
+
+    let (parsed_module, parsed_pkg, export) = if let Some((module, export)) = trimmed.split_once(':')
+    {
+        if module.is_empty()
+            || export.is_empty()
+            || export.contains(':')
+            || export.contains('/')
+            || !valid_segment(export)
+            || !module.split('/').all(valid_segment)
+        {
+            return Err(format!(
+                "invalid child call target {target:?}; expected `<module>:<export>`"
+            ));
+        }
+        let pkg = module
+            .contains('/')
+            .then(|| canonical_pkg_or_builtin(module));
+        (Some(module.to_owned()), pkg, export.to_owned())
+    } else {
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if !parts.iter().all(|p| valid_segment(p)) {
+            return Err(format!(
+                "invalid child call target {target:?}; expected `<package>/<function>` or `<org>/<package>/<function>`"
+            ));
+        }
+        let (pkg, func) = match parts.as_slice() {
+            [pkg, func] => (canonical_pkg_or_builtin(pkg), (*func).to_owned()),
+            [org, pkg, func] => (
+                canonical_pkg_or_builtin(&format!("{org}/{pkg}")),
+                (*func).to_owned(),
+            ),
+            _ => {
+                return Err(format!(
+                    "invalid child call target {target:?}; expected `<package>/<function>` or `<org>/<package>/<function>`"
+                ));
+            }
+        };
+        (None, Some(pkg), func)
+    };
+
+    let caller_pinned_hash = lookup_pinned_call_schema_hash(
+        package_interface,
+        caller_entrypoint,
+        parsed_pkg.as_deref(),
+        &export,
+    );
+
+    // 1. Prefer Engine-supplied `Start.call_interfaces` (covers own, built-in, and installed `.wasm`).
+    for ci in call_interfaces {
+        if ci.export != export {
+            continue;
+        }
+        let module_match = parsed_module.as_deref().is_some_and(|m| ci.module == m)
+            || parsed_pkg.as_deref().is_some_and(|p| ci.module == p);
+        let pkg_match = !ci.package.is_empty()
+            && parsed_pkg
+                .as_deref()
+                .is_some_and(|p| canonical_pkg_or_builtin(&ci.package) == p);
+        if module_match || pkg_match {
+            let ci_hash = parse_schema_hash_u64(&ci.schema_hash).unwrap_or(0);
+            return Ok((
+                ci.module.clone(),
+                ci.export.clone(),
+                caller_pinned_hash.unwrap_or(ci_hash),
+            ));
+        }
+    }
+
+    // 2. Normalize built-in aliases/modules and resolve verified built-in `schema_hash` when matched.
+    let registry = crate::describe::default_registry();
+    if let Some(ref module) = parsed_module {
+        for pkg in &registry.packages {
+            for entry in api::interface::entrypoints(&pkg.interface) {
+                if api::interface::internal(entry) {
+                    continue;
+                }
+                if api::interface::callable(entry) == Some((module.as_str(), export.as_str())) {
+                    let reg_hash = api::interface::resolved_schema_hash(&pkg.package, entry)
+                        .and_then(|h| parse_schema_hash_u64(&h))
+                        .unwrap_or(0);
+                    return Ok((
+                        module.clone(),
+                        export,
+                        caller_pinned_hash.unwrap_or(reg_hash),
+                    ));
+                }
             }
         }
     }
+    if let Some(ref pkg_id) = parsed_pkg
+        && let Some(entry) = registry.find(pkg_id)
+    {
+        for func_entry in api::interface::entrypoints(&entry.interface) {
+            if api::interface::internal(func_entry) {
+                continue;
+            }
+            if api::interface::name(func_entry) == Some(export.as_str()) {
+                let (mod_name, exp_name) = api::interface::callable(func_entry)
+                    .map(|(m, e)| (m.to_owned(), e.to_owned()))
+                    .unwrap_or_else(|| (entry.package.clone(), export.clone()));
+                let reg_hash = api::interface::resolved_schema_hash(&entry.package, func_entry)
+                    .and_then(|h| parse_schema_hash_u64(&h))
+                    .unwrap_or(0);
+                return Ok((
+                    mod_name,
+                    exp_name,
+                    caller_pinned_hash.unwrap_or(reg_hash),
+                ));
+            }
+        }
+    }
+
+    // 3. Forward non-builtin (`.wasm` or registered release) targets uniformly to Engine.
+    let wire_module = parsed_module
+        .or(parsed_pkg)
+        .ok_or_else(|| format!("invalid child call target {target:?}"))?;
+    Ok((wire_module, export, caller_pinned_hash.unwrap_or(0)))
 }
 
 /// Run the blocking `executor-api` frame loop over a connected byte stream until clean EOF.

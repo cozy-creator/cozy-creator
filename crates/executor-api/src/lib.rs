@@ -860,11 +860,17 @@ pub struct Construction {
     pub components: Vec<String>,
 }
 
-/// One callable an attempt may call: its own package's, or another App's of its environment.
+/// One callable an attempt may call: its own package's, a built-in's, or another installed package's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallInterface {
     pub module: String,
     pub export: String,
+    /// Canonical `org/name` package identifier owning this callable (`cl-1497`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package: String,
+    /// Canonical 16-hex wire-schema compatibility hash (`cl-1497`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema_hash: String,
     #[serde(default, rename = "self")]
     pub self_call: bool,
     /// A Runtime built-in surface (`operations`): the Runtime binds it from its own code.
@@ -1431,9 +1437,8 @@ pub struct ChildCall {
     pub call_index: u64,
     pub module: String,
     pub export: String,
-    /// Explicitly distinguishes generated typed Strassen calls (`true`, requiring a nonempty
-    /// matching `schema_hash`) from legacy untyped clients (`false`, allowed only for legacy/Wasm
-    /// callers).
+    /// Explicit marker for typed child calls carrying a nonempty matching `schema_hash`
+    /// (`cl-1497`: enforced uniformly for both native Strassen and `.wasm` callers).
     #[serde(default, skip_serializing_if = "is_false")]
     pub typed: bool,
     /// 16-hex-char wire-schema compatibility hash checked at Engine admission before execution.
