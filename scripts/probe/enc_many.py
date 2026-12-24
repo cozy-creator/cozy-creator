@@ -196,7 +196,7 @@ for side in os.environ.get("SIDES", "rc").split():
         h.start(); judge(p, side, "full", i, asked, saved, True); p.lock(); shutil.rmtree(p.dir, ignore_errors=True)
     h.kill(signal.SIGTERM)
     for i in range(N3 if "cut" in KINDS else 0): # edits are saved and a run goes; the disk's filesystem is cut off; it's mounted again
-        h.start(); p = started(side, f"{side}-cut-{i}"); q = h.popen("run", TOOL, "prompt=SAY 4000 3", "--json", cwd=p.dir); saved = []; stop = time.time() + random.uniform(0.5, 7); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
+        h.start(); p = started(side, f"{side}-cut-{i}"); subprocess.run(["sync"]); q = h.popen("run", TOOL, "prompt=SAY 4000 3", "--json", cwd=p.dir); saved = []; stop = time.time() + random.uniform(0.5, 7); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
         while time.time() < stop + 0.3:
             c, _ = note(p, f"c{i}x{n}", random.choice((50, 600, 3000))); c == 0 and saved.append(f"c{i}x{n}"); n += 1
         h.kill(); q.kill(); q.wait()
