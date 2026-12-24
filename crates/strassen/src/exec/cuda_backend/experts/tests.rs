@@ -288,7 +288,7 @@ fn measure_the_copy_kernel() {
     for expert in [1_769_472usize, 2_041_200] {
         let host = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), expert * experts).unwrap();
         let card = |len| DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, stream).unwrap();
-        let (slots, table) = (card(expert * experts), card(plan_copies(0, experts).len()));
+        let (slots, table) = (card(expert * experts), card(SlotTable::empty(experts, experts).to_bytes().len()));
         let timed = |what: String, bytes: usize, go: &dyn Fn()| {
             go();
             cuda.sync_compute_stream().unwrap();
@@ -318,6 +318,51 @@ fn measure_the_copy_kernel() {
                 }
             };
             timed(format!("{copies} copied by cuMemcpy"), copies * expert, &copy);
+        }
+    }
+}
+
+/// What the two kernels cost a token of 40 layers when every picked expert is there, in a captured graph.
+#[test]
+#[ignore = "a measurement"]
+fn measure_a_token_with_nothing_to_copy() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = gpu("measure_a_token_with_nothing_to_copy").expect("a GPU");
+    let cuda = engine.cuda_inner().unwrap();
+    cuda.bind_thread_context().unwrap();
+    let (stream, experts, expert, layers, times) = (cuda.compute_stream(), 256usize, 4096usize, 40, 100);
+    let host = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), expert * experts).unwrap();
+    let short = PinnedCounter::new(cuda.driver_arc()).unwrap();
+    let card = |len| DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, stream).unwrap();
+    let (slots, ids) = (card(expert * experts), card(8 * 4));
+    let mut graph = 0;
+    for count in [26usize, 146, 242] {
+        let empty = SlotTable::empty(count, experts).to_bytes();
+        let tables: Vec<_> = (0..layers).map(|_| card(empty.len())).collect();
+        for (assign, blocks) in [(true, None), (false, Some(256)), (true, Some(32)), (true, Some(256))] {
+            // Expert 0 to 7 go to slot 0 to 7, so the ids stay as they are.
+            ids.upload_at_sync(0, &(0..8i32).flat_map(|e| e.to_le_bytes()).collect::<Vec<_>>(), stream).unwrap();
+            tables.iter().for_each(|t| t.upload_at_sync(0, &empty, stream).unwrap());
+            let guard = cuda.begin_capture_segment(graph).unwrap_or_else(|_| panic!("no capture"));
+            for table in &tables {
+                let (n, all) = (expert as u64, experts as i32);
+                if assign {
+                    cuda.ops().moe_expert_assign(ids.ptr(), table.ptr(), &short, 1, 8, all, all, stream).unwrap();
+                }
+                if let Some(blocks) = blocks {
+                    cuda.ops().moe_expert_fill(&host, slots.ptr(), table.ptr(), n, all, blocks, stream).unwrap();
+                }
+            }
+            cuda.end_and_launch_capture_segment(graph, guard).unwrap_or_else(|_| panic!("no graph"));
+            cuda.sync_compute_stream().unwrap();
+            let start = Instant::now();
+            for _ in 0..times {
+                cuda.launch_graph(graph).unwrap();
+                cuda.sync_compute_stream().unwrap();
+            }
+            let each = start.elapsed().as_secs_f64() * 1e6 / times as f64;
+            println!("{count} slots, assign {assign}, fill by {blocks:?} blocks: {each:.0} us a token, {:.1} a layer", each / layers as f64);
+            graph += 1;
         }
     }
 }

@@ -486,11 +486,19 @@ fn ask_with_experts(
     let load_s = t_load.elapsed().as_secs_f64();
     let mut rows = Vec::new();
     for prompts in args.prompts.chunks_exact(if args.together { 2 } else { 1 }) {
-        // The prompt alone first, so that what it copies can be told from the answer's.
-        let prompt_moved = if args.once { [0; 3] } else { ask(prompts, 1).1 };
-        let (answers, moved) = ask(prompts, args.decode_tokens);
-        for (ids, out, first_ms, decode_s) in answers {
-            let tok_s = out.tokens.len().saturating_sub(1).max(1) as f64 / decode_s;
+        // `run_chat_turn` evaluates the prompt twice. Once more by itself, from the state the answer starts from too,
+        // it shows what to take off for that.
+        let fresh = (!args.once).then(|| ask(prompts, 1));
+        let again = (!args.once).then(|| ask(prompts, 1));
+        let (answers, mut moved) = ask(prompts, args.decode_tokens);
+        let (alone, prompt_moved) = again.unwrap_or_else(|| ask(prompts, 1));
+        if !args.once {
+            moved = std::array::from_fn(|i| moved[i].saturating_sub(2 * prompt_moved[i]));
+        }
+        for (i, (ids, out, first_ms, decode_s)) in answers.into_iter().enumerate() {
+            let first_ms = fresh.as_ref().map_or(first_ms, |(fresh, _)| fresh[i].2);
+            let writing_s = decode_s - alone[i].2 / 1e3;
+            let tok_s = out.tokens.len().saturating_sub(2).max(1) as f64 / writing_s;
             eprintln!(
                 "{experts} experts, prompt {} of {} tokens: first word {first_ms:.0} ms, {tok_s:.1} tokens/s, {} of {} picks copied",
                 rows.len(),
@@ -502,7 +510,7 @@ fn ask_with_experts(
                 "experts": experts, "proposed": out.usage.drafted, "kept": out.usage.accepted, "prompt": rows.len(),
                 "prompt_tokens": ids.len(), "tokens": out.tokens, "text": out.text,
                 "first_ms": first_ms, "tok_s": tok_s, "load_s": load_s, "gpu_bytes": sample_nvml_process_bytes(engine),
-                "copied_picked_bytes": moved, "prompt_copied_picked_bytes": prompt_moved,
+                "copied_picked_bytes": moved, "prompt_copied_picked_bytes": fresh.as_ref().map_or(prompt_moved, |(_, moved)| *moved),
             }));
         }
     }

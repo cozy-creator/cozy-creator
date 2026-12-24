@@ -2372,8 +2372,8 @@ impl LiveExecBackend {
         );
         #[cfg(feature = "cuda")]
         let done = done.and_then(|done| {
-            if let Some(state) = &mut self.cuda_state {
-                experts::finish_run(&mut state.expert_run, &state.pinned)?;
+            if let (Some(state), Ok(cuda)) = (&mut self.cuda_state, self.engine.cuda_inner()) {
+                experts::finish_run(cuda, &mut state.expert_run, &state.pinned)?;
             }
             Ok(done)
         });
@@ -2723,7 +2723,7 @@ impl LiveExecBackend {
             self.stats.host_to_device_input_bytes_last_run = uploaded_h2d;
             self.stats.device_to_host_output_bytes_last_run = out_len as u64;
             self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
-            experts::finish_run(&mut state.expert_run, &state.pinned)?;
+            experts::finish_run(cuda, &mut state.expert_run, &state.pinned)?;
             Ok(Some(out_bytes))
         }
     }

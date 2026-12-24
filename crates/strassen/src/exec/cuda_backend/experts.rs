@@ -1,9 +1,10 @@
 //! A layer's experts in page-locked RAM, and their slots on the card.
 
-use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::*;
 use crate::cuda_ffi::{InitProof, PinnedCounter, RawUninitPinnedHostBuf, StreamHandle, UninitByteSlice};
+use crate::raw_weights::{global_pageable_bounce_pool, read_exact_at_uninit_via_pageable_bounce};
 
 /// Blocks the copy kernel runs on, as in SGLang.
 pub(super) const COPY_BLOCKS: i32 = 256;
@@ -29,6 +30,7 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
         LoadedWeightBytes::FileSlices { spans, .. } => spans,
         LoadedWeightBytes::PackedSpans { .. } => return Err(refused("not one packed tensor".into())),
     };
+    let mut bounce = global_pageable_bounce_pool().checkout(len);
     let (mut at, mut left, mut done) = (at, dst, InitProof::empty());
     for (file, offset, length) in spans {
         if at >= *length {
@@ -37,7 +39,8 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
         }
         let n = left.len().min(length - at);
         let (now, rest) = left.split_at(n);
-        let read = now.read_exact_at(file, offset + at as u64).map_err(|e| refused(e.to_string()))?;
+        let read = read_exact_at_uninit_via_pageable_bounce(file, offset + at as u64, now, bounce.as_mut_vec())
+            .map_err(|e| refused(e.to_string()))?;
         (at, left, done) = (0, rest, done.combine(read));
     }
     if left.is_empty() { Ok(done) } else { Err(refused("the file ends early".into())) }
@@ -145,10 +148,17 @@ pub(super) fn begin_run(
 }
 
 /// Ends a run that did all it was to do, unless a step found too few slots: it computed with a wrong expert.
-pub(super) fn finish_run(mark: &mut RunMark, pinned: &PinnedWeightCache<PinnedWeightBuf>) -> Result<(), ExecError> {
+pub(super) fn finish_run(
+    cuda: &CudaEngineInner,
+    mark: &mut RunMark,
+    pinned: &PinnedWeightCache<PinnedWeightBuf>,
+) -> Result<(), ExecError> {
+    let rooms: Vec<_> = pinned.iter().filter_map(|(key, held)| Some((key, held.experts.as_ref()?))).collect();
+    if !rooms.is_empty() {
+        cuda.sync_compute_stream().map_err(|e| map_strassen_err("experts in slots", 0, e))?;
+    }
     let mut short = None;
-    for (key, held) in pinned.iter() {
-        let Some(x) = &held.experts else { continue };
+    for (key, x) in rooms {
         let steps = x.without_slot.get();
         if x.reported.swap(steps, Ordering::Relaxed) != steps {
             short = Some((key, x.slots));
