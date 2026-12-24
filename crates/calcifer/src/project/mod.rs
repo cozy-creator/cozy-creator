@@ -56,6 +56,8 @@ mod migrate_tests;
 #[cfg(test)]
 mod chat_tests;
 #[cfg(test)]
+mod chat_fit_tests;
+#[cfg(test)]
 mod chat_work_tests;
 #[cfg(test)]
 mod copied_tests;
@@ -3713,7 +3715,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             Some(field) => {
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true) })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };
