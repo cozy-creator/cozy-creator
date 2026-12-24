@@ -4057,6 +4057,10 @@ deferred?: Array<string>,
  */
 owed?: string | null,
 /**
+ * Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.
+ */
+unfinished?: string | null,
+/**
  * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
  * write log until that program closes (xs-220).
  */

@@ -383,6 +383,9 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     if let Some(owed) = &changed.owed {
         output::warn(owed);
     }
+    if let Some(unfinished) = &changed.unfinished {
+        output::warn(unfinished);
+    }
     if let Some(index) = &changed.index {
         output::warn(index);
     }
@@ -392,7 +395,7 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
         output::say(ctx, &format!("ended the project's runs {} before locking", runs.join(", ")));
     }
     show(ctx, &changed.vault);
-    if request.action == "encrypt" { output::say(ctx, "The unencrypted project was removed."); }
+    if request.action == "encrypt" && changed.unfinished.is_none() { output::say(ctx, "The unencrypted project was removed."); }
     for line in keys_changed(&request.action, &changed.stale_copies) { output::say(ctx, &line); }
     if let Some(secret) = changed.recovery_secret {
         show_recovery(ctx, &secret);

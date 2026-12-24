@@ -16,20 +16,38 @@ fn retry_binding_excludes_credentials_but_binds_project_and_options() {
 }
 
 #[test]
-fn revoked_result_cannot_reveal_recovery_or_old_view() {
+fn a_locked_project_s_result_says_nothing_of_its_files() {
+    let root = PathBuf::from(format!("/tmp/vault-op-locked-test-{}", std::process::id()));
     let (events, _) = watch::channel(VaultEvent::Accepted { action: "encrypt".into() });
     let token = Arc::new(AtomicBool::new(true));
-    let operation = Operation { named: "/project".into(), action: "encrypt".into(), root: Mutex::new(None), binding: String::new(), events,
-        finished: Mutex::new(None), readable: Mutex::new(Some(token.clone())), available: AtomicBool::new(true), locked: AtomicBool::new(false) };
+    let operation = Arc::new(Operation { named: "/project".into(), action: "encrypt".into(), root: Mutex::new(Some(root.clone())), binding: String::new(), events,
+        finished: Mutex::new(None), readable: Mutex::new(Some(token.clone())), available: AtomicBool::new(true), locked: AtomicBool::new(false) });
     let mut event = VaultEvent::Completed { changed: VaultChanged {
         vault: api::calcifer::project::VaultStatus { encrypted: true, state: "unlocked".into(), path: "/project".into(),
             view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900, next: vec![], holding: String::new(), kept: vec![] },
-        recovery_secret: Some("synthetic recovery".into()), ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![],
+        recovery_secret: Some("synthetic recovery".into()), ended: vec![], skipped_files: vec!["private-file.mp4".into()], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![],
     }};
+    let only_its_secret = |event: &VaultEvent| {
+        let said = serde_json::to_string(event).unwrap();
+        matches!(event, VaultEvent::Completed { changed } if changed.recovery_secret.as_deref() == Some("synthetic recovery") && changed.vault.state == "locked")
+            && !said.contains("/readable") && !said.contains("private-file.mp4")
+    };
     token.store(false, Ordering::Release);
     let mut locked = event.clone();
     sanitize(&mut locked, &operation);
-    assert!(matches!(locked, VaultEvent::Failed { error } if error.code == "project_locked"));
+    assert!(only_its_secret(&locked), "nothing else has the new recovery secret");
+    let mut other = event.clone();
+    if let VaultEvent::Completed { changed } = &mut other { changed.recovery_secret = None; }
+    sanitize(&mut other, &operation);
+    assert!(matches!(other, VaultEvent::Failed { error } if error.code == "project_locked"));
+
+    // Locked before anyone read it, too.
+    let kept = format!("p3_done_encrypt_{}", std::process::id());
+    operation.events.send_replace(event.clone());
+    OPERATIONS.lock().unwrap().insert(kept.clone(), operation.clone());
+    revoke(&root);
+    OPERATIONS.lock().unwrap().remove(&kept);
+    assert!(operation.available.load(Ordering::Acquire) && only_its_secret(&operation.events.borrow()));
 
     // A reader that already cloned a reply must also honor acknowledgment/expiry,
     // even while the project remains unlocked and its mount token stays valid.
@@ -86,7 +104,7 @@ fn revoke_does_not_poison_queued_unlock_error() {
                 next: vec![], holding: String::new(), kept: vec![],
             },
             recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![],
-            deferred: vec![], owed: None, index: None, stale_copies: vec![],
+            deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![],
         },
     });
     let queued_decrypt = make_op("decrypt", VaultEvent::Accepted { action: "decrypt".into() });
@@ -134,4 +152,23 @@ fn revoke_does_not_poison_queued_unlock_error() {
 
     // Queued non-terminal non-unlock operations (e.g. decrypt) still get locked=true for error redaction.
     assert!(queued_decrypt.locked.load(Ordering::Acquire), "queued decrypt must still be marked locked on revoke");
+}
+
+/// A new recovery secret is answered, though what comes after it can't be saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_recovery_secret_is_answered_whatever_fails_after_it() {
+    use crate::project::vault::{locking_tests, operate, view};
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let api = locking_tests::make_api(home.path());
+    let vault = locking_tests::open_test_vault(&api, home.path(), "film", "one");
+    rusqlite::Connection::open(view(&vault.root).unwrap().join(crate::project::db::DB)).unwrap()
+        .execute_batch("CREATE TRIGGER full BEFORE UPDATE ON project_vault_operations BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
+    let (events, _) = watch::channel(VaultEvent::Accepted { action: "recovery".into() });
+    let mut progress = Progress::with_operation(events, "p3_a_new_recovery_secret".into(), "binding".into());
+    let mut ask = VaultAsk { action: "recovery".into(), passphrase: None, ..ask("") };
+    let changed = tokio::task::block_in_place(|| operate(&api, &vault.root, &mut ask, &mut progress)).unwrap();
+    assert!(changed.unfinished.is_some());
+    let keybag = project_vault::Keybag::load(&vault.root.join(project_vault::KEYBAG_FILE)).unwrap();
+    assert!(keybag.unlock(project_vault::Credential::Recovery(changed.recovery_secret.unwrap().into())).is_ok());
 }

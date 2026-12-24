@@ -97,7 +97,7 @@ impl Drop for CleanupRoot {
     }
 }
 
-pub(super) fn make_api(base: &FsPath) -> Arc<Api> {
+pub(in crate::project) fn make_api(base: &FsPath) -> Arc<Api> {
     let home = platform::paths::Home::under(&base.join("cozy-home"));
     home.open().unwrap();
     fs::create_dir_all(home.calcifer()).unwrap();

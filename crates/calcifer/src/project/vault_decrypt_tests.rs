@@ -879,41 +879,46 @@ fn moved(root: &FsPath, above: bool, linked: bool) -> PathBuf {
     if above { to.join(root.file_name().unwrap()) } else { to }
 }
 
-/// The folder moved at any step of a change, and asked for where it is now: the change goes on alone, and the project ends whole.
+/// The folder moved at any step of a change, and asked for where it is now: the change goes on alone, and the project ends whole. The
+/// answer is an error only where the project still has the keys it had.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_whose_folder_moves_at_any_step_ends_whole() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
-    for (above, rekeyed) in [(true, false), (true, true), (false, false), (false, true)] {
+    for (above, linked, rekeyed) in [(true, true, false), (true, true, true), (false, true, false), (false, true, true), (true, false, false), (false, false, true)] {
         for after in 0.. {
             let project = Replacing::at("was/film", rekeyed);
+            project.api.calcifer.store().project_opened(&project.id, "film", &project.root, None, None).unwrap();
             let (tell, told) = std::sync::mpsc::channel();
-            let root = project.root.clone();
+            let (root, api, id) = (project.root.clone(), project.api.clone(), project.id.clone());
             BEFORE.set(Some((after, Box::new(move || {
-                let now = moved(&root, above, true);
+                let now = moved(&root, above, linked);
                 // Another request's thread.
-                let asked = std::thread::spawn({ let now = now.clone(); move || { recover_conversion(&now).unwrap(); operating_now(&now).is_none() && try_read_gate(&now).is_none() } });
+                let asked = std::thread::spawn({ let now = now.clone(); move || {
+                    recover_conversion(&now).unwrap();
+                    api.calcifer.store().known_project(&id).unwrap().unwrap();
+                    operating_now(&now).is_none() && try_read_gate(&now).is_none()
+                } });
                 tell.send((now, asked.join().unwrap())).unwrap();
             }))));
-            let change = || {
-                let _guards = (operating(&project.root), try_transition(&project.root).unwrap());
-                { let _converting = Converting::begin(&project.root).unwrap(); switch_storage(&project.record)?; }
-                project.open();
-                finish_conversion(&project.root)
-            };
-            let outcome = change();
+            let guards = (operating(&project.root), try_transition(&project.root).unwrap());
+            let converting = Converting::begin(&project.root).unwrap();
+            let answer = switched(&project.record, || { project.open(); drop(converting); Ok(()) });
+            let done = matches!(answer, Ok(None));
             BEFORE.set(None);
-            let Ok((now, held)) = told.try_recv() else { outcome.unwrap(); assert!(after >= 6, "{after} steps"); break };
-            let step = format!("above={above} rekeyed={rekeyed} step {after}: {:?}", outcome.as_ref().map_err(|why| &why.message));
+            let Ok((now, held)) = told.try_recv() else { assert!(done && after >= 6, "{after} steps"); break };
+            let step = format!("above={above} linked={linked} rekeyed={rekeyed} step {after}: {:?}", answer.as_ref().map_err(|why| &why.message));
             assert!(held, "{step}");
-            // A link in the project's own place isn't its folder: the change stops there, and is finished or undone where the folder is.
-            assert!(outcome.is_ok() || !above, "{step}");
+            // A link in the project's own place isn't its folder, and with none nothing is there: the change stops, and is finished or
+            // undone where the folder is.
+            assert!(done || !(above && linked), "{step}");
+            drop(guards);
             recovered(&now);
             if Keybag::load(&now.join(KEYBAG_FILE)).is_ok_and(|bag| bag.info().key_id == project.record.key_id) {
                 let saved = now.join(project.record.saved.file_name().unwrap());
-                assert!(now.join(BACKING).is_dir() && if outcome.is_ok() { !saved.exists() } else { project.original_is_whole(&saved) }, "{step}");
+                assert!(answer.is_ok() && now.join(BACKING).is_dir() && (!saved.exists() || (!done && project.original_is_whole(&saved))), "{step}");
             } else {
-                assert!(outcome.is_err() && project.original_is_whole(&now), "{step}");
+                assert!(answer.is_err() && project.original_is_whole(&now), "{step}");
             }
         }
     }
@@ -954,6 +959,29 @@ async fn a_recovery_where_a_folder_moved_leaves_its_open_view() {
     project.close();
     recovered(&now);
     assert!(!left.exists());
+}
+
+/// Its open view, by a path its folder moved to, is no project of its own: it's refused, and the id in it stays.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_view_whose_folder_moved_is_not_taken_for_a_copy() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::at("was/film", false);
+    switch_storage(&project.record).unwrap();
+    project.open();
+    let view = project.root.join(RUNTIME_DIR).join("one/view");
+    fs::create_dir_all(&view).unwrap();
+    native_project(&view, &project.id);
+    ROOTS.lock().unwrap().insert(view.clone(), project.root.clone());
+    for linked in [true, false] {
+        let now = moved(&project.root, true, linked);
+        let seen = now.join(view.strip_prefix(&project.root).unwrap());
+        let refused = super::super::identify(&project.api, &seen).map(|identified| identified.id).unwrap_err();
+        assert_eq!((refused.code.as_str(), plain_project_id(&seen).as_deref()), ("project_gone", Some(project.id.as_str())));
+        let was = project.root.parent().unwrap();
+        if linked { fs::remove_file(was).unwrap(); }
+        fs::rename(now.parent().unwrap(), was).unwrap();
+    }
 }
 
 /// The index names a folder as requests for it do, though a folder above it has moved and left a link: it's one project, not a copy.

@@ -925,7 +925,12 @@ pub(crate) fn is_locked(root: &FsPath) -> bool {
 pub(crate) fn mount_identity(root: &FsPath) -> Option<MountIdentity> { held(root).map(|session| session.lock().expect("vault session").identity.clone()) }
 /// Whether `view` is an unencrypted project's own folder: no keybag behind it and no mounted view's place.
 pub(crate) fn ordinary_storage(view: &FsPath) -> bool {
-    !encrypted(&logical(view)) && !view.components().any(|part| part.as_os_str() == RUNTIME_DIR)
+    !encrypted(&logical(view)) && !in_a_view(view)
+}
+
+/// Whether `path` is in the place of an encrypted project's view. A [`logical`] one is only where its folder moved while it was open.
+pub(super) fn in_a_view(path: &FsPath) -> bool {
+    path.components().any(|part| part.as_os_str() == RUNTIME_DIR)
 }
 
 pub(crate) fn encrypted(root: &FsPath) -> bool { root.join(KEYBAG_FILE).is_file() || SESSIONS.lock().expect("vault sessions").contains_key(root) }
@@ -3197,7 +3202,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
                 say(root, "activity op", || "its idle clock restarts on a page's activity".into());
             }
         }
-        return Ok(VaultChanged { vault: status(root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
+        return Ok(VaultChanged { vault: status(root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![] });
     }
     if ask.action == "lock" && !encrypted(root) {
         return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked"));
@@ -3205,11 +3210,13 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     progress.phase("waiting");
     // What its pages typed goes in first, while edits are still admitted.
     if matches!(ask.action.as_str(), "lock" | "encrypt" | "decrypt" | "rotate") { save_first(root, LOCK_DRAIN); }
-    let _operation = operating(root);
+    let operation = operating(root);
     // Its folder gone (removed from outside, cl-1124): nothing is left to lock or change; its view ends now.
     if end_if_gone(api, root) || (ask.action == "lock" && held(root).is_none() && !root.exists()) {
         return Err(Error::new(Kind::NotFound, "project_gone", "Its folder moved or is gone, so its encrypted view ended: nothing of it stays unlocked."));
     }
+    // Where its folder is now: it may have moved while this waited.
+    let root = &*operation.root;
     let (mut ended, mut cut, mut deferred) = (vec![], vec![], vec![]);
     let mut unanswered = false;
     if ask.action == "lock" {
@@ -3250,7 +3257,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
             if ended.is_empty() { return Err(busy); }
             holds(root, RUNS);
             progress.readable = readable_token(root);
-            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
+            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![] });
         }
     }
     // A lock or a decrypt waits its turn on the project, up to `LOCK_DRAIN`: for the reads held now, for the tools and the walk it
@@ -3273,7 +3280,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         Err(busy) if settling && busy.code == "project_busy" => {
             holds(root, RUNS);
             progress.readable = readable_token(root);
-            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
+            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![] });
         }
         Err(error) => return Err(error),
     };
@@ -3282,7 +3289,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let failed = |error: Error| if decrypting { decrypt_failed(root, error) } else { error };
     let mut changed = match change(api, root, ask, progress, &transition) {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
-        Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] } },
+        Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, unfinished: None, index: None, stale_copies: vec![] } },
         changed => changed.map_err(failed)?,
     };
     changed.ended = ended;
@@ -3467,6 +3474,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         progress.prepared = true;
     }
     let mut recovery_secret = None;
+    let mut unfinished = None;
     let mut stale_copies = vec![];
     match ask.action.as_str() {
         "encrypt" => {
@@ -3479,7 +3487,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let generation = plain_generation_for_encrypt(root, &id)?;
             let created = Keybag::create_generation(&id, generation, new_passphrase(ask)?).map_err(key)?;
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
-            convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
+            unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
             drop(project);
         }
         "unlock" => {
@@ -3575,20 +3583,25 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let session = held(root).ok_or_else(|| locked(root))?;
             let created = session.lock().expect("vault session").keybag.new_generation(new_passphrase(ask)?).map_err(key)?;
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
-            convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
+            unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
             // Best effort: the reply holds the new recovery secret.
             stale_copies = work_view(root).map(|view| super::vault_sync::copies(&view)).unwrap_or_default();
         }
         _ => return Err(Error::new(Kind::Usage, "vault_action", "unknown local vault action")),
     }
     if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate" | "passphrase" | "recovery") {
-        let id = project_id(root).or_else(|| plain_project_id(root)).ok_or_else(|| error("vault_identity", "the changed project has no verified identity"))?;
-        // A conversion replaced the view its runs were owned under: the next open owns them again.
-        if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate") { api.calcifer.retire_project(&id); }
-        let store = api.projects.transition_store(api, &id, transition)?;
-        progress.finish_receipt(&store, "completed")?;
+        let recorded = project_id(root).or_else(|| plain_project_id(root)).ok_or_else(|| error("vault_identity", "the changed project has no verified identity")).and_then(|id| {
+            // A conversion replaced the view its runs were owned under: the next open owns them again.
+            if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate") { api.calcifer.retire_project(&id); }
+            let store = api.projects.transition_store(api, &id, transition)?;
+            progress.finish_receipt(&store, "completed")
+        });
+        match recorded {
+            Err(why) if recovery_secret.is_some() => { unfinished.get_or_insert_with(|| changed_but(&why)); }
+            recorded => recorded?,
+        }
     }
-    Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), index: index_said(root), stale_copies })
+    Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), unfinished, index: index_said(root), stale_copies })
 }
 
 /// What holds an unlocked vault open: why, whether its end stirs the vault clock (one that doesn't is looked at again shortly), and how
@@ -4482,7 +4495,13 @@ fn no_nested(api: &Api, root: &FsPath) -> Result<(), Error> {
     Ok(())
 }
 
-fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk, progress: &mut Progress, transition: &ProjectTransition) -> Result<PathBuf, Error> {
+/// What the answer to a change that is made says of `why` it couldn't be finished.
+fn changed_but(why: &Error) -> String {
+    format!("The change is made, but Cozy couldn't finish what comes after it: {}", why.message)
+}
+
+/// The project's storage replaced by a copy under `keybag`'s keys, answering as [`switched`] does.
+fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk, progress: &mut Progress, transition: &ProjectTransition) -> Result<Option<String>, Error> {
     let source = view(root)?;
     // A child project has its own activity, connections and transition gate. Never move/delete
     // its live storage as an incidental part of converting its parent.
@@ -4569,23 +4588,34 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     receipt.ready = true;
     save_conversion(&receipt)?;
     progress.phase("committing");
-    switch_storage(&receipt)?;
-    // The source is still intact if reopening fails. It is never deleted before the verified switch.
-    progress.phase("opening");
-    mount(api, root, keybag, secret, ask)?;
-    drop(_converting);
-    progress.phase("cleaning_up");
-    finish_conversion(root)?;
-    Ok(saved)
+    switched(&receipt, || {
+        // The source is still intact if reopening fails. It is never deleted before the verified switch.
+        progress.phase("opening");
+        mount(api, root, keybag, secret, ask)?;
+        drop(_converting);
+        progress.phase("cleaning_up");
+        Ok(())
+    })
 }
 
-/// Moves the source aside and the verified replacement into its place. Until the replacement's keybag, last, is in, recovery puts
-/// the source back.
+/// The project given its replacement, `reopen`ed and cleaned up. An error leaves it the keys it had. Once it has its new ones, only the
+/// change's answer has their recovery secret, so what fails from there on is said in that answer.
+fn switched(record: &Conversion, reopen: impl FnOnce() -> Result<(), Error>) -> Result<Option<String>, Error> {
+    switch_storage(record)?;
+    let finished = platform::durable::sync_dir(&record.root).map_err(provider).and_then(|()| reopen()).and_then(|()| finish_conversion(&record.root));
+    Ok(finished.err().map(|why| changed_but(&why)))
+}
+
+/// Moves the source aside and the verified replacement into its place. The replacement's keybag goes in last, as the one rename that
+/// makes the change: an error means it isn't in, and recovery puts the source back.
 fn switch_storage(record: &Conversion) -> Result<(), Error> {
     verify_owned_directories(record)?;
     move_children(&record.root, &record.saved, &root_control_paths(record))?;
-    move_children(&record.staged, &record.root, &[record.staged.join(RUNTIME_DIR)])?;
-    platform::durable::sync_dir(&record.root).map_err(provider)
+    let (keybag, placed) = (record.staged.join(KEYBAG_FILE), record.root.join(KEYBAG_FILE));
+    move_children(&record.staged, &record.root, &[record.staged.join(RUNTIME_DIR), keybag.clone()])?;
+    if exists(&placed)? { return Err(error("vault_recovery", "a storage destination already exists; both copies were preserved")); }
+    step()?;
+    fs::rename(keybag, placed).map_err(io)
 }
 
 fn plain_generation_for_encrypt(root: &FsPath, id: &str) -> Result<u64, Error> {

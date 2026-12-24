@@ -843,8 +843,11 @@ or expired-result error, so the client does not repeat a possibly committed
 storage change. The user can inspect vault status and start a new operation.
 
 Completed private replies are held in memory for at most 15 minutes and can be
-discarded sooner with `DELETE` on the operation URL. Locking revokes their
-recovery secrets and old view paths. These events never go through global SSE,
+discarded sooner with `DELETE` on the operation URL. Locking takes the view path
+and file names out of them. A new recovery secret is in no other reply, so it
+stays until then; a reply without one goes. An encryption or key change that has
+replaced the keys answers `completed`: `unfinished` says what couldn't be done
+after it, such as reopening the project. These events never go through global SSE,
 history, outboxes or the ordinary response cache. The original JSON
 `POST /v1/projects/{id}/vault` remains supported for older clients.
 

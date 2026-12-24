@@ -15,7 +15,7 @@ use crate::api::{Api, Refusal, parse};
 mod tests;
 
 // A client acknowledges its terminal reply. A lost client cannot retain a recovery
-// secret indefinitely; normal vault locking also removes it immediately.
+// secret indefinitely.
 const RESULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
 static OPERATIONS: LazyLock<Mutex<HashMap<String, Arc<Operation>>>> = LazyLock::new(Mutex::default);
 
@@ -52,7 +52,7 @@ fn binding(named: &str, ask: &VaultAsk) -> String {
     hex::encode(Sha256::digest(input))
 }
 
-/// Drop completed replies after acknowledgment, expiry or lock; durable admission
+/// Drop completed replies after acknowledgment or expiry, or a lock ([`revoke`]); durable admission
 /// tombstones remain so a delayed retry can never perform the mutation twice.
 pub(super) fn expire() {
     OPERATIONS.lock().expect("vault operations").retain(|_, operation| {
@@ -75,12 +75,30 @@ fn retire(operation: &Operation) {
     operation.events.send_replace(expired_result());
 }
 
+/// What a reply says once its project locks: nothing of its files. A new recovery secret stays, as no other reply has it.
+fn redact(changed: &mut VaultChanged) {
+    changed.skipped_files.clear();
+    changed.vault.view = None;
+    if changed.vault.state == "unlocked" {
+        changed.vault.state = "locked".into();
+        changed.vault.expires_at_ms = None;
+        changed.vault.next = vec!["cozy vault unlock".into()];
+    }
+}
+
 pub(super) fn revoke(root: &std::path::Path) {
     for operation in OPERATIONS.lock().expect("vault operations").values().filter(|operation| operation.root.lock().expect("vault operation root").as_deref() == Some(root)) {
-        let completed = terminal(&operation.events.borrow());
+        let (completed, secret) = match &*operation.events.borrow() {
+            VaultEvent::Completed { changed } => (true, changed.recovery_secret.is_some()),
+            event => (terminal(event), false),
+        };
         if completed {
             operation.locked.store(true, Ordering::Release);
-            retire(operation);
+            if secret {
+                operation.events.send_modify(|event| if let VaultEvent::Completed { changed } = event { redact(changed); });
+            } else {
+                retire(operation);
+            }
         } else if operation.action != "unlock" {
             operation.locked.store(true, Ordering::Release);
         }
@@ -198,10 +216,8 @@ fn sanitize(event: &mut VaultEvent, operation: &Operation) {
         && changed.vault.encrypted
         && !operation.readable.lock().expect("vault result authority").as_ref().is_some_and(|token| token.load(Ordering::Acquire))
     {
-        if operation.action == "lock" {
-            changed.recovery_secret = None;
-            changed.vault.view = None;
-            changed.skipped_files.clear();
+        if operation.action == "lock" || changed.recovery_secret.is_some() {
+            redact(changed);
         } else {
             *event = VaultEvent::Failed { error: Error::new(Kind::Conflict, "project_locked", "The project was locked before its private result could be read. Unlock it to see the result.").next("cozy vault unlock") };
         }
