@@ -56,7 +56,7 @@ use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::tokenizer::Tokenizer;
 use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
-/// Mixed host/device/direct-VA graph input passed to `RequestHost::run_graph_fast_host_outputs`.
+/// Mixed host/device/direct-VA graph input passed to `RequestHost::run_lm_graph`.
 #[allow(dead_code)]
 pub(crate) enum FastGraphInput<'a> {
     Host(&'a [u8]),
@@ -972,6 +972,23 @@ impl<'g> Kv<'g> {
         Ok(last)
     }
 
+    /// Declares a value under a name of the author's, which can't be one that `attend` looks up.
+    fn declare_own(
+        &mut self,
+        layer: usize,
+        name: &'static str,
+        keep: Keep,
+        desc: TensorDesc,
+    ) -> AuthorResult<Value<'g>> {
+        if [KEYS, VALUES].contains(&name) {
+            return Err(AuthorError::InvalidOp {
+                op: "Kv".into(),
+                detail: format!("layer {layer}: {name:?} is the name of `attend`'s own rows"),
+            });
+        }
+        self.declare(layer, name, keep, desc)
+    }
+
     /// What the step returns for a value its kernel doesn't write in place.
     fn leave(&mut self, layer: usize, name: &'static str, left: Left, next: Value<'g>) {
         if let Some(d) = self.declared.get_mut(&(layer, name)) {
@@ -1258,7 +1275,7 @@ impl<'g> Kv<'g> {
             prev_shape[seq_axis] = keep;
             let row_bytes = prev_shape[seq_axis + 1..].iter().product::<usize>() * x_desc.dtype.byte_size();
             let prev_desc = TensorDesc::new(prev_shape.clone(), x_desc.dtype, x_desc.layout);
-            let prev_val = self.declare(layer, name, Keep::Latest, prev_desc)?;
+            let prev_val = self.declare_own(layer, name, Keep::Latest, prev_desc)?;
             let total = keep + x_desc.shape[seq_axis];
             if self.scatter_into_prefix {
                 prev_shape[seq_axis] = total;
@@ -1453,7 +1470,7 @@ impl<'g> Kv<'g> {
             });
         };
         *room = self.kv_cap;
-        let last = self.declare(layer, name, Keep::Rows, desc)?;
+        let last = self.declare_own(layer, name, Keep::Rows, desc)?;
         let start = Index::Bound(self.earlier_tokens("Kv::rows")?);
         let all = ops.write_slice(last, &[(0, start)], x)?;
         self.leave(layer, name, Left::Rows(0), x);
@@ -1481,7 +1498,7 @@ impl<'g> Kv<'g> {
         desc: TensorDesc,
         step: impl FnOnce(Value<'g>) -> AuthorResult<(Value<'g>, T)>,
     ) -> AuthorResult<T> {
-        let last = self.declare(layer, name, Keep::Latest, desc.clone())?;
+        let last = self.declare_own(layer, name, Keep::Latest, desc.clone())?;
         let (next, out) = step(last)?;
         let left = ops.desc(next)?;
         if (&left.shape, left.dtype) != (&desc.shape, desc.dtype) {
@@ -7184,7 +7201,7 @@ const DRAFT_PREFIX_MAX_REREAD_TOKENS: usize = 1024;
 /// of answer, and pay from about 0.35 kept. Three gain 2% in sampled code and lose elsewhere, and
 /// changing over costs about 0.4 s, so there is no other step.
 /// `qwen4-35b-a3b` on an RTX 5090 (cr-503) agrees: two beat one everywhere and pay from about 0.35,
-/// three gain 8% in code and lose 2% in prose.
+/// three gain about 10% in code, and nothing in prose or chats.
 #[derive(Debug, Clone)]
 struct AutoDraftController {
     current_k: usize,

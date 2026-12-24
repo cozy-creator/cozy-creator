@@ -1,6 +1,8 @@
-//! A model and a draft head that keep K/V, sparse-attention keys and pools, and two kinds of state
-//! only this file knows of. Whatever an answer goes through, what it keeps must be what reading the
-//! same tokens once would leave.
+//! Two models and their draft heads. Both keep K/V, sparse-attention keys and pools, and rows only
+//! this file knows of. Of what the last token left, one keeps an average of its own, put back and read
+//! again when tokens are taken back; the other a `history` and a `delta_net`, whose kernels leave a
+//! copy after each token on a GPU. Whatever an answer goes through, what a model keeps must be what
+//! reading the same tokens once would leave.
 
 use super::*;
 use crate::author::facade::{SessionRequestHost, with_request};
@@ -16,28 +18,61 @@ const VOCAB: usize = 32;
 const D: usize = 64;
 const POOL: usize = 4;
 
-fn block<'g>(o: &Ops<'g>, x: Value<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> AuthorResult<Value<'g>> {
+type Last = for<'g> fn(&Ops<'g>, Value<'g>, &mut Kv<'g>) -> AuthorResult<Value<'g>>;
+
+/// Half the average so far, and this token's `x`.
+fn average<'g>(o: &Ops<'g>, x: Value<'g>, kv: &mut Kv<'g>) -> AuthorResult<Value<'g>> {
+    let desc = TensorDesc::contiguous([1, D], DType::F32);
+    kv.recurrent(o, 0, "average", desc, |mut last| {
+        let mut each = Vec::new();
+        for i in 0..o.shape(x)?[0] {
+            last = o.add(o.scale(last, 0.5)?, o.slice(x, 0, i, 1)?)?;
+            each.push(last);
+        }
+        Ok((last, o.concat(&each, 0)?))
+    })
+}
+
+/// The token two before, and what `delta_net` recalls for this one.
+fn copied<'g>(o: &Ops<'g>, x: Value<'g>, kv: &mut Kv<'g>) -> AuthorResult<Value<'g>> {
+    let n = o.shape(x)?[0];
+    let before = kv.history(o, 0, "before", o.reshape(x, [1, n, D])?, 2)?;
+    let before = o.reshape(o.slice(before, 1, 0, n)?, [n, D])?;
+    let heads = |x| o.reshape(x, [1, n, 1, D]);
+    let unit = o.scale(
+        o.rms_norm("unit", heads(x)?, 1e-6)?,
+        1.0 / (D as f32).sqrt(),
+    )?;
+    let share = o.reshape(o.sigmoid(o.slice(x, 1, 0, 1)?)?, [1, n, 1])?;
+    let recalled = kv.delta_net(
+        o,
+        0,
+        &DeltaNet {
+            q: unit,
+            k: unit,
+            v: heads(before)?,
+            gate: o.scale(share, -1.0)?,
+            beta: share,
+        },
+    )?;
+    o.add(before, o.reshape(recalled, [n, D])?)
+}
+
+fn block<'g>(
+    o: &Ops<'g>,
+    x: Value<'g>,
+    p: &Pos<'g>,
+    kv: &mut Kv<'g>,
+    last: Last,
+) -> AuthorResult<Value<'g>> {
     let x = o.cast(x, DType::F32)?;
     let n = o.shape(x)?.iter().product::<usize>() / D;
     let x = o.reshape(x, [n, D])?;
 
     let seen = kv.rows(o, 0, "seen", x)?;
     let lagged = o.slice_at(o.pad(seen.all, &[(3, 0), (0, 0)])?, 0, seen.start, n)?;
-    let average = kv.recurrent(
-        o,
-        0,
-        "average",
-        TensorDesc::contiguous([1, D], DType::F32),
-        |mut last| {
-            let mut each = Vec::new();
-            for i in 0..n {
-                last = o.add(o.scale(last, 0.5)?, o.slice(x, 0, i, 1)?)?;
-                each.push(last);
-            }
-            Ok((last, o.concat(&each, 0)?))
-        },
-    )?;
-    let x = o.add(x, o.add(o.scale(lagged, 0.4)?, o.scale(average, 0.3)?)?)?;
+    let last = last(o, x, kv)?;
+    let x = o.add(x, o.add(o.scale(lagged, 0.4)?, o.scale(last, 0.3)?)?)?;
 
     let mask = kv.qsa_mask(
         o,
@@ -84,26 +119,32 @@ fn out<'g>(o: &Ops<'g>, h: Value<'g>, p: &Pos<'g>, head: &str) -> AuthorResult<L
     })
 }
 
-fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
-    out(
-        o,
-        block(o, t.embed(o, "token_embd", 1.0)?, p, kv)?,
-        p,
-        "lm_head",
-    )
+/// A model whose last tokens leave what `$last` keeps.
+macro_rules! model {
+    ($last:expr) => {
+        Lm {
+            forward: |o, t, p, kv| {
+                let x = t.embed(o, "token_embd", 1.0)?;
+                out(o, block(o, x, p, kv, $last)?, p, "lm_head")
+            },
+            media: Some(MediaModel {
+                layout: picture_layout,
+                encode: picture_rows,
+            }),
+            draft: Some(Draft {
+                run: |o, t, target, p, kv| {
+                    let e = t.embed(o, "token_embd", 1.0)?;
+                    let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
+                    out(o, block(o, x, p, kv, $last)?, p, "draft_head")
+                },
+                mode: DraftMode::ShiftedOwnKv,
+            }),
+        }
+    };
 }
 
-fn draft<'g>(
-    o: &Ops<'g>,
-    t: &Toks<'g>,
-    target: Value<'g>,
-    p: &Pos<'g>,
-    kv: &mut Kv<'g>,
-) -> AuthorResult<LmOut<'g>> {
-    let e = t.embed(o, "token_embd", 1.0)?;
-    let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
-    out(o, block(o, x, p, kv)?, p, "draft_head")
-}
+static AVERAGE: Lm = model!(average);
+static COPIED: Lm = model!(copied);
 
 /// One token for a picture of 16 by 16: its first pixels.
 fn picture_layout(_: &SlotFacts, _: &MediaInfo) -> AuthorResult<MediaLayout> {
@@ -148,20 +189,8 @@ fn picture_rows<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>>
     })
 }
 
-static MIXED: Lm = Lm {
-    forward,
-    media: Some(MediaModel {
-        layout: picture_layout,
-        encode: picture_rows,
-    }),
-    draft: Some(Draft {
-        run: draft,
-        mode: DraftMode::ShiftedOwnKv,
-    }),
-};
-
-/// Runs `check` on the CPU, and on the GPU if this build and machine have one.
-fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>)) {
+/// Runs `check` with both models on the CPU, and on the GPU too in a build for one.
+fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>, &'static Lm)) {
     let store = Arc::new(CheckpointWeightStore::new());
     let table = |seed: usize| -> Vec<f32> {
         (0..VOCAB * D)
@@ -204,8 +233,8 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>)) {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut engines = vec![Engine::cpu(SmArch::Sm120)];
     #[cfg(feature = "cuda")]
-    engines.extend(Engine::cuda(crate::EngineConfig::default()));
-    for engine in engines {
+    engines.push(Engine::cuda(crate::EngineConfig::default()).expect("a GPU to test on"));
+    let each = |engine: Arc<Engine>, model| {
         let budget = HardwareBudget {
             usable_vram_bytes: 4 << 30,
             vram_cap_bytes: None,
@@ -224,7 +253,11 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>)) {
             .with_tokenizer("m", Tokenizer::from_whitespace_vocab(&names))
             .with_artifact_store(Arc::default())
             .with_speculative_vram_headroom_bytes(Some(4 << 30));
-        check(&mut host);
+        check(&mut host, model);
+    };
+    for engine in engines {
+        each(Arc::clone(&engine), &AVERAGE);
+        each(engine, &COPIED);
     }
 }
 
@@ -237,6 +270,7 @@ impl<T: AsRef<[u32]>> From<T> for Prompt {
 }
 
 fn say<'r>(
+    model: &'static Lm,
     req: &mut Request<'r>,
     s: &mut Session<'r>,
     prompt: impl Into<Prompt>,
@@ -248,7 +282,7 @@ fn say<'r>(
         draft,
         ..GenerateOptions::default()
     };
-    block_on(req.generate(s, &prompt.into().0, &MIXED, &opts))
+    block_on(req.generate(s, &prompt.into().0, model, &opts))
 }
 
 /// Every value kept for the tokens read so far, the draft head's too.
@@ -281,7 +315,12 @@ fn kept<'r>(req: &mut Request<'r>, s: &Session<'r>) -> Vec<(StateKey, Vec<f32>)>
 }
 
 /// `s` keeps what a session that read its tokens at once does.
-fn assert_as_if_read_once<'r>(req: &mut Request<'r>, s: &Session<'r>, what: &str) {
+fn assert_as_if_read_once<'r>(
+    model: &'static Lm,
+    req: &mut Request<'r>,
+    s: &Session<'r>,
+    what: &str,
+) {
     let mut read = s.history.clone();
     read.truncate_preserving_media(s.consumed).unwrap();
     let mut fresh = req.session("m");
@@ -290,7 +329,7 @@ fn assert_as_if_read_once<'r>(req: &mut Request<'r>, s: &Session<'r>, what: &str
     } else {
         DraftPolicy::Off
     };
-    say(req, &mut fresh, Prompt(read), 0, head).unwrap();
+    say(model, req, &mut fresh, Prompt(read), 0, head).unwrap();
     let (got, want) = (kept(req, s), kept(req, &fresh));
     assert!(
         !want.is_empty() && got.len() == want.len(),
@@ -315,17 +354,17 @@ fn assert_as_if_read_once<'r>(req: &mut Request<'r>, s: &Session<'r>, what: &str
 
 #[test]
 fn a_rejected_draft_leaves_nothing_behind() {
-    everywhere(|host| {
+    everywhere(|host, model| {
         with_request(host, |req| {
             let (mut drafted, mut kept_drafts) = (0, 0);
             // Prompts that end at every place of a pool's group.
             for len in 5..5 + POOL as u32 {
                 let prompt: Vec<u32> = (0..len).map(|i| 2 + (i * 5) % 29).collect();
                 let mut plain = req.session("m");
-                let want = say(req, &mut plain, &prompt, 13, DraftPolicy::Off)
+                let want = say(model, req, &mut plain, &prompt, 13, DraftPolicy::Off)
                     .unwrap()
                     .tokens;
-                assert_as_if_read_once(req, &plain, "undrafted");
+                assert_as_if_read_once(model, req, &plain, "undrafted");
 
                 for policy in [
                     DraftPolicy::Force(1),
@@ -333,11 +372,11 @@ fn a_rejected_draft_leaves_nothing_behind() {
                     DraftPolicy::Auto,
                 ] {
                     let mut s = req.session("m");
-                    let got = say(req, &mut s, &prompt, 13, policy).unwrap();
+                    let got = say(model, req, &mut s, &prompt, 13, policy).unwrap();
                     assert_eq!(got.tokens, want, "{policy:?} after {len}");
                     drafted += got.usage.drafted;
                     kept_drafts += got.usage.accepted;
-                    assert_as_if_read_once(req, &s, "drafted");
+                    assert_as_if_read_once(model, req, &s, "drafted");
                 }
                 // One right and two wrong in each round, with the head reading along.
                 let wrong = |i: usize| (want.get(i).unwrap_or(&2) + 1) % 29 + 2;
@@ -346,10 +385,10 @@ fn a_rejected_draft_leaves_nothing_behind() {
                     .map(|i| vec![want[i], wrong(i + 1), wrong(i + 2)])
                     .collect();
                 let mut s = req.session("m").with_diagnostic_draft_rounds(rounds);
-                let got = say(req, &mut s, &prompt, 13, DraftPolicy::Force(3)).unwrap();
+                let got = say(model, req, &mut s, &prompt, 13, DraftPolicy::Force(3)).unwrap();
                 assert_eq!(got.tokens, want);
                 assert!(0 < got.usage.accepted && got.usage.accepted < got.usage.drafted);
-                assert_as_if_read_once(req, &s, "partly right drafts");
+                assert_as_if_read_once(model, req, &s, "partly right drafts");
             }
             assert!(0 < kept_drafts && kept_drafts < drafted);
         });
@@ -358,11 +397,11 @@ fn a_rejected_draft_leaves_nothing_behind() {
 
 #[test]
 fn forks_of_one_prefix_go_their_own_ways() {
-    everywhere(|host| {
+    everywhere(|host, model| {
         with_request(host, |req| {
             let start = [2, 9, 4, 11, 6, 13, 8];
             let mut trunk = req.session("m");
-            say(req, &mut trunk, &start, 0, DraftPolicy::Force(2)).unwrap();
+            say(model, req, &mut trunk, &start, 0, DraftPolicy::Force(2)).unwrap();
             let before = kept(req, &trunk);
             let mut forks = [trunk.fork().unwrap(), trunk.fork().unwrap()];
             // Turn about, so each writes past the same end while the other holds it.
@@ -372,16 +411,16 @@ fn forks_of_one_prefix_go_their_own_ways() {
             ];
             for turn in 0..3 {
                 for (s, ids) in forks.iter_mut().zip(&mut texts) {
-                    let got = say(req, s, &*ids, 5, DraftPolicy::Force(2)).unwrap();
+                    let got = say(model, req, s, &*ids, 5, DraftPolicy::Force(2)).unwrap();
                     let mut fresh = req.session("m");
-                    let want = say(req, &mut fresh, &*ids, 5, DraftPolicy::Off).unwrap();
+                    let want = say(model, req, &mut fresh, &*ids, 5, DraftPolicy::Off).unwrap();
                     assert_eq!(got.tokens, want.tokens);
                     ids.extend(got.tokens);
                     ids.push(24 + turn);
                 }
                 forks
                     .iter()
-                    .for_each(|s| assert_as_if_read_once(req, s, "a fork"));
+                    .for_each(|s| assert_as_if_read_once(model, req, s, "a fork"));
             }
             assert!(
                 kept(req, &trunk) == before,
@@ -394,7 +433,7 @@ fn forks_of_one_prefix_go_their_own_ways() {
 #[test]
 fn a_saved_prompt_goes_on_drafted_or_not() {
     use DraftPolicy::{Auto, Off};
-    everywhere(|host| {
+    everywhere(|host, model| {
         for (n, (first, second)) in [(Off, Auto), (Auto, Off), (Auto, Auto)]
             .into_iter()
             .enumerate()
@@ -404,17 +443,17 @@ fn a_saved_prompt_goes_on_drafted_or_not() {
                 let policies = [first, second, second, Auto];
                 for (turn, policy) in policies.into_iter().enumerate() {
                     let mut plain = req.session("m");
-                    let want = say(req, &mut plain, &ids, 6, Off).unwrap();
+                    let want = say(model, req, &mut plain, &ids, 6, Off).unwrap();
                     // Two answers to the same saved prompt.
                     for _ in 0..2 {
                         let mut s = req.session("m").reusable();
-                        let got = say(req, &mut s, &ids, 6, policy).unwrap();
+                        let got = say(model, req, &mut s, &ids, 6, policy).unwrap();
                         assert_eq!(got.tokens, want.tokens, "{policy:?} at turn {turn}");
                         assert_eq!(got.usage.drafted > 0, policy == Auto, "at turn {turn}");
                         // A short prompt is read again for the head's sake, if that didn't read it.
                         let known = turn > 0 && (policy == Off || policies[turn - 1] == Auto);
                         assert_eq!(got.usage.cached > 0, known, "{policies:?} at turn {turn}");
-                        assert_as_if_read_once(req, &s, "after a saved prompt");
+                        assert_as_if_read_once(model, req, &s, "after a saved prompt");
                     }
                     ids.extend(want.tokens);
                     ids.push(20 + turn as u32);
@@ -426,7 +465,7 @@ fn a_saved_prompt_goes_on_drafted_or_not() {
 
 #[test]
 fn a_step_that_fails_halfway_leaves_no_half() {
-    everywhere(|host| {
+    everywhere(|host, model| {
         let fault = host.speculative_repair_fault_injector();
         for stage in [
             "step_halfway",
@@ -445,7 +484,7 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                             ..GenerateOptions::default()
                         };
                         let mut plain = req.session("m");
-                        let want = say(req, &mut plain, &prompt, 12, DraftPolicy::Off)
+                        let want = say(model, req, &mut plain, &prompt, 12, DraftPolicy::Off)
                             .unwrap()
                             .tokens;
                         let mut s = req.session("m");
@@ -453,7 +492,7 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                             let mut answer = req.generate(
                                 &mut s,
                                 &Tokens::from_ids(&prompt),
-                                &MIXED,
+                                model,
                                 &opts(12, policy),
                             );
                             for _ in 0..=rounds {
@@ -471,14 +510,14 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                             }
                         }
                         if s.consumed > 0 {
-                            assert_as_if_read_once(req, &s, &format!("{stage} {policy:?}"));
+                            assert_as_if_read_once(model, req, &s, &format!("{stage} {policy:?}"));
                         }
                         // What was said so far still stands, and the rest follows from it.
                         let said = s.tokens().to_vec();
                         let left = (prompt.len() + want.len() - said.len()) as u32;
                         if left > 0 {
-                            let rest =
-                                say(req, &mut s, &said, left, DraftPolicy::Force(2)).unwrap();
+                            let rest = say(model, req, &mut s, &said, left, DraftPolicy::Force(2))
+                                .unwrap();
                             assert_eq!(
                                 [&said[prompt.len()..], &rest.tokens].concat(),
                                 want,
@@ -494,7 +533,7 @@ fn a_step_that_fails_halfway_leaves_no_half() {
 
 #[test]
 fn an_answer_about_a_picture_is_drafted() {
-    everywhere(|host| {
+    everywhere(|host, model| {
         let store = Arc::clone(host.artifact_store());
         let about = [3u8, 5].map(|shade| {
             let rgb = (0..16 * 16 * 3)
@@ -536,6 +575,7 @@ fn an_answer_about_a_picture_is_drafted() {
             about.map(|prompt| {
                 let mut plain = req.session("m");
                 let want = say(
+                    model,
                     req,
                     &mut plain,
                     Prompt(prompt.clone()),
@@ -543,10 +583,10 @@ fn an_answer_about_a_picture_is_drafted() {
                     DraftPolicy::Off,
                 );
                 let mut s = req.session("m");
-                let got = say(req, &mut s, Prompt(prompt), 13, DraftPolicy::Auto).unwrap();
+                let got = say(model, req, &mut s, Prompt(prompt), 13, DraftPolicy::Auto).unwrap();
                 assert_eq!(got.tokens, want.unwrap().tokens);
                 assert!(got.usage.drafted > 0);
-                assert_as_if_read_once(req, &s, "about a picture");
+                assert_as_if_read_once(model, req, &s, "about a picture");
                 let head = &s.state.head.as_ref().unwrap().state.kept;
                 let rows = block_on(req.readback(&head[&(0, "seen")].1)).unwrap();
                 rows.to_f32().unwrap()
@@ -558,5 +598,24 @@ fn an_answer_about_a_picture_is_drafted() {
             other[3 * D..4 * D],
             "the head sees the picture too"
         );
+    });
+}
+
+#[test]
+fn state_of_ones_own_cannot_take_the_names_of_attends_rows() {
+    static TAKEN: Lm = Lm {
+        forward: |o, t, p, kv| {
+            let x = t.embed(o, "token_embd", 1.0)?;
+            out(o, kv.rows(o, 0, "k", x)?.all, p, "lm_head")
+        },
+        media: None,
+        draft: None,
+    };
+    everywhere(|host, _| {
+        with_request(host, |req| {
+            let mut s = req.session("m");
+            let refused = say(&TAKEN, req, &mut s, [2, 9], 1, DraftPolicy::Off).unwrap_err();
+            assert!(refused.to_string().contains("`attend`"), "{refused}");
+        });
     });
 }
