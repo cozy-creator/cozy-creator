@@ -631,8 +631,7 @@ hand), and one a Calcifer stopped under fails `calcifer_stopped`: asking again i
 
 **Packages.**
 - `GET /v1/packages?q=&limit=&offset=` (limit 1–200, 20; offset 0): `PackageSearch {packages, total, older}`. Rows retain `created_at`; optional `updated_at` is the Hub's update timestamp, never inferred from creation.
-- `GET /v1/packages/{org}/{name}?release=`: `PackageDetail`, releases newest first; one named comes
-  with what its publish warned of, to its owner.
+- `GET /v1/packages/{org}/{name}?release=`: `PackageDetail`, releases newest first, or the one named.
 - `POST /v1/packages/{org}/{name}/releases/{release}/yank` `{hub}`: `PackageYanked`; machines keep it,
   only an exact pin installs it. `DELETE` on the same path un-yanks it: `PackageUnyanked`.
 - `DELETE /v1/packages/{org}/{name}?hub=`: `PackageDeleted`, every release, its name free again.

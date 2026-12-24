@@ -811,13 +811,14 @@ impl Client {
         self.json(request.json(&body)).await
     }
 
+    /// Verifies and commits a declared release, and answers its card; one already committed answers the same.
     pub async fn finalize_package_release(
         &self,
         org: &str,
         name: &str,
         release: &str,
         publication_id: &str,
-    ) -> Result<PackageFinalization, Error> {
+    ) -> Result<PackageRelease, Error> {
         let body = json!({"publication_id": publication_id});
         let request = self.at(
             Method::POST,
@@ -825,20 +826,6 @@ impl Client {
             &[org, name, release],
         );
         self.json(request.json(&body)).await
-    }
-
-    pub async fn get_package_finalization(
-        &self,
-        org: &str,
-        name: &str,
-        release: &str,
-    ) -> Result<PackageFinalization, Error> {
-        let request = self.at(
-            Method::GET,
-            "/v1/packages/{org}/{name}/publish/{release}/status",
-            &[org, name, release],
-        );
-        self.json(request).await
     }
 
     pub async fn get_package_release(
