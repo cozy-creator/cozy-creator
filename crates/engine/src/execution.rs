@@ -878,7 +878,7 @@ impl Engine {
         self.read_journal(|j| j.bound_generations())
     }
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
-        self.read_journal(|j| j.installations(actor))
+        Ok(self.read_journal(|j| j.installations(actor))?.decoded())
     }
     /// Durable journal mutation, on disk when it returns, the wait for the disk made with the journal free: `journal.czvb1` of the
     /// active encrypted scope when sealed vaults are active, else the machine's own journal.
