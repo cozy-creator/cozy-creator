@@ -83,7 +83,7 @@ pub(crate) struct Job {
     unmet: usize,
     readers: Vec<usize>,
     /// Canceled as it went: it never waits for another turn.
-    canceled: bool,
+    pub canceled: bool,
 }
 
 /// One new version a render asked by name.

@@ -211,6 +211,8 @@ pub(crate) struct Project {
     measuring: Mutex<Option<bool>>,
     /// Tells the walker something was asked.
     asked: Notify,
+    /// Tells what's being sent that some of it was canceled.
+    canceled: Notify,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -560,6 +562,7 @@ impl Projects {
                     working: Mutex::default(),
                     measuring: Mutex::new(None),
                     asked: Notify::new(),
+                    canceled: Notify::new(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -3871,9 +3874,9 @@ fn deleted_why(name: &str) -> String {
     format!("{name} was deleted, so Cozy won't render it")
 }
 
-/// Stops what `wanted` names of a project's jobs: what waits leaves, with a row saying `why`; what is being sent isn't sent, and a run
-/// it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None of it is asked again, a restart too. Answers
-/// what left and the runs canceled.
+/// Stops what `wanted` names of a project's jobs: what waits leaves, with a row saying `why`; what is being sent isn't sent, whatever
+/// it still waits for (`Walk::send`), and a run it is making the sender cancels as it has it (`Walk::submit`); a run is canceled. None
+/// of it is asked again, a restart too. Answers what left and the runs canceled.
 fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, why: &dyn Fn(&str) -> String) -> Result<(Vec<String>, Vec<u64>), Error> {
     let (waiting, going) = {
         let mut walker = project.walker.lock().expect("walker lock");
@@ -3921,6 +3924,7 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
             }),
         );
     }
+    project.canceled.notify_waiters();
     let store = api.calcifer.project_store(&project.id).map_err(|error|Error::new(Kind::Conflict,"project_journal",error.to_string()))?;
     let mut canceled = vec![];
     for run in running {
@@ -6269,12 +6273,14 @@ impl Walk {
                             walker.graph.put_back(id);
                             return Ok(());
                         }
+                        let canceled = walker.graph.jobs[id].canceled;
                         drop(walker);
-                        // No run came of it: it stands, it had no adapter, or it was canceled while being sent.
+                        // No run came of it: it stands, it had no adapter, or it was canceled while being sent, as `stop_jobs` said.
                         if !self.folder().walk_now()?.pending.iter().any(|(sent, pending)| pending.job_of(sent) == key) {
                             ended(id, End::Done, &name);
                             match self.gone(&name) {
                                 true => self.deleted(&key, &name),
+                                false if canceled => {}
                                 false => keep_job(self.folder(), self.project.jobs.ended_if_open(&key, &name)),
                             }
                         }
@@ -7026,14 +7032,27 @@ impl Walk {
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
             self.submit(&key, input, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused).await
         };
-        let sent = sent.await;
-        match &sent {
-            // Canceled while it waited for its install, which ended with it if nothing else waited on it: nothing sent, nothing failed.
-            Err(e) if e.code == host::CANCELED => return Ok(()),
-            Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
-            Ok(()) => {}
+        let sent = tokio::select! {
+            sent = sent => sent,
+            // What it waited for ends with it, as its prompt's rewrite does: nothing sent, nothing failed.
+            () = self.canceled(&key) => return Ok(()),
+        };
+        if sent.is_err() {
+            self.folder().update_walk(|walk| settle(&mut walk.walk))?;
         }
         sent
+    }
+
+    /// Job `key` is canceled, and no run of it is on its way: one that is ends as `submit` has it.
+    async fn canceled(&self, key: &str) {
+        loop {
+            let told = self.project.canceled.notified();
+            let canceled = self.project.walker.lock().expect("walker lock").graph.job(key).is_some_and(|job| job.canceled);
+            if canceled && !self.on_the_way.lock().expect("on the way lock").contains(key) {
+                return;
+            }
+            told.await;
+        }
     }
 
     /// Whether this walk sends anywhere but this computer's own machine, which needs no network.

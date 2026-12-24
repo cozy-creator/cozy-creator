@@ -532,9 +532,6 @@ fn refused(error: crate::Error) -> Error {
     Refusal::from(error).0
 }
 
-/// What a job waiting on its install answers once it was canceled (`Installs`): it sends nothing, and fails nothing.
-pub(crate) const CANCELED: &str = "render_canceled";
-
 /// The runs one turn of a walk sends to one machine, which go there in one admission (cl-816): it packs them together, as it
 /// quoted them. Each member submits its run or leaves, as it drops; once each has, they go. No clock: every member's send ends.
 pub(crate) struct Together {
