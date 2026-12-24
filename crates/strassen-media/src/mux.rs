@@ -1322,7 +1322,8 @@ impl Mp4StreamWriter {
         .arg(format!("{}x{}", config.width, config.height))
         .args(["-r", &fps_arg, "-i", "pipe:0", "-an"]);
 
-        // Exact BT.709 color conversion + explicit container/VUI color signaling.
+        // Exact BT.709 color conversion + explicit container/VUI color signaling. From FFmpeg 7.1
+        // the frames' tags override the encoder options, so the frames carry them too.
         let (vf_range, range_flag) = match config.color_range {
             VideoColorRange::Full => ("full", "pc"),
             VideoColorRange::Limited => ("limited", "tv"),
@@ -1330,7 +1331,7 @@ impl Mp4StreamWriter {
         cmd.args([
             "-vf",
             &format!(
-                "scale=in_range=full:out_range={vf_range}:in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p"
+                "scale=in_range=full:out_range={vf_range}:in_color_matrix=bt709:out_color_matrix=bt709,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709"
             ),
             "-c:v",
             "libx264",
@@ -2958,6 +2959,13 @@ mod tests {
         assert_eq!((probe.width, probe.height), (w, h));
         assert_eq!(probe.color_space.as_deref(), Some("bt709"));
         assert_eq!(probe.color_range.as_deref(), Some("pc"));
+        let tags = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-of", "csv=p=0"])
+            .args(["-show_entries", "stream=color_transfer,color_primaries"])
+            .arg(&av_path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&tags.stdout).trim(), "bt709,bt709");
         assert_eq!(
             probe.metadata.get("comment").map(String::as_str),
             Some(r#"{"ok":true}"#)
