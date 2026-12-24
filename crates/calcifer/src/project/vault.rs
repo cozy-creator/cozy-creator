@@ -3252,7 +3252,8 @@ impl StagedClone {
     }
 
     pub(super) fn close(mut self) -> Result<(), Error> {
-        self.mount.try_unmount().map_err(provider)?;
+        sync_tree(self.mount.view())?;
+        self.mount.finish().map_err(provider)?;
         retire_runtime(&self.runtime)
     }
 }
@@ -3311,9 +3312,9 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
             MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
         drop(took);
         let took = crate::took::Took::new("vault project database");
-        let initialized = super::new_database(target.view(), id, name, written);
+        let initialized = super::new_database(target.view(), id, name, written).and_then(|made| sync_tree(target.view()).map(|()| made));
         drop(took);
-        target.try_unmount().map_err(provider)?;
+        target.finish().map_err(provider)?;
         retire_runtime(&runtime)?;
         initialized?;
         platform::durable::sync_dir(root).map_err(provider)?;
@@ -4246,7 +4247,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         if !plain_target(&record, &staged)? { return Err(error("vault_identity", "the plaintext snapshot did not retain the project identity")); }
         if !snapshot_holds(&staged, true)? { return Err(unverified(root)); }
         record.verified = true;
-        source.try_unmount().map_err(provider)?;
+        source.finish().map_err(provider)?;
         retire_runtime(&runtime)?;
         record.plain.as_mut().expect("plaintext conversion").ready = true;
         save_conversion(&record)?;
@@ -4359,16 +4360,16 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     progress.phase("verifying");
     save_snapshot(target.view())?;
     sync_tree(target.view())?;
-    target.try_unmount().map_err(provider)?;
+    target.finish().map_err(provider)?;
     retire_runtime(&runtime)?;
-    if let Some(mut source) = source_mount.take() { source.try_unmount().map_err(provider)?; }
+    if let Some(mut source) = source_mount.take() { source.finish().map_err(provider)?; }
     if let Some(runtime) = source_runtime { retire_runtime(&runtime)?; }
     // Read back through a mount opened anew while the original is still the project: from the switch on, any use changes these files.
     let runtime = project_runtime(&staged)?;
     let view = project_mount::view_path(&runtime).map_err(provider)?;
     let mut replacement = secret.with_bytes(|bytes| engine.mount(&staged.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: !cfg!(windows), session: None })).map_err(mounting)?;
     receipt.verified = snapshot_holds(replacement.view(), true)?;
-    replacement.try_unmount().map_err(provider)?;
+    replacement.finish().map_err(provider)?;
     retire_runtime(&runtime)?;
     if !receipt.verified { return Err(unverified(root)); }
     receipt.ready = true;
