@@ -6432,7 +6432,7 @@ impl Walk {
         let settle = |owed: &mut folder::Owed| {
             let Some(mine) = owed.asks.iter_mut().find(|mine| mine.id == ask.id) else { return };
             // Tried once either way: a take that fails isn't owed again for what reads it. Only a new render asks again.
-            mine.sent.insert(name_key(&name));
+            mine.sent.insert(name_key(&self.called(&key, &name)));
             if next.take.is_some() {
                 mine.takes.retain(|take| take.key != key);
             }
@@ -6783,7 +6783,7 @@ impl Walk {
             // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
             let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
                 Some(take) => mine.takes.iter().any(|still| still.key == take.key),
-                None => !mine.sent.contains(&name_key(&name)),
+                None => !mine.sent.contains(&name_key(&self.called(&key, &name))),
             });
             let now = self.folder().lock()?;
             let mine = now.walk.asks.iter().find(|mine| mine.id == ask.id);
@@ -7107,11 +7107,11 @@ impl Walk {
         let _on_the_way = OnTheWay::new(&self.on_the_way, key);
         // Canceled while it was made ready: nothing is sent and no version number is burned.
         // Its number now, whichever of several lands first, in the same write that records it pending.
-        let listed = self.folder().lock()?.listed_number(&name);
+        let listed = self.folder().lock()?.listed_number(&self.called(&job, &name));
         let mut stopped = false;
         self.folder().note_walk(|walk| match stands(&walk.walk) {
             true => {
-                pending.asset = self.called(&pending.job, &name);
+                pending.asset = self.called(&job, &name);
                 let last = walk.walk.numbered.entry(name_key(&pending.asset)).or_default();
                 *last = (*last).max(listed) + 1;
                 pending.version.number = *last;

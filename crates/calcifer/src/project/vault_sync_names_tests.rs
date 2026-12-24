@@ -208,6 +208,9 @@ async fn a_mention_keeps_its_box_whoever_merges() {
             assert_eq!(boxed(&c, &shot(whose)).1, format!("{whose} <{name}>"), "{merge}");
         }
         assert!(read_boxes(&c)["one"].starts_with("look at <hero>"), "{merge}: {}", read_boxes(&c)["one"]);
+        println!("{merge}: {:?}", opened(&c).conflicts);
+        // Those that merge the same changes at once write one change: no two values of a name are left for the person to choose from.
+        assert!(!["both at once", "three at once"].contains(&merge) || opened(&c).conflicts.is_empty(), "{merge}: {:?}", opened(&c).conflicts);
     }
 }
 
@@ -476,6 +479,7 @@ async fn an_undo_after_a_merge_changes_its_own_box() {
     for _ in 0..2 {
         let said = http.post(format!("{at}/history/undo")).send().await.unwrap();
         assert!(said.status().is_success(), "{}", said.text().await.unwrap());
+        assert_eq!(takes(&b)[&hero(A)], theirs);
         undone.push(takes(&b)[&hero(B)].clone());
     }
     server.abort();
