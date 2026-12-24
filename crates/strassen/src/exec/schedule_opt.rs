@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
     CanonicalF32, DType, ElementwiseOp, GateMode, NormKind, OpGraph, OpKind, OpNode,
-    QUANT_PART_ALIGN, ValId, WeightEncoding,
+    QUANT_PART_ALIGN, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp};
@@ -1679,7 +1679,7 @@ mod tests {
         let part = ladder.primary().expect("primary plan");
         verify_schedule(&graph, part).expect("a plan that copies blocks in verifies");
         let ResidencyMode::PartialResidentPin { resident_blocks, .. } = part.residency_mode else {
-            panic!("expected some blocks to stay, got {}", part.residency_mode);
+            panic!("expected some blocks to stay, got {:?}", part.residency_mode);
         };
         assert!(resident_blocks > 0 && resident_blocks < 6);
         assert!(part.vmm_reservations.iter().any(|r| r.role == VmmHandleRole::DecodeScratch));
