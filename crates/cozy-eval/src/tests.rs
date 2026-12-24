@@ -461,6 +461,7 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert_eq!(birefnet.prompt_style, PromptStyle::None);
     assert_eq!(birefnet.reference_style, ReferenceStyle::ImageInput);
     assert!(birefnet.requires_reference);
+    assert!(!birefnet.supports_edit);
     assert!(!birefnet.supports_seed);
 
     let upscale = catalog
@@ -472,7 +473,23 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     assert_eq!(upscale.prompt_style, PromptStyle::None);
     assert_eq!(upscale.reference_style, ReferenceStyle::ImageInput);
     assert!(upscale.requires_reference);
+    assert!(!upscale.supports_edit);
     assert!(!upscale.supports_seed);
+
+    let minimax_h3 = catalog
+        .iter()
+        .find(|m| m.name == "minimax-h3")
+        .expect("minimax-h3 in catalog");
+    assert!(minimax_h3.supports_audio, "minimax-h3 must preserve supports_audio = true");
+
+    let qwen_img = catalog
+        .iter()
+        .find(|m| m.name == "qwen-image-2")
+        .expect("qwen-image-2 in catalog");
+    assert!(
+        qwen_img.megapixels_min.is_some_and(|v| v > 0.0),
+        "strict `gt = 0.0` megapixels bound must produce positive megapixels_min"
+    );
 
     let minimax = catalog
         .iter()
@@ -519,17 +536,24 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     verify_file_sha256(&manifest_path, &format!("sha256:{expected_hex}")).unwrap();
     assert!(verify_file_sha256(&manifest_path, "deadbeef").is_err());
 
-    // Model selector resolution (including built-in package aliases)
-    assert_eq!(resolve_models("all", &catalog).unwrap().len(), 11);
-    assert_eq!(resolve_models("all-image", &catalog).unwrap().len(), 6);
+    // Model selector resolution: generative `all` / `all-image` exclude promptless utility tools
+    // (`birefnet`, `upscale-models`), while explicit selection by name/alias and `all-utility` work.
+    let all_models = resolve_models("all", &catalog).unwrap();
+    assert_eq!(all_models.len(), 9);
+    assert!(!all_models.iter().any(|m| matches!(m.name.as_str(), "birefnet" | "upscale-models")));
+    let all_images = resolve_models("all-image", &catalog).unwrap();
+    assert_eq!(all_images.len(), 4);
+    assert!(!all_images.iter().any(|m| matches!(m.name.as_str(), "birefnet" | "upscale-models")));
     assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), 2);
     assert_eq!(resolve_models("all-text", &catalog).unwrap().len(), 3);
+    assert_eq!(resolve_models("all-utility", &catalog).unwrap().len(), 2);
     assert_eq!(resolve_models("all-variants", &catalog).unwrap().len(), catalog.len());
-    let aliased = resolve_models("qwen-image-2,flux-3-klein,upscale-dat2,qwen-4", &catalog).unwrap();
+    let aliased =
+        resolve_models("qwen-image-2,flux-3-klein,birefnet,upscale-dat2,qwen-4", &catalog).unwrap();
     let aliased_names: Vec<&str> = aliased.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(
         aliased_names,
-        vec!["qwen-image-2", "flux.3-klein", "upscale-models", "qwen4"]
+        vec!["qwen-image-2", "flux.3-klein", "birefnet", "upscale-models", "qwen4"]
     );
     assert!(resolve_models("nonexistent-model", &catalog).is_err());
 }
@@ -587,12 +611,13 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // Promptless ImageInput models (`birefnet`, `upscale-models`) emit `image` without `prompt`/`seed`
-    // and skip reference-less T2I items cleanly.
+    // Promptless ImageInput models (`birefnet`, `upscale-models`) emit `image` without `prompt`/`seed`,
+    // skip T2I and instruction-based ImageEdit items, and accept reference-bearing items when selected.
     let birefnet = catalog.iter().find(|m| m.name == "birefnet").unwrap();
+    assert!(!birefnet.supports_edit);
     assert!(!birefnet.supports_item(&suite.items[0]));
     assert!(birefnet.supports_item(ref_item));
-    assert!(birefnet.supports_item(edit_item));
+    assert!(!birefnet.supports_item(edit_item));
     let birefnet_payload = build_request_payload(birefnet, ref_item, dir.path(), 42, None).unwrap();
     assert!(birefnet_payload["image"].is_string());
     assert!(birefnet_payload.get("prompt").is_none());
@@ -2516,7 +2541,7 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
                 _ if spec.requires_reference => vec![i2v_item],
                 _ => vec![t2v_item, i2v_item],
             },
-            ModelModality::Text => vec![&image_suite.items[0]],
+            ModelModality::Text => vec![&image_suite.items[0], ref_img_item],
         };
 
         for item in sample_items {
@@ -2587,6 +2612,11 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
     let qwen4 = catalog.iter().find(|m| m.name == "qwen4").unwrap();
     assert_eq!(qwen4.modality, ModelModality::Text);
     assert_eq!(qwen4.target, "qwen4/ask");
+    assert_eq!(qwen4.reference_style, ReferenceStyle::ImagesList);
+    let qwen4_img = build_request_payload(qwen4, ref_img_item, tmp.path(), 42, None).unwrap();
+    assert!(qwen4_img["images"].is_array());
+    assert_eq!(qwen4_img["images"].as_array().unwrap().len(), 1);
+    assert!(qwen4_img.get("references").is_none());
 }
 
 #[test]

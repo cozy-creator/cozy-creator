@@ -16,7 +16,6 @@
     "cozy_edit_target": "flux.3-klein/image",
     "fal_t2i_endpoint": "blackforestlabs/flux-3/klein/text-to-image",
     "fal_edit_endpoint": "blackforestlabs/flux-3/klein/edit-image",
-    "comfyui_cells": ["t2i"],
     "default_steps": 16,
     "min_vram_gib": 12
   },
@@ -25,10 +24,12 @@
     "fal_edit_endpoint": "minimax/h3-image/edit",
     "comfyui_cells": ["t2i"],
     "default_steps": 6,
-    "min_vram_gib": 16
+    "min_vram_gib": 16,
+    "target_lane": "int8",
+    "comfy_weight_dtype": "int8_convrot"
   },
   "p-h3-image": {
-    "comfyui_cells": ["perf_p_h3_image"],
+    "comfyui_cells": ["t2i", "poster", "perf_p_h3_image"],
     "supported_cases": ["t2i", "poster", "edit", "multi_char", "same_subject", "perf_p_h3_image"],
     "default_steps": 8,
     "min_vram_gib": 16,
@@ -40,7 +41,9 @@
     "comfyui_cells": ["perf_minimax_h3_turbo_15s", "h3_turbo_15s"],
     "supported_cases": ["h3_turbo_15s", "perf_minimax_h3_turbo_15s"],
     "extra_cozy_fields": { "turbo": true },
-    "min_vram_gib": 24
+    "min_vram_gib": 24,
+    "target_lane": "int8",
+    "comfy_weight_dtype": "int8_convrot"
   },
   "orbit": {
     "supported_cases": ["orbit"],

@@ -526,6 +526,14 @@ impl ComfyRunner {
                 COMFY_SUPPORTED_MODELS.join(", ")
             )));
         }
+        if !case.ref_paths.is_empty()
+            && matches!(model.id.as_str(), "p-h3-image" | "minimax-h3-image")
+        {
+            return Err(EvalError::Config(format!(
+                "ComfyUI direct recipe for `{}` is T2I-only and cannot accept reference images for case `{}`",
+                model.id, case.id
+            )));
+        }
 
         let ref_sha256s: Vec<String> = case
             .ref_paths
@@ -1754,6 +1762,8 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
     last_steps = []
 
     if model == "p-h3-image":
+        if refs:
+            raise ValueError("ComfyUI direct recipe for p-h3-image is T2I-only and cannot consume ref_paths")
         from comfy_extras.nodes_minimax_h3 import PH3ImageConditioning, MiniMaxH3SigmaShift
         from comfy_extras.nodes_custom_sampler import BasicGuider, KSamplerSelect, RandomNoise
         dit_p = str(MODELS_DIR / "diffusion_models/p-h3-image_int8_convrot.safetensors")
@@ -1815,6 +1825,8 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
             last_steps = steps_ms
 
     elif model == "minimax-h3-image":
+        if refs:
+            raise ValueError("ComfyUI direct recipe for minimax-h3-image is T2I-only and cannot consume ref_paths")
         from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
         dit_p = str(MODELS_DIR / "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors")
         te_p = str(MODELS_DIR / "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
@@ -2190,6 +2202,43 @@ mod tests {
             assert!(
                 comfy_model_supported(required),
                 "expected ComfyUI support for `{required}`"
+            );
+        }
+
+        // T2I-only ComfyUI direct recipes must refuse reference-bearing cases loudly instead of
+        // silently dropping refs.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+        let (_, ref_blob) = cache.put_blob_bytes(&[1u8; 32], "png").unwrap();
+        let edit_case = PromptCase {
+            id: "edit".to_owned(),
+            title: "Edit".to_owned(),
+            category: "edit".to_owned(),
+            media_kind: "image".to_owned(),
+            prompt: "recolor".to_owned(),
+            cozy_prompt: None,
+            ref_paths: vec![ref_blob],
+            ref_roles: vec!["edit".to_owned()],
+            seed: 42,
+            width: Some(1024),
+            height: Some(1024),
+            aspect_ratio: Some("1:1".to_owned()),
+            duration_s: None,
+            expect_audio: false,
+            is_human: false,
+            expect_scene_change: true,
+            expected_text: Vec::new(),
+            expected_outputs: Vec::new(),
+        };
+        let runner = ComfyRunner::new(PathBuf::from("cozy"), 1, false, true);
+        for t2i_only in ["p-h3-image", "minimax-h3-image"] {
+            let model = crate::bench::schema::find_model_spec(t2i_only).unwrap();
+            let err = runner
+                .run_case(&cache, "pod", "h100-sxm5-80gb", &model, &edit_case, &BTreeMap::new())
+                .expect_err("T2I-only ComfyUI recipe must reject ref_paths");
+            assert!(
+                err.to_string().contains("T2I-only"),
+                "expected T2I-only error for {t2i_only}, got: {err}"
             );
         }
     }

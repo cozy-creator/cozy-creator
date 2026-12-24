@@ -26,7 +26,7 @@ pub(crate) struct PromptExpanderArgs {
     /// Path to a local `PromptExpanderCorpus` JSON file (for local development; prefer `--dataset <org/name[@rev]>` from TensorHub).
     #[arg(long = "corpus-file", visible_alias = "corpus", value_name = "PATH")]
     corpus_file: Option<PathBuf>,
-    /// Optional comma-separated category filter (e.g. `geneval,dpg_presence_absence,ocr_typography,aesthetic_sdxl_dialect,image_edit,reference_identity`).
+    /// Optional comma-separated category filter (e.g. `geneval,dpg_presence_absence,ocr_typography,image_edit,reference_identity`).
     #[arg(long)]
     categories: Option<String>,
     /// Optional comma-separated corpus item IDs to run.

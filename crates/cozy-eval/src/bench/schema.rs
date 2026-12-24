@@ -669,7 +669,7 @@ pub struct ModelBenchSpec {
     pub id: String,
     /// Human-readable display name.
     pub display_name: String,
-    /// Primary output media kind (`"image"` or `"video"`).
+    /// Primary output media kind (`"image"`, `"video"`, or `"text"`).
     pub media_kind: String,
     /// Cozy CLI target for text-to-image / text-to-video (e.g. `"qwen-image-2/image"`).
     pub cozy_target: String,
@@ -753,6 +753,12 @@ impl ModelBenchSpec {
     /// Whether this model supports the given case ID.
     pub fn supports_case(&self, case_id: &str) -> bool {
         self.supported_cases.iter().any(|c| c == case_id)
+    }
+
+    /// Whether this model has a verified ComfyUI recipe for `case_id` (requires both general
+    /// case support and explicit membership in `comfyui_cells`).
+    pub fn supports_comfyui_case(&self, case_id: &str) -> bool {
+        self.supports_case(case_id) && self.comfyui_cells.iter().any(|c| c == case_id)
     }
 
     /// Resolve the matched Cozy `--lane` for `gpu_sku` (falling back from `fp8` to `bf16` on

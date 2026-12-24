@@ -696,6 +696,7 @@ impl CozyRunner {
 
             observed_steps = None;
             let mut verified_plan_this_iter = false;
+            let mut last_show_val: Option<Value> = None;
             if let Some(run_id) = completion_id(&stdout).or_else(|| extract_run_id(&stderr)) {
                 last_run_id = Some(run_id.clone());
                 if let Ok(show_val) = self.fetch_run_show_in(&run_id, Some(scratch_proj.path())) {
@@ -789,6 +790,7 @@ impl CozyRunner {
                             last_precision = Some(p.to_owned());
                         }
                     }
+                    last_show_val = Some(show_val);
                 }
             }
             if self.cfg.verify_plan && !verified_plan_this_iter {
@@ -803,22 +805,38 @@ impl CozyRunner {
                 break;
             }
 
-            // Capture exported media blob.
-            let exported = if case.media_kind.eq_ignore_ascii_case("video") {
-                find_exported_video(&export_dir)
-            } else {
-                find_exported_image(&export_dir)
-            };
-            if let Some(media_path) = exported {
-                if !case.media_kind.eq_ignore_ascii_case("video")
-                    && let Ok((w, h, _)) = decode_image_file_rgb(&media_path)
-                {
-                    last_width = Some(w);
-                    last_height = Some(h);
+            // Capture exported media or text output blob.
+            let is_text = model.media_kind.eq_ignore_ascii_case("text")
+                || case.media_kind.eq_ignore_ascii_case("text");
+            if is_text {
+                if let Some(text) = extract_text_output(last_show_val.as_ref(), &export_dir) {
+                    let (sha, rel) = cache.put_blob_bytes(text.as_bytes(), "txt")?;
+                    last_output_sha = Some(sha);
+                    last_output_blob = Some(rel);
+                } else {
+                    last_err = Some(format!(
+                        "text/LLM run for `{}/{}` produced no text output in receipt or export dir",
+                        model.id, case.id
+                    ));
+                    break;
                 }
-                let (sha, rel) = cache.put_blob_file(&media_path)?;
-                last_output_sha = Some(sha);
-                last_output_blob = Some(rel);
+            } else {
+                let exported = if case.media_kind.eq_ignore_ascii_case("video") {
+                    find_exported_video(&export_dir)
+                } else {
+                    find_exported_image(&export_dir)
+                };
+                if let Some(media_path) = exported {
+                    if !case.media_kind.eq_ignore_ascii_case("video")
+                        && let Ok((w, h, _)) = decode_image_file_rgb(&media_path)
+                    {
+                        last_width = Some(w);
+                        last_height = Some(h);
+                    }
+                    let (sha, rel) = cache.put_blob_file(&media_path)?;
+                    last_output_sha = Some(sha);
+                    last_output_blob = Some(rel);
+                }
             }
         }
 
@@ -1060,12 +1078,55 @@ fn callable_has_prompt_type(callable: &api::interface::Callable) -> bool {
     })
 }
 
+fn extract_text_output(show_val: Option<&Value>, export_dir: &Path) -> Option<String> {
+    if let Some(val) = show_val {
+        for ptr in ["/result/text", "/output/text", "/text"] {
+            if let Some(s) = val.pointer(ptr).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return Some(s.to_owned());
+            }
+        }
+        for ptr in ["/result/texts", "/output/texts", "/texts"] {
+            if let Some(arr) = val.pointer(ptr).and_then(Value::as_array) {
+                let parts: Vec<&str> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                if !parts.is_empty() {
+                    return Some(parts.join("\n"));
+                }
+            }
+        }
+    }
+    let entries = fs::read_dir(export_dir).ok()?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "txt" | "md" | "json"))
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        if let Ok(content) = fs::read_to_string(&path)
+            && !content.trim().is_empty()
+        {
+            return Some(content);
+        }
+    }
+    None
+}
+
 fn primary_prompt_field_for_target(_target: &str) -> &'static str {
     "prompt"
 }
 
 fn resolve_megapixels_value(
-    _target: &str,
+    target: &str,
     mp_field: &api::interface::Field,
     width: u32,
     height: u32,
@@ -1103,6 +1164,14 @@ fn resolve_megapixels_value(
         && mp >= lt
     {
         mp = (lt - 0.25).max(0.25);
+    }
+    if let Some(canvas) = target
+        .split('/')
+        .next()
+        .and_then(api::builtins::find)
+        .and_then(|b| b.spec.canvas)
+    {
+        mp = mp.min(canvas.max_mp);
     }
     let rounded = (mp * 100.0).round() / 100.0;
     Some(json!(rounded))
@@ -3035,17 +3104,21 @@ esac
         assert!(h3_vid_payload.get("width").is_none());
         assert!(h3_vid_payload.get("height").is_none());
 
-        // 4. Utility image tools (`birefnet`, `upscale-dat2` -> `upscale-models`) emit only `image` (no prompt/seed).
+        // 4. Utility image tools (`birefnet`, `upscale-dat2` -> `upscale-models`) emit only `image`
+        //    (no prompt/seed) and never declare `cozy_edit_target`.
         let birefnet = find_model_spec("birefnet").unwrap();
+        assert!(birefnet.cozy_edit_target.is_none());
         let biref_payload = build_cozy_bench_payload(&birefnet, edit, "");
         assert_eq!(biref_payload, json!({ "image": edit.ref_paths[0] }));
 
         let upscale = find_model_spec("upscale-dat2").unwrap();
         assert_eq!(upscale.id, "upscale-models");
+        assert!(upscale.cozy_edit_target.is_none());
         let upscale_payload = build_cozy_bench_payload(&upscale, edit, "");
         assert_eq!(upscale_payload, json!({ "image": edit.ref_paths[0] }));
 
-        // 5. Active LLM models (`qwen3`, `qwen3.5`, `qwen4`) resolve and emit valid `ask` payloads.
+        // 5. Active LLM models (`qwen3`, `qwen3.5`, `qwen4`) resolve and emit valid `ask` payloads
+        //    for both text-only and image-bearing cases (`images`, never `references`).
         for llm_id in ["qwen3", "qwen3.5", "qwen4", "qwen-4"] {
             let llm = find_model_spec(llm_id).unwrap();
             assert_eq!(llm.media_kind, "text");
@@ -3053,9 +3126,53 @@ esac
             assert_eq!(llm_payload["prompt"], json!(t2i.prompt));
             assert_eq!(llm_payload["seed"], json!(42));
             assert!(llm_payload.get("megapixels").is_none());
+
+            let llm_img_payload = build_cozy_bench_payload(&llm, edit, "Describe this image.");
+            assert_eq!(llm_img_payload["prompt"], json!("Describe this image."));
+            assert_eq!(llm_img_payload["images"], json!(edit.ref_paths));
+            assert!(llm_img_payload.get("references").is_none());
         }
 
-        // 6. Rewrite target field lookup matches builtin schemas.
+        // 6. 8-bit vs 8-bit parity & ComfyUI cell gating (T2I-only recipes never accept edit/ref cases).
+        for int8_id in ["qwen-image-2", "minimax-h3-image", "p-h3-image", "minimax-h3"] {
+            let m = find_model_spec(int8_id).unwrap();
+            assert_eq!(m.target_lane.as_deref(), Some("int8"), "{int8_id} target_lane");
+            assert_eq!(
+                m.comfy_weight_dtype.as_deref(),
+                Some("int8_convrot"),
+                "{int8_id} comfy_weight_dtype"
+            );
+        }
+        assert!(ph3.supports_comfyui_case("t2i"));
+        assert!(ph3.supports_comfyui_case("perf_p_h3_image"));
+        assert!(!ph3.supports_comfyui_case("edit"));
+        assert!(!ph3.supports_comfyui_case("multi_char"));
+        assert!(!ph3.supports_comfyui_case("same_subject"));
+        assert!(h3_img.supports_comfyui_case("t2i"));
+        assert!(!h3_img.supports_comfyui_case("edit"));
+        assert!(klein.comfyui_cells.is_empty());
+
+        // 7. Canvas max_mp clamping matches `cozy-model-catalog` (qwen-image-2 caps at 4.0 MP).
+        let qwen = find_model_spec("qwen-image-2").unwrap();
+        let mut huge_case = t2i.clone();
+        huge_case.width = Some(4096);
+        huge_case.height = Some(4096);
+        let qwen_huge = build_cozy_bench_payload(&qwen, &huge_case, &huge_case.prompt);
+        assert_eq!(qwen_huge["megapixels"], json!(4.0));
+
+        // 8. Text receipt output extraction handles `result.texts`, `result.text`, and export files.
+        let tmp_txt = tempfile::tempdir().unwrap();
+        assert_eq!(
+            extract_text_output(Some(&json!({"result": {"texts": ["hello", "world"]}})), tmp_txt.path()).as_deref(),
+            Some("hello\nworld")
+        );
+        assert_eq!(
+            extract_text_output(Some(&json!({"result": {"text": "answer"}})), tmp_txt.path()).as_deref(),
+            Some("answer")
+        );
+        assert!(extract_text_output(None, tmp_txt.path()).is_none());
+
+        // 9. Rewrite target field lookup matches builtin schemas.
         assert_eq!(primary_prompt_field_for_target("flux.3-klein/image"), "prompt");
         assert_eq!(primary_prompt_field_for_target("qwen-image-2/image"), "prompt");
         assert_eq!(

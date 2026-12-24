@@ -12,7 +12,7 @@
 //! (`POST /v1/projects/{id}/assets/{name}/enhance`, with its staged reference images), and that box is bound & rendered through
 //! **Calcifer's REAL project-box path** (`binder.rs` and `POST /v1/projects/{id}/runs`), once it's checked that it sends the
 //! recorded rewrite. Each records its rewrite latency (ms) and contract checks (`<name>` / `<edit:name>` preservation, verbatim
-//! quoted-text fidelity, JSON schema, and SDXL/MiniMax dialect compliance). An arm whose rewrite fails renders nothing.
+//! quoted-text fidelity, JSON schema, and MiniMax-H3 dialect compliance). An arm whose rewrite fails renders nothing.
 //!
 //! Automated judging always evaluates every arm against the **original raw user intent** (never
 //! the expanded prompt) using VIEScore / VLM rubric presets, OCR exact-text verification,
@@ -606,7 +606,7 @@ pub struct PromptExpanderItem {
     pub id: String,
     pub track: EvalTrack,
     /// Category slug (`terse_draft`, `portrait_identity`, `typography_text`,
-    /// `multi_subject_spatial`, `image_edit`, `video_motion_audio`, `sdxl_dialect`).
+    /// `multi_subject_spatial`, `image_edit`, `video_motion_audio`).
     pub category: String,
     /// Realistic raw short/draft user prompt sent directly in Arm 1 and rewritten in Arms 2 and 3.
     pub draft_prompt: String,
@@ -1163,9 +1163,8 @@ pub fn scope_prompt_ref_mentions(prompt: &str, item_id: &str, ref_count: usize) 
 }
 
 /// Normalize `item.draft_prompt` for `spec` so Calcifer's project context and `binder.rs` handle
-/// both `<edit:ref1>` tools (`Type::Prompt`) and `pictures`-based tools (`hidream-o1`,
-/// `hunyuan-image-3`, `Type::Str`), binding all reference images (`ref1`, `ref2`, `ref3`, ...)
-/// without role drift or missing mentions.
+/// both `<edit:ref1>` tools (`Type::Prompt`) and `pictures`-based tools (`Type::Str`), binding
+/// all reference images (`ref1`, `ref2`, `ref3`, ...) without role drift or missing mentions.
 pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderItem) -> String {
     let ref_count = item.all_reference_paths().len();
     if ref_count == 0 {
@@ -1188,9 +1187,10 @@ pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderIte
                 item.draft_prompt.clone()
             }
         }
-        ReferenceStyle::ImageInput | ReferenceStyle::VideoInput | ReferenceStyle::Img2Img => {
-            item.draft_prompt.clone()
-        }
+        ReferenceStyle::ImageInput
+        | ReferenceStyle::ImagesList
+        | ReferenceStyle::VideoInput
+        | ReferenceStyle::Img2Img => item.draft_prompt.clone(),
     }
 }
 
@@ -1343,6 +1343,12 @@ pub fn build_calcifer_box_fields(
             }
             ReferenceStyle::ImageInput => {
                 fields.insert("image".to_owned(), json!(format!("<{slot1}>")));
+            }
+            ReferenceStyle::ImagesList => {
+                let imgs: Vec<Value> = (0..ref_paths.len())
+                    .map(|idx| json!(format!("<{}>", slot_name_at(idx))))
+                    .collect();
+                fields.insert("images".to_owned(), Value::Array(imgs));
             }
             ReferenceStyle::InlineReferences | ReferenceStyle::Img2Img => {
                 if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
@@ -1565,6 +1571,21 @@ pub fn verify_calcifer_bound_call(
             if !img_ok {
                 return Err(format!(
                     "expected `image` slot bound to `sha256:...` for `{}`",
+                    spec.target
+                ));
+            }
+        }
+        ReferenceStyle::ImagesList => {
+            let imgs_ok = call_val
+                .get("images")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| has_sha256_str(v) || v.get("file").is_some_and(has_sha256_str))
+                });
+            if !imgs_ok {
+                return Err(format!(
+                    "expected `images` list bound to `sha256:...` for `{}`",
                     spec.target
                 ));
             }

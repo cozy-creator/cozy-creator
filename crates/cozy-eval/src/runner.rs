@@ -367,6 +367,21 @@ pub fn build_request_payload(
             let abs_str = resolve_media_path(ref_rel, datasets_dir);
             payload.insert("image".to_owned(), Value::String(abs_str));
         }
+        ReferenceStyle::ImagesList => {
+            let ref_paths = item.all_reference_paths();
+            if !ref_paths.is_empty() {
+                let imgs: Vec<Value> = ref_paths
+                    .iter()
+                    .map(|rel| Value::String(resolve_media_path(rel, datasets_dir)))
+                    .collect();
+                payload.insert("images".to_owned(), Value::Array(imgs));
+            } else if spec.requires_reference {
+                return Err(EvalError::Config(format!(
+                    "model `{}` requires at least one input image, which item `{}` does not provide",
+                    spec.name, item.id
+                )));
+            }
+        }
         ReferenceStyle::VideoInput => {
             let Some(vid_rel) = item.video_path() else {
                 return Err(EvalError::Config(format!(
@@ -871,6 +886,12 @@ pub fn run_one(
     cfg: &RunnerConfig,
 ) -> Result<RunRecord> {
     validate_target_label(&target.label)?;
+    if target.model.modality == ModelModality::Text {
+        return Err(EvalError::Config(format!(
+            "text/LLM model `{}` is not supported by image/video `cozy-eval run`",
+            target.model.name
+        )));
+    }
     let track = item.track;
     let is_video = target.model.modality == ModelModality::Video;
     let ext = target.model.output_extension();

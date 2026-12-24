@@ -139,6 +139,8 @@ pub enum ReferenceStyle {
     FirstFrame,
     /// Single-image input `image: "<path>"` with no denoise/prompt (e.g. `birefnet`, `upscale-models`).
     ImageInput,
+    /// Multi-image list `images: ["<path>", ...]` (e.g. VLM/LLM `qwen3/ask`, `qwen3.5/ask`, `qwen4/ask`).
+    ImagesList,
     /// Video-to-video / VSR `video: "<path>"` input.
     VideoInput,
     /// Img2img `image: "<path>"` + `denoise` without prompt `references`.
@@ -682,6 +684,9 @@ impl ModelSpec {
                 Type::Asset(k) | Type::Media { kind: k, .. } if k == "image"
             )
         });
+        let images_list_field = callable
+            .field("images")
+            .filter(|f| f.ty.media().is_some_and(|(k, is_list)| k == "image" && is_list));
         let has_pictures = callable.field("pictures").is_some();
         let has_first_frame = callable.field("first_frame").is_some();
 
@@ -709,6 +714,11 @@ impl ModelSpec {
             } else {
                 (ReferenceStyle::Img2Img, req, callable.field("denoise").is_some())
             }
+        } else if let Some(imgs_f) = images_list_field
+            && prompt_spec.is_none()
+        {
+            let req = imgs_f.wire == Wire::Required;
+            (ReferenceStyle::ImagesList, req, false)
         } else {
             let req = prompt_spec.and_then(|p| p.min).unwrap_or(0) > 0;
             (ReferenceStyle::InlineReferences, req, false)
@@ -717,14 +727,18 @@ impl ModelSpec {
         let supports_edit = modality == ModelModality::Image
             && (prompt_spec.is_some_and(|p| p.kinds.iter().any(|k| k == "image"))
                 || has_pictures
-                || reference_style == ReferenceStyle::ImageInput
                 || edit_use_img2img);
 
         let supports_audio = callable.field("audio").is_some()
-            || callable.models.iter().any(|slot| {
-                slot.param.contains("audio")
-                    || slot.fetched_components().iter().any(|c| c.contains("audio"))
-            });
+            || prompt_spec.is_some_and(|p| p.kinds.iter().any(|k| k == "audio"))
+            || callable
+                .models
+                .iter()
+                .chain(callable.calls.iter().flat_map(|c| &c.models))
+                .any(|slot| {
+                    slot.param.contains("audio")
+                        || slot.fetched_components().iter().any(|c| c.contains("audio"))
+                });
 
         let duration_field = callable.field("duration_s");
         let supports_duration_s = duration_field.is_some();
@@ -743,7 +757,15 @@ impl ModelSpec {
         let (megapixels_min, megapixels_max) = match mp_field {
             Some(f) => {
                 let mut min_mp = f.constraints.ge.map(|v| v as f32);
+                if let Some(gt) = f.constraints.gt {
+                    let strict_floor = (gt as f32 + 0.25).max(0.25);
+                    min_mp = Some(min_mp.map_or(strict_floor, |m| m.max(strict_floor)));
+                }
                 let mut max_mp = f.constraints.le.map(|v| v as f32);
+                if let Some(lt) = f.constraints.lt {
+                    let strict_ceil = (lt as f32 - 0.25).max(0.25);
+                    max_mp = Some(max_mp.map_or(strict_ceil, |m| m.min(strict_ceil)));
+                }
                 if let Type::Literal(lits) = f.ty.plain() {
                     let nums: Vec<f32> = lits
                         .iter()
@@ -1447,17 +1469,27 @@ pub fn primary_text_model_names() -> Vec<String> {
 }
 
 /// Resolve a comma-separated model selector (`"all"`, `"all-image"`, `"all-video"`, `"all-text"`,
-/// `"all-variants"`, or `"m1,m2,..."` including `api::builtins` aliases such as `flux-3-klein`,
-/// `upscale-dat2`, `qwen-4`) against a model catalog.
+/// `"all-utility"`, `"all-variants"`, or `"m1,m2,..."` including `api::builtins` aliases such as
+/// `flux-3-klein`, `upscale-dat2`, `qwen-4`) against a model catalog.
+///
+/// Generative bulk selectors (`"all"`, `"all-image"`) exclude promptless image utility tools
+/// (`PromptStyle::None`, e.g. `birefnet`, `upscale-models`); select those explicitly by name/alias
+/// or via `"all-utility"`.
 pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<ModelSpec>> {
     let trimmed = selector.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
-        return Ok(catalog.iter().filter(|m| m.primary).cloned().collect());
+        return Ok(catalog
+            .iter()
+            .filter(|m| m.primary && m.prompt_style != PromptStyle::None)
+            .cloned()
+            .collect());
     }
     if trimmed.eq_ignore_ascii_case("all-image") || trimmed.eq_ignore_ascii_case("images") {
         return Ok(catalog
             .iter()
-            .filter(|m| m.primary && m.modality == ModelModality::Image)
+            .filter(|m| {
+                m.primary && m.modality == ModelModality::Image && m.prompt_style != PromptStyle::None
+            })
             .cloned()
             .collect());
     }
@@ -1472,6 +1504,13 @@ pub fn resolve_models(selector: &str, catalog: &[ModelSpec]) -> Result<Vec<Model
         return Ok(catalog
             .iter()
             .filter(|m| m.primary && m.modality == ModelModality::Text)
+            .cloned()
+            .collect());
+    }
+    if trimmed.eq_ignore_ascii_case("all-utility") || trimmed.eq_ignore_ascii_case("utility") {
+        return Ok(catalog
+            .iter()
+            .filter(|m| m.primary && m.prompt_style == PromptStyle::None)
             .cloned()
             .collect());
     }
