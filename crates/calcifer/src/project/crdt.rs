@@ -1,7 +1,7 @@
 //! The canonical logical project document. SQLite only commits its Automerge snapshot/change bytes
 //! atomically with local execution bookkeeping and disposable query projections. Media stays outside.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -12,13 +12,14 @@ use automerge::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::{
     db::{CardRow, OpRow, Stored},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
-    format::{SELECTED_VERSION, SELECTED_VERSION_ID},
-    graph::name_key,
-    written::{Boxed, Written},
+    format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
+    graph::{mention_moved, mentions_in, name_key},
+    written::{Boxed, Written, rename_field_mentions},
 };
 
 pub(super) const FORMAT: i64 = 1;
@@ -309,6 +310,96 @@ impl Document {
         self.projection = Arc::new(projection);
         self.conflicts = Arc::new(OnceLock::from(found));
         Ok(true)
+    }
+
+    /// Boxes with one name, as two computers that each added `one` leave them, parted: that of the lowest id keeps it, each other takes
+    /// a free one (`one_2`) and is told back as `(was, is)`. A mention goes with the box it meant: one in this computer's copy from
+    /// before the merge (`mine`) meant the box that had the name there, and one that came with the merge meant the box that came.
+    pub(super) fn part_names(&mut self, mine: &Self) -> Result<Vec<(String, String)>, Error> {
+        let mut first = BTreeMap::new();
+        let mut second = Vec::new();
+        for (id, row) in record_entries(&self.projection, "boxes").filter(|(_, row)| present(row)) {
+            let name = text(row, "name");
+            // As the project's reader compares them (`Doc::read`), where a `.` from before names couldn't hold one is `_`.
+            match first.entry(name_key(&name.replace('.', "_"))) {
+                Entry::Vacant(free) => drop(free.insert(id.clone())),
+                Entry::Occupied(held) => second.push((id.clone(), name, held.get().clone())),
+            }
+        }
+        if second.is_empty() {
+            return Ok(vec![]);
+        }
+        // Gone ones count, so that one brought back finds its name.
+        let mut taken: BTreeSet<String> = ["boxes", "assets"].into_iter()
+            .flat_map(|key| record_entries(&self.projection, key)).map(|(_, row)| name_key(&text(row, "name"))).collect();
+        let mut next = (*self.projection).clone();
+        let mut renamed = Vec::new();
+        for (id, was, first) in second {
+            let is = format::free_of(|name| taken.contains(&name_key(name)), &Lock::default(), &was);
+            taken.insert(name_key(&is));
+            let moved = |said: &str| mention_moved(said, &was, &is);
+            let says = |value: &Value| mentions_in(value).iter().any(|said| moved(said).is_some());
+            let called = |id: &str| record_entries(&mine.projection, "boxes")
+                .any(|(held, row)| held == id && present(row) && name_key(&text(row, "name")) == name_key(&was));
+            // Whether what meant this box is what `mine` said, or what it didn't.
+            let ours = called(&id);
+            if ours || called(&first) {
+                let head = root_value(&mine.projection, "head");
+                let boxes: BTreeMap<_, _> = record_entries(&mine.projection, "boxes").collect();
+                let cards: BTreeMap<_, _> = record_entries(&mine.projection, "canvas").collect();
+                let follow = |fields: &mut Map<String, Value>, before: Option<&Map<String, Value>>| {
+                    let mut any = false;
+                    for (key, value) in fields.iter_mut().filter(|(_, value)| says(value)) {
+                        if before.and_then(|before| before.get(key)).is_some_and(says) == ours {
+                            rename_field_mentions(key, value, &moved);
+                            any = true;
+                        }
+                    }
+                    any
+                };
+                if let Some(mut said) = root_value(&next, "head").and_then(Value::as_object).cloned()
+                    && follow(&mut said, head.and_then(Value::as_object))
+                {
+                    set_value(&mut next, "head", Value::Object(said));
+                }
+                for (id, row) in records_mut(&mut next, "boxes").iter_mut().filter(|(_, row)| present(row)) {
+                    let Some(mut fields) = object(row, "fields").cloned() else { continue };
+                    if follow(&mut fields, boxes.get(id).and_then(|row| object(row, "fields"))) {
+                        Arc::make_mut(row)["fields"] = Value::Object(fields);
+                    }
+                }
+                let on = |row: &Value| row["record"]["card"]["attached_to"].as_str().is_some_and(|host| name_key(host) == name_key(&was));
+                for (id, row) in records_mut(&mut next, "canvas").iter_mut().filter(|(_, row)| on(row)) {
+                    if cards.get(id).is_some_and(|row| on(row)) == ours {
+                        Arc::make_mut(row)["record"]["card"]["attached_to"] = is.clone().into();
+                    }
+                }
+            }
+            if let Some(row) = records_mut(&mut next, "boxes").get_mut(&id) {
+                Arc::make_mut(row)["name"] = is.clone().into();
+            }
+            if let Some(row) = records_mut(&mut next, "canvas").get_mut(&id) {
+                let row = Arc::make_mut(row);
+                row["key"] = name_key(&is).into();
+                row["record"]["name"] = is.clone().into();
+            }
+            renamed.push((was, is));
+        }
+        // Two computers merging the same clash at once make one and the same change, which the document holds once. As two changes, each
+        // would put its `_2` into the same words. So its writer is named by the build, where it starts from and what it leaves.
+        let mut writer = Sha256::new_with_prefix(api::COMMIT);
+        let mut heads = self.doc.get_heads();
+        heads.sort_unstable();
+        heads.iter().for_each(|head| writer.update(head));
+        for key in ["head", "boxes", "canvas"] {
+            root_value(&next, key).into_iter().for_each(|value| writer.update(value.to_string()));
+            record_entries(&next, key).for_each(|(id, row)| writer.update(format!("{id}{row}")));
+        }
+        let own = self.doc.get_actor().clone();
+        self.doc.set_actor(ActorId::from(writer.finalize().as_slice()));
+        self.update_projection(next)?;
+        self.doc.set_actor(own);
+        Ok(renamed)
     }
 
     /// Whether this document already contains the canonical `ROOT["assets"]` CRDT namespace.

@@ -1404,7 +1404,7 @@ pub(super) fn apply_synced_merge(
     project_code: Option<&str>,
     project_key: Option<&str>,
     cursor: &super::vault_sync::PeerSyncCursor,
-) -> Result<(SyncDbSnapshot, bool), Error> {
+) -> Result<(SyncDbSnapshot, bool, Vec<(String, String)>), Error> {
     let e = |error: rusqlite::Error| sql(path, error);
     let mut conn = open(path)?;
     let tx = conn
@@ -1420,7 +1420,9 @@ pub(super) fn apply_synced_merge(
     // the peer log or media was in flight must still be sent, even on a pull-only sync.
     let had_local_assets_ns = doc.has_assets_namespace();
     let heads_changed = cursor.heads_changed(&doc);
+    let mine = doc.clone();
     let crdt_changed = doc.merge_incremental(automerge_chunks)?;
+    let renamed = doc.part_names(&mine)?;
     let mut after_lock = before_lock.clone();
     let mut lock_changed = false;
     for (sha256, file) in remote_files {
@@ -1468,7 +1470,7 @@ pub(super) fn apply_synced_merge(
     let moved_pin = doc.reconcile_take_pins(&mut after_lock)?;
     lock_changed |= before_lock.assets != after_lock.assets;
 
-    if crdt_changed || assets_migrated || coalesced || moved_pin {
+    if crdt_changed || !renamed.is_empty() || assets_migrated || coalesced || moved_pin {
         let next_seq = seq + 1;
         save_document(&tx, path, &mut doc, next_seq, None)?;
         if let Some((id, name)) = doc.identity() {
@@ -1528,7 +1530,8 @@ pub(super) fn apply_synced_merge(
             sync_meta,
             local_deltas,
         },
-        heads_changed || assets_migrated || coalesced || moved_pin,
+        heads_changed || !renamed.is_empty() || assets_migrated || coalesced || moved_pin,
+        renamed,
     ))
 }
 

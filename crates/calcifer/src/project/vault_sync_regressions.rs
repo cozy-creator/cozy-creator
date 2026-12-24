@@ -1149,6 +1149,90 @@ async fn add_wins_purged_tombstone_beats_concurrent_metadata_edit_and_never_reus
     }
 }
 
+/// What the project's own reader makes of the copy in `dir`: each box's prompt. It refuses a project with one name twice.
+fn read_boxes(dir: &FsPath) -> BTreeMap<String, String> {
+    let at = dir.join(db::DB);
+    let conn = db::open(&at).unwrap();
+    let stored = db::load(&conn, &at).unwrap();
+    assert_eq!(db::integrity(&conn, &at).unwrap(), Vec::<String>::new(), "{}", dir.display());
+    crate::project::format::Doc::of(&folder::Folder::at(dir), &stored.written, &stored.lock).unwrap_or_else(|error| panic!("{}: {}", dir.display(), error.message));
+    box_prompts(dir)
+}
+
+/// cl-1477: two computers each add `hero`, and a `shot` that reads it. The project still opens, each shot reads the hero it was
+/// written for, and the takes and the places on the board stay with their boxes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_two_computers_added_under_one_name_both_stay() {
+    for merged_first in ["A", "B", "both at once"] {
+        let f = Fixture::new().await;
+        f.replicas().await;
+        let mut takes = BTreeMap::new();
+        for (dir, by, x) in [(&f.a, "A", 10.0), (&f.b, "B", 20.0)] {
+            add_box(dir, "hero", by);
+            add_box(dir, "shot", &format!("{by} <hero> and <one>"));
+            takes.insert(by, import_on(dir, "hero", by.as_bytes()).0);
+            let at = dir.join(db::DB);
+            let mut conn = db::open(&at).unwrap();
+            let before = db::load(&conn, &at).unwrap();
+            let mut after = before.clone();
+            let card = |x, attached_to: Option<&str>| api::calcifer::project::Card { x, y: 0.0, w: None, attached_to: attached_to.map(str::to_owned), collapsed: false };
+            for (name, card) in [("hero", card(x, None)), ("shot", card(x, Some("hero")))] {
+                Arc::make_mut(&mut after.canvas).insert(name.into(), db::CardRow { name: name.into(), card, seq: 1, by: by.into() });
+            }
+            db::commit(&mut conn, &at, &before, &mut after, &db::Extra::default(), vec![], || (), || ()).unwrap();
+        }
+        let told = |synced: api::calcifer::project::VaultSyncResult| {
+            let mut told: Vec<_> = synced.renamed.into_iter().map(|held| format!("{} is {}", held.from, held.to)).collect();
+            told.sort();
+            told
+        };
+        let parted = ["hero is hero_2", "shot is shot_2"];
+        if merged_first == "both at once" {
+            // Each lists before the other sent anything, then each merges what the other sent before either sends its merge.
+            for step in [Step::Listed, Step::Merge] {
+                let (a, b) = (pause(&f.a, step), pause(&f.b, step));
+                let (left, right, ()) = tokio::join!(f.sync(&f.a), f.sync(&f.b), async {
+                    tokio::join!(a.arrived.notified(), b.arrived.notified());
+                    a.resume.notify_one();
+                    b.resume.notify_one();
+                });
+                let expected: &[&str] = if step == Step::Merge { &parted } else { &[] };
+                assert_eq!((told(left), told(right)), (expected.iter().map(|s| (*s).to_owned()).collect(), expected.iter().map(|s| (*s).to_owned()).collect()));
+            }
+            f.sync(&f.a).await;
+            f.sync(&f.b).await;
+        } else {
+            let (first, second) = if merged_first == "B" { (&f.a, &f.b) } else { (&f.b, &f.a) };
+            assert!(told(f.sync(first).await).is_empty());
+            assert_eq!(told(f.sync(second).await), parted);
+            assert!(told(f.sync(first).await).is_empty());
+        }
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+
+        let read = read_boxes(&f.a);
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["hero", "hero_2", "one", "shot", "shot_2"]);
+        for dir in [&f.a, &f.b, &c] {
+            assert_eq!(read_boxes(dir), read, "{}", dir.display());
+            let at = dir.join(db::DB);
+            let stored = db::load(&db::open(&at).unwrap(), &at).unwrap();
+            for hero in ["hero", "hero_2"] {
+                let by = read[hero].as_str();
+                assert_eq!(stored.lock.asset(hero).unwrap().versions.iter().map(|take| &take.id).collect::<Vec<_>>(), [&takes[by]]);
+                let shot = read.iter().find(|(name, said)| name.starts_with("shot") && said.starts_with(by)).unwrap();
+                assert_eq!(*shot.1, format!("{by} <{hero}> and <one>"));
+                let (hero, shot) = (&stored.canvas[&crate::project::graph::name_key(hero)], &stored.canvas[&crate::project::graph::name_key(shot.0)]);
+                assert_eq!((hero.card.x, shot.card.x), (shot.card.x, if by == "A" { 10.0 } else { 20.0 }));
+                assert_eq!(shot.card.attached_to.as_deref(), Some(hero.name.as_str()));
+            }
+        }
+        for dir in [&f.a, &f.b] {
+            let still = f.sync(dir).await;
+            assert_eq!((still.pushed_deltas, still.pulled_deltas), (0, 0));
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_way_concurrent_discard_restore_rename_reuse_collision_and_pin_stability() {
     let f = Fixture::new().await;

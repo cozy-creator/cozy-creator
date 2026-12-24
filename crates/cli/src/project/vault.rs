@@ -690,6 +690,9 @@ async fn sync_cmd(
             output::byte_progress(result.remote_bytes, result.remote_quota_bytes, " / "),
         )
         .print(ctx);
+    for held in &result.renamed {
+        output::warn(&format!("Two boxes were called {}, so one is now {}. If something that mentions {} should use the other one, change it there.", held.from, held.to, held.from));
+    }
     for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
     Ok(ExitCode::SUCCESS)
 }

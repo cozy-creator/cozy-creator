@@ -15,7 +15,7 @@ use std::{
 use api::{
     calcifer::project::{
         VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultPeerSyncState, VaultSyncRequest,
-        VaultSyncResult, VaultSyncStatus,
+        VaultRenamed, VaultSyncResult, VaultSyncStatus,
     },
     error::{Error, Kind},
     machine as v1,
@@ -843,6 +843,7 @@ async fn sync_project_dir_with_gate(
     }
 
     let mut had_local_crdt_changes = cursor.heads_changed(&snapshot.doc);
+    let mut renamed = vec![];
     let pre_pull_media_digest = media_inventory_digest(&pre_pull_media);
     let had_local_media_changes =
         remote_latest_seq == 0 || pre_pull_media_digest != cursor.pushed_media_digest;
@@ -911,7 +912,7 @@ async fn sync_project_dir_with_gate(
         let _read = admit_opt(gate_root).await?;
         let db_for_merge = db_path.clone();
         let merge_cursor = cursor.clone();
-        (snapshot, had_local_crdt_changes) =
+        (snapshot, had_local_crdt_changes, renamed) =
             tokio::task::spawn_blocking(move || {
                 db::apply_synced_merge(
                     &db_for_merge,
@@ -1177,6 +1178,7 @@ async fn sync_project_dir_with_gate(
         remote_bytes,
         remote_quota_bytes,
         synced_at_ms,
+        renamed: renamed.into_iter().map(|(from, to)| VaultRenamed { from, to }).collect(),
         keys: copy_opens_with,
     })
 }
@@ -1462,6 +1464,8 @@ pub(crate) async fn materialize_cloned_view(
         }
         let mut doc = crdt::Document::from_automerge(am, &db_path)?;
         let heads = doc.heads();
+        // Two computers' copies nobody merged yet: none of it was this one's.
+        doc.part_names(&crdt::Document::new(&db_path))?;
         let mut lock = folder::Lock {
             files: lock_files,
             ..Default::default()
