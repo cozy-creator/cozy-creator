@@ -6,7 +6,7 @@ Demonstrates:
 3. Parallel candidate fan-out with `join_all` + typed `client.models.flux_3_klein.image(...)`
 4. Structured-JSON VLM judging (`ask_json`)
 5. Automatic RAII cleanup via `ScopedArtifact` (`with`) — host owns final cleanup
-6. Optional face refinement (`face-identity/refine_faces`) + 4K upscale (`upscale-models/upscale_image`)
+6. Optional face refinement (`face-identity/refine_faces`) + 8 MP upscale (`qwen-image-2/upscale`)
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def generate_hero_shot(
             cozy.models.FLUX_3_KLEIN_IMAGE,
             cozy.models.QWEN4_ASK,
             cozy.models.FACE_IDENTITY_REFINE_FACES,
-            cozy.models.UPSCALE_MODELS_UPSCALE_IMAGE,
+            cozy.models.QWEN_IMAGE_2_UPSCALE,
         ]
     )
 
@@ -103,11 +103,11 @@ def generate_hero_shot(
         with ctx.models.face_identity.refine_faces(refine_req, project=project).artifact as refined:
             pre_upscale = refined.take_handle()
 
-    upscale_req: cozy.models.UpscaleModelsUpscaleImageRequest = {
+    upscale_req: cozy.models.QwenImage2UpscaleRequest = {
         "image": pre_upscale,
-        "resolution": "2160p",
+        "megapixels": 8,
     }
-    with ctx.models.upscale_models.upscale_image(upscale_req, project=project) as final:
+    with ctx.models.qwen_image_2.upscale(upscale_req, project=project) as final:
         final.download(dest=output_path)
     return output_path
 

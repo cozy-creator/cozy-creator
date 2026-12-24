@@ -106,7 +106,6 @@ pub const ALL_TARGETS: &[&str] = &[
     "sdxl/image",
     "sdxl/quantize",
     "sdxl/upscale",
-    "upscale-models/upscale_image",
 ];
 
 /// Every canonical target with package/function/internal metadata (sorted).
@@ -669,12 +668,6 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         function: "upscale",
         internal: false,
     },
-    TargetSpec {
-        target: "upscale-models/upscale_image",
-        package: "upscale-models",
-        function: "upscale_image",
-        internal: false,
-    },
 ];
 
 /// Look up a built-in [`TargetSpec`] by its exact canonical `package/function` target string.
@@ -911,10 +904,4 @@ pub mod sdxl {
     pub const IMAGE: &str = "sdxl/image";
     pub const QUANTIZE: &str = "sdxl/quantize";
     pub const UPSCALE: &str = "sdxl/upscale";
-}
-
-/// Canonical endpoint targets for `_/upscale-models`.
-pub mod upscale_models {
-    pub const PACKAGE: &str = "upscale-models";
-    pub const UPSCALE_IMAGE: &str = "upscale-models/upscale_image";
 }

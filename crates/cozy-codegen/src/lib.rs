@@ -159,9 +159,9 @@ mod tests {
     };
 
     #[test]
-    fn generates_all_27_models_with_unique_identifiers() {
+    fn generates_all_26_models_with_unique_identifiers() {
         let specs = sorted_specs(ALL_SPECS);
-        assert_eq!(specs.len(), 27);
+        assert_eq!(specs.len(), 26);
 
         let mut targets = HashSet::new();
         let mut req_names = HashSet::new();
@@ -208,12 +208,12 @@ mod tests {
             "\"flux.3-klein/image\"",
             "\"qwen-image-2/image\"",
             "\"minimax-h3/generate\"",
-            "\"upscale-models/upscale_image\"",
+            "\"qwen-image-2/upscale\"",
             "\"qwen4/ask\"",
             "export interface Flux3KleinImageRequest",
             "export interface QwenImage2ImageRequest",
             "export interface MinimaxH3GenerateRequest",
-            "export interface UpscaleModelsUpscaleImageRequest",
+            "export interface QwenImage2UpscaleRequest",
             "export interface Qwen4AskRequest",
             "export const MODEL_SPECS:",
             "export interface CozyModels",
@@ -233,11 +233,11 @@ mod tests {
             "MediaInput: TypeAlias = ScopedArtifact | ArtifactRef | Path | os.PathLike[str] | str",
             "ModelTarget: TypeAlias = Literal[",
             "FLUX_3_KLEIN_IMAGE: Final[Literal[\"flux.3-klein/image\"]] = \"flux.3-klein/image\"",
-            "UPSCALE_MODELS_UPSCALE_IMAGE: Final[Literal[\"upscale-models/upscale_image\"]] = \"upscale-models/upscale_image\"",
+            "QWEN_IMAGE_2_UPSCALE: Final[Literal[\"qwen-image-2/upscale\"]] = \"qwen-image-2/upscale\"",
             "class Flux3KleinImageRequest(TypedDict, total=False):",
             "class QwenImage2ImageRequest(TypedDict, total=False):",
             "class MinimaxH3GenerateRequest(TypedDict, total=False):",
-            "class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):",
+            "class QwenImage2UpscaleRequest(TypedDict, total=False):",
             "class Qwen4AskRequest(TypedDict, total=False):",
             "class CozyModels:",
             "def create_models(client: CozyClient) -> CozyModels:",
@@ -265,8 +265,8 @@ mod tests {
             "pub const ALL_TARGET_SPECS: &[TargetSpec] = &[",
             "pub mod flux_3_klein {",
             "pub const IMAGE: &str = \"flux.3-klein/image\";",
-            "pub mod upscale_models {",
-            "pub const UPSCALE_IMAGE: &str = \"upscale-models/upscale_image\";",
+            "pub mod qwen_image_2 {",
+            "pub const UPSCALE: &str = \"qwen-image-2/upscale\";",
             "pub mod qwen4 {",
             "pub const ASK: &str = \"qwen4/ask\";",
         ] {
@@ -281,12 +281,12 @@ mod tests {
         for expected in [
             "pub const ALL_TARGETS: &[&str] = &[",
             "pub struct Flux3KleinImageRequest {",
-            "pub struct UpscaleModelsUpscaleImageRequest {",
+            "pub struct QwenImage2UpscaleRequest {",
             "pub struct Qwen4AskRequest {",
             "impl ModelRequest for Flux3KleinImageRequest {",
             "pub struct CozyModels<'a> {",
             "pub fn flux_3_klein(&self) -> Flux3KleinModels<'a> {",
-            "pub fn upscale_models(&self) -> UpscaleModelsModels<'a> {",
+            "pub fn qwen_image_2(&self) -> QwenImage2Models<'a> {",
         ] {
             assert!(
                 rs_sdk.contains(expected),

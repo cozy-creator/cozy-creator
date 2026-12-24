@@ -479,7 +479,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
 
     // 3. Apply and render downstream upscale referencing `<edit_base.1>`.
     let upscale_yaml = format!(
-        "upscale_base:\n  kind: image\n  {}:\n    image: \"<edit_base.1>\"\n    resolution: 2160p\n",
+        "upscale_base:\n  kind: image\n  {}:\n    image: \"<edit_base.1>\"\n    megapixels: 8.0\n",
         config.upscale_tool
     );
     runner.run_ok_stdin(

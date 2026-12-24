@@ -9,14 +9,14 @@
 //! - `ctx.join_all(...)` parallel candidate fan-out with `flux.3-klein/image`
 //! - `ctx.llm().ask_json::<JudgeVerdict>(...)` structured VLM grading
 //! - RAII [`ScopedArtifact`] automatic early release of losing drafts on drop
-//! - Typed `ctx.models().upscale_models().upscale_image(...)` final 4K upscale
+//! - Typed `ctx.models().qwen_image_2().upscale(...)` final 8 MP upscale
 //! - `ctx.emit_output("hero_shot", &mut final_art)` persisting the final output
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
 use cozy_sdk::models::{
-    Flux3KleinImageRequest, UpscaleModelsUpscaleImageRequest, targets,
+    Flux3KleinImageRequest, QwenImage2UpscaleRequest, targets,
 };
 use cozy_sdk::{
     CozyCtx, CozyError, LlmRequest, LogLevel, ModelRequest, RewriteRequest, ScopedArtifact,
@@ -32,8 +32,8 @@ pub struct HeroShotParams {
     pub candidates: usize,
     #[serde(default = "default_aspect_ratio")]
     pub aspect_ratio: String,
-    #[serde(default = "default_resolution")]
-    pub resolution: String,
+    #[serde(default = "default_megapixels")]
+    pub megapixels: f64,
 }
 
 fn default_candidates() -> usize {
@@ -44,8 +44,8 @@ fn default_aspect_ratio() -> String {
     "16:9".to_owned()
 }
 
-fn default_resolution() -> String {
-    "2160p".to_owned()
+fn default_megapixels() -> f64 {
+    8.0
 }
 
 /// Structured JSON verdict returned by `ctx.llm().ask_json::<JudgeVerdict>(...)`.
@@ -66,7 +66,7 @@ pub struct HeroShotSummary {
 }
 
 /// Execute the full Hero-Shot pipeline: memoized rewrite -> parallel `flux.3-klein/image`
-/// fan-out -> VLM `ask_json` judging -> RAII cleanup of losing drafts -> `upscale-models/upscale_image`.
+/// fan-out -> VLM `ask_json` judging -> RAII cleanup of losing drafts -> `qwen-image-2/upscale`.
 pub async fn run_hero_shot(
     ctx: &CozyCtx,
     params: HeroShotParams,
@@ -177,14 +177,15 @@ pub async fn run_hero_shot(
         CozyError::validation("no_candidates", "all hero-shot candidate generations failed")
     })?;
 
-    // 4. Final 4K upscale using typed `upscale-models/upscale_image`.
+    // 4. Final 8 MP upscale using typed `qwen-image-2/upscale`.
     ctx.progress("upscale", Some(0.85), Some("Upscaling winning hero shot"));
     let mut upscaled = ctx
         .models()
-        .upscale_models()
-        .upscale_image(UpscaleModelsUpscaleImageRequest {
+        .qwen_image_2()
+        .upscale(QwenImage2UpscaleRequest {
             image: (&winner).into(),
-            resolution: Some(params.resolution),
+            megapixels: Some(params.megapixels),
+            ..Default::default()
         })
         .await?
         .into_artifact()?;
@@ -260,7 +261,7 @@ mod tests {
                                 }
                             }));
                         }
-                        if target == "upscale-models/upscale_image" {
+                        if target == "qwen-image-2/upscale" {
                             return Json(json!({
                                 "run": {
                                     "id": format!("run-{id}"),
@@ -326,7 +327,7 @@ mod tests {
                 concept: "Editorial studio portrait".into(),
                 candidates: 3,
                 aspect_ratio: "16:9".into(),
-                resolution: "2160p".into(),
+                megapixels: 8.into(),
             },
         )
         .await

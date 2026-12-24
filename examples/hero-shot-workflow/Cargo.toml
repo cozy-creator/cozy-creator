@@ -1,6 +1,6 @@
 [package]
 name = "hero-shot-workflow"
-description = "Canonical dual-target Cozy workflow example (flux.3-klein + LLM judge + upscale-models)"
+description = "Canonical dual-target Cozy workflow example (flux.3-klein + LLM judge + qwen-image-2/upscale)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

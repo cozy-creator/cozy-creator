@@ -50,9 +50,9 @@ const verdict = await cozy.askJson<{ passed: boolean; score: number }>({
 
 if (verdict.passed) {
   await using finalImg = (
-    await cozy.models.upscale_models.upscale_image({
+    await cozy.models.qwen_image_2.upscale({
       image: draft,
-      resolution: "2160p",
+      megapixels: 8,
     })
   ).artifact;
   await finalImg.download("hero_shot.png");

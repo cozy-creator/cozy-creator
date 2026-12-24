@@ -455,7 +455,6 @@ fn is_post_processor(tool: &CatalogTool, constraints: PromptConstraints) -> bool
     if func == "upscale"
         || func == "upscale_image"
         || func == "super_resolve"
-        || pkg == "upscale-models"
         || pkg == "relayvsr"
     {
         return !constraints.wants_upscale;

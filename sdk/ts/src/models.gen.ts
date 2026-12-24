@@ -143,7 +143,6 @@ export type ModelTarget =
   | "sdxl/image"
   | "sdxl/quantize"
   | "sdxl/upscale"
-  | "upscale-models/upscale_image"
 ;
 
 /** Canonical target constants grouped by model and entrypoint. */
@@ -292,9 +291,6 @@ export const MODEL_TARGETS = {
     image: "sdxl/image",
     quantize: "sdxl/quantize",
     upscale: "sdxl/upscale",
-  },
-  upscale_models: {
-    upscale_image: "upscale-models/upscale_image",
   },
 } as const;
 
@@ -1322,17 +1318,6 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: ["stable-diffusion-xl"],
-  },
-  "upscale-models/upscale_image": {
-    target: "upscale-models/upscale_image",
-    package: "upscale-models",
-    function: "upscale_image",
-    title: "Upscale Models",
-    summary: "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.",
-    runtime: "strassen",
-    output: "image",
-    internal: false,
-    aliases: ["upscale-dat2"],
   },
 } as const;
 
@@ -2471,12 +2456,6 @@ export interface SdxlUpscaleRequest {
   seed?: number | null;
 }
 
-/** Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it. */
-export interface UpscaleModelsUpscaleImageRequest {
-  image: ModelMediaInput;
-  resolution?: "1080p" | "1440p" | "2160p";
-}
-
 /** Mapping from canonical `ModelTarget` to its typed request interface. */
 export interface ModelRequestMap {
   "anima/generate": AnimaGenerateRequest;
@@ -2572,7 +2551,6 @@ export interface ModelRequestMap {
   "sdxl/image": SdxlImageRequest;
   "sdxl/quantize": SdxlQuantizeRequest;
   "sdxl/upscale": SdxlUpscaleRequest;
-  "upscale-models/upscale_image": UpscaleModelsUpscaleImageRequest;
 }
 
 /** Typed request payload for a canonical `ModelTarget`. */
@@ -2759,9 +2737,6 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: SdxlQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: SdxlUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
-  readonly upscale_models: {
-    readonly upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-  };
 }
 
 /** Bind typed model endpoint helpers to a `CozyClient` instance. */
@@ -2911,9 +2886,6 @@ export function createModels(client: CozyClient): CozyModels {
       image: <TJson = JsonValue>(input?: SdxlImageRequest, options?: ModelCallOptions) => client.run<TJson>("sdxl/image", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: SdxlQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("sdxl/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: SdxlUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("sdxl/upscale", { ...options, input: toRawInput(input) }),
-    },
-    upscale_models: {
-      upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("upscale-models/upscale_image", { ...options, input: toRawInput(input) }),
     },
   };
 }

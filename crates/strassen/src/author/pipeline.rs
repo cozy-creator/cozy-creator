@@ -89,7 +89,7 @@ pub struct Tiled2dConfig {
     pub overlap_y: usize,
     /// Horizontal overlap band in input pixels for linear feather seam blending.
     pub overlap_x: usize,
-    /// Output spatial scale factor (`1` for VAEs/BiRefNet, `2` or `4` for DAT2 upscalers).
+    /// Output spatial scale factor (`1` for VAEs/BiRefNet, `2` or `4` for super-resolution).
     pub scale_factor: usize,
     /// Minimum tile dimension allowed during automatic OOM-triggered tile halving.
     pub min_tile_size: usize,

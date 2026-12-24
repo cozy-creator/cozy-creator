@@ -370,7 +370,7 @@ impl LoadedConstruction {
     /// releases ephemeral GPU buffers, captured CUDA graph `DeviceBuf`s, shared VAE
     /// strong refs, and targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) while
     /// keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
-    /// (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`), drops the runner outside the lock (`EvictedToCold`)
+    /// (`BiRefNet`, `FaceIdentity`), drops the runner outside the lock (`EvictedToCold`)
     /// so non-VMM GPU weights are genuinely freed instead of becoming un-evictable `HostRam` zombies.
     fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> WarmDemoteOutcome {
         #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -5873,7 +5873,7 @@ impl ExecutorSession {
                 // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
                 // while keeping pre-packed host-RAM weight regions alive within the safe host-RAM
                 // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
-                // untouched. Non-VMM runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to
+                // untouched. Non-VMM runners (`BiRefNet`, `FaceIdentity`) drop to
                 // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
@@ -8500,11 +8500,11 @@ pub(crate) fn estimate_reference_tokens(width: u32, height: u32, ref_image_count
 /// Whether a model family's GPU runner uses VMM weight paging and can cleanly demote GPU weights
 /// to warm host RAM (`Map(Level::Ram)`) without stranding non-VMM GPU buffers.
 ///
-/// Utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to `Cold` on demotion
+/// Utility runners (`BiRefNet`, `FaceIdentity`) drop to `Cold` on demotion
 /// rather than staging host-RAM demotion snapshots.
 #[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
 fn family_supports_host_ram_demotion(family: &str) -> bool {
-    !matches!(family, "bi-ref-net" | "upscale-dat2" | "face-identity")
+    !matches!(family, "bi-ref-net" | "face-identity")
 }
 
 /// Minimum GPU driver/context overhead subtracted from `total_vram_bytes` when capping demanded
@@ -16121,7 +16121,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn non_vmm_utility_families_cannot_demote_to_host_ram_and_evict_to_cold() {
-        for fam in ["bi-ref-net", "upscale-dat2", "face-identity"] {
+        for fam in ["bi-ref-net", "face-identity"] {
             assert!(
                 !family_supports_host_ram_demotion(fam),
                 "non-VMM utility family `{fam}` must evict to Cold instead of stranding HostRam"

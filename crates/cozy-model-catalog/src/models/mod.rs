@@ -38,7 +38,6 @@ packages! {
     relayvsr,
     rmbg_3,
     sdxl,
-    upscale_models,
     qwen3,
     qwen3_5,
     qwen3_6,

@@ -720,9 +720,6 @@ STRASSEN_EXPORT int64_t cudnn_sdpa_workspace_bytes(int batch, int heads, int seq
 STRASSEN_KERNEL(fn_type = "FnStrassenCudnnSetCacheDir", unit = "shims/cudnn_fe.cpp", group = "cudnn", precision = "cudnn", sm = "all", os = "all")
 STRASSEN_EXPORT CuResult cudnn_set_cache_dir(const uint8_t* path_utf8, size_t path_len);
 
-STRASSEN_KERNEL(fn_type = "FnStrassenAimGateFuseF32", unit = "custom/dat2.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "f32")
-STRASSEN_EXPORT CuResult dat2_aim_gate_f32(const void* attened_blc, const void* conv_nchw, const void* c_map, const void* s_map, void* out_blc, int batch, int channels, int64_t hw, int swapped, cudaStream_t stream);
-
 STRASSEN_KERNEL(fn_type = "FnStrassenDeformIm2Col", unit = "custom/conv2d.cu", group = "conv_vae", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult deformable_im2col_bf16(const void* input, const void* offset, const void* mask, void* col, int batch, int c_in, int h_in, int w_in, int k_h, int k_w, int pad_h, int pad_w, int stride_h, int stride_w, int dil_h, int dil_w, int offset_groups, int h_out, int w_out, int h_out_start, int strip_h, cudaStream_t stream);
 
@@ -1293,7 +1290,6 @@ STRASSEN_BUNDLE_FIELD(mul_bf16, mul_bf16, false)
 STRASSEN_BUNDLE_FIELD(mul_f32, mul_f32, false)
 STRASSEN_BUNDLE_FIELD(l2_normalize_rows_f32, l2_normalize_f32, false)
 STRASSEN_BUNDLE_FIELD(scale_softmax_rows_f32, scaled_softmax_f32, false)
-STRASSEN_BUNDLE_FIELD(aim_gate_fuse_f32, dat2_aim_gate_f32, false)
 STRASSEN_BUNDLE_FIELD(group_norm_f16, group_norm_f16, false)
 STRASSEN_BUNDLE_FIELD(im2col_nchw_strip_f16, im2col_f16, false)
 STRASSEN_BUNDLE_FIELD(bias_nhwc_to_nchw_strip_f16, nhwc_to_nchw_add_bias_f16, false)

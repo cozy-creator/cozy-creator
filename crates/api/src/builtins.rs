@@ -55,7 +55,6 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
-    "_/upscale-models",
 ];
 
 /// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.
@@ -106,7 +105,7 @@ impl std::error::Error for BuiltinUnavailable {}
 pub struct BuiltinPackage {
     /// Canonical Hub package name (`_/flux-2`).
     pub package: &'static str,
-    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`, `_/upscale-dat2`).
+    /// Additional accepted package names / legacy spellings (`_/flux-3-klein`).
     pub aliases: &'static [&'static str],
     /// Canonical release version of the `cozy.package/1` manifest.
     pub release: &'static str,
@@ -531,7 +530,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 27);
+        assert_eq!(BUILTINS.len(), 26);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -627,10 +626,6 @@ mod tests {
         assert_eq!(
             find("flux-3-klein").map(|b| b.package),
             Some("_/flux.3-klein")
-        );
-        assert_eq!(
-            find("upscale-dat2").map(|b| b.package),
-            Some("_/upscale-models")
         );
         assert_eq!(
             find_by_application("h3:app").map(|b| b.package),
@@ -1610,14 +1605,11 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 11);
+        assert_eq!(actual_servable.len(), 10);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
-            "_/upscale-models",
-            "upscale-dat2/upscale",
-            "upscale-models/upscale_image",
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",

@@ -146,7 +146,6 @@ ModelTarget: TypeAlias = Literal[
     "sdxl/image",
     "sdxl/quantize",
     "sdxl/upscale",
-    "upscale-models/upscale_image",
 ]
 
 ANIMA_GENERATE: Final[Literal["anima/generate"]] = "anima/generate"
@@ -242,7 +241,6 @@ SDXL_GENERATE: Final[Literal["sdxl/generate"]] = "sdxl/generate"
 SDXL_IMAGE: Final[Literal["sdxl/image"]] = "sdxl/image"
 SDXL_QUANTIZE: Final[Literal["sdxl/quantize"]] = "sdxl/quantize"
 SDXL_UPSCALE: Final[Literal["sdxl/upscale"]] = "sdxl/upscale"
-UPSCALE_MODELS_UPSCALE_IMAGE: Final[Literal["upscale-models/upscale_image"]] = "upscale-models/upscale_image"
 
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     ANIMA_GENERATE,
@@ -338,7 +336,6 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     SDXL_IMAGE,
     SDXL_QUANTIZE,
     SDXL_UPSCALE,
-    UPSCALE_MODELS_UPSCALE_IMAGE,
 )
 
 MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
@@ -1364,17 +1361,6 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": ("stable-diffusion-xl",),
-    },
-    UPSCALE_MODELS_UPSCALE_IMAGE: {
-        "target": UPSCALE_MODELS_UPSCALE_IMAGE,
-        "package": "upscale-models",
-        "function": "upscale_image",
-        "title": "Upscale Models",
-        "summary": "A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it.",
-        "runtime": "strassen",
-        "output": "image",
-        "internal": False,
-        "aliases": ("upscale-dat2",),
     },
 }
 
@@ -3049,13 +3035,6 @@ class SdxlUpscaleRequest(TypedDict, total=False):
     megapixels: Literal[2, 4, 8]
     denoise: float
     seed: int | None
-
-
-class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):
-    """Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it."""
-
-    image: MediaInput
-    resolution: Literal["1080p", "1440p", "2160p"]
 
 
 class AnimaModels:
@@ -6309,46 +6288,6 @@ class SdxlModels:
         )
 
 
-class UpscaleModelsModels:
-    """Typed endpoint helpers for `_/upscale-models`."""
-
-    def __init__(self, client: CozyClient) -> None:
-        self._client = client
-
-    def upscale_image(
-        self,
-        request: UpscaleModelsUpscaleImageRequest,
-        *,
-        project: str | None = None,
-        on: str | Sequence[str] | None = None,
-        hub: str | None = None,
-        schema: JsonObject | None = None,
-        loras: Sequence[str] | None = None,
-        gpus: int | None = None,
-        lane: str | None = None,
-        idempotency_key: str | None = None,
-        wait: bool = True,
-        on_event: EventCallback | None = None,
-        timeout: float | None = None,
-    ) -> RunResult:
-        """Invoke `upscale-models/upscale_image`."""
-        return self._client.run(
-            UPSCALE_MODELS_UPSCALE_IMAGE,
-            request,
-            project=project,
-            on=on,
-            hub=hub,
-            schema=schema,
-            loras=loras,
-            gpus=gpus,
-            lane=lane,
-            idempotency_key=idempotency_key,
-            wait=wait,
-            on_event=on_event,
-            timeout=timeout,
-        )
-
-
 class CozyModels:
     """Typed endpoint helpers for every built-in Cozy model."""
 
@@ -6379,7 +6318,6 @@ class CozyModels:
         self.relayvsr: Final[RelayvsrModels] = RelayvsrModels(client)
         self.rmbg_3: Final[Rmbg3Models] = Rmbg3Models(client)
         self.sdxl: Final[SdxlModels] = SdxlModels(client)
-        self.upscale_models: Final[UpscaleModelsModels] = UpscaleModelsModels(client)
 
 
 def create_models(client: CozyClient) -> CozyModels:
@@ -6684,8 +6622,5 @@ __all__: list[str] = [
     "SdxlModels",
     "SdxlQuantizeRequest",
     "SdxlUpscaleRequest",
-    "UPSCALE_MODELS_UPSCALE_IMAGE",
-    "UpscaleModelsModels",
-    "UpscaleModelsUpscaleImageRequest",
     "create_models",
 ]

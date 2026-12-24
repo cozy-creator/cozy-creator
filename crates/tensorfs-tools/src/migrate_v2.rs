@@ -45,7 +45,6 @@ pub const COZY_ARCH_MINIMAX_H3_AUDIO_VAE: &str = "cozy.minimax_h3.audio_vae/1";
 pub const COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER: &str = "cozy.minimax_h3.latent_upscaler/1";
 pub const COZY_ARCH_AUTOENCODER_KL: &str = "cozy.autoencoder_kl.vae/1";
 pub const COZY_ARCH_BIREFNET: &str = "cozy.birefnet/1";
-pub const COZY_ARCH_UPSCALE_DAT2: &str = "cozy.upscale_dat2/1";
 pub const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
 pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
 pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
@@ -2124,14 +2123,6 @@ fn detect_cozy_arch(
         return Ok(COZY_ARCH_BIREFNET);
     }
 
-    // 8b. Upscale DAT2 (`the-database/illustrationjanai-v3detail-dat2`, `phhofm/4xbhi-dat2-real`)
-    if has("conv_first.weight")
-        && has("before_RG.1.weight")
-        && has("layers.0.blocks.0.norm1.weight")
-    {
-        return Ok(COZY_ARCH_UPSCALE_DAT2);
-    }
-
     // 9. Qwen4 / Qwen3.5 / Qwen3-VL / Qwen3 LLMs & Vision
     let cfg_arch = comp
         .config
@@ -2227,7 +2218,6 @@ fn synthesize_config_for_arch(
         COZY_ARCH_MINIMAX_H3_AUDIO_VAE => Ok(synth_h3_audio_vae_config(comp)),
         COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER => Ok(synth_h3_latent_upscaler_config(comp)),
         COZY_ARCH_BIREFNET => Ok(synth_birefnet_config(comp)),
-        COZY_ARCH_UPSCALE_DAT2 => synth_dat2_config(comp),
         COZY_ARCH_QWEN3_LM
         | COZY_ARCH_QWEN3_VL_LM
         | COZY_ARCH_QWEN3_5_LM
@@ -2929,126 +2919,6 @@ fn synth_h3_latent_upscaler_config(comp: &Component) -> Config {
     out
 }
 
-fn synth_dat2_config(comp: &Component) -> Result<Config> {
-    let shapes = shape_map(comp);
-    let first = shapes
-        .get("conv_first.weight")
-        .filter(|s| s.len() == 4)
-        .ok_or_else(|| bad("DAT2 component missing 4D conv_first.weight"))?;
-    let embed_dim = first[0];
-    let in_chans = first[1];
-    let mut num_layers = 0u64;
-    while shapes.contains_key(&format!("layers.{num_layers}.blocks.0.norm1.weight")) {
-        num_layers += 1;
-    }
-    if num_layers == 0 {
-        return Err(bad("DAT2 component has zero residual groups"));
-    }
-    let mut depth = Vec::with_capacity(num_layers as usize);
-    let mut num_heads = Vec::with_capacity(num_layers as usize);
-    for i in 0..num_layers {
-        let mut d = 0u64;
-        while shapes.contains_key(&format!("layers.{i}.blocks.{d}.norm1.weight")) {
-            d += 1;
-        }
-        depth.push(d);
-        let heads = if d >= 2 {
-            shapes
-                .get(&format!("layers.{i}.blocks.1.attn.temperature"))
-                .and_then(|s| s.first().copied())
-                .ok_or_else(|| bad(format!("DAT2 layers.{i}.blocks.1.attn.temperature missing")))?
-        } else {
-            shapes
-                .get(&format!("layers.{i}.blocks.0.attn.attns.0.pos.pos3.2.weight"))
-                .and_then(|s| s.first().copied())
-                .map(|h| h * 2)
-                .ok_or_else(|| bad(format!("DAT2 layers.{i}.blocks.0 pos3.2.weight missing")))?
-        };
-        num_heads.push(heads);
-    }
-    let resi_connection = if shapes.contains_key("conv_after_body.weight") {
-        "one_conv"
-    } else if shapes.contains_key("conv_after_body.4.weight") {
-        "three_conv"
-    } else {
-        return Err(bad("DAT2 missing conv_after_body.{weight,4.weight}"));
-    };
-    let (upsampler, scale, num_feat) = if !shapes.contains_key("conv_last.weight") {
-        let up = shapes
-            .get("upsample.0.weight")
-            .filter(|s| s.len() == 4 && in_chans > 0 && s[0] % in_chans == 0)
-            .ok_or_else(|| bad("DAT2 pixelshuffledirect missing valid upsample.0.weight"))?;
-        let s = (up[0] / in_chans).isqrt();
-        ("pixel_shuffle_direct", s.max(1), up[1])
-    } else {
-        let mut s = 1u64;
-        for i in (0..10).step_by(2) {
-            let Some(step) = shapes.get(&format!("upsample.{i}.weight")) else {
-                break;
-            };
-            if step.len() == 4 && step[1] > 0 && step[0] % step[1] == 0 {
-                s = s.saturating_mul((step[0] / step[1]).isqrt().max(1));
-            }
-        }
-        let nf = shapes
-            .get("conv_before_upsample.0.weight")
-            .filter(|st| st.len() == 4)
-            .map(|st| st[0])
-            .or_else(|| {
-                shapes
-                    .get("conv_last.weight")
-                    .filter(|st| st.len() == 4)
-                    .map(|st| st[1])
-            })
-            .unwrap_or(64);
-        ("pixel_shuffle", s, nf)
-    };
-    let expansion_factor = shapes
-        .get("layers.0.blocks.0.ffn.fc1.weight")
-        .filter(|s| s.len() == 2 && embed_dim > 0)
-        .map_or(2.0, |s| (s[0] as f64) / (embed_dim as f64));
-    let qkv_bias = shapes.contains_key("layers.0.blocks.0.attn.qkv.bias");
-    let img_size = shapes
-        .get("layers.0.blocks.2.attn.attn_mask_0")
-        .filter(|s| s.len() >= 2)
-        .map_or(64, |s| s[0].saturating_mul(s[1]).isqrt());
-    let split_size: [u64; 2] = match (
-        shapes.get("layers.0.blocks.0.attn.attns.0.rpe_biases"),
-        shapes.get("layers.0.blocks.0.attn.attns.0.relative_position_index"),
-    ) {
-        (Some(o), Some(idx)) if o.len() == 2 && idx.len() == 2 && idx[0] == idx[1] => {
-            let product = idx[0];
-            let offsets_len = o[0];
-            let four_p1 = product.saturating_mul(4).saturating_add(1);
-            if four_p1 >= offsets_len && (four_p1 - offsets_len) % 2 == 0 {
-                let total = (four_p1 - offsets_len) / 2;
-                let disc = total.saturating_mul(total).saturating_sub(product.saturating_mul(4));
-                let root = disc.isqrt();
-                [(total.saturating_sub(root)) / 2, (total.saturating_add(root)) / 2]
-            } else {
-                [8, 32]
-            }
-        }
-        _ => [8, 32],
-    };
-
-    let mut out = Config::new();
-    out.insert("img_size".into(), json!(img_size));
-    out.insert("in_chans".into(), json!(in_chans));
-    out.insert("embed_dim".into(), json!(embed_dim));
-    out.insert("num_feat".into(), json!(num_feat));
-    out.insert("split_size".into(), json!(split_size));
-    out.insert("depth".into(), json!(depth));
-    out.insert("num_heads".into(), json!(num_heads));
-    out.insert("expansion_factor".into(), json!(expansion_factor));
-    out.insert("qkv_bias".into(), json!(qkv_bias));
-    out.insert("resi_connection".into(), json!(resi_connection));
-    out.insert("upsampler".into(), json!(upsampler));
-    out.insert("scale".into(), json!(scale));
-    out.insert("img_range".into(), json!(1.0));
-    Ok(out)
-}
-
 fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
     let shapes: BTreeMap<String, Vec<u64>> = comp
         .tensors
@@ -3616,9 +3486,6 @@ fn is_training_only_tensor(arch: &str, canonical_key: &str, has_decoder: bool) -
     {
         return true;
     }
-    if arch == COZY_ARCH_UPSCALE_DAT2 && canonical_key.contains(".attn_mask_") {
-        return true;
-    }
     if has_decoder && canonical_key.starts_with("vocoder.") {
         return true;
     }
@@ -3772,7 +3639,6 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("tencent/hunyuan-image-3-instruct-distil@0.1.1", "hunyuan-image-3"),
     ("tencent/hy-nomas@0.1.0", "hy-nomas"),
     ("tencent/hy-nomas-qwen2-5-vl-7b@0.1.0", "hy-nomas"),
-    ("the-database/illustrationjanai-v3detail-dat2@0.1.0", "upscale-models"),
     ("thedeoxen/moss-image-canny-controlnet@0.1.0", "moss-image"),
     ("thedeoxen/moss-image-depth-controlnet@0.1.0", "moss-image"),
     ("thedeoxen/moss-image-lineart-controlnet@0.1.0", "moss-image"),
@@ -4025,9 +3891,6 @@ fn target_arch_hints(model_id: &str) -> Vec<String> {
     let m = model_id.to_ascii_lowercase();
     if m.contains("birefnet") {
         return vec![COZY_ARCH_BIREFNET.into()];
-    }
-    if m.contains("dat2") {
-        return vec![COZY_ARCH_UPSCALE_DAT2.into()];
     }
     if m.contains("h3-latent-upscaler") {
         return vec![
@@ -4931,7 +4794,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_v1_hf_qwen3_vl_and_bare_lora_and_dat2_and_h3_companions_classify_cleanly() {
+    fn migrate_v1_hf_qwen3_vl_and_bare_lora_and_h3_companions_classify_cleanly() {
         let make_tensor = |key: &str, shape: Vec<u64>| Tensor {
             key: key.into(),
             dtype: Dtype::BF16,
@@ -5031,37 +4894,5 @@ mod tests {
             detect_cozy_arch(&meta_comp, &[], &Metadata::new()).unwrap(),
             COZY_ARCH_METADATA
         );
-
-        // 5. Upscale DAT2 (`illustrationjanai-v3detail-dat2`)
-        let dat2 = Component {
-            name: "model".into(),
-            class: ClassRef::default(),
-            config: Config::new(),
-            tensors: vec![
-                make_tensor("conv_first.weight", vec![32, 3, 3, 3]),
-                make_tensor("before_RG.1.weight", vec![32]),
-                make_tensor("layers.0.blocks.0.norm1.weight", vec![32]),
-                make_tensor("layers.0.blocks.0.attn.attns.0.pos.pos3.2.weight", vec![1, 2]),
-                make_tensor("layers.0.blocks.0.attn.attns.0.rpe_biases", vec![21, 2]),
-                make_tensor("layers.0.blocks.0.attn.attns.0.relative_position_index", vec![8, 8]),
-                make_tensor("layers.0.blocks.0.ffn.fc1.weight", vec![64, 32]),
-                make_tensor("conv_after_body.weight", vec![32, 32, 3, 3]),
-                make_tensor("conv_before_upsample.0.weight", vec![16, 32, 3, 3]),
-                make_tensor("upsample.0.weight", vec![64, 16, 3, 3]),
-                make_tensor("conv_last.weight", vec![3, 16, 3, 3]),
-            ],
-            assets: BTreeMap::new(),
-            config_file: None,
-        };
-        assert_eq!(
-            detect_cozy_arch(&dat2, &[], &Metadata::new()).unwrap(),
-            COZY_ARCH_UPSCALE_DAT2
-        );
-        let dat2_cfg = synth_dat2_config(&dat2).unwrap();
-        assert_eq!(dat2_cfg.get("embed_dim"), Some(&json!(32)));
-        assert_eq!(dat2_cfg.get("split_size"), Some(&json!([2, 4])));
-        assert_eq!(dat2_cfg.get("scale"), Some(&json!(2)));
-        assert_eq!(dat2_cfg.get("resi_connection"), Some(&json!("one_conv")));
-        assert_eq!(dat2_cfg.get("upsampler"), Some(&json!("pixel_shuffle")));
     }
 }

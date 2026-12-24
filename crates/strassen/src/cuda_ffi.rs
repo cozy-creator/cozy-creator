@@ -12324,7 +12324,7 @@ impl StrassenConvVaeOps {
     }
 
     // ------------------------------------------------------------------------
-    // Optional vision & strict-FP32 ops (BiRefNet BF16 + DAT2 FP32)
+    // Optional vision & strict-FP32 ops (BF16 + FP32)
     // ------------------------------------------------------------------------
 
     fn missing_sym(name: &str) -> Error {
@@ -13382,41 +13382,6 @@ impl StrassenConvVaeOps {
                 num_heads as c_int,
                 rows_per_head as c_int,
                 cols as c_int,
-                stream.raw(),
-            )
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn aim_gate_fuse_f32(
-        &self,
-        attened_blc: CuDevicePtr,
-        conv_nchw: CuDevicePtr,
-        c_map: CuDevicePtr,
-        s_map: CuDevicePtr,
-        out_blc: CuDevicePtr,
-        batch: usize,
-        channels: usize,
-        hw: usize,
-        swapped: bool,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let f = self
-            .cv()
-            .aim_gate_fuse_f32
-            .ok_or_else(|| Self::missing_sym("dat2_aim_gate_f32"))?;
-        // SAFETY: Caller supplies valid F32 device buffers sized for DAT2 AIM fusion.
-        check_cu("dat2_aim_gate_f32", unsafe {
-            f(
-                attened_blc as *const c_void,
-                conv_nchw as *const c_void,
-                c_map as *const c_void,
-                s_map as *const c_void,
-                out_blc as *mut c_void,
-                batch as c_int,
-                channels as c_int,
-                hw as i64,
-                c_int::from(swapped),
                 stream.raw(),
             )
         })

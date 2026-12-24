@@ -89,7 +89,7 @@ pub enum Window {
     None,
 }
 
-/// Tile blending accumulation precision (`API-REVISION.md` A12 — e.g. `Accum::F64` for DAT2 `_tiles`).
+/// Tile blending accumulation precision (`API-REVISION.md` A12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accum {
@@ -183,7 +183,7 @@ pub struct Tile {
     ///
     /// When `Some(edges)`, interior tile edges taper across `edges[axis]` pixels via the open
     /// ramp `(d + 1) / (edge + 1)` while non-overlapping interior pixels and outer image
-    /// boundaries stay flat `1.0` (e.g. `edge = overlap * scale` for DAT2).
+    /// boundaries stay flat `1.0` (e.g. `edge = overlap * scale` for upscaling).
     /// When `None`, defaults to `(dst.extent[axis] / 2).max(1)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp_edge: Option<Vec<usize>>,
@@ -211,7 +211,7 @@ impl Tile {
 /// pixels, with origins evenly spaced via IEEE-754 `round_ties_even` and the final tile flush
 /// with `side`.
 ///
-/// Matches upstream DAT2 `_tiles` (`TILE = 512`, `OVERLAP = 32`, `ALIGN = 32`):
+/// For example (`TILE = 512`, `OVERLAP = 32`, `ALIGN = 32`):
 /// - If `side <= tile`, returns `(vec![0], side)` (single tile).
 /// - Otherwise, returns `(origins, tile_size)` with `origins.len() >= 2`, `origins[0] == 0`,
 ///   `origins.last() + tile_size == side`, and every adjacent overlap `>= overlap`.
@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn window_weight_1d_explicit_edge_keeps_interior_flat_and_ramps_overlap_only() {
-        // 512 px DAT2 tile at 4x scale -> len=2048, overlap=32 -> edge=128.
+        // 512 px tile at 4x scale -> len=2048, overlap=32 -> edge=128.
         let len = 2048usize;
         let edge = 128usize;
 
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(plan_tile_axis(512, 512, 32, 32).unwrap(), (vec![0], 512));
         assert_eq!(plan_tile_axis(300, 512, 32, 32).unwrap(), (vec![0], 300));
 
-        // Upstream DAT2 example: 1024 px takes three 384-px tiles (not 512s at 0, 480, 512).
+        // Overlap example: 1024 px takes three 384-px tiles (not 512s at 0, 480, 512).
         assert_eq!(
             plan_tile_axis(1024, 512, 32, 32).unwrap(),
             (vec![0, 320, 640], 384)
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn grid_2d_aligned_f64_accum_blends_smoothly_without_interior_distortion() {
         let plan = TilePlan::grid_2d_aligned(
-            "dat2_test",
+            "tile_test",
             24,
             20,
             16,

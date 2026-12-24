@@ -50,7 +50,7 @@ pub use models::CATALOG;
 pub const ALL_SPECS: &[&ModelSpec] = CATALOG;
 
 /// Look up a built-in [`ModelSpec`] by canonical package id (`_/flux-2`), short name (`flux-2`),
-/// versioned ref (`_/flux-2@0.13.2`), or alias (`flux-3-klein`, `upscale-dat2`).
+/// versioned ref (`_/flux-2@0.13.2`), or alias (`flux-3-klein`).
 pub fn find_spec(id_or_alias: &str) -> Option<&'static ModelSpec> {
     CATALOG
         .iter()
@@ -96,10 +96,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_27_unique_builtin_models() {
-        assert_eq!(CATALOG.len(), 27);
-        assert_eq!(ALL_SPECS.len(), 27);
-        assert_eq!(strassen_specs().count(), 23);
+    fn catalog_contains_all_26_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 26);
+        assert_eq!(ALL_SPECS.len(), 26);
+        assert_eq!(strassen_specs().count(), 22);
         assert_eq!(llm_specs().count(), 4);
 
         let mut ids = HashSet::new();
@@ -221,10 +221,6 @@ mod tests {
             find_spec("flux-3-klein").map(|s| s.id),
             Some("_/flux.3-klein")
         );
-        assert_eq!(
-            find_spec("upscale-dat2").map(|s| s.id),
-            Some("_/upscale-models")
-        );
         assert_eq!(find_spec("qwen-4").map(|s| s.id), Some("_/qwen4"));
         assert_eq!(
             find_spec_by_application("h3:app").map(|s| s.id),
@@ -322,11 +318,11 @@ mod tests {
         assert_eq!(targets::qwen_image_2::IMAGE, "qwen-image-2/image");
         assert_eq!(targets::qwen4::ASK, "qwen4/ask");
         assert_eq!(
-            targets::upscale_models::UPSCALE_IMAGE,
-            "upscale-models/upscale_image"
+            targets::qwen_image_2::UPSCALE,
+            "qwen-image-2/upscale"
         );
         assert!(targets::is_known_target(
-            targets::upscale_models::UPSCALE_IMAGE
+            targets::qwen_image_2::UPSCALE
         ));
         assert!(!targets::is_known_target("seedvr/upscale"));
         assert!(targets::find_target("flux.3-klein/image").is_some());

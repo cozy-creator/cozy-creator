@@ -228,7 +228,7 @@ set(TABLE_DEFINES "")
 # 1. sk_exact: IEEE-754 exact custom kernels (NEVER pass --use_fast_math)
 set(EXACT_SOURCES "")
 foreach(_u norm adaln rope residual activation sampling flash_attention window_attention
-    conv1d conv2d conv3d resample elementwise layout flux2_vae dat2
+    conv1d conv2d conv3d resample elementwise layout flux2_vae
     gemm_nvfp4 moe lora_bake qkv_norm_rope_quantize residual_rms_norm_adaln_quantize
     flash_attention_fp16acc attention_quantize block_sparse_select block_sparse_merge
     attention_int8_mma attention_int8_fp8_wgmma attention_fp8_tcgen05 quantize_activations)

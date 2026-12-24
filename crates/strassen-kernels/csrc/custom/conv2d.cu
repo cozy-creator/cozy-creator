@@ -166,7 +166,7 @@ __global__ void conv2d_depthwise_kernel(
 }
 
 // ============================================================================
-// 10. Shared Vision Kernels (BiRefNet BF16 + DAT2 FP32):
+// 10. Shared Vision Kernels (BF16 + FP32):
 //     Deformable im2col, Windowed Attention, Window Partition/Unpartition,
 //     Unary activations, Eval BatchNorm2d, Bilinear Resize, Spatial Gate,
 //     AdaptiveAvgPool2d(1x1), Elementwise Mul, L2 Norm, Scaled Softmax, AIM Fuse

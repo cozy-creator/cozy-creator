@@ -3377,7 +3377,7 @@ impl<'r> Request<'r> {
     /// - `Accum::F32` runs 100% device-resident via `Ops` (`slice` + `expand` + `mul` + `add` +
     ///   `write_slice`) for arbitrary 1D/2D/3D/ND spatial tiles with **0 B readback**!
     /// - `Accum::F64` slices and executes tiles on device, then accumulates tile outputs in strict
-    ///   `f64` when requested (e.g. DAT2 `_tiles`).
+    ///   `f64` when requested.
     /// - Geometry is fixed per request and never altered silently by memory pressure.
     pub fn tile_map<F>(
         &mut self,

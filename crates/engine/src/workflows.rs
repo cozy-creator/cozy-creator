@@ -3138,8 +3138,8 @@ mod tests {
     (data (i32.const 110) "step 1")
     (data (i32.const 130) "flux-2/generate")
     (data (i32.const 160) "{\"prompt\":\"hi\"}")
-    (data (i32.const 190) "upscale-dat2/upscale")
-    (data (i32.const 220) "{\"scale\":2}")
+    (data (i32.const 190) "qwen-image-2/upscale")
+    (data (i32.const 220) "{\"image\":\"draft\"}")
     (data (i32.const 250) "final")
     (data (i32.const 320) "{\"steps\":2}")
     (func (export "run") (param $p_ptr i32) (param $p_len i32) (result i32)
@@ -3152,8 +3152,8 @@ mod tests {
       ;; Grab artifact 0 handle from call-output (retptr+12 = artifacts.ptr) and immediately drop it (RAII lease release!)
       (local.set $art1 (i32.load (i32.load (i32.const 2060))))
       (call $drop_art (local.get $art1))
-      ;; Step 2: call("upscale-dat2/upscale", "{\"scale\":2}", None)
-      (call $call_tool (i32.const 190) (i32.const 20) (i32.const 220) (i32.const 11) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2112))
+      ;; Step 2: call("qwen-image-2/upscale", "{\"image\":\"draft\"}", None)
+      (call $call_tool (i32.const 190) (i32.const 20) (i32.const 220) (i32.const 17) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2112))
       (local.set $art2 (i32.load (i32.load (i32.const 2124))))
       ;; Emit artifact 2 as "final", then drop handle
       (call $emit (i32.const 250) (i32.const 5) (local.get $art2) (i32.const 2200))
@@ -3199,7 +3199,7 @@ mod tests {
         let calls = mock.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "flux-2/generate");
-        assert_eq!(calls[1].0, "upscale-dat2/upscale");
+        assert_eq!(calls[1].0, "qwen-image-2/upscale");
 
         // Step 1's un-emitted artifact handle dropped -> RAII lease release triggered immediately,
         // while emitted step 2 artifact was NOT lease-released on drop!

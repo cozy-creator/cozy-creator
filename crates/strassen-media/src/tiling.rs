@@ -4,7 +4,7 @@
 //! latent statistics, NCTHW pixel normalization/denormalization, IEEE-754 FP16 round-trip, and
 //! deterministic posterior sampling.
 //!
-//! Blend ramp conventions (DAT2 tiles through `strassen::author::run_tiled_2d`):
+//! Blend ramp conventions (tiles through `strassen::author::run_tiled_2d`):
 //! 1. **Centered ramp** (`(pos + 0.5) / ov`, [`centered_linear_ramp_weight`] + [`compute_tile_ranges`]):
 //!    SDXL / FLUX.2 Conv2d tiled VAE decoder.
 //! 2. **Endpoint ramp** (`i / extent`, [`linear_blend_weights`] + [`split_tiles_aligned`]):
@@ -100,7 +100,7 @@ impl TileRect2d {
         self.x + self.width
     }
 
-    /// Scale this rectangle by an integer spatial upscaling factor (e.g. `4x` for DAT2).
+    /// Scale this rectangle by an integer spatial upscaling factor (e.g. `4x` for super-resolution).
     #[inline]
     pub const fn scale(self, factor: usize) -> Self {
         Self {

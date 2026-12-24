@@ -120,8 +120,8 @@ pub struct Cli {
     #[arg(long, default_value = "qwen-image-2/image")]
     pub edit_tool: String,
 
-    /// Upscale tool for J3 (default: `upscale-models/upscale_image`).
-    #[arg(long, default_value = "upscale-models/upscale_image")]
+    /// Upscale tool for J3 (default: `qwen-image-2/upscale`).
+    #[arg(long, default_value = "qwen-image-2/upscale")]
     pub upscale_tool: String,
 
     /// Video generation tool for J5/J6b (default: `ltx-2.5/generate`).

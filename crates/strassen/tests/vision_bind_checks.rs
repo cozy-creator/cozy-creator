@@ -1,4 +1,4 @@
-//! Static CPU CUDA-bind check suite restoring `#5358` coverage for BiRefNet + DAT2 vision
+//! Static CPU CUDA-bind check suite restoring `#5358` coverage for BiRefNet + FP32 vision
 //! operator graphs on `ExecTarget::Sm89` and `ExecTarget::Sm120` without touching `crates/models/*`.
 
 #![forbid(unsafe_code)]
@@ -119,11 +119,11 @@ fn birefnet_vision_op_graph_binds_on_sm89_and_sm120() {
     }
 }
 
-/// Representative DAT2 super-resolution graph: channel-attention L2NormalizeRows + BmmNT +
-/// ScaleSoftmaxRows, dual-gate AimGateFuse (both swap directions), window attention, GeluErf,
+/// Representative FP32 super-resolution graph: channel-attention L2NormalizeRows + BmmNT +
+/// ScaleSoftmaxRows, window attention, GeluErf,
 /// and 2x PixelShuffle reconstruction.
 #[test]
-fn dat2_vision_op_graph_binds_on_sm89_and_sm120() {
+fn fp32_vision_op_graph_binds_on_sm89_and_sm120() {
     let (b, c, h, w) = (1usize, 16usize, 8usize, 8usize);
     let heads = 2usize;
     let hw = h * w;
@@ -136,11 +136,6 @@ fn dat2_vision_op_graph_binds_on_sm89_and_sm120() {
     r.insert_f32("model", "conv.weight", vec![c, c, 3, 3])
         .unwrap();
     r.insert_f32("model", "conv.bias", vec![c]).unwrap();
-    r.insert_f32("model", "cmap.weight", vec![c, c]).unwrap();
-    r.insert_f32("model", "cmap.bias", vec![c]).unwrap();
-    r.insert_f32("model", "smap.weight", vec![1, c, 1, 1])
-        .unwrap();
-    r.insert_f32("model", "smap.bias", vec![1]).unwrap();
     r.insert_f32("model", "up.weight", vec![c * 4, c, 3, 3])
         .unwrap();
     r.insert_f32("model", "up.bias", vec![c * 4]).unwrap();
@@ -167,19 +162,12 @@ fn dat2_vision_op_graph_binds_on_sm89_and_sm120() {
         let att_blc = net.reshape(net.permute(att_bh, &[0, 3, 1, 2])?, [b, hw, c])?;
 
         let conv = net.gelu_erf(net.conv2d("conv", x, c, [3, 3], [1, 1], [1, 1])?)?;
-        let pool = net.reshape(net.adaptive_avg_pool2d_1x1(conv)?, [b, c])?;
-        let cmap = net.linear_bias("cmap", pool, c)?;
-        let smap = net.reshape(
-            net.conv2d("smap", conv, 1, [1, 1], [1, 1], [0, 0])?,
-            [b, hw],
-        )?;
-        let f1 = net.aim_gate_fuse(att_blc, conv, cmap, smap, false)?;
-        let f2 = net.aim_gate_fuse(f1, conv, cmap, smap, true)?;
-        let feat = net.reshape(net.permute(f2, &[0, 2, 1])?, [b, c, h, w])?;
+        let att = net.reshape(net.permute(att_blc, &[0, 2, 1])?, [b, c, h, w])?;
+        let feat = net.add(att, conv)?;
         let up = net.conv2d("up", feat, c * 4, [3, 3], [1, 1], [1, 1])?;
         net.pixel_shuffle_2d(up, 2)
     })
-    .expect("DAT2 vision graph records cleanly");
+    .expect("FP32 vision graph records cleanly");
 
     bind_on_sm89_and_sm120(&graph);
 }

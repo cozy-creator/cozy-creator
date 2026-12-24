@@ -7,7 +7,7 @@
  * 3. Parallel candidate fan-out with `joinAll` + typed `models().flux_3_klein.image(...)`
  * 4. Structured-JSON VLM judging (`askJson<JudgeVerdict>`)
  * 5. Automatic RAII cleanup via `ScopedArtifact` + `await using` (host owns final cleanup)
- * 6. Optional face refinement (`face-identity/refine_faces`) + 4K upscale (`upscale-models/upscale_image`)
+ * 6. Optional face refinement (`face-identity/refine_faces`) + 8 MP upscale (`qwen-image-2/upscale`)
  */
 
 import {
@@ -50,7 +50,7 @@ export async function generateHeroShot(options: {
     MODEL_TARGETS.flux_3_klein.image,
     MODEL_TARGETS.qwen4.ask,
     MODEL_TARGETS.face_identity.refine_faces,
-    MODEL_TARGETS.upscale_models.upscale_image,
+    MODEL_TARGETS.qwen_image_2.upscale,
   ]);
 
   const prompt = await client.memo(`hero-shot:rewrite:${options.concept.slice(0, 64)}`, async () => {
@@ -115,8 +115,8 @@ export async function generateHeroShot(options: {
     preUpscaleInput = refined.takeHandle();
   }
 
-  await using finalRun = await client.models.upscale_models.upscale_image(
-    { image: preUpscaleInput, resolution: "2160p" },
+  await using finalRun = await client.models.qwen_image_2.upscale(
+    { image: preUpscaleInput, megapixels: 8 },
     { project: options.project },
   );
   await finalRun.download({ dest: outputPath });

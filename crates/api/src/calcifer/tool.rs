@@ -1098,7 +1098,6 @@ pub fn callable_enhancement_eligible(
             | "realesrgan"
             | "seedvr2"
             | "upscaler"
-            | "upscale-models"
             | "relayvsr"
             | "orbit"
     ) {

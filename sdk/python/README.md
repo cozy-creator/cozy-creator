@@ -44,8 +44,8 @@ with client.models.flux_3_klein.image(
         },
     )
     if isinstance(verdict, dict) and verdict.get("passed"):
-        with client.models.upscale_models.upscale_image(
-            {"image": draft, "resolution": "2160p"}
+        with client.models.qwen_image_2.upscale(
+            {"image": draft, "megapixels": 8}
         ).artifact as final:
             final.download(dest="hero_shot.png")
 ```

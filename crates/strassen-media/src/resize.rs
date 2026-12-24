@@ -13,7 +13,7 @@ pub enum RoundingMode {
     #[default]
     HalfAwayFromZero,
     /// IEEE-754 banker's rounding (`f64::round_ties_even`, matching Python/Pillow/NumPy in
-    /// `upscale-dat2` and `birefnet`).
+    /// `birefnet`).
     TiesToEven,
 }
 

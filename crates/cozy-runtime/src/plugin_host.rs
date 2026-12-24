@@ -138,8 +138,6 @@ impl PluginRegistry {
             .expect("built-in qwen3 EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen4_package())
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
-        reg.register_package(upscale_dat2::package())
-            .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
     }
 
@@ -832,15 +830,6 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedChec
         };
         return Ok(Some(ResolvedCheckpoint::non_dit(
             "bi-ref-net",
-            variant,
-            comp.name.clone(),
-        )));
-    }
-    if upscale_dat2::looks_like_upscale_dat2_component(comp) {
-        let (cfg, _) = upscale_dat2::infer_dat2_config_from_component(comp)?;
-        let variant = format!("dat2-{}x", cfg.scale);
-        return Ok(Some(ResolvedCheckpoint::non_dit(
-            "upscale-dat2",
             variant,
             comp.name.clone(),
         )));
@@ -3093,17 +3082,6 @@ mod tests {
                 .is_some(),
             "missing built-in birefnet #[entrypoint] remove_background"
         );
-        assert!(host.registry().contains("upscale-dat2"));
-        assert!(host.registry().contains("_/upscale-dat2"));
-        assert!(host.registry().contains("_/upscale-models"));
-        assert!(!host.registry().is_known_unmigrated("upscale-dat2"));
-        assert!(
-            host.registry()
-                .operations()
-                .get("_/upscale-models", "upscale_image")
-                .is_some(),
-            "missing built-in upscale-dat2 #[entrypoint] upscale_image"
-        );
         assert!(host.registry().contains("flux3-klein"));
         assert!(host.registry().contains("_/flux.3-klein"));
         assert!(host.registry().contains("_/qwen3.5"));
@@ -3284,62 +3262,6 @@ mod tests {
         assert!(
             err.to_string().contains("missing"),
             "expected missing tensor error, got: {err}"
-        );
-
-        // Verify DAT2 checkpoint resolution & truncated checkpoint refusal.
-        let dat_specs = upscale_dat2::Dat2Config::tiny_test().weight_specs().unwrap();
-        let make_dat_header = |specs: &[(String, Vec<usize>, strassen::DType)]| {
-            let mut cursor = 0u64;
-            let align = tensorfs::format::ALIGN;
-            let mut tensors = Vec::with_capacity(specs.len());
-            for (key, shape, dt) in specs {
-                cursor = (cursor + align - 1) & !(align - 1);
-                let shape_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-                let cdt = match dt {
-                    strassen::DType::I64 => Dtype::I64,
-                    _ => Dtype::F32,
-                };
-                let len = cdt.byte_len(&shape_u64).unwrap();
-                tensors.push(Tensor {
-                    key: key.clone(),
-                    dtype: cdt,
-                    shape: shape_u64,
-                    body: Body::Data(Location {
-                        chunk: 0,
-                        offset: cursor,
-                        length: len,
-                    }),
-                });
-                cursor += len;
-            }
-            cursor = (cursor + align - 1) & !(align - 1);
-            let chunk = ObjectRef {
-                sha256: "d".repeat(64),
-                length: cursor,
-            };
-            let comp = Component {
-                name: "model".into(),
-                class: ClassRef::new("cozy", "0.30.0", "UpscaleNetwork"),
-                config: Config::new(),
-                tensors,
-                assets: BTreeMap::new(),
-                config_file: None,
-            };
-            Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
-        };
-        let valid_dat = make_dat_header(&dat_specs);
-        let resolved_dat = resolve_checkpoint(&valid_dat).expect("resolve valid DAT2 header");
-        assert_eq!(resolved_dat.family(), "upscale-dat2");
-        assert_eq!(resolved_dat.component_name(), "model");
-        assert!(resolved_dat.as_dit().is_none());
-
-        let truncated_dat_specs: Vec<_> = dat_specs
-            .into_iter()
-            .filter(|(k, _, _)| k != "conv_after_body.weight")
-            .collect();
-        assert!(
-            resolve_checkpoint(&make_dat_header(&truncated_dat_specs)).is_err(),
-            "truncated DAT2 checkpoint must be refused"
         );
     }
 
