@@ -23,8 +23,16 @@ export interface Look {
   approved?: string
 }
 
+// Aligned by position with raws so a project rename can update the mention
+// without changing the original media. Older unpinned entries may be null.
+export interface RawPin {
+  sha256: string
+  takeId?: string
+}
+
 export interface Character {
   raws: string[]
+  rawPins?: (RawPin | null)[]
   looks: Look[]
 }
 
@@ -35,15 +43,18 @@ export const initialCharacter = (): Character => ({
 
 export function characterOf(value: unknown): Character | undefined {
   if (!value || typeof value !== "object") return
-  const { raws, looks } = value as Character
+  const { raws, rawPins, looks } = value as Character
   if (!Array.isArray(raws) || !raws.every((raw) => typeof raw === "string")) return
+  if (rawPins !== undefined && (!Array.isArray(rawPins) || rawPins.length !== raws.length
+    || !rawPins.every((p) => p === null || (p && typeof p.sha256 === "string"
+      && /^sha256:[a-f0-9]{64}$/.test(p.sha256) && (p.takeId === undefined || typeof p.takeId === "string"))))) return
   if (!Array.isArray(looks) || looks[0]?.id !== "default") return
   if (!looks.every((look) => look && typeof look.id === "string" && typeof look.name === "string"
     && (!look.aliases || (Array.isArray(look.aliases) && look.aliases.every((name) => typeof name === "string")))
     && typeof look.prompt === "string" && Array.isArray(look.takes)
     && look.takes.every((take) => take && typeof take.id === "string" && typeof take.body === "string"
       && typeof take.face === "string" && typeof take.description === "string" && typeof take.prompt === "string"))) return
-  return { raws, looks }
+  return rawPins ? { raws, rawPins, looks } : { raws, looks }
 }
 
 const reserved = new Set(["image", "video", "audio", "file", "cleaned", "default"])
