@@ -5,6 +5,8 @@ export interface CharacterTake {
   /** Project image digests. A take pins both sheets together. */
   body: string
   face: string
+  /** Source head crop. When absent, a manually supplied face is the identity. */
+  identity?: string
   evidence?: unknown[]
   sources?: string[]
   runIds?: string[]
@@ -53,6 +55,7 @@ export function characterOf(value: unknown): Character | undefined {
     && (!look.aliases || (Array.isArray(look.aliases) && look.aliases.every((name) => typeof name === "string")))
     && typeof look.prompt === "string" && Array.isArray(look.takes)
     && look.takes.every((take) => take && typeof take.id === "string" && typeof take.body === "string"
+      && (take.identity === undefined || (typeof take.identity === "string" && /^sha256:[a-f0-9]{64}$/.test(take.identity)))
       && typeof take.face === "string" && typeof take.description === "string" && typeof take.prompt === "string"))) return
   return rawPins ? { raws, rawPins, looks } : { raws, looks }
 }

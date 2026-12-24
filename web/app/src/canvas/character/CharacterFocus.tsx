@@ -72,7 +72,13 @@ function References({ name, view, character }: Props & { character: Character })
   )
 }
 
-function Sheet({ label, sha, original }: { label: string; sha: string; original?: string }) {
+function Sheet({ label, sha, original, identity }: { label: string; sha: string; original?: string; identity?: string }) {
+  const [showCrop, setShowCrop] = useState(false)
+  if (identity && showCrop) {
+    label = "Identity reference"
+    sha = identity
+    original = undefined
+  }
   const store = useCanvasStore()
   const { client } = useConnection()
   const [zoomed, setZoomed] = useState(false)
@@ -93,7 +99,11 @@ function Sheet({ label, sha, original }: { label: string; sha: string; original?
   useLayoutEffect(() => { if (zoomed) center() }, [zoomed, ready])
   return (
     <section className="character-sheet">
-      <h3>{label}</h3>
+      <h3>{label}{identity && !zoomed && (
+        <button type="button" className="tb" onClick={() => setShowCrop(!showCrop)}>
+          {showCrop ? "Show expressions" : "Show identity reference"}
+        </button>
+      )}</h3>
       <button ref={button} type="button" aria-label={`Zoom ${label}`} aria-pressed={zoomed} onClick={() => setZoomed(!zoomed)}>
         <Thumb key={sha} exact sha256={sha} cardWidth={2048} />
         {full.src && !full.failed && (
@@ -201,7 +211,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
           <>
             <div className="character-sheets" key={take.id}>
               <Sheet label="Character sheet" sha={take.body} original={images.find((i) => i.sha === take.body)?.path} />
-              <Sheet label="Facial expression sheet" sha={take.face} original={images.find((i) => i.sha === take.face)?.path} />
+              <Sheet label="Facial expression sheet" sha={take.face} identity={take.identity} original={images.find((i) => i.sha === take.face)?.path} />
             </div>
             <div className="character-caption">
               <label htmlFor="look-description">Description</label>
