@@ -13,8 +13,8 @@ use strassen::author::{WeightMeta, WeightResolver, derive_manifest_from_graphs};
 use strassen::exec::WeightEncoding;
 use strassen::prelude::*;
 use strassen::manifest::WeightManifest;
+use strassen_model::PDD_SLOT;
 
-use crate::pdd::QWEN2_PDD_SLOT;
 use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config, is_quantizable_block_linear};
 
 #[derive(Clone, Copy)]
@@ -308,7 +308,7 @@ pub fn forward_step<'g>(
         rows: Rows::PerBatch,
     };
     match pdd_step {
-        Some(step) => ops.slot(QWEN2_PDD_SLOT)?.modulate_linear(
+        Some(step) => ops.slot(PDD_SLOT)?.modulate_linear(
             &format!("pdd_head.{step}"),
             h,
             &out_mod,

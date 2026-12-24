@@ -50,12 +50,16 @@ pub use crate::ctx::{
     RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::diffusion::{
-    OUTPAINT_LATENT_CLAMP_FRACTION, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
-    STAGE_LOADING_TEXT_ENCODER, SupportedPolicies, attach_flow_outpaint_tables,
+    FlowOutpaintDevice, ImageRefPrepPolicy, OUTPAINT_LATENT_CLAMP_FRACTION,
+    PreparedImageRefRgba, PreparedImageReferences, STAGE_DECODING, STAGE_DENOISING,
+    STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, SupportedPolicies,
+    apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
     is_vram_oom_error, outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
+    prepare_flow_outpaint_from_device, prepare_flow_outpaint_from_host,
+    prepare_image_reference_rgba, prepare_staged_image_references,
     reference_conditioned_noise_stream, reference_conditioned_seed,
     reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
     resolve_image_attention_policy_for_lane, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
