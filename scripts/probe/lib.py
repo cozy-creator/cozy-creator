@@ -84,7 +84,7 @@ class Project:
         s.new = o; s.info = o.json()
         if o.code != 0: check(f"{name}: created", False, o)
     def cozy(s, *a, **k): return s.h.cozy(*a, cwd=s.dir, **k)
-    def echo(s, text, fn="echo", *more): return s.cozy("run", f"{T}/pkg/echo.wasm/{fn}", f"input={text}", "--json", *more)
+    def echo(s, text, fn="echo", *more): return s.cozy("run", f"{T}/pkg/module.wasm/{fn}", f"input={text}", "--json", *more)
     def lock(s): return s.cozy("lock", "--json")
     def unlock(s): return s.cozy("unlock", "--passphrase-file", s.passfile, "--json")
     def vault(s): return s.cozy("vault", "status", "--json").json() or {}
@@ -127,15 +127,15 @@ def differ(a, b, at=""):
         return [d for i, (x, y) in enumerate(zip(a, b)) for d in differ(x, y, f"{at}[{i}]")]
     return [] if a == b else [f"{at}: {str(a)[:200]} != {str(b)[:200]}"]
 
-def package():
-    """A module and its interface: `cozy run ./echo.wasm/<function> input=<text>`, no GPU, no Hub."""
+def package(h):
+    """A package `cozy package build` makes of a module, run as `cozy run pkg/module.wasm/<function> input=<text>`: no GPU, no Hub."""
     import wasmtime
     d = T / "pkg"; d.mkdir(exist_ok=True)
-    (d/"echo.wasm").write_bytes(bytes(wasmtime.wat2wasm((HERE/"echo.wat").read_text())))
-    text = lambda name, **more: {"name": name, "type": "str", **more}
-    fn = lambda name: {"name": name, "description": name, "accelerator": False, "module": "echo", "export": name, "models": [],
-                       "request": {"fields": [text("input", wire="required")]}, "result": {"fields": [text("input")]}}
-    (d/"echo.interface.json").write_text(json.dumps({"format": "cozy.package/1", "package": "local/echo", "release": "0.0.0", "application": "echo:app", "functions": [fn("echo"), fn("spin")]}))
+    (d/"module.wasm").write_bytes(bytes(wasmtime.wat2wasm((HERE/"echo.wat").read_text())))
+    fn = lambda n: f'[[functions]]\nname = "{n}"\naccelerator = false\n[functions.request]\nfields = [{{ name = "input", type = "string", required = true }}]\n[functions.result]\nfields = [{{ name = "input", type = "string" }}]\n\n'
+    (d/"cozy.toml").write_text('[package]\nname = "journeys/echo"\nversion = "0.1.0"\nsummary = "Answers its request"\n\n' + fn("echo") + fn("spin"))
+    o = h.cozy("package", "build", d, "--json"); check("the package builds", o.code == 0, o)
+    shutil.copy(d/"manifest.json", d/"interface.json"); say((d/"interface.json").read_text())
 
 def finish():
     say("=" * 60)

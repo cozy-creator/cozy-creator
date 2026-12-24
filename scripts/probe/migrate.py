@@ -3,7 +3,7 @@ import os, threading
 from lib import *
 rc, mine = os.environ["COZY_RC"], os.environ["COZY_MINE"]
 h = Home("home", rc); say(h.cozy("--version").out.strip()); h.start()
-package()
+package(h)
 word = lambda tag: f"CANARY-{tag}-{os.urandom(12).hex()}"
 p = Project(h, "old"); q = Project(h, "plain", plain=True)
 RUNS = int(os.environ.get("RUNS", "40"))

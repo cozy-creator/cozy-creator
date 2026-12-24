@@ -3,7 +3,7 @@ import http.client, os
 from lib import *
 side = os.environ.get("SIDE", "mine"); h = Home("home", os.environ["COZY_MINE" if side == "mine" else "COZY_RC"])
 say(side, h.cozy("--version").out.strip()); h.start()
-package()
+package(h)
 word = lambda tag: f"CANARY-{tag}-{os.urandom(12).hex()}"
 
 def web(method, path, body=None):
