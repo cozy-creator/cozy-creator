@@ -112,8 +112,9 @@ fn a_job_that_needs_more_than_a_card_can_have_free_is_refused() {
     let mut m = Machine::new(6 * GIB, &[0]);
     let cmds = m.apply(Event::SubmitJob(JobSpec { needs_vram_bytes: Some(7 * GIB), ..job(1, 1) }));
     assert!(why(&cmds, 1).is_some_and(|why| why.contains("insufficient GPU memory: it needs 7.00 GiB")), "{cmds:?}");
-    // On two GPUs, the one that can have less decides, once the driver tells of it.
+    // Right after its worker reported, nobody knows yet what other programs hold.
     let mut m = Machine::new(12 * GIB, &[0, 3 * GIB]);
+    m.reports(0);
     m.reports(1);
     let two = JobSpec { needs_vram_bytes: Some(most + MIB), ..job(1, 2) };
     assert!(why(&m.apply(Event::SubmitJob(two)), 1).is_none(), "refused before the driver told");
@@ -151,7 +152,7 @@ fn a_render_is_paused_only_for_a_job_that_has_the_memory_then() {
 fn a_chat_that_needs_more_than_is_left_beside_another_waits() {
     let mut m = Machine::new(24 * GIB, &[0]);
     m.apply(Event::WorkerLlmConcurrency { gpu: gpu(0), worker_incarnation: 1, enabled: true });
-    let chat = |id, needs| JobSpec { shared_llm_model: true, model_key: "chat".into(), yieldable: false, needs_vram_bytes: needs, ..job(id, 1) };
+    let chat = |id, needs| JobSpec { concurrency: api::ConcurrencyMode::Multiplexed, model_key: "chat".into(), yieldable: false, needs_vram_bytes: needs, ..job(id, 1) };
     assert!(sent(&m.apply(Event::SubmitJob(chat(1, None))), 1));
     assert!(sent(&m.apply(Event::SubmitJob(chat(2, Some(GIB)))), 2));
     let at = m.at + 1;

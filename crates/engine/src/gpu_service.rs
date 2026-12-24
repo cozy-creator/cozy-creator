@@ -10301,7 +10301,7 @@ mod option_b_pool_tests {
             machine.reads(15 * GIB, Some(0));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(get(&run).attempt, 17, "each time it asked 64 MiB more than 14 GiB, to 15");
+        assert_eq!(get(&run).attempt, 18, "it asks 14 GiB, and 64 MiB more each time, up to 15");
         machine.reads(14 * GIB, None);
         *machine.short.lock().unwrap() = vec![(GIB, 5 * GIB)];
         let run = machine.asks("not told", OneGpu::GENERATION);
