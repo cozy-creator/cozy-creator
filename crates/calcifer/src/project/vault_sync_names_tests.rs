@@ -458,17 +458,20 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     assert_eq!((held.get(&hero(A)), held.get(&hero(B))), (None, Some(&vec![key])));
 }
 
-/// A render planned before the merge isn't begun by the names it had then, be it of the renamed box, one that reads it or one that picks up
-/// from it. Asked again, it is its own box's.
+/// A render planned before the merge isn't begun by the names it had then, be it of the renamed box, one that reads it or a take of it, or
+/// one that picks up from it. Asked again, it is its own box's. One that has to do with no renamed box goes ahead, also where it reads one
+/// whose name is from before names couldn't hold a `.`.
 #[test]
 fn a_render_planned_before_a_merge_is_asked_again() {
     deep(async {
-        for (name, pickup, again) in [("hero", None, Some("hero_2")), ("shot_7", None, Some("shot_7")), ("clip", Some("<hero.1>"), Some("clip")), ("clip", None, None)] {
+        for (name, pickup, again) in [("hero", None, Some("hero_2")), ("shot_7", None, Some("shot_7")), ("scene", None, Some("scene")), ("clip", Some("<hero.1>"), Some("clip")), ("clip", None, None), ("still", None, None)] {
             let f = Fixture::new().await;
             f.replicas().await;
             add_hero(&f.a, A);
             add_hero(&f.b, B);
-            put_box(&f.b, id_of(B, 3), "clip", "a clip");
+            for (n, name, prompt) in [(3, "clip", "a clip"), (4, "scene", "a walk with <hero.1>"), (5, "old.v1", "an old one"), (6, "still", "beside <old.v1>")] {
+                put_box(&f.b, id_of(B, n), name, prompt);
+            }
             edit(&f.b, |_, written| written.boxes.iter_mut().for_each(|held| held.set("tool", json!("flux.3-klein/image"))));
             let (api, project, b) = open(&f, &f.b);
             rental(&api, f.home.path());

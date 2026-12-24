@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed},
+    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed, read_as},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -88,6 +88,11 @@ impl Written {
 
     pub(crate) fn get(&self, name: &str) -> Option<&Boxed> {
         self.find(name).map(|at| &self.boxes[at])
+    }
+
+    /// Whether the box of `id` is called `name` in this, as the project's reader reads names.
+    pub(crate) fn calls(&self, id: &str, name: &str) -> bool {
+        self.boxes.iter().any(|held| held.id == id && name_key(&read_as(&held.name)) == name_key(&read_as(name)))
     }
 
     fn get_mut(&mut self, name: &str) -> Result<&mut Boxed, Error> {

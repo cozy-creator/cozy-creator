@@ -3664,8 +3664,8 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         ask.takes.iter().any(|take| {
             let own = doc.find(&take.asset);
             let picked = take.pickup.iter().flat_map(|pickup| graph::mentions(&pickup.take)).filter_map(|said| doc.find(graph::mention(said)?.name));
-            let mut boxes = own.into_iter().chain(own.into_iter().flat_map(|i| doc.upstream[i].iter().copied())).chain(picked);
-            boxes.any(|i| now.get(&doc.assets[i].name).is_none_or(|held| held.id != doc.assets[i].id))
+            let mut boxes = own.into_iter().chain(own.into_iter().flat_map(|i| doc.assets[i].reads.iter().map(|read| read.asset))).chain(picked);
+            boxes.any(|i| !now.calls(&doc.assets[i].id, &doc.assets[i].name))
         })
     };
     (project.folder.act(|| {

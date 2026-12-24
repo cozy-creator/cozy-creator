@@ -327,8 +327,8 @@ impl Document {
             .flat_map(|key| record_entries(&self.projection, key)).map(|(_, row)| name_key(&text(row, "name"))).collect();
         let (mut held, mut parted) = (BTreeSet::new(), Names::new());
         for (id, name) in &mut names {
-            // As the project's reader compares them (`Doc::read`), where a `.` from before names couldn't hold one is `_`.
-            if !held.insert(name_key(&name.replace('.', "_"))) {
+            // As the project's reader compares them.
+            if !held.insert(name_key(&format::read_as(name))) {
                 let is = format::free_of(|name| taken.contains(&name_key(name)), &Lock::default(), name);
                 taken.insert(name_key(&is));
                 parted.insert(id.clone(), std::mem::replace(name, is));
