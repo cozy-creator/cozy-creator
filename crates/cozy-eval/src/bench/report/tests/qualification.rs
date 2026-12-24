@@ -398,7 +398,7 @@ fn ev027_verbatim_copy_of_any_input_role_cannot_win_fresh_and_cached() {
     let dir = tempfile::tempdir().unwrap();
     let cache = BenchCache::open(dir.path().join("cache")).unwrap();
     let version = "0.30.0-rc.2";
-    let model = find_model_spec("flux-2").unwrap();
+    let model = find_model_spec("flux.3-klein").unwrap();
     let (a, first) = cache.put_blob_bytes(&make_test_png(55), "png").unwrap();
     let copy = make_test_png(17);
     let (b, second) = cache.put_blob_bytes(&copy, "png").unwrap();
@@ -466,7 +466,7 @@ fn ev027_render_cache_tracks_edit_roles_and_selection() {
     let dir = tempfile::tempdir().unwrap();
     let cache = BenchCache::open(dir.path().join("cache")).unwrap();
     let (sha, path) = cache.put_blob_bytes(&make_test_png(17), "png").unwrap();
-    let model = find_model_spec("flux-2").unwrap();
+    let model = find_model_spec("flux.3-klein").unwrap();
     let mut case: PromptCase = serde_json::from_value(json!({
         "id":"case", "title":"cache check", "category":"multi_ref",
         "prompt":"synthetic prompt", "ref_paths":[path], "ref_roles":["ref"]

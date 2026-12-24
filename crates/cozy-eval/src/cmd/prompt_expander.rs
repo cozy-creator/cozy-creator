@@ -4,11 +4,12 @@ use std::process::ExitCode;
 
 use clap::Args;
 
+use cozy_eval::manifest::default_model_catalog;
 use cozy_eval::metrics::video::{DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig};
 use cozy_eval::metrics::vlm_judge::DEFAULT_VLM_MAX_SIDE;
 use cozy_eval::prompt_expander::{
     CalciferRewriteHttpClient, PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
-    apply_item_shard, parse_shard_spec, prompt_expander_model_catalog, render_prompt_expander_html,
+    apply_item_shard, parse_shard_spec, render_prompt_expander_html,
     render_prompt_expander_markdown, resolve_hub_prompt_expander_corpus,
     resolve_prompt_expander_models, run_prompt_expander_benchmark_with_scorers,
     save_prompt_expander_json,
@@ -219,7 +220,7 @@ impl PromptExpanderArgs {
         let vlm_backend = self.vlm.connect(judge, &self.vlm_model)?.filter(|_| judge);
         let (loaded_corpus, ds_dir) = self.load_corpus()?;
 
-        let catalog = prompt_expander_model_catalog();
+        let catalog = default_model_catalog();
         let selected_models = resolve_prompt_expander_models(&self.models, &catalog)?;
         let cat_filter = self.categories.as_deref().map(parse_csv_list);
         let item_filter = self.items.as_deref().map(parse_csv_list);

@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::manifest::{
-    EvalItem, EvalTrack, ReferenceAsset, discover_calcifer_base_and_token,
-    pull_hub_dataset_via_calcifer,
+    EvalItem, EvalTrack, ModelModality, PromptStyle, ReferenceAsset, canonical_model_name,
+    default_model_catalog, discover_calcifer_base_and_token, pull_hub_dataset_via_calcifer,
 };
 use crate::prompt_expander::official_pe_for_model;
 use crate::{EvalError, Result};
@@ -804,10 +805,52 @@ impl ModelBenchSpec {
     }
 }
 
-/// Built-in catalog of all 14 benchmark models (`qwen-image-2`, `fibo-2`, `fibo-2-turbo`,
-/// `minimax-h3-image`, `ideogram-4-6`, `flux-2`, `flux.3-klein`, `krea-2`, `hunyuan-image-3`,
-/// `moss-image`, `p-h3-image`, `sdxl`, `minimax-h3`, `relay-vsr`).
+/// Data-only external oracle & benchmark harness overlay loaded from `oracles.json`
+/// (Fal endpoints, ComfyUI cells, matched precision lanes, expected step schedules, VRAM hints).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct BenchOracleOverlay {
+    #[serde(default)]
+    cozy_target: Option<String>,
+    #[serde(default)]
+    cozy_edit_target: Option<String>,
+    #[serde(default)]
+    fal_t2i_endpoint: Option<String>,
+    #[serde(default)]
+    fal_edit_endpoint: Option<String>,
+    #[serde(default)]
+    comfyui_cells: Vec<String>,
+    #[serde(default)]
+    supported_cases: Option<Vec<String>>,
+    #[serde(default)]
+    default_steps: Option<u32>,
+    #[serde(default)]
+    extra_cozy_fields: BTreeMap<String, Value>,
+    #[serde(default)]
+    min_vram_gib: Option<u32>,
+    #[serde(default)]
+    target_lane: Option<String>,
+    #[serde(default)]
+    comfy_weight_dtype: Option<String>,
+    #[serde(default)]
+    comfy_recipe_flags: Vec<String>,
+    #[serde(default)]
+    precision_note: Option<String>,
+}
+
+const ORACLES_JSON: &str = include_str!("oracles.json");
+
+fn oracle_overlays() -> &'static BTreeMap<String, BenchOracleOverlay> {
+    static OVERLAYS: OnceLock<BTreeMap<String, BenchOracleOverlay>> = OnceLock::new();
+    OVERLAYS.get_or_init(|| {
+        serde_json::from_str(ORACLES_JSON).expect("embedded bench/oracles.json must be valid JSON")
+    })
+}
+
+/// Built-in catalog of all active servable benchmark models, projected directly from
+/// [`crate::manifest::default_model_catalog`] (`api::builtins`) and merged with data-only
+/// external Fal / ComfyUI oracle overlays from `bench/oracles.json`.
 pub fn default_model_specs() -> Vec<ModelBenchSpec> {
+    let overlays = oracle_overlays();
     let all_five = || {
         vec![
             "t2i".to_owned(),
@@ -817,306 +860,68 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             "same_subject".to_owned(),
         ]
     };
-    let t2i_only = || vec!["t2i".to_owned(), "poster".to_owned()];
 
-    let mut fibo_dev_fields = BTreeMap::new();
-    fibo_dev_fields.insert("turbo".to_owned(), Value::Bool(false));
+    default_model_catalog()
+        .into_iter()
+        .filter(|spec| spec.primary)
+        .map(|spec| {
+            let overlay = overlays.get(&spec.name).cloned().unwrap_or_default();
+            let display_name = api::builtins::find(&spec.name)
+                .map(|b| b.title())
+                .unwrap_or_else(|| spec.name.clone());
+            let cozy_target = overlay.cozy_target.unwrap_or_else(|| spec.target.clone());
+            let cozy_edit_target = overlay.cozy_edit_target.or_else(|| {
+                (spec.supports_edit && spec.modality == ModelModality::Image)
+                    .then(|| cozy_target.clone())
+            });
+            let supports_qwen4_pe =
+                spec.prompt_style == PromptStyle::Field && spec.modality != ModelModality::Text;
+            let supported_cases = overlay.supported_cases.unwrap_or_else(|| match spec.modality {
+                ModelModality::Image if spec.prompt_style == PromptStyle::Field => {
+                    if spec.supports_edit {
+                        all_five()
+                    } else {
+                        vec!["t2i".to_owned(), "poster".to_owned()]
+                    }
+                }
+                ModelModality::Image => vec![spec.name.clone()],
+                ModelModality::Video => vec![spec.name.clone()],
+                ModelModality::Text => vec!["ask".to_owned(), "caption".to_owned()],
+            });
+            let mut extra_cozy_fields = spec.extra_inputs;
+            extra_cozy_fields.extend(overlay.extra_cozy_fields);
 
-    let mut fibo_turbo_fields = BTreeMap::new();
-    fibo_turbo_fields.insert("turbo".to_owned(), Value::Bool(true));
-
-    let mut flux2_turbo_fields = BTreeMap::new();
-    flux2_turbo_fields.insert("turbo".to_owned(), Value::Bool(true));
-
-    let mut minimax_h3_fields = BTreeMap::new();
-    minimax_h3_fields.insert("turbo".to_owned(), Value::Bool(true));
-
-    vec![
-        ModelBenchSpec {
-            id: "qwen-image-2".to_owned(),
-            display_name: "Qwen Image 2".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "qwen-image-2/image".to_owned(),
-            cozy_edit_target: Some("qwen-image-2/image".to_owned()),
-            fal_t2i_endpoint: Some("fal-ai/qwen-image-2/text-to-image".to_owned()),
-            fal_edit_endpoint: Some("fal-ai/qwen-image-2/edit".to_owned()),
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["t2i".to_owned(), "edit".to_owned()],
-            supported_cases: all_five(),
-            default_steps: Some(40),
-            // The public /image endpoint otherwise defaults to four-step Fun Acc.
-            extra_cozy_fields: BTreeMap::from([("turbo".into(), Value::Bool(false))]),
-            min_vram_gib: 16,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "fibo-2".to_owned(),
-            display_name: "Fibo 2".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "fibo-2/image".to_owned(),
-            cozy_edit_target: Some("fibo-2/image".to_owned()),
-            fal_t2i_endpoint: Some("bria/fibo-2/generate".to_owned()),
-            fal_edit_endpoint: Some("bria/fibo-2/edit".to_owned()),
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["perf_fibo2_turbo_t2i".to_owned(), "perf_fibo2_turbo_ref_edit".to_owned()],
-            supported_cases: all_five(),
-            default_steps: Some(50),
-            extra_cozy_fields: fibo_dev_fields,
-            min_vram_gib: 16,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "fibo-2-turbo".to_owned(),
-            display_name: "Fibo-2 Turbo".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "fibo-2/image".to_owned(),
-            cozy_edit_target: Some("fibo-2/image".to_owned()),
-            fal_t2i_endpoint: Some("bria/fibo-2/generate".to_owned()),
-            fal_edit_endpoint: Some("bria/fibo-2/edit".to_owned()),
-            supports_qwen4_pe: true,
-            comfyui_cells: vec![
-                "perf_fibo2_turbo_t2i".to_owned(),
-                "perf_fibo2_turbo_ref_edit".to_owned(),
-            ],
-            supported_cases: all_five(),
-            default_steps: Some(8),
-            extra_cozy_fields: fibo_turbo_fields,
-            min_vram_gib: 12,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "minimax-h3-image".to_owned(),
-            display_name: "MiniMax H3 Image".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "minimax-h3-image/generate".to_owned(),
-            cozy_edit_target: Some("minimax-h3-image/generate".to_owned()),
-            fal_t2i_endpoint: Some("minimax/h3-image/text-to-image".to_owned()),
-            fal_edit_endpoint: Some("minimax/h3-image/edit".to_owned()),
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["t2i".to_owned()],
-            supported_cases: all_five(),
-            default_steps: Some(6),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 16,
-            target_lane: None,
-            comfy_weight_dtype: None,
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "ideogram-4-6".to_owned(),
-            display_name: "Ideogram 4.6".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "ideogram-4-6/image".to_owned(),
-            cozy_edit_target: Some("ideogram-4-6/image".to_owned()),
-            fal_t2i_endpoint: Some("ideogram/v4.6".to_owned()),
-            fal_edit_endpoint: Some("ideogram/v4.6/edit".to_owned()),
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["perf_ideogram_4_6".to_owned()],
-            supported_cases: all_five(),
-            default_steps: Some(28),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 16,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "flux-2".to_owned(),
-            display_name: "FLUX.2 Dev".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "flux-2/image".to_owned(),
-            cozy_edit_target: Some("flux-2/image".to_owned()),
-            fal_t2i_endpoint: Some("fal-ai/flux-2/klein/9b".to_owned()),
-            fal_edit_endpoint: Some("fal-ai/flux-2/klein/9b/edit".to_owned()),
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["perf_flux2_dev_turbo".to_owned()],
-            supported_cases: all_five(),
-            default_steps: Some(8),
-            extra_cozy_fields: flux2_turbo_fields,
-            min_vram_gib: 16,
-            target_lane: Some("fp8".to_owned()),
-            comfy_weight_dtype: Some("fp8_e4m3fn".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: Some(
-                "Matched FP8 (`fp8` / `fp8_e4m3fn`, `bf16` fallback on sm_86); seeded v0.1.0 compared Cozy `int8_conv_rot` vs ComfyUI `flux2_dev_fp8mixed`".to_owned(),
-            ),
-        },
-        ModelBenchSpec {
-            id: "flux.3-klein".to_owned(),
-            display_name: "FLUX.3 Klein".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "flux.3-klein/image".to_owned(),
-            cozy_edit_target: Some("flux.3-klein/image".to_owned()),
-            fal_t2i_endpoint: Some("blackforestlabs/flux-3/klein/text-to-image".to_owned()),
-            fal_edit_endpoint: Some("blackforestlabs/flux-3/klein/edit-image".to_owned()),
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["t2i".to_owned()],
-            supported_cases: all_five(),
-            default_steps: Some(4),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 12,
-            target_lane: None,
-            comfy_weight_dtype: None,
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "krea-2".to_owned(),
-            display_name: "Krea 2".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "krea-2/image".to_owned(),
-            cozy_edit_target: Some("krea-2/image".to_owned()),
-            fal_t2i_endpoint: Some("fal-ai/krea-2/turbo".to_owned()),
-            fal_edit_endpoint: None,
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["t2i".to_owned()],
-            supported_cases: t2i_only(),
-            default_steps: Some(8),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 12,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "hunyuan-image-3".to_owned(),
-            display_name: "Hunyuan Image 3".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "hunyuan-image-3/image".to_owned(),
-            cozy_edit_target: None,
-            fal_t2i_endpoint: Some("fal-ai/hunyuan-image/v3/text-to-image".to_owned()),
-            fal_edit_endpoint: None,
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["t2i".to_owned()],
-            supported_cases: t2i_only(),
-            default_steps: Some(50),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 80,
-            target_lane: Some("bf16".to_owned()),
-            comfy_weight_dtype: Some("bf16".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: Some("80 GB class model".to_owned()),
-        },
-        ModelBenchSpec {
-            id: "moss-image".to_owned(),
-            display_name: "MOSS-Image SFT".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "moss-image/image".to_owned(),
-            cozy_edit_target: Some("moss-image/image".to_owned()),
-            fal_t2i_endpoint: None,
-            fal_edit_endpoint: None,
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["perf_moss_image_sft".to_owned()],
-            supported_cases: all_five(),
-            default_steps: Some(28),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 24,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "p-h3-image".to_owned(),
-            display_name: "P-H3-Image".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "p-h3-image/generate".to_owned(),
-            cozy_edit_target: Some("p-h3-image/generate".to_owned()),
-            fal_t2i_endpoint: None,
-            fal_edit_endpoint: None,
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["perf_p_h3_image".to_owned()],
-            supported_cases: vec!["t2i".to_owned(), "poster".to_owned(), "perf_p_h3_image".to_owned()],
-            default_steps: Some(6),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 16,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "sdxl".to_owned(),
-            display_name: "SDXL 4096² HiDiffusion".to_owned(),
-            media_kind: "image".to_owned(),
-            cozy_target: "sdxl/image".to_owned(),
-            cozy_edit_target: None,
-            fal_t2i_endpoint: Some("fal-ai/fast-sdxl".to_owned()),
-            fal_edit_endpoint: None,
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["perf_sdxl_4k_hidiffusion".to_owned()],
-            supported_cases: vec!["t2i".to_owned(), "poster".to_owned(), "perf_sdxl_4k_hidiffusion".to_owned()],
-            default_steps: Some(30),
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 12,
-            target_lane: Some("bf16".to_owned()),
-            comfy_weight_dtype: Some("bf16".to_owned()),
-            comfy_recipe_flags: vec!["--hidiffusion-recipe official-sdxl-4k".to_owned()],
-            precision_note: Some(
-                "4096² HiDiffusion BF16 (official blocks in=6/out=2 + ca=4/4, T2=0.30/T1=0.70, DDIM eta=1.0); seeded v0.1.0 ComfyUI used broken jankhidiffusion SDXL_ultra (in=3/out=5) + euler_ancestral + fp8".to_owned(),
-            ),
-        },
-        ModelBenchSpec {
-            id: "minimax-h3".to_owned(),
-            display_name: "MiniMax H3 Turbo 15s".to_owned(),
-            media_kind: "video".to_owned(),
-            cozy_target: "minimax-h3/generate".to_owned(),
-            cozy_edit_target: None,
-            fal_t2i_endpoint: Some("fal-ai/minimax/hailuo-02/standard/text-to-video".to_owned()),
-            fal_edit_endpoint: None,
-            supports_qwen4_pe: true,
-            comfyui_cells: vec!["perf_minimax_h3_turbo_15s".to_owned(), "h3_turbo_15s".to_owned()],
-            supported_cases: vec!["h3_turbo_15s".to_owned(), "perf_minimax_h3_turbo_15s".to_owned()],
-            default_steps: None,
-            extra_cozy_fields: minimax_h3_fields,
-            min_vram_gib: 24,
-            target_lane: None,
-            comfy_weight_dtype: None,
-            comfy_recipe_flags: Vec::new(),
-            precision_note: None,
-        },
-        ModelBenchSpec {
-            id: "relay-vsr".to_owned(),
-            display_name: "RelayVSR INT8".to_owned(),
-            media_kind: "video".to_owned(),
-            cozy_target: "relayvsr/upscale".to_owned(),
-            cozy_edit_target: None,
-            fal_t2i_endpoint: None,
-            fal_edit_endpoint: None,
-            supports_qwen4_pe: false,
-            comfyui_cells: vec!["perf_relay_vsr".to_owned()],
-            supported_cases: vec!["perf_relay_vsr".to_owned()],
-            default_steps: None,
-            extra_cozy_fields: BTreeMap::new(),
-            min_vram_gib: 12,
-            target_lane: Some("int8".to_owned()),
-            comfy_weight_dtype: Some("int8_convrot".to_owned()),
-            comfy_recipe_flags: Vec::new(),
-            precision_note: Some("INT8 video super-resolution".to_owned()),
-        },
-    ]
+            ModelBenchSpec {
+                id: spec.name,
+                display_name,
+                media_kind: spec.modality.as_str().to_owned(),
+                cozy_target,
+                cozy_edit_target,
+                fal_t2i_endpoint: overlay.fal_t2i_endpoint,
+                fal_edit_endpoint: overlay.fal_edit_endpoint,
+                supports_qwen4_pe,
+                comfyui_cells: overlay.comfyui_cells,
+                supported_cases,
+                default_steps: overlay.default_steps,
+                extra_cozy_fields,
+                min_vram_gib: overlay.min_vram_gib.unwrap_or(12),
+                target_lane: overlay.target_lane,
+                comfy_weight_dtype: overlay.comfy_weight_dtype,
+                comfy_recipe_flags: overlay.comfy_recipe_flags,
+                precision_note: overlay.precision_note,
+            }
+        })
+        .collect()
 }
 
-/// Find a [`ModelBenchSpec`] by canonical ID or common alias.
+/// Find a [`ModelBenchSpec`] by canonical ID or any `api::builtins` alias (e.g. `"flux-3-klein"`,
+/// `"upscale-dat2"`, `"qwen-4"`).
 pub fn find_model_spec(id: &str) -> Option<ModelBenchSpec> {
     let norm = id.trim().to_ascii_lowercase();
-    default_model_specs().into_iter().find(|m| {
-        m.id == norm
-            || (norm == "flux-3-klein" && m.id == "flux.3-klein")
-            || (norm == "relayvsr" && m.id == "relay-vsr")
-    })
+    let canonical = canonical_model_name(id);
+    default_model_specs()
+        .into_iter()
+        .find(|m| m.id == norm || m.id == canonical)
 }
 
 /// Kernel dispatch, StepGraph, Varena residency, and timing telemetry extracted from
@@ -2431,10 +2236,15 @@ mod tests {
         let mut case: PromptCase = serde_json::from_str(r#"{"id": "a", "title": "a", "category": "t2i", "prompt": "a mug"}"#).unwrap();
         for reference in [vec![], vec!["ref.png".to_owned()]] {
             case.ref_paths = reference;
-            let with: Vec<String> = default_model_specs().into_iter().filter(|spec| spec.has_official_pe(&case)).map(|spec| spec.id).collect();
+            let mut with: Vec<String> = default_model_specs()
+                .into_iter()
+                .filter(|spec| spec.has_official_pe(&case))
+                .map(|spec| spec.id)
+                .collect();
+            with.sort();
             assert_eq!(
                 with,
-                ["qwen-image-2", "fibo-2", "fibo-2-turbo", "minimax-h3-image", "ideogram-4-6", "flux.3-klein", "hunyuan-image-3", "p-h3-image"]
+                ["flux.3-klein", "minimax-h3-image", "p-h3-image", "qwen-image-2"]
             );
         }
     }
