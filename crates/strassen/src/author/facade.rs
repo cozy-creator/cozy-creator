@@ -6353,7 +6353,7 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     /// Inject a one-shot speculative failure at `stage` (`"recurrent_rollback"`, `"draft_repair"`,
-    /// ...; out of memory when it ends in `_oom`) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
+    /// ...; any of them out of memory with `_oom` after it) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
     #[doc(hidden)]
     pub fn with_speculative_repair_fault(self, stage: &'static str) -> Self {
         if let Ok(mut guard) = self.speculative_repair_fault.lock() {
@@ -7199,11 +7199,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn maybe_inject_speculative_repair_fault(&mut self, stage: &str) -> AuthorResult<()> {
+        let armed = |fault: &mut &str| *fault == stage || fault.strip_suffix("_oom") == Some(stage);
         if let Ok(mut guard) = self.speculative_repair_fault.lock()
-            && guard.is_some_and(|target| target == stage)
+            && let Some(fault) = guard.take_if(armed)
         {
-            *guard = None;
-            if stage.ends_with("_oom") {
+            if fault.ends_with("_oom") {
                 return Err(AuthorError::ResourceExhausted(format!(
                     "injected refusal at stage '{stage}'"
                 )));

@@ -331,7 +331,65 @@ fn answer<'r>(
     prompt: &Tokens,
     opts: &GenerateOptions,
 ) -> AuthorResult<Generated> {
-    block_on(req.generate(s, prompt, model, opts))
+    let mut answer = req.generate(s, prompt, model, opts);
+    while answer.step_one() {
+        assert_rules_followed(&answer);
+    }
+    block_on(answer)
+}
+
+/// How far the answer got in its rules is what reading it from its start gives, and only its last word is unread.
+fn assert_rules_followed(answer: &Generating<'_, '_>) {
+    let Some(GeneratePhase::Decoding(st)) = answer.runner.as_ref().map(|runner| &runner.phase)
+    else {
+        return;
+    };
+    let legal = |mut held: Held<'_>| {
+        let mut logits = vec![0.0; VOCAB];
+        held.mask(&st.tok, &mut logits, &st.stream_acc, 0).unwrap();
+        (held.read, logits)
+    };
+    assert_eq!(legal(st.held.clone()), legal(Held::new(st.held.rules)));
+    let longest = SCRIPT.iter().map(|word| word.len()).max().unwrap();
+    assert!(
+        st.held.rules.is_none() || st.stream_acc.written().len() <= st.held.read + longest,
+        "it isn't read again at every word"
+    );
+}
+
+/// An object, and functions, that the script fits.
+fn forms() -> (Grammar, Arc<Calls>) {
+    let object = |properties: serde_json::Value| {
+        let required: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
+        serde_json::json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+    };
+    let form = object(serde_json::json!({
+        "name": {"type": "string", "maxLength": 4},
+        "tags": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 22}, "maxItems": 3},
+    }));
+    let look = Function {
+        name: "look".into(),
+        description: String::new(),
+        parameters: object(serde_json::json!({"at": {"type": "string", "maxLength": 8}})),
+        strict: None,
+    };
+    let tools = Tools {
+        functions: vec![look],
+        choice: ToolChoice::Auto,
+        allowed: Vec::new(),
+        parallel: false,
+    };
+    let calls = Arc::new(Calls::new(&tools, CallForm::Json).unwrap());
+    (Grammar::json_schema(form.to_string()), calls)
+}
+
+/// A prompt after which the models say the script from `word` on.
+fn before(word: &str, lead: &[u32], calls: Option<Arc<Calls>>) -> Tokens {
+    let at = SCRIPT.iter().position(|said| *said == word).unwrap();
+    let mut prompt = Tokens::from_ids(lead);
+    prompt.push(&[scripted(at - 1) as u32]).unwrap();
+    prompt.calls = calls;
+    prompt
 }
 
 /// Every value kept for the tokens read so far, the draft head's too.
@@ -446,28 +504,7 @@ fn a_rejected_draft_leaves_nothing_behind() {
 
 #[test]
 fn a_held_answer_is_drafted_to_the_same_words() {
-    let object = |properties: serde_json::Value| {
-        let required: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
-        serde_json::json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
-    };
-    let form = object(serde_json::json!({
-        "name": {"type": "string", "maxLength": 4},
-        "tags": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 22}, "maxItems": 3},
-    }));
-    let look = Function {
-        name: "look".into(),
-        description: String::new(),
-        parameters: object(serde_json::json!({"at": {"type": "string", "maxLength": 8}})),
-        strict: None,
-    };
-    let tools = Tools {
-        functions: vec![look],
-        choice: ToolChoice::Auto,
-        allowed: Vec::new(),
-        parallel: false,
-    };
-    let calls = Arc::new(Calls::new(&tools, CallForm::Json).unwrap());
-    let schema = Some(Grammar::json_schema(form.to_string()));
+    let (schema, calls) = forms();
     let free = Penalties::default();
     let scarce = Penalties {
         presence: 2.0,
@@ -480,15 +517,12 @@ fn a_held_answer_is_drafted_to_the_same_words() {
             for lead in [&[2, 9, 4][..], &[15, 10, 7, 6, 22], &[30]] {
                 let mut said = Vec::new();
                 // An object, and a call after words. Each begins where the script does.
-                for (before, grammar, calls, penalties) in [
-                    ("{", schema.clone(), None, free),
+                for (word, grammar, calls, penalties) in [
+                    ("{", Some(schema.clone()), None, free),
                     ("so", None, Some(calls.clone()), free),
-                    ("{", schema.clone(), None, scarce),
+                    ("{", Some(schema.clone()), None, scarce),
                 ] {
-                    let begins = SCRIPT.iter().position(|word| *word == before).unwrap();
-                    let mut prompt = Tokens::from_ids(lead);
-                    prompt.push(&[scripted(begins - 1) as u32]).unwrap();
-                    prompt.calls = calls;
+                    let prompt = before(word, lead, calls);
                     let greedy = |draft| GenerateOptions {
                         max_tokens: 60,
                         draft,
@@ -648,62 +682,85 @@ fn a_saved_prompt_goes_on_drafted_or_not() {
 
 #[test]
 fn a_step_that_fails_halfway_leaves_no_half() {
+    let (schema, calls) = forms();
+    let asked = [
+        (Tokens::from_ids(&[2, 9, 4, 11, 6, 13]), None, 12),
+        (before("{", &[2, 9, 4], None), Some(schema), 60),
+        (before("so", &[2, 9, 4], Some(calls)), None, 60),
+    ];
     everywhere(|host, model| {
         let fault = host.speculative_repair_fault_injector();
-        for stage in [
-            "step_halfway",
-            "draft_propose",
-            "target_verify_oom",
-            "recurrent_rollback",
-            "draft_repair",
-        ] {
-            for policy in [DraftPolicy::Force(2), DraftPolicy::Auto, DraftPolicy::Off] {
-                for rounds in 1..4 {
-                    with_request(host, |req| {
-                        let prompt = [2, 9, 4, 11, 6, 13];
-                        let opts = |max_tokens, draft| GenerateOptions {
-                            max_tokens,
-                            draft,
-                            ..GenerateOptions::default()
-                        };
-                        let mut plain = req.session("m");
-                        let want = say(model, req, &mut plain, &prompt, 12, DraftPolicy::Off)
-                            .unwrap()
-                            .tokens;
-                        let mut s = req.session("m");
-                        {
-                            let (prompt, opts) = (Tokens::from_ids(&prompt), opts(12, policy));
-                            let mut answer = req.generate(&mut s, &prompt, model, &opts);
-                            for _ in 0..=rounds {
-                                answer.step_one();
+        for (prompt, grammar, max_tokens) in &asked {
+            let free = grammar.is_none() && prompt.calls.is_none();
+            let opts = |draft| GenerateOptions {
+                max_tokens: *max_tokens,
+                draft,
+                grammar: grammar.clone(),
+                ..GenerateOptions::default()
+            };
+            let want = with_request(host, |req| {
+                let mut plain = req.session("m");
+                answer(model, req, &mut plain, prompt, &opts(DraftPolicy::Off))
+            });
+            let want = want.unwrap().tokens;
+            for stage in [
+                "step_halfway",
+                "draft_propose",
+                "target_verify_oom",
+                "recurrent_rollback_oom",
+                "draft_repair",
+            ] {
+                for policy in [DraftPolicy::Force(2), DraftPolicy::Auto, DraftPolicy::Off] {
+                    for rounds in 1..4 {
+                        with_request(host, |req| {
+                            let mut s = req.session("m");
+                            {
+                                let opts = opts(policy);
+                                let mut answer = req.generate(&mut s, prompt, model, &opts);
+                                for _ in 0..=rounds {
+                                    answer.step_one();
+                                }
+                                *fault.lock().unwrap() = Some(stage);
+                                while answer.step_one() {
+                                    assert_rules_followed(&answer);
+                                }
+                                *fault.lock().unwrap() = None;
+                                match block_on(answer) {
+                                    Ok(got) => assert_eq!(
+                                        got.tokens,
+                                        want[..got.tokens.len()],
+                                        "{stage} {policy:?}"
+                                    ),
+                                    // `Auto` goes on without the draft head.
+                                    Err(err) => assert!(
+                                        policy != DraftPolicy::Auto || stage == "step_halfway",
+                                        "{stage}: {err}"
+                                    ),
+                                }
                             }
-                            *fault.lock().unwrap() = Some(stage);
-                            while answer.step_one() {}
-                            *fault.lock().unwrap() = None;
-                            if let Ok(got) = block_on(answer) {
-                                assert_eq!(
-                                    got.tokens,
-                                    want[..got.tokens.len()],
-                                    "{stage} {policy:?}"
+                            if s.consumed > 0 {
+                                assert_as_if_read_once(
+                                    model,
+                                    req,
+                                    &s,
+                                    &format!("{stage} {policy:?}"),
                                 );
                             }
-                        }
-                        if s.consumed > 0 {
-                            assert_as_if_read_once(model, req, &s, &format!("{stage} {policy:?}"));
-                        }
-                        // What was said so far still stands, and the rest follows from it.
-                        let said = s.tokens().to_vec();
-                        let left = (prompt.len() + want.len() - said.len()) as u32;
-                        if left > 0 {
-                            let rest = say(model, req, &mut s, &said, left, DraftPolicy::Force(2))
-                                .unwrap();
-                            assert_eq!(
-                                [&said[prompt.len()..], &rest.tokens].concat(),
-                                want,
-                                "{stage}"
-                            );
-                        }
-                    });
+                            // What was said so far still stands, and the rest follows from it.
+                            let said = s.tokens().to_vec();
+                            let left = (prompt.len() + want.len() - said.len()) as u32;
+                            if free && left > 0 {
+                                let rest =
+                                    say(model, req, &mut s, &said, left, DraftPolicy::Force(2))
+                                        .unwrap();
+                                assert_eq!(
+                                    [&said[prompt.len()..], &rest.tokens].concat(),
+                                    want,
+                                    "{stage}"
+                                );
+                            }
+                        });
+                    }
                 }
             }
         }
