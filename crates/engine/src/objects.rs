@@ -932,18 +932,172 @@ impl Objects {
         computation: &str,
         run: &str,
     ) -> io::Result<Option<ResultRecord>> {
+        let private = crate::private_io::current();
+        let blob_scope = self.engine.blob_scope_for_actor(actor, private.as_ref());
         let key = resource_actor(actor);
-        let actor = key.as_str();
+        let scoped_actor = key.as_str();
+        // Fast O(1) in-memory memo cache hit (`cl-1495`): pure JSON/text hits return immediately;
+        // binary artifacts verify liveness and honor ephemeral-blob vs durable-disk custody!
+        if let Some(mut cached) =
+            self.engine
+                .recall_memo_in_memory_for(actor, private.as_ref(), computation)
+        {
+            if cached.artifacts.is_empty() {
+                return Ok(Some(cached));
+            }
+            if self.engine.is_ephemeral_child(run) {
+                let blobs = self.engine.blobs();
+                let mut ok = true;
+                for artifact in &mut cached.artifacts {
+                    let digest = format!("sha256:{}", artifact.sha256);
+                    if let Some(bk) =
+                        crate::blob_store::BlobId::from_digest_str(&artifact.sha256)
+                            .map(|id| blob_scope.key(id))
+                            .filter(|bk| blobs.contains(bk))
+                    {
+                        blobs.pin_for_owner(&bk, run);
+                        artifact.path = bk.id.artifact_path();
+                        continue;
+                    }
+                    if let Some(bytes) = self.read(actor, &digest)? {
+                        if bytes.len() as u64 == artifact.length {
+                            let media_type = cached
+                                .asset_bindings
+                                .iter()
+                                .find(|b| b.relative_path == artifact.name)
+                                .map(|b| b.media_type.as_str())
+                                .unwrap_or("application/octet-stream");
+                            let meta =
+                                blobs.put_bytes(&blob_scope, Some(run), &bytes, media_type)?;
+                            artifact.path = meta.id.artifact_path();
+                            continue;
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+                if ok {
+                    return Ok(Some(cached));
+                }
+                self.engine
+                    .evict_memo_in_memory_for(actor, private.as_ref(), computation);
+            } else {
+                // Durable top-level run MUST materialize durable files in `results/<run>/`
+                // (never persisting ephemeral `blob:<hex>` references into SQLite!).
+                let custody = self.engine.custody_root(run)?.join("results").join(run);
+                let blobs = self.engine.blobs();
+                let mut ok = true;
+                for (index, artifact) in cached.artifacts.iter_mut().enumerate() {
+                    let digest = format!("sha256:{}", artifact.sha256);
+                    let name = format!("{index}-{}", artifact.sha256);
+                    let dest = custody.join(&name);
+                    if artifact.path.starts_with("blob:") {
+                        let Some(bk) =
+                            crate::blob_store::BlobId::from_digest_str(&artifact.sha256)
+                                .map(|id| blob_scope.key(id))
+                                .filter(|bk| blobs.contains(bk))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        let bytes = blobs.read_bytes(&bk)?;
+                        if bytes.len() as u64 != artifact.length {
+                            ok = false;
+                            break;
+                        }
+                        fs::create_dir_all(&custody)?;
+                        let tmp = custody.join(format!("{index}.memo.pending"));
+                        let mut out = platform::durable::Mode::mode(
+                            fs::OpenOptions::new().write(true).create_new(true),
+                            0o600,
+                        )
+                        .open(&tmp)?;
+                        std::io::Write::write_all(&mut out, &bytes)?;
+                        platform::durable::set_file_mode(&out, 0o400)?;
+                        if !self.engine.is_zero_trace() {
+                            out.sync_all()?;
+                        }
+                        drop(out);
+                        fs::rename(&tmp, &dest)?;
+                        artifact.path = format!("results/{run}/{name}");
+                    } else {
+                        if self
+                            .stat(actor, &digest)?
+                            .is_none_or(|st| st.length != artifact.length)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        fs::create_dir_all(&custody)?;
+                        if self
+                            .materialize_to(actor, &digest, &dest)?
+                            .is_none_or(|len| len != artifact.length)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        artifact.path = format!("results/{run}/{name}");
+                    }
+                }
+                if ok {
+                    if !self.engine.is_zero_trace() {
+                        platform::durable::sync_dir(&custody)?;
+                        platform::durable::sync_dir(&self.engine.custody_root(run)?.join("results"))?;
+                    }
+                    return Ok(Some(cached));
+                }
+                let _ = fs::remove_dir_all(&custody);
+                self.engine
+                    .evict_memo_in_memory_for(actor, private.as_ref(), computation);
+            }
+        }
+        let actor = scoped_actor;
         let _custody = self.guard();
         let Some(raw) = self
             .engine
-            .with_journal(|j| j.held_memo(actor, computation))?
+            .read_journal(|j| j.held_memo(actor, computation))?
         else {
             return Ok(None);
         };
         let Ok(mut record) = serde_json::from_slice::<ResultRecord>(&raw) else {
             return Ok(None);
         };
+        if record.artifacts.is_empty() {
+            return Ok(Some(record));
+        }
+        if self.engine.is_ephemeral_child(run) {
+            let blobs = self.engine.blobs();
+            for artifact in &mut record.artifacts {
+                let digest = format!("sha256:{}", artifact.sha256);
+                if let Some(bk) = crate::blob_store::BlobId::from_digest_str(&artifact.sha256)
+                    .map(|id| blob_scope.key(id))
+                    .filter(|bk| blobs.contains(bk))
+                {
+                    blobs.pin_for_owner(&bk, run);
+                    artifact.path = bk.id.artifact_path();
+                    continue;
+                }
+                let Some(bytes) = self.read(actor, &digest)? else {
+                    self.engine
+                        .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                    return Ok(None);
+                };
+                if bytes.len() as u64 != artifact.length {
+                    self.engine
+                        .with_journal(|j| j.drop_held_memos(&artifact.sha256))?;
+                    return Ok(None);
+                }
+                let media_type = record
+                    .asset_bindings
+                    .iter()
+                    .find(|b| b.relative_path == artifact.name)
+                    .map(|b| b.media_type.as_str())
+                    .unwrap_or("application/octet-stream");
+                let meta = blobs.put_bytes(&blob_scope, Some(run), &bytes, media_type)?;
+                artifact.path = meta.id.artifact_path();
+            }
+            return Ok(Some(record));
+        }
         let custody = self.engine.custody_root(run)?.join("results").join(run);
         for (index, artifact) in record.artifacts.iter_mut().enumerate() {
             let digest = format!("sha256:{}", artifact.sha256);
@@ -1025,6 +1179,18 @@ impl Objects {
         };
         let raw = serde_json::to_vec(&held)?;
         if raw.len() > MEMO_RESULT_BYTES {
+            return Ok(None);
+        }
+        if bound.iter().any(|a| a.path.starts_with("blob:")) {
+            // Ephemeral child media artifacts live in Engine's zero-copy `BlobStore`: cache via
+            // `cache_memo_in_memory_for` which pins under a tracked `memo:...` owner and releases
+            // deterministically on eviction, purge, project close, or vault lock (`cl-1495`).
+            self.engine.cache_memo_in_memory_for(
+                &submission.actor,
+                record.invocation.local_private.as_ref(),
+                &record.memo.computation,
+                result.clone(),
+            );
             return Ok(None);
         }
         for artifact in &bound {
