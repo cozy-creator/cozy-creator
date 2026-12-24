@@ -76,11 +76,8 @@ pub(super) fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> 
 
 /// What a model reads of box `name` before a question that goes on from answer `after`.
 fn said(project: &Project, name: &str, after: &str) -> Vec<String> {
-    let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": "Go on"}))]);
-    let lock = project.folder.lock().unwrap();
-    chat::turn(&project.folder, &lock, name, "prompt", &mut payload, Some(after), &[]).unwrap();
     let words = |message: &Value| message["text"]["text"].as_str().or(message["text"].as_str()).unwrap().to_owned();
-    payload["messages"].as_array().unwrap().iter().map(words).collect()
+    chat::view(&project.folder, &project.folder.lock().unwrap(), name, after, &[], None).unwrap().messages.iter().map(words).collect()
 }
 
 fn asks(question: Option<&str>, after: Option<&str>) -> Runs {
@@ -556,20 +553,18 @@ async fn a_box_goes_on_with_what_its_answers_calls_returned() {
     let next = ask.takes[0].chat.clone().unwrap();
     assert!(next.waited);
     let doc = project.read_for(&ask).unwrap();
-    let mut payload = Map::from_iter([("prompt".to_owned(), doc.authoring_fields(doc.find("chat").unwrap())["prompt"].clone())]);
+    let payload = Map::from_iter([("prompt".to_owned(), doc.authoring_fields(doc.find("chat").unwrap())["prompt"].clone())]);
     let lock = project.folder.lock().unwrap();
-    let (went, _) = chat::turn(&project.folder, &lock, "chat", "prompt", &mut payload, next.after.as_deref(), &next.returned).unwrap();
-    assert_eq!(payload["messages"], json!([
+    let (went, view) = chat::turn(&project.folder, &lock, "chat", "prompt", &payload, next.after.as_deref(), &next.returned).unwrap();
+    assert_eq!(json!(view.messages), json!([
         {"role": "user", "text": {"text": "Weather in Oslo?"}},
         {"role": "assistant", "text": "", "calls": [call], "thinking": "Oslo it is."},
         {"role": "tool", "call": "call_1", "text": "Rain, 4 C"},
     ]));
     // The turn after sends it all again.
     land(&walk, &project, Version { turn: Some(went), ..turn(2, 2, Some(1), "") }, "Take a coat.");
-    let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": "Thanks"}))]);
-    let lock = project.folder.lock().unwrap();
-    chat::turn(&project.folder, &lock, "chat", "prompt", &mut payload, Some(&id_of(2)), &[]).unwrap();
-    let roles: Vec<&str> = payload["messages"].as_array().unwrap().iter().map(|said| said["role"].as_str().unwrap()).collect();
+    let view = chat::view(&project.folder, &project.folder.lock().unwrap(), "chat", &id_of(2), &[], None).unwrap();
+    let roles: Vec<&str> = view.messages.iter().map(|said| said["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
 }
 
