@@ -26,7 +26,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
 use serde::Serialize;
-use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request, with_request_pool};
+use strassen::author::facade::{LaneState, LlmLogitFilter, SessionRequestHost, with_request, with_request_pool};
 use strassen::author::{
     AuthorResult, AuthorSession, CheckpointWeightStore, OperationId, RequestSpec, WeightResolver,
 };
@@ -422,16 +422,18 @@ fn ask_together(
         for (id, prompt) in (1u64..).zip(prompts) {
             let mut req = pool.mint_request(id);
             let turn = async move { run_chat_turn(&mut req, model, "You are helpful.", &[], prompt, opts, false).await };
-            chats.push((id, Box::pin(turn), None::<Answer>));
+            let lane = LaneState { request_id: Some(id), ..LaneState::default() };
+            chats.push((lane, Box::pin(turn), None::<Answer>));
         }
         let mut cx = Context::from_waker(Waker::noop());
         while chats.iter().any(|(.., answer)| answer.is_none()) {
-            for (id, turn, answer) in &mut chats {
+            for (lane, turn, answer) in &mut chats {
                 if answer.is_none() {
-                    pool.with_host_mut(|h| h.set_lane_request_id(Some(*id)));
+                    pool.with_host_mut(|h| h.swap_lane(lane));
                     if let Poll::Ready(done) = turn.as_mut().poll(&mut cx) {
                         *answer = Some(done.unwrap());
                     }
+                    pool.with_host_mut(|h| h.swap_lane(lane));
                 }
             }
         }
