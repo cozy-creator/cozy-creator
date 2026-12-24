@@ -38,6 +38,9 @@ use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf};
+use crate::exec::expert_slots::ROOM;
+#[cfg(feature = "cuda")]
+use crate::exec::expert_slots::{ExpertSlots, RunMark, SlotTable};
 #[cfg(feature = "cuda")]
 use crate::exec::executor::{export_bound_outputs, release_exported_device_outputs};
 use crate::exec::graph::{
@@ -105,10 +108,14 @@ use crate::exec::ggml_types::{
 };
 
 pub(crate) mod attention;
+#[cfg(feature = "cuda")]
+mod experts;
 mod residency;
 #[cfg(any(feature = "cuda", test))]
 use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
 use residency::{PinnedWeightCache, WeightKey};
+#[cfg(feature = "cuda")]
+use experts::Slots;
 
 /// Canonical alias emphasizing CUDA GPU execution support on [`LiveExecBackend`].
 pub type CudaExecBackend = LiveExecBackend;
@@ -751,6 +758,8 @@ struct PinnedWeightBuf {
     gdn_a_log: Option<DeviceBuf>,
     // Loaded by a plan that had room for its copy, so a missing one can't be had.
     copy_settled: bool,
+    // All of a layer's experts, if this is the room for its slots.
+    experts: Option<experts::HostExperts>,
 }
 
 #[cfg(feature = "cuda")]
@@ -785,6 +794,7 @@ impl PinnedWeightBuf {
             f32_conv,
             gdn_a_log,
             copy_settled,
+            experts: None,
         }
     }
 
@@ -799,6 +809,7 @@ impl PinnedWeightBuf {
             f32_conv: None,
             gdn_a_log: None,
             copy_settled: false,
+            experts: None,
         }
     }
 
@@ -941,6 +952,7 @@ struct CudaExecState {
     alloc_witness: Option<StreamAllocWitness>,
     pinned: PinnedWeightCache<PinnedWeightBuf>,
     pinned_epoch: u64,
+    expert_run: RunMark,
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
@@ -1066,6 +1078,7 @@ impl CudaExecState {
             alloc_witness: None,
             pinned: PinnedWeightCache::new(),
             pinned_epoch: 1,
+            expert_run: RunMark::default(),
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
@@ -2028,6 +2041,7 @@ impl LiveExecBackend {
         let matches_base = |key: &WeightKey, binding: &(String, String)| -> bool {
             key.0 == binding.0
                 && (key.1 == binding.1
+                    || key.1.ends_with(ROOM)
                     || key
                         .1
                         .strip_prefix(&binding.1)
@@ -2356,6 +2370,12 @@ impl LiveExecBackend {
             build_ordered,
             allow_graph_capture,
         );
+        #[cfg(feature = "cuda")]
+        if done.is_ok()
+            && let Some(state) = &mut self.cuda_state
+        {
+            state.expert_run.finish();
+        }
         self.active_direct_input_ids.clear();
         done
     }
@@ -2379,7 +2399,10 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err("execute_plan_with_bindings", 0, e))?;
             cuda.bind_thread_context()
                 .map_err(|e| map_strassen_err("execute_plan_with_bindings_ctx", 0, e))?;
-            Some(cuda.lock_exec_stream())
+            let guard = cuda.lock_exec_stream();
+            let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
+            experts::begin_run(cuda, &mut state.expert_run, &state.pinned)?;
+            Some(guard)
         } else {
             None
         };
@@ -2670,6 +2693,7 @@ impl LiveExecBackend {
                 }
             }
 
+            experts::begin_run(cuda, &mut state.expert_run, &state.pinned)?;
             cuda.launch_graph(slot_idx)
                 .map_err(|e| map_strassen_err("warm_decode_fast_launch", 0, e))?;
 
@@ -2698,6 +2722,7 @@ impl LiveExecBackend {
             self.stats.host_to_device_input_bytes_last_run = uploaded_h2d;
             self.stats.device_to_host_output_bytes_last_run = out_len as u64;
             self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
+            state.expert_run.finish();
             Ok(Some(out_bytes))
         }
     }
@@ -8674,11 +8699,17 @@ impl ExecBackend for LiveExecBackend {
             }
             Ok(())
         };
+        let rooms = graph.expert_rooms();
         for w in required_pinned.values() {
             check_encoded(w)?;
             let sk = w.scoped_cache_key();
+            let room = rooms.get(&sk).map(|(_, experts, _)| experts);
             if !is_resident_pinned(&sk) && seen_bake_keys.insert(sk) {
-                bake_weight_refs.push(w.clone());
+                match room {
+                    Some(e) => bake_weight_refs
+                        .extend([e.gate_proj.as_ref(), Some(&e.up_proj), Some(&e.down_proj)].into_iter().flatten().cloned()),
+                    None => bake_weight_refs.push(w.clone()),
+                }
             }
         }
         for op in &plan.schedule {
@@ -8686,6 +8717,12 @@ impl ExecBackend for LiveExecBackend {
                 for w in weights {
                     check_encoded(w)?;
                     let sk = w.scoped_cache_key();
+                    if let Some((slots, ..)) = rooms.get(&sk) {
+                        return Err(ExecError::Backend {
+                            context: w.key.clone(),
+                            detail: format!("{} experts a layer don't fit on this card", slots.count),
+                        });
+                    }
                     if seen_bake_keys.insert(sk) {
                         bake_weight_refs.push(w.clone());
                     }
@@ -12182,9 +12219,13 @@ impl LiveExecBackend {
                 }
             }
         }
+        let mut rooms = graph.expert_rooms();
+        rooms.retain(|k, _| required_pinned.contains_key(k) && !state.pinned.contains_key(k));
         let missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
-            .filter(|(k, _)| !state.pinned.contains_key(k) && !slab_claimed.contains(*k))
+            .filter(|(k, _)| {
+                !state.pinned.contains_key(k) && !slab_claimed.contains(*k) && !rooms.contains_key(*k)
+            })
             .map(|(k, w)| (k.clone(), w.bytes))
             .collect();
         let mut uploaded_bytes: u64 = 0;
@@ -12527,6 +12568,16 @@ impl LiveExecBackend {
         } else {
             Ok(Vec::new())
         };
+        let loaded_rooms: Result<Vec<_>, ExecError> = if slab_pending.is_ok() && pending.is_ok() {
+            let load = |w: &WeightRef| load_weight_for_dma_ref(host_weights, weight_source, w);
+            let rooms = rooms.into_iter().map(|(key, (slots, weights, experts))| {
+                uploaded_bytes = uploaded_bytes.saturating_add(slots.first());
+                Ok((key, experts::load(cuda, slots, weights, experts, load)?))
+            });
+            rooms.collect()
+        } else {
+            Ok(Vec::new())
+        };
         // Always fence compute_stream behind any prior in-flight copy uploads (even if a later
         // weight or chunk failed mid-upload, `cr-444` P0-3).
         let fence_res = dma_ring.fence_compute(compute_stream);
@@ -12541,7 +12592,8 @@ impl LiveExecBackend {
             .record_h2d(uploaded_bytes, uploaded_elapsed, uploaded_kind);
         fence_res?;
         let slab_pending = slab_pending?;
-        let pending = pending?;
+        let mut pending = pending?;
+        pending.extend(loaded_rooms?);
         if !slab_pending.is_empty() || !pending.is_empty() {
             exec_layout_changed = true;
         }
@@ -16402,6 +16454,7 @@ impl LiveExecBackend {
                 router_bias,
                 expert_weights,
                 packed_experts,
+                expert_slots,
                 shared_weights,
                 ..
             } => {
@@ -16442,6 +16495,7 @@ impl LiveExecBackend {
                         router_weight,
                         router_bias.as_ref(),
                         pe,
+                        expert_slots.as_ref(),
                         shared_weights,
                         weight_slot,
                         x_ptr,
@@ -20468,6 +20522,7 @@ fn launch_cuda_moe_packed_ggml(
     router_weight: &WeightRef,
     router_bias: Option<&WeightRef>,
     pe: &MoeExpertWeights,
+    expert_slots: Option<&ExpertSlots>,
     shared_weights: &[MoeExpertWeights],
     weight_slot: Option<SlotRef>,
     x_ptr: CuDevicePtr,
@@ -20656,20 +20711,32 @@ fn launch_cuda_moe_packed_ggml(
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
     }
 
-    let up_w = resolve_cuda_weight_ptr(state, &pe.up_proj, weight_slot)?;
-    let dn_w = resolve_cuda_weight_ptr(state, &pe.down_proj, weight_slot)?;
+    let slots = Slots::of(state, expert_slots)?;
+    let experts_ptr = |part: usize, w: &WeightRef| match &slots {
+        Some(slots) => Ok(slots.part(part)),
+        None => resolve_cuda_weight_ptr(state, w, weight_slot),
+    };
+    // From one expert to the next, in blocks: a product takes a slot's number as it does an expert's.
+    let expert_stride = |wt: GgmlType, nrows_x: usize, ncols_x: usize| match &slots {
+        Some(slots) => slots.stride() as usize / wt.type_size(),
+        None => nrows_x * (ncols_x / wt.block_size()),
+    };
+    let up_w = experts_ptr(1, &pe.up_proj)?;
+    let dn_w = experts_ptr(2, &pe.down_proj)?;
     let up_wt = ggml_weight_type(pe.up_proj.encoding).map_err(|e| map_strassen_err(node_name, 0, e))?;
     let dn_wt = ggml_weight_type(pe.down_proj.encoding).map_err(|e| map_strassen_err(node_name, 0, e))?;
     let gate_info = match &pe.gate_proj {
         Some(gw) => Some((
-            resolve_cuda_weight_ptr(state, gw, weight_slot)?,
+            experts_ptr(0, gw)?,
             ggml_weight_type(gw.encoding).map_err(|e| map_strassen_err(node_name, 0, e))?,
         )),
         None => None,
     };
-    let mid_numel = tokens * top_k * hidden;
 
-    let apply_f32_act = |has_gate: bool| -> Result<(), ExecError> {
+    // For `count` tokens from `first` on.
+    let apply_f32_act = |has_gate: bool, first: usize, count: usize| -> Result<(), ExecError> {
+        let mid_numel = count * top_k * hidden;
+        let [mid_a_f32, mid_b_f32] = [mid_a_f32, mid_b_f32].map(|p| p + (first * top_k * hidden * 4) as u64);
         let need_cv = || {
             cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
                 context: node_name.to_owned(),
@@ -20754,16 +20821,18 @@ fn launch_cuda_moe_packed_ggml(
                            dst_f32: CuDevicePtr,
                            nrows_x: usize,
                            ncols_x: usize,
-                           nchannels_y: usize|
+                           nchannels_y: usize,
+                           first: usize,
+                           count: usize|
          -> Result<(), ExecError> {
             let stride_row_x = ncols_x / wt.block_size();
-            let stride_channel_x = nrows_x * stride_row_x;
+            let stride_channel_x = expert_stride(wt, nrows_x, ncols_x);
             let q8_row_blocks = GgmlType::padded_k(ncols_x) / GGML_QK8_1;
             let launch = GgmlMmvqLaunch {
                 vx: w_ptr,
-                vy_q8_1: vy_q8,
-                ids: Some(topk_ids_i32),
-                dst: dst_f32,
+                vy_q8_1: vy_q8 + (first * nchannels_y * GgmlType::q8_1_row_bytes(ncols_x)) as u64,
+                ids: Some(topk_ids_i32 + (first * experts * 4) as u64),
+                dst: dst_f32 + (first * top_k * nrows_x * 4) as u64,
                 gate: gate_opt,
                 x_bias: None,
                 gate_bias: None,
@@ -20772,7 +20841,7 @@ fn launch_cuda_moe_packed_ggml(
                 glu_limit: 0.0,
                 ncols_x: ncols_x as i32,
                 nrows_x: nrows_x as i32,
-                ncols_dst: tokens as i32,
+                ncols_dst: count as i32,
                 stride_row_x: stride_row_x as i32,
                 stride_col_y: (nchannels_y * q8_row_blocks) as i32,
                 stride_col_dst: (top_k * nrows_x) as i32,
@@ -20797,35 +20866,43 @@ fn launch_cuda_moe_packed_ggml(
         let fused_mmvq = tokens == 1
             && act == FfnAct::SwiGlu
             && gate_info.is_some_and(|(_, gwt)| gwt == up_wt);
-        if fused_mmvq {
-            let (gate_w, _) = gate_info.unwrap();
-            launch_mmvq(up_w, up_wt, Some(gate_w), q8_in, mid_a_f32, hidden, in_features, 1)?;
-        } else {
-            launch_mmvq(up_w, up_wt, None, q8_in, mid_a_f32, hidden, in_features, 1)?;
-            if let Some((gate_w, gate_wt)) = gate_info {
-                launch_mmvq(gate_w, gate_wt, None, q8_in, mid_b_f32, hidden, in_features, 1)?;
+        // As many tokens at once as there are sure to be slots for.
+        let at_once = slots.as_ref().map_or(tokens, |s| s.count() / top_k).min(tokens);
+        for first in (0..tokens).step_by(at_once) {
+            let count = at_once.min(tokens - first);
+            if let Some(slots) = &slots {
+                slots.bring(cuda, topk_ids_i32 + (first * experts * 4) as u64, count, top_k, stream)?;
             }
-            apply_f32_act(gate_info.is_some())?;
-        }
+            if fused_mmvq {
+                let (gate_w, _) = gate_info.unwrap();
+                launch_mmvq(up_w, up_wt, Some(gate_w), q8_in, mid_a_f32, hidden, in_features, 1, first, count)?;
+            } else {
+                launch_mmvq(up_w, up_wt, None, q8_in, mid_a_f32, hidden, in_features, 1, first, count)?;
+                if let Some((gate_w, gate_wt)) = gate_info {
+                    launch_mmvq(gate_w, gate_wt, None, q8_in, mid_b_f32, hidden, in_features, 1, first, count)?;
+                }
+                apply_f32_act(gate_info.is_some(), first, count)?;
+            }
 
-        let padded_hid = GgmlType::padded_k(hidden);
-        cuda.ops()
-            .ggml_quantize_q8_1(
-                mid_a_f32,
-                GgmlType::F32.as_raw(),
-                q8_mid,
-                hidden as i64,
-                hidden as i64,
-                (tokens * top_k * hidden) as i64,
-                (tokens * top_k * hidden) as i64,
-                padded_hid as i64,
-                (tokens * top_k) as i64,
-                1,
-                1,
-                stream,
-            )
-            .map_err(|e| map_strassen_err(node_name, 0, e))?;
-        launch_mmvq(dn_w, dn_wt, None, q8_mid, exp_out_f32, in_features, hidden, top_k)?;
+            let rows = count * top_k;
+            cuda.ops()
+                .ggml_quantize_q8_1(
+                    mid_a_f32 + (first * top_k * hidden * 4) as u64,
+                    GgmlType::F32.as_raw(),
+                    q8_mid + (first * top_k * GgmlType::q8_1_row_bytes(hidden)) as u64,
+                    hidden as i64,
+                    hidden as i64,
+                    (rows * hidden) as i64,
+                    (rows * hidden) as i64,
+                    GgmlType::padded_k(hidden) as i64,
+                    rows as i64,
+                    1,
+                    1,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            launch_mmvq(dn_w, dn_wt, None, q8_mid, exp_out_f32, in_features, hidden, top_k, first, count)?;
+        }
     } else {
         let launch_mmq = |w_ptr: CuDevicePtr,
                           wt: GgmlType,
@@ -20834,7 +20911,8 @@ fn launch_cuda_moe_packed_ggml(
                           dst_f32: CuDevicePtr,
                           nrows_x: usize,
                           ncols_x: usize,
-                          nchannels_y: usize|
+                          nchannels_y: usize,
+                          wave: Option<(&SlotTable, &[usize], &mut Vec<u8>)>|
          -> Result<(), ExecError> {
             let ncols_opt = (tokens * top_k).div_ceil(experts).max(1);
             let ws0 = cuda
@@ -20907,6 +20985,19 @@ fn launch_cuda_moe_packed_ggml(
                     stream,
                 )
                 .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            // The tiles stay where they are for every wave, so the work is split, and rounded, as if all were there.
+            if let Some((table, wave, tiles)) = wave {
+                let at = ws.offset as usize + (tile_spec - ws_base) as usize;
+                if tiles.is_empty() {
+                    tiles.resize(dims.tile_spec_bytes, 0);
+                    arena
+                        .download_at_sync(at, tiles, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
+                arena
+                    .upload_at_sync(at, &table.tiles_of(wave, tiles), stream)
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            }
             let ne00 = ncols_x as i64;
             let ne0_padded = GgmlType::padded_k(ncols_x) as i64;
             let s12 = (nchannels_y * ncols_x) as i64;
@@ -20932,7 +21023,7 @@ fn launch_cuda_moe_packed_ggml(
                 )
                 .map_err(|e| map_strassen_err(node_name, 0, e))?;
             let stride_row_x = ncols_x / wt.block_size();
-            let stride_channel_x = nrows_x * stride_row_x;
+            let stride_channel_x = expert_stride(wt, nrows_x, ncols_x);
             let launch = GgmlMmqLaunch {
                 vx: w_ptr,
                 vy_mmq_q8_1: vy,
@@ -20973,17 +21064,40 @@ fn launch_cuda_moe_packed_ggml(
             && gate_info.is_some_and(|(_, gwt)| gwt == up_wt)
             && up_wt.is_mmq_fusion_supported()
             && hidden.is_multiple_of(128);
-        if fused_mmq {
-            let (gate_w, _) = gate_info.unwrap();
-            launch_mmq(up_w, up_wt, Some(gate_w), x_f32, mid_a_f32, hidden, in_features, 1)?;
-        } else {
-            launch_mmq(up_w, up_wt, None, x_f32, mid_a_f32, hidden, in_features, 1)?;
-            if let Some((gate_w, gate_wt)) = gate_info {
-                launch_mmq(gate_w, gate_wt, None, x_f32, mid_b_f32, hidden, in_features, 1)?;
+        if let (Some(slots), Some((gate_w, _)), true) = (&slots, gate_info, fused_mmq) {
+            let mut ids = vec![0u8; tokens * experts * 4];
+            arena
+                .download_at_sync(ws.offset as usize + topk_ids_off_rel, &mut ids, stream)
+                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+            let id = |c: &[u8]| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+            let picked: Vec<usize> =
+                ids.chunks_exact(experts * 4).flat_map(|row| row[..top_k * 4].chunks_exact(4).map(id)).collect();
+            let mut table = slots.table(stream)?;
+            let (mut up_tiles, mut dn_tiles) = (Vec::new(), Vec::new());
+            for wave in table.waves(&picked) {
+                for (expert, slot) in table.place(&wave) {
+                    slots.copy(expert, slot, stream)?;
+                }
+                let up = Some((&table, wave.as_slice(), &mut up_tiles));
+                launch_mmq(up_w, up_wt, Some(gate_w), x_f32, mid_a_f32, hidden, in_features, 1, up)?;
+                let dn = Some((&table, wave.as_slice(), &mut dn_tiles));
+                launch_mmq(dn_w, dn_wt, None, mid_a_f32, exp_out_f32, in_features, hidden, top_k, dn)?;
             }
-            apply_f32_act(gate_info.is_some())?;
+            table.count_picks(picked.len());
+            slots.set_table(&table, stream)?;
+        } else {
+            if fused_mmq {
+                let (gate_w, _) = gate_info.unwrap();
+                launch_mmq(up_w, up_wt, Some(gate_w), x_f32, mid_a_f32, hidden, in_features, 1, None)?;
+            } else {
+                launch_mmq(up_w, up_wt, None, x_f32, mid_a_f32, hidden, in_features, 1, None)?;
+                if let Some((gate_w, gate_wt)) = gate_info {
+                    launch_mmq(gate_w, gate_wt, None, x_f32, mid_b_f32, hidden, in_features, 1, None)?;
+                }
+                apply_f32_act(gate_info.is_some(), 0, tokens)?;
+            }
+            launch_mmq(dn_w, dn_wt, None, mid_a_f32, exp_out_f32, in_features, hidden, top_k, None)?;
         }
-        launch_mmq(dn_w, dn_wt, None, mid_a_f32, exp_out_f32, in_features, hidden, top_k)?;
     }
 
     // 4. Weighted expert combine (`acc_f32[t, c] = sum_k exp_out_f32[t, k, c] * topk_w_f32[t, k]`).
@@ -29575,7 +29689,7 @@ mod cr444_runtime_safety_tests {
     /// `Engine::cuda` initialization / synchronous transfers on sibling threads cannot
     /// invalidate an active `cuStreamBeginCapture` graph capture on the shared GPU context.
     #[cfg(feature = "cuda")]
-    static CUDA_LIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static CUDA_LIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// `cr-445` Codex review item #2: live CUDA `OpKind::Argmax` verification for mixed NaN,
     /// all NaN, all `±Inf`, mixed `±Inf` + finite tie, `-f32::MAX`, and multi-block (`4096`)

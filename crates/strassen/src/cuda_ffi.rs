@@ -9793,6 +9793,26 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Gives the experts in `ids` (rows of `top_k`, `ids_stride` apart) slots in `table`, and writes the slots in their place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_expert_assign(&self, ids: CuDevicePtr, table: CuDevicePtr, tokens: i32, top_k: i32, ids_stride: i32, experts: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_assign.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_assign".into()))?;
+        // SAFETY: Caller supplies live device buffers of `tokens * ids_stride` ids and one slot table for `experts`.
+        check_cu("strassen_moe_expert_assign", unsafe { func(ids as _, table as _, tokens, top_k, ids_stride, experts, stream.raw()) })
+    }
+
+    /// Copies the experts `table` lacks from `host`, where every expert lies `slot_bytes` after the one before it, into
+    /// their slots. `host` must outlive the launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_expert_fill(&self, host: &PinnedHostBuf, slots: CuDevicePtr, table: CuDevicePtr, slot_bytes: u64, experts: i32, blocks: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_fill.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_fill".into()))?;
+        if (host.len() as u64) < slot_bytes * experts as u64 {
+            return Err(Error::Kernel("moe_expert_fill: the experts' RAM is too small".into()));
+        }
+        // SAFETY: `host` is page-locked and long enough; the caller supplies the live slots and table that go with it.
+        check_cu("strassen_moe_expert_fill", unsafe { func(host.as_ptr().cast(), slots as _, table as _, slot_bytes as i64, experts, blocks, stream.raw()) })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ple_gate_value_f32(&self, key: CuDevicePtr, query: CuDevicePtr, value: CuDevicePtr, gated_out: CuDevicePtr, n_tokens: i32, hc: i32, d: i32, stream: StreamHandle) -> Result<()> {
         let func = self.ew().ple_gate_value_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_ple_gate_value_f32".into()))?;

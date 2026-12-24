@@ -12,6 +12,8 @@
 //!   whenever the checkpoint contains MTP draft weights.
 //! - Optional 32-step per-token F32 logits dump (`--dump-logits-32 <dir>`) via `LlmLogitFilter`
 //!   for exact top-1 agreement & KL divergence against stock `llama.cpp b13235`.
+//! - Instead of all that, a mixture's speed, words and copies with only some experts of each layer on the card
+//!   (`--experts 26 --prompts <JSON list of texts>`, `cr-517`).
 
 #![forbid(unsafe_code)]
 
@@ -89,6 +91,8 @@ struct CliArgs {
     decode_tokens: u32,
     dump_logits_32: Option<PathBuf>,
     out_json: Option<PathBuf>,
+    experts: Option<usize>,
+    prompts: Vec<String>,
 }
 
 fn parse_cli() -> Result<CliArgs, String> {
@@ -103,6 +107,8 @@ fn parse_cli() -> Result<CliArgs, String> {
         decode_tokens: 48,
         dump_logits_32: None,
         out_json: None,
+        experts: None,
+        prompts: Vec::new(),
     };
     let mut i = 0;
     let next = |raw: &[String], idx: &mut usize, flag: &str| -> Result<String, String> {
@@ -132,6 +138,14 @@ fn parse_cli() -> Result<CliArgs, String> {
             }
             "--dump-logits-32" => args.dump_logits_32 = Some(PathBuf::from(next(&raw, &mut i, "--dump-logits-32")?)),
             "--out-json" => args.out_json = Some(PathBuf::from(next(&raw, &mut i, "--out-json")?)),
+            "--experts" => {
+                let count = next(&raw, &mut i, "--experts")?.parse();
+                args.experts = Some(count.map_err(|e| format!("invalid --experts: {e}"))?);
+            }
+            "--prompts" => {
+                let text = std::fs::read(next(&raw, &mut i, "--prompts")?).map_err(|e| e.to_string())?;
+                args.prompts = serde_json::from_slice(&text).map_err(|e| format!("invalid --prompts: {e}"))?;
+            }
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
@@ -262,8 +276,10 @@ fn build_session(
     store: Arc<CheckpointWeightStore>,
     budget: HardwareBudget,
     retain_pinned: bool,
+    experts: Option<usize>,
 ) -> Result<AuthorSession, String> {
-    let spec = RequestSpec::new(1, OperationId::new("strassen-model", "cr445-shipped-qual"), budget);
+    let mut spec = RequestSpec::new(1, OperationId::new("strassen-model", "cr445-shipped-qual"), budget);
+    spec.expert_slots = experts;
     let mut cfg = LiveBackendConfig {
         enable_cuda_graphs,
         ..LiveBackendConfig::default()
@@ -366,6 +382,80 @@ async fn run_chat_turn(
     };
     let dec_s = t_dec.elapsed().as_secs_f64();
     Ok((prompt_ids, out, ttft_ms, dec_s))
+}
+
+/// Each layer's `(experts copied in, experts picked, bytes of one)` so far.
+fn expert_copies(session: &AuthorSession) -> Vec<(u32, u32, u64)> {
+    #[cfg(feature = "cuda")]
+    {
+        let layers = session.backend().expert_copies().unwrap();
+        layers.into_iter().map(|(_, copied, picked, bytes)| (copied, picked, bytes)).collect()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = session;
+        Vec::new()
+    }
+}
+
+/// `cr-517`: some questions with `experts` of each layer on the card.
+fn ask_with_experts(
+    engine: &Arc<Engine>,
+    is_cuda: bool,
+    store: &Arc<CheckpointWeightStore>,
+    mounted: &MountedNativeLlm,
+    budget: HardwareBudget,
+    args: &CliArgs,
+    experts: usize,
+) -> Vec<serde_json::Value> {
+    let t_load = Instant::now();
+    let mut session =
+        build_session(engine, is_cuda, true, Arc::clone(store), budget, true, Some(experts)).unwrap();
+    let mut host = SessionRequestHost::new(&mut session)
+        .with_resolver(store.as_ref())
+        .with_slot_config("llm", &mounted.config_json)
+        .unwrap()
+        .with_tokenizer("llm", mounted.tokenizer.clone());
+    let mut ask = |prompt: &str, max_tokens: u32| {
+        let opts = GenerateOptions {
+            sampling: Sampling::Greedy,
+            max_tokens,
+            draft: DraftPolicy::Off,
+            ..GenerateOptions::default()
+        };
+        let before = expert_copies(host.session());
+        let answer = with_request(&mut host, |req| {
+            block_on(run_chat_turn(req, mounted.model, "You are helpful.", &[], prompt, &opts, false))
+        });
+        host.session_mut().backend_mut().settle_request_keep_warm();
+        let mut moved = [0u64; 3];
+        for (i, (copied, picked, bytes)) in expert_copies(host.session()).into_iter().enumerate() {
+            let (c, p, _) = before.get(i).copied().unwrap_or_default();
+            let copied = u64::from(copied.wrapping_sub(c));
+            moved = [moved[0] + copied, moved[1] + u64::from(picked.wrapping_sub(p)), moved[2] + copied * bytes];
+        }
+        (answer.unwrap(), moved)
+    };
+    ask("Say hello.", 8);
+    let load_s = t_load.elapsed().as_secs_f64();
+    let asked = args.prompts.iter().enumerate().map(|(i, prompt)| {
+        // The prompt alone first, so that what it copies can be told from the answer's.
+        let (_, prompt_moved) = ask(prompt, 1);
+        let ((ids, out, first_ms, decode_s), moved) = ask(prompt, args.decode_tokens);
+        let tok_s = out.tokens.len().saturating_sub(1).max(1) as f64 / decode_s;
+        eprintln!(
+            "{experts} experts, prompt {i} of {} tokens: first word {first_ms:.0} ms, {tok_s:.1} tokens/s, {} of {} picks copied",
+            ids.len(),
+            moved[0],
+            moved[1],
+        );
+        serde_json::json!({
+            "experts": experts, "prompt": i, "prompt_tokens": ids.len(), "tokens": out.tokens, "text": out.text,
+            "first_ms": first_ms, "tok_s": tok_s, "load_s": load_s, "gpu_bytes": sample_nvml_process_bytes(engine),
+            "copied_picked_bytes": moved, "prompt_copied_picked_bytes": prompt_moved,
+        })
+    });
+    asked.collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -473,13 +563,23 @@ fn main() {
         budget.usable_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
     );
 
+    if let Some(experts) = args.experts {
+        let rows = ask_with_experts(&engine, is_cuda, &store, &mounted, budget, &args, experts);
+        let json = serde_json::to_string_pretty(&rows).unwrap();
+        match &args.out_json {
+            Some(path) => std::fs::write(path, json).unwrap(),
+            None => println!("{json}"),
+        }
+        return;
+    }
+
     // Optional 32-step per-token F32 logits dump for stock llama.cpp b13235 parity!
     let logits_dump_json = if let Some(ref dump_dir) = args.dump_logits_32 {
         std::fs::create_dir_all(dump_dir).unwrap();
         let prompt = "The history of modern computing began in the twentieth century when";
         let recorded = Arc::new(Mutex::new(Vec::<Vec<f32>>::new()));
         let mut session =
-            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true).unwrap();
+            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true, None).unwrap();
         let mut host = SessionRequestHost::new(&mut session)
             .with_resolver(store.as_ref())
             .with_slot_config("llm", &mounted.config_json)
@@ -551,7 +651,7 @@ fn main() {
     let turn2_user = "Now explain in one sentence why sunsets appear red using the same physical principle.";
 
     let mut session =
-        build_session(&engine, is_cuda, true, Arc::clone(&store), budget, true).unwrap();
+        build_session(&engine, is_cuda, true, Arc::clone(&store), budget, true, None).unwrap();
     let mut host = SessionRequestHost::new(&mut session)
         .with_resolver(store.as_ref())
         .with_slot_config("llm", &mounted.config_json)
@@ -755,7 +855,7 @@ fn main() {
     // prefill chunking so ONLY CUDA Graph capture/replay differs between the two runs!)
     let (eager_parity_ok, eager_tokens_16, graphed_tokens_16) = {
         let mut s_eager =
-            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true).unwrap();
+            build_session(&engine, is_cuda, false, Arc::clone(&store), budget, true, None).unwrap();
         let mut h_eager = SessionRequestHost::new(&mut s_eager)
             .with_resolver(store.as_ref())
             .with_slot_config("llm", &mounted.config_json)

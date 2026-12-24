@@ -1,0 +1,291 @@
+//! Live CUDA tests of experts in slots; without a GPU each says so and passes.
+
+use std::cell::Cell;
+use std::time::Instant;
+
+use super::*;
+use crate::author::{CheckpointWeightStore, compile_plan_for};
+use crate::cuda_ffi::VmmScratchSlab;
+use crate::exec::cuda_backend::cr444_runtime_safety_tests::CUDA_LIVE_TEST_LOCK;
+use crate::exec::expert_slots::HEADER;
+use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, mixture, noise};
+
+thread_local! {
+    /// Stops the next step between the change of its table and its copies.
+    pub(super) static STOP_BEFORE_COPY: Cell<bool> = const { Cell::new(false) };
+}
+
+const SLOTS: usize = 8;
+
+fn gpu(test: &str) -> Option<Arc<Engine>> {
+    let engine = Engine::cuda(crate::EngineConfig::default()).ok();
+    if engine.is_none() {
+        eprintln!("[skip] {test}: no CUDA GPU");
+    }
+    engine
+}
+
+fn backend(engine: &Arc<Engine>, store: &Arc<CheckpointWeightStore>, capture: bool) -> LiveExecBackend {
+    let config = LiveBackendConfig { enable_cuda_graphs: capture, ..LiveBackendConfig::default() };
+    let mut be = LiveExecBackend::with_config(Arc::clone(engine), config);
+    be.bind_weight_source(Arc::clone(store) as _);
+    be
+}
+
+fn run(be: &mut LiveExecBackend, g: &OpGraph, x: &[f32]) -> Result<Vec<f32>, ExecError> {
+    let plan = compile_plan_for(g, be, &budget()).unwrap().plans.remove(0);
+    let x = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out = be.execute_plan_with_graph_capture(g, &plan, &BTreeMap::from([(g.inputs[0], x)]))?;
+    let bytes = &out.outputs[&g.outputs[0]];
+    Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+fn input(tokens: usize, seed: &mut u64) -> Vec<f32> {
+    (0..tokens * DIM).map(|_| (noise(seed) % 2001) as f32 / 1000.0 - 1.0).collect()
+}
+
+#[test]
+fn eight_slots_give_what_all_experts_on_the_card_give() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("eight_slots_give_what_all_experts_on_the_card_give") else { return };
+    let (store, mut seed) = (mixture(), 7);
+    let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
+    for tokens in [40, 1, 3, 8, 200, 1] {
+        let whole = graph(&store, tokens);
+        let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+        for step in 0..12 {
+            let x = input(tokens, &mut seed);
+            let (want, got) = (run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap());
+            if tokens == 8 {
+                // Done as twice four tokens, and the kernel rounds by how many it does at once.
+                let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                assert!(want.iter().zip(&got).all(|(a, b)| (a - b).abs() <= largest * 1e-5), "step {step}");
+            } else {
+                assert_eq!(want, got, "{tokens} tokens, step {step}");
+            }
+        }
+    }
+    assert!(some.stats().cuda_graph_replays > 20, "the slots change inside a captured graph");
+    let (_, copied, picked, _) = some.expert_copies().unwrap().remove(0);
+    let picks = 12 * TOP_K * (40 + 1 + 3 + 8 + 200 + 1);
+    assert_eq!(picked as usize, picks);
+    assert!(copied > 100 && copied < picked, "{copied} copied of {picked}");
+}
+
+/// Fails without the emptying in `begin_run`.
+#[test]
+fn a_step_stopped_before_its_copies_spoils_no_later_one() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("a_step_stopped_before_its_copies_spoils_no_later_one") else { return };
+    let (store, mut seed) = (mixture(), 11);
+    let whole = graph(&store, 1);
+    let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+    let (mut all, mut some) = (backend(&engine, &store, false), backend(&engine, &store, false));
+    for step in 0..40 {
+        let x = input(1, &mut seed);
+        if step % 4 == 3 {
+            STOP_BEFORE_COPY.with(|stop| stop.set(true));
+            assert!(matches!(run(&mut some, &slots, &x), Err(ExecError::Cancelled)));
+        }
+        assert_eq!(run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap(), "step {step}");
+    }
+}
+
+#[test]
+fn the_experts_in_ram_are_counted_until_the_model_goes() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("the_experts_in_ram_are_counted_until_the_model_goes") else { return };
+    let (store, mut seed) = (mixture(), 13);
+    let slots = graph(&store, 1).with_expert_slots(SLOTS).unwrap();
+    let experts = {
+        let (_, (room, ..)) = slots.expert_rooms().into_iter().next().unwrap();
+        room.stride as usize * EXPERTS
+    };
+    let counted = || crate::raw_weights::global_pinned_host_budget().used_bytes();
+    let before = counted();
+    let mut be = backend(&engine, &store, true);
+    run(&mut be, &slots, &input(1, &mut seed)).unwrap();
+    let held = counted();
+    assert!(held >= before + experts, "{held} bytes counted, {before} before, {experts} of experts");
+    for _ in 0..4 {
+        run(&mut be, &slots, &input(1, &mut seed)).unwrap();
+    }
+    assert_eq!(counted(), held);
+    be.reclaim_idle_storage(usize::MAX);
+    assert!(counted() + experts <= held, "given back when the weights leave the card");
+    run(&mut be, &slots, &input(1, &mut seed)).unwrap();
+    drop(be);
+    assert_eq!(counted(), before);
+}
+
+#[test]
+fn the_kernel_places_experts_by_the_same_rule_as_the_host() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("the_kernel_places_experts_by_the_same_rule_as_the_host") else { return };
+    let cuda = engine.cuda_inner().unwrap();
+    cuda.bind_thread_context().unwrap();
+    let stream = cuda.compute_stream();
+    let (slots, top_k, mut seed) = (26, 8, 17);
+    let mut table = SlotTable::empty(slots, EXPERTS);
+    let on_card = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), table.to_bytes().len(), stream).unwrap();
+    let ids_on_card = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), 3 * EXPERTS * 4, stream).unwrap();
+    on_card.upload_at_sync(0, &table.to_bytes(), stream).unwrap();
+    for step in 0..300 {
+        let tokens = 1 + step % 3;
+        let mut ids = vec![-1i32; 3 * EXPERTS];
+        let mut picked = Vec::new();
+        for token in 0..tokens {
+            let mut row = Vec::new();
+            while row.len() < top_k {
+                let e = (noise(&mut seed) % EXPERTS as u64) as usize;
+                if !row.contains(&e) {
+                    row.push(e);
+                }
+            }
+            for (k, &e) in row.iter().enumerate() {
+                ids[token * EXPERTS + k] = e as i32;
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+        }
+        let bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+        ids_on_card.upload_at_sync(0, &bytes, stream).unwrap();
+        let (ids_ptr, table_ptr, all) = (ids_on_card.ptr(), on_card.ptr(), EXPERTS as i32);
+        cuda.ops().moe_expert_assign(ids_ptr, table_ptr, tokens as i32, top_k as i32, all, all, stream).unwrap();
+        let copies = table.place(&picked);
+        table.count_picks(tokens * top_k);
+
+        let mut bytes = vec![0; table.to_bytes().len()];
+        on_card.download_at_sync(0, &mut bytes, stream).unwrap();
+        let word = |i: usize| i32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap());
+        let want = table.to_bytes();
+        // The header but for the planned copies, and the three lists that last.
+        assert_eq!((&bytes[..8], &bytes[12..20]), (&want[..8], &want[12..20]), "step {step}");
+        assert_eq!(bytes[HEADER * 4..][..3 * EXPERTS * 4], want[HEADER * 4..][..3 * EXPERTS * 4], "step {step}");
+        let planned = (0..word(2) as usize).map(|i| HEADER + 3 * EXPERTS + i);
+        let planned: Vec<_> = planned.map(|i| (word(i) as usize, word(i + EXPERTS) as usize)).collect();
+        assert_eq!(planned, copies, "step {step}");
+        let mut now = vec![0; 3 * EXPERTS * 4];
+        ids_on_card.download_at_sync(0, &mut now, stream).unwrap();
+        for token in 0..tokens {
+            for k in 0..top_k {
+                let i = token * EXPERTS + k;
+                let slot = i32::from_le_bytes(now[i * 4..][..4].try_into().unwrap());
+                assert_eq!(table.slot_of(ids[i] as usize), Some(slot as usize), "step {step}");
+            }
+        }
+    }
+}
+
+fn plan_copies(copies: usize, experts: usize) -> Vec<u8> {
+    let mut words = vec![0i32; HEADER + 5 * experts];
+    words[2] = copies as i32;
+    for i in 0..copies {
+        words[HEADER + 3 * experts + i] = i as i32;
+        words[HEADER + 4 * experts + i] = i as i32;
+    }
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// cr-517's first unknown. How fast the copy kernel reads Qwen4's experts over the bus, beside a plain copy.
+#[test]
+#[ignore = "a measurement"]
+fn measure_the_copy_kernel() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = gpu("measure_the_copy_kernel").expect("a GPU");
+    let cuda = engine.cuda_inner().unwrap();
+    cuda.bind_thread_context().unwrap();
+    let (stream, experts, times) = (cuda.compute_stream(), 64usize, 40);
+    for expert in [1_769_472usize, 2_041_200] {
+        let host = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), expert * experts).unwrap();
+        let card = |len| DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, stream).unwrap();
+        let (slots, table) = (card(expert * experts), card(plan_copies(0, experts).len()));
+        let timed = |what: String, bytes: usize, go: &dyn Fn()| {
+            go();
+            cuda.sync_compute_stream().unwrap();
+            let start = Instant::now();
+            (0..times).for_each(|_| go());
+            cuda.sync_compute_stream().unwrap();
+            let each = start.elapsed().as_secs_f64() / times as f64;
+            println!("{expert} B an expert, {what}: {:.1} us, {:.1} GB/s", each * 1e6, bytes as f64 / each / 1e9);
+        };
+        for copies in [0usize, 1, 2, 8, 51] {
+            table.upload_at_sync(0, &plan_copies(copies, experts), stream).unwrap();
+            for blocks in [32, 64, 128, 256, 512, 1024] {
+                let (to, plan, all) = (slots.ptr(), table.ptr(), experts as i32);
+                let fill = || cuda.ops().moe_expert_fill(&host, to, plan, expert as u64, all, blocks, stream).unwrap();
+                timed(format!("{copies} copied by {blocks} blocks"), copies * expert, &fill);
+            }
+            let copy = || {
+                for i in 0..copies {
+                    slots.upload_at_from_pinned_async(i * expert, &host, i * expert, expert, stream).unwrap();
+                }
+            };
+            timed(format!("{copies} copied by cuMemcpy"), copies * expert, &copy);
+        }
+    }
+}
+
+/// cr-517's second unknown. A captured graph runs while part of the slots' address range has no memory behind it, and
+/// goes on to use that part once it has: the slots can grow and shrink without capturing again.
+#[test]
+#[ignore = "a measurement"]
+fn a_captured_graph_outlives_a_change_of_the_slots() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = gpu("a_captured_graph_outlives_a_change_of_the_slots").expect("a GPU");
+    let cuda = engine.cuda_inner().unwrap();
+    cuda.bind_thread_context().unwrap();
+    let (stream, experts, expert) = (cuda.compute_stream(), 64usize, 2usize << 20);
+    let mut host = PinnedHostBuf::alloc_zeroed(cuda.driver_arc(), expert * experts).unwrap();
+    for (i, bytes) in host.as_mut_slice().chunks_exact_mut(expert).enumerate() {
+        bytes.fill(i as u8 + 1);
+    }
+    let whole = expert * experts;
+    let slots = VmmScratchSlab::reserve(cuda.driver_arc(), cuda.device(), cuda.context_handle(), whole).unwrap();
+    let card = |len| DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), len, stream).unwrap();
+    let (table, ids) = (card(SlotTable::empty(8, experts).to_bytes().len()), card(experts * 4));
+    let step = |first: usize| {
+        let picked: Vec<u8> = (0..8).flat_map(|k| ((first + k) as i32 % 64).to_le_bytes()).collect();
+        ids.upload_at_sync(0, &picked, stream).unwrap();
+    };
+    let holds = |first: usize, slots_now: usize| {
+        cuda.sync_compute_stream().unwrap();
+        let mut bytes = vec![0; SlotTable::empty(8, experts).to_bytes().len()];
+        table.download_at_sync(0, &mut bytes, stream).unwrap();
+        let now = SlotTable::from_bytes(&bytes, experts);
+        let out = card(expert);
+        for k in 0..8 {
+            let e = (first + k) % 64;
+            let slot = now.slot_of(e).expect("a slot");
+            assert!(slot < slots_now);
+            cuda.dtod_async(out.ptr(), slots.ptr() + (slot * expert) as u64, expert).unwrap();
+            let mut got = vec![0; expert];
+            out.download_at_sync(0, &mut got, stream).unwrap();
+            assert!(got.iter().all(|&b| b == e as u8 + 1), "expert {e} in slot {slot}");
+        }
+    };
+    let resize = |to: usize| {
+        cuda.sync_compute_stream().unwrap();
+        slots.unmap_physical().unwrap();
+        assert!(slots.ensure_mapped(to * expert).unwrap());
+        table.upload_at_sync(0, &SlotTable::empty(to, experts).to_bytes(), stream).unwrap();
+        println!("{to} slots: {} of {} bytes have memory", slots.mapped_bytes(), slots.reserved_bytes());
+    };
+
+    resize(8);
+    step(0);
+    let guard = cuda.begin_capture_segment(0).unwrap_or_else(|_| panic!("no capture"));
+    cuda.ops().moe_expert_assign(ids.ptr(), table.ptr(), 1, 8, 64, 64, stream).unwrap();
+    cuda.ops().moe_expert_fill(&host, slots.ptr(), table.ptr(), expert as u64, 64, COPY_BLOCKS, stream).unwrap();
+    cuda.end_and_launch_capture_segment(0, guard).unwrap_or_else(|_| panic!("no graph"));
+    holds(0, 8);
+    for to in [16, 64, 24, 8] {
+        resize(to);
+        for i in 0..20 {
+            step(i * 5);
+            cuda.launch_graph(0).unwrap();
+            holds(i * 5, to);
+        }
+    }
+}
