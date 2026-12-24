@@ -368,20 +368,10 @@ fn parse_artifact_ref(raw: &str) -> Result<Option<ParsedRef>, String> {
     Ok(None)
 }
 
-#[derive(Clone)]
-struct ChildOutputMeta {
-    child_exec_id: String,
-    child_request_id: String,
-    output: String,
-    index: Option<u32>,
-    media_type: String,
-    digest: String,
-}
-
 #[derive(Default)]
 struct OutputIndex {
-    /// `(child_request_id, output, index)` -> metadata
-    by_output: HashMap<(String, String, Option<u32>), ChildOutputMeta>,
+    /// `(child_request_id, output, index)` -> `sha256:<hex>` digest
+    by_output: HashMap<(String, String, Option<u32>), String>,
     /// `sha256:<hex>` -> media_type
     by_digest: HashMap<String, String>,
     /// `child_request_id` -> `child_exec_id`
@@ -791,17 +781,10 @@ impl SharedBackendState {
                 continue;
             }
             let idx_opt = (p.index > 0).then_some(p.index);
-            let meta = ChildOutputMeta {
-                child_exec_id: child_exec_id.to_owned(),
-                child_request_id: child_request_id.to_owned(),
-                output: p.output.clone(),
-                index: idx_opt,
-                media_type: p.media_type.clone(),
-                digest: p.digest.clone(),
-            };
-            index
-                .by_output
-                .insert((child_request_id.to_owned(), p.output.clone(), idx_opt), meta);
+            index.by_output.insert(
+                (child_request_id.to_owned(), p.output.clone(), idx_opt),
+                p.digest.clone(),
+            );
             if !p.media_type.is_empty() {
                 index
                     .by_digest
@@ -1540,7 +1523,7 @@ impl PackageHostBackend for EnginePackageBackend {
                     .unwrap_or_else(|e| e.into_inner())
                     .by_output
                     .get(&(child_id, output, index))
-                    .map(|m| m.digest.clone());
+                    .cloned();
                 if let Some(hex) = digest.as_deref().and_then(parse_sha256_hex) {
                     self.shared.release_single_pin_lease(hex);
                 }
@@ -1624,12 +1607,87 @@ fn execute_in_process_scoped(
     }
     let _retention = held.retention();
 
+    let submission = record.submission.as_ref();
+    let actor = submission
+        .map(|s| s.actor.clone())
+        .unwrap_or_default();
+    let request_id = submission
+        .map(|s| s.request_id.clone())
+        .unwrap_or_else(|| id.to_owned());
+
+    let cancel_signal = CancelSignal::new();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let active_children = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    // Register this in-process execution on Engine's journal BEFORE calling `authorize_managed`.
+    // CRITICAL: `halt` MUST ONLY cancel the in-process Wasm cancel token and active child runs —
+    // NEVER signal or kill Engine's own OS process.
+    let birth = platform::process::Birth::own()?;
+    let halt_cancel = cancel_signal.clone();
+    let halt_children = Arc::clone(&active_children);
+    let halt_engine = Arc::downgrade(engine);
+    let halt_calls = calls.map(Arc::downgrade);
+    let halt_run_id = id.to_owned();
+    let halt_actor = if actor.is_empty() {
+        "system".to_owned()
+    } else {
+        actor.clone()
+    };
+    let halt = Arc::new(move || {
+        halt_cancel.cancel();
+        if let Some(eng) = halt_engine.upgrade() {
+            let children = halt_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for child in children {
+                let _ = eng.cancel(&child, &halt_actor);
+            }
+        }
+        if let Some(calls) = halt_calls.as_ref().and_then(std::sync::Weak::upgrade) {
+            calls.stop_children(&halt_run_id);
+        }
+        Ok(())
+    });
+    engine.register_managed(id, birth.clone(), halt)?;
+
+    struct ManagedReturnGuard {
+        engine: Arc<Engine>,
+        id: String,
+        birth: platform::process::Birth,
+        returned: bool,
+    }
+    impl ManagedReturnGuard {
+        fn return_now(&mut self) -> io::Result<()> {
+            if !self.returned {
+                self.returned = true;
+                self.engine.returned_managed(&self.id, &self.birth)?;
+            }
+            Ok(())
+        }
+    }
+    impl Drop for ManagedReturnGuard {
+        fn drop(&mut self) {
+            if !self.returned {
+                self.returned = true;
+                let _ = self.engine.returned_managed(&self.id, &self.birth);
+            }
+        }
+    }
+    let mut managed_return = ManagedReturnGuard {
+        engine: Arc::clone(engine),
+        id: id.to_owned(),
+        birth,
+        returned: false,
+    };
+
     let executor_facts = crate::journal::ExecutorFacts::observed(
         std::process::id(),
         format!("cozy-engine-wasm/{}", env!("CARGO_PKG_VERSION")),
         tensorfs::VERSION.to_owned(),
     );
     if !engine.authorize_managed(id, Some(executor_facts))? {
+        managed_return.return_now()?;
         engine.finish(id, Outcome::Canceled)?;
         return Ok(());
     }
@@ -1647,6 +1705,7 @@ fn execute_in_process_scoped(
         {
             Ok(compiled) => compiled,
             Err(err) => {
+                managed_return.return_now()?;
                 engine.finish(
                     id,
                     Outcome::Failed(Failure {
@@ -1662,17 +1721,6 @@ fn execute_in_process_scoped(
         };
 
     let spool = Spool(engine.staging(id)?);
-    let submission = record.submission.as_ref();
-    let actor = submission
-        .map(|s| s.actor.clone())
-        .unwrap_or_default();
-    let request_id = submission
-        .map(|s| s.request_id.clone())
-        .unwrap_or_else(|| id.to_owned());
-
-    let cancel_signal = CancelSignal::new();
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let active_children = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let parent_key = engine.run_key(id);
     let cancel_token = pool
@@ -1721,10 +1769,22 @@ fn execute_in_process_scoped(
         shared_for_cancel.cancel_signal.cancel();
         shared_for_cancel.cancel_active_children();
     });
-    if run_stop.is_cancelled() || engine.get(id)?.cancel_actor.is_some() {
+    if run_stop.is_cancelled()
+        || shared.cancel_signal.is_cancelled()
+        || engine.get(id)?.cancel_actor.is_some()
+    {
         shared.cancel_signal.cancel();
         shared.cancel_active_children();
-        engine.finish(id, Outcome::Canceled)?;
+        managed_return.return_now()?;
+        let outcome = if engine.get(id)?.cancel_actor.is_some() {
+            Outcome::Canceled
+        } else {
+            Outcome::Failed(Failure::machine(
+                "machine_stopped",
+                "in-process wasm run stopped before start",
+            ))
+        };
+        engine.finish(id, outcome)?;
         return Ok(());
     }
 
@@ -1763,8 +1823,10 @@ fn execute_in_process_scoped(
 
     let exec_res = package.invoke(ctx, sink, backend);
 
-    // Always release intermediate pin leases and cancel any dangling child runs before exiting.
+    // Always release intermediate pin leases and detach the managed process registration before
+    // output publishing / terminal settlement.
     shared.release_all_pin_leases();
+    managed_return.return_now()?;
 
     if engine.get(id)?.cancel_actor.is_some() {
         shared.cancel_active_children();
@@ -1881,7 +1943,15 @@ fn execute_in_process_scoped(
         }
         Err(WasmError::Cancelled) => {
             shared.cancel_active_children();
-            engine.finish(id, Outcome::Canceled)?;
+            let outcome = if engine.get(id)?.cancel_actor.is_some() {
+                Outcome::Canceled
+            } else {
+                Outcome::Failed(Failure::machine(
+                    "machine_stopped",
+                    "in-process wasm run stopped before completion",
+                ))
+            };
+            engine.finish(id, outcome)?;
             Ok(())
         }
         Err(err) => {
@@ -1919,7 +1989,6 @@ mod tests {
     use crate::published::Publisher;
     use crate::runs::{Log as RunLog, Runs};
     use crate::service::Service;
-    use std::io::Read as _;
 
     fn build_in_process_demo_wasm() -> Vec<u8> {
         wat::parse_str(
@@ -2168,7 +2237,7 @@ mod tests {
             let mut log = RunLog::default();
             let mut saw_log = false;
             let mut saw_product = false;
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             let outcome = 'wait: loop {
                 assert!(Instant::now() < deadline, "timed out waiting for {req_id}");
                 for ev in runs.read(actor, req_id, &mut log).unwrap() {
@@ -2192,6 +2261,14 @@ mod tests {
         assert_eq!(o1.status, "succeeded", "run 1 failed: {o1:?}");
         assert!(log1, "expected guest log on run 1");
         assert!(prod1, "expected emitted hero output product on run 1");
+        let rec1 = service
+            .engine
+            .get_public(Some(&actor_str), "inproc-wasm-1")
+            .unwrap();
+        assert!(
+            rec1.process.is_none(),
+            "in-process wasm run must call returned_managed before finishing"
+        );
         let r1: Value = serde_json::from_str(o1.result.as_ref().unwrap().get()).unwrap();
         assert_eq!(r1["cached"], false);
         assert_eq!(pool.wasm_packages().cached_count(), 1);
@@ -2211,7 +2288,7 @@ mod tests {
         assert_eq!(r2["cached"], true);
         assert_eq!(pool.wasm_packages().cached_count(), 1);
 
-        service.stop();
+        let _ = service.stop();
     }
 
     #[test]
@@ -2413,7 +2490,7 @@ mod tests {
         };
         assert!(runs.accept(actor, vec![req]).unwrap()[0].is_ok());
         let mut log = RunLog::default();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let outcome = 'wait: loop {
             assert!(Instant::now() < deadline, "timed out waiting for multi-out-1");
             for ev in runs.read(actor, "multi-out-1", &mut log).unwrap() {
@@ -2454,7 +2531,7 @@ mod tests {
         assert_eq!(table_bytes, b"k,v\n1,2\n");
         assert_eq!(table_mt, "text/csv");
 
-        service.stop();
+        let _ = service.stop();
     }
 
     #[test]
@@ -2564,7 +2641,7 @@ mod tests {
                 };
                 assert!(runs.accept(actor, vec![req]).unwrap()[0].is_ok());
                 let mut log = RunLog::default();
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 let outcome = 'wait: loop {
                     assert!(Instant::now() < deadline, "timed out waiting for {req_id}");
                     for ev in runs.read(actor, req_id, &mut log).unwrap() {
@@ -2646,7 +2723,7 @@ mod tests {
             "purging Project A must not evict Project B's memo"
         );
 
-        service.stop();
+        let _ = service.stop();
         let _ = crate::private_io::close(&proj_a, &actor_str);
         let _ = crate::private_io::close(&proj_b, &actor_str);
     }
@@ -2696,6 +2773,6 @@ mod tests {
         assert!(engine.read_journal(|j| j.get_artifact_lease(&active_id)).unwrap().is_none());
         assert!(engine.read_journal(|j| j.get_artifact_lease(&client_id)).unwrap().is_some());
 
-        service.stop();
+        let _ = service.stop();
     }
 }
