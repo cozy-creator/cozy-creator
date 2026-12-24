@@ -10,24 +10,23 @@ def there(tgz, name):
     p = Project.__new__(Project); p.h = h; p.dir = to / "project"; next(to.iterdir()).rename(p.dir); p.passfile = T / f"{name}.pass"; shutil.copy(tgz.with_suffix(".pass"), p.passfile); return p
 def sums(p): v = p.view(); return {f: hashlib.sha256(raw(v / f)).hexdigest()[:12] for f in ("project.db", "project.db-wal", ".vault-machine/objects.sqlite3") if (v / f).exists()}
 def left(p): v = p.view(); return sorted(f.name for f in v.rglob("*.damaged-*")) if v else None
-last = None
+halves = []
 for n, tgz in enumerate(found):
     tag = f"{tgz.parent.parent.name}/{tgz.parent.name[8:]}/{tgz.stem}"; p = there(tgz, f"known{n}"); o = p.unlock(); names, err = boxes(p); say(f"{tag}: the RC: unlock {o.code}, opens {names is not None} {err if names is None else ''}"); p.lock(); h.kill(signal.SIGTERM)
-    switch(MINE); h.start(); ran(MINE); o = p.unlock(); names, err = boxes(p); say(f"  this build: unlock {o.code}, {names and len(names)} boxes {names} {err if names is None else ''}; kept: {left(p)}")
+    switch(MINE); h.start(); ran(MINE); o = p.unlock(); names, err = boxes(p); say(f"  this build: unlock {o.code}, {names and len(names)} boxes {names} {err if names is None else ''}; kept: {left(p)}"); any(".db.damaged-" in f for f in left(p) or []) and halves.append(tgz)
     f = tgz.with_suffix(".saved"); saved = json.loads(f.read_text()) if f.exists() else names or []
     ok = judge(p, "mine", "known", n, 0, saved, True); half(p, tag); again(p, "mine", "known", n); check(f"{tag} opens and works", ok and names is not None, (names, err)); change(p, "mine", "known", n, names or []); p.lock(); shutil.rmtree(p.dir, ignore_errors=True)  # One folder per project: the next part has it again.
     h.kill(signal.SIGTERM); switch(RC); h.start(); ran(RC)
-    if names is not None: last = tgz
-    if err and "malformed" in err: last = tgz
 # One of them whose database is broken besides.
 import sqlite3
-for tgz in [t for t in found if t.stem in os.environ.get("BREAK", "rc-full-6 rc-full-2").split()][:2]:
+check("some were half saves", len(halves) >= 2, halves)
+for tgz in halves:
     p = there(tgz, f"broken-{tgz.parent.name}-{tgz.stem}"); p.unlock(); v = p.view(); h.kill(signal.SIGTERM); say(f"{tgz.stem}, broken besides"); switch(MINE); h.start(); ran(MINE)
     # Unlocked, and nothing opens it before the table `asked` is no table any more.
     a = p.unlock(); v = p.view(); at = left(p); say("  kept as it was unlocked:", at, a.code)
     b = raw(v / "project.db"); (T / "look.db").write_bytes(b); shutil.rmtree(T / "look.db-wal", ignore_errors=True); c = sqlite3.connect(f"file:{T / 'look.db'}?immutable=1", uri=True)
-    try: root = c.execute("SELECT rootpage FROM sqlite_schema WHERE name = 'asked'").fetchone()[0]
-    except Exception as e: say("  the schema can't be read:", e); continue
+    w = raw(v / "project.db-wal"); there_too = {int.from_bytes(w[i:i + 4], "big") for i in range(32, len(w) - 24, 4120)}
+    root = next(r for r, in c.execute("SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND rootpage > 1 ORDER BY rootpage DESC") if r not in there_too); c.close()
     size = int.from_bytes(b[16:18], "big"); f = os.open(v / "project.db", os.O_RDWR); os.pwrite(f, b"\xee" * 64, (root - 1) * size); os.fsync(f); os.close(f); before = sums(p); say("  page", root, before)
     if at: say("  it was opened as it was unlocked, so this shows less"); 
     names, err = boxes(p); say("  opens:", names, err); check("one that can't be put right stays shut, and says why", names is None and "put right" in err, err); say("  kept:", left(p), p.vault().get("kept")); check("its database is as it was", sums(p).get("project.db") == before["project.db"], (before, sums(p)))

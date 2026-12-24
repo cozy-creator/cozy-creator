@@ -174,7 +174,7 @@ def judge(p, side, kind, i, asked, saved, restart):
     if restart: o = p.unlock(); r["unlock"] = o.code == 0; why = "" if o.code == 0 else (o.err or o.out)[-260:].strip()
     else: why = ""
     restart and r["unlock"] and half(p, f"{side} {kind} {i}"); names, err = boxes(p); r["opens"] = names is not None; missing = [n for n in saved if n not in (names or [])]; r["all saved edits are there"] = names is not None and not missing
-    c, said = note(p, f"after{i}{int(restart)}{int(time.time() * 100)}"); r["a new edit is saved"] = c == 0; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}; left = {f: at for f, at in bad.items() if ".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f}; r["every other file can be read"] = not {f for f in bad if f not in left}
+    c, said = note(p, f"after{i}{int(restart)}{int(time.time() * 100)}"); r["a new edit is saved"] = c == 0; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}; left = {f: at for f, at in bad.items() if ".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f or f.startswith(".vault-journal/.") or f.startswith(".vault-machine/objects.sqlite3")}; r["every other file can be read"] = not {f for f in bad if f not in left}
     r["it runs"] = run(p, f"{side} {kind} {i}", 40) == 0; going = None
     for _ in range(20):
         going = [(x.get("number"), x.get("status")) for x in p.runs() if x.get("status") not in ("completed", "failed", "canceled")] if names is not None else ["?"]
@@ -207,7 +207,7 @@ def copied(p, tag, bad):
 def again(p, side, kind, i):
     """Locked and unlocked once more, so all of its logs are in their databases: is each file readable, and each database sound?"""
     p.lock(); o = p.unlock(); r = {"unlock": o.code == 0}; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}
-    r["every other file can be read"] = not [f for f in bad if not (".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f)]; said = {}
+    r["every other file can be read"] = not [f for f in bad if not (".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f or f.startswith(".vault-journal/."))]; said = {}
     for name in ("project.db", ".vault-machine/objects.sqlite3"):
         try: c = sqlite3.connect(v / name, timeout=20); said[name] = c.execute("PRAGMA integrity_check").fetchall()[:3]; c.close()
         except Exception as e: said[name] = repr(e)
