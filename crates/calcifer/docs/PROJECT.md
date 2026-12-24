@@ -169,6 +169,10 @@ A box is a call of its tool, by one binder, the same for the browser's Render an
 
 `@app.tool(label=, named=, reserved=)` says the rest: its name in the tool list, what a box of it is called (`shot_1`), and its model's own tags. A box is always drawn from its declared fields. Markers on a field (`Range`, `Count`, `Total`, `Ratios`, `Snap`, `Spans`, `Label`, `Placeholder`, `Advanced`) tell the box how to draw it.
 
+## A long chat
+
+When a chat no longer fits its model, the model sums up the older messages and goes on from that and the latest ones (cl-1543). Every message stays in the box, a line shows from where the model reads the summary, and opens it. Answering again, or editing a question, from before that line uses the full conversation there. Nothing is asked and there is nothing to set.
+
 ## A chat that works on its project
 
 A chat box can be given Cozy's functions, by name, and then its model reads, changes, looks at and renders the project's boxes (cl-1486):
