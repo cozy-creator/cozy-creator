@@ -286,12 +286,12 @@ for side in os.environ.get("SIDES", "rc mine").split():
         if LATER: switch(RC)
     if "index" in KINDS: # a kill leaves the log and its index; one of them is broken, or emptied, as a power loss may leave it
         for i, (name, how) in enumerate([("-shm", "broken"), ("-shm", "emptied"), ("-wal", "emptied")] * N3):
-            h.start(); p = started(side, f"{side}-index-{i}"); saved = []
+            h.start(); p = started(side, f"{side}-index-{i}"); q = h.popen("run", TOOL, "prompt=SAY 4000 3", "--json", cwd=p.dir); time.sleep(1); saved = [] # the run keeps the project open
             for n in range(5): c, _ = note(p, f"i{i}x{n}", 2000); c == 0 and saved.append(f"i{i}x{n}")
             for file in ("project.db", ".vault-machine/objects.sqlite3"):
                 f = p.view() / (file + name)
                 if f.is_file(): say(f"  {file + name}: {f.stat().st_size} bytes")
-            at = p.view() / ("project.db" + name); found, size = under(p, "project.db" + name); h.kill(); time.sleep(2)
+            at = p.view() / ("project.db" + name); found, size = under(p, "project.db" + name); h.kill(); q.kill(); q.wait(); time.sleep(2)
             found = [f for f in found if f.is_file()]
             if len(found) != 1: say(f"{side} index {i}: SKIPPED, {len(found)} files are as long"); continue
             with open(found[0], "r+b") as f:
