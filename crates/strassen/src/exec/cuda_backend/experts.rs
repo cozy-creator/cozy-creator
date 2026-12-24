@@ -1,7 +1,9 @@
-//! A layer's experts in page-locked RAM, and their slots on the card (`cr-517`).
+//! A layer's experts in page-locked RAM, and their slots on the card.
 
 use super::*;
-use crate::cuda_ffi::{InitProof, RawUninitPinnedHostBuf, StreamHandle, UninitByteSlice};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::cuda_ffi::{InitProof, PinnedCounter, RawUninitPinnedHostBuf, StreamHandle, UninitByteSlice};
 
 /// Blocks the copy kernel runs on, as in SGLang.
 pub(super) const COPY_BLOCKS: i32 = 256;
@@ -13,6 +15,9 @@ pub(super) struct HostExperts {
     slots: usize,
     experts: usize,
     stride: u64,
+    /// Steps that found too few slots, and how many of them have been reported.
+    without_slot: PinnedCounter,
+    reported: AtomicU32,
 }
 
 fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Result<InitProof, ExecError> {
@@ -36,6 +41,28 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
         (at, left, done) = (0, rest, done.combine(read));
     }
     if left.is_empty() { Ok(done) } else { Err(refused("the file ends early".into())) }
+}
+
+/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read. Idle page-locked weights go first.
+pub(super) fn make_way_in_ram(bytes: usize) -> Result<(), ExecError> {
+    let budget = crate::raw_weights::global_pinned_host_budget();
+    let fits = || budget.try_reserve_live_for_alloc(bytes).is_some();
+    for short in [bytes.saturating_sub(budget.remaining_bytes()), bytes] {
+        if bytes == 0 || fits() {
+            return Ok(());
+        }
+        crate::raw_weights::evict_pinned_host_slabs_to_fit(short);
+    }
+    if fits() { Ok(()) } else { Err(no_ram(bytes)) }
+}
+
+fn no_ram(bytes: usize) -> ExecError {
+    let budget = crate::raw_weights::global_pinned_host_budget();
+    let (used, limit) = (budget.used_bytes(), budget.limit_bytes());
+    ExecError::Backend {
+        context: "experts in RAM".into(),
+        detail: format!("the experts need {bytes} bytes of page-locked RAM; {used} of {limit} are in use"),
+    }
 }
 
 /// Reads all experts of a layer into page-locked RAM, and makes room for its slots, all empty. Returns the bytes on the
@@ -65,14 +92,7 @@ pub(super) fn load(
     let budget = crate::raw_weights::global_pinned_host_budget();
     let raw = RawUninitPinnedHostBuf::try_alloc_budgeted(cuda.driver_arc(), bytes, budget)
         .map_err(|e| map_strassen_err(name, bytes as u64, e))?
-        .ok_or_else(|| ExecError::Backend {
-            context: name.to_owned(),
-            detail: format!(
-                "the experts need {bytes} bytes of page-locked RAM; {} of {} are in use",
-                budget.used_bytes(),
-                budget.limit_bytes()
-            ),
-        })?;
+        .ok_or_else(|| no_ram(bytes))?;
     let (buf, ()) = raw.try_init_proven(|mut left| {
         let mut done = InitProof::empty();
         for expert in 0..experts {
@@ -96,7 +116,9 @@ pub(super) fn load(
     let at = room.ptr_at(end).map_err(err)?;
     cuda.driver_arc().memset_d8_on_stream(at, 0, tail, stream).map_err(err)?;
     let mut held = PinnedWeightBuf::owned(room, None, false, None, None, None, false);
-    held.experts = Some(HostExperts { buf, slots: slots.count, experts, stride: slots.stride });
+    let without_slot = PinnedCounter::new(cuda.driver_arc()).map_err(err)?;
+    let (slots, stride) = (slots.count, slots.stride);
+    held.experts = Some(HostExperts { buf, slots, experts, stride, without_slot, reported: AtomicU32::new(0) });
     empty(&held, stream)?;
     Ok((held, (end + tail) as u64))
 }
@@ -119,6 +141,24 @@ pub(super) fn begin_run(
             empty(held, cuda.compute_stream())?;
         }
     }
+    Ok(())
+}
+
+/// Ends a run that did all it was to do, unless a step found too few slots: it computed with a wrong expert.
+pub(super) fn finish_run(mark: &mut RunMark, pinned: &PinnedWeightCache<PinnedWeightBuf>) -> Result<(), ExecError> {
+    let mut short = None;
+    for (key, held) in pinned.iter() {
+        let Some(x) = &held.experts else { continue };
+        let steps = x.without_slot.get();
+        if x.reported.swap(steps, Ordering::Relaxed) != steps {
+            short = Some((key, x.slots));
+        }
+    }
+    if let Some((key, slots)) = short {
+        let detail = format!("a step picked more experts than the {slots} slots hold");
+        return Err(ExecError::Backend { context: key.1.clone(), detail });
+    }
+    mark.finish();
     Ok(())
 }
 
@@ -162,12 +202,10 @@ impl<'a> Slots<'a> {
         let (table, experts) = (self.held.ptr(), self.all.experts as i32);
         let err = |e| map_strassen_err(&self.of.room.key, 0, e);
         cuda.ops()
-            .moe_expert_assign(ids, table, tokens as i32, top_k as i32, experts, experts, stream)
+            .moe_expert_assign(ids, table, &self.all.without_slot, tokens as i32, top_k as i32, experts, experts, stream)
             .map_err(err)?;
         #[cfg(test)]
-        if tests::STOP_BEFORE_COPY.with(|stop| stop.replace(false)) {
-            return Err(ExecError::Cancelled);
-        }
+        tests::stop_before_a_copy()?;
         cuda.ops()
             .moe_expert_fill(&self.all.buf, self.part(0), table, self.of.stride, experts, COPY_BLOCKS, stream)
             .map_err(err)
@@ -186,6 +224,8 @@ impl<'a> Slots<'a> {
     }
 
     pub(super) fn copy(&self, expert: usize, slot: usize, stream: StreamHandle) -> Result<(), ExecError> {
+        #[cfg(test)]
+        tests::stop_before_a_copy()?;
         let stride = self.of.stride as usize;
         let to = self.of.first() as usize + slot * stride;
         let copy = self.held.buf.upload_at_from_pinned_async(to, &self.all.buf, expert * stride, stride, stream);
@@ -194,6 +234,17 @@ impl<'a> Slots<'a> {
 }
 
 impl LiveExecBackend {
+    /// Takes the graph's layers off the card, and out of RAM, where they have another number of slots.
+    pub(super) fn drop_other_expert_rooms(&mut self, graph: &OpGraph) {
+        let wanted: BTreeSet<WeightKey> = graph.expert_rooms().into_keys().collect();
+        let weights = |key: &WeightKey| Some((key.0.clone(), key.1.split_once(ROOM)?.0.to_owned()));
+        let layers: BTreeSet<_> = wanted.iter().filter_map(weights).collect();
+        let other = |key: &WeightKey| !wanted.contains(key) && weights(key).is_some_and(|w| layers.contains(&w));
+        if !layers.is_empty() && self.cuda_state.as_ref().is_some_and(|state| state.pinned.keys_any(|k| other(k))) {
+            self.evict_pinned(|pinned| pinned.evict_where(other));
+        }
+    }
+
     /// For each layer with slots: its key, the experts copied in and picked since its slots were last empty, and an
     /// expert's bytes.
     pub fn expert_copies(&self) -> Result<Vec<(String, u32, u32, u64)>, ExecError> {

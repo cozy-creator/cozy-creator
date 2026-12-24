@@ -13,7 +13,7 @@
 //! - Optional 32-step per-token F32 logits dump (`--dump-logits-32 <dir>`) via `LlmLogitFilter`
 //!   for exact top-1 agreement & KL divergence against stock `llama.cpp b13235`.
 //! - Instead of all that, a mixture's speed, words and copies with only some experts of each layer on the card
-//!   (`--experts 26 --prompts <JSON list of texts>`, `cr-517`). `--once` asks each text once and nothing before it,
+//!   (`--experts 26 --prompts <JSON list of texts>`). `--once` asks each text once and nothing before it,
 //!   `--together` asks them two at a time, a token each in turn.
 
 #![forbid(unsafe_code)]
@@ -439,7 +439,7 @@ fn ask_together(
     })
 }
 
-/// `cr-517`: some questions with `experts` of each layer on the card.
+/// Some questions with `experts` of each layer on the card.
 fn ask_with_experts(
     engine: &Arc<Engine>,
     is_cuda: bool,

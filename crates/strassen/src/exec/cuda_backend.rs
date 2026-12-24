@@ -2041,7 +2041,7 @@ impl LiveExecBackend {
         let matches_base = |key: &WeightKey, binding: &(String, String)| -> bool {
             key.0 == binding.0
                 && (key.1 == binding.1
-                    || key.1.ends_with(ROOM)
+                    || key.1.contains(ROOM)
                     || key
                         .1
                         .strip_prefix(&binding.1)
@@ -2371,11 +2371,12 @@ impl LiveExecBackend {
             allow_graph_capture,
         );
         #[cfg(feature = "cuda")]
-        if done.is_ok()
-            && let Some(state) = &mut self.cuda_state
-        {
-            state.expert_run.finish();
-        }
+        let done = done.and_then(|done| {
+            if let Some(state) = &mut self.cuda_state {
+                experts::finish_run(&mut state.expert_run, &state.pinned)?;
+            }
+            Ok(done)
+        });
         self.active_direct_input_ids.clear();
         done
     }
@@ -2722,7 +2723,7 @@ impl LiveExecBackend {
             self.stats.host_to_device_input_bytes_last_run = uploaded_h2d;
             self.stats.device_to_host_output_bytes_last_run = out_len as u64;
             self.stats.cuda_graph_replays = self.stats.cuda_graph_replays.saturating_add(1);
-            state.expert_run.finish();
+            experts::finish_run(&mut state.expert_run, &state.pinned)?;
             Ok(Some(out_bytes))
         }
     }
@@ -8565,6 +8566,8 @@ impl ExecBackend for LiveExecBackend {
             return Err(err);
         }
         self.check_cuda_required("prepare")?;
+        #[cfg(feature = "cuda")]
+        self.drop_other_expert_rooms(graph);
         if plan.target != ExecTarget::CpuRef && !self.engine.is_cuda() {
             return Err(ExecError::CudaRequired {
                 context: "prepare".to_owned(),
@@ -10037,6 +10040,35 @@ impl LiveExecBackend {
         Ok(handle)
     }
 
+    /// Takes pinned weights off the card, and with them the captured graphs that read them. Returns the bytes freed.
+    #[cfg(feature = "cuda")]
+    fn evict_pinned(
+        &mut self,
+        evict: impl FnOnce(&mut PinnedWeightCache<PinnedWeightBuf>) -> (Vec<WeightKey>, u64),
+    ) -> u64 {
+        if let Ok(cuda) = self.engine.cuda_inner() {
+            let _ = cuda.bind_thread_context();
+        }
+        let _ = self.engine.sync_compute();
+        let _ = self.engine.sync_copy();
+        let Some(state) = self.cuda_state.as_mut() else { return 0 };
+        let (removed, freed) = evict(&mut state.pinned);
+        if !removed.is_empty() {
+            let removed: BTreeSet<WeightKey> = removed.into_iter().collect();
+            let retired = state.captured_plans.retire_referencing_keys(&removed);
+            if !retired.is_empty() {
+                self.engine.destroy_graph_slots(&retired);
+            }
+            retire_graphs(&self.engine, state, false);
+            self.stats.pinned_weights_evicted_total =
+                self.stats.pinned_weights_evicted_total.saturating_add(removed.len() as u64);
+            self.stats.pinned_bytes_evicted_total = self.stats.pinned_bytes_evicted_total.saturating_add(freed);
+            self.stats.resident_pinned_bytes = state.pinned.total_bytes();
+            self.stats.captured_graph_count = state.captured_plans.len() as u64;
+        }
+        freed
+    }
+
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (prioritizing
     /// auxiliary non-`"model"` slots like VAEs first so hot DiT blocks stay resident on 24 GiB GPUs).
     pub fn evict_pinned_to_free_bytes(&mut self, target_bytes: u64) -> u64 {
@@ -10045,34 +10077,7 @@ impl LiveExecBackend {
         }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            if let Ok(cuda) = self.engine.cuda_inner() {
-                let _ = cuda.bind_thread_context();
-            }
-            let _ = self.engine.sync_compute();
-            let _ = self.engine.sync_copy();
-            if let Some(state) = self.cuda_state.as_mut() {
-                let (removed_vec, freed) = state.pinned.evict_to_free_bytes(target_bytes);
-                if !removed_vec.is_empty() {
-                    let removed: BTreeSet<WeightKey> = removed_vec.into_iter().collect();
-                    let retired = state.captured_plans.retire_referencing_keys(&removed);
-                    if !retired.is_empty() {
-                        self.engine.destroy_graph_slots(&retired);
-                    }
-                    retire_graphs(&self.engine, state, false);
-                    self.stats.pinned_weights_evicted_total = self
-                        .stats
-                        .pinned_weights_evicted_total
-                        .saturating_add(removed.len() as u64);
-                    self.stats.pinned_bytes_evicted_total = self
-                        .stats
-                        .pinned_bytes_evicted_total
-                        .saturating_add(freed);
-                    self.stats.resident_pinned_bytes = state.pinned.total_bytes();
-                    self.stats.captured_graph_count = state.captured_plans.len() as u64;
-                }
-                return freed;
-            }
-            return 0;
+            return self.evict_pinned(|pinned| pinned.evict_to_free_bytes(target_bytes));
         }
         let (removed, freed) = self.cpu_pinned.evict_to_free_bytes(target_bytes);
         if !removed.is_empty() {
@@ -12221,6 +12226,7 @@ impl LiveExecBackend {
         }
         let mut rooms = graph.expert_rooms();
         rooms.retain(|k, _| required_pinned.contains_key(k) && !state.pinned.contains_key(k));
+        experts::make_way_in_ram(rooms.values().map(|(slots, _, experts)| slots.stride as usize * experts).sum())?;
         let missing_keys: Vec<(WeightKey, u64)> = required_pinned
             .iter()
             .filter(|(k, _)| {

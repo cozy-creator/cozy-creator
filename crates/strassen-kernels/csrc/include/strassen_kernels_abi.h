@@ -1168,7 +1168,7 @@ STRASSEN_KERNEL(fn_type = "FnStrassenMoeWeightedSumF32", unit = "custom/elementw
 STRASSEN_EXPORT CuResult strassen_moe_weighted_sum_f32(const float* expert_out, const float* weights, float* dst, int32_t m, int32_t top_k, int32_t hidden, int32_t accumulate, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenMoeExpertAssign", unit = "custom/moe_expert_slots.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "i32", required_symbol = true)
-STRASSEN_EXPORT CuResult strassen_moe_expert_assign(int32_t* ids, int32_t* table, int32_t tokens, int32_t top_k, int32_t ids_stride, int32_t experts, cudaStream_t stream);
+STRASSEN_EXPORT CuResult strassen_moe_expert_assign(int32_t* ids, int32_t* table, int32_t* without_slot, int32_t tokens, int32_t top_k, int32_t ids_stride, int32_t experts, cudaStream_t stream);
 
 STRASSEN_KERNEL(fn_type = "FnStrassenMoeExpertFill", unit = "custom/moe_expert_slots.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "i32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_moe_expert_fill(const void* host, void* slots, const int32_t* table, int64_t slot_bytes, int32_t experts, int32_t blocks, cudaStream_t stream);

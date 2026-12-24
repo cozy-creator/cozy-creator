@@ -1,4 +1,4 @@
-//! A mixture of experts that keeps only some of them on the card (`cr-517`).
+//! A mixture of experts that keeps only some of them on the card.
 //!
 //! All of a layer's experts stay in page-locked RAM. The card has room for `count` of them, one to a slot, behind a
 //! table of who is where and when each slot was last used. A step of up to eight tokens changes the table and copies
@@ -21,8 +21,8 @@ const LISTS: usize = 5;
 /// Most experts a layer can have; the kernel plans in shared memory.
 const MAX_EXPERTS: usize = 1024;
 
-/// Ends the key of a layer's room on the card.
-pub(crate) const ROOM: &str = "::experts";
+/// In the key of a layer's room on the card, between the weights' own key and the number of slots.
+pub(crate) const ROOM: &str = "::experts/";
 
 /// The slots of one mixture layer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -77,7 +77,7 @@ impl ExpertSlots {
         let stride = parts.iter().sum::<u64>().next_multiple_of(unit);
         let (slot, key) = w.up_proj.scoped_cache_key();
         let bytes = table_bytes(experts) + stride * count as u64;
-        let room = WeightRef::new(slot, format!("{key}{ROOM}"), bytes, w.up_proj.encoding);
+        let room = WeightRef::new(slot, format!("{key}{ROOM}{count}"), bytes, w.up_proj.encoding);
         Ok(Self { count, parts, stride, room })
     }
 

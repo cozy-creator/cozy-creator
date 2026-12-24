@@ -11,8 +11,16 @@ use crate::exec::expert_slots::HEADER;
 use crate::exec::expert_slots::tests::{DIM, EXPERTS, TOP_K, budget, graph, mixture, noise};
 
 thread_local! {
-    /// Stops the next step between the change of its table and its copies.
-    pub(super) static STOP_BEFORE_COPY: Cell<bool> = const { Cell::new(false) };
+    /// After how many more copies a run stops, just before the next one: the table is changed by then.
+    static STOP_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+pub(super) fn stop_before_a_copy() -> Result<(), ExecError> {
+    match STOP_AFTER.take() {
+        Some(0) => return Err(ExecError::Cancelled),
+        left => STOP_AFTER.set(left.map(|n| n - 1)),
+    }
+    Ok(())
 }
 
 const SLOTS: usize = 8;
@@ -86,16 +94,86 @@ fn a_step_stopped_before_its_copies_spoils_no_later_one() {
     let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(engine) = gpu("a_step_stopped_before_its_copies_spoils_no_later_one") else { return };
     let (store, mut seed) = (mixture(), 11);
+    let (mut all, mut some) = (backend(&engine, &store, false), backend(&engine, &store, false));
+    // A token, and a prompt in its second wave.
+    for (tokens, copies) in [(1, 0), (40, SLOTS + 3)] {
+        let whole = graph(&store, tokens);
+        let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+        for step in 0..40 {
+            let x = input(tokens, &mut seed);
+            if step % 4 == 3 {
+                STOP_AFTER.set(Some(copies));
+                assert!(matches!(run(&mut some, &slots, &x), Err(ExecError::Cancelled)));
+            }
+            let (want, got) = (run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap());
+            assert_eq!(want, got, "{tokens} tokens, step {step}");
+        }
+    }
+}
+
+#[test]
+fn experts_come_back_after_they_left_the_card() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("experts_come_back_after_they_left_the_card") else { return };
+    let (store, mut seed) = (mixture(), 19);
     let whole = graph(&store, 1);
     let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
-    let (mut all, mut some) = (backend(&engine, &store, false), backend(&engine, &store, false));
-    for step in 0..40 {
-        let x = input(1, &mut seed);
-        if step % 4 == 3 {
-            STOP_BEFORE_COPY.with(|stop| stop.set(true));
-            assert!(matches!(run(&mut some, &slots, &x), Err(ExecError::Cancelled)));
+    let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
+    for step in 0..24 {
+        if step % 6 == 5 {
+            some.reclaim_idle_storage(usize::MAX);
+            assert!(some.expert_copies().unwrap().is_empty());
         }
+        let x = input(1, &mut seed);
         assert_eq!(run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap(), "step {step}");
+    }
+}
+
+/// Fails if a room serves a graph with another number of slots: four tokens can pick eight experts.
+#[test]
+fn another_number_of_slots_takes_another_room() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("another_number_of_slots_takes_another_room") else { return };
+    let (store, mut seed) = (mixture(), 23);
+    let whole = graph(&store, 4);
+    let few = whole.clone().with_expert_slots(4).unwrap();
+    let more = whole.clone().with_expert_slots(8).unwrap();
+    let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
+    for round in 0..3 {
+        for _ in 0..6 {
+            run(&mut some, &few, &input(4, &mut seed)).unwrap();
+        }
+        for step in 0..6 {
+            let x = input(4, &mut seed);
+            let (want, got) = (run(&mut all, &whole, &x).unwrap(), run(&mut some, &more, &x).unwrap());
+            assert_eq!(want, got, "round {round}, step {step}");
+        }
+        assert_eq!(some.expert_copies().unwrap().len(), 1, "one room a layer");
+    }
+}
+
+/// The host never asks for more experts than there are slots. If it did, the step would have to fail, not be wrong.
+#[test]
+fn a_step_with_too_few_slots_fails() {
+    let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(engine) = gpu("a_step_with_too_few_slots_fails") else { return };
+    let (store, mut seed) = (mixture(), 29);
+    let whole = graph(&store, 4);
+    let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+    for capture in [false, true] {
+        let (mut all, mut some) = (backend(&engine, &store, capture), backend(&engine, &store, capture));
+        for step in 0..12 {
+            let x = input(4, &mut seed);
+            if step % 4 == 3 {
+                let stream = engine.cuda_inner().unwrap().compute_stream();
+                let state = some.cuda_state.as_ref().unwrap();
+                let (_, room) = state.pinned.iter().find(|(_, held)| held.experts.is_some()).unwrap();
+                room.buf.upload_at_sync(0, &SlotTable::empty(TOP_K, EXPERTS).to_bytes(), stream).unwrap();
+                let short = run(&mut some, &slots, &x).unwrap_err().to_string();
+                assert!(short.contains("more experts than the 8 slots"), "{short}");
+            }
+            assert_eq!(run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap(), "step {step}");
+        }
     }
 }
 
@@ -138,6 +216,7 @@ fn the_kernel_places_experts_by_the_same_rule_as_the_host() {
     let on_card = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), table.to_bytes().len(), stream).unwrap();
     let ids_on_card = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), 3 * EXPERTS * 4, stream).unwrap();
     on_card.upload_at_sync(0, &table.to_bytes(), stream).unwrap();
+    let short = PinnedCounter::new(cuda.driver_arc()).unwrap();
     for step in 0..300 {
         let tokens = 1 + step % 3;
         let mut ids = vec![-1i32; 3 * EXPERTS];
@@ -160,7 +239,7 @@ fn the_kernel_places_experts_by_the_same_rule_as_the_host() {
         let bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
         ids_on_card.upload_at_sync(0, &bytes, stream).unwrap();
         let (ids_ptr, table_ptr, all) = (ids_on_card.ptr(), on_card.ptr(), EXPERTS as i32);
-        cuda.ops().moe_expert_assign(ids_ptr, table_ptr, tokens as i32, top_k as i32, all, all, stream).unwrap();
+        cuda.ops().moe_expert_assign(ids_ptr, table_ptr, &short, tokens as i32, top_k as i32, all, all, stream).unwrap();
         let copies = table.place(&picked);
         table.count_picks(tokens * top_k);
 
@@ -184,6 +263,7 @@ fn the_kernel_places_experts_by_the_same_rule_as_the_host() {
             }
         }
     }
+    assert_eq!(short.get(), 0);
 }
 
 fn plan_copies(copies: usize, experts: usize) -> Vec<u8> {
@@ -196,7 +276,7 @@ fn plan_copies(copies: usize, experts: usize) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-/// cr-517's first unknown. How fast the copy kernel reads Qwen4's experts over the bus, beside a plain copy.
+/// How fast the copy kernel reads Qwen4's experts over the bus, beside a plain copy.
 #[test]
 #[ignore = "a measurement"]
 fn measure_the_copy_kernel() {
@@ -221,8 +301,9 @@ fn measure_the_copy_kernel() {
         let ids = card(experts * 4);
         ids.upload_at_sync(0, &(0..8i32).flat_map(|e| e.to_le_bytes()).collect::<Vec<_>>(), stream).unwrap();
         table.upload_at_sync(0, &SlotTable::empty(experts, experts).to_bytes(), stream).unwrap();
+        let short = PinnedCounter::new(cuda.driver_arc()).unwrap();
         let (at, plan, all) = (ids.ptr(), table.ptr(), experts as i32);
-        let assign = || cuda.ops().moe_expert_assign(at, plan, 1, 8, all, all, stream).unwrap();
+        let assign = || cuda.ops().moe_expert_assign(at, plan, &short, 1, 8, all, all, stream).unwrap();
         timed("8 picked by the assign kernel".into(), 0, &assign);
         for copies in [0usize, 1, 2, 8, 51] {
             table.upload_at_sync(0, &plan_copies(copies, experts), stream).unwrap();
@@ -241,7 +322,7 @@ fn measure_the_copy_kernel() {
     }
 }
 
-/// cr-517's second unknown. A captured graph runs while part of the slots' address range has no memory behind it, and
+/// A captured graph runs while part of the slots' address range has no memory behind it, and
 /// goes on to use that part once it has: the slots can grow and shrink without capturing again.
 #[test]
 #[ignore = "a measurement"]
@@ -287,10 +368,11 @@ fn a_captured_graph_outlives_a_change_of_the_slots() {
         println!("{to} slots: {} of {} bytes have memory", slots.mapped_bytes(), slots.reserved_bytes());
     };
 
+    let short = PinnedCounter::new(cuda.driver_arc()).unwrap();
     resize(8);
     step(0);
     let guard = cuda.begin_capture_segment(0).unwrap_or_else(|_| panic!("no capture"));
-    cuda.ops().moe_expert_assign(ids.ptr(), table.ptr(), 1, 8, 64, 64, stream).unwrap();
+    cuda.ops().moe_expert_assign(ids.ptr(), table.ptr(), &short, 1, 8, 64, 64, stream).unwrap();
     cuda.ops().moe_expert_fill(&host, slots.ptr(), table.ptr(), expert as u64, 64, COPY_BLOCKS, stream).unwrap();
     cuda.end_and_launch_capture_segment(0, guard).unwrap_or_else(|_| panic!("no graph"));
     holds(0, 8);
