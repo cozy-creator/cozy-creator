@@ -156,6 +156,8 @@ For the first Qwen Image slice, prove a change in one weight name or projection 
 
 The checkpoint store supplies an immutable shared owner for a prepared adapter weight through the existing read-only DMA interface. The owned and shared paths resolve the same base revision, slot, adapter epoch, subset, encoding and conversion policy. An adapted miss must refill a prepared streaming window or fail. A raw file slice cannot replace it. The DMA ring copies into an owned slot or fences the registered source before returning. Invalidating the binding revokes lookup immediately, while host accounting keeps charging retired payloads until the last reader releases them.
 
+A model that replaces a named projection for a request declares that target and its reason in `ResolvedRequestAdapters`. The runtime checks the composed package and caller LoRAs before updating the warm session. MiniMax H3 uses step-specific PDD output heads in Turbo. An adapter targeting the ordinary video or audio output projection therefore requires `turbo=false`. The H3 importer keeps both video boundary projections as ordinary A/B pairs using the base checkpoint’s canonical names.
+
 ### External text conditioning
 
 The native text service checks eligible memo entries before planning a GPU pass. On a miss, Strassen uses the selected encoder plan, live tensors, surviving outputs and the parent grant to decide whether the parent needs to make room. A scoped host borrow handles nested encodes without trying to reacquire the caller’s lock. The model still calls `encode_text`. A hit can require device space to import the result.

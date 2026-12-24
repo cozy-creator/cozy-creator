@@ -2602,7 +2602,7 @@ mod tests {
             ("flux3klein.lora", 6, 2672),
             ("h3.comfy", 1, 638),
             ("h3.latent_upscaler", 1, 322),
-            ("h3.lora", 1, 1030),
+            ("h3.lora", 1, 1036),
             ("h3.native", 1, 638),
             ("ipadapter.sdxl", 2, 195),
             ("krea2.comfy", 1, 430),

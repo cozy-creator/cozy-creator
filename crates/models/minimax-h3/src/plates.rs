@@ -328,6 +328,12 @@ pub fn remap_h3_module_path(raw_module: &str) -> H3ModuleMapping {
         .strip_prefix("lora_unet_")
         .or_else(|| stripped.strip_prefix("lora_transformer_"))
     {
+        if rest == "video_patch_proj" {
+            return H3ModuleMapping::Direct("proj_in".into());
+        }
+        if rest == "final_layer_video_out" {
+            return H3ModuleMapping::Direct("proj_out".into());
+        }
         if rest == "audio_patch_proj" {
             return H3ModuleMapping::Direct("audio_proj_in".into());
         }
@@ -346,6 +352,12 @@ pub fn remap_h3_module_path(raw_module: &str) -> H3ModuleMapping {
         return H3ModuleMapping::Direct(rest.to_owned());
     }
 
+    if stripped == "video_patch_proj" {
+        return H3ModuleMapping::Direct("proj_in".into());
+    }
+    if stripped == "final_layer.video_out" {
+        return H3ModuleMapping::Direct("proj_out".into());
+    }
     if stripped == "audio_patch_proj" {
         return H3ModuleMapping::Direct("audio_proj_in".into());
     }

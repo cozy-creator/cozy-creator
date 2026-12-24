@@ -510,10 +510,19 @@ fn finish_h3_adapter_resolution(
         )));
     }
     let mut resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
+    // The dynamic PDD heads bypass both named output projections. A LoRA
+    // applied to the stored weights would pass shape checks but have no effect.
+    const PDD: &str = "PDD replaces the output projection. Use turbo=false";
+    let replaced_targets: &'static [(&str, &str)] = if bundle.pdd8_heads.is_some() {
+        &[("proj_out", PDD), ("audio_proj_out", PDD)]
+    } else {
+        &[]
+    };
     resources.insert(H3_ADAPTER_BUNDLE_RESOURCE_KEY.to_owned(), Arc::new(bundle));
     Ok(Some(ResolvedRequestAdapters {
         fingerprint,
         loras,
+        replaced_targets,
         resources,
     }))
 }

@@ -500,6 +500,14 @@ pub(crate) fn request_adapters(
     if let Some((ck, component)) = caller {
         append_caller_loras(label, ck, component, &mut resolved.loras, store, &plan.default_slot, weights)?;
     }
+    for &(target, reason) in resolved.replaced_targets {
+        if let Some(delta) = resolved.loras.deltas_for(target).first() {
+            return Err(Error::Weights(format!(
+                "{label} cannot apply LoRA {:?} to {target}: {reason}",
+                delta.adapter_name
+            )));
+        }
+    }
     Ok(Some((resolved, key)))
 }
 

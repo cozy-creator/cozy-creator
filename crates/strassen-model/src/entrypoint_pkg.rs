@@ -332,6 +332,9 @@ pub struct ResolvedRequestAdapters {
     pub fingerprint: Vec<String>,
     /// Combined [`LoraSet`] synced atomically onto the warm session's single weight store.
     pub loras: Arc<LoraSet>,
+    /// Named base modules replaced by this request's execution path and the reason
+    /// a delta would be lost. Check after composing package and caller adapters.
+    pub replaced_targets: &'static [(&'static str, &'static str)],
     /// Companion immutable resources (e.g. `PddOutputHeads`, `AdalnPrunedHostTables`, receipts)
     /// exposed to the `#[entrypoint]` via `req.host_resource::<T>(key)`.
     pub resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
