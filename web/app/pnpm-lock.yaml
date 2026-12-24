@@ -23,6 +23,9 @@ importers:
       hash-wasm:
         specifier: ^4.12.0
         version: 4.12.0
+      marked:
+        specifier: ^18.4.4
+        version: 18.4.4
       pixi-viewport:
         specifier: 7.0.3
         version: 7.0.3(pixi.js@8.23.0)
@@ -442,6 +445,11 @@ packages:
     resolution: {integrity: sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==}
     hasBin: true
 
+  marked@18.4.4:
+    resolution: {integrity: sha512-ckL5Z3LCJOwBqkBvc8CyXeLTQEuudO3UPs7aqAt//ffRQX8vsX/T5aIHmyl4ppMXUwQbZCRzGCQVtlYRgPbGkA==}
+    engines: {node: '>= 20'}
+    hasBin: true
+
   motion-dom@15.0.2:
     resolution: {integrity: sha512-fFpgpfgrANJ7Xp+MY7USe//PCHPXMsWOq7udKFP0qhNLsv8+r/vTm3qTMQZL5NWKNtxBltDUNvIA2UZMFCql9g==}
 
@@ -856,6 +864,8 @@ snapshots:
   loose-envify@1.4.0:
     dependencies:
       js-tokens: 4.0.0
+
+  marked@18.4.4: {}
 
   motion-dom@15.0.2:
     dependencies:

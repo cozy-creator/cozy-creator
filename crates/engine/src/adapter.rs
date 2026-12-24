@@ -46,6 +46,12 @@ pub(crate) struct Recipe {
     pub base: String,
     pub selections: Vec<Chosen>,
 }
+impl Recipe {
+    /// The checkpoints it is made of, by id.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once(&self.base).chain(self.selections.iter().map(|chosen| &chosen.checkpoint)).cloned()
+    }
+}
 
 /// One [`Selection`] by its checkpoint's id.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

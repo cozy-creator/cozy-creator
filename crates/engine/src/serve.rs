@@ -427,7 +427,7 @@ fn run_machine(
         };
         std::fs::create_dir_all(&home)?;
         crate::private_io::keep_births_in(engine.join("private-executors"))?;
-        let mut executor_env = crate::launch_identity::default_executor_environment(&home);
+        let mut executor_env = crate::launch_identity::default_executor_environment(&home, &grant.home.tools());
         if let Some(ref provisioned) = sidecar_env {
             crate::machine::local_sidecars::apply_executor_env(&mut executor_env, provisioned);
         }
@@ -549,7 +549,7 @@ fn run_machine(
                         .map(|vk| {
                             crate::runs::actor_id(crate::api::auth::VerifiedActor {
                                 public_key: vk.actor_bytes(),
-                                owner: false,
+                                owner: false, owns_machine: false,
                             })
                         })
                         .collect();

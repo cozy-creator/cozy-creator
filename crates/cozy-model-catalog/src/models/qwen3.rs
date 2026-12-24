@@ -24,6 +24,7 @@ pub struct AskInput {
     pub system: String,
     #[cozy(default = false)]
     pub thinking: bool,
+    /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"))]
     pub reasoning_effort: Option<String>,
     #[cozy(range(1..=32768), type_json = "{\"union\":[\"int\",\"null\"]}")]
@@ -62,6 +63,7 @@ pub struct CaptionInput {
     pub prompt: PromptInput,
     #[cozy(default = false, advanced)]
     pub thinking: bool,
+    /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
     pub reasoning_effort: Option<String>,
     #[cozy(default = "", max_length = 1048576, advanced)]
@@ -83,12 +85,16 @@ pub struct CaptionInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "write", summary = "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "write", summary = "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct WriteInput {
     #[cozy(staged_media(image, video), default)]
     pub prompt: PromptInput,
+    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    #[cozy(default, max_length = 4096, hidden, type_json = "{\"list\":{\"fields\":[{\"name\":\"role\",\"type\":{\"literal\":[\"system\",\"user\",\"assistant\"]}},{\"default\":\"\",\"name\":\"text\",\"type\":{\"prompt\":{\"kinds\":[\"image\",\"video\"]}},\"wire\":\"optional\"},{\"constraints\":{\"max_length\":1048576},\"default\":\"\",\"name\":\"thinking\",\"type\":\"str\",\"wire\":\"optional\"}]}}")]
+    pub messages: Vec<Value>,
     #[cozy(default = false, advanced)]
     pub thinking: bool,
+    /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
     pub reasoning_effort: Option<String>,
     #[cozy(default = "", max_length = 1048576, advanced)]
@@ -105,7 +111,9 @@ pub struct WriteInput {
     pub presence_penalty: Option<f64>,
     #[cozy(advanced)]
     pub seed: Option<u64>,
-    #[cozy(advanced)]
+    #[cozy(hidden, type_json = "{\"union\":[{\"map\":{\"key\":\"str\",\"value\":\"any\"}},\"null\"]}")]
+    pub schema: Option<Value>,
+    #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }
 
@@ -202,7 +210,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(WRITE_SLOTS)
         .with_module("qwen3")
         .with_memoize(true, &["seed"])
-        .with_tool("Write", "text")
+        .with_tool("Chat", "chat")
         .with_result_json(TEXT_RESULT_JSON),
 ];
 

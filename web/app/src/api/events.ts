@@ -564,3 +564,6 @@ async function ration(names: string[], signal: AbortSignal): Promise<() => void>
 /** The one run's log stream, across tabs. */
 export const holdLog = (signal: AbortSignal) => ration(["cozy-log"], signal)
 
+/** What chats think, two across tabs. Its own, so an open log and a chat never wait for each other. */
+export const holdThinking = (signal: AbortSignal) => ration(["cozy-thinking-1", "cozy-thinking-2"], signal)
+

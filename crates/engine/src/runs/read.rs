@@ -1860,7 +1860,10 @@ pub(super) mod lease_tests {
         let store = crate::storage::open(&dir.join("store")).unwrap();
         let origin = crate::origin::Machine::new(store.clone(), None).unwrap();
         let service = crate::service::Service::open(&engine_dir, &gens_dir, 1, store.clone()).unwrap();
-        let cfg: crate::gpu_service::GpuConfig = serde_json::from_value(json!({ "devices": "0,1" })).unwrap();
+        let cfg: crate::gpu_service::GpuConfig = serde_json::from_value(json!({
+            "devices": "0,1", "environment": { "PATH": std::env::join_paths([dir.join("first"), dir.join("second")]).unwrap().to_str() },
+        }))
+        .unwrap();
         let pool = crate::gpu_service::Pool::new(&dir.join("pool"), cfg, store).unwrap();
         let runs = Runs {
             objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),
@@ -1919,7 +1922,7 @@ pub(super) mod lease_tests {
     fn record_gpu_grant_roundtrips_through_runs_read_and_updates_root_width() {
         let dir = tempfile::tempdir().unwrap();
         let (runs, pool) = test_runs_and_pool(dir.path());
-        let actor = VerifiedActor { public_key: [0x11u8; 32], owner: true };
+        let actor = VerifiedActor { public_key: [0x11u8; 32], owner: true, owns_machine: true };
         let actor_str = actor_id(actor);
 
         // 1. Child GPU grant (1 GPU on a 2-GPU pool) updates root width and streams Event::Gpu + Outcome.gpu_width.
@@ -1968,7 +1971,7 @@ pub(super) mod lease_tests {
     fn runs_read_outcome_gpu_width_falls_back_to_measurements_and_omits_cpu() {
         let dir = tempfile::tempdir().unwrap();
         let (runs, pool) = test_runs_and_pool(dir.path());
-        let actor = VerifiedActor { public_key: [0x22u8; 32], owner: true };
+        let actor = VerifiedActor { public_key: [0x22u8; 32], owner: true, owns_machine: true };
         let actor_str = actor_id(actor);
 
         let settle_outcome = |req_id: &str, n: u64, width: u32, measured: Option<&[u8]>| -> Option<u32> {

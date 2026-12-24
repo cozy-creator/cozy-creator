@@ -274,7 +274,9 @@ enum CapabilityTarget {
 impl Machines {
     /// The Hub access and provider tokens the send of `run` as `spec` carries.
     pub(crate) async fn access(&self, run: &RunRow, spec: &v1::RunSpec) -> Result<Access, Denied> {
-        let providers = self.providers.clone();
+        // The tokens are this account's own: only its own machines are given them.
+        let own = run.machine.as_deref().is_some_and(|machine| matches!(self.capability_target(machine), CapabilityTarget::Own));
+        let providers = self.providers.clone().filter(|_| own);
         let origin = match &run.hub {
             Some(hub) => Some(self.hubs.resolve(hub).await),
             None => None,
@@ -645,6 +647,49 @@ impl ReleaseRead {
             release: release.version.clone(),
             checkpoints: checkpoints.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use crate::store::{MachineRow, NewRun, Task, Trust};
+    use ::api::calcifer::{Kind as RunKind, MachineKind, MachineState};
+
+    #[tokio::test]
+    async fn provider_tokens_go_to_the_accounts_own_machines_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        home.open().unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let config: ::api::config::Config =
+            serde_json::from_value(json!({"huggingface_token": "hf_test", "civitai_token": "civitai_test"})).unwrap();
+        let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &config, false);
+        let store = calcifer.maintenance_store();
+        for (name, kind, trust) in [("rented", MachineKind::Rental, Trust::Own), ("friend", MachineKind::Peer, Trust::Peer)] {
+            store
+                .put_machine(&MachineRow {
+                    name: name.into(), kind, trust, hub: String::new(), rental_id: None, endpoint: None,
+                    key: dir.path().join("key"), state: MachineState::Ready, served: true, reason: None, tier: None,
+                })
+                .unwrap();
+        }
+        // A run on no machine yet is given none.
+        for (at, (machine, given)) in [(Some("rented"), true), (Some("friend"), false), (None, false)].into_iter().enumerate() {
+            let key = format!("providers-{at}");
+            let (mut run, _) = store
+                .submit(&key, &key, NewRun {
+                    project: None, id: ::api::ids::RunId::mint([at as u8 + 1; 12]), kind: RunKind::Call, target: "qwen4/ask".into(),
+                    hub: None, machine: machine.map(str::to_owned), pinned: false, spec: v1::RunSpec::default(),
+                    out_dir: dir.path().to_owned(), warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+                    batch: String::new(), job: None, task: Task::None,
+                })
+                .unwrap();
+            // Tokens an earlier send left in the request don't travel either.
+            run.spec.providers = Some(v1::ProviderAccess::default());
+            let sent = calcifer.sent_spec(&run, "").await.unwrap_or_else(|_| panic!("{machine:?}: denied"));
+            assert_eq!(sent.providers.is_some(), given, "{machine:?}");
+        }
     }
 }
 

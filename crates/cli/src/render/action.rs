@@ -379,6 +379,7 @@ mod tests {
             hub: String::new(),
             approve: false,
             pickup: None,
+            question: None,
             seeds: vec![],
             takes: vec![],
             agreed: None,

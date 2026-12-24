@@ -1,5 +1,6 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { AUTO_TOOL, AUTO_TOOL_HINT, AUTO_TOOL_LABEL, autoToolForKind, isAutoEligibleKind, isAutoTool } from "./autoRoute"
+import { chatField } from "./chat"
 import { EDIT, TEXT_TOOL } from "./controls"
 import { madeHere, namesItsPackage } from "./shown"
 
@@ -11,6 +12,7 @@ export const OPERATIONS = [
   { key: "video", label: "Video", makes: "video" },
   { key: "upscale_video", label: "Upscale Video", makes: "video" },
   { key: "timeline", label: "Video Timeline", makes: "video" },
+  { key: "chat", label: "Chat", makes: "text" },
   { key: "llm", label: "LLM", makes: "text" },
   { key: "text", label: "Text", makes: "text" },
 ] as const
@@ -48,7 +50,7 @@ export function operationOf(tool: Tool): Operation | null {
   if (isAutoTool(tool.id)) return null
   if (madeHere(tool.id)) return null
   if (FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id)) return null
-  if (tool.makes === "text") return "llm"
+  if (tool.makes === "text") return chatField(tool) ? "chat" : "llm"
   if (tool.makes !== "image" && tool.makes !== "video") return null
   if (/upscale|super.?resolution/.test(nameOf(tool))) return tool.makes === "image" ? "upscale_image" : "upscale_video"
   return tool.makes

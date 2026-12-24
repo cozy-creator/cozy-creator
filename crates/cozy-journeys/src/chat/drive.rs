@@ -103,6 +103,8 @@ pub(super) struct How<'a> {
     pub(super) max_tokens: u32,
     pub(super) seed: Option<u64>,
     pub(super) draft: Option<&'a str>,
+    /// The JSON schema its answer must fit.
+    pub(super) schema: Option<&'a Value>,
 }
 
 impl How<'_> {
@@ -248,6 +250,9 @@ impl Target {
         }
         if let Some(draft) = how.draft {
             input["draft_policy"] = json!(draft);
+        }
+        if let Some(schema) = how.schema {
+            input["schema"] = schema.clone();
         }
         // A file: a long conversation is more than one argument may hold.
         let file = project
