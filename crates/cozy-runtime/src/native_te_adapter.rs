@@ -29,11 +29,9 @@ use strassen::author::{
     OperationId, Overflow, RationalFps, RequestSpec, Tap, Taps, TextEncode, TokenKind, VideoSpec,
 };
 use strassen::author::session::EncoderParent;
-use strassen::ctx::StepCtx;
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::engine::Engine;
 use strassen::exec::{HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig};
-use strassen::nn::has_ggml_ops;
 use strassen::prelude::{DType, TensorDesc};
 use strassen_model::native_llm::{
     compact_arch_tag, LlmArchProbe, MountedNativeLlm, cozytensors_uses_ggml_encoding, find_sibling_mmproj_gguf,
@@ -565,7 +563,7 @@ pub fn evaluate_native_te_eligibility_with_qualified(
 }
 
 /// Refuse, from metadata alone (zero weight reads, zero GPU work), a binding no native text
-/// encoder can serve on this build. `has_ggml_ops()` needs a live engine and is re-checked at
+/// encoder can serve on this build. `Engine::has_ggml_kernels()` needs a live engine and is re-checked at
 /// encode time.
 pub fn check_te_binding_servable(
     binding: &TeBinding,
@@ -592,16 +590,6 @@ pub fn check_te_binding_servable(
             Err(LlmUnavailable)
         }
     }
-}
-
-/// Probe whether `engine` has live CUDA `ggml` ops loaded.
-pub fn probe_engine_has_ggml_ops(engine: &Arc<Engine>) -> bool {
-    if !engine.is_cuda() {
-        return false;
-    }
-    StepCtx::with_engine(Arc::clone(engine), 64 * 1024)
-        .map(|ctx| has_ggml_ops(&ctx))
-        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -1783,7 +1771,7 @@ impl<'a> NativeTeAdapter<'a> {
         label: impl Into<String>,
     ) -> Self {
         let resolved_source = resolve_native_te_source(&binding, bound_checkpoints);
-        let has_ggml = probe_engine_has_ggml_ops(&engine);
+        let has_ggml = engine.is_cuda() && engine.has_ggml_kernels();
         let eligibility = evaluate_native_te_eligibility(&engine, has_ggml, resolved_source.as_ref());
         Self {
             engine,

@@ -119,7 +119,7 @@ pub struct ArchSpec {
     /// Ordered preference list for `--lane auto` (`SmArch::preferred_auto_lane`), eliminating
     /// any contradiction between hardware peak lane and runtime auto-lane fallback.
     pub auto_lane_priority: &'static [QuantLane],
-    /// Top-throughput hardware quantization lane for `strassen::ops::recommended_quant_lane`.
+    /// Top-throughput hardware quantization lane for automatic lane selection.
     pub default_quant_lane: QuantLane,
     pub prefers_tma_int8: bool,
     pub int8_gemm_strategy: Int8GemmStrategy,
