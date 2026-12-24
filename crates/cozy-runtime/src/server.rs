@@ -993,6 +993,10 @@ struct WeightlessConstruction {
 struct PrewarmRuntimeContext {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     devices: String,
+    /// True on Option B single-GPU workers sealed to `CUDA_VISIBLE_DEVICES=<gpu_uuid>` so a cold
+    /// idle worker can pre-upload weights to local device `0` even before its first `Command::Start`.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    default_device0: bool,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     vram_budget_bytes: u64,
     root: Option<PathBuf>,
@@ -1010,6 +1014,7 @@ struct PrewarmedConstruction {
 struct PrewarmPending {
     generation: u64,
     prewarm: executor_api::Prewarm,
+    prewarm_ids: Vec<u64>,
     ctx: PrewarmRuntimeContext,
     cancel: Arc<AtomicBool>,
 }
@@ -1026,6 +1031,7 @@ struct PrewarmState {
     active_construction: Option<String>,
     active_level: Option<Level>,
     active_cancel: Option<Arc<AtomicBool>>,
+    active_prewarm_ids: Vec<u64>,
     active_job_generation: u64,
     worker_busy: bool,
     worker_spawned: bool,
@@ -1064,6 +1070,7 @@ pub(crate) struct BackgroundPrewarmCoordinator {
     state: Mutex<PrewarmState>,
     cv: Condvar,
     worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    event_sink: Mutex<Option<(Arc<dyn FrameSink>, Arc<WorkerState>)>>,
 }
 
 impl BackgroundPrewarmCoordinator {
@@ -1073,6 +1080,55 @@ impl BackgroundPrewarmCoordinator {
             state: Mutex::new(PrewarmState::default()),
             cv: Condvar::new(),
             worker_handle: Mutex::new(None),
+            event_sink: Mutex::new(None),
+        }
+    }
+
+    fn set_event_sink(&self, sink: Option<Arc<dyn FrameSink>>, worker_state: Arc<WorkerState>) {
+        *self.event_sink.lock().unwrap_or_else(|e| e.into_inner()) =
+            sink.map(|s| (s, worker_state));
+    }
+
+    fn clear_event_sink(&self) {
+        *self.event_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn emit_prewarm_done(&self, prewarm_ids: &[u64], construction: &str, ok: bool, detail: &str) {
+        if prewarm_ids.is_empty() {
+            return;
+        }
+        let sink_pair = self
+            .event_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some((sink, ws)) = sink_pair else {
+            return;
+        };
+        let poisoned = ws.is_process_cuda_poisoned();
+        let gpu_uuid = ws.gpu_uuid().0;
+        let worker_incarnation = ws.worker_incarnation();
+        for &prewarm_id in prewarm_ids {
+            if prewarm_id == 0 {
+                continue;
+            }
+            let frame = Frame {
+                event: Some(Event::PrewarmDone),
+                ok,
+                quiescent: !poisoned,
+                detail: detail.to_owned(),
+                name: construction.to_owned(),
+                prewarm_id,
+                hello: executor_api::Hello {
+                    gpu_uuid: gpu_uuid.clone(),
+                    worker_incarnation,
+                    ..executor_api::Hello::default()
+                },
+                ..Frame::default()
+            };
+            if let Ok(val) = serde_json::to_value(&frame) {
+                let _ = sink.send_frame(&val);
+            }
         }
     }
 
@@ -1133,6 +1189,7 @@ impl BackgroundPrewarmCoordinator {
         }
         state.active_construction = None;
         state.active_level = None;
+        state.active_prewarm_ids.clear();
         if force {
             state.handover_grace.clear();
             state.retained.clear();
@@ -1178,6 +1235,7 @@ impl BackgroundPrewarmCoordinator {
         }
         state.active_construction = None;
         state.active_level = None;
+        state.active_prewarm_ids.clear();
         state.retained.retain(|k, _| k == construction);
         self.cv.notify_all();
         while state.worker_busy {
@@ -1232,6 +1290,7 @@ impl BackgroundPrewarmCoordinator {
             }
             state.active_construction = None;
             state.active_level = None;
+            state.active_prewarm_ids.clear();
         }
         state.retained.remove(construction);
         state.completed_constructions.remove(construction);
@@ -1270,6 +1329,7 @@ impl BackgroundPrewarmCoordinator {
         }
         state.active_construction = None;
         state.active_level = None;
+        state.active_prewarm_ids.clear();
         state.completed_constructions.clear();
         state.resolved_constructions.clear();
         state.handover_grace.clear();
@@ -1288,6 +1348,7 @@ impl BackgroundPrewarmCoordinator {
             }
             state.active_construction = None;
             state.active_level = None;
+            state.active_prewarm_ids.clear();
             state.retained.clear();
             state.completed_constructions.clear();
             state.resolved_constructions.clear();
@@ -1367,56 +1428,97 @@ impl BackgroundPrewarmCoordinator {
             return;
         }
 
+        let prewarm_id = prewarm.prewarm_id;
+        let construction_for_reply = prewarm.construction.clone();
         let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut spawn_worker = false;
+        let mut immediate_reply: Option<(bool, &'static str)> = None;
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
-                return;
-            }
-            let pending_matches = state.pending.as_ref().is_some_and(|p| {
+                if prewarm_id != 0 {
+                    immediate_reply = Some((false, "prewarm coordinator shutting down"));
+                }
+            } else if prewarm_id != 0
+                && !state.worker_busy
+                && state.pending.is_none()
+                && state.completed_constructions.contains(&prewarm.construction)
+                && ({
+                    #[cfg(feature = "cuda")]
+                    {
+                        prewarm.level != Level::Gpu
+                            || state
+                                .retained
+                                .get(&prewarm.construction)
+                                .is_some_and(|e| e.gpu.as_ref().is_some_and(|g| g.completed))
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        true
+                    }
+                })
+            {
+                immediate_reply = Some((true, ""));
+            } else if state.pending.as_ref().is_some_and(|p| {
                 p.prewarm.construction == prewarm.construction && p.prewarm.level == prewarm.level
-            });
-            let active_matches = state.pending.is_none()
-                && state.active_construction.as_deref() == Some(prewarm.construction.as_str())
-                && state.active_level == Some(prewarm.level);
-            if pending_matches || active_matches {
+            }) {
+                if prewarm_id != 0
+                    && let Some(p) = state.pending.as_mut()
+                {
+                    p.prewarm_ids.push(prewarm_id);
+                }
                 return;
-            }
-            if prewarm.level == Level::Ram {
-                // On Gpu -> Ram downgrade, immediately drop any retained GPU pre-upload slabs so
-                // VRAM pressure is relieved even if host slabs remain cached.
-                if let Some(entry) = state.retained.get_mut(&prewarm.construction) {
+            } else if state.pending.is_none()
+                && state.active_construction.as_deref() == Some(prewarm.construction.as_str())
+                && state.active_level == Some(prewarm.level)
+            {
+                if prewarm_id != 0 {
+                    state.active_prewarm_ids.push(prewarm_id);
+                }
+                return;
+            } else if prewarm.level == Level::Ram
+                && state.retained.get_mut(&prewarm.construction).is_some_and(|entry| {
                     #[cfg(feature = "cuda")]
                     {
                         entry.gpu = None;
                     }
-                    if entry.host.is_some()
-                        && state.completed_constructions.contains(&prewarm.construction)
-                        && !state.worker_busy
-                    {
-                        return;
-                    }
+                    entry.host.is_some()
+                })
+                && state.completed_constructions.contains(&prewarm.construction)
+                && !state.worker_busy
+            {
+                if prewarm_id != 0 {
+                    immediate_reply = Some((true, ""));
+                } else {
+                    return;
                 }
+            } else {
+                state.generation = state.generation.wrapping_add(1);
+                if let Some(prev) = state.active_cancel.take() {
+                    prev.store(true, Ordering::Release);
+                    state.cancel_count = state.cancel_count.saturating_add(1);
+                }
+                state.active_prewarm_ids.clear();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let prewarm_ids = (prewarm_id != 0).then_some(prewarm_id).into_iter().collect();
+                state.pending = Some(PrewarmPending {
+                    generation: state.generation,
+                    prewarm,
+                    prewarm_ids,
+                    ctx,
+                    cancel,
+                });
+                if !state.worker_spawned {
+                    state.worker_spawned = true;
+                    state.worker_spawn_count = state.worker_spawn_count.saturating_add(1);
+                    spawn_worker = true;
+                }
+                self.cv.notify_all();
             }
-            state.generation = state.generation.wrapping_add(1);
-            if let Some(prev) = state.active_cancel.take() {
-                prev.store(true, Ordering::Release);
-                state.cancel_count = state.cancel_count.saturating_add(1);
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            state.pending = Some(PrewarmPending {
-                generation: state.generation,
-                prewarm,
-                ctx,
-                cancel,
-            });
-            if !state.worker_spawned {
-                state.worker_spawned = true;
-                state.worker_spawn_count = state.worker_spawn_count.saturating_add(1);
-                spawn_worker = true;
-            }
-            self.cv.notify_all();
+        }
+        if let Some((ok, detail)) = immediate_reply {
+            self.emit_prewarm_done(&[prewarm_id], &construction_for_reply, ok, detail);
+            return;
         }
 
         if spawn_worker {
@@ -1427,10 +1529,19 @@ impl BackgroundPrewarmCoordinator {
             {
                 *self.worker_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             } else {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.worker_spawned = false;
-                state.pending = None;
-                self.cv.notify_all();
+                let notify_ids = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.worker_spawned = false;
+                    let ids = state.pending.take().map_or_else(Vec::new, |p| p.prewarm_ids);
+                    self.cv.notify_all();
+                    ids
+                };
+                self.emit_prewarm_done(
+                    &notify_ids,
+                    &construction_for_reply,
+                    false,
+                    "prewarm worker thread spawn failed",
+                );
             }
         }
     }
@@ -1449,6 +1560,7 @@ impl BackgroundPrewarmCoordinator {
                         state.active_construction = Some(job.prewarm.construction.clone());
                         state.active_level = Some(job.prewarm.level);
                         state.active_cancel = Some(Arc::clone(&job.cancel));
+                        state.active_prewarm_ids = job.prewarm_ids.clone();
                         break job;
                     }
                     state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -1467,6 +1579,7 @@ impl BackgroundPrewarmCoordinator {
                         state.active_construction = None;
                         state.active_level = None;
                         state.active_cancel = None;
+                        state.active_prewarm_ids.clear();
                     }
                     self.coord.cv.notify_all();
                 }
@@ -1479,15 +1592,15 @@ impl BackgroundPrewarmCoordinator {
         }
     }
 
-    fn run_prewarm(
+    fn execute_prewarm(
         &self,
         generation: u64,
-        prewarm: executor_api::Prewarm,
-        ctx: PrewarmRuntimeContext,
-        cancel: Arc<AtomicBool>,
-    ) {
+        prewarm: &executor_api::Prewarm,
+        ctx: &PrewarmRuntimeContext,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<PrewarmedConstruction, String> {
         if cancel.load(Ordering::Acquire) {
-            return;
+            return Err("canceled".into());
         }
         let bindings: Vec<&executor_api::Binding> = prewarm
             .models
@@ -1495,31 +1608,32 @@ impl BackgroundPrewarmCoordinator {
             .filter(|b| !b.snapshot.is_empty() || !b.store.is_empty() || b.view.is_some())
             .collect();
         if bindings.is_empty() {
-            return;
+            return Err("no prewarm model bindings".into());
         }
 
-        let Ok(declared) = crate::plugin_host::DeclaredTransformer::selections(&bindings, "") else {
-            return;
-        };
+        let declared = crate::plugin_host::DeclaredTransformer::selections(&bindings, "")
+            .map_err(|e| format!("prewarm model selection failed: {e}"))?;
         // Open checkpoints and resolve the primary DiT model.
         let mut primary: Option<(Arc<Checkpoint>, ResolvedCheckpoint)> = None;
         for (idx, binding) in bindings.iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
-                return;
+                return Err("canceled".into());
             }
             let slot_name = binding_slot_name(binding, idx);
-            let Ok(ck) = open_binding_checkpoint(binding, &slot_name, ctx.root.as_deref()) else {
-                if declared.contains_key(&idx) {
-                    return;
+            let ck = match open_binding_checkpoint(binding, &slot_name, ctx.root.as_deref()) {
+                Ok(ck) => Arc::new(ck),
+                Err(err) => {
+                    if declared.contains_key(&idx) {
+                        return Err(format!("open checkpoint {slot_name}: {err}"));
+                    }
+                    continue;
                 }
-                continue;
             };
-            let ck = Arc::new(ck);
             if let Some(selection) = declared.get(&idx) {
                 match selection.bind(ck.header(), &binding.components, primary.is_some()) {
                     Ok(Some(model)) => primary = Some((ck, model)),
                     Ok(None) => {}
-                    Err(_) => return,
+                    Err(err) => return Err(format!("bind checkpoint {slot_name}: {err}")),
                 }
             } else if declared.is_empty()
                 && primary.is_none()
@@ -1534,17 +1648,16 @@ impl BackgroundPrewarmCoordinator {
         }
 
         if cancel.load(Ordering::Acquire) {
-            return;
+            return Err("canceled".into());
         }
         let Some((primary_ck, resolved_model)) = primary else {
-            return;
+            return Err("no primary model found for prewarm".into());
         };
         let Some(arch) = resolved_model.as_dit() else {
-            return;
+            return Err("prewarm target is not a DiT checkpoint".into());
         };
-        let Ok(resolved_weights) = CheckpointResolver::resolve(primary_ck.header(), arch) else {
-            return;
-        };
+        let resolved_weights = CheckpointResolver::resolve(primary_ck.header(), arch)
+            .map_err(|e| format!("resolve checkpoint weights: {e}"))?;
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation == generation {
@@ -1560,7 +1673,7 @@ impl BackgroundPrewarmCoordinator {
         let mut host_prepack = match strassen::internal::weights::prepack_checkpoint_regions_into_host_pool(
             &primary_ck,
             &resolved_weights,
-            &cancel,
+            cancel,
         ) {
             Ok(p) if !p.slabs.is_empty() => Some(p),
             Ok(_) => None,
@@ -1569,55 +1682,83 @@ impl BackgroundPrewarmCoordinator {
                     construction = %prewarm.construction,
                     "background pre-pack skipped: {err}"
                 );
-                return;
+                return Err(format!("host pre-pack failed: {err}"));
             }
         };
         if cancel.load(Ordering::Acquire) {
-            return;
+            return Err("canceled".into());
         }
 
         // Stage 2 (CUDA): When requested at Level::Gpu and VRAM headroom allows (respecting
         // `vram_budget_bytes` + safety margin), pre-upload weight regions asynchronously on a
         // dedicated low-priority non-blocking CUDA copy stream.
         #[cfg(feature = "cuda")]
-        let gpu_preupload = if prewarm.level == Level::Gpu
-            && !ctx.devices.trim().is_empty()
-            && !cancel.load(Ordering::Acquire)
-        {
-            let dev_ord = parse_first_cuda_device(&ctx.devices);
-            let margin = usize::try_from(prewarm.vram_margin_bytes.max(1 << 30))
-                .unwrap_or(1 << 30);
-            let budget_allows = ctx.vram_budget_bytes == 0
-                || resolved_weights
-                    .total_stored_bytes
-                    .saturating_add(margin as u64)
-                    <= ctx.vram_budget_bytes;
-            if !budget_allows {
-                None
+        let gpu_preupload = {
+            let effective_devices = if ctx.devices.trim().is_empty() && ctx.default_device0 {
+                "0"
             } else {
-                match (
-                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(
-                        dev_ord, 0,
-                    ),
-                    varena::GpuMemoryManager::open(dev_ord),
-                ) {
-                    (Ok(runtime), Ok(vdev)) => {
-                        strassen::internal::weights::varena_bind::preupload_checkpoint_regions_async(
-                            &runtime,
-                            &vdev,
-                            &primary_ck,
-                            &resolved_weights,
-                            &prewarm.construction,
-                            margin,
-                            &cancel,
-                        )
-                        .ok()
+                ctx.devices.trim()
+            };
+            if prewarm.level == Level::Gpu
+                && !effective_devices.is_empty()
+                && !cancel.load(Ordering::Acquire)
+            {
+                let dev_ord = parse_first_cuda_device(effective_devices);
+                let margin = usize::try_from(prewarm.vram_margin_bytes.max(1 << 30))
+                    .unwrap_or(1 << 30);
+                let budget_allows = ctx.vram_budget_bytes == 0
+                    || resolved_weights
+                        .total_stored_bytes
+                        .saturating_add(margin as u64)
+                        <= ctx.vram_budget_bytes;
+                if !budget_allows {
+                    if prewarm.prewarm_id != 0 {
+                        return Err("out_of_memory: insufficient VRAM budget for prewarm".into());
                     }
-                    _ => None,
+                    None
+                } else {
+                    match (
+                        strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(
+                            dev_ord, 0,
+                        ),
+                        varena::GpuMemoryManager::open(dev_ord),
+                    ) {
+                        (Ok(runtime), Ok(vdev)) => {
+                            match strassen::internal::weights::varena_bind::preupload_checkpoint_regions_async(
+                                &runtime,
+                                &vdev,
+                                &primary_ck,
+                                &resolved_weights,
+                                &prewarm.construction,
+                                margin,
+                                cancel,
+                            ) {
+                                Ok(uploaded) if uploaded.completed || prewarm.prewarm_id == 0 => {
+                                    Some(uploaded)
+                                }
+                                Ok(_) => {
+                                    return Err(
+                                        "out_of_memory: insufficient free VRAM to prewarm weights"
+                                            .into(),
+                                    );
+                                }
+                                Err(err) if prewarm.prewarm_id != 0 => {
+                                    return Err(format!("gpu prewarm failed: {err}"));
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                        _ if prewarm.prewarm_id != 0 => {
+                            return Err("failed to open CUDA runtime for prewarm".into());
+                        }
+                        _ => None,
+                    }
                 }
+            } else if prewarm.level == Level::Gpu && prewarm.prewarm_id != 0 {
+                return Err("no CUDA device available for prewarm".into());
+            } else {
+                None
             }
-        } else {
-            None
         };
         // Once Stage 2 has copied weights into pinned/GPU slabs, drop the duplicate pageable
         // `Arc<[u8]>` slabs from `host_prepack` immediately so host RAM is not doubled.
@@ -1627,24 +1768,46 @@ impl BackgroundPrewarmCoordinator {
         }
 
         if cancel.load(Ordering::Acquire) {
-            return;
+            return Err("canceled".into());
         }
 
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation != generation {
+        Ok(PrewarmedConstruction {
+            host: host_prepack,
+            #[cfg(feature = "cuda")]
+            gpu: gpu_preupload,
+        })
+    }
+
+    fn run_prewarm(
+        &self,
+        generation: u64,
+        prewarm: executor_api::Prewarm,
+        ctx: PrewarmRuntimeContext,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let outcome = self.execute_prewarm(generation, &prewarm, &ctx, &cancel);
+        if cancel.load(Ordering::Acquire) {
             return;
         }
-        // Keep at most 1 retained queued prewarm construction so host/GPU memory stays bounded.
-        state.retained.clear();
-        state.completed_constructions.insert(prewarm.construction.clone());
-        state.retained.insert(
-            prewarm.construction,
-            PrewarmedConstruction {
-                host: host_prepack,
-                #[cfg(feature = "cuda")]
-                gpu: gpu_preupload,
-            },
-        );
+        let construction = prewarm.construction;
+        let (notify_ids, ok, detail) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation != generation {
+                return;
+            }
+            let ids = std::mem::take(&mut state.active_prewarm_ids);
+            match outcome {
+                Ok(entry) => {
+                    // Keep at most 1 retained queued prewarm construction so host/GPU memory stays bounded.
+                    state.retained.clear();
+                    state.completed_constructions.insert(construction.clone());
+                    state.retained.insert(construction.clone(), entry);
+                    (ids, true, String::new())
+                }
+                Err(err) => (ids, false, err),
+            }
+        };
+        self.emit_prewarm_done(&notify_ids, &construction, ok, &detail);
     }
 }
 
@@ -1818,6 +1981,7 @@ impl ExecutorSession {
         let active_fetcher = Arc::new(SwappableObjectFetcher::new());
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: devices.clone(),
+            default_device0: !config.isolated_custom_gpu_kernel_worker && config.wasm_module.is_none(),
             vram_budget_bytes,
             root: config.root.clone(),
         };
@@ -2772,6 +2936,9 @@ impl ExecutorSession {
     fn sync_prewarm_context(&self) {
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
+            default_device0: !self.config.isolated_custom_gpu_kernel_worker
+                && self.config.wasm_module.is_none()
+                && self.wasm_plugin.is_none(),
             vram_budget_bytes: self.vram_budget_bytes,
             root: self.config.root.clone(),
         });
@@ -10723,6 +10890,8 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let yield_reg = session.yield_registry();
     let prewarm_coord = session.prewarm_coordinator();
     let reader_worker_state = session.worker_state();
+    prewarm_coord.set_event_sink(yield_sink.clone(), Arc::clone(&reader_worker_state));
+    let prewarm_coord_cleanup = Arc::clone(&prewarm_coord);
     let reader_demux = Arc::clone(&demux);
     let llm_yield_sink = yield_sink.clone();
     let reader_handle = std::thread::Builder::new()
@@ -10763,6 +10932,13 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                             Ok(Command::Prewarm(prewarm)) => {
                                 if !reader_worker_state.is_process_cuda_poisoned() {
                                     prewarm_coord.submit(*prewarm);
+                                } else if prewarm.prewarm_id != 0 {
+                                    prewarm_coord.emit_prewarm_done(
+                                        &[prewarm.prewarm_id],
+                                        &prewarm.construction,
+                                        false,
+                                        "cuda_context_poisoned",
+                                    );
                                 }
                             }
                             Ok(Command::AbortNcclComm(abort)) => {
@@ -10916,6 +11092,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
         }
     }
     session.wait_for_active_concurrent_llm();
+    prewarm_coord_cleanup.clear_event_sink();
     demux.close();
     drop(rx);
     if result.is_ok() && !session.is_cuda_poisoned() {
@@ -14074,6 +14251,7 @@ mod tests {
                     }],
                     level: Level::Ram,
                     vram_margin_bytes: 2 * 1024 * 1024 * 1024,
+                    ..Default::default()
                 })))
                 .is_none()
         );
@@ -16822,11 +17000,74 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             models: Vec::new(),
             level: Level::Ram,
             vram_margin_bytes: 2 * 1024 * 1024 * 1024,
+            ..Default::default()
         });
         assert_eq!(
             coord.retained_count(),
             0,
             "explicit VRAM-pressure cancellation must clear handover grace and drop retained slabs"
+        );
+    }
+
+    #[test]
+    fn prewarm_with_id_emits_prewarm_done_on_success_and_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flux_header = dir.path().join("prewarm-id-flux2.cozytensors");
+        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).expect("write header");
+
+        let session = ExecutorSession::new(ServerConfig::default());
+        let coord = session.prewarm_coordinator();
+        let sink = Arc::new(BufferedFrameSink::default());
+        coord.set_event_sink(Some(Arc::clone(&sink) as Arc<dyn FrameSink>), session.worker_state());
+
+        // 1. Valid checkpoint with prewarm_id = 7 emits Event::PrewarmDone { ok: true, prewarm_id: 7 }.
+        coord.submit(executor_api::Prewarm {
+            construction: "c-expand-ok".into(),
+            models: vec![Binding {
+                application: "flux-2".into(),
+                model_parameter_name: "model".into(),
+                snapshot: flux_header.display().to_string(),
+                ..Binding::default()
+            }],
+            level: Level::Ram,
+            prewarm_id: 7,
+            ..Default::default()
+        });
+        coord.wait_idle();
+        let frames = sink.frames.lock().unwrap().clone();
+        assert!(
+            frames.iter().any(|v| {
+                v.get("event").and_then(Value::as_str) == Some("prewarm_done")
+                    && v.get("ok").and_then(Value::as_bool) == Some(true)
+                    && v.get("prewarm_id").and_then(Value::as_u64) == Some(7)
+                    && v.get("name").and_then(Value::as_str) == Some("c-expand-ok")
+            }),
+            "expected PrewarmDone ok=true for prewarm_id=7, got: {frames:?}"
+        );
+
+        // 2. Missing checkpoint with prewarm_id = 8 emits Event::PrewarmDone { ok: false, prewarm_id: 8 }.
+        coord.submit(executor_api::Prewarm {
+            construction: "c-expand-fail".into(),
+            models: vec![Binding {
+                application: "flux-2".into(),
+                model_parameter_name: "model".into(),
+                snapshot: dir.path().join("does-not-exist.cozytensors").display().to_string(),
+                ..Binding::default()
+            }],
+            level: Level::Ram,
+            prewarm_id: 8,
+            ..Default::default()
+        });
+        coord.wait_idle();
+        let frames2 = sink.frames.lock().unwrap().clone();
+        assert!(
+            frames2.iter().any(|v| {
+                v.get("event").and_then(Value::as_str) == Some("prewarm_done")
+                    && v.get("ok").and_then(Value::as_bool) == Some(false)
+                    && v.get("prewarm_id").and_then(Value::as_u64) == Some(8)
+                    && v.get("name").and_then(Value::as_str) == Some("c-expand-fail")
+            }),
+            "expected PrewarmDone ok=false for prewarm_id=8, got: {frames2:?}"
         );
     }
 

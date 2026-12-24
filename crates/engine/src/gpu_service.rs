@@ -4559,6 +4559,28 @@ impl Pool {
         Some(why)
     }
 
+    /// Build eager checkpoint `Binding`s for overlapped joining-GPU `Command::Prewarm` (`cr-497`).
+    fn prewarm_bindings_for_plan(&self, held: &HeldGeneration, plan: &Plan) -> Vec<Binding> {
+        let store_root = self.store.root().to_string_lossy().into_owned();
+        let iface = self
+            .shared_interface_file(held)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        plan.slots
+            .iter()
+            .filter(|slot| !slot.on_demand)
+            .map(|slot| {
+                let mut b = slot.binding.clone();
+                if let Some(ref p) = iface {
+                    b.package_interface = p.clone();
+                }
+                b.store = store_root.clone();
+                b.view = view(&b);
+                b
+            })
+            .collect()
+    }
+
     /// Submit a ready GPU run (`plan.degree > 0`) to `Engine::NodeScheduler`. Returns
     /// `Ok(Some(job_id))` when queued in `NodeScheduler`, or `Ok(None)` if immediately refused
     /// (`gpu_lost` / `insufficient_gpus`).
@@ -4610,12 +4632,14 @@ impl Pool {
         let pool = Arc::clone(self);
         let engine_cb = Arc::clone(engine);
         let calls_cb = calls.clone();
+        let prewarm_models = self.prewarm_bindings_for_plan(&held, &plan);
         let meta = JobMeta {
             root_key: Some(root_key),
             run_key: Some(run_key),
             parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
             ancestor_run_keys: ancestor_run_keys(engine, record),
             request_id: run_id.clone(),
+            prewarm_models,
         };
         self.scheduler.submit_job(
             spec,
@@ -4829,6 +4853,7 @@ impl Pool {
                         parent_run_key: (!record.invocation.parent.is_empty()).then(|| engine.run_key(&record.invocation.parent)),
                         ancestor_run_keys: ancestor_run_keys(engine, &record),
                         request_id: id.to_owned(),
+                        prewarm_models: self.prewarm_bindings_for_plan(&held, &plan),
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.scheduler.submit_job(retry_spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));

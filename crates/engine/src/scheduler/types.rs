@@ -52,7 +52,7 @@ impl PairwiseTopology {
 
 /// Authoritative per-GPU lifecycle state (`cr-497`).
 /// Every GPU is strictly `Healthy`, `Busy { yielding: false }`, `Busy { yielding: true }`,
-/// `DrainingForGang`, or `Out`. No job holds a GPU while paused (`Paused` holds `0` GPUs).
+/// `DrainingForGang`, `PrewarmingFor`, or `Out`. No job holds a GPU while paused (`Paused` holds `0` GPUs).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GpuState {
     Healthy {
@@ -67,6 +67,16 @@ pub enum GpuState {
     },
     DrainingForGang {
         target_job: JobId,
+    },
+    /// Soft reservation while pre-warming `model_key` onto this idle joining GPU ahead of
+    /// expanding running job `job_id` (`cr-497`). Immediately preemptible by higher-priority work.
+    PrewarmingFor {
+        job_id: JobId,
+        model_key: String,
+        #[serde(default)]
+        prewarm_id: u64,
+        #[serde(default)]
+        started_at: Tick,
     },
     Out {
         reason: String,
@@ -408,6 +418,26 @@ pub enum Event {
         ok: bool,
         detail: String,
     },
+    /// Emitted when an overlapped joining-GPU `Command::Prewarm` completes (`cr-497`).
+    PrewarmCompleted {
+        job_id: JobId,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        model_key: String,
+        #[serde(default)]
+        prewarm_id: u64,
+    },
+    /// Emitted when an overlapped joining-GPU `Command::Prewarm` fails (OOM or transient error);
+    /// clears the pending prewarm while keeping `job_id` running uninterrupted (`cr-497`).
+    PrewarmFailed {
+        job_id: JobId,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        model_key: String,
+        #[serde(default)]
+        prewarm_id: u64,
+        reason: String,
+    },
     NcclUniqueIdMinted {
         comm_id: u64,
         comm_generation: u64,
@@ -530,6 +560,26 @@ pub enum Command {
         job_id: JobId,
         gpu: PhysicalGpuId,
         worker_incarnation: u64,
+        reason: String,
+    },
+    /// Dispatch out-of-band `Command::Prewarm` onto an idle joining GPU while `job_id` continues
+    /// stepping uninterrupted on its current gang (`cr-497`).
+    PrewarmWorker {
+        job_id: JobId,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        model_key: String,
+        #[serde(default)]
+        prewarm_id: u64,
+    },
+    /// Cancel an in-flight joining-GPU `Command::Prewarm` and drop retained prewarm slabs (`cr-497`).
+    CancelPrewarmWorker {
+        job_id: JobId,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        model_key: String,
+        #[serde(default)]
+        prewarm_id: u64,
         reason: String,
     },
     ParentGpuReleaseAck {
