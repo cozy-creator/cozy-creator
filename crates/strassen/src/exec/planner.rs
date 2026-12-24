@@ -37,7 +37,7 @@ use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 use crate::exec::schedule_opt::{
-    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, plan_analyzed_range,
+    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
@@ -744,6 +744,9 @@ pub enum VmmHandleRole {
     /// Optional planner-owned quantized-activation scratch (`q`, `scales`) for fused INT8/FP8
     /// activation quantization reuse (`GEMINI-NEXT-9` §3.3).
     QuantActScratch,
+    /// The scratch and small weight copies a `FullResident` plan's merged decode steps need
+    /// ([`full_resident_decode_scratch`]).
+    DecodeScratch,
 }
 
 /// One coarse contiguous physical VMM reservation declared by a [`CompiledPlan`].
@@ -1527,6 +1530,15 @@ pub fn plan_residency_ladder_with_policy(
             } else {
                 (0, 0, base_peak)
             };
+        // Paid for by the plan: from leftovers, a merged step could find its room gone and round otherwise.
+        // Without that room the plan merges none of them.
+        let decode_scratch_vmm = if mode == ResidencyMode::FullResident {
+            let need = round_vmm_window(full_resident_decode_scratch(graph, tier_arena).total_bytes())?;
+            (checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap).then_some(need)
+        } else {
+            None
+        };
+        let peak_total = checked_add_u64(peak_total, decode_scratch_vmm.unwrap_or(0), "peak + decode scratch")?;
         // Strictly decreasing ladder invariant: a higher- or equal-VRAM alternative must NEVER
         // be emitted as a lower-memory retry below an earlier tier!
         if let Some(prev) = plans.last()
@@ -1550,6 +1562,7 @@ pub fn plan_residency_ladder_with_policy(
             peak_total,
             tier_quant_scratch_bytes,
             tier_quant_scratch_vmm,
+            decode_scratch_vmm,
             &ulysses_plan,
             tiles,
         )?;
@@ -1778,6 +1791,7 @@ fn build_compiled_plan(
     peak_total_vram_bytes: u64,
     quant_act_scratch_bytes: u64,
     quant_act_scratch_vmm: u64,
+    decode_scratch_vmm: Option<u64>,
     ulysses_plan: &UlyssesGraphPlan,
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
@@ -1933,6 +1947,14 @@ fn build_compiled_plan(
             role: VmmHandleRole::QuantActScratch,
             aligned_bytes: quant_act_scratch_vmm,
         });
+        next_handle += 1;
+    }
+    if let Some(aligned_bytes) = decode_scratch_vmm.filter(|&b| b > 0) {
+        vmm_reservations.push(VmmReservation {
+            handle_id: next_handle,
+            role: VmmHandleRole::DecodeScratch,
+            aligned_bytes,
+        });
     }
 
     // 3. Emit explicit two-stream schedule (Compute + Copy with ready/free events & generations).
@@ -1972,6 +1994,7 @@ fn build_compiled_plan(
                     start_op,
                     end_op,
                     quant_act_scratch_bytes,
+                    decode_scratch_vmm.is_some(),
                 );
                 segment_opts.push(SegmentOptEntry {
                     start_op,

@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::exec::graph::{
     CanonicalF32, DType, ElementwiseOp, OpGraph, OpKind, OpNode, ValId, WeightEncoding, WeightRef,
 };
-use crate::exec::planner::{ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
 use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
+use crate::exec::kernels::ExecTarget;
+use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
 
 use super::{ScheduleAnalysis, ScheduleOptPlan, ranges_overlap};
 
@@ -34,13 +35,84 @@ pub struct DecodeScratchPlan {
     pub f32_res_bytes: u64,
     pub f32_lin_bytes: u64,
     pub f32_attn_bytes: u64,
+    pub kv_meta_bytes: u64,
+    /// [`weight_mirror`]'s copies, all of them.
+    pub mirror_bytes: u64,
 }
 
 impl DecodeScratchPlan {
+    /// What a plan reserves so that every step it merges can run merged.
+    pub fn total_bytes(self) -> u64 {
+        [self.ggml_quant_bytes, self.fused_out_bytes, self.kv_meta_bytes, self.f32_bytes(), self.mirror_bytes]
+            .into_iter()
+            .fold(0, u64::saturating_add)
+    }
+
+    pub fn f32_bytes(self) -> u64 {
+        self.f32_res_bytes.saturating_add(self.f32_lin_bytes).saturating_add(self.f32_attn_bytes)
+    }
+
     #[inline]
     pub fn f32_caps(self) -> (u64, u64, u64) {
         (self.f32_res_bytes, self.f32_lin_bytes, self.f32_attn_bytes)
     }
+}
+
+/// A small copy of a weight, in the form a merged decode step reads it, kept and dropped with the weight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightMirror {
+    /// Only when every element is exact in BF16.
+    Bf16Norm,
+    F32Norm,
+    F32Conv,
+    GdnALog,
+}
+
+const MAX_NORM_SOURCE_BYTES: u64 = 64 * 1024;
+const MAX_CONV_SOURCE_BYTES: u64 = 256 * 1024;
+
+/// The copy `op`'s weight gets under `FullResident`, and its size on the GPU.
+pub fn weight_mirror(op: &OpKind) -> Option<(&WeightRef, WeightMirror, u64)> {
+    let half = |w: &WeightRef| matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16);
+    let (w, mirror, bytes) = match op {
+        OpKind::RmsNorm { weight: Some(w), .. }
+            if w.encoding == WeightEncoding::F32 && w.bytes >= 4 && w.bytes <= MAX_NORM_SOURCE_BYTES && w.bytes.is_multiple_of(4) =>
+        {
+            (w, WeightMirror::Bf16Norm, w.bytes / 2)
+        }
+        OpKind::RmsNorm { weight: Some(w), .. } if half(w) && w.bytes >= 2 && w.bytes <= MAX_NORM_SOURCE_BYTES && w.bytes.is_multiple_of(2) => {
+            (w, WeightMirror::F32Norm, w.bytes * 2)
+        }
+        OpKind::Conv2d { in_channels, out_channels, kernel: [1, 4], stride: [1, 1], padding: [0, 0], groups, weight: w, bias: None }
+            if groups == in_channels
+                && groups == out_channels
+                && *in_channels >= 128
+                && in_channels.is_multiple_of(128)
+                && half(w)
+                && w.bytes <= MAX_CONV_SOURCE_BYTES =>
+        {
+            (w, WeightMirror::F32Conv, w.bytes * 2)
+        }
+        OpKind::WeightConst { weight: w }
+            if (w.key.ends_with(".ssm_a") || w.key == "ssm_a")
+                && (half(w) || w.encoding == WeightEncoding::F32)
+                && w.bytes >= 2
+                && w.bytes <= 4096 =>
+        {
+            (w, WeightMirror::GdnALog, if half(w) { w.bytes * 2 } else { w.bytes })
+        }
+        OpKind::WeightConst { weight: w }
+            if (w.key.ends_with(".ssm_norm.weight") || w.key == "ssm_norm.weight")
+                && half(w)
+                && w.bytes >= 2
+                && w.bytes <= MAX_NORM_SOURCE_BYTES
+                && w.bytes.is_multiple_of(2) =>
+        {
+            (w, WeightMirror::F32Norm, w.bytes * 2)
+        }
+        _ => return None,
+    };
+    Some((w, mirror, bytes.max(256)))
 }
 
 /// Dense element dtype for an uncompressed weight (`F32`/`Bf16`/`F16`).
@@ -597,11 +669,31 @@ impl DecodeFusionPlan {
     }
 }
 
-/// Compute the optional `FullResident` decode scratch sizes needed by `schedule`.
+/// What the merged decode steps of a `FullResident` plan need beside its arena.
 pub fn estimate_full_resident_decode_scratch(
     graph: &OpGraph,
     schedule: &[ScheduleOp],
 ) -> DecodeScratchPlan {
+    decode_scratch(graph, schedule.iter().filter_map(|op| {
+        let ScheduleOp::ComputeNode { node_id, kernel_id, .. } = op else { return None };
+        Some((graph.node(*node_id)?, kernel_id.as_str()))
+    }))
+}
+
+/// The same before there is a schedule, for the plan's reservation. Zero on the CPU, which merges nothing.
+pub fn full_resident_decode_scratch(graph: &OpGraph, arena: &ArenaLayout) -> DecodeScratchPlan {
+    if arena.target == ExecTarget::CpuRef {
+        return DecodeScratchPlan::default();
+    }
+    decode_scratch(graph, graph.nodes.iter().zip(&arena.kernel_choices).map(|(node, choice)| (node, choice.kernel_id.as_str())))
+}
+
+fn decode_scratch<'a>(
+    graph: &OpGraph,
+    nodes: impl Iterator<Item = (&'a OpNode, &'a str)>,
+) -> DecodeScratchPlan {
+    let mut max_kv_meta: u64 = 0;
+    let mut mirrors: BTreeMap<_, u64> = BTreeMap::new();
     let mut max_quant: u64 = 0;
     let mut max_fused: u64 = 0;
     let mut max_f32_res: u64 = 0;
@@ -610,16 +702,10 @@ pub fn estimate_full_resident_decode_scratch(
     let mut sibling_out_bytes: BTreeMap<(ValId, WeightEncoding), (u64, u64, usize)> =
         BTreeMap::new();
 
-    for op in schedule {
-        let ScheduleOp::ComputeNode {
-            node_id, kernel_id, ..
-        } = op
-        else {
-            continue;
-        };
-        let Some(node) = graph.node(*node_id) else {
-            continue;
-        };
+    for (node, kernel_id) in nodes {
+        if let Some((weight, _, bytes)) = weight_mirror(&node.op) {
+            mirrors.insert(weight.scoped_cache_key(), bytes);
+        }
         match &node.op {
             OpKind::Embedding {
                 embed_dim, weight, ..
@@ -640,7 +726,7 @@ pub fn estimate_full_resident_decode_scratch(
                 {
                     let rows = numel / (*in_features).max(1);
                     if matches!(
-                        kernel_id.as_str(),
+                        kernel_id,
                         "cuda_backend::ggml_q8_0_linear" | "cuda_backend::ggml_q5_0_linear" | "cuda_backend::ggml_q5_1_linear" | "cuda_backend::ggml_q4k_linear" | "cuda_backend::ggml_q5k_linear" | "cuda_backend::ggml_q6k_linear"
                     ) {
                         if rows <= GGML_MMVQ_MAX_BATCH_SIZE {
@@ -776,6 +862,8 @@ pub fn estimate_full_resident_decode_scratch(
                 {
                     max_f32_attn =
                         max_f32_attn.max(((2 * (*heads) * (*head_dim)) as u64).saturating_mul(4));
+                    let mask = ((q_desc.shape[1] * kp_desc.shape[1] * 2) as u64).next_multiple_of(256);
+                    max_kv_meta = max_kv_meta.max(mask.saturating_add(512));
                 }
             }
             _ => {}
@@ -813,6 +901,8 @@ pub fn estimate_full_resident_decode_scratch(
         f32_res_bytes,
         f32_lin_bytes,
         f32_attn_bytes,
+        kv_meta_bytes: max_kv_meta,
+        mirror_bytes: mirrors.into_values().sum(),
     }
 }
 
@@ -827,6 +917,7 @@ pub fn plan_decode_fusions(
     end_op: usize,
     base: &ScheduleOptPlan,
     planned_quant_scratch_bytes: u64,
+    decode_scratch_reserved: bool,
 ) -> DecodeFusionPlan {
     if start_op >= end_op || end_op > schedule.len() {
         return DecodeFusionPlan::default();
@@ -838,6 +929,7 @@ pub fn plan_decode_fusions(
         end_op,
         base,
         planned_quant_scratch_bytes,
+        decode_scratch_reserved,
     )
 }
 
@@ -849,6 +941,7 @@ pub(super) fn plan_analyzed_fusions(
     end_op: usize,
     base: &ScheduleOptPlan,
     planned_quant_scratch_bytes: u64,
+    decode_scratch_reserved: bool,
 ) -> DecodeFusionPlan {
     let graph = analysis.graph;
     let schedule = analysis.schedule;
@@ -863,7 +956,8 @@ pub(super) fn plan_analyzed_fusions(
     } = analysis;
     let mut opt = DecodeFusionPlan::default();
     let is_full_resident = residency_mode == ResidencyMode::FullResident;
-    let scratch_plan = if is_full_resident {
+    let has_scratch = is_full_resident && decode_scratch_reserved;
+    let scratch_plan = if has_scratch {
         estimate_full_resident_decode_scratch(graph, schedule)
     } else {
         DecodeScratchPlan::default()
@@ -941,26 +1035,26 @@ pub(super) fn plan_analyzed_fusions(
 
     // Static mirror eligibility predicates matching `cuda_backend::prepare` under `FullResident`.
     let can_have_bf16_norm_mirror = |w: &WeightRef| -> bool {
-        is_full_resident
+        has_scratch
             && w.encoding == WeightEncoding::F32
             && w.bytes >= 4
             && w.bytes <= 65_536
             && w.bytes.is_multiple_of(4)
     };
     let can_have_f32_norm_mirror = |w: &WeightRef| -> bool {
-        is_full_resident
+        has_scratch
             && matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16)
             && w.bytes >= 2
             && w.bytes <= 65_536
             && w.bytes.is_multiple_of(2)
     };
     let can_have_f32_conv_mirror = |w: &WeightRef| -> bool {
-        is_full_resident
+        has_scratch
             && matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16)
-            && w.bytes <= 512 * 1024
+            && w.bytes <= MAX_CONV_SOURCE_BYTES
     };
     let can_have_gdn_a_log_mirror = |w: &WeightRef| -> bool {
-        is_full_resident
+        has_scratch
             && (w.key.ends_with(".ssm_a") || w.key == "ssm_a")
             && matches!(
                 w.encoding,
@@ -1301,7 +1395,7 @@ pub(super) fn plan_analyzed_fusions(
 
     // Pass F1: `FullResident` `M == 1` contiguous sibling `Linear` slab fusion (`[W_q; W_k; W_v]`
     // for BF16/FP16/GGML and `[W_gate; W_up]` for BF16/FP16) writing into `fused_out_scratch`.
-    if is_full_resident && fused_out_scratch_bytes > 0 {
+    if fused_out_scratch_bytes > 0 {
         let mut by_input: BTreeMap<(ValId, usize, WeightEncoding), Vec<usize>> = BTreeMap::new();
         let mut order: Vec<(ValId, usize, WeightEncoding)> = Vec::new();
         for idx in start_op..end_op {

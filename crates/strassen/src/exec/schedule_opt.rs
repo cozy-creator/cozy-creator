@@ -26,9 +26,9 @@ pub use decode::{
     FusedAddRmsNormQ81Plan, FusedGdnDecayBetaPlan, FusedGdnOutGatePlan, FusedGdnQkL2Plan,
     FusedGgmlSwigluPlan, FusedLinearArgmaxPlan, FusedRmsNormQ81Plan, FusedSiblingLinearMember,
     FusedSiblingLinearPlan, FusedSigmoidGatePlan, FusedSsmConvPlan, ParallelQkAttnPlan,
-    ZeroCopyReshapeAliases, collect_zero_copy_reshape_aliases,
-    estimate_full_resident_decode_scratch, is_scratch_in_ptr_consumer, plan_decode_fusions,
-    sibling_linear_output_consumers_max_use,
+    WeightMirror, ZeroCopyReshapeAliases, collect_zero_copy_reshape_aliases,
+    estimate_full_resident_decode_scratch, full_resident_decode_scratch, is_scratch_in_ptr_consumer,
+    plan_decode_fusions, sibling_linear_output_consumers_max_use, weight_mirror,
 };
 pub(crate) use decode::{ggml_weight_encoding_type, weight_dense_dtype};
 
@@ -282,6 +282,7 @@ pub fn plan_schedule_opt_range(
         start_op,
         end_op,
         quant_scratch_bytes,
+        true,
     )
 }
 
@@ -304,6 +305,7 @@ pub fn plan_schedule_opt_range_for_mode(
     start_op: usize,
     end_op: usize,
     quant_scratch_bytes: u64,
+    decode_scratch_reserved: bool,
 ) -> ScheduleOptPlan {
     if start_op >= end_op || end_op > schedule.len() {
         return ScheduleOptPlan::default();
@@ -314,6 +316,7 @@ pub fn plan_schedule_opt_range_for_mode(
         start_op,
         end_op,
         quant_scratch_bytes,
+        decode_scratch_reserved,
     )
 }
 
@@ -323,6 +326,7 @@ pub(super) fn plan_analyzed_range(
     start_op: usize,
     end_op: usize,
     quant_scratch_bytes: u64,
+    decode_scratch_reserved: bool,
 ) -> ScheduleOptPlan {
     let graph = analysis.graph;
     let schedule = analysis.schedule;
@@ -1576,6 +1580,7 @@ pub(super) fn plan_analyzed_range(
         end_op,
         &opt,
         quant_scratch_bytes,
+        decode_scratch_reserved,
     );
 
     opt
@@ -1620,10 +1625,14 @@ mod tests {
     }
 
     fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
+        compile_cuda_ladder_within(graph, &big_budget())
+    }
+
+    fn compile_cuda_ladder_within(graph: &OpGraph, budget: &HardwareBudget) -> crate::exec::planner::PlanLadder {
         compile_plan_ladder_prepared(
             graph,
             cuda_target(),
-            &big_budget(),
+            budget,
             |node: &OpNode, choice: &KernelChoice| {
                 if matches!(
                     choice.workspace_query.as_deref(),
@@ -1827,6 +1836,7 @@ mod tests {
                     segment.start_op,
                     segment.end_op,
                     plan.quant_act_scratch_bytes,
+                    true,
                 );
                 assert_eq!(segment.plan, independent);
             }
@@ -1858,17 +1868,17 @@ mod tests {
 
         // The whole range can alias the reshape. Ending before the consumer must
         // keep it materialized, independent of the order in which ranges are planned.
-        let limited = plan_analyzed_range(&analysis, mode, 0, 2, 0);
+        let limited = plan_analyzed_range(&analysis, mode, 0, 2, 0, true);
         assert!(!limited.skip_ops.contains(&1));
         assert!(!limited.alias_slice.contains_key(&view));
-        let full = plan_analyzed_range(&analysis, mode, 0, 5, 0);
+        let full = plan_analyzed_range(&analysis, mode, 0, 5, 0, true);
         assert!(full.skip_ops.contains(&1));
         assert_eq!(full.alias_slice[&view], analysis.original_slices[&sum]);
-        assert_eq!(plan_analyzed_range(&analysis, mode, 0, 2, 0), limited);
+        assert_eq!(plan_analyzed_range(&analysis, mode, 0, 2, 0, true), limited);
         assert_eq!(plan_schedule_opt_range(&graph, schedule, 0, 5, 0), full);
         assert_eq!(plan_schedule_opt_range(&graph, schedule, 2, 2, 0), ScheduleOptPlan::default());
         assert_eq!(
-            plan_decode_fusions(&graph, schedule, mode, 0, schedule.len() + 1, &full, 0),
+            plan_decode_fusions(&graph, schedule, mode, 0, schedule.len() + 1, &full, 0, true),
             DecodeFusionPlan::default()
         );
     }
@@ -2431,6 +2441,27 @@ mod tests {
             "Pass F3b direct_f32_to_next_down planned"
         );
         assert_eq!(df.fused_linear_argmax.len(), 1, "Pass F0 Linear->Argmax planned");
+        // What they need beside the arena is the plan's own, and in its peak.
+        let need = full_resident_decode_scratch(&graph, &plan.arena);
+        assert_eq!(need, estimate_full_resident_decode_scratch(&graph, &plan.schedule));
+        assert!(need.mirror_bytes > 0 && need.fused_out_bytes > 0);
+        let reserved: u64 = plan
+            .vmm_reservations
+            .iter()
+            .filter(|r| r.role == VmmHandleRole::DecodeScratch)
+            .map(|r| r.aligned_bytes)
+            .sum();
+        assert!(reserved >= need.total_bytes());
+        assert_eq!(plan.vmm_reservations.iter().map(|r| r.aligned_bytes).sum::<u64>(), plan.peak_total_vram_bytes);
+        // One byte short of it, none of the steps that need it are merged.
+        let short = HardwareBudget { usable_vram_bytes: plan.peak_total_vram_bytes - 1, ..big_budget() };
+        let short = compile_cuda_ladder_within(&graph, &short);
+        let short = short.primary().expect("primary plan");
+        assert_eq!(short.residency_mode, ResidencyMode::FullResident);
+        assert!(short.vmm_reservations.iter().all(|r| r.role != VmmHandleRole::DecodeScratch));
+        let merged = &short.segment_opts[0].plan.decode_fusions;
+        assert!(merged.fused_sibling_linear.is_empty());
+        assert!(merged.fused_ggml_swiglu.values().all(|f| !f.direct_f32_to_next_down));
 
         // Negative control A: orphan op injected into `decode_fusions.skip_ops` -> rejected!
         let mut orphan_skip = plan.clone();
