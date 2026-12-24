@@ -15,8 +15,8 @@ use strassen::author::{
 };
 use strassen::exec::WeightEncoding;
 use strassen::exec::ulysses::UlyssesRankConfig;
+use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
-use strassen::weights::WeightManifest;
 pub use strassen_model::canonical_f32_bits;
 use strassen_model::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
 

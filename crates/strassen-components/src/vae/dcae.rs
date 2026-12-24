@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::nn::{self, Conv3d, Conv3dConfig, RMSNorm};
 use strassen::tensor::Tensor;
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 
 use crate::hires::compute_tile_ranges;
 use crate::vae::hunyuan3d::{

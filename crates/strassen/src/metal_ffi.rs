@@ -29,7 +29,7 @@ use std::sync::Mutex;
 
 use varena::metal::{MetalBufferHandle, MetalBufferPool, MetalError};
 
-use crate::v1::tensor::DType;
+use crate::DType;
 use crate::{Error, Result};
 
 /// Default precompiled Metal kernel library filename.
@@ -2877,7 +2877,7 @@ mod tests {
     #[test]
     fn metal_live_device_smoke_if_available() {
         use crate::v1::ctx::StepCtx;
-        use crate::v1::engine::{Engine, EngineConfig};
+        use crate::engine::{Engine, EngineConfig};
         use crate::v1::nn;
 
         let engine = match Engine::metal(EngineConfig::new()) {

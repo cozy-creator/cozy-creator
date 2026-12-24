@@ -3631,7 +3631,7 @@ mod tests {
     use crate::exec::graph::TensorDesc;
     use crate::exec::planner::HardwareBudget;
     use crate::kernels::SmArch;
-    use crate::v1::engine::Engine;
+    use crate::engine::Engine;
 
     fn test_budget() -> HardwareBudget {
         HardwareBudget {

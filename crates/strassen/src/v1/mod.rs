@@ -1,12 +1,9 @@
 //! Strassen v1 PyTorch-inspired, `#![forbid(unsafe_code)]` developer API (`xs-237a`, `xs-237b`,
 //! `xs-237e`).
 //!
-//! Re-exported at the `strassen` crate root (`strassen::{tensor, engine, ctx, weights, nn, graph,
-//! adapter, model, scheduler, prelude}`):
-//! - [`tensor`]: safe zero-copy strided [`tensor::Tensor`], [`tensor::DimVec`], [`tensor::Layout`],
-//!   and deterministic scratch-epoch escape detection.
-//! - [`engine`]: safe [`engine::Engine`] (live CUDA primary context + `cuBLASLt` + sidecars +
-//!   `varena` OR deterministic CPU backend) and 1×–8× Ulysses [`engine::ProcessGroup`].
+//! Re-exported at the `strassen` crate root (`strassen::{tensor, ctx, weights, nn, graph}`):
+//! - [`tensor`]: safe zero-copy strided [`tensor::Tensor`] and deterministic scratch-epoch escape
+//!   detection.
 //! - [`ctx`]: [`ctx::StepCtx`], 256B-aligned [`ctx::ScratchArena`], RAII [`ctx::Scope`],
 //!   `scoped_out`, and `chunked()` O(chunk) 6 GiB streaming.
 //! - [`weights`]: declarative [`weights::WeightLoader`] (`manifest` dry-run single source of
@@ -18,21 +15,12 @@
 //! - [`graph`]: [`graph::StepGraph`] and bounded-LRU [`graph::RegimeStepGraphCache`] warmup ->
 //!   capture -> replay state machines with live `CUgraphExec` capture/replay, structural signature
 //!   invalidation, and capture-mode guards.
-//! - [`adapter`]: `#[non_exhaustive]` [`adapter::QuantPolicy`], [`adapter::AttentionPolicy`],
-//!   zero-copy [`adapter::SafetensorsArchive`], LyCORIS [`adapter::LokrLayer`]/[`adapter::LokrSpec`],
-//!   and generic [`adapter::LoraSet`]/[`adapter::LoraAdapter`] rank-merge baking & hot-swap.
-//! - [`model`]: shared [`model::RunCallbacks`] / [`model::NoopCallbacks`] inference callback contract.
 
 #![forbid(unsafe_code)]
 
-pub mod adapter;
 pub mod ctx;
 pub(crate) mod dist;
-pub mod engine;
 pub mod graph;
-pub mod model;
 pub mod nn;
-pub mod telemetry;
 pub mod tensor;
 pub mod weights;
-pub mod yield_gate;

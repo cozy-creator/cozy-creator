@@ -20,8 +20,9 @@ use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendStats, LiveExecBackend,
     OomStepDownRunner, OpKind, TensorDesc, WeightByteSource, WeightEncoding,
 };
-use strassen::tensor::{DType, Layout};
-use strassen::weights::{WeightLoader, WeightManifest};
+use strassen::{DType, Layout};
+use strassen::manifest::WeightManifest;
+use strassen::weights::WeightLoader;
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1};
 use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;

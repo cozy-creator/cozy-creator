@@ -3590,7 +3590,8 @@ fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
 
 #[test]
 fn clip_tensor_shapes_are_authoritative_over_conflicting_sibling_config_json() {
-    use strassen::tensor::{DType, DimVec};
+    use strassen::DType;
+    use strassen::shape::DimVec;
 
     let mut vision_map = BTreeMap::new();
     let dummy = |dims: &[usize]| {

@@ -15,20 +15,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Body, Header, TableEntry};
+use tensorfs::format::{Body, Header};
 #[cfg(test)]
-use tensorfs::format::Dtype as CozyDtype;
-use tensorfs::store::Checkpoint;
 use tensorfs::Selection;
+#[cfg(test)]
+use tensorfs::format::{Dtype as CozyDtype, TableEntry};
+use tensorfs::store::Checkpoint;
 
 use crate::kernels::{QuantLane, SmArch};
-use crate::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
-use crate::v1::adapter::{QuantPolicy, canonicalize_module_key};
+use crate::models::BlockGroupKind;
+use crate::adapter::{QuantPolicy, canonicalize_module_key};
 use crate::v1::ctx::{DEFAULT_VRAM_BUDGET_BYTES, StepCtx};
-use crate::v1::engine::Engine;
+use crate::engine::Engine;
 use crate::v1::graph::{GraphKey, GraphState, StepGraph};
 use crate::v1::nn;
-use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
+use crate::manifest::{BlockGroupManifest, ExpectedWeight, TensorNeedSet, WeightManifest};
+use crate::shape::{DimVec, IntoShape};
+use crate::shared_weights::{SharedHostWeightMapping, SharedWeightProvider};
+use crate::v1::tensor::{DType, Tensor, WeightSlice};
 use crate::raw_weights::{align_up_256, quant_lane_from_tensor, resolve_header_tensor};
 pub use crate::raw_weights::{PinnedHostReservation, GlobalPinnedHostBudget};
 pub use varena::ledger::host::budget as host_memory_budget;
@@ -43,7 +47,7 @@ use crate::metal_ffi::map_metal_err;
 #[cfg(feature = "cuda")]
 use crate::raw_weights::varena_bind::BoundBlockRegion;
 #[cfg(feature = "cuda")]
-use crate::v1::engine::{ActiveWeightPin, active_lora_overlay_fingerprint};
+use crate::engine::{ActiveWeightPin, active_lora_overlay_fingerprint};
 #[cfg(feature = "cuda")]
 use crate::raw_weights::{BlockRegionLayout, BoundPart, BoundTensor};
 
@@ -318,327 +322,6 @@ impl CheckpointSpec {
     }
 }
 
-fn default_bf16_lane() -> QuantLane {
-    QuantLane::Bf16
-}
-
-/// One declared weight entry emitted by [`WeightLoader`] (Single Source of Truth).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExpectedWeight {
-    pub key: String,
-    pub shape: DimVec,
-    pub dtype: DType,
-    pub quantizable: bool,
-    pub optional: bool,
-    pub group: String,
-    pub sub_phase: Option<String>,
-    pub logical_bytes: u64,
-    pub lora_target: Option<String>,
-    #[serde(default = "default_bf16_lane")]
-    pub lane: QuantLane,
-}
-
-/// One logical weight group (pinned shared, stage-scoped, or streamed block) emitted by
-/// [`WeightLoader::pinned_group`] / [`WeightLoader::stage_group`] / [`WeightLoader::streamed_blocks`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockGroupManifest {
-    pub name: String,
-    pub kind: BlockGroupKind,
-    pub weights: Vec<String>,
-    pub sub_phases: Vec<String>,
-    pub logical_bytes: u64,
-    pub aligned_bytes: u64,
-    /// `true` for lazy, stage-scoped groups loaded via [`WeightLoader::stage_group`] that are NOT
-    /// eagerly uploaded, NOT marked `high` residency, and NOT counted in permanently pinned VRAM.
-    #[serde(default)]
-    pub stage_only: bool,
-}
-
-/// Complete single-source-of-truth manifest collected during a [`WeightLoader`] run.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightManifest {
-    pub weights: Vec<ExpectedWeight>,
-    pub groups: Vec<BlockGroupManifest>,
-}
-
-impl WeightManifest {
-    /// Convert into legacy [`ExpectedTensor`] entries for `inspect_checkpoint` interop.
-    pub fn to_expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.weights
-            .iter()
-            .map(|w| ExpectedTensor {
-                key: w.key.clone(),
-                shape: w.shape.to_u64_vec(),
-                quantizable: w.quantizable,
-                optional: w.optional,
-            })
-            .collect()
-    }
-
-    /// Convert into legacy [`BlockGroupSpec`] entries for `DitArchitecture` interop.
-    pub fn to_block_group_specs(&self) -> Vec<BlockGroupSpec> {
-        self.groups
-            .iter()
-            .map(|g| BlockGroupSpec {
-                name: g.name.clone(),
-                kind: g.kind,
-                tensor_keys: g.weights.clone(),
-                stage_only: g.stage_only,
-            })
-            .collect()
-    }
-
-    /// Total aligned bytes of all permanently pinned shared groups (excluding lazy `stage_only`
-    /// stage groups that are only mapped on demand and evicted immediately after use).
-    pub fn pinned_bytes(&self) -> u64 {
-        self.groups
-            .iter()
-            .filter(|g| g.kind == BlockGroupKind::PinnedShared && !g.stage_only)
-            .map(|g| g.aligned_bytes)
-            .sum()
-    }
-
-    /// Largest aligned byte size among streamed blocks.
-    pub fn max_block_bytes(&self) -> u64 {
-        self.groups
-            .iter()
-            .filter(|g| g.kind == BlockGroupKind::StreamedBlock)
-            .map(|g| g.aligned_bytes)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Total logical bytes across every declared weight.
-    pub fn total_logical_bytes(&self) -> u64 {
-        self.weights.iter().map(|w| w.logical_bytes).sum()
-    }
-
-    /// Dominant execution [`QuantLane`] across quantizable weights (by logical byte share),
-    /// defaulting to [`QuantLane::Bf16`] when no quantized lane is active.
-    pub fn dominant_lane(&self) -> QuantLane {
-        let mut counts: BTreeMap<QuantLane, u64> = BTreeMap::new();
-        for w in &self.weights {
-            if !w.quantizable {
-                continue;
-            }
-            *counts.entry(w.lane).or_insert(0) = counts
-                .get(&w.lane)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(w.logical_bytes);
-        }
-        counts
-            .into_iter()
-            .max_by_key(|&(_, bytes)| bytes)
-            .map_or(QuantLane::Bf16, |(lane, _)| lane)
-    }
-
-    /// Verify an exact 1-to-1 bijection (unique keys AND exact shapes) between this manifest
-    /// and a canonical `(key, shape)` reference iterable (e.g., from a TensorFS family JSON).
-    /// Returns the number of verified tensors on success.
-    pub fn verify_bijection<'a>(
-        &self,
-        label: &str,
-        canonical: impl IntoIterator<Item = (&'a str, &'a [u64])>,
-    ) -> Result<usize> {
-        verify_manifest_bijection(label, &self.to_expected_tensors(), canonical)
-    }
-
-    /// Collect the exact tensor keys discovered during a dry-run [`WeightLoader::manifest`]
-    /// traversal into a declarative [`TensorNeedSet`] for selective download before `varena`
-    /// binding.
-    pub fn to_need_set(&self, component: &str) -> TensorNeedSet {
-        let include_keys = self.weights.iter().map(|w| w.key.clone()).collect();
-        TensorNeedSet {
-            component: component.to_owned(),
-            include_keys,
-            exclude_patterns: Vec::new(),
-            include_assets: false,
-            repo_files: BTreeSet::new(),
-        }
-    }
-}
-
-/// Caller-declared set of tensors, exclude patterns, and repository side-files required from a
-/// TensorFS [`Checkpoint`] before `varena` binding or weight reads.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TensorNeedSet {
-    pub component: String,
-    pub include_keys: BTreeSet<String>,
-    pub exclude_patterns: Vec<String>,
-    pub include_assets: bool,
-    pub repo_files: BTreeSet<String>,
-}
-
-impl TensorNeedSet {
-    /// Start an empty need set for `component`.
-    pub fn new(component: impl Into<String>) -> Self {
-        Self {
-            component: component.into(),
-            include_keys: BTreeSet::new(),
-            exclude_patterns: Vec::new(),
-            include_assets: false,
-            repo_files: BTreeSet::new(),
-        }
-    }
-
-    /// Append tensor-key glob/range patterns to exclude from download.
-    pub fn with_exclude_patterns(
-        mut self,
-        patterns: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.exclude_patterns
-            .extend(patterns.into_iter().map(Into::into));
-        self
-    }
-
-    /// Append commit repository side-file paths (e.g. `"tables/index.json"`) to include.
-    pub fn with_repo_files(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.repo_files.extend(paths.into_iter().map(Into::into));
-        self
-    }
-
-    /// Toggle whether `component`'s companion assets are also required.
-    pub fn with_include_assets(mut self, include_assets: bool) -> Self {
-        self.include_assets = include_assets;
-        self
-    }
-
-    /// Translate this need set into TensorFS [`Selection`] entries:
-    /// - `Selection::ComponentFilter` for `self.component` (when non-empty)
-    /// - optional `Selection::RepoFiles` (when `self.repo_files` is non-empty).
-    pub fn to_selections(&self) -> Vec<Selection> {
-        let mut selections = Vec::new();
-        if !self.component.is_empty() {
-            let include = (!self.include_keys.is_empty())
-                .then(|| self.include_keys.iter().cloned().collect::<Vec<_>>());
-            selections.push(Selection::ComponentFilter {
-                component: self.component.clone(),
-                include,
-                exclude: self.exclude_patterns.clone(),
-                include_assets: self.include_assets,
-            });
-        }
-        if !self.repo_files.is_empty() {
-            selections.push(Selection::RepoFiles {
-                paths: self.repo_files.iter().cloned().collect(),
-            });
-        }
-        selections
-    }
-}
-
-/// Precomputed side-file table loaded from a commit's `tables/index.json` (`cozy.tables/1`).
-#[derive(Debug, Clone)]
-pub struct SideFileTable {
-    pub id: String,
-    pub entry: TableEntry,
-    pub safetensors_bytes: Vec<u8>,
-    pub meta_bytes: Option<Vec<u8>>,
-}
-
-impl SideFileTable {
-    /// Load table `table_id` from `checkpoint`'s `tables/index.json` side-file index.
-    ///
-    /// Returns `Ok(None)` when `checkpoint` has no `tables/index.json` or no entry named
-    /// `table_id`; returns `Err` on format, integrity, or read failures.
-    pub fn load(checkpoint: &Checkpoint, table_id: &str) -> Result<Option<Self>> {
-        let Some(index) = checkpoint.table_index()? else {
-            return Ok(None);
-        };
-        if index.find(table_id).is_none() {
-            return Ok(None);
-        }
-        let (entry, safetensors_bytes, meta_bytes) = checkpoint.read_table_side_file(table_id)?;
-        Ok(Some(Self {
-            id: table_id.to_owned(),
-            entry,
-            safetensors_bytes,
-            meta_bytes,
-        }))
-    }
-
-    /// Parse optional JSON metadata (`entry.meta`) if attached.
-    pub fn meta_json(&self) -> Result<Option<serde_json::Value>> {
-        match &self.meta_bytes {
-            Some(bytes) => Ok(Some(serde_json::from_slice(bytes)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// Tensor-key glob patterns in `entry.component` replaced by this precomputed table.
-    pub fn replaced_patterns(&self) -> &[String] {
-        self.entry.replaced_patterns()
-    }
-}
-
-/// Verify an exact 1-to-1 bijection (unique keys AND exact shapes) between `expected` tensors
-/// (from [`DitArchitecture::expected_tensors`](crate::DitArchitecture::expected_tensors) or
-/// [`WeightManifest::to_expected_tensors`]) and a canonical `(key, shape)` reference iterable.
-/// Returns the number of verified tensors on success.
-pub fn verify_manifest_bijection<'a>(
-    label: &str,
-    expected: &[ExpectedTensor],
-    canonical: impl IntoIterator<Item = (&'a str, &'a [u64])>,
-) -> Result<usize> {
-    let mut expected_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for t in expected {
-        if expected_map
-            .insert(t.key.as_str(), t.shape.as_slice())
-            .is_some()
-        {
-            return Err(Error::Weights(format!(
-                "{label} manifest has duplicate expected tensor key: {:?}",
-                t.key
-            )));
-        }
-    }
-
-    let mut canonical_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for (k, shape) in canonical {
-        if canonical_map.insert(k, shape).is_some() {
-            return Err(Error::Weights(format!(
-                "{label} canonical manifest has duplicate tensor key: {k:?}"
-            )));
-        }
-    }
-
-    let missing: Vec<&str> = canonical_map
-        .keys()
-        .copied()
-        .filter(|k| !expected_map.contains_key(k))
-        .collect();
-    let extra: Vec<&str> = expected_map
-        .keys()
-        .copied()
-        .filter(|k| !canonical_map.contains_key(k))
-        .collect();
-    let mismatched: Vec<String> = canonical_map
-        .iter()
-        .filter_map(|(k, c_shape)| {
-            expected_map
-                .get(k)
-                .filter(|e_shape| *e_shape != c_shape)
-                .map(|e_shape| format!("{k}: expected={e_shape:?} != canonical={c_shape:?}"))
-        })
-        .collect();
-
-    if !missing.is_empty() || !extra.is_empty() || !mismatched.is_empty() {
-        return Err(Error::Weights(format!(
-            "{label} manifest bijection failed (expected={}, canonical={}): missing={} ({:?}), extra={} ({:?}), mismatched={} ({:?})",
-            expected_map.len(),
-            canonical_map.len(),
-            missing.len(),
-            &missing[..missing.len().min(5)],
-            extra.len(),
-            &extra[..extra.len().min(5)],
-            mismatched.len(),
-            &mismatched[..mismatched.len().min(5)],
-        )));
-    }
-    Ok(expected_map.len())
-}
-
 /// Parse `components.<component>.keys` (`[[key, [dim, ...]], ...]`) from a TensorFS family
 /// manifest JSON string into a sorted `(key -> shape)` map.
 pub fn parse_family_component_keys(
@@ -729,38 +412,6 @@ pub(crate) struct ConcatWeightInfo {
     pub(crate) members: Vec<ConcatMemberSpec>,
 }
 
-/// Read-only zero-copy view over a cross-process shared host weight slab (`tfs-316`, `var-047`).
-pub struct SharedHostWeightMapping {
-    slab_id: String, digest: String, offset: usize, len: usize, cuda_registered: bool,
-    backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
-}
-impl SharedHostWeightMapping {
-    pub fn new(slab_id: impl Into<String>, digest: impl Into<String>, backing: Arc<dyn AsRef<[u8]> + Send + Sync>, cuda_registered: bool) -> Self {
-        let len = (*backing).as_ref().len();
-        Self { slab_id: slab_id.into(), digest: digest.into(), offset: 0, len, cuda_registered, backing }
-    }
-    pub fn slice(&self, offset: usize, len: usize) -> Result<Self> {
-        let end = offset.checked_add(len).ok_or_else(|| Error::Weights("shared weight slice overflow".into()))?;
-        if end > self.len { return Err(Error::Weights(format!("shared weight slice {offset}..{end} exceeds {}", self.len))); }
-        Ok(Self { slab_id: self.slab_id.clone(), digest: self.digest.clone(), offset: self.offset + offset, len, cuda_registered: self.cuda_registered, backing: Arc::clone(&self.backing) })
-    }
-    #[inline] pub fn as_slice(&self) -> &[u8] { &(*self.backing).as_ref()[self.offset..self.offset + self.len] }
-    #[inline] pub fn len(&self) -> usize { self.len }
-    #[inline] pub fn is_empty(&self) -> bool { self.len == 0 }
-    #[inline] pub fn slab_id(&self) -> &str { &self.slab_id }
-    #[inline] pub fn digest(&self) -> &str { &self.digest }
-    #[inline] pub fn is_cuda_registered(&self) -> bool { self.cuda_registered }
-    #[inline] pub fn backing_addr(&self) -> usize { self.as_slice().as_ptr() as usize }
-}
-impl AsRef<[u8]> for SharedHostWeightMapping { #[inline] fn as_ref(&self) -> &[u8] { self.as_slice() } }
-impl fmt::Debug for SharedHostWeightMapping {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedHostWeightMapping").field("slab_id", &self.slab_id).field("len", &self.len).field("cuda_registered", &self.cuda_registered).finish()
-    }
-}
-pub trait SharedWeightProvider: Send + Sync {
-    fn resolve_shared_weight(&self, key: &str) -> Option<Arc<SharedHostWeightMapping>>;
-}
 #[derive(Debug, Clone)]
 enum HostWeightData { Owned(Arc<Vec<u8>>), Shared(Arc<SharedHostWeightMapping>) }
 
@@ -812,7 +463,7 @@ impl WeightTensor {
     /// vectors inspected at load time such as `has_outlier_key_gain(&norm_k.weight)`).
     pub fn host_f32(&self) -> Option<Vec<f32>> {
         let bytes = self.host_bytes()?;
-        crate::v1::engine::decode_bytes_to_f32(bytes, self.dtype).ok()
+        crate::engine::decode_bytes_to_f32(bytes, self.dtype).ok()
     }
 }
 
@@ -1699,8 +1350,8 @@ impl WeightLoader {
                 }
                 let found = match (tensors.get(&key), src_dtype_override) {
                     (Some(raw), Some(src_dtype)) => {
-                        let f32s = crate::v1::engine::decode_bytes_to_f32(raw, src_dtype)?;
-                        let converted = crate::v1::engine::encode_f32_to_bytes(&f32s, dtype)?;
+                        let f32s = crate::engine::decode_bytes_to_f32(raw, src_dtype)?;
+                        let converted = crate::engine::encode_f32_to_bytes(&f32s, dtype)?;
                         Some(Arc::new(converted))
                     }
                     (Some(raw), None) => Some(Arc::clone(raw)),
@@ -1878,7 +1529,7 @@ impl WeightLoader {
     /// (`Int8ConvRot`, `Fp8Rowwise`, `Bf16`, `Fp16`), their weight payloads (and per-row
     /// `"scale"` vectors) are packed contiguously back-to-back inside the owning GPU weight
     /// region with zero extra VRAM or host RAM, executing as a single fused GEMM while
-    /// preserving per-member runtime [`crate::v1::adapter::LoraSet`] deltas. Non-concatenable
+    /// preserving per-member runtime [`crate::adapter::LoraSet`] deltas. Non-concatenable
     /// lanes (e.g. `Nvfp4`, `SvdqNvfp4`, `W4A8ConvRot`) or mixed lanes transparently fall back
     /// to per-member execution.
     pub fn linear_concat_rows(
@@ -2233,7 +1884,7 @@ impl WeightLoader {
                     _ => return None,
                 };
                 let raw = ck.read(&spec.component, &t_hdr.key).ok()?;
-                return crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype).ok();
+                return crate::engine::decode_bytes_to_f32(&raw, src_dtype).ok();
             }
         }
         None
@@ -2282,7 +1933,7 @@ impl WeightLoader {
                             .map(|entry| {
                                 let (phys_key, src_dtype) = entry?;
                                 let raw = ck.read(&spec.component, &phys_key).ok()?;
-                                crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype).ok()
+                                crate::engine::decode_bytes_to_f32(&raw, src_dtype).ok()
                             })
                             .collect(),
                     );
@@ -2301,7 +1952,7 @@ impl WeightLoader {
                                 if let Some((phys_key, src_dtype)) = entry
                                     && let Ok(raw) = ck_ref.read(comp_name, phys_key)
                                     && let Ok(vals) =
-                                        crate::v1::engine::decode_bytes_to_f32(&raw, *src_dtype)
+                                        crate::engine::decode_bytes_to_f32(&raw, *src_dtype)
                                 {
                                     *slot = Some(vals);
                                 }
@@ -3119,8 +2770,8 @@ impl WeightLoader {
                         let converted = if src_dtype == entry.dtype {
                             raw
                         } else {
-                            let f32s = crate::v1::engine::decode_bytes_to_f32(&raw, src_dtype)?;
-                            crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
+                            let f32s = crate::engine::decode_bytes_to_f32(&raw, src_dtype)?;
+                            crate::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
                         };
                         let sha = if src_dtype == entry.dtype {
                             loc_sha
@@ -3144,42 +2795,42 @@ impl WeightLoader {
                                 && is_castable_float_dtype(entry.dtype)
                             {
                                 let f32s =
-                                    crate::v1::engine::decode_bytes_to_f32(buf, src_dtype)?;
-                                crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
+                                    crate::engine::decode_bytes_to_f32(buf, src_dtype)?;
+                                crate::engine::encode_f32_to_bytes(&f32s, entry.dtype)?
                             } else {
                                 buf.as_ref().clone()
                             };
                             (bytes, None)
                         } else {
                             let numel = entry.shape.numel()?;
-                            let vals = crate::v1::engine::synthesize_weight_f32(
+                            let vals = crate::engine::synthesize_weight_f32(
                                 &entry.key,
                                 seed.unwrap_or(0x57A5_5E11),
                                 numel,
                                 entry.shape.as_slice(),
                             );
-                            (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
+                            (crate::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
                         }
                     }
                     LoaderMode::Synthetic { seed, .. } => {
                         let numel = entry.shape.numel()?;
-                        let vals = crate::v1::engine::synthesize_weight_f32(
+                        let vals = crate::engine::synthesize_weight_f32(
                             &entry.key,
                             *seed,
                             numel,
                             entry.shape.as_slice(),
                         );
-                        (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
+                        (crate::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
                     }
                     _ => {
                         let numel = entry.shape.numel()?;
-                        let vals = crate::v1::engine::synthesize_weight_f32(
+                        let vals = crate::engine::synthesize_weight_f32(
                             &entry.key,
                             0,
                             numel,
                             entry.shape.as_slice(),
                         );
-                        (crate::v1::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
+                        (crate::engine::encode_f32_to_bytes(&vals, entry.dtype)?, None)
                     }
                 };
 
@@ -3440,8 +3091,8 @@ fn resolve_host_map_for_entries(
                 && is_castable_float_dtype(src_dtype)
                 && is_castable_float_dtype(entry.dtype)
             {
-                let f32s = crate::v1::engine::decode_bytes_to_f32(raw, src_dtype)?;
-                Arc::new(crate::v1::engine::encode_f32_to_bytes(&f32s, entry.dtype)?)
+                let f32s = crate::engine::decode_bytes_to_f32(raw, src_dtype)?;
+                Arc::new(crate::engine::encode_f32_to_bytes(&f32s, entry.dtype)?)
             } else {
                 Arc::clone(raw)
             };
@@ -4170,7 +3821,7 @@ impl CudaStreamedState {
     fn activate_effective_plan(
         &mut self,
         manifests: &[BlockGroupManifest],
-        loras: &crate::v1::adapter::LoraSet,
+        loras: &crate::adapter::LoraSet,
     ) -> Result<()> {
         let engine = Arc::clone(&self.engine);
         let cuda = engine.cuda_inner()?;
@@ -4344,14 +3995,14 @@ impl<B> StreamedBlocks<B> {
     }
 
     /// Re-activate this block sequence's `varena` VMM streaming plan and background lookahead
-    /// after a step-boundary [`crate::v1::yield_gate::StepYieldGate`] suspend (`xs-262`).
+    /// after a step-boundary [`crate::yield_gate::StepYieldGate`] suspend (`xs-262`).
     ///
     /// When `allow_plan_activate` is `false` (for example, when the upcoming step will capture a
     /// fresh CUDA graph or switch attention regimes), leaves the plan inactive so the next
     /// [`Self::for_each_with_geometry`] call handles capture safely without racing `varena-ahead`.
     pub fn resume_plan(
         &mut self,
-        loras: &crate::v1::adapter::LoraSet,
+        loras: &crate::adapter::LoraSet,
         allow_plan_activate: bool,
     ) -> Result<()> {
         #[cfg(feature = "cuda")]
@@ -4989,6 +4640,7 @@ pub use crate::raw_weights::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::SideFileTable;
     use crate::v1::graph::geometry_hash;
 
     struct DummyBlock {
@@ -6149,7 +5801,7 @@ mod tests {
 
     #[test]
     fn safetensors_roundtrip_f32_bf16_f16_and_linear_forward_on_cpu() {
-        use crate::v1::engine::encode_f32_to_bytes;
+        use crate::engine::encode_f32_to_bytes;
 
         // fc1: [2, 4] F32 weight + [2] F16 bias
         // fc2: [2, 2] BF16 weight
@@ -6228,7 +5880,7 @@ mod tests {
 
     #[test]
     fn safetensors_single_file_and_multi_shard_roundtrip() {
-        use crate::v1::engine::encode_f32_to_bytes;
+        use crate::engine::encode_f32_to_bytes;
 
         let dir = tempfile::tempdir().unwrap();
         let w1 = encode_f32_to_bytes(&[1.0, 0.0, 0.0, 2.0], DType::F32).unwrap();

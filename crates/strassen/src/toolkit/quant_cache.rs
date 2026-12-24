@@ -5,7 +5,8 @@
 use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use crate::kernels::QuantLane;
-use crate::v1::tensor::{DType, DimVec, Tensor};
+use crate::shape::DimVec;
+use crate::v1::tensor::{DType, Tensor};
 use crate::Result;
 
 pub const QUANT_ACT_CACHE_SLOTS: usize = 8;

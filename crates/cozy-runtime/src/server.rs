@@ -12420,7 +12420,7 @@ mod tests {
     fn build_header_cbor_for_manifest(
         comp_name: &str,
         class_name: &str,
-        manifest: &strassen::weights::WeightManifest,
+        manifest: &strassen::manifest::WeightManifest,
     ) -> Vec<u8> {
         let mut cursor = 0u64;
         let align = tensorfs::format::ALIGN;

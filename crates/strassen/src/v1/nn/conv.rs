@@ -15,7 +15,8 @@ use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::{add_in_place, copy_into, to_dtype, to_layout};
 use crate::v1::nn::ops::{cat, contiguous};
-use crate::v1::tensor::{DType, Layout, Tensor};
+use crate::shape::Layout;
+use crate::v1::tensor::{DType, Tensor};
 use crate::v1::weights::{CausalPad3d, Conv2dConfig, Conv3dConfig, WeightTensor};
 use crate::{Error, Result};
 

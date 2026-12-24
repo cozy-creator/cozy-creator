@@ -3,7 +3,7 @@
 //! Strictly `#![forbid(unsafe_code)]`: transparently dispatches `cuBLASLt` (BF16/FP16),
 //! `int8.convrot` (`linear_int8_best` + fused `CozyInt8Prologue`), `fp8.rowwise` (`linear_fp8`),
 //! `w4a8.convrot` (`linear_w4a8` + fused `CozyInt8Prologue`), `nvfp4` (`linear_nvfp4`),
-//! `svdq.nvfp4` (`linear_svdq`), bias addition, and active runtime [`crate::v1::adapter::LoraSet`]
+//! `svdq.nvfp4` (`linear_svdq`), bias addition, and active runtime [`crate::adapter::LoraSet`]
 //! low-rank deltas without any model-side branching.
 
 #![forbid(unsafe_code)]
@@ -215,7 +215,7 @@ pub struct Linear {
 
 impl Linear {
 
-    /// Canonical module name used for [`crate::v1::adapter::LoraSet`] lookup.
+    /// Canonical module name used for [`crate::adapter::LoraSet`] lookup.
     #[inline]
     pub fn name(&self) -> &str {
         &self.lora_target
@@ -247,10 +247,10 @@ impl Linear {
     /// [`Linear`] (or any constituent member of a row-concatenated [`Linear`]).
     ///
     /// Once adapters have been eagerly baked and marked on `loras` (via
-    /// [`crate::v1::adapter::LoraSet::mark_baked`] / `with_baked_modules` / `with_all_baked`),
+    /// [`crate::adapter::LoraSet::mark_baked`] / `with_baked_modules` / `with_all_baked`),
     /// this returns `false` so fused prequantized FP8/INT8 and CUTLASS EVT paths stay 100%
     /// eligible with zero runtime LoRA GEMMs.
-    pub fn has_active_loras(&self, loras: &crate::v1::adapter::LoraSet) -> bool {
+    pub fn has_active_loras(&self, loras: &crate::adapter::LoraSet) -> bool {
         if let Some(info) = self.weight.concat_info() {
             info.members
                 .iter()
@@ -262,7 +262,7 @@ impl Linear {
 
     /// Resolve a copy-on-write quantized baked weight overlay (`Fp8Rowwise`, `Int8ConvRot`,
     /// `Nvfp4`) when `self.has_active_loras(s.loras())` is `true` and `choose_lora_execution_mode`
-    /// selects [`crate::v1::adapter::LoraExecutionMode::EagerBake`].
+    /// selects [`crate::adapter::LoraExecutionMode::EagerBake`].
     ///
     /// Base `varena` weight regions are NEVER mutated in place; reverting on LoRA change or clear
     /// is O(1) lossless with zero ULP drift. All bound weight groups bake into `varena::Region`
@@ -273,7 +273,7 @@ impl Linear {
     fn try_resolve_baked_quant_vas_cuda(
         &self,
         s: &StepCtx,
-        cuda: &crate::v1::engine::CudaEngineInner,
+        cuda: &crate::engine::CudaEngineInner,
         effective_lane: QuantLane,
         src_w_va: CuDevicePtr,
         src_s_va: CuDevicePtr,
@@ -285,14 +285,14 @@ impl Linear {
             return Ok(None);
         }
         let support = cuda.ops().quant_bake_support(true);
-        let mode = crate::v1::adapter::choose_lora_execution_mode(
+        let mode = crate::adapter::choose_lora_execution_mode(
             effective_lane,
             s.loras().has_dora(),
             cuda.planned_denoise_steps(),
             1,
             support,
         );
-        if mode != crate::v1::adapter::LoraExecutionMode::EagerBake {
+        if mode != crate::adapter::LoraExecutionMode::EagerBake {
             return Ok(None);
         }
         let loras = s.loras();
@@ -324,7 +324,7 @@ impl Linear {
 
     fn resolved_effective_lane(
         &self,
-        policy: &crate::v1::adapter::QuantPolicy,
+        policy: &crate::adapter::QuantPolicy,
         arch: crate::kernels::SmArch,
     ) -> Option<QuantLane> {
         if !self.quantizable {
@@ -355,7 +355,7 @@ impl Linear {
     #[cfg(feature = "cuda")]
     fn resolve_weight_and_scale_vas_cuda(
         &self,
-        cuda: &crate::v1::engine::CudaEngineInner,
+        cuda: &crate::engine::CudaEngineInner,
         effective_lane: QuantLane,
     ) -> Result<Option<(CuDevicePtr, Option<CuDevicePtr>)>> {
         let needs_scale = lane_needs_per_row_scale(effective_lane);
@@ -1671,7 +1671,7 @@ impl Linear {
         &self,
         x: &Tensor,
         prologue: &LinearPrologue<'_>,
-    ) -> Result<crate::v1::tensor::DimVec> {
+    ) -> Result<crate::shape::DimVec> {
         if x.ndim() == 0 {
             return Err(Error::Config(format!(
                 "Linear {:?} requires rank >= 1 input",
@@ -2124,7 +2124,7 @@ impl Linear {
                             cuda.cublas_workspace(),
                             cuda.compute_stream(),
                         )?;
-                        crate::v1::telemetry::inc_gemm_fp8_tensorwise();
+                        crate::telemetry::inc_gemm_fp8_tensorwise();
                         if let Some(ref b) = bias_view {
                             cuda.ops().add_bias_bf16(
                                 out_va,
@@ -2768,7 +2768,7 @@ impl Linear {
     fn apply_runtime_loras_cuda(
         &self,
         s: &StepCtx,
-        cuda: &crate::v1::engine::CudaEngineInner,
+        cuda: &crate::engine::CudaEngineInner,
         x_lora: &Tensor,
         out: &mut Tensor,
         m: usize,
@@ -2950,7 +2950,7 @@ fn fp8_prequant_eligible(arch: crate::kernels::SmArch, dtype: DType, m: usize, n
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn quantize_cached_cuda(
-    ctx: &StepCtx, cuda: &crate::v1::engine::CudaEngineInner, x: &Tensor, m: usize, k: usize,
+    ctx: &StepCtx, cuda: &crate::engine::CudaEngineInner, x: &Tensor, m: usize, k: usize,
     scheme: QuantScheme, prologue: &LinearPrologue<'_>, can_insert: bool,
 ) -> Result<Option<CachedQuantAct>> {
     let key = QuantActKey::from_tensor(x, scheme, scheme.default_rotation_tag(), prologue_cache_tag(prologue));
@@ -3187,7 +3187,7 @@ struct PreparedPrologue {
 #[cfg(feature = "cuda")]
 fn build_cozy_int8_prologue(
     ctx: &StepCtx,
-    cuda: &crate::v1::engine::CudaEngineInner,
+    cuda: &crate::engine::CudaEngineInner,
     prologue: &LinearPrologue<'_>,
     rows: usize,
     cols: usize,
@@ -3294,7 +3294,7 @@ fn build_cozy_int8_prologue(
 
 #[cfg(feature = "cuda")]
 fn derive_svdq_rank(
-    cuda: &crate::v1::engine::CudaEngineInner,
+    cuda: &crate::engine::CudaEngineInner,
     weight: &WeightTensor,
     k: usize,
     n: usize,
@@ -3327,7 +3327,7 @@ mod tests {
         DEFAULT_AUTO_GEMM_CONFIG, LinearPrologue, can_fuse_quant_prologue_for_lane,
     };
     use crate::kernels::QuantLane;
-    use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use crate::v1::ctx::StepCtx;
     use crate::v1::nn::ops::{swiglu, swiglu_split};
     use crate::v1::tensor::DType;
@@ -3513,7 +3513,7 @@ mod tests {
     #[test]
     fn sibling_linear_forward_and_forward_into_auto_hit_quant_act_cache() {
         use crate::kernels::SmArch;
-        use crate::v1::engine::Engine;
+        use crate::engine::Engine;
         use crate::v1::graph::{GraphKey, StepGraph};
 
         // 1. CPU: 3 sibling Linear::forward and Linear::forward_into calls (to_q/to_k/to_v)
@@ -3727,7 +3727,7 @@ mod tests {
         #[cfg(feature = "cuda")]
         {
             use crate::kernels::SmArch;
-            use crate::v1::adapter::QuantPolicy;
+            use crate::adapter::QuantPolicy;
 
             let wl = WeightLoader::synthetic(QuantLane::W4A8ConvRot, 7);
             let (single, concat) = wl
@@ -3966,7 +3966,7 @@ mod tests {
         for lane in [QuantLane::Int8ConvRot, QuantLane::Fp8Rowwise, QuantLane::Nvfp4] {
             let loader = WeightLoader::synthetic(lane, 416);
             let (to_q, to_k, to_v) = (loader.linear("attn.to_q", 16, 16).unwrap(), loader.linear("attn.to_k", 16, 8).unwrap(), loader.linear("attn.to_v", 16, 8).unwrap());
-            let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::kernels::SmArch::Sm120), 1024 * 1024).unwrap();
+            let ctx = StepCtx::with_engine(crate::engine::Engine::cpu(crate::kernels::SmArch::Sm120), 1024 * 1024).unwrap();
             ctx.begin_step();
             let mut x = ctx.from_host_f32(&(0..64).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect::<Vec<_>>(), [4, 16]).unwrap();
             let delta = ctx.from_host_f32(&[0.25f32; 64], [4, 16]).unwrap();

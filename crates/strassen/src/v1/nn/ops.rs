@@ -1,13 +1,14 @@
 //! Activations, elementwise, residual, layout, dtype, and spatial operations (`strassen::nn`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`: dispatches precompiled CUDA sidecar kernels under
-//! `--features cuda` when backed by a live CUDA [`crate::v1::engine::Engine`], and executes
-//! exact FP32-accumulated reference math on [`crate::v1::engine::Engine::cpu`].
+//! `--features cuda` when backed by a live CUDA [`crate::engine::Engine`], and executes
+//! exact FP32-accumulated reference math on [`crate::engine::Engine::cpu`].
 
 #![forbid(unsafe_code)]
 
 use crate::v1::ctx::StepCtx;
-use crate::v1::tensor::{DType, Layout, StorageRef, Tensor, normalize_axis};
+use crate::shape::Layout;
+use crate::v1::tensor::{DType, StorageRef, Tensor, normalize_axis};
 use crate::{Error, Result};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalBufSlice, MetalDType};
@@ -2342,14 +2343,14 @@ pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
             )?;
             return Ok(out);
         }
-        if x.ndim() > crate::v1::tensor::MAX_NDIM || !matches!(eb, 1 | 2 | 4 | 8) {
+        if x.ndim() > crate::shape::MAX_NDIM || !matches!(eb, 1 | 2 | 4 | 8) {
             return Err(Error::Unsupported(format!(
                 "CUDA strided contiguous copy does not support rank {} or elem_bytes={eb}",
                 x.ndim()
             )));
         }
-        let mut shape_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
-        let mut strides_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
+        let mut shape_i64 = [0i64; crate::shape::MAX_NDIM];
+        let mut strides_i64 = [0i64; crate::shape::MAX_NDIM];
         for (i, (&d, &s)) in x.shape().iter().zip(x.strides().iter()).enumerate() {
             shape_i64[i] = d as i64;
             strides_i64[i] = s as i64;
@@ -3867,7 +3868,7 @@ pub fn interpolate_2d_bicubic(
 
         #[cfg(feature = "cuda")]
         if s.engine().is_cuda() {
-            let bytes = crate::v1::engine::encode_f32_to_bytes(&res, out.dtype())?;
+            let bytes = crate::engine::encode_f32_to_bytes(&res, out.dtype())?;
             return s.upload_bytes_into(out, &bytes);
         }
 
@@ -6479,19 +6480,19 @@ pub fn prepare_free_vram_for_stage(ctx: &StepCtx, target_bytes: u64) -> Option<u
     effective_free()
 }
 
-/// Resolve a lane-aware [`crate::v1::adapter::AttentionPolicy`] from the declarative
-/// [`crate::v1::adapter::AttentionTable`] for `(workload, profile, arch, dominant_lane)`,
+/// Resolve a lane-aware [`crate::adapter::AttentionPolicy`] from the declarative
+/// [`crate::adapter::AttentionTable`] for `(workload, profile, arch, dominant_lane)`,
 /// applying `quant_policy` and any optional caller-pinned `explicit_backend`.
 pub fn resolve_attention_policy_for_lane(
-    workload: crate::v1::adapter::ModelWorkload,
-    profile: crate::v1::adapter::InferenceProfile,
+    workload: crate::adapter::ModelWorkload,
+    profile: crate::adapter::InferenceProfile,
     arch: crate::kernels::SmArch,
-    quant_policy: &crate::v1::adapter::QuantPolicy,
+    quant_policy: &crate::adapter::QuantPolicy,
     dominant_lane: crate::kernels::QuantLane,
-    explicit_backend: Option<crate::v1::adapter::AttentionBackend>,
-) -> Result<crate::v1::adapter::AttentionPolicy> {
+    explicit_backend: Option<crate::adapter::AttentionBackend>,
+) -> Result<crate::adapter::AttentionPolicy> {
     let effective_lane = quant_policy.resolve_lane("", dominant_lane, arch);
-    let mut policy = crate::v1::adapter::AttentionPolicy::from_table_for_lane(
+    let mut policy = crate::adapter::AttentionPolicy::from_table_for_lane(
         workload,
         profile,
         arch,
@@ -6509,7 +6510,7 @@ mod qwen4_ple_conv_tests {
 
     #[test]
     fn qwen4_ple_gate_value_f32_math_and_sgn_zero() {
-        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 2 << 20).unwrap();
+        let ctx = StepCtx::with_engine(crate::engine::Engine::cpu(crate::SmArch::Sm89), 2 << 20).unwrap();
         let (nt, hc, d) = (1, 4, 4);
         let k_d = [1.0, -1.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0, -1.0, -1.0, 0.0, 0.0, 1e-8, 0.0, 0.0, 0.0];
         let q_d = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
@@ -6527,7 +6528,7 @@ mod qwen4_ple_conv_tests {
 
     #[test]
     fn qwen4_dilated_causal_conv1d_silu_f32_chunked_history_parity() {
-        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 2 << 20).unwrap();
+        let ctx = StepCtx::with_engine(crate::engine::Engine::cpu(crate::SmArch::Sm89), 2 << 20).unwrap();
         let (total_t, ch, k, dil) = (7, 4, 3, 2);
         let hw = (k - 1) * dil;
         let x_d: Vec<f32> = (0..total_t * ch).map(|i| (i as f32 - 10.0) * 0.2).collect();

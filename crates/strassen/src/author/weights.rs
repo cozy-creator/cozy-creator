@@ -37,11 +37,11 @@ use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncod
 use crate::kernels::QuantLane;
 use crate::models::BlockGroupKind;
 use crate::raw_weights::{canonical_component_tensor_key, strip_base_layer_alias_key};
-use crate::tensor::DimVec;
+use crate::shape::DimVec;
 use crate::toolkit::diffusion::bf16_bits_to_f32;
-use crate::v1::adapter::{LoraSet, f16_bits_to_f32};
-use crate::v1::engine::Engine;
-use crate::v1::weights::{BlockGroupManifest, ExpectedWeight, WeightManifest};
+use crate::adapter::{LoraSet, f16_bits_to_f32};
+use crate::engine::Engine;
+use crate::manifest::{BlockGroupManifest, ExpectedWeight, WeightManifest};
 
 const INT8_ROTATION: u64 = 256;
 const CONVERSION_POLICY_NONE: u8 = 0;
@@ -491,7 +491,7 @@ fn is_lora_bakeable_encoding(
 /// Filter `adapters` down to an optional `ops.slot_with(role, &set)` subset (`A11`).
 ///
 /// Matches BOTH overlay registration names (e.g. `push_adapter("a", ...)`) AND individual
-/// [`crate::v1::adapter::LoraAdapter::name`] entries inside a combined [`LoraSet`].
+/// [`crate::adapter::LoraAdapter::name`] entries inside a combined [`LoraSet`].
 fn filter_adapters_for_subset(
     adapters: &[(String, AdapterOverlay)],
     subset: Option<&[String]>,
@@ -665,14 +665,14 @@ fn finalize_digest_256(state: [u64; 4]) -> [u8; 32] {
     out
 }
 
-fn lora_format_tag(fmt: crate::v1::adapter::LoraFormat) -> u64 {
+fn lora_format_tag(fmt: crate::adapter::LoraFormat) -> u64 {
     match fmt {
-        crate::v1::adapter::LoraFormat::StandardLora => 1,
-        crate::v1::adapter::LoraFormat::DiffusersLora => 2,
-        crate::v1::adapter::LoraFormat::LycorisLoha => 3,
-        crate::v1::adapter::LoraFormat::LycorisLokr => 4,
-        crate::v1::adapter::LoraFormat::Dora => 5,
-        crate::v1::adapter::LoraFormat::MiniMaxPlate => 6,
+        crate::adapter::LoraFormat::StandardLora => 1,
+        crate::adapter::LoraFormat::DiffusersLora => 2,
+        crate::adapter::LoraFormat::LycorisLoha => 3,
+        crate::adapter::LoraFormat::LycorisLokr => 4,
+        crate::adapter::LoraFormat::Dora => 5,
+        crate::adapter::LoraFormat::MiniMaxPlate => 6,
     }
 }
 
@@ -694,7 +694,7 @@ impl StoreState {
 
         // Collect unique delta hash jobs and evaluate their independent 256-bit payloads in
         // parallel across up to 8 threads, then fold into `slot_states` in exact sorted order.
-        let mut unique_jobs: Vec<((usize, String, String), crate::v1::adapter::LoraDelta<'_>)> =
+        let mut unique_jobs: Vec<((usize, String, String), crate::adapter::LoraDelta<'_>)> =
             Vec::new();
         let mut seen_jobs: HashMap<(usize, String, String), usize> = HashMap::new();
         for (slot, key) in &keys {
@@ -714,7 +714,7 @@ impl StoreState {
                 }
             }
         }
-        let hash_delta = |d: &crate::v1::adapter::LoraDelta<'_>| -> [u8; 32] {
+        let hash_delta = |d: &crate::adapter::LoraDelta<'_>| -> [u8; 32] {
             let mut ds = SLOT_ADAPTER_DIGEST_SEEDS;
             mix_str_4(&mut ds, d.adapter_name);
             mix_str_4(&mut ds, d.target_module);
@@ -4381,7 +4381,7 @@ pub fn derive_manifest_from_graphs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+    use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
 
     #[test]
     fn shared_baked_cache_isolates_distinct_checkpoint_stores_and_reuses_same_store() {

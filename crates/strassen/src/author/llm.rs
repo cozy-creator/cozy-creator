@@ -53,7 +53,7 @@ use crate::exec::graph::{
 use crate::exec::tensor_store::DeviceTensorId;
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::tokenizer::Tokenizer;
-use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Mixed host/device/direct-VA graph input passed to `RequestHost::run_graph_fast_host_outputs`.
 #[allow(dead_code)]

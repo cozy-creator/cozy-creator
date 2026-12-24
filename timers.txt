@@ -235,12 +235,12 @@ crates/project-mount/src/lib.rs | supervise | recv_timeout | STARTUP_SAMPLE | n 
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired | elapsed_cmp | limit | b | user-configured vault idle session lock timeout
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired#2 | elapsed_cmp | limit | b | user-configured vault maximum session lock timeout
 crates/strassen-model/src/author_host.rs | VramHighWaterMonitor::start | wait_timeout | dur | n | periodic VRAM high-water sampling cadence (50 ms cuMemGetInfo) during active request execution
-crates/strassen/src/v1/yield_gate.rs | StepYieldGate::drive_cross_process_step_pause | wait_timeout | 20ms | n | condvar wake slice observing cancel/phase transitions during cross-process gang pause
-crates/strassen/src/v1/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang | wait_timeout | 50ms | n | condvar wake slice awaiting prior gang resume completion or cancellation
-crates/strassen/src/v1/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#2 | wait_timeout | 20ms | n | condvar wake slice awaiting gang step-boundary barrier consensus or cancellation
-crates/strassen/src/v1/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#3 | wait_timeout | 20ms | n | condvar wake slice awaiting gang suspend completion and resume trigger
-crates/strassen/src/v1/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#4 | wait_timeout | 20ms | n | condvar wake slice awaiting gang resume commit across peer ranks
-crates/strassen/src/v1/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_slow | wait_timeout | 50ms | n | condvar wake slice awaiting single-rank yield resume or cancellation
+crates/strassen/src/yield_gate.rs | StepYieldGate::drive_cross_process_step_pause | wait_timeout | 20ms | n | condvar wake slice observing cancel/phase transitions during cross-process gang pause
+crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang | wait_timeout | 50ms | n | condvar wake slice awaiting prior gang resume completion or cancellation
+crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#2 | wait_timeout | 20ms | n | condvar wake slice awaiting gang step-boundary barrier consensus or cancellation
+crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#3 | wait_timeout | 20ms | n | condvar wake slice awaiting gang suspend completion and resume trigger
+crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#4 | wait_timeout | 20ms | n | condvar wake slice awaiting gang resume commit across peer ranks
+crates/strassen/src/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_slow | wait_timeout | 50ms | n | condvar wake slice awaiting single-rank yield resume or cancellation
 crates/tensorfs-tools/src/bin/tfs/main.rs | run | elapsed_cmp | 2s | n | tfs CLI transfer progress display throttle
 crates/tensorfs-tools/src/bin/tfs/repack.rs | run | elapsed_cmp | 2s | n | tfs repack CLI progress display throttle
 crates/tensorfs-tools/src/import/mod.rs | land | elapsed_cmp | 250ms | n | import progress emission throttle

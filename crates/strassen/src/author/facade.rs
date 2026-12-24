@@ -71,7 +71,7 @@ use crate::exec::tensor_store::{
 };
 use crate::exec::ulysses::UlyssesRankConfig;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
-use crate::v1::yield_gate::StepYieldGate;
+use crate::yield_gate::StepYieldGate;
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 

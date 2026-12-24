@@ -14,12 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
 use crate::toolkit::quant_cache::QuantActCache;
-use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
-use crate::v1::engine::{
+use crate::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use crate::engine::{
     Engine, ProcessGroup, VmmTelemetry, decode_bytes_to_f32, encode_f32_to_bytes,
 };
 #[cfg(feature = "cuda")]
-use crate::v1::graph::CaptureSegmentError;
+use crate::engine::CaptureSegmentError;
 use crate::v1::graph::{
     ActiveCaptureState, EagerThunk, GraphKey, GraphSegment, StepGraph, StepGraphStats,
     io_tensors_sig,
@@ -28,7 +28,8 @@ use crate::v1::graph::{
 use crate::v1::nn::attention::{
     CudaSdpaCaps, SdpaKernelDesc, SelectedCudaSdpaKernel, select_cuda_sdpa_kernel,
 };
-use crate::v1::tensor::{DType, IntoShape, PersistentHandle, Tensor};
+use crate::shape::IntoShape;
+use crate::v1::tensor::{DType, PersistentHandle, Tensor};
 use crate::{Error, Result};
 
 /// Alignment of every bump allocation inside [`ScratchArena`] (matches CUDA TMA / vectorized
@@ -2467,7 +2468,7 @@ mod tests {
 
     #[test]
     fn step_ctx_owned_step_graph_lifecycle_and_invalidation() {
-        use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 
         let mut ctx = StepCtx::new(64 * 1024).with_cuda_graphs(true);
         assert!(ctx.cuda_graphs_enabled() && ctx.active_step_geom_hash().is_none());

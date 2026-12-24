@@ -581,7 +581,7 @@ mod tests {
         kernels::ExecTarget,
         planner::{ResidencyMode::PartialResidentPin, compile_plan_ladder},
     };
-    use crate::v1::engine::Engine;
+    use crate::engine::Engine;
 
     fn block_graph(blocks: usize, w_bytes: u64, dim: usize) -> OpGraph {
         let mut gb = GraphBuilder::new();

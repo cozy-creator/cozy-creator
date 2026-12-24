@@ -9,8 +9,10 @@ use strassen::internal::tokenizer::Tokenizer;
 use strassen::nn::{
     self, Attention, AttnSpec, Conv2d, Conv2dConfig, LayerNorm, Linear, UlyssesMode,
 };
-use strassen::tensor::{Layout, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::Layout;
+use strassen::tensor::Tensor;
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 
 use crate::{Error, Result};
 
@@ -744,7 +746,7 @@ mod tests {
         use std::sync::Arc;
         use strassen::engine::Engine;
         use strassen::kernels::{QuantLane, SmArch};
-        use strassen::tensor::DType;
+        use strassen::DType;
 
         let engine = Engine::cpu(SmArch::Sm89);
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();

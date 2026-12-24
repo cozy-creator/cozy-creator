@@ -1,4 +1,4 @@
-//! Shared runtime inference callback contract (`strassen::model`).
+//! Progress, preview and cancellation callbacks for inference loops (`strassen::author::callbacks`).
 //!
 //! Owner decisions (`cr-362` & `cr-410` Wave 5): legacy `Pipeline`, `GenerateRequest`,
 //! `TaskKind`, `ReferenceRole`, `ReferenceMedia`, `LoraSpec`, and `GenerateOutput` were deleted
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::v1::tensor::Tensor;
-use crate::v1::yield_gate::StepYieldGate;
+use crate::yield_gate::StepYieldGate;
 
 /// Progress, preview, and cooperative cancellation hooks passed into model inference loops.
 ///

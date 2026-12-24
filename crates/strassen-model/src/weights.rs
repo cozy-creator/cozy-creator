@@ -405,7 +405,7 @@ pub fn load_checkpoint_tokenizer(
 /// via [`Checkpoint::ensure_selection`].
 pub fn prefetch_checkpoint_needs(
     checkpoint: &Checkpoint,
-    needs: &strassen::weights::TensorNeedSet,
+    needs: &strassen::manifest::TensorNeedSet,
 ) -> Result<()> {
     let selections = needs.to_selections();
     if !selections.is_empty() {
@@ -849,7 +849,7 @@ mod tests {
             vec![1.5, -2.25]
         );
 
-        let needs = strassen::weights::TensorNeedSet {
+        let needs = strassen::manifest::TensorNeedSet {
             component: "turbo".into(),
             include_keys: Default::default(),
             exclude_patterns: vec!["turbo.skip.*".into()],

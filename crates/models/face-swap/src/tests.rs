@@ -398,7 +398,7 @@ fn occluder_mask_zero_borders_and_preserves_glasses_occluder() {
 // 3. Native Strassen `ArcFaceResNet` + `MultiRefIdentity` Tests
 // ============================================================================
 
-fn build_kaiming_host_weights(manifest: &strassen::weights::WeightManifest) -> BTreeMap<String, Vec<u8>> {
+fn build_kaiming_host_weights(manifest: &strassen::manifest::WeightManifest) -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_unit = || -> f32 {

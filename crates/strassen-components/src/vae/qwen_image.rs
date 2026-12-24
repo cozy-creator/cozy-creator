@@ -33,8 +33,10 @@ use strassen::internal::models::ExpectedTensor;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, Conv3d, Conv3dConfig, RMSNorm, UlyssesMode,
 };
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest};
+use strassen::{DType, Layout};
+use strassen::tensor::Tensor;
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader};
 use tensorfs::format::Component;
 
 use crate::vae::autoencoder_kl::pad_bottom_right_zero_2d_nhwc;
@@ -3688,7 +3690,7 @@ mod tests {
 
     use strassen::QuantLane;
     use strassen::ctx::StepCtx;
-    use strassen::tensor::DType;
+    use strassen::DType;
     use strassen::weights::WeightLoader;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as FsTensor};
 

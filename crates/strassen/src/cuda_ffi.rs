@@ -83,8 +83,8 @@ pub struct LoraBakeDeltaArgs {
     pub dense_delta_is_bf16: bool,
     pub dense_scale: f32,
     pub row_gain: Option<CuDevicePtr>,
-    pub rounding: crate::v1::adapter::QuantBakeRounding,
-    pub grid: crate::v1::adapter::QuantBakeGrid,
+    pub rounding: crate::adapter::QuantBakeRounding,
+    pub grid: crate::adapter::QuantBakeGrid,
     pub seed: u32,
 }
 
@@ -107,8 +107,8 @@ impl Default for LoraBakeDeltaArgs {
             dense_delta_is_bf16: false,
             dense_scale: 1.0,
             row_gain: None,
-            rounding: crate::v1::adapter::QuantBakeRounding::Feedback,
-            grid: crate::v1::adapter::QuantBakeGrid::Refit,
+            rounding: crate::adapter::QuantBakeRounding::Feedback,
+            grid: crate::adapter::QuantBakeGrid::Refit,
             seed: 0,
         }
     }
@@ -5279,7 +5279,7 @@ impl CublasLt {
                 if out_half {
                     for (c, &code) in src_row.iter().enumerate() {
                         let bits =
-                            crate::v1::adapter::f32_to_f16_bits(e4m3_lut[usize::from(code)] * sc);
+                            crate::adapter::f32_to_f16_bits(e4m3_lut[usize::from(code)] * sc);
                         let le = bits.to_le_bytes();
                         dst_row[c * 2] = le[0];
                         dst_row[c * 2 + 1] = le[1];
@@ -5561,16 +5561,16 @@ impl CublasLt {
     /// workspace its algorithm needs. Call during preparation so nothing is built while running.
     pub fn linear_plan_workspace_bytes(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         m: usize,
         n: usize,
         k: usize,
         max_workspace_bytes: usize,
     ) -> Result<u64> {
         let io = match dtype {
-            crate::tensor::DType::Bf16 => CublasDataType::Bf16,
-            crate::tensor::DType::Fp16 => CublasDataType::F16,
-            crate::tensor::DType::F32 => CublasDataType::F32,
+            crate::DType::Bf16 => CublasDataType::Bf16,
+            crate::DType::Fp16 => CublasDataType::F16,
+            crate::DType::F32 => CublasDataType::F32,
             other => return Err(Error::Unsupported(format!("cuBLASLt linear on {other}"))),
         };
         let key = CublasLtPlanKey {
@@ -6422,7 +6422,7 @@ impl<'a> CudnnCompileScope<'a> { #[inline] fn enter(c: &'a StrassenCudnnBundle) 
 impl Drop for CudnnCompileScope<'_> {
     #[inline] fn drop(&mut self) {
         if let (Some(b), Some(a)) = (self.1, read_tl_cudnn_compile_stats(self.0)) {
-            crate::v1::telemetry::record_cudnn_compile(a[0].saturating_sub(b[0]), a[1].saturating_sub(b[1]), a[2].saturating_sub(b[2]), a[3].saturating_sub(b[3]));
+            crate::telemetry::record_cudnn_compile(a[0].saturating_sub(b[0]), a[1].saturating_sub(b[1]), a[2].saturating_sub(b[2]), a[3].saturating_sub(b[3]));
         }
     }
 }
@@ -6762,8 +6762,8 @@ impl StrassenKernelOps {
 
     /// Summarize quantized-lane LoRA/LoKr baking capabilities for `choose_lora_execution_mode`.
     #[inline]
-    pub fn quant_bake_support(&self, can_clean_revert: bool) -> crate::v1::adapter::QuantBakeSupport {
-        crate::v1::adapter::QuantBakeSupport::new(
+    pub fn quant_bake_support(&self, can_clean_revert: bool) -> crate::adapter::QuantBakeSupport {
+        crate::adapter::QuantBakeSupport::new(
             self.has_lora_bake_fp8_rowwise(),
             self.has_lora_bake_int8_convrot(),
             self.has_lora_bake_nvfp4(),
@@ -7381,10 +7381,10 @@ impl StrassenKernelOps {
                 },
             );
             if classify_cudnn_try_outcome("cudnn_sdpa_bf16", outcome)? {
-                crate::v1::telemetry::inc_attn_cudnn9();
+                crate::telemetry::inc_attn_cudnn9();
                 return Ok(());
             }
-            crate::v1::telemetry::inc_attn_cudnn9_fallback_fa2();
+            crate::telemetry::inc_attn_cudnn9_fallback_fa2();
             static WARN_CUDNN_SDPA_FALLBACK: Once = Once::new();
             WARN_CUDNN_SDPA_FALLBACK.call_once(|| {
                 tracing::warn!(
@@ -7525,10 +7525,10 @@ impl StrassenKernelOps {
                 },
             );
             if classify_cudnn_try_outcome("cudnn_sdpa_f16", outcome)? {
-                crate::v1::telemetry::inc_attn_cudnn9();
+                crate::telemetry::inc_attn_cudnn9();
                 return Ok(());
             }
-            crate::v1::telemetry::inc_attn_cudnn9_fallback_fa2();
+            crate::telemetry::inc_attn_cudnn9_fallback_fa2();
         }
         self.flash_sdpa_f16_scalar(
             q,
@@ -7640,7 +7640,7 @@ impl StrassenKernelOps {
             },
         );
         check_cudnn_launch("cudnn_sdpa_causal_f16", outcome)?;
-        crate::v1::telemetry::inc_attn_cudnn9_causal();
+        crate::telemetry::inc_attn_cudnn9_causal();
         Ok(())
     }
 
@@ -7781,11 +7781,11 @@ impl StrassenKernelOps {
                 },
             );
             if classify_cudnn_try_outcome("cudnn_sdpa_causal_bf16", outcome)? {
-                crate::v1::telemetry::inc_attn_cudnn9_causal();
+                crate::telemetry::inc_attn_cudnn9_causal();
                 return Ok(());
             }
             if head_dim == 128 && self.has_flash_sdpa_d128_causal() {
-                crate::v1::telemetry::inc_attn_cudnn9_fallback_fa2();
+                crate::telemetry::inc_attn_cudnn9_fallback_fa2();
                 return self.flash_sdpa_d128_causal(
                     q, k, v, out, batch, heads, seq_q, seq_k, head_dim,
                     q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride, scale, stream,
@@ -8468,7 +8468,7 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })?;
-        crate::v1::telemetry::inc_attn_fa2_mma();
+        crate::telemetry::inc_attn_fa2_mma();
         Ok(())
     }
 
@@ -8533,7 +8533,7 @@ impl StrassenKernelOps {
             )));
         }
         check_cu("flash_attention_d128_causal", rc)?;
-        crate::v1::telemetry::inc_attn_fa2_causal_d128();
+        crate::telemetry::inc_attn_fa2_causal_d128();
         Ok(())
     }
 
@@ -8592,7 +8592,7 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })?;
-        crate::v1::telemetry::inc_attn_fa2_scalar();
+        crate::telemetry::inc_attn_fa2_scalar();
         Ok(())
     }
 
@@ -8640,7 +8640,7 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })?;
-        crate::v1::telemetry::inc_attn_fa2_scalar();
+        crate::telemetry::inc_attn_fa2_scalar();
         Ok(())
     }
 
@@ -8700,7 +8700,7 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })?;
-        crate::v1::telemetry::inc_attn_fa2_fp16();
+        crate::telemetry::inc_attn_fa2_fp16();
         Ok(())
     }
 
@@ -12793,7 +12793,7 @@ impl StrassenKernelOps {
             )
         };
         if rc == 0 {
-            crate::v1::telemetry::inc_attn_int8_dense();
+            crate::telemetry::inc_attn_int8_dense();
             return Ok(true);
         }
         let valid_shape = q != 0
@@ -12954,22 +12954,22 @@ impl StrassenKernelOps {
         check_cu("attention_forward", rc)?;
         match mode {
             crate::kernels::abi::StrassenAttnDesc::MODE_INT8_DENSE => {
-                crate::v1::telemetry::inc_attn_int8_dense();
+                crate::telemetry::inc_attn_int8_dense();
             }
             crate::kernels::abi::StrassenAttnDesc::MODE_SAGE2_FP8 => {
-                crate::v1::telemetry::inc_attn_sage2_fp8();
+                crate::telemetry::inc_attn_sage2_fp8();
             }
             crate::kernels::abi::StrassenAttnDesc::MODE_FP8_DENSE => {
-                crate::v1::telemetry::inc_attn_fp8_dense();
+                crate::telemetry::inc_attn_fp8_dense();
             }
             crate::kernels::abi::StrassenAttnDesc::MODE_SOL_INT8 => {
-                crate::v1::telemetry::inc_attn_sol_int8();
+                crate::telemetry::inc_attn_sol_int8();
             }
             crate::kernels::abi::StrassenAttnDesc::MODE_SOL_WGMMA => {
-                crate::v1::telemetry::inc_attn_sol_wgmma();
+                crate::telemetry::inc_attn_sol_wgmma();
             }
             crate::kernels::abi::StrassenAttnDesc::MODE_SOL_FP8 => {
-                crate::v1::telemetry::inc_attn_sol_fp8();
+                crate::telemetry::inc_attn_sol_fp8();
             }
             _ => {}
         }
@@ -13094,7 +13094,7 @@ impl StrassenKernelOps {
             )));
         }
         check_cu("attention_int8_mma", rc)?;
-        crate::v1::telemetry::inc_attn_int8_dense();
+        crate::telemetry::inc_attn_int8_dense();
         Ok(())
     }
 
@@ -13164,7 +13164,7 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })?;
-        crate::v1::telemetry::inc_attn_sol_int8();
+        crate::telemetry::inc_attn_sol_int8();
         Ok(())
     }
 
@@ -14662,7 +14662,7 @@ fn check_cublas(op: &'static str, code: c_int) -> Result<()> {
 /// Validated kernel parameter value passed to [`CudaCustomModule::launch`].
 ///
 /// Device pointers are unpacked exclusively from validated [`crate::v1::tensor::Tensor`] handles
-/// owned by the target [`crate::v1::engine::Engine`]; raw integer pointer arithmetic is never
+/// owned by the target [`crate::engine::Engine`]; raw integer pointer arithmetic is never
 /// accepted from `.wasm` guests.
 #[derive(Debug, Clone, Copy)]
 pub enum CustomCudaArg {
@@ -16284,20 +16284,20 @@ impl StrassenConvVaeOps {
         self.cv().bilinear_interpolate_nchw_bf16.is_some()
     }
 
-    pub fn has_bicubic_interpolate(&self, dtype: crate::tensor::DType) -> bool {
+    pub fn has_bicubic_interpolate(&self, dtype: crate::DType) -> bool {
         match dtype {
-            crate::tensor::DType::Bf16 => self.cv().bicubic_interpolate_nchw_bf16.is_some(),
-            crate::tensor::DType::Fp16 => self.cv().bicubic_interpolate_nchw_f16.is_some(),
-            crate::tensor::DType::F32 => self.cv().bicubic_interpolate_nchw_f32.is_some(),
+            crate::DType::Bf16 => self.cv().bicubic_interpolate_nchw_bf16.is_some(),
+            crate::DType::Fp16 => self.cv().bicubic_interpolate_nchw_f16.is_some(),
+            crate::DType::F32 => self.cv().bicubic_interpolate_nchw_f32.is_some(),
             _ => false,
         }
     }
 
-    pub fn has_nchw_to_rgb8(&self, dtype: crate::tensor::DType) -> bool {
+    pub fn has_nchw_to_rgb8(&self, dtype: crate::DType) -> bool {
         match dtype {
-            crate::tensor::DType::Bf16 => self.cv().nchw_to_rgb8_bf16.is_some(),
-            crate::tensor::DType::Fp16 => self.cv().nchw_to_rgb8_f16.is_some(),
-            crate::tensor::DType::F32 => self.cv().nchw_to_rgb8_f32.is_some(),
+            crate::DType::Bf16 => self.cv().nchw_to_rgb8_bf16.is_some(),
+            crate::DType::Fp16 => self.cv().nchw_to_rgb8_f16.is_some(),
+            crate::DType::F32 => self.cv().nchw_to_rgb8_f32.is_some(),
             _ => false,
         }
     }
@@ -16481,7 +16481,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn depthwise_conv2d(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         x: CuDevicePtr,
         weight: CuDevicePtr,
         bias: Option<CuDevicePtr>,
@@ -16501,19 +16501,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "conv2d_depthwise_bf16",
                 self.cv()
                     .depthwise_conv2d_bf16
                     .ok_or_else(|| Self::missing_sym("conv2d_depthwise_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "conv2d_depthwise_f16",
                 self.cv()
                     .depthwise_conv2d_f16
                     .ok_or_else(|| Self::missing_sym("conv2d_depthwise_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "conv2d_depthwise_f32",
                 self.cv()
                     .depthwise_conv2d_f32
@@ -16555,7 +16555,7 @@ impl StrassenConvVaeOps {
     pub fn deform_conv2d(
         &self,
         cublas: &CublasLt,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         input: CuDevicePtr,
         offset: CuDevicePtr,
         weight: CuDevicePtr,
@@ -16586,7 +16586,7 @@ impl StrassenConvVaeOps {
         let mask_ptr = mask.map_or(std::ptr::null(), |p| p as *const c_void);
         let b_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         match dtype {
-            crate::tensor::DType::Bf16 => {
+            crate::DType::Bf16 => {
                 let deform_fn = self
                     .cv()
                     .deform_im2col_bf16
@@ -16720,7 +16720,7 @@ impl StrassenConvVaeOps {
                 }
                 Ok(())
             }
-            crate::tensor::DType::F32 => {
+            crate::DType::F32 => {
                 let deform_fn = self
                     .cv()
                     .deform_im2col_f32
@@ -16814,7 +16814,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn window_attn(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         qkv: CuDevicePtr,
         rpb_table: Option<CuDevicePtr>,
         out: CuDevicePtr,
@@ -16831,13 +16831,13 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "window_attention_bf16",
                 self.cv()
                     .window_attn_bf16
                     .ok_or_else(|| Self::missing_sym("window_attention_bf16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "window_attention_f32",
                 self.cv()
                     .window_attn_f32
@@ -16874,7 +16874,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn window_partition_shift(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         src: CuDevicePtr,
         dst: CuDevicePtr,
         batch: usize,
@@ -16890,13 +16890,13 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "window_partition_bf16",
                 self.cv()
                     .window_partition_shift_bf16
                     .ok_or_else(|| Self::missing_sym("window_partition_bf16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "window_partition_f32",
                 self.cv()
                     .window_partition_shift_f32
@@ -16931,7 +16931,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn window_unpartition_unshift(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         src: CuDevicePtr,
         dst: CuDevicePtr,
         batch: usize,
@@ -16947,13 +16947,13 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "window_reverse_bf16",
                 self.cv()
                     .window_unpartition_unshift_bf16
                     .ok_or_else(|| Self::missing_sym("window_reverse_bf16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "window_reverse_f32",
                 self.cv()
                     .window_unpartition_unshift_f32
@@ -16988,7 +16988,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn unary(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         src: CuDevicePtr,
         dst: CuDevicePtr,
         op: i32,
@@ -16997,19 +16997,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "unary_activation_bf16",
                 self.cv()
                     .unary_bf16
                     .ok_or_else(|| Self::missing_sym("unary_activation_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "unary_activation_f16",
                 self.cv()
                     .unary_f16
                     .ok_or_else(|| Self::missing_sym("unary_activation_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "unary_activation_f32",
                 self.cv()
                     .unary_f32
@@ -17030,7 +17030,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn batch_norm_eval_nchw(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         x: CuDevicePtr,
         weight: CuDevicePtr,
         bias: CuDevicePtr,
@@ -17045,19 +17045,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "batch_norm_eval_bf16",
                 self.cv()
                     .batch_norm_eval_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("batch_norm_eval_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "batch_norm_eval_f16",
                 self.cv()
                     .batch_norm_eval_nchw_f16
                     .ok_or_else(|| Self::missing_sym("batch_norm_eval_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "batch_norm_eval_f32",
                 self.cv()
                     .batch_norm_eval_nchw_f32
@@ -17091,7 +17091,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn bilinear_interpolate_nchw(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         src: CuDevicePtr,
         dst: CuDevicePtr,
         batch: usize,
@@ -17104,19 +17104,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "interpolate_bilinear_bf16",
                 self.cv()
                     .bilinear_interpolate_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("interpolate_bilinear_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "interpolate_bilinear_f16",
                 self.cv()
                     .bilinear_interpolate_nchw_f16
                     .ok_or_else(|| Self::missing_sym("interpolate_bilinear_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "interpolate_bilinear_f32",
                 self.cv()
                     .bilinear_interpolate_nchw_f32
@@ -17148,7 +17148,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn bicubic_interpolate_nchw(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         src: CuDevicePtr,
         dst: CuDevicePtr,
         batch: usize,
@@ -17161,19 +17161,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "interpolate_bicubic_bf16",
                 self.cv()
                     .bicubic_interpolate_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("interpolate_bicubic_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "interpolate_bicubic_f16",
                 self.cv()
                     .bicubic_interpolate_nchw_f16
                     .ok_or_else(|| Self::missing_sym("interpolate_bicubic_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "interpolate_bicubic_f32",
                 self.cv()
                     .bicubic_interpolate_nchw_f32
@@ -17204,7 +17204,7 @@ impl StrassenConvVaeOps {
 
     pub fn nchw_to_rgb8(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         src: CuDevicePtr,
         dst: CuDevicePtr,
         batch: usize,
@@ -17212,19 +17212,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "nchw_to_rgb8_bf16",
                 self.cv()
                     .nchw_to_rgb8_bf16
                     .ok_or_else(|| Self::missing_sym("nchw_to_rgb8_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "nchw_to_rgb8_f16",
                 self.cv()
                     .nchw_to_rgb8_f16
                     .ok_or_else(|| Self::missing_sym("nchw_to_rgb8_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "nchw_to_rgb8_f32",
                 self.cv()
                     .nchw_to_rgb8_f32
@@ -17251,7 +17251,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn mul_spatial_gate_nchw(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         x: CuDevicePtr,
         gate: CuDevicePtr,
         out: CuDevicePtr,
@@ -17261,19 +17261,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "spatial_gate_bf16",
                 self.cv()
                     .mul_spatial_gate_nchw_bf16
                     .ok_or_else(|| Self::missing_sym("spatial_gate_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "spatial_gate_f16",
                 self.cv()
                     .mul_spatial_gate_nchw_f16
                     .ok_or_else(|| Self::missing_sym("spatial_gate_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "spatial_gate_f32",
                 self.cv()
                     .mul_spatial_gate_nchw_f32
@@ -17302,7 +17302,7 @@ impl StrassenConvVaeOps {
     #[allow(clippy::too_many_arguments)]
     pub fn adaptive_avg_pool2d_1x1(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         x: CuDevicePtr,
         out: CuDevicePtr,
         batch: usize,
@@ -17311,19 +17311,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "global_avg_pool2d_bf16",
                 self.cv()
                     .adaptive_avg_pool2d_1x1_bf16
                     .ok_or_else(|| Self::missing_sym("global_avg_pool2d_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "global_avg_pool2d_f16",
                 self.cv()
                     .adaptive_avg_pool2d_1x1_f16
                     .ok_or_else(|| Self::missing_sym("global_avg_pool2d_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "global_avg_pool2d_f32",
                 self.cv()
                     .adaptive_avg_pool2d_1x1_f32
@@ -17350,7 +17350,7 @@ impl StrassenConvVaeOps {
 
     pub fn mul_elementwise(
         &self,
-        dtype: crate::tensor::DType,
+        dtype: crate::DType,
         a: CuDevicePtr,
         b: CuDevicePtr,
         out: CuDevicePtr,
@@ -17358,19 +17358,19 @@ impl StrassenConvVaeOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let (name, f) = match dtype {
-            crate::tensor::DType::Bf16 => (
+            crate::DType::Bf16 => (
                 "mul_bf16",
                 self.cv()
                     .mul_bf16
                     .ok_or_else(|| Self::missing_sym("mul_bf16"))?,
             ),
-            crate::tensor::DType::Fp16 => (
+            crate::DType::Fp16 => (
                 "mul_f16",
                 self.cv()
                     .mul_f16
                     .ok_or_else(|| Self::missing_sym("mul_f16"))?,
             ),
-            crate::tensor::DType::F32 => (
+            crate::DType::F32 => (
                 "mul_f32",
                 self.cv()
                     .mul_f32
@@ -18193,7 +18193,7 @@ impl StrassenKernelOps {
         drop(temp_ws_guard);
         let executed = classify_cudnn_try_outcome(op_name, CudnnLaunchResult::Status(rc))?;
         if executed {
-            crate::v1::telemetry::inc_attn_cudnn9_gqa();
+            crate::telemetry::inc_attn_cudnn9_gqa();
         }
         Ok(executed)
     }

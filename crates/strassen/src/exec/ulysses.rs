@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::exec::graph::{DType, NodeId, OpGraph, OpKind};
 use crate::exec::kernels::PlanError;
 use crate::exec::planner::round_vmm_window;
-use crate::v1::engine::ProcessGroup;
+use crate::engine::ProcessGroup;
 
 /// Maximum distinct Ulysses workspace geometries cached concurrently per rank in `ProcessGroup`.
 pub const MAX_CACHED_ULYSSES_WORKSPACES: usize = 8;

@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::v1::adapter::QuantPolicy;
-use crate::v1::tensor::{DType, DimVec, Tensor};
+use crate::adapter::QuantPolicy;
+use crate::shape::DimVec;
+use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

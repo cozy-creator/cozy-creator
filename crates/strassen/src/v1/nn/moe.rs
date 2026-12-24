@@ -2014,7 +2014,7 @@ mod tests {
 
     use super::*;
     use crate::kernels::SmArch;
-    use crate::v1::engine::Engine;
+    use crate::engine::Engine;
     use crate::v1::weights::WeightLoader;
 
     fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {

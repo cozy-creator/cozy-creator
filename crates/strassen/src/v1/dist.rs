@@ -14,7 +14,8 @@ use crate::v1::ctx::StepCtx;
 use crate::v1::nn::ops::contiguous;
 use crate::v1::nn::ops::{cat, copy_into};
 use crate::v1::nn::rope::RopeTable;
-use crate::v1::tensor::{DType, IntoShape, Layout, Tensor};
+use crate::shape::{IntoShape, Layout};
+use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
 
 /// Balanced per-rank sequence shard descriptor matching [`crate::dist::UlyssesPlan`].
@@ -298,7 +299,7 @@ fn alloc_zeroed_scratch(ctx: &StepCtx, shape: impl IntoShape, dtype: DType) -> R
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_all_to_all_seq_to_heads(ctx: &StepCtx, pg: &crate::v1::engine::ProcessGroup, plan: &UlyssesPlan, src: &Tensor, dst: &Tensor) -> Result<()> {
+fn cuda_all_to_all_seq_to_heads(ctx: &StepCtx, pg: &crate::engine::ProcessGroup, plan: &UlyssesPlan, src: &Tensor, dst: &Tensor) -> Result<()> {
     let cuda = ctx.engine().cuda_inner()?;
     let (p, rank, eb) = (plan.world_size(), pg.rank(), src.dtype().byte_size());
     for dst_rank in 0..p {
@@ -316,7 +317,7 @@ fn cuda_all_to_all_seq_to_heads(ctx: &StepCtx, pg: &crate::v1::engine::ProcessGr
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_all_to_all_heads_to_seq(ctx: &StepCtx, pg: &crate::v1::engine::ProcessGroup, plan: &UlyssesPlan, o_heads: &Tensor, out_seq: &mut Tensor) -> Result<()> {
+fn cuda_all_to_all_heads_to_seq(ctx: &StepCtx, pg: &crate::engine::ProcessGroup, plan: &UlyssesPlan, o_heads: &Tensor, out_seq: &mut Tensor) -> Result<()> {
     let cuda = ctx.engine().cuda_inner()?;
     let (p, rank, eb, d, h_total) = (plan.world_size(), pg.rank(), o_heads.dtype().byte_size(), plan.head_dim(), plan.num_heads());
     let o_c = contiguous(ctx, o_heads)?;
@@ -352,7 +353,7 @@ fn cuda_all_to_all_heads_to_seq(ctx: &StepCtx, pg: &crate::v1::engine::ProcessGr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::engine::ProcessGroup;
+    use crate::engine::ProcessGroup;
 
     #[test]
     fn sequence_shard_single_rank_and_simulated_cpu_multi_rank_roundtrip() {

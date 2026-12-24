@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(feature = "cuda", test))]
 use crate::exec::graph::GraphFingerprint;
 #[cfg(any(feature = "cuda", test))]
-use crate::v1::engine::GraphSlotLease;
+use crate::engine::GraphSlotLease;
 
 /// Default cap on live captured CUDA Graphs cached per [`super::LiveExecBackend`].
 #[cfg(any(feature = "cuda", test))]
@@ -347,7 +347,7 @@ mod tests {
     use crate::exec::graph::{DType, TensorDesc};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
-    use crate::v1::engine::{Engine, GraphSlotTable};
+    use crate::engine::{Engine, GraphSlotTable};
     use std::sync::Arc;
 
     fn wkey(name: &str) -> WeightKey {

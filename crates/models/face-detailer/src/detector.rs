@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{self, Conv2dConfig};
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::{DType, Layout};
+use strassen::tensor::Tensor;
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 
 use crate::{FaceDetailerError, Result};

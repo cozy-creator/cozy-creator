@@ -11,8 +11,10 @@ use strassen::nn::{
     add_in_place, broadcast_channel_add_in_place, clamp_in_place, contiguous, copy_into,
     kaiser_sinc_resample1d, scale_in_place, snake_beta, unary,
 };
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::{DType, Layout};
+use strassen::tensor::Tensor;
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 
 use crate::{Error, Result};
 

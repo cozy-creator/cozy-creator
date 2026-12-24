@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{DType, WeightEncoding};
-use crate::v1::adapter::{LoraDelta, LoraEpochDigest, LoraSet};
-use crate::v1::engine::Engine;
+use crate::adapter::{LoraDelta, LoraEpochDigest, LoraSet};
+use crate::engine::Engine;
 
 /// Default host-memory budget for [`BakedWeightCache`] (`2 GiB`).
 pub const DEFAULT_BAKED_WEIGHT_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -976,7 +976,7 @@ fn map_cuda_bake_err(context: &str, requested: usize, err: crate::Error) -> Exec
 
 #[cfg(feature = "cuda")]
 fn pack_single_delta_factors(
-    d: &crate::v1::adapter::LoraDelta<'_>,
+    d: &crate::adapter::LoraDelta<'_>,
     scale: f32,
     out_features: usize,
     in_features: usize,
@@ -1025,7 +1025,7 @@ fn pack_single_delta_factors(
 fn compute_int8_convrot_dora_row_gains(
     packed: &[u8],
     scale_off: usize,
-    d: &crate::v1::adapter::LoraDelta<'_>,
+    d: &crate::adapter::LoraDelta<'_>,
     mag: &[f32],
     out_features: usize,
     in_features: usize,
@@ -1379,7 +1379,7 @@ fn bake_dense_lora_cuda(
                     let zeros_rg = vec![0u8; out_features * 4];
                     rg_buf.upload_sync(&zeros_rg, stream).map_err(map_err)?;
                     cv.mul_spatial_gate_nchw(
-                        crate::tensor::DType::F32,
+                        crate::DType::F32,
                         delta_buf.ptr(),
                         rg_buf.ptr(),
                         delta_buf.ptr(),
@@ -1411,7 +1411,7 @@ fn bake_dense_lora_cuda(
                 }
                 rg_buf.upload_sync(&keep_bytes, stream).map_err(map_err)?;
                 cv.mul_spatial_gate_nchw(
-                    crate::tensor::DType::F32,
+                    crate::DType::F32,
                     w_f32_buf.ptr(),
                     rg_buf.ptr(),
                     w_f32_buf.ptr(),
@@ -1428,7 +1428,7 @@ fn bake_dense_lora_cuda(
                 }
                 rg_buf.upload_sync(&mag_bytes, stream).map_err(map_err)?;
                 cv.mul_spatial_gate_nchw(
-                    crate::tensor::DType::F32,
+                    crate::DType::F32,
                     delta_buf.ptr(),
                     rg_buf.ptr(),
                     delta_buf.ptr(),
@@ -1529,7 +1529,7 @@ fn bake_int8_convrot_lora_cuda_in_place(
 ) -> Result<(), ExecError> {
     let base_packed_bytes: &[u8] = &*packed_io;
     use crate::cuda_ffi::{DeviceBuf, LoraBakeDeltaArgs};
-    use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
+    use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
 
     let ctx_name = format!("gpu_int8_convrot_lora_bake({module_key})");
     let ctx_err = |detail: String| ExecError::Backend {
@@ -1866,7 +1866,7 @@ fn bake_fp8_rowwise_lora_cuda(
     scratch: Option<&PreallocatedCudaBakeScratch>,
 ) -> Result<Vec<u8>, ExecError> {
     use crate::cuda_ffi::{DeviceBuf, LoraBakeDeltaArgs};
-    use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
+    use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
 
     let ctx_name = format!("gpu_fp8_rowwise_lora_bake({module_key})");
     let ctx_err = |detail: String| ExecError::Backend {
@@ -2023,7 +2023,7 @@ fn bake_nvfp4_lora_cuda(
     scratch: Option<&PreallocatedCudaBakeScratch>,
 ) -> Result<Vec<u8>, ExecError> {
     use crate::cuda_ffi::{DeviceBuf, LoraBakeDeltaArgs};
-    use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
+    use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
 
     let ctx_name = format!("gpu_nvfp4_lora_bake({module_key})");
     let ctx_err = |detail: String| ExecError::Backend {
@@ -2183,7 +2183,7 @@ fn bake_nvfp4_lora_cuda(
 
 #[cfg(feature = "cuda")]
 fn pack_stacked_lora_factors(
-    deltas: &[crate::v1::adapter::LoraDelta<'_>],
+    deltas: &[crate::adapter::LoraDelta<'_>],
     out_features: usize,
     in_features: usize,
     ctx_name: &str,
@@ -2830,7 +2830,7 @@ fn bake_int8_convrot_cpu(
             merged_rot[c] = f32::from(src_row[c] as i8) * old_scale;
         }
         // Apply deltas sequentially in the orthonormal rotated basis so DoRA matches
-        // `v1::adapter::apply_deltas_f64` verbatim for all `strength` values and stacks.
+        // `adapter::apply_deltas_f64` verbatim for all `strength` values and stacks.
         for d in &deltas {
             delta_row.fill(0.0);
             let rank = d.rank;
@@ -3535,7 +3535,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
-    use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+    use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
 
     fn f32_bytes(vals: &[f32]) -> Vec<u8> {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()

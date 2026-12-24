@@ -7,7 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::tensor::DType;
+use crate::DType;
+use crate::exec::ggml_types::{
+    GGML_BLOCK_Q8_1_BYTES, GGML_MMID_TILE_SPEC_BYTES,
+    GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1, GgmlGluOp, GgmlRopeMode, GgmlType,
+};
 use crate::v1::ctx::StepCtx;
 use crate::v1::tensor::Tensor;
 use crate::{Error, Result};
@@ -17,217 +21,6 @@ use crate::cuda_ffi::{
     GgmlFattnVecLaunch, GgmlGdnLaunch, GgmlMmqLaunch, GgmlMmvqLaunch, GgmlRopeLaunch,
     GgmlSsmConvLaunch, GgmlSsmConvStateLaunch, GgmlTopkMoeLaunch,
 };
-
-/// Upstream `MATRIX_ROW_PADDING` required by `ggml-cuda` Q8_1 / MMQ activation quantization
-/// and as trailing zero-padding at the end of quantized weight slabs.
-pub const GGML_MATRIX_ROW_PADDING: usize = 512;
-
-/// Elements per `block_q8_1` activation block (`QK8_1`).
-pub const GGML_QK8_1: usize = 32;
-
-/// Byte size of one `block_q8_1` (`half2 ds` + `int8_t qs[32]`).
-pub const GGML_BLOCK_Q8_1_BYTES: usize = 36;
-
-/// Byte size of one `ggml_cuda_mm_id_tile_spec` struct (`mmid.cuh`).
-pub const GGML_MMID_TILE_SPEC_BYTES: usize = 16;
-
-/// Maximum dense or MoE batch size accepted by `mmvq` (`MMVQ_MAX_BATCH_SIZE`).
-pub const GGML_MMVQ_MAX_BATCH_SIZE: usize = 8;
-
-/// Exact `enum ggml_type` discriminants locked to `llama.cpp` `b13235`
-/// (`6790357d4f99d81e3ead72b4e7f64e33467d6066`, verified by compile-time `static_assert`s
-/// in `crates/strassen-kernels/csrc/shims/ggml_cuda_stubs.cpp`).
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GgmlType {
-    F32 = 0,
-    F16 = 1,
-    Q4_0 = 2,
-    Q4_1 = 3,
-    Q5_0 = 6,
-    Q5_1 = 7,
-    Q8_0 = 8,
-    Q8_1 = 9,
-    Q4K = 12,
-    Q5K = 13,
-    Q6K = 14,
-    I32 = 26,
-    Bf16 = 30,
-    F8E4m3 = 43,
-}
-
-impl GgmlType {
-    /// Raw `enum ggml_type` discriminant passed across the C-ABI boundary.
-    #[inline]
-    pub const fn as_raw(self) -> i32 {
-        self as i32
-    }
-
-    /// Decode a raw `enum ggml_type` discriminant.
-    #[inline]
-    pub const fn from_raw(raw: i32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::F32),
-            1 => Some(Self::F16),
-            2 => Some(Self::Q4_0),
-            3 => Some(Self::Q4_1),
-            6 => Some(Self::Q5_0),
-            7 => Some(Self::Q5_1),
-            8 => Some(Self::Q8_0),
-            9 => Some(Self::Q8_1),
-            12 => Some(Self::Q4K),
-            13 => Some(Self::Q5K),
-            14 => Some(Self::Q6K),
-            26 => Some(Self::I32),
-            30 => Some(Self::Bf16),
-            43 => Some(Self::F8E4m3),
-            _ => None,
-        }
-    }
-
-    /// Map a dense Strassen [`DType`] to its matching [`GgmlType`].
-    #[inline]
-    pub const fn from_dtype(dtype: DType) -> Option<Self> {
-        match dtype {
-            DType::F32 => Some(Self::F32),
-            DType::Fp16 => Some(Self::F16),
-            DType::Bf16 => Some(Self::Bf16),
-            DType::I32 => Some(Self::I32),
-            DType::Fp8E4m3 => Some(Self::F8E4m3),
-            _ => None,
-        }
-    }
-
-    /// Elements per quantization block (`ggml_blck_size`).
-    #[inline]
-    pub const fn block_size(self) -> usize {
-        match self {
-            Self::F32 | Self::F16 | Self::I32 | Self::Bf16 | Self::F8E4m3 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
-            Self::Q4K | Self::Q5K | Self::Q6K => 256,
-        }
-    }
-
-    /// Bytes per quantization block (`ggml_type_size`).
-    #[inline]
-    pub const fn type_size(self) -> usize {
-        match self {
-            Self::F8E4m3 => 1,
-            Self::F16 | Self::Bf16 => 2,
-            Self::F32 | Self::I32 => 4,
-            Self::Q4_0 => 18,
-            Self::Q4_1 => 20,
-            Self::Q5_0 => 22,
-            Self::Q5_1 => 24,
-            Self::Q8_0 => 34,
-            Self::Q8_1 => 36,
-            Self::Q4K => 144,
-            Self::Q5K => 176,
-            Self::Q6K => 210,
-        }
-    }
-
-    /// Whether this type is a block-quantized GGUF format.
-    #[inline]
-    pub const fn is_quantized(self) -> bool {
-        self.block_size() > 1
-    }
-
-    /// Whether this type is instantiated in vendored `mmvq` / `mmq`.
-    #[inline]
-    pub const fn is_mmvq_mmq_weight(self) -> bool {
-        matches!(
-            self,
-            Self::Q4_0
-                | Self::Q4_1
-                | Self::Q5_0
-                | Self::Q5_1
-                | Self::Q8_0
-                | Self::Q4K
-                | Self::Q5K
-                | Self::Q6K
-        )
-    }
-
-    /// Whether fused gate/up/GLU MMQ is supported for this weight type (`!fallback`).
-    #[inline]
-    pub const fn is_mmq_fusion_supported(self) -> bool {
-        matches!(self, Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8_0)
-    }
-
-    /// Whether this type is instantiated as a KV cache type in vendored `fattn-vec`.
-    #[inline]
-    pub const fn is_fattn_kv(self) -> bool {
-        matches!(
-            self,
-            Self::F16 | Self::Bf16 | Self::Q8_0 | Self::Q4_0 | Self::F8E4m3
-        )
-    }
-
-    /// Exact byte size of one contiguous row of `cols` elements.
-    pub fn row_bytes(self, cols: usize) -> Result<usize> {
-        let blck = self.block_size();
-        if cols == 0 || !cols.is_multiple_of(blck) {
-            return Err(Error::Config(format!(
-                "ggml {:?}: row length {cols} must be a positive multiple of block_size {blck}",
-                self
-            )));
-        }
-        (cols / blck)
-            .checked_mul(self.type_size())
-            .ok_or_else(|| Error::Config(format!("ggml {:?}: row_bytes overflow for cols={cols}", self)))
-    }
-
-    /// Pad inner dimension `cols` up to `GGML_MATRIX_ROW_PADDING` (`512`) for Q8_1 / MMQ activations.
-    #[inline]
-    pub const fn padded_k(cols: usize) -> usize {
-        cols.div_ceil(GGML_MATRIX_ROW_PADDING) * GGML_MATRIX_ROW_PADDING
-    }
-
-    /// Exact byte size of one padded `block_q8_1` activation row for `mmvq`.
-    #[inline]
-    pub const fn q8_1_row_bytes(cols: usize) -> usize {
-        (Self::padded_k(cols) / GGML_QK8_1) * GGML_BLOCK_Q8_1_BYTES
-    }
-
-    /// Exact byte size of an MMQ `block_q8_1_mmq` activation buffer for `rows` rows of `cols`
-    /// elements plus `src1_pad_bytes` from [`ggml_mmq_workspace_bytes`].
-    #[inline]
-    pub const fn mmq_q8_1_bytes(cols: usize, rows: usize, src1_pad_bytes: usize) -> usize {
-        Self::q8_1_row_bytes(cols) * rows + src1_pad_bytes
-    }
-
-    /// Trailing zero-padding bytes recommended at the tail of packed quantized weight slabs
-    /// so vectorized `ggml-cuda` loads never touch unmapped pages.
-    #[inline]
-    pub const fn weight_tail_bytes() -> usize {
-        GGML_MATRIX_ROW_PADDING
-    }
-}
-
-/// Exact `enum ggml_glu_op` discriminants (`llama.cpp` `b13235`).
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GgmlGluOp {
-    Reglu = 0,
-    Geglu = 1,
-    Swiglu = 2,
-    SwigluOai = 3,
-    GegluErf = 4,
-    GegluQuick = 5,
-    SwigluClamp = 6,
-}
-
-/// Exact `GGML_ROPE_TYPE_*` mode bitmask values (`llama.cpp` `b13235`).
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GgmlRopeMode {
-    Normal = 0,
-    Neox = 2,
-    MRope = 8,
-    Vision = 24,
-    IMRope = 40,
-}
 
 /// Optional fused gate/bias/GLU arguments for [`ggml_mmvq`] and [`ggml_moe_mmvq`].
 #[derive(Debug, Clone, Copy)]
@@ -3677,6 +3470,7 @@ pub fn f32_to_fp8_e4m3fn_cpu(v: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::ggml_types::GGML_MATRIX_ROW_PADDING;
 
     #[test]
     fn ggml_type_discriminants_and_block_sizes_match_llama_b13235() {
@@ -3776,7 +3570,7 @@ mod tests {
 
     #[test]
     fn ggml_moe_mmq_validates_inputs_and_fusion_before_cuda_dispatch() {
-        let engine = crate::v1::engine::Engine::cpu(crate::SmArch::Sm89);
+        let engine = crate::engine::Engine::cpu(crate::SmArch::Sm89);
         let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
         let (e, n, k, t, top_k) = (8, 128, 256, 4, 2);
         let w_bytes = e * n * GgmlType::Q4K.row_bytes(k).unwrap();
@@ -3809,7 +3603,7 @@ mod tests {
 
     #[test]
     fn qwen4_hc_grouped_rms_norm_q8_1_pre_and_post_parity() {
-        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 4 << 20).unwrap();
+        let ctx = StepCtx::with_engine(crate::engine::Engine::cpu(crate::SmArch::Sm89), 4 << 20).unwrap();
         let (nt, hc, d) = (2, 3, 4);
         let x_d: Vec<f32> = (0..nt * hc * d).map(|i| (i as f32 - 11.0) * 0.25).collect();
         let w_d: Vec<f32> = (0..hc * d).map(|i| 0.1 * i as f32).collect();
@@ -3857,7 +3651,7 @@ mod tests {
 
     #[test]
     fn qwen4_qsa_pool_norm_scatter_lightning_indexer_and_mask_tail_parity() {
-        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 4 << 20).unwrap();
+        let ctx = StepCtx::with_engine(crate::engine::Engine::cpu(crate::SmArch::Sm89), 4 << 20).unwrap();
         let (m, d, kpool, kv_cap, np) = (8, 4, 4, 16, 4);
         let (k_raw, mut d_pos, kw) = (ctx.alloc([m, d], DType::F32).unwrap(), ctx.alloc([m], DType::I32).unwrap(), ctx.alloc([d], DType::F32).unwrap());
         ctx.engine().write_tensor_f32_cpu(&k_raw, &(0..m * d).map(|i| (i as f32 + 1.0) * 0.25).collect::<Vec<_>>()).unwrap();

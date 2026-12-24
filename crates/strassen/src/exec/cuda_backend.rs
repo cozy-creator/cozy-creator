@@ -79,8 +79,8 @@ use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(feature = "cuda")]
 use crate::exec::ulysses::UlyssesShardPlan;
 use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
-use crate::v1::engine::{Engine, ProcessGroup};
+use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::engine::{Engine, ProcessGroup};
 
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
@@ -94,13 +94,13 @@ use crate::exec::delta_net::{
     DeltaNetBatchInputs, DeltaNetSpec, RowMask, delta_net_forward_f32, stable_softplus_f32,
 };
 #[cfg(feature = "cuda")]
-use crate::v1::engine::CudaEngineInner;
+use crate::engine::CudaEngineInner;
 #[cfg(any(feature = "cuda", test))]
-use crate::v1::engine::GraphSlotKey;
+use crate::engine::GraphSlotKey;
 #[cfg(feature = "cuda")]
-use crate::v1::graph::CaptureSegmentError;
+use crate::engine::CaptureSegmentError;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ggml::{
+use crate::exec::ggml_types::{
     GGML_BLOCK_Q8_1_BYTES, GGML_MMID_TILE_SPEC_BYTES, GGML_MMVQ_MAX_BATCH_SIZE, GGML_QK8_1,
     GgmlGluOp, GgmlRopeMode, GgmlType,
 };
@@ -632,7 +632,7 @@ mod graph_lease_tests {
         CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS, graph_slot_key,
     };
     use crate::exec::graph::GraphFingerprint;
-    use crate::v1::engine::GraphSlotTable;
+    use crate::engine::GraphSlotTable;
 
     #[test]
     fn zero_max_graph_slots_declines_cleanly_without_out_of_range_slot() {

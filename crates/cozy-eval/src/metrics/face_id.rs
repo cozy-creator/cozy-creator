@@ -24,9 +24,9 @@ use face_swap::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen::tensor::DType;
+use strassen::DType;
 use strassen::engine::Engine;
-use strassen::tensor::DimVec;
+use strassen::shape::DimVec;
 use strassen::weights::WeightLoader;
 use strassen_media::{CropRegion, RgbImage, RoundingMode, crop_rgb_u8, resize_bilinear_rgb8};
 
@@ -1144,7 +1144,7 @@ fn infer_arcface_config(map: &TensorMap) -> ArcFaceConfig {
 mod config_inference_tests {
     use super::*;
 
-    fn map_from_manifest(manifest: &strassen::weights::WeightManifest) -> TensorMap {
+    fn map_from_manifest(manifest: &strassen::manifest::WeightManifest) -> TensorMap {
         let mut map = TensorMap::new();
         for entry in &manifest.weights {
             map.insert(entry.key.clone(), (Vec::new(), entry.shape.clone(), entry.dtype));
