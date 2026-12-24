@@ -248,6 +248,7 @@ def half(p, tag):
                     for u, v in struct.iter_unpack(fmt + "2I", b[at:at + 8] + old): x = (x + u + y) & 0xffffffff; y = (y + v + x) & 0xffffffff
                     if (x, y) == struct.unpack(">2I", b[at + 16:at + 24]): made = f"the broken frame is page {n}, last of its save: {bool(whole)}, and is whole again"; break
             zeros = [k for k in range(len(b) // 4096) if not any(b[k * 4096:k * 4096 + 4096])]
+            kind = lambda was: {2: "index", 10: "index", 5: "table", 13: "table"}.get(was[0], "other"); say(f"  {tag}: {kept.name}: the cut save's pages, whether a whole save has them too, what they are, and whether the database has them so now:", [(n, n in seen, kind(was), there(n) == was) for n, was in sorted(cut.items())][:12])
             say(f"  {tag}: {name}: {commits} whole saves to {end}, then {len(cut)} pages of one cut away; of those {len(copied)} are in the database, {len(mixed)} with nothing in the log over them: {mixed[:8]}; blocks of zeros {zeros[:3]} of {len(b) // 4096}; {made}"); HALF.setdefault(name, []).append((len(cut), len(copied), len(mixed)))
 def change(p, side, kind, i, saved):
     """A new key, then decrypted: both read every file of the project. Is each saved edit still there, and does it run?"""
