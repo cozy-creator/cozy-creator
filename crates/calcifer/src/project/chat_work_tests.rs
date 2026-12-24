@@ -697,6 +697,32 @@ fn a_stop_as_an_answer_lands_ends_it() {
     });
 }
 
+/// One canceled by its run's number, as the CLI does it, is stopped all the same: with nothing said yet, the answer it goes on from offers
+/// that again, and if its machine was done before it heard, it does nothing it calls for.
+#[test]
+fn an_answer_canceled_by_its_run_is_stopped() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        chat.does("Look", &[("read_box", json!({"name": "shot_1"}))]).await;
+        chat.till(|chat| chat.went_on(&id_of(1)) && chat.work().is_empty()).await;
+        assert_eq!(chat.turn(&id_of(1)).ended, "");
+        let walk = Walk::new(&chat.api, &chat.project);
+        let key = sent(&chat.project, turn(2, 2, Some(1), ""), false);
+        walk.land(&key, &super::Run { cancel_requested: true, ..ended(RunStatus::Canceled, None) }).unwrap_err();
+        assert_eq!(chat.turn(&id_of(1)).ended, "You stopped it.");
+
+        let mut version = turn(3, 3, Some(1), "Write it");
+        version.turn.as_mut().unwrap().functions = all().into_iter().map(str::to_owned).collect();
+        let key = sent(&chat.project, version, false);
+        walk.land(&key, &super::Run { cancel_requested: true, ..calling(&[("write_box", json!({"name": "after", "text": "Never"}))]) }).unwrap();
+        assert_eq!(chat.work(), []);
+        let late = chat.turn(&id_of(3));
+        assert_eq!((late.did["call_0"].output.as_str(), late.ended.as_str()), ("Not done: the person stopped it.", "You stopped it."));
+        assert!(chat.boxes().iter().all(|(name, _)| name != "after"));
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// One that gets nowhere, or on and on, stops and says so, and goes on when its person says.
 #[test]
 fn it_stops_when_it_gets_nowhere() {

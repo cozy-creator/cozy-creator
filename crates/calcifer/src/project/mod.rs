@@ -7424,6 +7424,9 @@ impl Walk {
                     if let Some(version) = failed_version.clone() {
                         held.list(Version { number, ..version });
                     }
+                    if let (RunStatus::Canceled, true, Some(answer)) = (run.status, run.cancel_requested, pending.version.turn.as_ref().and_then(|turn| turn.after.as_ref())) {
+                        chat_work::stopped_after(lock, &name, answer);
+                    }
                 })?;
                 Ok(true)
             })?;
@@ -7536,7 +7539,7 @@ impl Walk {
         let list_away = |lock: &mut Lock, listed: &mut Version, sent: Option<&Pending>| {
             let number = listed.number;
             match &mut listed.turn {
-                Some(turn) if calls && (stopped || sent.is_some_and(|sent| sent.stopped)) => turn.halted(chat_work::STOPPED.0, chat_work::STOPPED.1),
+                Some(turn) if calls && (stopped || run.cancel_requested || sent.is_some_and(|sent| sent.stopped)) => turn.halted(chat_work::STOPPED.0, chat_work::STOPPED.1),
                 Some(_) if calls => drop(lock.walk.works.insert(id.clone(), chat_work::Work::of(&pending, run))),
                 _ => {}
             }

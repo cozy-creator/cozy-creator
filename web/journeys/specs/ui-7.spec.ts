@@ -146,6 +146,9 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     const notes = () => (runCozy(["get"], proj.projectDir).match(/note_\d+/g) ?? []).length
     await ask(page, "Write ten boxes of words, note_1 to note_10, one call at a time, each a different four-line poem about the lake.")
     await expect(did(page).filter({ hasText: /^Made note_/ })).not.toHaveCount(0, { timeout: 300_000 })
+    // As its next answer has a run and hasn't said a word.
+    const next = chat(page).locator("article[data-went-on][data-writing]:not(:has(.chat-answer > .md))").filter({ hasNotText: "Waiting…" })
+    await expect(next).toHaveCount(1, { timeout: 300_000 })
     await chat(page).getByRole("button", { name: "Stop" }).click()
     await expect(send(page)).toBeVisible({ timeout: 60_000 })
     const made = notes()
@@ -154,6 +157,7 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     expect(made).toBeLessThan(10)
     const goOn = chat(page).getByRole("button", { name: "Go on" })
     await expect(goOn).toBeVisible()
+    await expect(chat(page)).toContainText("You stopped it.")
     await shots.snap(page, "stopped")
     await goOn.click()
     await expect(chat(page).getByRole("button", { name: "Stop" })).toBeVisible()

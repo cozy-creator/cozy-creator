@@ -495,12 +495,15 @@ pub(super) fn stopped(folder: &Folder, before: &Lock, wanted: &dyn Fn(&str, &str
         return Ok(());
     }
     folder.update_lock(|lock| {
-        for (name, answer) in from {
-            if let Some(turn) = turn_of(lock, name, answer).filter(|turn| turn.own().next().is_some()) {
-                STOPPED.1.clone_into(&mut turn.ended);
-            }
-        }
+        from.into_iter().for_each(|(name, answer)| stopped_after(lock, name, answer));
     })
+}
+
+/// One going on from answer `answer` of chat `name` was stopped before it said anything: `answer` offers that again.
+pub(super) fn stopped_after(lock: &mut Lock, name: &str, answer: &str) {
+    if let Some(turn) = turn_of(lock, name, answer).filter(|turn| turn.own().next().is_some()) {
+        STOPPED.1.clone_into(&mut turn.ended);
+    }
 }
 
 /// `takes`, and what goes on from any of them by now: a chat stopped at an answer it has just gone on from stops there too.

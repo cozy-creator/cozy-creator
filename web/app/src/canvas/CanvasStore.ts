@@ -4006,7 +4006,8 @@ export class CanvasStore {
     if (!rec || !asset || !project) return
     if (take.id && suppressedTakesOf(rec).has(take.id)) return
     const id = rec.id
-    const run = take.run
+    // A chat's answer by its take: that also stops what it calls for, and offers to go on (cl-1486).
+    const run = take.id && this.chatOf(name) ? undefined : take.run
     const priorRun = run !== undefined ? (this.runs.get(run) ?? (rec.run?.number === run ? rec.run : undefined)) : undefined
     if (priorRun && (priorRun.cancel_requested || settled(priorRun))) return
 
