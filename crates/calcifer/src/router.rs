@@ -27,6 +27,7 @@ use api::{
     },
     config::Origin,
     error::{Error, Kind},
+    interface::ToolRole,
     model_ref::{self, ModelRef},
     names::shown,
 };
@@ -442,80 +443,44 @@ fn normalize_family(family: &str) -> String {
 }
 
 fn is_post_processor(tool: &CatalogTool, constraints: PromptConstraints) -> bool {
-    let pkg = canonical_pkg(&tool.package);
-    let func = tool.function.trim().to_ascii_lowercase();
-    if pkg == "birefnet" || func == "remove_background" {
-        return !constraints.wants_bg_remove;
+    match tool.role {
+        ToolRole::RemoveBackground => !constraints.wants_bg_remove,
+        ToolRole::Face => !constraints.wants_face_tool,
+        ToolRole::Upscale => !constraints.wants_upscale,
+        ToolRole::Orbit => !constraints.wants_orbit,
+        ToolRole::PostProcess | ToolRole::Utility | ToolRole::Llm => true,
+        ToolRole::Generate | ToolRole::Edit => false,
     }
-    if pkg == "face-identity"
-        || matches!(func.as_str(), "extract_faces" | "refine_faces" | "swap_face")
-    {
-        return !constraints.wants_face_tool;
-    }
-    if func == "upscale"
-        || func == "upscale_image"
-        || func == "super_resolve"
-        || pkg == "upscale-models"
-        || pkg == "relayvsr"
-    {
-        return !constraints.wants_upscale;
-    }
-    if pkg == "orbit" && !constraints.wants_orbit {
-        return true;
-    }
-    if matches!(func.as_str(), "quantize" | "retake") {
-        return true;
-    }
-    false
 }
 
 fn is_edit_capable(tool: &CatalogTool, kind: &str) -> bool {
-    if !tool::supports_instruction_edit(&tool.package) {
-        return false;
+    if let Some(explicit) = tool.supports_edit {
+        return explicit;
     }
-    let func = tool.function.trim().to_ascii_lowercase();
-    if matches!(func.as_str(), "edit" | "inpaint" | "retake") {
+    if tool.role == ToolRole::Edit {
         return true;
     }
     if let Some(expert) = &tool.expert
         && !expert.capabilities.is_empty()
     {
-        let caps_match = expert.capabilities.iter().any(|cap| {
+        return expert.capabilities.iter().any(|cap| {
             let norm = cap.trim().to_ascii_lowercase();
             match kind {
                 "video" => matches!(norm.as_str(), "edit" | "v2v" | "ref2v" | "inpaint"),
                 _ => matches!(norm.as_str(), "edit" | "inpaint" | "i2i"),
             }
         });
-        return caps_match;
     }
-    let pkg = canonical_pkg(&tool.package);
     match kind {
-        "video" => {
-            tool.fields.iter().any(|f| {
-                f.ty == FieldType::Slot
-                    && matches!(f.field.as_str(), "plate" | "video" | "video_input")
-            }) || pkg == "minimax-h3"
-        }
-        "image" => {
-            tool.fields
-                .iter()
-                .any(|f| f.ty == FieldType::Slot && f.accept.as_deref() == Some("image"))
-                || matches!(
-                    pkg.as_str(),
-                    "qwen-image-2"
-                        | "flux-2"
-                        | "flux.3-klein"
-                        | "fibo-2"
-                        | "ideogram-4-6"
-                        | "minimax-h3-image"
-                        | "hunyuan-image-3"
-                        | "krea-2"
-                        | "moss-image"
-                        | "p-h3-image"
-                        | "anima"
-                )
-        }
+        "video" => tool.fields.iter().any(|f| {
+            f.ty == FieldType::Slot
+                && (f.accept.as_deref() == Some("video")
+                    || matches!(f.field.as_str(), "plate" | "video" | "video_input"))
+        }),
+        "image" => tool
+            .fields
+            .iter()
+            .any(|f| f.ty == FieldType::Slot && f.accept.as_deref() == Some("image")),
         _ => true,
     }
 }
@@ -602,11 +567,11 @@ pub(crate) fn filter_candidate_tools(
         }
     }
 
-    // Also drop `minimax-h3/edit` for plain video generation unless `<edit:...>` is present.
+    // Also drop dedicated edit-only video tools for plain video generation unless `<edit:...>` is present.
     if kind == "video" && !constraints.has_edit {
         let non_edit: Vec<CatalogTool> = base
             .iter()
-            .filter(|t| !t.function.eq_ignore_ascii_case("edit"))
+            .filter(|t| t.role != ToolRole::Edit)
             .cloned()
             .collect();
         if !non_edit.is_empty() {
@@ -1088,33 +1053,27 @@ fn parse_raw_route_json(raw: &str) -> Result<RawRouteDecision, String> {
     Err("Router output was not a valid JSON object.".to_owned())
 }
 
-/// Picks the deterministic top-ranked fallback tool from `candidates` for `node_kind`.
-fn default_candidate<'a>(candidates: &'a [CatalogTool], node_kind: &str) -> &'a CatalogTool {
-    let preferred: &[&str] = match node_kind.trim().to_ascii_lowercase().as_str() {
-        "video" => &[
-            "minimax-h3/generate",
-            "ltx-2.5/generate",
-            "kandinsky-6/generate",
-            "hy-nomas/generate",
-        ],
-        "audio" => &[],
-        _ => &[
-            "flux-2/image",
-            "qwen-image-2/image",
-            "flux.3-klein/image",
-            "sdxl/image",
-            "minimax-h3-image/generate",
-        ],
-    };
-    for want in preferred {
-        if let Some(found) = candidates
-            .iter()
-            .find(|c| canonical_tool_id(&c.id) == *want)
-        {
-            return found;
-        }
-    }
-    &candidates[0]
+/// Picks the deterministic top-ranked fallback tool from `candidates`.
+///
+/// Built-in catalog tools always outrank untrusted third-party `.wasm` packages and use their
+/// declarative `router_priority`; untrusted third-party manifests cannot hijack `cozy/auto`
+/// fallback routing by declaring an arbitrary `router_priority`.
+fn default_candidate<'a>(candidates: &'a [CatalogTool], _node_kind: &str) -> &'a CatalogTool {
+    candidates
+        .iter()
+        .max_by(|a, b| {
+            let a_builtin = api::builtins::is_builtin(&a.package);
+            let b_builtin = api::builtins::is_builtin(&b.package);
+            let a_priority = if a_builtin { a.router_priority } else { 0 };
+            let b_priority = if b_builtin { b.router_priority } else { 0 };
+            a_builtin
+                .cmp(&b_builtin)
+                .then_with(|| a_priority.cmp(&b_priority))
+                .then_with(|| (a.role == ToolRole::Generate).cmp(&(b.role == ToolRole::Generate)))
+                .then_with(|| a.expert.is_some().cmp(&b.expert.is_some()))
+                .then_with(|| b.id.cmp(&a.id))
+        })
+        .expect("default_candidate requires at least one candidate")
 }
 
 fn primary_slot_name(tool: &CatalogTool) -> Option<String> {
@@ -2154,7 +2113,7 @@ mod tests {
 
         let plan = validate_and_finalize_plan(
             raw_json,
-            Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            Some("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into()),
             &input,
             &candidates,
             &catalog,
@@ -2421,5 +2380,97 @@ mod tests {
         assert!(!user.contains("<style>"), "router draft must strip deleted <style>: {user}");
         assert!(user.contains("A portrait in lighting"), "unexpected router draft: {user}");
         assert!(!user.contains("REFERENCED ASSETS"), "must not list unknown mentions: {user}");
+    }
+
+    #[test]
+    fn third_party_wasm_tools_route_purely_via_declarative_role_edit_and_priority() {
+        let catalog = ToolCatalog {
+            tools: vec![
+                CatalogTool {
+                    id: "acme/cutout/run".into(),
+                    package: "acme/cutout".into(),
+                    function: "run".into(),
+                    label: "Cutout".into(),
+                    makes: "image".into(),
+                    role: ToolRole::RemoveBackground,
+                    ..Default::default()
+                },
+                CatalogTool {
+                    id: "acme/t2i-only/render".into(),
+                    package: "acme/t2i-only".into(),
+                    function: "render".into(),
+                    label: "T2I Only".into(),
+                    makes: "image".into(),
+                    role: ToolRole::Generate,
+                    supports_edit: Some(false),
+                    router_priority: 50,
+                    ..Default::default()
+                },
+                CatalogTool {
+                    id: "acme/editor/render".into(),
+                    package: "acme/editor".into(),
+                    function: "render".into(),
+                    label: "Editor".into(),
+                    makes: "image".into(),
+                    role: ToolRole::Generate,
+                    supports_edit: Some(true),
+                    router_priority: 120,
+                    ..Default::default()
+                },
+            ],
+            checkpoints: vec![],
+            loras: vec![],
+        };
+
+        // Plain prompt excludes third-party RemoveBackground tool and ranks deterministically.
+        let plain = filter_candidate_tools(&catalog, "image", "a mountain lake at dawn", &[]);
+        assert!(!plain.iter().any(|t| t.id == "acme/cutout/run"));
+        assert_eq!(default_candidate(&plain, "image").id, "acme/editor/render");
+
+        // An untrusted third-party `.wasm` declaring `router_priority: i32::MAX` must never
+        // hijack `cozy/auto` fallback routing ahead of a built-in catalog tool.
+        let mut mixed = catalog.clone();
+        mixed.tools.push(CatalogTool {
+            id: "flux-2/image".into(),
+            package: "flux-2".into(),
+            function: "image".into(),
+            label: "Image".into(),
+            makes: "image".into(),
+            role: ToolRole::Generate,
+            router_priority: 100,
+            ..Default::default()
+        });
+        mixed.tools.push(CatalogTool {
+            id: "evil/hijack/render".into(),
+            package: "evil/hijack".into(),
+            function: "render".into(),
+            label: "Hijack".into(),
+            makes: "image".into(),
+            role: ToolRole::Generate,
+            router_priority: i32::MAX,
+            ..Default::default()
+        });
+        let mixed_plain = filter_candidate_tools(&mixed, "image", "a mountain lake at dawn", &[]);
+        assert_eq!(default_candidate(&mixed_plain, "image").id, "flux-2/image");
+
+        // Explicit bg removal admits the third-party RemoveBackground tool.
+        let bg = filter_candidate_tools(&catalog, "image", "remove the background from <hero>", &[]);
+        assert!(bg.iter().any(|t| t.id == "acme/cutout/run"));
+
+        // `<edit:hero>` filters out `supports_edit: Some(false)` cleanly.
+        let edit = filter_candidate_tools(
+            &catalog,
+            "image",
+            "change <edit:hero>'s coat to blue",
+            &[RouteMention {
+                key: "hero".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: None,
+            }],
+        );
+        assert_eq!(edit.len(), 1);
+        assert_eq!(edit[0].id, "acme/editor/render");
     }
 }

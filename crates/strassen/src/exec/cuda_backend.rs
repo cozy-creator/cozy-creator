@@ -21494,8 +21494,10 @@ fn launch_cuda_kv_attention_masked_prefill(
         let kb_base = k_ptr + (bi * phys_sk * kv_pitch) as u64;
         let vb_base = v_ptr + (bi * phys_sk * kv_pitch) as u64;
         let ob_base = out_ptr + (bi * phys_sq * q_pitch) as u64;
-        for hi in 0..heads {
-            let kvh = hi / heads_per_kv.max(1);
+        // The query heads that share a K/V head go together: its copy serves them all, and so does a
+        // tile's mask.
+        for first in (0..heads).step_by(heads_per_kv.max(1)) {
+            let kvh = first / heads_per_kv.max(1);
             let kv_dst_k = if cast_code.is_some() { k_raw } else { k_f32 };
             let kv_dst_v = if cast_code.is_some() { v_raw } else { v_f32 };
             cuda.memcpy_2d_dtod_async(
@@ -21532,39 +21534,6 @@ fn launch_cuda_kv_attention_masked_prefill(
                 let tile_q = (valid_sq - q0).min(bq);
                 let qt_src = qb_base + (q0 * q_pitch) as u64;
                 let ot_dst = ob_base + (q0 * q_pitch) as u64;
-                let q_dst = if cast_code.is_some() { q_raw } else { q_f32 };
-                cuda.memcpy_2d_dtod_async(
-                    q_dst,
-                    head_width,
-                    0,
-                    qt_src,
-                    q_pitch,
-                    hi * head_width,
-                    head_width,
-                    tile_q,
-                )
-                .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                if let Some(code) = cast_code {
-                    cuda.ops()
-                        .cast_dtype(q_raw, q_f32, (tile_q * hd) as i64, code, 0, stream)
-                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                }
-                cuda.cublas()
-                    .linear_f32(
-                        q_f32,
-                        k_f32,
-                        scores_f32,
-                        tile_q,
-                        valid_sk,
-                        hd,
-                        cuda.cublas_workspace(),
-                        stream,
-                    )
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                cuda.ops()
-                    .scale_f32_inplace(scores_f32, scale, (tile_q * valid_sk) as i64, stream)
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-
                 // Copy `[tile_q, valid_sk]` slice of `mask_bias` on GPU and cast to F32 if needed.
                 let mb_tile_src = mb_ptr + (q0 * mb_pitch) as u64;
                 let mb_dst_raw = if mb_cast.is_some() { mask_raw } else { mask_f32 };
@@ -21584,42 +21553,77 @@ fn launch_cuda_kv_attention_masked_prefill(
                         .cast_dtype(mask_raw, mask_f32, (tile_q * valid_sk) as i64, mc, 0, stream)
                         .map_err(|e| map_strassen_err(node_name, 0, e))?;
                 }
-                cuda.ops()
-                    .add_f32_inplace(scores_f32, mask_f32, (tile_q * valid_sk) as i64, stream)
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                cv.scale_softmax_rows_f32(scores_f32, None, 1, 1, tile_q, valid_sk, stream)
-                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                cuda.cublas()
-                    .matmul_nn_f32(
-                        scores_f32,
-                        v_f32,
-                        out_f32,
+                for hi in first..(first + heads_per_kv.max(1)).min(heads) {
+                    let q_dst = if cast_code.is_some() { q_raw } else { q_f32 };
+                    cuda.memcpy_2d_dtod_async(
+                        q_dst,
+                        head_width,
+                        0,
+                        qt_src,
+                        q_pitch,
+                        hi * head_width,
+                        head_width,
                         tile_q,
-                        hd,
-                        valid_sk,
-                        cuda.cublas_workspace(),
-                        stream,
                     )
                     .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                let o_src = if let Some(code) = cast_code {
-                    cuda.ops()
-                        .cast_dtype(out_f32, out_raw, (tile_q * hd) as i64, 0, code, stream)
+                    if let Some(code) = cast_code {
+                        cuda.ops()
+                            .cast_dtype(q_raw, q_f32, (tile_q * hd) as i64, code, 0, stream)
+                            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    }
+                    cuda.cublas()
+                        .linear_f32(
+                            q_f32,
+                            k_f32,
+                            scores_f32,
+                            tile_q,
+                            valid_sk,
+                            hd,
+                            cuda.cublas_workspace(),
+                            stream,
+                        )
                         .map_err(|e| map_strassen_err(node_name, 0, e))?;
-                    out_raw
-                } else {
-                    out_f32
-                };
-                cuda.memcpy_2d_dtod_async(
-                    ot_dst,
-                    q_pitch,
-                    hi * head_width,
-                    o_src,
-                    head_width,
-                    0,
-                    head_width,
-                    tile_q,
-                )
-                .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    cuda.ops()
+                        .scale_f32_inplace(scores_f32, scale, (tile_q * valid_sk) as i64, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+
+                    cuda.ops()
+                        .add_f32_inplace(scores_f32, mask_f32, (tile_q * valid_sk) as i64, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    cv.scale_softmax_rows_f32(scores_f32, None, 1, 1, tile_q, valid_sk, stream)
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    cuda.cublas()
+                        .matmul_nn_f32(
+                            scores_f32,
+                            v_f32,
+                            out_f32,
+                            tile_q,
+                            hd,
+                            valid_sk,
+                            cuda.cublas_workspace(),
+                            stream,
+                        )
+                        .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                    let o_src = if let Some(code) = cast_code {
+                        cuda.ops()
+                            .cast_dtype(out_f32, out_raw, (tile_q * hd) as i64, 0, code, stream)
+                            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                        out_raw
+                    } else {
+                        out_f32
+                    };
+                    cuda.memcpy_2d_dtod_async(
+                        ot_dst,
+                        q_pitch,
+                        hi * head_width,
+                        o_src,
+                        head_width,
+                        0,
+                        head_width,
+                        tile_q,
+                    )
+                    .map_err(|e| map_strassen_err(node_name, 0, e))?;
+                }
             }
         }
     }

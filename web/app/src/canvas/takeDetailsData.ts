@@ -13,6 +13,7 @@
 import type { Asset, AutoRouteProvenance, Tool, ToolModel } from "../api/calcifer"
 import type { NodeTakeSnapshot } from "../api/client"
 import {
+  findAutoTool,
   isAutoTool,
   isAuxiliaryModelSlot,
   resolvePrimaryModelSlot,
@@ -101,13 +102,23 @@ function canonicalTool(toolId: string): string {
   return plain
 }
 
+function takeKind(take: NodeTakeSnapshot, fields: Record<string, unknown>): string {
+  if (typeof fields.node_kind === "string" && fields.node_kind.trim()) return fields.node_kind.trim()
+  if (take.fps != null) return "video"
+  if (take.duration_ms != null && take.width == null) return "audio"
+  return "image"
+}
+
 function lookupTool(
   toolId: string | null | undefined,
   tools?: Map<string, Tool> | ReadonlyArray<Tool>,
+  kind?: string | null,
 ): Tool | undefined {
-  if (!toolId || !tools) return undefined
+  if (!toolId) return undefined
   const trimmed = toolId.trim()
   if (!trimmed) return undefined
+  if (isAutoTool(trimmed)) return findAutoTool(tools, kind)
+  if (!tools) return undefined
   const list = tools instanceof Map ? [...tools.values()] : tools
   if (tools instanceof Map) {
     const exact = tools.get(trimmed)
@@ -214,7 +225,7 @@ function extractModelAndLoras(
   }
 
   const rawToolId = take.tool?.trim() || ""
-  const toolObj = lookupTool(rawToolId, tools)
+  const toolObj = lookupTool(rawToolId, tools, takeKind(take, fields))
   const slots = toolSlots(toolObj)
   const slotByLeaf = new Map<string, ToolModel>()
   for (const slot of slots) {
@@ -348,7 +359,7 @@ export function extractTakeDetails(
   if (!take || take.origin === "imported") return null
   const fields = isPlainObject(take.fields) ? take.fields : {}
   const effectiveToolId = take.routed?.tool ?? take.tool
-  const toolObj = lookupTool(effectiveToolId, tools)
+  const toolObj = lookupTool(effectiveToolId, tools, takeKind(take, fields))
   const { model, loras } = extractModelAndLoras(take, fields, tools)
   const originalPrompt = extractOriginalPrompt(fields, toolObj)
   const negativePrompt = extractNegativePrompt(fields)

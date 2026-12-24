@@ -130,15 +130,32 @@ fn block<'g>(
             mask_dtype: DType::Fp16,
         },
     )?;
-    let q = o.reshape(o.cast(x, DType::Bf16)?, [1, n, 1, D])?;
+    // Two query heads, of which one asks for the opposite, share each of two heads of keys and values.
+    let (minus, other) = (o.scale(x, -1.0)?, o.scale(x, -0.7)?);
+    let heads = |rows: &[Value<'g>]| {
+        let all = o.cast(o.concat(rows, 1)?, DType::Bf16)?;
+        o.reshape(all, [1, n, rows.len(), D])
+    };
+    let (q, kv_rows) = (heads(&[x, minus, x, minus])?, heads(&[x, other])?);
     let attn = Attn {
         causal: Causal::BottomRight,
         bias: Some(Bias::Key(mask)),
-        ..Attn::new(1, 1, D)
+        ..Attn::new(4, 2, D)
     };
-    let y =
-        kv.attend_with_dense_threshold(o, 0, Cache::Full, q, Some((q, q)), &attn, 2 * POOL - 1)?;
-    let y = o.add(x, o.reshape(o.cast(y, DType::F32)?, [n, D])?)?;
+    let y = kv.attend_with_dense_threshold(
+        o,
+        0,
+        Cache::Full,
+        q,
+        Some((kv_rows, kv_rows)),
+        &attn,
+        2 * POOL - 1,
+    )?;
+    let said = o.reshape(o.cast(y, DType::F32)?, [n, 4 * D])?;
+    let mut y = x;
+    for (head, weight) in [1.0, 0.1, 0.5, 0.5].into_iter().enumerate() {
+        y = o.add(y, o.scale(o.slice(said, 1, head * D, D)?, weight)?)?;
+    }
     o.reshape(y, [1, n, D])
 }
 
@@ -498,6 +515,21 @@ fn a_rejected_draft_leaves_nothing_behind() {
                 assert_as_if_read_once(model, req, &s, "partly right drafts");
             }
             assert!(0 < kept_drafts && kept_drafts < drafted);
+        });
+    });
+}
+
+/// A masked prompt is attended to 512 rows at a time.
+#[test]
+fn a_prompt_of_more_rows_than_a_mask_is_copied_in_is_read_right() {
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            let words: Vec<u32> = (0..700).map(|i| 2 + (i * 5) % 29).collect();
+            let mut s = req.session("m");
+            for read in [300, 700] {
+                say(model, req, &mut s, &words[..read], 0, DraftPolicy::Force(1)).unwrap();
+            }
+            assert_as_if_read_once(model, req, &s, "300 rows and 400, against 700");
         });
     });
 }

@@ -1899,7 +1899,7 @@ fn classify_and_synthesize_config_with_source(
 
 /// Flatten TensorFS v3 GGUF metadata JSON (`{"version": 3, "kv": [[key, type_tag, value], ...]}`)
 /// into a flat `{ key: value }` [`Config`] map when a component stores GGUF metadata in an asset
-/// (such as `openuncensored/qwen4-35b-a3b-uncensored@0.2.0`'s `*.gguf.json`).
+/// (such as `openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1`'s `*.gguf.json`).
 fn load_effective_component_config(src: &dyn V1Source, comp: &Component) -> Config {
     if !comp.config.is_empty() {
         return flatten_gguf_kv_config(comp.config.clone());
@@ -3894,7 +3894,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("minimaxai/minimax-h3-image-pe@0.1.0", "minimax-h3-image"),
     ("opencv/yunet-2023mar@0.1.1", "face-identity"),
     ("openmoss-team/moss-image@0.1.1", "moss-image"),
-    ("openuncensored/qwen4-35b-a3b-uncensored@0.2.0", "qwen4"),
+    ("openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1", "qwen4"),
     ("patil/depth-control@0.1.0", "krea-2"),
     ("pottokao/moss-image-text-encoder-heretic@0.2.0", "moss-image"),
     ("pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0", "qwen-image-2"),

@@ -204,6 +204,7 @@ fn callable_native_rewriter(
             kind: None,
             class: (!slot.class.is_empty()).then(|| slot.class.clone()),
             weights: slot.weights,
+            ..Default::default()
         })
         .collect();
     api::calcifer::tool::native_rewriter_for_callable(package, "", interface, callable, &models)

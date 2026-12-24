@@ -78,7 +78,11 @@ const FIBO_COMPONENT_USE: &[(&str, &[&str])] = &[
     ("encode_images", &["vae"]),
 ];
 
-const fn fibo_upsampler_slot(name: &'static str, default_ref: &'static str) -> SlotSpec {
+const fn fibo_upsampler_slot(
+    name: &'static str,
+    default_ref: &'static str,
+    label: &'static str,
+) -> SlotSpec {
     SlotSpec {
         name,
         kind: SlotKind::Upsampler,
@@ -92,6 +96,7 @@ const fn fibo_upsampler_slot(name: &'static str, default_ref: &'static str) -> S
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
+        label: Some(label),
         ..SlotSpec::EMPTY
     }
 }
@@ -101,6 +106,7 @@ const fn fibo_model_slot(
     required: bool,
     default_ref: &'static str,
     needs: Option<&'static str>,
+    label: Option<&'static str>,
 ) -> SlotSpec {
     SlotSpec {
         name,
@@ -114,12 +120,22 @@ const fn fibo_model_slot(
         loras: Some(&["transformer"]),
         needs,
         encoded_leaves: Some("accept"),
+        label,
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
 
-const EDIT_UPSAMPLER_SLOT: SlotSpec = fibo_upsampler_slot("edit_upsampler", "briaai/fibo-edit-vlm@0.1.0");
-const UPSAMPLER_SLOT: SlotSpec = fibo_upsampler_slot("upsampler", "briaai/fibo-vlm@0.1.0");
+const EDIT_UPSAMPLER_SLOT: SlotSpec = fibo_upsampler_slot(
+    "edit_upsampler",
+    "briaai/fibo-edit-vlm@0.1.0",
+    "Prompt helper (Image Edit)",
+);
+const UPSAMPLER_SLOT: SlotSpec = fibo_upsampler_slot(
+    "upsampler",
+    "briaai/fibo-vlm@0.1.0",
+    "Prompt helper (Text-to-Image)",
+);
 const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
     name: "text_encoder",
     kind: SlotKind::TextEncoder,
@@ -130,6 +146,7 @@ const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
     component_use: &[("encode", &["text_encoder"])],
     loras: Some(&[]),
     encoded_leaves: Some("accept"),
+    label: Some("Text encoder"),
     ..SlotSpec::EMPTY
 };
 
@@ -138,22 +155,22 @@ const TURBO_REF: &str = "briaai/fibo-2-edit-turbo@0.2.0";
 
 const GENERATE_SLOTS: &[SlotSpec] = &[
     EDIT_UPSAMPLER_SLOT,
-    fibo_model_slot("model", true, DEV_REF, None),
+    fibo_model_slot("model", true, DEV_REF, None, None),
     TEXT_ENCODER_SLOT,
     UPSAMPLER_SLOT,
 ];
 
 const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
     EDIT_UPSAMPLER_SLOT,
-    fibo_model_slot("model", true, TURBO_REF, None),
+    fibo_model_slot("model", true, TURBO_REF, None, None),
     TEXT_ENCODER_SLOT,
     UPSAMPLER_SLOT,
 ];
 
 const IMAGE_SLOTS: &[SlotSpec] = &[
     EDIT_UPSAMPLER_SLOT,
-    fibo_model_slot("full", false, DEV_REF, Some("!request.turbo")),
-    fibo_model_slot("model", false, TURBO_REF, Some("request.turbo")),
+    fibo_model_slot("full", false, DEV_REF, Some("!request.turbo"), Some("Full model")),
+    fibo_model_slot("model", false, TURBO_REF, Some("request.turbo"), Some("Fast model")),
     TEXT_ENCODER_SLOT,
     UPSAMPLER_SLOT,
 ];

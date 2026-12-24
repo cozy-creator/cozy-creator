@@ -70,6 +70,14 @@ pub trait MediaOps {
         height: u32,
         filter: &str,
     ) -> Result<u32, String>;
+    fn crop_image(
+        &mut self,
+        handle: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<u32, String>;
     fn encode_image(&self, handle: u32, format: &str) -> Result<Vec<u8>, String>;
     fn drop_image(&mut self, handle: u32);
 
@@ -97,6 +105,15 @@ impl<'a, M: MediaOps> ImageHandle<'a, M> {
 
     pub fn meta(&self) -> Result<ImageInfo, String> {
         self.media.image_meta(self.raw)
+    }
+
+    /// Crop this image in place, dropping the previous handle and returning an owned handle
+    /// to the cropped sub-image.
+    pub fn crop(mut self, x: u32, y: u32, width: u32, height: u32) -> Result<Self, String> {
+        let next = self.media.crop_image(self.raw, x, y, width, height)?;
+        self.media.drop_image(self.raw);
+        self.raw = next;
+        Ok(self)
     }
 
     pub fn encode(&self, format: &str) -> Result<Vec<u8>, String> {
