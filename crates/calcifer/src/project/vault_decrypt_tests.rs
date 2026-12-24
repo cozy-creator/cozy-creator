@@ -929,15 +929,18 @@ async fn a_change_whose_folder_moves_at_any_step_ends_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_operation_that_waited_goes_on_where_the_folder_moved() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
-    let project = Replacing::at("was/film", false);
+    let project = Replacing::at("was/film", true);
     let first = operating(&project.root);
     let lock = operation(&project.root);
-    let next = std::thread::spawn({ let root = project.root.clone(); move || operating(&root).root.clone() });
+    let next = tokio::task::spawn_blocking({ let (api, root) = (project.api.clone(), project.root.clone()); move || {
+        let mut ask = VaultAsk { action: "lock".into(), passphrase: None, recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+        operate(&api, &root, &mut ask, &mut Progress::quiet()).map(|changed| changed.vault.path)
+    } });
     // Held here, by the first operation, and by the one waiting for it.
     while Arc::strong_count(&lock) < 3 { std::thread::yield_now(); }
     let now = moved(&project.root, true, true);
     drop(first);
-    assert_eq!(next.join().unwrap(), now);
+    assert_eq!(next.await.unwrap().unwrap(), now);
 }
 
 /// What's open of a project whose folder moved isn't taken for a dead Calcifer's while its session lasts.
