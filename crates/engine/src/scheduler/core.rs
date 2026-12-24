@@ -1558,6 +1558,18 @@ impl Core {
         }
     }
 
+    /// Idle GPUs that a waiting job is kept off only by their last free-memory reading: the worker's incarnation, and the free
+    /// bytes that would let the smallest such job on. Another program's memory comes back without an event of ours.
+    pub(super) fn short_of_memory(&self) -> BTreeMap<PhysicalGpuId, (u64, u64)> {
+        let idle = self.gpus.iter().filter(|(_, r)| r.registered && matches!(r.state, GpuState::Healthy { .. }));
+        idle.filter_map(|(gpu, r)| {
+            let waiting = self.queued.values().map(|e| &e.spec).chain(self.paused.values().map(|p| &p.spec));
+            let short = waiting.map(|spec| spec.per_rank_vram_bytes).filter(|&need| need <= r.total_vram && need > r.avail_vram());
+            Some((gpu.clone(), (r.incarnation, short.min()?.saturating_sub(r.reclaimable))))
+        })
+        .collect()
+    }
+
     pub(super) fn has_gang_subset_in(&self, width: usize, capable: &BTreeSet<PhysicalGpuId>) -> bool {
         has_topology_subset(&self.topology, width, capable)
     }
@@ -3462,9 +3474,12 @@ mod tests {
         let _ = s.apply(Tick(5), rep(0, 1760 * MIB, 4000 * MIB, 3 * GIB, Some("flux3-klein")));
         let mut j5 = job(5, JobPriority::Normal, "qwen-image-2.1", vec![1]);
         j5.per_rank_vram_bytes = 10_500 * MIB;
+        assert!(s.short_of_memory().is_empty());
         assert!(s.apply(Tick(6), Event::SubmitJob(j5)).is_empty());
+        assert_eq!(s.short_of_memory(), BTreeMap::from([(gpu(0), (1, 6500 * MIB))]));
         let d5 = s.apply(Tick(7), Event::NvmlFreeUpdated { gpu: gpu(0), worker_incarnation: 1, nvml_free_bytes: Some(7000 * MIB), clear_reclaimable: false });
         assert_eq!(dispatched(&d5), vec![JobId(5)]);
+        assert!(s.short_of_memory().is_empty());
     }
 
     #[test]

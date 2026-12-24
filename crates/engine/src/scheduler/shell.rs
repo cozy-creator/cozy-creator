@@ -889,6 +889,7 @@ pub(crate) struct NodeScheduler {
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
+    short_of_memory: Arc<RwLock<BTreeMap<PhysicalGpuId, (u64, u64)>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
@@ -927,6 +928,7 @@ impl NodeScheduler {
         let overlays = Arc::new(RwLock::new(BTreeMap::new()));
         let occupancy = Arc::new(RwLock::new(Vec::new()));
         let worker_liveness = Arc::new(RwLock::new(Vec::new()));
+        let short_of_memory = Arc::new(RwLock::new(BTreeMap::new()));
         let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>> =
             Arc::new(RwLock::new(None));
@@ -976,6 +978,7 @@ impl NodeScheduler {
             overlays: Arc::clone(&overlays),
             occupancy: Arc::clone(&occupancy),
             worker_liveness: Arc::clone(&worker_liveness),
+            short_of_memory: Arc::clone(&short_of_memory),
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
             stopped: Arc::clone(&stopped),
@@ -1002,6 +1005,7 @@ impl NodeScheduler {
             overlays,
             occupancy,
             worker_liveness,
+            short_of_memory,
             host_budget,
             shared_pool,
             leases,
@@ -1134,6 +1138,16 @@ impl NodeScheduler {
             nvml_free_bytes: Some(nvml_free_bytes),
             clear_reclaimable: false,
         }));
+    }
+
+    /// After a reading of every GPU's free memory: tells an idle one that now has room for a job it was short for.
+    pub(crate) fn free_memory_read(&self, free: impl Fn(&PhysicalGpuId) -> Option<u64>) {
+        let short = self.short_of_memory.read().unwrap_or_else(|e| e.into_inner()).clone();
+        for (gpu, (incarnation, need)) in short {
+            if let Some(bytes) = free(&gpu).filter(|&bytes| bytes >= need) {
+                self.refresh_idle_nvml_free(gpu, incarnation, Some(bytes), false);
+            }
+        }
     }
 
     pub(crate) fn refresh_idle_nvml_free(
@@ -1390,6 +1404,7 @@ struct Reactor {
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
+    short_of_memory: Arc<RwLock<BTreeMap<PhysicalGpuId, (u64, u64)>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
@@ -2059,6 +2074,7 @@ impl Reactor {
     }
 
     fn publish_snapshots(&self) {
+        *self.short_of_memory.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_memory();
         let ov = self.core.gpu_status_overlays();
         *self.overlays.write().unwrap_or_else(|e| e.into_inner()) = ov;
         let mut liveness = Vec::with_capacity(self.gpu_info.len());
@@ -5977,6 +5993,29 @@ mod tests {
         assert_eq!(werr.refusal_code.as_deref(), Some("cuda_context_poisoned"));
         assert!(!sched.is_worker_alive(&gpu_id(1), 1));
         assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ[0].worker_incarnation == 1 && !occ[1].out_of_service && occ[1].worker_incarnation == 2 }));
+        sched.stop();
+    }
+
+    #[test]
+    fn a_queued_job_starts_once_another_program_frees_the_gpu() {
+        let sp = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 12 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)));
+        let held = GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: GIB, varena_reclaimable_bytes: 2 * GIB, quiescent: true, ..Default::default() };
+        sp.push_unsolicited_residency(&gpu_id(0), 1, held);
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == GIB)));
+
+        let (reply, rx) = mpsc::channel();
+        let spec = JobSpec { id: JobId(1), model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, ..JobSpec::default() };
+        let meta = JobMeta { request_id: "held".into(), ..Default::default() };
+        sched.submit_job(spec, meta, JobAction::GangInvoke { payload: make_gang_payload("held", "qwen4"), reply });
+        assert!(wait_until(Duration::from_secs(2), || !sched.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
+
+        sched.free_memory_read(|_| Some(6 * GIB));
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "it started without the memory it needs");
+        sched.free_memory_read(|_| Some(7 * GIB));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("the queued job never started").expect("the queued job failed").ok);
         sched.stop();
     }
 
