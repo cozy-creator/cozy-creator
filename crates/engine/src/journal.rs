@@ -795,6 +795,39 @@ fn read_payload(conn: &Connection, id: &str, slot: &str, body: &[u8]) -> io::Res
     private_journal::read(&payload_context(id, slot), body, private_scope(conn, id)?.is_some())
 }
 
+/// What an actor has installed, as the journal's rows: reading them is quick, and decoding them needs no journal, so no other
+/// reader waits for that.
+pub(crate) struct InstallationRows {
+    actor: String,
+    scoped: String,
+    /// Owner, alias and record.
+    rows: Vec<(String, String, String)>,
+}
+
+impl InstallationRows {
+    pub(crate) fn decoded(self) -> Vec<Installation> {
+        let Self { actor, scoped, rows } = self;
+        let mut found = std::collections::BTreeMap::new();
+        for (owner, alias, body) in rows {
+            let body: Installation = match decoded_metadata(&body, &format!("installation:{actor}:{alias}")) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(
+                        actor = %actor,
+                        alias = %alias,
+                        %error,
+                        "skipping undecodable cached installation row"
+                    );
+                    continue;
+                }
+            };
+            if scoped != actor && owner == actor && body.package.starts_with("local/") { continue; }
+            found.insert(alias, body);
+        }
+        found.into_values().collect()
+    }
+}
+
 fn metadata_actor(actor: &str) -> String {
     crate::private_io::resource_key(actor)
 }
@@ -1604,29 +1637,12 @@ impl Journal {
             .collect()
     }
 
-    pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<Installation>> {
+    pub(crate) fn installations(&self, actor: &str) -> io::Result<InstallationRows> {
         let scoped = metadata_actor(actor);
         let mut statement = self.connection.prepare("SELECT actor,alias,record FROM installations WHERE actor IN (?1,?2) ORDER BY alias").map_err(db_error)?;
-        let rows = statement.query_map(params![actor, scoped], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).map_err(db_error)?;
-        let mut found = std::collections::BTreeMap::new();
-        for row in rows {
-            let (owner,alias,body) = row.map_err(db_error)?;
-            let body: Installation = match decoded_metadata(&body, &format!("installation:{actor}:{alias}")) {
-                Ok(body) => body,
-                Err(error) => {
-                    tracing::warn!(
-                        actor = %actor,
-                        alias = %alias,
-                        %error,
-                        "skipping undecodable cached installation row"
-                    );
-                    continue;
-                }
-            };
-            if scoped != actor && owner == actor && body.package.starts_with("local/") { continue; }
-            found.insert(alias,body);
-        }
-        Ok(found.into_values().collect())
+        let rows = statement.query_map(params![actor, scoped], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(db_error)?;
+        let rows = rows.collect::<Result<_, _>>().map_err(db_error)?;
+        Ok(InstallationRows { actor: actor.to_owned(), scoped, rows })
     }
     pub(crate) fn bind_installation(&mut self, record: Installation) -> io::Result<Installation> {
         validate_scope(&record.actor, &record.alias, &record.generation)?;
