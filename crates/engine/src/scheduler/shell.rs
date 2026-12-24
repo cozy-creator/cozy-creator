@@ -4498,6 +4498,8 @@ mod tests {
                 nccl_bootstrap: None,
                 store_leases: vec![],
                 verify_plan: false,
+                resume_from_elastic_step: None,
+                elastic_reconfig_stamp: None,
             },
             slab_lease: None,
             on_progress: None,
