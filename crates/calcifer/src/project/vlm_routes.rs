@@ -807,6 +807,84 @@ mod tests {
         written::{Boxed, Written},
     };
 
+    const EDIT: &str = "minimax-h3/edit";
+    const ASKED: &str = "Match the action with <Man>.";
+
+    /// Puts the picture Man and the videos Turn and Walk in `lock`, each with its file in `dir`.
+    fn film(dir: &FsPath, lock: &mut Lock) {
+        std::fs::create_dir_all(dir.join(folder::FILES)).unwrap();
+        for (name, kind, digit, ext) in [("Man", "image", "1", "png"), ("Turn", "video", "2", "mp4"), ("Walk", "video", "3", "mp4")] {
+            let (sha, path) = (format!("sha256:{}", digit.repeat(64)), format!("{}/{}.{ext}", folder::FILES, digit.repeat(64)));
+            std::fs::write(dir.join(&path), b"sample").unwrap();
+            lock.files.insert(sha.clone(), File { sha256: sha.clone(), path, here: true, ..Default::default() });
+            lock.asset_mut(name, kind).versions.push(Version { number: 1, files: Files::from([(kind.into(), sha)]), ..Default::default() });
+        }
+    }
+
+    /// The rewriter is told which clip an edit follows, the part of it, and what to do with it: a change of any is another rewrite, both
+    /// in the project and in memory.
+    #[test]
+    fn motion_guide_real_edit_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let mut lock = Lock::default();
+        film(dir.path(), &mut lock);
+        let media = [("Man", "image"), ("Turn", "video"), ("Walk", "video")];
+        let builtin = ::api::builtins::find("minimax-h3").unwrap();
+        let interface = builtin.interface();
+        let callable = interface.callables.iter().find(|callable| callable.name == "edit").unwrap();
+        let ask = |fields: Value| {
+            let mut boxes: Vec<Boxed> = media.iter()
+                .map(|(name, kind)| Boxed { id: (*name).into(), name: (*name).into(), fields: vec![("node_kind".into(), json!(kind))], at: None })
+                .collect();
+            let shot = json!({"node_kind": "video", "tool": EDIT}).as_object().unwrap().clone().into_iter().chain(fields.as_object().unwrap().clone());
+            boxes.push(Boxed { id: "shot".into(), name: "Shot".into(), fields: shot.collect(), at: None });
+            let doc = Doc::of(&folder, &Written { head: vec![], boxes }, &lock).unwrap();
+            let stand = doc.stand(&lock);
+            let fields = doc.inputs_of(3);
+            let call = binder::Call {
+                name: "Shot", tool: EDIT, package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[],
+                doc: &doc, own: Some(3), lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+            };
+            let sent = compile_project_prompt(&call).unwrap().unwrap();
+            let key = sent.cache_key(EDIT, EnhancerMode::Qwen4, "same");
+            (stand[3].basis.clone().unwrap(), key, serde_json::to_value(&sent).unwrap())
+        };
+        let guided = |plate: &str, mode: &str| ask(json!({"prompt": ASKED, "plate": plate, "edit": mode}));
+
+        let first = guided("<Turn>", "motion_transfer");
+        assert_eq!(first, guided("<Turn>", "motion_transfer"));
+        assert_eq!(first.2["edit_mode"], "motion_transfer");
+        let clip = format!("sha256:{}", "2".repeat(64));
+        assert_eq!(first.2["media"][0], json!({"slot": 1, "role": "edit", "kind": "video", "label": "", "asset": clip}));
+        assert_eq!(first.2["media"][1]["slot"], 2);
+        assert_eq!((&first.2["media"][1]["kind"], &first.2["media"][1]["asset"]), (&json!("image"), &json!(format!("sha256:{}", "1".repeat(64)))));
+
+        let trimmed = guided("<Turn:48-120>", "motion_transfer");
+        assert_eq!(trimmed.2["edit_mode"], "motion_transfer");
+        assert_eq!(trimmed.2["media"][0], json!({"slot": 1, "role": "edit", "kind": "video", "label": "", "asset": format!("{clip} frames 48-120")}));
+
+        let in_words = |mode: &str| ask(json!({"prompt": format!("<plate:Turn> {ASKED}"), "edit": mode}));
+        let all = [
+            ("whole", first),
+            ("another clip", guided("<Walk>", "motion_transfer")),
+            ("another mode", guided("<Turn>", "character_swap")),
+            ("trimmed", trimmed),
+            ("trimmed, another mode", guided("<Turn:48-120>", "character_swap")),
+            ("trimmed elsewhere", guided("<Turn:0-48>", "motion_transfer")),
+            ("another clip trimmed", guided("<Walk:48-120>", "motion_transfer")),
+        ];
+        for (at, (one, a)) in all.iter().enumerate() {
+            for (other, b) in &all[at + 1..] {
+                assert_ne!(a.0, b.0, "one saved rewrite for {one} and {other}");
+                assert_ne!(a.1, b.1, "one remembered rewrite for {one} and {other}");
+            }
+        }
+        let (motion, swap) = (in_words("motion_transfer"), in_words("character_swap"));
+        assert_ne!(motion.0, swap.0, "a plate its prompt names");
+        assert_ne!(motion.1, swap.1, "a plate its prompt names");
+    }
+
     #[test]
     fn collect_rewrite_context_resolves_descriptions_roles_and_images() {
         let dir = tempfile::tempdir().unwrap();

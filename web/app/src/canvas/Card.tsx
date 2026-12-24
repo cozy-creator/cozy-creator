@@ -5,7 +5,7 @@ import { AssetEdit, InFrame, TextAsset } from "./AssetEdit"
 import { CornerResize } from "./card/CornerResize"
 import { EditTargetBackdrop } from "./card/EditTargetBackdrop"
 import { FocusActions } from "./card/FocusActions"
-import { FocusControlsRow, FocusFooter } from "./card/FocusFooter"
+import { FocusControlsRow, FocusFooter, Status } from "./card/FocusFooter"
 import { TakesRail } from "./card/TakesRail"
 import {
   canCropOwnImage,
@@ -17,6 +17,7 @@ import {
   resolveInspectedVersion,
   type SavedFramePill,
 } from "./cardViewModel"
+import { ChatCard } from "./ChatCard"
 import { useCanvasStore, useDraftTakes, useElement } from "./context"
 import { CharacterFocus } from "./character/CharacterFocus"
 import { type CropRect, isOutpaintRect } from "./cropMath"
@@ -372,6 +373,15 @@ const CardBody = memo(function CardBody({
   const style: CSSProperties & Record<`--${string}`, string | number> = {
     width: "100%",
     "--focus-footer-room": `${vm.footerRoom}px`,
+  }
+
+  const chat = view.ui.here && view.asset && !placingOf(view) ? store.chatOf(name) : undefined
+  if (chat) {
+    return (
+      <div className="card focus-card chat-card here" data-asset={view.localName} data-kind={vm.kind} onClick={buttonsOnly}>
+        <ChatCard name={name} view={view} field={chat} status={<Status view={view} name={name} />} />
+      </div>
+    )
   }
 
   return (

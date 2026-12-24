@@ -54,11 +54,44 @@ pub fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
     a_off < b_end && b_off < a_end
 }
 
-/// Compute the maximum non-arena `QuantActScratch` byte capacity needed across all CUDA
-/// `gemm_int8_mma` / `gemm_fp8_tma` `Linear` nodes in `graph` (`0` on `CpuRef` or when none exist).
+/// Compute the maximum non-arena `QuantActScratch` byte capacity needed across CUDA
+/// `gemm_int8_mma` / `gemm_fp8_tma` `Linear` nodes in `graph` that actually benefit from
+/// out-of-arena scratch (`0` on `CpuRef` or when none exist):
+/// - shared-input quantized `Linear`s (`uses >= 2`, cross-op `CachedQuantAct`, e.g. Q/K/V, gate/up)
+/// - post-`Modulate` (with optional `Reshape`) or post-`SiluMul` quantized `Linear`s
+///   (Pass B `fused_mod_quant`, Pass B2 `fused_act_prologues`, Pass A `swiglu_linear_out`).
+///
+/// Single-consumer non-prologue `Linear`s (e.g. `to_out.0` `[S, 7168]`) already carry their own
+/// per-op `workspace_slice` in `plan.arena` and never reuse `QuantActScratch`.
 pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) -> u64 {
     if arena.target == ExecTarget::CpuRef {
         return 0;
+    }
+    let mut quant_input_uses: BTreeMap<ValId, usize> = BTreeMap::new();
+    let mut prologue_vals: BTreeSet<ValId> = BTreeSet::new();
+    for (node, choice) in graph.nodes.iter().zip(arena.kernel_choices.iter()) {
+        match &node.op {
+            OpKind::Modulate { .. } | OpKind::SiluMul => {
+                if let Some(&out_v) = node.outputs.first() {
+                    prologue_vals.insert(out_v);
+                }
+            }
+            OpKind::Reshape { .. } => {
+                if let (Some(&in_v), Some(&out_v)) = (node.inputs.first(), node.outputs.first())
+                    && prologue_vals.contains(&in_v)
+                {
+                    prologue_vals.insert(out_v);
+                }
+            }
+            OpKind::Linear { .. }
+                if matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") =>
+            {
+                if let Some(&in_v) = node.inputs.first() {
+                    *quant_input_uses.entry(in_v).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
     }
     let mut max_need: u64 = 0;
     for (node, choice) in graph.nodes.iter().zip(arena.kernel_choices.iter()) {
@@ -71,7 +104,15 @@ pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) ->
         if *in_features == 0 {
             continue;
         }
-        if let Some(in_desc) = node.inputs.first().and_then(|&v| graph.value_desc(v))
+        let Some(&in_v) = node.inputs.first() else {
+            continue;
+        };
+        let needs_scratch =
+            quant_input_uses.get(&in_v).copied().unwrap_or(0) >= 2 || prologue_vals.contains(&in_v);
+        if !needs_scratch {
+            continue;
+        }
+        if let Some(in_desc) = graph.value_desc(in_v)
             && let Ok(numel) = in_desc.numel()
             && numel.is_multiple_of(*in_features)
             && let Some((_, need)) = act_quant_layout(numel / *in_features, *in_features)
@@ -2521,5 +2562,199 @@ mod tests {
         let err_d = verify_schedule(&graph, &bad_f3)
             .expect_err("Pass F3 gate_ws_slice overlapping x_slice must fail");
         assert!(matches!(err_d, CheckError::InvalidScheduleOpt { .. }), "got {err_d:?}");
+    }
+
+    /// Regression test for RTX 4090 uncapped vs 6 GiB cap MiniMax-H3 `SSIM 0.889` parity bug:
+    /// 1. `required_quant_act_scratch_bytes` must NOT inflate for single-consumer non-prologue
+    ///    `gemm_int8_mma` linears (e.g. `to_out.0` `[S, 7168]`) that use their own arena workspace.
+    /// 2. Across `FullResident`, tight `PartialResidentPin` (RTX 4090 24 GiB boundary), tight
+    ///    `FullResident` boundary, and tight `FullDoubleBuffered` (6 GiB boundary), the planner
+    ///    must reserve `QuantActScratch` rather than greedily pinning 1 extra block at the cost of
+    ///    silently dropping Pass B (`fused_mod_quant`) and introducing BF16 truncation drift.
+    /// 3. Extreme floor caps where even `FullDoubleBuffered + QuantActScratch` cannot fit must
+    ///    still succeed without inflating `min_floor_bytes`.
+    #[test]
+    fn partial_resident_pin_reserves_quant_act_scratch_and_preserves_pass_b_across_caps() {
+        const MIB: u64 = 1024 * 1024;
+        const NUM_BLOCKS: usize = 6;
+        const ROWS: usize = 4096;
+        const H: usize = 512;
+        const INNER: usize = 4096;
+
+        let mut gb = GraphBuilder::new();
+        let mut cur = gb.input("x", TensorDesc::contiguous(vec![ROWS, H], DType::Bf16));
+        let shift = gb.input("shift", TensorDesc::contiguous(vec![1, H], DType::Bf16));
+        let scale = gb.input("scale", TensorDesc::contiguous(vec![1, H], DType::Bf16));
+
+        for i in 0..NUM_BLOCKS {
+            let blk = gb.block_enter(format!("transformer_blocks.{i}"));
+            let m = gb.modulate(
+                format!("b{i}.mod1"),
+                cur,
+                shift,
+                scale,
+                1e-6,
+                NormKind::RmsNorm,
+                None,
+                None,
+                PrecisionReq::default(),
+            );
+            let wq = int8_weight("dit", &format!("b{i}.to_q.weight"), INNER, H);
+            let wk = int8_weight("dit", &format!("b{i}.to_k.weight"), INNER, H);
+            let wo = int8_weight("dit", &format!("b{i}.to_out.weight"), H, INNER);
+            let q = gb.linear(
+                format!("b{i}.to_q"),
+                m,
+                H,
+                INNER,
+                wq,
+                None,
+                PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+            );
+            let k = gb.linear(
+                format!("b{i}.to_k"),
+                m,
+                H,
+                INNER,
+                wk,
+                None,
+                PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+            );
+            let qk = push_add(&mut gb, &format!("b{i}.qk"), q, k, vec![ROWS, INNER]);
+            // Single-consumer non-prologue linear with 8x larger `in_features` (like H3 `to_out.0`).
+            let o = gb.linear(
+                format!("b{i}.to_out"),
+                qk,
+                INNER,
+                H,
+                wo,
+                None,
+                PrecisionReq::for_weight_encoding(WeightEncoding::Int8),
+            );
+            cur = push_add(&mut gb, &format!("b{i}.res"), cur, o, vec![ROWS, H]);
+            gb.block_exit(blk);
+        }
+        gb.mark_output(cur);
+        let graph = gb.finish().expect("finish multi-block H3-shaped graph");
+
+        let compile_sm89 = |cap_bytes: u64| -> crate::exec::planner::CompiledPlan {
+            let budget = HardwareBudget {
+                usable_vram_bytes: cap_bytes,
+                vram_cap_bytes: Some(cap_bytes),
+                pcie_h2d_gbps: 24.0,
+                steps: 8,
+                block_compute_ms_hint: 5.0,
+            };
+            let ladder = compile_plan_ladder_prepared(
+                &graph,
+                ExecTarget::Sm89,
+                &budget,
+                |node: &OpNode, choice: &KernelChoice| {
+                    if matches!(
+                        choice.workspace_query.as_deref(),
+                        Some("quantize_int8_hadamard" | "quantize_fp8_rowwise")
+                    ) && let OpKind::Linear { in_features, .. } = &node.op
+                        && let Some(d) = node.inputs.first().and_then(|&v| graph.value_desc(v))
+                        && let Ok(n) = d.numel()
+                        && let Some((_, need)) =
+                            act_quant_layout(n / (*in_features).max(1), *in_features)
+                    {
+                        return Ok(need);
+                    }
+                    Ok(0)
+                },
+            )
+            .expect("compile Sm89 plan ladder");
+            ladder.primary().expect("primary plan").clone()
+        };
+        let fused_mod_quant_count = |p: &crate::exec::planner::CompiledPlan| -> usize {
+            p.segment_opts
+                .iter()
+                .map(|s| s.plan.fused_mod_quant.len())
+                .sum()
+        };
+
+        let (_, need_h) = act_quant_layout(ROWS, H).expect("act_quant_layout(ROWS, H)");
+        let (_, need_inner) = act_quant_layout(ROWS, INNER).expect("act_quant_layout(ROWS, INNER)");
+        assert!(need_inner > need_h);
+
+        // 1. Uncapped (5090-like): FullResident with exact `need_h` (NOT inflated to `need_inner`).
+        let plan_full = compile_sm89(8 * 1024 * MIB);
+        verify_schedule(&graph, &plan_full).expect("uncapped plan verifies");
+        assert_eq!(plan_full.residency_mode, ResidencyMode::FullResident);
+        assert_eq!(plan_full.quant_act_scratch_bytes, need_h);
+        assert_eq!(fused_mod_quant_count(&plan_full), NUM_BLOCKS);
+
+        let quant_vmm: u64 = plan_full
+            .vmm_reservations
+            .iter()
+            .filter(|r| r.role == VmmHandleRole::QuantActScratch)
+            .map(|r| r.aligned_bytes)
+            .sum();
+        assert_eq!(quant_vmm, 4 * MIB);
+        let pinned_non_block_vmm =
+            crate::exec::planner::round_vmm_window(graph.pinned_weight_bytes)
+                .expect("round pinned non-block");
+        let base_fixed = plan_full.arena.vmm_window_bytes + pinned_non_block_vmm;
+        let block_vmm = 8 * MIB;
+        assert_eq!(
+            plan_full.peak_total_vram_bytes,
+            base_fixed + (NUM_BLOCKS as u64) * block_vmm + quant_vmm
+        );
+
+        // 2. Tight PartialResidentPin cap (RTX 4090 24 GiB uncapped boundary): leaves only 2 MiB
+        //    (< 4 MiB quant_vmm) above k=3 (5 blocks in VRAM). Must reserve QuantActScratch and
+        //    pick k=2 instead of greedily pinning k=3 with quant_act_scratch_bytes == 0.
+        let cap_4090_like = base_fixed + 5 * block_vmm + 2 * MIB;
+        let plan_4090 = compile_sm89(cap_4090_like);
+        verify_schedule(&graph, &plan_4090).expect("4090-like plan verifies");
+        assert_eq!(
+            plan_4090.residency_mode,
+            ResidencyMode::PartialResidentPin {
+                pinned_prefix_blocks: 2,
+                tail_ring_slots: 2,
+            }
+        );
+        assert_eq!(plan_4090.quant_act_scratch_bytes, need_h);
+        assert_eq!(fused_mod_quant_count(&plan_4090), NUM_BLOCKS);
+
+        // 3. Tight FullResident boundary: FullResident fits only without QuantActScratch (2 MiB
+        //    slack < 4 MiB quant_vmm). Must prefer PartialResidentPin(k=3) with QuantActScratch.
+        let cap_full_tight = base_fixed + (NUM_BLOCKS as u64) * block_vmm + 2 * MIB;
+        let plan_full_tight = compile_sm89(cap_full_tight);
+        verify_schedule(&graph, &plan_full_tight).expect("tight FullResident plan verifies");
+        assert_eq!(
+            plan_full_tight.residency_mode,
+            ResidencyMode::PartialResidentPin {
+                pinned_prefix_blocks: 3,
+                tail_ring_slots: 2,
+            }
+        );
+        assert_eq!(plan_full_tight.quant_act_scratch_bytes, need_h);
+        assert_eq!(fused_mod_quant_count(&plan_full_tight), NUM_BLOCKS);
+
+        // 4. Tight 6 GiB-like cap: PartialResidentPin(k=1) fits only without QuantActScratch,
+        //    whereas FullDoubleBuffered fits WITH QuantActScratch. Must pick FullDoubleBuffered
+        //    with Pass B intact.
+        let cap_6gib_tight = base_fixed + 3 * block_vmm + 2 * MIB;
+        let plan_6gib = compile_sm89(cap_6gib_tight);
+        verify_schedule(&graph, &plan_6gib).expect("6GiB-like plan verifies");
+        assert_eq!(
+            plan_6gib.residency_mode,
+            ResidencyMode::FullDoubleBuffered { ring_slots: 2 }
+        );
+        assert_eq!(plan_6gib.quant_act_scratch_bytes, need_h);
+        assert_eq!(fused_mod_quant_count(&plan_6gib), NUM_BLOCKS);
+
+        // 5. Extreme floor cap: even FullDoubleBuffered + QuantActScratch does not fit, so the
+        //    planner must still succeed without QuantActScratch (never inflating min_floor_bytes).
+        let cap_floor = base_fixed + 2 * block_vmm;
+        let plan_floor = compile_sm89(cap_floor);
+        verify_schedule(&graph, &plan_floor).expect("floor plan verifies");
+        assert_eq!(
+            plan_floor.residency_mode,
+            ResidencyMode::FullDoubleBuffered { ring_slots: 2 }
+        );
+        assert_eq!(plan_floor.quant_act_scratch_bytes, 0);
     }
 }

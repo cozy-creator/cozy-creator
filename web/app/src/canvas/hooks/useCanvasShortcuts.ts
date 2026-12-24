@@ -220,6 +220,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
         !view ||
         !asset ||
         view.ui.hereWords ||
+        store.chatOf(name) ||
         event.target instanceof HTMLSelectElement ||
         !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)
       ) {

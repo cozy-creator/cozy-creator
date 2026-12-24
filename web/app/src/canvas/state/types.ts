@@ -1,3 +1,4 @@
+import type { ChatUi } from "../chat"
 import type { Agreed, Asset, Card, NoGpu, NoRoom, Pickup, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
@@ -41,6 +42,8 @@ export interface Also {
   readonly take?: string
   readonly on?: string
   readonly agreed?: Agreed
+  /** What a chat is asked: its prompt field is only the composer. */
+  readonly question?: string
 }
 
 /** One optimistic row-level overlay patch (tool switch, approve/unpin, discardTake, joinVersion, Undo). */
@@ -189,6 +192,7 @@ export interface NodeUiState {
   readonly aspect?: number
   readonly here?: boolean
   readonly hereWords?: boolean
+  readonly chat?: ChatUi
   readonly continuing?: Pickup
   readonly continuingFps?: number
   readonly waiting?: Also
