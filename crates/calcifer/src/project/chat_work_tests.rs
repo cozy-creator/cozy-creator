@@ -151,7 +151,8 @@ fn an_edit_is_the_chats_own_to_undo() {
             ("delete_box", json!({"name": "shot_1"})),
         ]).await;
         let made = format!("Made shot_3: {IMAGE}, prompt");
-        assert_eq!(said(&did), [("Listed the boxes", false), ("Read shot_2", false), ("Changed shot_2: prompt", false), (made.as_str(), false), ("Read shot_1", false), ("Deleted shot_1", false)], "{did:?}");
+        assert_eq!(said(&did), [("Listed the boxes", false), ("Read shot_2", false), ("Changed shot_2: prompt", false), (made.as_str(), false), ("Read shot_1", false), ("Deleted shot_1, an image box", false)], "{did:?}");
+        assert!(did[5].output.ends_with("Undo brings it back. It held: A fox at dawn"), "{}", did[5].output);
         assert_eq!(chat.field("shot_2", "prompt"), "The fox sleeps in the dark");
         assert_eq!(chat.field("shot_3", "prompt"), "<shot_2>, waking");
         assert_eq!(chat.field("shot_1", "prompt"), Value::Null);
@@ -495,6 +496,16 @@ fn its_model_reads_what_each_call_did() {
         assert!(listed["text"].as_str().unwrap().contains("\"sky\""), "{listed}");
         // Nothing it reads says where a file is.
         assert!(!json!(said).to_string().contains(&chat.root.path().display().to_string()));
+
+        // Deleted, a box says what went with it, and undo brings its picture back too.
+        let looks = async || chat.calls("look_at", json!({"name": "sky"}), None).await;
+        let (before, held) = (looks().await, chat.boxes());
+        assert_eq!(before.0, 200, "{before:?}");
+        let (status, gone) = chat.calls("delete_box", json!({"name": "sky"}), None).await;
+        assert!(status == 200 && gone["said"].as_str().unwrap().starts_with("Deleted sky, an image box"), "{gone}");
+        assert!((400..500).contains(&looks().await.0));
+        assert_eq!(chat.asks(reqwest::Method::POST, "history/undo", json!({})).await.0, 200);
+        assert_eq!((looks().await, chat.boxes()), (before, held));
         chat.api.down().await.unwrap();
     });
 }

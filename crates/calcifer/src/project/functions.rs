@@ -144,7 +144,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
         },
         Function {
             name: "delete_box",
-            description: "Deletes a box you have read.",
+            description: "Deletes a box you have read, with its takes. Undo brings it back.",
             parameters: takes(json!({"name": name}), &["name"]),
             asks: false,
             does: "delete {}",
@@ -661,19 +661,17 @@ fn list_boxes(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let (mut boxes, mut size, mut more) = (vec![], 0, 0);
     for boxed in &read.written.boxes {
         let view = nodes::view(boxed, &read.lock, folder);
-        let prompt = view.fields.get("prompt").and_then(Value::as_str);
-        let words = [view.text.as_deref(), prompt, Some(&view.description)].into_iter().flatten().find(|words| !words.trim().is_empty()).unwrap_or_default();
+        let words = words_of(&view);
         if !find.is_empty() && ![&view.name, &view.kind, view.tool.as_deref().unwrap_or_default(), words, &view.description].iter().any(|held| held.to_lowercase().contains(&find)) {
             continue;
         }
-        let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-        let end = line.floor_char_boundary(BEGINS);
+        let begins = begins(words);
         let mut row = json!({"name": view.name, "kind": view.kind, "takes": read.lock.asset(&view.name).map_or(0, |held| held.succeeded_versions().count())});
         if let Some(tool) = &view.tool {
             row["tool"] = json!(tool);
         }
-        if !line.is_empty() {
-            row["begins"] = json!(if end < line.len() { format!("{}…", &line[..end]) } else { line.clone() });
+        if !begins.is_empty() {
+            row["begins"] = json!(begins);
         }
         if at.chat().is_some_and(|chat| name_key(chat) == name_key(&view.name)) {
             row["this_chat"] = json!(true);
@@ -691,6 +689,19 @@ fn list_boxes(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         _ => said.to_string(),
     };
     Ok(Doing::read(output, if find.is_empty() { "Listed the boxes".into() } else { "Searched the boxes".into() }))
+}
+
+/// A box's own words, else its prompt, else its description.
+fn words_of(view: &nodes::View) -> &str {
+    let prompt = view.fields.get("prompt").and_then(Value::as_str);
+    [view.text.as_deref(), prompt, Some(&view.description)].into_iter().flatten().find(|words| !words.trim().is_empty()).unwrap_or_default()
+}
+
+/// How `words` begin, on one line.
+fn begins(words: &str) -> String {
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = line.floor_char_boundary(BEGINS);
+    if end < line.len() { format!("{}…", &line[..end]) } else { line }
 }
 
 fn boxes_none(said: &Value) -> bool {
@@ -1000,7 +1011,20 @@ fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if !read {
         return Err(changed(&name));
     }
-    Ok(Doing { did: Did { output: format!("Deleted {name}."), said: format!("Deleted {name}"), ..Did::default() }, asks: None, then: Then::Delete { name, etag } })
+    let folder = &at.project.folder;
+    let held = folder.node_snapshot()?;
+    let view = nodes::view(held.written.get(&name).ok_or_else(|| changed(&name))?, &held.lock, folder);
+    let takes = match held.lock.asset(&name).map_or(0, |held| held.succeeded_versions().count()) {
+        0 => String::new(),
+        1 => " with 1 take".into(),
+        n => format!(" with {n} takes"),
+    };
+    let said = format!("Deleted {name}, {} {} box{takes}", if matches!(&*view.kind, "image" | "audio" | "edit") { "an" } else { "a" }, view.kind);
+    let held = match begins(words_of(&view)) {
+        words if words.is_empty() => String::new(),
+        words => format!(" It held: {words}"),
+    };
+    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, etag } })
 }
 
 async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
