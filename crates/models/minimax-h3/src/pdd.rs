@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{LoraAdapter, LoraSet};
+use strassen::adapter::LoraAdapter;
 
 pub use strassen_model::pdd::{
     AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeadBank, PddOutputHeads, format_f32_hex,
@@ -16,7 +16,7 @@ pub use strassen_model::pdd::{
 use strassen_model::pdd::pdd_head_plan;
 
 use crate::plates::{
-    H3AdapterKind, H3AdapterStack, ParsedSafetensors, load_h3_adapter_safetensors_prefixed,
+    H3AdapterKind, ParsedSafetensors, load_h3_adapter_safetensors_prefixed,
 };
 use crate::{
     H3_AUDIO_FLOW_SHIFT, H3_KEYFRAME_NOISE_AUG, H3_PDD_BLOCK_SIZE, H3_PDD_NUM_STEPS,
@@ -143,18 +143,5 @@ impl Pdd8TurboOverlay {
         )?;
         let heads = PddOutputHeads::from_safetensors_bytes(&name, bytes, head_prefix)?;
         Self::new(trunk, H3_PDD8_DEFAULT_REF, Pdd8Schedule::canonical()?, loaded.adapter, heads, adaln_layout)
-    }
-
-    pub fn compose_with_stack(&self, stack: &H3AdapterStack) -> H3AdapterStack {
-        let mut out = H3AdapterStack::new();
-        out.push_lora_adapter(H3AdapterKind::Pdd8Turbo, self.lora.clone());
-        for ad in stack.entries() {
-            out.push(ad.clone());
-        }
-        out
-    }
-
-    pub fn to_lora_set(&self) -> LoraSet {
-        LoraSet::empty().with_adapter(self.lora.clone())
     }
 }

@@ -65,7 +65,7 @@ use crate::orbit::{
     OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config, plan_bridged_loop,
     plan_pinned_loop,
 };
-use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, Pdd8TurboOverlay, PddOutputHeads};
+use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
 use crate::plates::{H3_PLATE_STRIP_PREFIXES, H3AdapterKind, H3AdapterStack, PlateMode};
 use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
@@ -446,7 +446,6 @@ fn load_h3_trunk_config(
 #[derive(Default)]
 struct LoadedPdd8OverlayMeta {
     heads: Option<Arc<PddOutputHeads>>,
-    adaln_layout: Option<AdalnTableLayout>,
     adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
     manifest_sha256: Option<String>,
 }
@@ -481,28 +480,26 @@ fn load_pdd8_turbo_into_stack(
         let adaln_tables = parse_pdd8_adaln_tables_from_safetensors(
             &bytes,
             trunk,
-            overlay.adaln_layout.clone(),
+            overlay.adaln_layout,
             cfg,
         )?;
-        let digest = hex_digest(&bytes);
+        let digest = &ck.id().sha256;
         applied_names.push(overlay.lora.name.clone());
         overlay.lora.name = format!("{}:{digest}", overlay.lora.name);
-        *stack = overlay.compose_with_stack(stack);
+        stack.push_lora_adapter(H3AdapterKind::Pdd8Turbo, overlay.lora);
         LoadedPdd8OverlayMeta {
             heads: Some(Arc::new(overlay.heads)),
-            adaln_layout: Some(overlay.adaln_layout),
             adaln_tables,
             manifest_sha256: Some(format!("sha256:{digest}")),
         }
     } else {
         LoadedPdd8OverlayMeta::default()
     };
+    if turbo && meta.adaln_tables.is_none() {
+        meta.adaln_tables = load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", cfg)?;
+    }
     if meta.adaln_tables.is_none() {
-        meta.adaln_tables = if turbo {
-            load_side_file_adaln_tables(primary_ck, trunk_name, "turbo", cfg)?
-        } else {
-            load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)?
-        };
+        meta.adaln_tables = load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, cfg)?;
     }
     Ok(meta)
 }
@@ -544,7 +541,6 @@ pub(crate) struct H3VideoSessionMeta {
     pub audio_cfg: H3AudioVaeConfig,
     pub has_audio_vae: bool,
     pub latent_resizer: Option<(LatentResizer3DConfig, DType)>,
-    pub base_adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
     pub vae_identity: String,
     pub is_cuda: bool,
     pub reference_memo: Mutex<H3ReferenceMemo>,
@@ -556,7 +552,6 @@ pub(crate) struct H3VideoSessionMeta {
 #[derive(Clone, Default)]
 pub(crate) struct H3RequestAdapterBundle {
     pub pdd8_heads: Option<Arc<PddOutputHeads>>,
-    pub adaln_layout: Option<AdalnTableLayout>,
     pub adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
     pub pdd8_manifest_sha256: Option<String>,
     pub applied_names: Vec<String>,
@@ -637,7 +632,6 @@ pub(crate) fn mount_h3_video_slots(
         }
     }
 
-    let base_adaln_tables = load_base_adaln_tables_from_checkpoint(primary_ck, trunk_name, &cfg)?;
     let fallback_variant = weights
         .resource::<String>(VARIANT_NAME_RESOURCE_KEY)
         .map(|s| (*s).clone())
@@ -657,7 +651,6 @@ pub(crate) fn mount_h3_video_slots(
             audio_cfg,
             has_audio_vae,
             latent_resizer,
-            base_adaln_tables,
             vae_identity,
             is_cuda: engine.is_cuda(),
             reference_memo: Mutex::new(H3ReferenceMemo::default_bounded()),
@@ -750,7 +743,7 @@ pub(crate) fn resolve_h3_request_adapters(
                 p.push(&mut stack)?;
                 applied_names.push(p.mode.as_str().to_owned());
             }
-            let lora_set = (!stack.is_empty()).then(|| Arc::new(stack.to_lora_set()));
+            let lora_set = (!stack.is_empty()).then(|| Arc::new(stack.into_lora_set()));
             let plate_adapter_receipt = plate
                 .map(|p| p.receipt(lora_set.as_deref()))
                 .transpose()?;
@@ -759,7 +752,6 @@ pub(crate) fn resolve_h3_request_adapters(
                 lora_set.unwrap_or_else(LoraSet::empty_arc),
                 H3RequestAdapterBundle {
                     pdd8_heads: pdd8_meta.heads,
-                    adaln_layout: pdd8_meta.adaln_layout,
                     adaln_tables: pdd8_meta.adaln_tables,
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
@@ -809,10 +801,9 @@ pub(crate) fn resolve_h3_request_adapters(
             stack.push(loaded_orb);
             finish_h3_adapter_resolution(
                 fingerprint,
-                Arc::new(stack.to_lora_set()),
+                Arc::new(stack.into_lora_set()),
                 H3RequestAdapterBundle {
                     pdd8_heads: pdd8_meta.heads,
-                    adaln_layout: pdd8_meta.adaln_layout,
                     adaln_tables: pdd8_meta.adaln_tables,
                     pdd8_manifest_sha256: pdd8_meta.manifest_sha256,
                     applied_names,
@@ -914,44 +905,18 @@ pub(crate) fn resolve_h3_request_adapters(
 async fn resolve_adaln_source_on_request(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
-    override_tables: Option<Arc<AdalnPrunedHostTables>>,
-    override_layout: Option<AdalnTableLayout>,
+    tables: Option<Arc<AdalnPrunedHostTables>>,
     plan: &Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
 ) -> AuthorResult<H3AdalnSource> {
-    if let Some(tbls) = override_tables {
-        return Ok(H3AdalnSource::Tables(tbls));
+    if let Some(tables) = tables {
+        return Ok(H3AdalnSource::Tables(tables));
     }
     if meta.model_cfg.modulation == MinimaxH3Modulation::AdalnPruned {
-        if let Some(ref tbls) = meta.base_adaln_tables {
-            return Ok(H3AdalnSource::Tables(Arc::clone(tbls)));
-        }
-        let layout = match override_layout {
-            Some(l) => l,
-            None => AdalnTableLayout::from_schedule(
-                &schedule.video.timesteps,
-                &schedule.audio.timesteps,
-                true,
-                true,
-            )
-            .map_err(|e| invalid_op("AdalnTableLayout::from_schedule", e))?,
-        };
-        let norm_out_table = req.read_weight_f32("model", "norm_out.table")?;
-        let mut block_tables = Vec::with_capacity(meta.model_cfg.num_layers);
-        for i in 0..meta.model_cfg.num_layers {
-            block_tables.push(req.read_weight_f32(
-                "model",
-                &format!("transformer_blocks.{i}.adaln_proj.table"),
-            )?);
-        }
-        let tbls = AdalnPrunedHostTables::new(
-            layout,
-            meta.model_cfg.hidden_size as usize,
-            norm_out_table,
-            block_tables,
-        )
-        .map_err(|e| invalid_op("AdalnPrunedHostTables::new", e))?;
-        return Ok(H3AdalnSource::Tables(Arc::new(tbls)));
+        return Err(invalid_op(
+            "resolve_adaln_source",
+            "an AdaLN-pruned MiniMax-H3 trunk needs its AdaLN tables",
+        ));
     }
 
     let mut req_t_bits: Vec<u32> = Vec::new();
@@ -1213,7 +1178,6 @@ enum H3UpscaleBroadcastMeta {
     DenoisePass {
         plan_hdr: Ref2VaPackedPlan,
         schedule: H3DualSchedule,
-        adaln_layout: AdalnTableLayout,
         outer_step: Option<(usize, usize)>,
     },
 }
@@ -1224,7 +1188,6 @@ enum H3UpscaleBroadcastPacket {
     DenoisePass {
         plan: Ref2VaPackedPlan,
         schedule: H3DualSchedule,
-        adaln_layout: AdalnTableLayout,
         hidden_states_bf16: Vec<u8>,
         outer_step: Option<(usize, usize)>,
     },
@@ -1241,7 +1204,6 @@ fn pack_h3_upscale_vae_probe_packet() -> ModelResult<Vec<u8>> {
 fn pack_h3_upscale_denoise_packet(
     plan: &Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
-    adaln_layout: &AdalnTableLayout,
     hidden_states_bf16: &[u8],
     outer_step: Option<(usize, usize)>,
 ) -> ModelResult<Vec<u8>> {
@@ -1249,7 +1211,6 @@ fn pack_h3_upscale_denoise_packet(
     let mut w = BinaryPacketWriter::new(&H3UpscaleBroadcastMeta::DenoisePass {
         plan_hdr,
         schedule: schedule.clone(),
-        adaln_layout: adaln_layout.clone(),
         outer_step,
     })?;
     push_plan_arrays(&mut w, &v_lat, &a_lat, &pos_flat, hidden_states_bf16);
@@ -1270,7 +1231,6 @@ fn unpack_h3_upscale_broadcast_packet(raw: &[u8]) -> ModelResult<H3UpscaleBroadc
         H3UpscaleBroadcastMeta::DenoisePass {
             mut plan_hdr,
             schedule,
-            adaln_layout,
             outer_step,
         } => {
             let hidden_states_bf16 = read_plan_arrays(&mut plan_hdr, &mut r)?;
@@ -1278,7 +1238,6 @@ fn unpack_h3_upscale_broadcast_packet(raw: &[u8]) -> ModelResult<H3UpscaleBroadc
             Ok(H3UpscaleBroadcastPacket::DenoisePass {
                 plan: plan_hdr,
                 schedule,
-                adaln_layout,
                 hidden_states_bf16,
                 outer_step,
             })
@@ -2339,7 +2298,6 @@ pub async fn execute_minimax_h3_on_request(
             req,
             &meta,
             adapters.adaln_tables.clone(),
-            adapters.adaln_layout.clone(),
             &plan,
             &schedule,
         )
@@ -3260,7 +3218,6 @@ pub async fn execute_minimax_h3_on_request(
         req,
         &meta,
         adapters.adaln_tables.clone(),
-        adapters.adaln_layout.clone(),
         &plan,
         &schedule,
     )
@@ -4006,7 +3963,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
                 H3UpscaleBroadcastPacket::DenoisePass {
                     mut plan,
                     schedule,
-                    adaln_layout,
                     hidden_states_bf16,
                     outer_step,
                 } => {
@@ -4017,7 +3973,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
                         req,
                         &meta,
                         adapters.adaln_tables.clone(),
-                        Some(adaln_layout),
                         &plan,
                         &schedule,
                     )
@@ -4238,7 +4193,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
         req: &mut Request<'r>,
         meta: &H3VideoSessionMeta,
         adapters: &H3RequestAdapterBundle,
-        plan: &Regenerate2kPlan,
         token_tags: &[u8],
         comp_wh: (u32, u32),
         win_pix_frames: u32,
@@ -4274,7 +4228,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
             req,
             meta,
             adapters.adaln_tables.clone(),
-            Some(plan.adaln_layout.clone()),
             &packed_plan,
             schedule,
         )
@@ -4283,7 +4236,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
             let pkt = pack_h3_upscale_denoise_packet(
                 &packed_plan,
                 schedule,
-                &plan.adaln_layout,
                 hs_slice,
                 outer_step,
             )
@@ -4315,7 +4267,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
             req,
             &meta,
             &adapters,
-            &plan,
             &token_tags,
             (comp_w, comp_h),
             win_pix_frames,
@@ -4358,7 +4309,6 @@ pub async fn execute_minimax_h3_upscale_on_request(
                     req,
                     &meta,
                     &adapters,
-                    &plan,
                     &token_tags,
                     (comp_w, comp_h),
                     win_pix_frames,
@@ -4902,7 +4852,6 @@ mod tests {
         let raw_single = pack_h3_upscale_denoise_packet(
             &packed,
             &sched,
-            &reg_plan.adaln_layout,
             &hs_bf16,
             None,
         )
@@ -4911,7 +4860,6 @@ mod tests {
             H3UpscaleBroadcastPacket::DenoisePass {
                 plan,
                 schedule,
-                adaln_layout,
                 hidden_states_bf16,
                 outer_step,
             } => {
@@ -4919,7 +4867,6 @@ mod tests {
                 assert_eq!(plan.audio_latents, packed.audio_latents);
                 assert_eq!(plan.position_ids, packed.position_ids);
                 assert_eq!(schedule.num_evaluations(), sched.num_evaluations());
-                assert_eq!(adaln_layout, reg_plan.adaln_layout);
                 assert_eq!(hidden_states_bf16, hs_bf16);
                 assert_eq!(outer_step, None);
             }
@@ -4933,7 +4880,6 @@ mod tests {
         let raw_multi = pack_h3_upscale_denoise_packet(
             &packed,
             &step_sched,
-            &reg_plan.adaln_layout,
             &[],
             Some((0, reg_plan.num_steps())),
         )
