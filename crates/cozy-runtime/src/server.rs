@@ -2001,6 +2001,13 @@ impl ExecutorSession {
             }
         }
 
+        if !self.config.isolated_custom_gpu_kernel_worker && described_uses_custom_gpu_kernels {
+            return Err((
+                "custom_gpu_kernel_isolation_required".into(),
+                "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process".into(),
+            ));
+        }
+
         self.wasm_module_use_seq = self.wasm_module_use_seq.wrapping_add(1);
         let entry = CachedWasmPackage {
             package: Arc::new(package),
@@ -3095,6 +3102,19 @@ impl ExecutorSession {
                 "start",
                 "wasm_module_required",
                 "cozy __cozy_wasm_gpu_worker requires a .wasm module path in Start.wasm_module",
+            );
+        }
+        if !self.config.isolated_custom_gpu_kernel_worker
+            && self
+                .package_interface
+                .as_ref()
+                .is_some_and(api::interface::uses_custom_gpu_kernels)
+        {
+            self.started = false;
+            return refusal(
+                "start",
+                "custom_gpu_kernel_isolation_required",
+                "package declares uses_custom_gpu_kernels=true and must execute inside an isolated cozy __cozy_wasm_gpu_worker child process",
             );
         }
         let mut described_uses_custom_gpu_kernels = false;
