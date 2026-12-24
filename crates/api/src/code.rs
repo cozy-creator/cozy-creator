@@ -168,8 +168,7 @@ pub fn is_sensitive_path(path: &str) -> bool {
             .unwrap_or_default();
         matches!(
             stem,
-            "env"
-                | "envrc"
+            "envrc"
                 | "credentials"
                 | "credential"
                 | "secrets"
@@ -475,4 +474,35 @@ fn executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn executable(_path: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_path_allows_rust_env_source_and_refuses_dotenv_and_keys() {
+        // cl-1472: Rust source modules named `env.rs` or under `env/` are code, not dotenv secrets.
+        assert!(!is_sensitive_path("crates/api/src/env.rs"));
+        assert!(!is_sensitive_path("crates/api/src/env/mod.rs"));
+        assert!(!is_sensitive_path("src/env.rs"));
+
+        // Actual dotenv, key, and credential files stay refused.
+        for blocked in [
+            ".env",
+            "crates/.env",
+            ".env.local",
+            "deploy/.env.production",
+            "local.env",
+            ".envrc",
+            "crates/credentials.rs",
+            ".ssh/id_rsa",
+            "certs/server.pem",
+            "certs/private.key",
+            ".aws/credentials",
+            "service_account.json",
+        ] {
+            assert!(is_sensitive_path(blocked), "expected {blocked} to be refused");
+        }
+    }
 }
