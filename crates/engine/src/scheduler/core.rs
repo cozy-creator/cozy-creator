@@ -3518,12 +3518,14 @@ mod tests {
         assert_eq!(c.short_of_memory(), BTreeMap::from([(JobId(1), (gpu(0), GIB - 1, GIB))]));
         assert_eq!(sent(&holds(&mut c, 0, 2 * GIB)), Some(gpu(0)), "all the card has, and it never started");
         // The GPU is busy, and has more once that ends.
+        holds(&mut c, 0, GIB);
         assert!(c.apply(Tick(4), Event::SubmitJob(asking(2))).is_empty());
         assert!(c.short_of_memory().is_empty());
 
         let mut c = boot(2, PairwiseTopology::PcieOnly, 6, 64);
         holds(&mut c, 0, 2 * GIB);
         assert_eq!(sent(&c.apply(Tick(3), Event::SubmitJob(asking(1)))), Some(gpu(1)), "the other GPU has room");
+        holds(&mut c, 1, GIB);
         assert!(c.apply(Tick(4), Event::SubmitJob(asking(2))).is_empty(), "the other GPU has room once it ends");
         c.apply(Tick(5), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
         c.apply(Tick(5), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
