@@ -1595,9 +1595,7 @@ fn node_of(doc: &Doc, i: usize) -> Node {
         name: asset.name.clone(),
         spec: hex::encode(Sha256::digest(said)),
         reads: doc.upstream[i].clone(),
-        makes: doc.makes(i),
         free: doc.tool(i).is_some(),
-        pinned: asset.pin.is_some(),
         shot: video && doc.tool(i).is_none(),
         video,
     }
@@ -1732,7 +1730,7 @@ impl Project {
 
 /// What render `ask` owes, as the walker's graph takes it.
 fn asked_of(ask: &Ask) -> walker::Asked {
-    walker::Asked { takes: ask.takes.iter().map(|take| Named { key: take.key.clone(), asset: take.asset.clone(), approve: take.approve }).collect() }
+    walker::Asked { takes: ask.takes.iter().map(|take| Named { key: take.key.clone(), asset: take.asset.clone(), approve: take.approve, reads: take.reads.clone() }).collect() }
 }
 
 /// What a project and its render say while what landed can't go in.
@@ -3379,7 +3377,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
     let one = asked.names.len() == 1 && named.len() == 1;
     let approve = asked.approve && one;
     let asked_of: HashSet<usize> = named.iter().copied().collect();
-    // What `i` reads, all the way up, that is asked of here too: then what it reads is about to change.
+    // Whether anything `i` reads, all the way up, is asked of here too: then what it reads is about to change.
     let reads_asked = |i: usize| {
         let (mut up, mut seen) = (doc.upstream[i].clone(), HashSet::new());
         while let Some(j) = up.pop() {
@@ -3387,13 +3385,13 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
                 up.extend(&doc.upstream[j]);
             }
         }
-        let mut read: Vec<&str> = seen.intersection(&asked_of).map(|&j| doc.assets[j].name.as_str()).collect();
-        read.sort_unstable();
-        read
+        !seen.is_disjoint(&asked_of)
     };
     let asked_as = |i: usize| {
-        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_default();
-        format!("{} {rewriter} {}", doc.key_with_enhanced(i, &stand[i].reads, None), reads_asked(i).join(" "))
+        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| api.machines.prompt_enhancer().as_str());
+        // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
+        let files: Vec<_> = doc.upstream[i].iter().map(|&read| &stand[read].files).collect();
+        hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
     };
     for i in named {
         let asset = &doc.assets[i];
@@ -3404,7 +3402,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         // A cut whose shown version already cuts what it reads now would only be cut the same again: answered now, with nothing queued
         // (cl-910). One only an older version cuts is queued, and lands that film as its newest (cl-1310).
-        if doc.tool(i) == Some(Tool::Cut) && reads_asked(i).is_empty()
+        if doc.tool(i) == Some(Tool::Cut) && !reads_asked(i)
             && let Some(version) = stand[i].inputs.as_deref().and_then(|inputs| shown_cut(&project.folder, &lock, asset, &stand[i], inputs))
         {
             said(&name, format!("{name} version {} already cuts what it reads now, so cutting it again would make the same film", version.number));
@@ -3450,6 +3448,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance,
             verify_plan: asked.verify_plan,
+            ..Take::default()
         };
         takes.extend((0..n).map(take));
     }
@@ -3470,7 +3469,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
-    let ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
+    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
+    actions::answers(&mut ask, &doc, vec![]);
     Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join, lines: lines.into_inner() })
 }
 
@@ -3510,10 +3510,16 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     project.require_view().map_err(Refusal)?;
     let mut takes = vec![];
     if receipt || join {
-        let (walk, board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
+        let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
+        // A take told to stop answers nobody, whoever told it.
+        let store = api.calcifer.project_store(&project.id)?;
+        let stopping = |pending: &Pending| pending.run > 0 && store.run_by_number(pending.run).ok().flatten().is_none_or(|run| run.cancel_requested);
+        for (key, pending) in walk.pending.extract_if(.., |_, pending| stopping(pending)) {
+            board.jobs.retain(|job| job.id != pending.job_of(&key));
+        }
         takes = match receipt {
-            true => actions::bind(&mut ask, &board, &walk, &mut lines).map_err(Refusal)?,
-            false => actions::join(&mut ask, &board, &walk, &mut lines),
+            true => actions::bind(&mut ask, &doc, &board, &walk, &mut lines).map_err(Refusal)?,
+            false => actions::join(&mut ask, &doc, &board, &walk, &mut lines),
         };
     }
     takes.extend(ask.takes.iter().map(|take| take.key.clone()).filter(|id| !takes.contains(id)).collect::<Vec<_>>());
@@ -3744,7 +3750,6 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
         for (key, pending) in walk.pending.iter_mut().filter(|(_, pending)| pending.run > 0) {
             if wanted(&pending.asset, pending.job_of(key)) {
                 running.push(pending.run);
-                pending.take = None;
             }
         }
     })?;
@@ -7478,7 +7483,7 @@ impl Walk {
         let noun = if take { "take" } else { "version" };
         // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads.
         let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
-        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped, list_away)? else {
+        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped && !run.cancel_requested, list_away)? else {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         };

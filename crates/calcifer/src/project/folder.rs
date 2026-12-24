@@ -428,7 +428,7 @@ pub(crate) struct Pending {
     #[serde(default)]
     pub run: u64,
     /// The take it makes, as it was asked, owed again if its run was never recorded (`WalkFile::owe_again`). None: nobody asked for
-    /// it by name, or it was canceled.
+    /// it by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take: Option<Box<Take>>,
     /// A box of words: the field of its result they're in, which it lands as its version's file (xs-204).
@@ -835,9 +835,12 @@ pub(crate) struct Target {
 pub(crate) struct Take {
     pub key: String,
     pub asset: String,
-    /// What its box was when asked: its key without its rewrite, its rewriter, and the boxes it reads that were asked with it.
+    /// What its box was when asked, as a digest: its key without its rewrite, its rewriter, and what it read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asked_as: String,
+    /// The takes it is to read, by their keys (`actions::answers`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reads: BTreeSet<String>,
     #[serde(flatten)]
     pub target: Target,
     /// Pinned when it lands (`--approve`).

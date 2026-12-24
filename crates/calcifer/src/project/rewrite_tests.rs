@@ -5,7 +5,7 @@ use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 
 use super::{Project, apply, assets, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage}, vlm_routes};
-use crate::api::Api;
+use crate::{api::Api, store::RunJournal as _};
 
 const TOOL: &str = "minimax-h3/generate";
 const WORDS: &str = "Medium shot, eye level. <Performer> turns to the camera on a rainy platform, then walks out of frame.\n\nRain on the roof. No music.";
@@ -189,6 +189,41 @@ fn a_render_with_what_it_reads_joins_only_one_asked_so() {
         assert_eq!((both.added, both.takes.contains(&alone.takes[0])), (2, false));
         let again = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
         assert_eq!((again.added, again.takes.iter().all(|take| both.takes.contains(take))), (0, true));
+        // Another picture now, so the shot going reads another than the one asked for.
+        let _ = assets::patch(State(api.clone()), Path((project.id.clone(), "Frame".to_owned())), Ok(Bytes::from(json!({"fields": {"flux.3-klein/image": {"prompt": "An empty platform."}}}).to_string()))).await.unwrap();
+        let edited = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((edited.added, edited.takes.iter().any(|take| both.takes.contains(take))), (2, false));
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot asked with a picture that is rendering already joins that picture and waits for it. A picture told to stop isn't joined.
+#[test]
+fn a_render_waits_for_the_take_it_joined_of_what_it_reads() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off"}}}).to_string());
+        let picture = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap().0;
+        assert!(picture.errors.is_empty(), "{picture:?}");
+        landed(&project, "Frame", 1, "c");
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        let frame = asked(&api, &project, json!({"names": ["Frame"]})).await.unwrap();
+        all_sent(&project).await;
+        let both = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((both.added, both.takes.contains(&frame.takes[0])), (1, true));
+        let shot = both.board.jobs.iter().find(|job| job.asset == "shot").unwrap();
+        assert_eq!((shot.state, &shot.needs), (api::calcifer::project::JobState::Waiting, &vec!["Frame".to_owned()]));
+        let again = asked(&api, &project, json!({"names": ["Frame", "shot"]})).await.unwrap();
+        assert_eq!((again.added, again.takes.len()), (0, 2));
+
+        let run = project.folder.walk_now().unwrap().pending[&frame.takes[0]].run;
+        let store = api.calcifer.project_store(&project.id).unwrap();
+        let row = store.run_by_number(run).unwrap().unwrap();
+        assert!(store.mark_sent(row.id.as_str(), row.machine.as_deref().unwrap()).unwrap());
+        store.request_cancel(row.id.as_str()).unwrap();
+        assert!(store.run_by_number(run).unwrap().unwrap().cancel_requested);
+        assert!(!asked(&api, &project, json!({"names": ["Frame"]})).await.unwrap().takes.contains(&frame.takes[0]));
         api.down().await.unwrap();
     });
 }

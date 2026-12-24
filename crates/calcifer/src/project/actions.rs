@@ -87,16 +87,19 @@ pub(super) async fn read(
 
 /// Adopt one matching group in full. Never replace a requested pickup
 /// with an unrelated running job or drop a requested copy.
-pub(super) fn bind(ask: &mut Ask, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Result<Vec<String>, Error> {
+pub(super) fn bind(ask: &mut Ask, doc: &Doc, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Result<Vec<String>, Error> {
     let named = |job: &&Job| ask.takes.iter().any(|take| name_key(&take.asset) == name_key(&job.asset));
     let current: Vec<&Job> = board.jobs.iter().filter(|job| open(job)).filter(named).collect();
     if current.is_empty() {
         return Ok(ask.takes.iter().map(|t| t.key.clone()).collect());
     }
-    let group = walk.walk.asks.iter().filter(|held| held.order.is_none() && ask.order.is_none()).find_map(|held| {
-        let mut going: Vec<&Take> = live(held, walk).collect();
-        let whole = going.len() == ask.takes.len() && current.len() == ask.takes.len() && going.iter().all(|take| current.iter().any(|job| job.id == take.key));
-        whole.then(|| ask.takes.iter().map(|take| answering(&mut going, take).filter(|held| held.target == take.target)).collect::<Option<Vec<_>>>())?
+    let current: BTreeSet<&str> = current.iter().map(|job| job.id.as_str()).collect();
+    let placed = ask.order.is_none();
+    let group = walk.walk.asks.iter().filter(|held| held.order.is_none() && placed).find_map(|held| {
+        let going: Vec<&Take> = live(held, walk).collect();
+        let whole = going.len() == ask.takes.len() && current.len() == ask.takes.len() && going.iter().all(|take| current.contains(take.key.as_str()));
+        let mut found = whole.then(|| answers(ask, doc, going))?;
+        ask.takes.iter().map(|take| found.remove(&take.key).filter(|held| held.target == take.target)).collect::<Option<Vec<_>>>()
     });
     let Some(group) = group else {
         return Err(Error::new(
@@ -121,11 +124,12 @@ fn live<'a>(held: &'a Ask, walk: &'a folder::WalkFile) -> impl Iterator<Item = &
     held.takes.iter().chain(sent)
 }
 
-/// Whether two takes are of the same box, as it was then, asked the same way.
+/// Whether two takes are of the same box, as it was then, asked the same way, and read the same takes.
 fn same(a: &Take, b: &Take) -> bool {
     let rewriter = |take: &Take| take.rewriter.as_deref().map(EnhancerMode::parse_lenient);
     a.asset == b.asset
         && a.asked_as == b.asked_as
+        && a.reads == b.reads
         && a.approve == b.approve
         && a.pickup == b.pickup
         && a.chat == b.chat
@@ -135,24 +139,43 @@ fn same(a: &Take, b: &Take) -> bool {
         && a.verify_plan == b.verify_plan
 }
 
-/// The one of `going` that is what `take` asks for, taken out of it.
-fn answering<'a>(going: &mut Vec<&'a Take>, take: &Take) -> Option<&'a Take> {
-    let at = going.iter().position(|held| same(held, take))?;
-    Some(going.remove(at))
+/// Those of `going` that are what a take of `ask` asks for, by that take's key. Says too what each take of `ask` is to read (`Take::reads`):
+/// the takes of what its box reads that are asked here, or those going that answer them. Not of a box that's approved, unless one of them
+/// approves. A box nothing makes (words, a file) passes on what it reads.
+pub(super) fn answers<'a>(ask: &mut Ask, doc: &Doc, mut going: Vec<&'a Take>) -> BTreeMap<String, &'a Take> {
+    let mut found = BTreeMap::new();
+    let mut through: Vec<BTreeSet<String>> = vec![BTreeSet::new(); doc.assets.len()];
+    for &i in &doc.order {
+        let reads: BTreeSet<String> = doc.upstream[i].iter().flat_map(|&read| &through[read]).cloned().collect();
+        let (mut own, mut approving) = (BTreeSet::new(), false);
+        for take in ask.takes.iter_mut().filter(|take| take.asset == doc.assets[i].name) {
+            take.reads.clone_from(&reads);
+            approving |= take.approve;
+            let held = going.iter().position(|held| same(held, take)).map(|at| going.remove(at));
+            own.insert(held.unwrap_or(&*take).key.clone());
+            found.extend(held.map(|held| (take.key.clone(), held)));
+        }
+        through[i] = match (own.is_empty(), doc.assets[i].pin.is_some() && !approving) {
+            (true, _) if !doc.makes(i) => reads,
+            (true, _) | (false, true) => BTreeSet::new(),
+            (false, false) => own,
+        };
+    }
+    found
 }
 
 fn joined(take: &Take) -> Said {
     Said { level: NoteLevel::Info, names: vec![take.asset.clone()], message: format!("{} is rendering: joined", take.asset) }
 }
 
-/// Takes out of `ask` each take that one going already answers (`Runs::join`): of the same box, asked the same way, and rendering where
+/// Takes out of `ask` each take that one of `walk` already answers (`Runs::join`): of the same box, asked the same way, and rendering where
 /// `ask` may go. The ids of those.
-pub(super) fn join(ask: &mut Ask, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Vec<String> {
+pub(super) fn join(ask: &mut Ask, doc: &Doc, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Vec<String> {
     let fits = |held: &&Take| board.jobs.iter().any(|job| job.id == held.key && open(job) && goes(job, &held.target, &ask.target));
-    let mut going: Vec<&Take> = walk.walk.asks.iter().flat_map(|held| live(held, walk)).filter(fits).collect();
-    let mut ids = vec![];
+    let going: Vec<&Take> = walk.walk.asks.iter().flat_map(|held| live(held, walk)).filter(fits).collect();
+    let (found, mut ids) = (answers(ask, doc, going), vec![]);
     ask.takes.retain(|take| {
-        let Some(held) = answering(&mut going, take) else { return true };
+        let Some(held) = found.get(&take.key) else { return true };
         lines.push(joined(held));
         ids.push(held.key.clone());
         false
@@ -200,6 +223,12 @@ mod tests {
         }
     }
 
+    fn boxes() -> Doc {
+        let boxes = ["shot", "another"].map(|name| super::super::written::Boxed { id: name.into(), name: name.into(), fields: vec![("node_kind".into(), json!("video"))], at: None });
+        let written = super::super::written::Written { boxes: boxes.into(), ..Default::default() };
+        Doc::of(&Folder::at(std::path::Path::new("boxes")), &written, &Lock::default()).unwrap()
+    }
+
     /// What a project owes with `ask` going: its takes not sent yet, or all of them sent.
     fn owed(mut ask: Ask, sent: bool) -> folder::WalkFile {
         ask.id = "ask".into();
@@ -231,11 +260,11 @@ mod tests {
             let walk = owed(current.clone(), sent);
             for mut other in [shots(1), shots(3), changed.clone()] {
                 let count = other.takes.len();
-                assert_eq!(bind(&mut other, &board, &walk, &mut vec![]).unwrap_err().code, "render_action_busy");
+                assert_eq!(bind(&mut other, &boxes(), &board, &walk, &mut vec![]).unwrap_err().code, "render_action_busy");
                 assert_eq!(other.takes.len(), count);
             }
             let mut same = shots(2);
-            assert_eq!(bind(&mut same, &board, &walk, &mut vec![]).unwrap(), ["key0", "key1"]);
+            assert_eq!(bind(&mut same, &boxes(), &board, &walk, &mut vec![]).unwrap(), ["key0", "key1"]);
             assert!(same.takes.is_empty());
         }
     }
@@ -258,7 +287,7 @@ mod tests {
             let (active, mut ask) = (to(held, 1), to(&target, 1));
             ask.takes[0].key = "new".into();
             change(&mut ask);
-            let ids = join(&mut ask, &going(machine), &owed(active, machine.is_some()), &mut vec![]);
+            let ids = join(&mut ask, &boxes(), &going(machine), &owed(active, machine.is_some()), &mut vec![]);
             (ids, ask.takes.len())
         };
         let (joined, alone) = ((vec!["key0".to_owned()], 0), (vec![], 1));
@@ -287,7 +316,7 @@ mod tests {
         // Two asked and one going: that one, and one more.
         let mut two = to(&any, 2);
         (two.takes[0].key, two.takes[1].key) = ("new-0".into(), "new-1".into());
-        assert_eq!(join(&mut two, &going(None), &owed(to(&any, 1), false), &mut vec![]), ["key0"]);
+        assert_eq!(join(&mut two, &boxes(), &going(None), &owed(to(&any, 1), false), &mut vec![]), ["key0"]);
         assert_eq!(two.takes.len(), 1);
     }
 
