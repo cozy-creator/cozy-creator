@@ -14,6 +14,7 @@ mod maintenance_source;
 mod api;
 mod artifacts;
 mod coming;
+mod compaction;
 mod compute_machine;
 mod cozy;
 mod display_label;
