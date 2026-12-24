@@ -3021,41 +3021,8 @@ impl ExecutorSession {
             Command::MintNcclUniqueId(cmd) => Ok(Some(self.on_mint_nccl_unique_id(cmd))),
             Command::InitNcclComm(cmd) => Ok(Some(self.on_init_nccl_comm(cmd))),
             Command::AbortNcclComm(cmd) => Ok(Some(self.on_abort_nccl_comm(cmd))),
-            Command::SuspendGang(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.suspend_gang(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                buf.flush_to(writer)?;
-                Ok(None)
-            }
-            Command::YieldLenderVram(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.yield_lender_vram(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                if !buf.flush_to(writer)? { self.emit_residency_report(writer, false)?; }
-                Ok(None)
-            }
-            Command::RestoreLender(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.restore_lender(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                if !buf.flush_to(writer)? { self.emit_residency_report(writer, false)?; }
-                Ok(None)
-            }
-            Command::ResumeGang(cmd) => {
-                let buf = Arc::new(BufferedFrameSink::default());
-                self.yield_registry.resume_gang(cmd, Arc::clone(&self.worker_state), Some(buf.clone()));
-                buf.flush_to(writer)?;
-                Ok(None)
-            }
             Command::AttachSharedWeightSlab(cmd) => Ok(Some(self.on_attach_shared_weight_slab(cmd))),
             Command::DetachSharedWeightSlab(cmd) => Ok(Some(self.on_detach_shared_weight_slab(cmd))),
-            Command::StageExpandRank(cmd) => {
-                write_frame(&mut *writer, &Frame { event: Some(Event::ExpandRankStaged), request_id: cmd.request_id, stamp: Some(cmd.stamp), expand_ready: Some(false), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?;
-                Ok(None)
-            }
-            Command::CancelExpandStage(_) => Ok(None),
-            Command::ReconfigGang(cmd) => {
-                if !cmd.detach { write_frame(&mut *writer, &Frame { event: Some(Event::GangReconfigRejected), request_id: cmd.request_id, stamp: Some(cmd.stamp), detail: "elastic_gang_not_yet_wired".into(), ..Frame::default() })?; }
-                Ok(None)
-            }
         }
     }
 
@@ -6060,18 +6027,10 @@ impl ExecutorSession {
         } else {
             first_device_ordinal(&self.devices).into_iter().collect()
         };
-        let active_warm_runner = self
-            .constructions
-            .get(&construction)
-            .map(|c| Arc::clone(&c.warm_runner));
-        let local_device = active_devices.first().copied().unwrap_or(0);
         let _yield_guard = ActiveYieldGuard::register(
             Arc::clone(&self.yield_registry),
             &request_id,
             invoke.attempt_id,
-            active_comm_key,
-            active_warm_runner,
-            local_device,
         );
         let _invoke_lease_guard = self
             .worker_state
@@ -10366,23 +10325,14 @@ fn build_residency_report_frame(
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct BufferedFrameSink { frames: Mutex<Vec<Value>> }
+#[cfg(test)]
 impl FrameSink for BufferedFrameSink {
     fn send_frame(&self, value: &Value) -> io::Result<()> {
         self.frames.lock().unwrap_or_else(|e| e.into_inner()).push(value.clone());
         Ok(())
-    }
-}
-impl BufferedFrameSink {
-    fn flush_to<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<bool> {
-        let frames = std::mem::take(&mut *self.frames.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut saw_residency = false;
-        for val in frames {
-            saw_residency |= val.get("event").and_then(Value::as_str) == Some("residency_report");
-            write_frame(&mut *writer, &val)?;
-        }
-        Ok(saw_residency)
     }
 }
 
@@ -10390,32 +10340,6 @@ impl BufferedFrameSink {
 struct ActiveYieldEntry {
     gate: Arc<strassen::yield_gate::StepYieldGate>,
     attempt_id: Option<executor_api::AttemptId>,
-    active_comm_key: u64,
-    warm_runner: Option<Arc<ConstructionWarmCache>>,
-    local_device: i32,
-}
-
-fn drain_rank_streams_for_suspend(
-    worker_state: &WorkerState,
-    active_comm_key: u64,
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
-    warm_runner: Option<&Arc<ConstructionWarmCache>>,
-) -> std::result::Result<(), String> {
-    if active_comm_key != 0 {
-        let Some(pg) = worker_state.process_group_for(active_comm_key) else {
-            return Err(format!("nccl_comm_missing: comm_key={active_comm_key}"));
-        };
-        if pg.is_poisoned() { return Err(format!("nccl_comm_poisoned: comm_key={active_comm_key}")); }
-    }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    if let Some(cache) = warm_runner {
-        for engine in cache.resident_engines() {
-            engine.make_current().map_err(|e| format!("bind_context_failed: {e}"))?;
-            engine.sync_compute().map_err(|e| format!("sync_compute_failed: {e}"))?;
-            engine.sync_copy().map_err(|e| format!("sync_copy_failed: {e}"))?;
-        }
-    }
-    Ok(())
 }
 
 const MAX_PENDING_CLEAN_YIELDS: usize = 64;
@@ -10432,8 +10356,8 @@ fn yield_attempt_matches(
     }
 }
 
-/// Out-of-band Option B 8-step cross-process gang preemption & `cr-497` clean step-boundary
-/// yield coordinator shared between the IPC reader thread and active `on_invoke` calls.
+/// Out-of-band cooperative yield & cancel registry shared between the IPC reader thread and
+/// active `on_invoke` calls (`cr-497`).
 #[derive(Default)]
 struct ActiveYieldRegistryState {
     entries: BTreeMap<String, ActiveYieldEntry>,
@@ -10533,7 +10457,7 @@ thread_local! {
 }
 
 /// Look up the active [`strassen::yield_gate::StepYieldGate`] for the current in-flight
-/// `request_id` (`cl-1445`).
+/// `request_id` (`cr-497`).
 pub(crate) fn active_yield_gate(
     request_id: &str,
 ) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
@@ -10585,9 +10509,6 @@ impl ActiveYieldRegistry {
         &self,
         request_id: &str,
         attempt_id: Option<executor_api::AttemptId>,
-        active_comm_key: u64,
-        warm_runner: Option<Arc<ConstructionWarmCache>>,
-        local_device: i32,
     ) -> Arc<strassen::yield_gate::StepYieldGate> {
         let gate = strassen::yield_gate::StepYieldGate::new_arc();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -10604,9 +10525,6 @@ impl ActiveYieldRegistry {
             ActiveYieldEntry {
                 gate: Arc::clone(&gate),
                 attempt_id,
-                active_comm_key,
-                warm_runner,
-                local_device,
             },
         );
         gate
@@ -10686,188 +10604,22 @@ impl ActiveYieldRegistry {
         guard.latch_pending_clean_yield(request_id, attempt_id);
     }
 
-    fn entry_for(&self, request_id: &str) -> Option<ActiveYieldEntry> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(request_id)
-            .cloned()
-    }
-
-    fn gate_for(&self, request_id: &str) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
-        self.entry_for(request_id).map(|e| e.gate)
-    }
-
-    fn emit_frame(sink: Option<&Arc<dyn FrameSink>>, frame: &Frame) {
-        let Some(sink) = sink else {
-            return;
-        };
-        if let Ok(val) = serde_json::to_value(frame) {
-            let _ = sink.send_frame(&val);
-        }
-    }
-
-    fn worker_hello(worker_state: &WorkerState) -> executor_api::Hello {
-        executor_api::Hello {
-            gpu_uuid: worker_state.gpu_uuid().0,
-            worker_incarnation: worker_state.worker_incarnation(),
-            ..executor_api::Hello::default()
-        }
-    }
-    fn emit_not_yieldable(sink: &Arc<dyn FrameSink>, request_id: String, stamp: executor_api::GangControlStamp, lending_gpu: executor_api::PhysicalGpuId, reason: impl Into<String>, eta_ms: u64, ws: &WorkerState) {
-        Self::emit_frame(Some(sink), &Frame {
-            event: Some(Event::AckNotYieldable), request_id, stamp: Some(stamp), lending_gpu: Some(lending_gpu),
-            not_yieldable_reason: reason.into(), eta_ms: Some(eta_ms), hello: Self::worker_hello(ws), ..Frame::default()
-        });
-    }
-    fn emit_restored(sink: &Arc<dyn FrameSink>, request_id: String, stamp: executor_api::GangControlStamp, lending_gpu: executor_api::PhysicalGpuId, ok: bool, detail: impl Into<String>, ws: &WorkerState) {
-        Self::emit_frame(Some(sink), &Frame {
-            event: Some(Event::LenderRestored), request_id, stamp: Some(stamp), lending_gpu: Some(lending_gpu),
-            restore_ok: Some(ok), registration_valid: Some(ok), detail: detail.into(), hello: Self::worker_hello(ws), ..Frame::default()
-        });
-    }
     fn emit_residency_to_sink(ws: &WorkerState, local_device: i32, sink: &Arc<dyn FrameSink>, quiescent: bool) {
         let mut models = Vec::new();
         for ctx in ws.vram_authority().device_contexts() {
             let Ok(gpu) = u32::try_from(ctx.gpu_id()) else { continue };
             for rec in ctx.models() {
-                let tier = match rec.residency { ModelResidencyTier::Gpu => ResidencyTier::Gpu, ModelResidencyTier::HostRam => ResidencyTier::Ram, ModelResidencyTier::Cold => ResidencyTier::Cold };
+                let tier = match rec.residency {
+                    ModelResidencyTier::Gpu => ResidencyTier::Gpu,
+                    ModelResidencyTier::HostRam => ResidencyTier::Ram,
+                    ModelResidencyTier::Cold => ResidencyTier::Cold,
+                };
                 models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
             }
         }
-        Self::emit_frame(Some(sink), &build_residency_report_frame(ws, local_device, models, quiescent));
-    }
-
-    /// Step 1/2 (`cl-1445`): stop this rank at its next step boundary, drain active CUDA/NCCL
-    /// streams so `collectives_drained: true` is truthful, and emit `GangStepStopped` or `AckNotYieldable`.
-    pub(crate) fn suspend_gang(&self, cmd: executor_api::SuspendGang, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
-        let Some(sink) = sink else { return };
-        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws);
-            return;
-        }
-        let Some(entry) = self.entry_for(&cmd.request_id) else {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws);
-            return;
-        };
-        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
-        if let Err(err) = std::thread::Builder::new().name("cozy-suspend-gang".into()).spawn(move || {
-            match entry.gate.request_cross_process_suspend(cmd.stamp.pause_epoch, cmd.is_lender) {
-                strassen::yield_gate::CrossProcessStopOutcome::Stopped { step_idx } => {
-                    if let Err(reason) = drain_rank_streams_for_suspend(&ws, entry.active_comm_key, entry.warm_runner.as_ref()) {
-                        entry.gate.cancel();
-                        Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, 0, &ws);
-                        return;
-                    }
-                    Self::emit_frame(Some(&sink), &Frame {
-                        event: Some(Event::GangStepStopped), request_id: cmd.request_id, stamp: Some(cmd.stamp),
-                        lending_gpu: Some(cmd.lending_gpu), step_idx: Some(step_idx as u64), collectives_drained: true,
-                        hello: Self::worker_hello(&ws), ..Frame::default()
-                    });
-                }
-                strassen::yield_gate::CrossProcessStopOutcome::NotYieldable { reason, eta_ms } =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, reason, eta_ms, &ws),
-                strassen::yield_gate::CrossProcessStopOutcome::Completed | strassen::yield_gate::CrossProcessStopOutcome::Cancelled =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "completed_or_cancelled", 0, &ws),
-            }
-        }) { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
-    }
-
-    /// Step 3 (`cl-1445`): unmap lender VMM weights and emit `AckYielded` + fresh `ResidencyReport`
-    /// (or `AckNotYieldable` on every non-yielded path so every control command gets a reply).
-    pub(crate) fn yield_lender_vram(&self, cmd: executor_api::YieldLenderVram, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
-        let Some(sink) = sink else { return };
-        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "stale_worker_incarnation", 0, &ws);
-            return;
-        }
-        let Some(entry) = self.entry_for(&cmd.request_id) else {
-            Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "no_active_yield_gate", 0, &ws);
-            return;
-        };
-        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
-        if let Err(err) = std::thread::Builder::new().name("cozy-yield-lender".into()).spawn(move || {
-            match entry.gate.trigger_cross_process_lender_yield(cmd.stamp.pause_epoch) {
-                strassen::yield_gate::CrossProcessYieldOutcome::Yielded { step_idx, freed_vram_bytes } => {
-                    #[cfg(feature = "cuda")]
-                    let live_free = varena::query_nvml_free_bytes(entry.local_device).or_else(|| varena::device_stats(entry.local_device).map(|s| s.free_bytes as u64));
-                    #[cfg(not(feature = "cuda"))]
-                    let live_free: Option<u64> = None;
-                    let post_reclaim_free_bytes = live_free.unwrap_or_else(|| {
-                        ws.vram_authority().device(entry.local_device).or_else(|| ws.vram_authority().device(0))
-                            .map_or(0, |ctx| ctx.snapshot().accounted_free_vram_bytes)
-                    });
-                    Self::emit_frame(Some(&sink), &Frame {
-                        event: Some(Event::AckYielded), request_id: cmd.request_id, stamp: Some(cmd.stamp),
-                        lending_gpu: Some(cmd.lending_gpu), step_idx: Some(step_idx as u64),
-                        freed_vram_bytes: Some(freed_vram_bytes), post_reclaim_free_bytes: Some(post_reclaim_free_bytes),
-                        hello: Self::worker_hello(&ws), ..Frame::default()
-                    });
-                    Self::emit_residency_to_sink(&ws, entry.local_device, &sink, false);
-                }
-                strassen::yield_gate::CrossProcessYieldOutcome::Failed { error } =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, error, 1_000, &ws),
-                strassen::yield_gate::CrossProcessYieldOutcome::Cancelled =>
-                    Self::emit_not_yieldable(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, "cancelled", 0, &ws),
-            }
-        }) { Self::emit_not_yieldable(&s2, req2, st2, gpu2, format!("spawn_failed: {err}"), 1_000, &ws2); }
-    }
-
-    /// Step 6 (`cl-1445`): remap lender VMM weights and emit `LenderRestored` + fresh `ResidencyReport`.
-    pub(crate) fn restore_lender(&self, cmd: executor_api::RestoreLender, ws: Arc<WorkerState>, sink: Option<Arc<dyn FrameSink>>) {
-        let Some(sink) = sink else { return };
-        if cmd.stamp.worker_incarnation > 0 && cmd.stamp.worker_incarnation != ws.worker_incarnation() {
-            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, false, "stale_worker_incarnation", &ws);
-            return;
-        }
-        if let Some(credit_bytes) = cmd.host_ram_credit_bytes {
-            ws.set_host_ram_credit_bytes(credit_bytes);
-            if credit_bytes == 0 { let _ = strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(usize::MAX, &[]); }
-        }
-        let Some(entry) = self.entry_for(&cmd.request_id) else {
-            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, false, "no_active_yield_gate", &ws);
-            return;
-        };
-        let (s2, ws2, req2, st2, gpu2) = (Arc::clone(&sink), Arc::clone(&ws), cmd.request_id.clone(), cmd.stamp.clone(), cmd.lending_gpu.clone());
-        if let Err(err) = std::thread::Builder::new().name("cozy-restore-lender".into()).spawn(move || {
-            let (ok, detail) = match entry.gate.trigger_cross_process_lender_restore(cmd.stamp.pause_epoch) {
-                strassen::yield_gate::CrossProcessRestoreOutcome::Restored => (true, String::new()),
-                strassen::yield_gate::CrossProcessRestoreOutcome::Failed { error } => (false, error),
-                strassen::yield_gate::CrossProcessRestoreOutcome::Cancelled => (false, "cancelled".into()),
-            };
-            Self::emit_restored(&sink, cmd.request_id, cmd.stamp, cmd.lending_gpu, ok, detail, &ws);
-            Self::emit_residency_to_sink(&ws, entry.local_device, &sink, false);
-        }) { Self::emit_restored(&s2, req2, st2, gpu2, false, format!("spawn_failed: {err}"), &ws2); }
-    }
-
-    /// Step 7 (`cl-1445`): commit `ResumeGang` for `pause_epoch`, wake the worker at
-    /// `step_idx + 1`, and emit `Event::GangResumed`.
-    pub(crate) fn resume_gang(
-        &self,
-        cmd: executor_api::ResumeGang,
-        worker_state: Arc<WorkerState>,
-        sink: Option<Arc<dyn FrameSink>>,
-    ) {
-        if cmd.stamp.worker_incarnation > 0
-            && cmd.stamp.worker_incarnation != worker_state.worker_incarnation()
-        {
-            return;
-        }
-        if let Some(gate) = self.gate_for(&cmd.request_id) {
-            if gate.commit_cross_process_resume(cmd.stamp.pause_epoch) {
-                Self::emit_frame(
-                    sink.as_ref(),
-                    &Frame {
-                        event: Some(Event::GangResumed),
-                        request_id: cmd.request_id,
-                        stamp: Some(cmd.stamp),
-                        step_idx: Some(cmd.step_idx),
-                        hello: Self::worker_hello(&worker_state),
-                        ..Frame::default()
-                    },
-                );
-            }
+        let frame = build_residency_report_frame(ws, local_device, models, quiescent);
+        if let Ok(val) = serde_json::to_value(&frame) {
+            let _ = sink.send_frame(&val);
         }
     }
 
@@ -10884,15 +10636,18 @@ impl ActiveYieldRegistry {
     }
 
     pub(crate) fn cancel_all(&self) {
-        let drained: Vec<ActiveYieldEntry> = {
+        let drained: Vec<Arc<strassen::yield_gate::StepYieldGate>> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.queued_attempts.clear();
             guard.pending_clean_yields.clear();
             guard.pending_clean_yields_order.clear();
-            std::mem::take(&mut guard.entries).into_values().collect()
+            std::mem::take(&mut guard.entries)
+                .into_values()
+                .map(|e| e.gate)
+                .collect()
         };
-        for entry in drained {
-            entry.gate.cancel();
+        for gate in drained {
+            gate.cancel();
         }
     }
 }
@@ -10907,20 +10662,13 @@ impl ActiveYieldGuard {
         registry: Arc<ActiveYieldRegistry>,
         request_id: &str,
         attempt_id: Option<executor_api::AttemptId>,
-        active_comm_key: u64,
-        warm_runner: Option<Arc<ConstructionWarmCache>>,
-        local_device: i32,
     ) -> Self {
         let previous_tls = if !request_id.is_empty() {
-            let gate = registry.register(
-                request_id,
-                attempt_id,
-                active_comm_key,
-                warm_runner,
-                local_device,
-            );
+            let gate = registry.register(request_id, attempt_id);
             LANE_ACTIVE_YIELD_GATE.with(|slot| slot.replace(Some((request_id.to_owned(), gate))))
-        } else { None };
+        } else {
+            None
+        };
         Self { registry, request_id: request_id.to_owned(), previous_tls }
     }
 }
@@ -10951,10 +10699,8 @@ fn is_nccl_cuda_error_message(msg: &str) -> bool {
 }
 
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
-/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Prewarm`,
-/// `Command::AbortNcclComm`, and the 8-step Option B gang preemption commands (`SuspendGang`,
-/// `YieldLenderVram`, `RestoreLender`, `ResumeGang`) out-of-band so active invokes never block
-/// control frames (`cl-1444`, `cl-1445`).
+/// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Yield`, `Command::Prewarm`,
+/// and `Command::AbortNcclComm` out-of-band so active invokes never block control frames (`cr-497`).
 fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
@@ -11070,34 +10816,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     Err(err) => refusal("attach_shared_weight_slab", "slab_recv_failed", &err),
                                 };
                                 if tx.send(ReaderMsg::Reply(frame)).is_err() { break; }
-                            }
-                            Ok(Command::SuspendGang(cmd)) => {
-                                yield_reg.suspend_gang(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
-                            }
-                            Ok(Command::YieldLenderVram(cmd)) => {
-                                yield_reg.yield_lender_vram(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
-                            }
-                            Ok(Command::RestoreLender(cmd)) => {
-                                yield_reg.restore_lender(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
-                            }
-                            Ok(Command::ResumeGang(cmd)) => {
-                                yield_reg.resume_gang(
-                                    cmd,
-                                    Arc::clone(&reader_worker_state),
-                                    yield_sink.clone(),
-                                );
                             }
                             Ok(cmd) => {
                                 match &cmd {
@@ -17789,60 +17507,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(doc.get("guidance_scale"), None);
     }
 
-    #[test]
-    fn worker_preemption_polish_replies_drains_and_emits_residency_reports() {
-        struct ChannelSink(mpsc::Sender<Frame>);
-        impl FrameSink for ChannelSink {
-            fn send_frame(&self, v: &Value) -> io::Result<()> { let _ = self.0.send(serde_json::from_value(v.clone()).unwrap()); Ok(()) }
-        }
-        let (tx, rx) = mpsc::channel();
-        let sink: Arc<dyn FrameSink> = Arc::new(ChannelSink(tx));
-        let (reg, ws) = (ActiveYieldRegistry::default(), WorkerState::new(&[0]));
-        let gpu = ws.gpu_uuid();
-        let st = |ep| executor_api::GangControlStamp { pause_epoch: ep, worker_incarnation: ws.worker_incarnation(), ..Default::default() };
-
-        // 1. Missing gate & cancelled/un-stopped gate BOTH emit `AckNotYieldable` (never silent!).
-        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "missing".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let f = rx.recv().unwrap();
-        assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "no_active_yield_gate"));
-        let _u = reg.register("req-u", None, 0, None, 0);
-        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-u".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let f = rx.recv().unwrap();
-        assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "cancelled"));
-        reg.unregister("req-u");
-
-        // 2. Missing active NCCL comm refuses `collectives_drained: true` with `AckNotYieldable`.
-        let bad = reg.register("req-bad", None, 999, None, 0);
-        let bg = Arc::clone(&bad);
-        let bw = std::thread::spawn(move || { let _lg = bg.enter_loop(); while !bg.is_yield_requested() { std::thread::yield_now(); } let _ = bg.maybe_yield_at_step_boundary(1, None, || Ok(0), || Ok(())); });
-        reg.suspend_gang(executor_api::SuspendGang { request_id: "req-bad".into(), stamp: st(2), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let f = rx.recv().unwrap();
-        assert!(f.event == Some(Event::AckNotYieldable) && f.not_yieldable_reason.contains("nccl_comm_missing"));
-        bw.join().unwrap(); reg.unregister("req-bad");
-
-        // 3. Valid comm -> `GangStepStopped`, `YieldLenderVram` -> `AckYielded` + `ResidencyReport`, `RestoreLender` -> `LenderRestored` + `ResidencyReport`.
-        ws.nccl_comm_table().insert_stub_for_test(42, 42, vec![gpu.clone()], 0, 1, vec![0], 0);
-        let gate = reg.register("req-ok", None, 42, None, 0);
-        let g = Arc::clone(&gate);
-        let w = std::thread::spawn(move || { let _lg = g.enter_loop(); while !g.is_yield_requested() { std::thread::yield_now(); } g.maybe_yield_at_step_boundary(2, None, || Ok(4096), || Ok(())).unwrap(); });
-        reg.suspend_gang(executor_api::SuspendGang { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let stopped = rx.recv().unwrap();
-        assert!(stopped.event == Some(Event::GangStepStopped) && stopped.collectives_drained && stopped.step_idx == Some(2));
-        reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let y = rx.recv().unwrap();
-        let y_rep = rx.recv().unwrap();
-        assert_eq!((y.event, y.freed_vram_bytes, y_rep.event), (Some(Event::AckYielded), Some(4096), Some(Event::ResidencyReport)));
-        assert!(y_rep.gpu_residency.first().is_some_and(|g| !g.quiescent && !g.varena_poisoned));
-        reg.restore_lender(executor_api::RestoreLender { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), host_ram_credit_bytes: None }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        let r = rx.recv().unwrap();
-        let r_rep = rx.recv().unwrap();
-        assert_eq!((r.event, r.restore_ok, r_rep.event), (Some(Event::LenderRestored), Some(true), Some(Event::ResidencyReport)));
-        assert!(r_rep.gpu_residency.first().is_some_and(|g| !g.quiescent && !g.varena_poisoned));
-        reg.resume_gang(executor_api::ResumeGang { request_id: "req-ok".into(), stamp: st(3), step_idx: 2 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
-        assert_eq!(rx.recv().unwrap().event, Some(Event::GangResumed));
-        w.join().unwrap(); reg.unregister("req-ok");
-    }
-
     pub(super) struct ExecutorTestHooks {
         pub(super) device_total_mem: Option<Option<u64>>,
         pub(super) parallel_capabilities: Option<Vec<executor_api::ParallelCapability>>,
@@ -18852,15 +18516,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         //    the matching attempt and never trips legacy parking `is_yield_requested`.
         let reg = ActiveYieldRegistry::default();
         reg.request_clean_yield("req-early", Some(executor_api::AttemptId(1)));
-        let g_early = reg.register("req-early", Some(executor_api::AttemptId(1)), 0, None, 0);
+        let g_early = reg.register("req-early", Some(executor_api::AttemptId(1)));
         assert!(g_early.is_clean_yield_requested());
         assert!(!g_early.is_yield_requested());
+        reg.cancel("req-early");
+        assert!(g_early.is_cancelled() && !g_early.is_clean_yield_requested());
         reg.unregister("req-early");
 
         // 1b. Regression (PR #5598 P1): a late `Yield` for attempt 1 arriving AFTER attempt 1
         //     unregisters MUST NOT leak in `pending_clean_yields` and MUST NEVER falsely pause
         //     resumed attempt 2 reusing the same `request_id` (both attempt-fenced & unscoped!).
-        let g_a1 = reg.register("req-reuse", Some(executor_api::AttemptId(1)), 0, None, 0);
+        let g_a1 = reg.register("req-reuse", Some(executor_api::AttemptId(1)));
         assert!(!g_a1.is_clean_yield_requested());
         reg.unregister("req-reuse");
         reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
@@ -18869,7 +18535,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             reg.state.lock().unwrap().pending_clean_yields.is_empty(),
             "late yields after attempt 1 unregister must be dropped without leaking"
         );
-        let g_a2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)), 0, None, 0);
+        let g_a2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)));
         assert!(
             !g_a2.is_clean_yield_requested(),
             "late yield for attempt 1 must NEVER pause resumed attempt 2"
@@ -18887,7 +18553,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
         assert!(reg.state.lock().unwrap().pending_clean_yields.is_empty());
         reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(2)));
-        let g_q2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)), 0, None, 0);
+        let g_q2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)));
         assert!(g_q2.is_clean_yield_requested());
         reg.unregister("req-reuse");
 
@@ -18897,9 +18563,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let g_live = session.yield_registry().register(
             "req-live",
             Some(executor_api::AttemptId(1)),
-            0,
-            None,
-            0,
         );
         assert!(!g_live.is_clean_yield_requested());
         let mut sink = Vec::new();

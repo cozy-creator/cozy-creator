@@ -2258,10 +2258,7 @@ mod tests {
     fn maybe_yield_step_reclaims_pinned_weights_and_resumes_state() {
         use crate::exec::WeightEncoding;
         use crate::DType;
-        use crate::yield_gate::{
-            CrossProcessRestoreOutcome, CrossProcessStopOutcome, CrossProcessYieldOutcome,
-            StepYieldGate,
-        };
+        use crate::yield_gate::{StepYieldGate, YieldWaitOutcome};
 
         let mut s = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 2));
         let store = Arc::new(CheckpointWeightStore::new());
@@ -2273,13 +2270,11 @@ mod tests {
         s.rebind_weights(Arc::clone(&store));
 
         let gate = StepYieldGate::new_arc();
-        let gate_bg = Arc::clone(&gate);
+        let handle = gate.request_yield();
         let coord = std::thread::spawn(move || {
-            let stop = gate_bg.request_cross_process_suspend(1, true);
-            assert_eq!(stop, CrossProcessStopOutcome::Stopped { step_idx: 0 });
-            let yielded = gate_bg.trigger_cross_process_lender_yield(1);
-            let freed = match yielded {
-                CrossProcessYieldOutcome::Yielded {
+            let outcome = handle.wait_until_yielded();
+            let freed = match outcome {
+                YieldWaitOutcome::Yielded {
                     step_idx: 0,
                     freed_vram_bytes,
                 } => freed_vram_bytes,
@@ -2289,11 +2284,7 @@ mod tests {
                 freed >= 4096,
                 "maybe_yield_step must evict pinned weights and report freed >= 4096, got {freed}"
             );
-            assert_eq!(
-                gate_bg.trigger_cross_process_lender_restore(1),
-                CrossProcessRestoreOutcome::Restored
-            );
-            assert!(gate_bg.commit_cross_process_resume(1));
+            handle.release_yield();
         });
 
         let out = {
@@ -2302,13 +2293,7 @@ mod tests {
                 let x = ready(r.import(HostTensor::from_f32(&vec![1.0_f32; 1024], [1024]).unwrap()))
                     .unwrap();
                 let mut slot = ready(r.state(x)).unwrap();
-                // Wait briefly until coordinator posts StopRequested so step 0 hits yield cleanly.
-                let t0 = std::time::Instant::now();
-                while !gate.is_yield_requested() && t0.elapsed() < std::time::Duration::from_secs(2)
-                {
-                    std::thread::yield_now();
-                }
-                assert!(gate.is_yield_requested(), "coordinator must post suspend request");
+                assert!(gate.is_yield_requested(), "coordinator must post yield request");
                 for step_idx in 0..2 {
                     ready(r.advance(&mut slot, &(), |ops, t, ()| {
                         let b = ops.weight_tensor("bias", &[1024], DType::F32)?;
@@ -2317,7 +2302,7 @@ mod tests {
                     .unwrap();
                     let yielded = r.maybe_yield(step_idx, 2).unwrap();
                     if step_idx == 0 {
-                        assert!(yielded, "step 0 must yield to cross-process preemption");
+                        assert!(yielded, "step 0 must yield at step boundary");
                     } else {
                         assert!(!yielded, "final step must not yield");
                     }
