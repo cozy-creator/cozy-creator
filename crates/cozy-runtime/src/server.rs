@@ -1193,6 +1193,12 @@ impl BackgroundPrewarmCoordinator {
         state.handover_grace.retain(|_, (c, _)| c != construction);
     }
 
+    /// The host RAM of the weights staged for runs to come.
+    fn retained_host_bytes(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.retained.values().filter_map(|staged| staged.host.as_ref()).map(|host| host.total_bytes).sum()
+    }
+
     /// Drop retained prewarm slabs to relieve host-RAM or VRAM pressure, optionally preserving
     /// slabs belonging to `exclude` (e.g. the construction about to be invoked).
     fn clear_retained_except(&self, exclude: Option<&str>) -> usize {
@@ -3055,6 +3061,7 @@ impl ExecutorSession {
             primary_dev,
             self.snapshot_resident_models(),
             quiescent,
+            Some(self.reclaimable_host_ram_bytes()),
         );
         write_frame(writer, &frame)
     }
@@ -5400,22 +5407,30 @@ impl ExecutorSession {
         }
         let pinned = || varena::global_pinned_host_budget().used_bytes() as u64;
         let drop_copies = |left: u64| strassen::internal::weights::evict_pinned_host_slabs_to_fit(usize::try_from(left).unwrap_or(usize::MAX)) as u64;
-        let before = pinned();
-        let (mut copies, mut staged, mut parked) = (drop_copies(bytes), 0, 0);
-        if copies < bytes {
-            let held = pinned();
+        let (before, held) = (pinned(), self.reclaimable_host_ram_bytes());
+        let (mut gave, mut staged, mut parked) = (drop_copies(bytes), 0, 0);
+        if gave < bytes {
+            gave += self.prewarm.retained_host_bytes();
             staged = self.prewarm.clear_retained_except(None);
-            copies += held.saturating_sub(pinned());
-            copies += drop_copies(bytes.saturating_sub(copies));
+            gave += drop_copies(bytes.saturating_sub(gave));
         }
-        if copies < bytes {
-            parked = self.fit_host_ram(self.retained_host_ram_bytes().saturating_sub(bytes - copies), None);
-            copies += drop_copies(bytes - copies);
+        if gave < bytes {
+            parked = self.fit_host_ram(self.retained_host_ram_bytes().saturating_sub(bytes - gave), None);
+            drop_copies(bytes - gave);
         }
-        if staged > 0 || copies > 0 || parked > 0 {
-            tracing::info!(asked_mib = bytes >> 20, staged, copies_mib = copies >> 20, parked, pinned_before_mib = before >> 20,
-                pinned_after_mib = pinned() >> 20, "gave host RAM back: the computer is short of it");
+        let holds = self.reclaimable_host_ram_bytes();
+        if holds < held {
+            tracing::info!(asked_mib = bytes >> 20, held_mib = held >> 20, holds_mib = holds >> 20, staged, parked,
+                pinned_before_mib = before >> 20, pinned_after_mib = pinned() >> 20, "gave host RAM back: the computer is short of it");
         }
+    }
+
+    /// What [`Self::on_reclaim_host_ram`] can give back: pinned copies, weights staged for a run to come, and models
+    /// parked in RAM.
+    fn reclaimable_host_ram_bytes(&self) -> u64 {
+        (strassen::internal::weights::demoted_pinned_host_slab_bytes() as u64)
+            .saturating_add(self.prewarm.retained_host_bytes())
+            .saturating_add(self.retained_host_ram_bytes())
     }
 
     /// Gives back retained host RAM past `budget`, sparing `exclude`. Returns how many parked models went.
@@ -10314,6 +10329,7 @@ fn build_residency_report_frame(
     primary_dev: i32,
     resident_models: Vec<ResidentModel>,
     quiescent: bool,
+    host_ram_reclaimable_bytes: Option<u64>,
 ) -> Frame {
     #[cfg(feature = "cuda")]
     let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
@@ -10363,7 +10379,7 @@ fn build_residency_report_frame(
             varena_pinned_bytes,
             nccl_comm_bytes: worker_state.total_nccl_comm_bytes(),
             host_ram_used_bytes: varena::global_pinned_host_budget().used_bytes() as u64,
-            host_ram_reclaimable_bytes: strassen::internal::weights::demoted_pinned_host_slab_bytes() as u64,
+            host_ram_reclaimable_bytes,
             resident_models,
             quiescent,
             varena_poisoned,
@@ -10665,7 +10681,7 @@ impl ActiveYieldRegistry {
                 models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
             }
         }
-        let frame = build_residency_report_frame(ws, local_device, models, quiescent);
+        let frame = build_residency_report_frame(ws, local_device, models, quiescent, None);
         if let Ok(val) = serde_json::to_value(&frame) {
             let _ = sink.send_frame(&val);
         }
@@ -17833,10 +17849,12 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let mut reclaim = |bytes: u64| {
             let _ = session.handle_command(Command::ReclaimHostRam(executor_api::ReclaimHostRam { bytes }));
             let on = |name: &str| session.constructions[name].warm_runner.residency();
-            (slots.each_ref().map(|slot| slot.is_present()), on("on-gpu"), on("parked"))
+            (slots.each_ref().map(|slot| slot.is_present()), on("on-gpu"), on("parked"), session.reclaimable_host_ram_bytes() > 0)
         };
-        assert_eq!(reclaim(8 * MIB as u64), ([false, true], Some(WarmResidency::Gpu), Some(WarmResidency::HostRam)));
-        assert_eq!(reclaim(1 << 40), ([false, false], Some(WarmResidency::Gpu), None));
+        assert_eq!(reclaim(8 * MIB as u64), ([false, true], Some(WarmResidency::Gpu), Some(WarmResidency::HostRam), true));
+        // With no pinned copy left, the parked model still counts as something to ask for.
+        assert_eq!(reclaim(8 * MIB as u64), ([false, false], Some(WarmResidency::Gpu), Some(WarmResidency::HostRam), true));
+        assert_eq!(reclaim(1 << 40), ([false, false], Some(WarmResidency::Gpu), None, false));
     }
 
     #[test]

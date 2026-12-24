@@ -565,7 +565,7 @@ impl Core {
                     .filter(|r| r.incarnation == worker_incarnation)
                 {
                     r.worker_reported = true;
-                    r.host_reclaimable = residency.host_ram_reclaimable_bytes;
+                    r.host_reclaimable = residency.host_ram_reclaimable_bytes.unwrap_or(r.host_reclaimable);
                     (r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (
                         Some(residency.nvml_free_bytes),
                         residency.varena_reclaimable_bytes,

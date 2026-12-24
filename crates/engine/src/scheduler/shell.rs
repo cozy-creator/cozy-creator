@@ -719,7 +719,6 @@ struct HostRamAsk {
     seen: (Tick, u64),
     bytes: u64,
     waiting: bool,
-    answered: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct WorkerHandle {
@@ -832,8 +831,7 @@ enum InboxMsg {
     },
     ReclaimHostRam {
         bytes: u64,
-        answered: Arc<dyn Fn() + Send + Sync>,
-        reply: mpsc::Sender<Vec<PhysicalGpuId>>,
+        reply: mpsc::Sender<(Vec<PhysicalGpuId>, u64)>,
     },
     /// Released constructions the worker's `Hello` no longer lists.
     UnloadsAnswered {
@@ -1300,10 +1298,10 @@ impl NodeScheduler {
 
     /// Has the idle workers give back `bytes` of the host RAM they keep for later runs, the longest idle first, as
     /// many as it takes by what each last reported. One whose answer is on its way isn't asked again, nor one that
-    /// could give nothing, until it ran or holds something else. `answered` runs at each answer. Returns those asked.
-    pub(crate) fn reclaim_idle_host_ram(&self, bytes: u64, answered: Arc<dyn Fn() + Send + Sync>) -> Vec<PhysicalGpuId> {
+    /// could give nothing, until it ran or holds something else. Returns those asked, and the bytes nobody idle has.
+    pub(crate) fn reclaim_idle_host_ram(&self, bytes: u64) -> (Vec<PhysicalGpuId>, u64) {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::ReclaimHostRam { bytes, answered, reply }).is_err() { return vec![]; }
+        if self.inbox.send(InboxMsg::ReclaimHostRam { bytes, reply }).is_err() { return (vec![], bytes); }
         rx.recv().unwrap_or_default()
     }
 
@@ -1667,7 +1665,6 @@ impl Reactor {
                         let handle = self.workers.get_mut(gpu).filter(|w| w.incarnation == worker_incarnation);
                         if let Some(ask) = handle.and_then(|w| w.host_ram_ask.as_mut()) {
                             ask.waiting = false;
-                            (ask.answered)();
                         }
                     }
                     if let CoreEvent::NcclUniqueIdMinted {
@@ -1968,7 +1965,7 @@ impl Reactor {
                         self.fail_unservable_queued_jobs();
                     }
                 }
-                InboxMsg::ReclaimHostRam { bytes, answered, reply } => {
+                InboxMsg::ReclaimHostRam { bytes, reply } => {
                     let (overlays, mut left, mut asked) = (self.core.gpu_status_overlays(), bytes, vec![]);
                     for (since, gpu) in self.idle_gpus() {
                         let holds = overlays.get(&gpu).map_or(0, |o| o.host_ram_reclaimable_bytes);
@@ -1984,12 +1981,12 @@ impl Reactor {
                         }
                         let Some(c) = &w.client else { continue };
                         if c.send_wire(&WireCommand::ReclaimHostRam(executor_api::ReclaimHostRam { bytes: left })).is_ok() {
-                            w.host_ram_ask = Some(HostRamAsk { seen: (since, holds), bytes: left, waiting: true, answered: answered.clone() });
+                            w.host_ram_ask = Some(HostRamAsk { seen: (since, holds), bytes: left, waiting: true });
                             left = left.saturating_sub(holds);
                             asked.push(gpu);
                         }
                     }
-                    let _ = reply.send(asked);
+                    let _ = reply.send((asked, left));
                 }
                 InboxMsg::EvictIdle { why, reply } => {
                     let mut pending = Vec::new();
@@ -5451,35 +5448,27 @@ mod tests {
         let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
         sched.set_store_writer(Arc::clone(&writer));
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
-        let holds = |n: u32, bytes: u64| {
-            spawner.push_unsolicited_residency(&gpu_id(n), 1, GpuResidency { gpu: gpu_id(n), local_ordinal: n, worker_incarnation: 1, nvml_free_bytes: 70 * GIB, host_ram_used_bytes: bytes + GIB / 8, host_ram_reclaimable_bytes: bytes, ..Default::default() });
-        };
-        let answers = Arc::new(AtomicU64::new(0));
-        let ask = |bytes: u64| { let answers = answers.clone(); sched.reclaim_idle_host_ram(bytes, Arc::new(move || { answers.fetch_add(1, Ordering::SeqCst); })) };
-        let answered = |n: u64| assert!(wait_until(Duration::from_secs(2), || answers.load(Ordering::SeqCst) == n));
+        let holds = |n: u32, bytes: u64| sched.residency_report(gpu_id(n), 1, GpuResidency {
+            gpu: gpu_id(n), local_ordinal: n, worker_incarnation: 1, nvml_free_bytes: 70 * GIB, host_ram_used_bytes: bytes + GIB / 8, host_ram_reclaimable_bytes: Some(bytes), ..Default::default()
+        });
+        let ask = |bytes: u64| sched.reclaim_idle_host_ram(bytes);
 
         // GPU 0 ran last, so GPU 1 has been idle the longest.
         assert!(submit_c2_job(&sched, 1, 1, vec![gpu_id(0)], make_leased_payload("run", "model-a", BTreeSet::from([blob.sha256.clone()]), BTreeSet::new(), true), false).expect("run").ok);
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
-        assert_eq!(ask(GIB), vec![], "neither keeps anything");
+        assert_eq!(ask(GIB), (vec![], GIB), "neither keeps anything");
         // GPU 1 has its staging buffers only.
         (holds(0, 8 * GIB), holds(1, 0));
-        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays()[&gpu_id(1)].host_ram_used_bytes > 0 && sched.gpu_status_overlays()[&gpu_id(0)].host_ram_reclaimable_bytes > 0));
-        assert_eq!(ask(GIB), vec![gpu_id(0)]);
-        holds(0, 7 * GIB);
-        answered(1);
-        holds(1, 8 * GIB);
-        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays()[&gpu_id(1)].host_ram_reclaimable_bytes > 0));
-        assert_eq!(ask(GIB), vec![gpu_id(1)]);
-        assert_eq!(ask(GIB), vec![], "its answer is on the way");
-        assert_eq!(ask(3 * GIB), vec![gpu_id(0)], "more than was asked of the first");
+        assert_eq!(ask(GIB), (vec![gpu_id(0)], 0));
+        (holds(0, 7 * GIB), holds(1, 8 * GIB));
+        assert_eq!(ask(GIB), (vec![gpu_id(1)], 0));
+        assert_eq!(ask(GIB), (vec![], 0), "its answer is on the way");
+        assert_eq!(ask(3 * GIB), (vec![gpu_id(0)], 0), "more than was asked of the first");
         // GPU 1 couldn't free any of it, so it is left alone and the other asked, until it holds something else.
         (holds(0, 5 * GIB), holds(1, 8 * GIB));
-        answered(3);
-        assert_eq!(ask(GIB), vec![gpu_id(0)]);
+        assert_eq!(ask(GIB), (vec![gpu_id(0)], 0));
         (holds(0, 5 * GIB), holds(1, 6 * GIB));
-        answered(5);
-        assert_eq!(ask(10 * GIB), vec![gpu_id(1)]);
+        assert_eq!(ask(10 * GIB), (vec![gpu_id(1)], 4 * GIB));
         assert_eq!(lease_counts(&writer), (1, 4096), "a host shortage let go of a loaded model");
         sched.stop();
     }

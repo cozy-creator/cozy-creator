@@ -212,9 +212,10 @@ pub struct GpuResidency {
     /// Host RAM currently consumed by this worker against its scheduler-issued host credit.
     #[serde(skip_serializing_if = "is_zero")]
     pub host_ram_used_bytes: u64,
-    /// Of it, the weights kept for later runs: what [`Command::ReclaimHostRam`] can get back.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub host_ram_reclaimable_bytes: u64,
+    /// The weights kept in RAM for later runs, pinned or not: what [`Command::ReclaimHostRam`] can get back. None
+    /// during a run: as last said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_ram_reclaimable_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resident_models: Vec<ResidentModel>,
     /// `true` when emitted from a quiescent (between-invoke) executor point (`Load`, `Map`,
@@ -2251,7 +2252,7 @@ mod tests {
                     varena_pinned_bytes: 4 << 30,
                     nccl_comm_bytes: 55 << 20,
                     host_ram_used_bytes: 12 << 30,
-                    host_ram_reclaimable_bytes: 11 << 30,
+                    host_ram_reclaimable_bytes: Some(11 << 30),
                     resident_models: vec![],
                     quiescent: true,
                     varena_poisoned: false,
@@ -2265,7 +2266,7 @@ mod tests {
                     varena_pinned_bytes: 0,
                     nccl_comm_bytes: 0,
                     host_ram_used_bytes: 0,
-                    host_ram_reclaimable_bytes: 0,
+                    host_ram_reclaimable_bytes: None,
                     resident_models: vec![],
                     quiescent: false,
                     varena_poisoned: true,

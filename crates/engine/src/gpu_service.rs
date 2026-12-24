@@ -1589,6 +1589,19 @@ pub(crate) fn effective_memory_limit(limit: Option<u64>, capacity: u64) -> Optio
     limit.filter(|&bytes| bytes > 0 && (capacity == 0 || bytes < capacity))
 }
 
+/// What each step of the scheduler wakes: a look at the host's RAM (a run that ended leaves a worker that can give some
+/// back, and one that was asked has answered), and the engine.
+fn woken(host: Option<Arc<memory::Host>>, engine: Weak<Engine>) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        if let Some(host) = &host {
+            host.nudge();
+        }
+        if let Some(engine) = engine.upgrade() {
+            engine.notify_activity();
+        }
+    })
+}
+
 impl Pool {
     /// The `PATH` its model processes start with.
     pub(crate) fn process_path(&self) -> Option<Vec<PathBuf>> {
@@ -1943,18 +1956,21 @@ impl Pool {
     }
 
     /// The host is short of RAM: end an idle deviceless worker, else have the idle GPU workers give
-    /// back what they keep in it. A model on a GPU holds next to none and stays (cr-514). Quiet when nothing can.
+    /// back what they keep in it. A model on a GPU holds next to none and stays (cr-514). A shortage that nobody can
+    /// relieve is logged once.
     fn host_short(&self, host: &memory::Host) {
         let look = host.found();
         let missing = look.room().min(0).unsigned_abs();
         let ended = look.may_end && self.end_idle_deviceless(|_| true);
-        let asked = if ended { vec![] } else { self.scheduler.reclaim_idle_host_ram(missing, host.nudger()) };
-        if !ended && asked.is_empty() {
+        let (asked, nobody_has) = if ended { (vec![], 0) } else { self.scheduler.reclaim_idle_host_ram(missing) };
+        if ended {
+            host.nudge();
+        } else if asked.is_empty() && (nobody_has == 0 || !host.tell()) {
             return;
         }
-        tracing::info!(missing_mib = missing >> 20, ?look, ended_deviceless = ended, asked_gpus = ?asked, "the host is short of RAM");
+        tracing::info!(missing_mib = missing >> 20, ?look, ended_deviceless = ended, asked_gpus = ?asked, nobody_has_mib = nobody_has >> 20, "the host is short of RAM");
         self.notes.note(serde_json::json!({"event": "host_short", "missing": missing, "look": look,
-            "ended": if ended { "deviceless" } else { "" }, "asked": asked}));
+            "ended": if ended { "deviceless" } else { "" }, "asked": asked, "nobody_has": nobody_has}));
     }
 
     /// Current minimum driver free bytes, used for diagnostics and prewarm VRAM margin checks.
@@ -2329,12 +2345,7 @@ impl Pool {
     /// Wake the engine on memory events and on `NodeScheduler` snapshot transitions.
     pub(crate) fn wake_on_freed(&self, engine: &Arc<Engine>) {
         let _ = self.engine.set(Arc::downgrade(engine));
-        let engine = Arc::downgrade(engine);
-        self.scheduler.set_wake_callback(Arc::new(move || {
-            if let Some(engine) = engine.upgrade() {
-                engine.notify_activity();
-            }
-        }));
+        self.scheduler.set_wake_callback(woken(self.host.clone(), Arc::downgrade(engine)));
     }
 
     /// A run waiting for memory another program holds starts once that program gives it back (cl-1473).
@@ -9730,7 +9741,7 @@ mod option_b_pool_tests {
                                 ram.asked.push(ask.bytes);
                                 ram.kept -= gives;
                                 ram.look.outside += gives as i64 - std::mem::take(&mut ram.taken);
-                                let holds = executor_api::GpuResidency { worker_incarnation: inc, nvml_free_bytes: 30 << 30, host_ram_reclaimable_bytes: ram.kept, quiescent: true, ..Default::default() };
+                                let holds = executor_api::GpuResidency { worker_incarnation: inc, nvml_free_bytes: 30 << 30, host_ram_reclaimable_bytes: Some(ram.kept), quiescent: true, ..Default::default() };
                                 drop(ram);
                                 let _ = send(&executor_api::Frame { event: Some(executor_api::Event::ResidencyReport), gpu_residency: vec![holds], ..Default::default() });
                             }
@@ -9840,31 +9851,6 @@ mod option_b_pool_tests {
         assert_eq!(lease_counts(&writer), (1, 4096));
         wait_idle();
 
-        // cr-514: between two runs another program takes the host's RAM, and more of it before the worker has answered.
-        // Each look asks for what is missing then, until the worker keeps none. Its model is on the GPU and stays.
-        const GIB: i64 = 1 << 30;
-        released.lock().unwrap().clear();
-        *host_ram.lock().unwrap() = HostRam { look: memory::Look { available: 20 * GIB, outside: 13 * GIB, reserve: 14 * GIB, ..Default::default() }, kept: 8 << 30, asked: vec![], taken: 4 * GIB };
-        let worker = pool.scheduler().gpu_occupancy()[0].worker_incarnation;
-        let gpu = PhysicalGpuId("GPU-evict-0".into());
-        pool.scheduler().residency_report(gpu.clone(), worker, executor_api::GpuResidency { gpu: gpu.clone(), worker_incarnation: worker, nvml_free_bytes: 30 << 30, host_ram_reclaimable_bytes: 8 << 30, ..Default::default() });
-        let computer = Arc::clone(&host_ram);
-        let host = memory::Host::watch_with(HostMode::Shared, &pool.notes, move || computer.lock().unwrap().look).expect("watch");
-        let (short, watched) = (Arc::clone(&pool), Arc::clone(&host));
-        let events = memory::react(vec![memory::Source::Host(Arc::clone(&host))], move |_| short.host_short(&watched)).expect("react");
-        host.nudge();
-        wait_pred(Box::new(|| host_ram.lock().unwrap().asked == [1 << 30, 4 << 30]));
-        host_ram.lock().unwrap().look.outside -= 5 * GIB;
-        host.nudge();
-        wait_pred(Box::new(|| host_ram.lock().unwrap().asked.len() == 3));
-        for _ in 0..5 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            host.nudge();
-        }
-        assert_eq!(host_ram.lock().unwrap().asked, [1 << 30, 4 << 30, 5 << 30], "a worker with nothing left was asked again");
-        drop(events);
-        host.stop();
-        assert_eq!((released.lock().unwrap().clone(), lease_counts(&writer)), (vec![], (1, 4096)), "a host shortage took a loaded model off the GPU");
         pool.evict_idle().expect("evict_idle");
         assert_eq!(lease_counts(&writer), (0, 0));
         assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-prewarm-dit")));
@@ -9913,6 +9899,38 @@ mod option_b_pool_tests {
         assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-bg-preload")));
         wait_pred(Box::new(|| lease_counts(&writer) == (1, 8192)));
         wait_idle();
+
+        // 5. cr-514: during a run another program takes the host's RAM, and more of it before the worker has answered. The
+        // worker is asked once its run ends, and at each look for what is missing then, until it keeps none. Its model
+        // is on the GPU and stays.
+        const GIB: i64 = 1 << 30;
+        released.lock().unwrap().clear();
+        *host_ram.lock().unwrap() = HostRam { look: memory::Look { available: 20 * GIB, outside: 13 * GIB, reserve: 14 * GIB, ..Default::default() }, kept: 8 << 30, asked: vec![], taken: 4 * GIB };
+        let worker = pool.scheduler().gpu_occupancy()[0].worker_incarnation;
+        let gpu = PhysicalGpuId("GPU-evict-0".into());
+        pool.scheduler().residency_report(gpu.clone(), worker, executor_api::GpuResidency { gpu: gpu.clone(), worker_incarnation: worker, nvml_free_bytes: 30 << 30, host_ram_reclaimable_bytes: Some(8 << 30), ..Default::default() });
+        let computer = Arc::clone(&host_ram);
+        let host = memory::Host::watch_with(HostMode::Shared, &pool.notes, move || computer.lock().unwrap().look).expect("watch");
+        let (short, watched) = (Arc::clone(&pool), Arc::clone(&host));
+        let events = memory::react(vec![memory::Source::Host(Arc::clone(&host))], move |_| short.host_short(&watched)).expect("react");
+        pool.scheduler().set_wake_callback(woken(Some(Arc::clone(&host)), Arc::downgrade(&engine)));
+        let running = acquire_grant(JobPriority::Interactive, "c-fg-qwen");
+        host.nudge();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(host_ram.lock().unwrap().asked.is_empty(), "a worker was asked during its run");
+        running.finish(true, "");
+        wait_pred(Box::new(|| host_ram.lock().unwrap().asked == [1 << 30, 4 << 30]));
+        host_ram.lock().unwrap().look.outside -= 5 * GIB;
+        host.nudge();
+        wait_pred(Box::new(|| host_ram.lock().unwrap().asked.len() == 3));
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            host.nudge();
+        }
+        assert_eq!(host_ram.lock().unwrap().asked, [1 << 30, 4 << 30, 5 << 30], "a worker with nothing left was asked again");
+        drop(events);
+        host.stop();
+        assert_eq!((released.lock().unwrap().clone(), lease_counts(&writer)), (vec![], (1, 8192)), "a host shortage took a loaded model off the GPU");
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));
         pool.stop().expect("stop pool");

@@ -416,7 +416,7 @@ impl Look {
 /// the growth seen past it ([`Growth`]), against the live budget, page cache counted as room.
 /// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool ends one
 /// idle process without a GPU, or has those with one give back what is missing of the host RAM they
-/// keep (never what is on the GPU), and each answer is a look. Another process is ended only once
+/// keep (never what is on the GPU). Each answer and each run's end is a look too. Another process is ended only once
 /// the last end measurably raised the budget: when ending cannot help (a growing call alone exceeds
 /// the host), the call meets its own limit and the idle processes stay. A look that is not short
 /// starts over. No timer.
@@ -424,6 +424,8 @@ pub(crate) struct Host {
     short: Arc<Signal>,
     /// The look that signalled short last.
     found: Arc<Mutex<Look>>,
+    /// This shortage was logged as one nobody can relieve.
+    told: Arc<AtomicBool>,
     nudge: Nudge,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -480,7 +482,8 @@ impl Host {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let found = Arc::new(Mutex::new(Look::default()));
-        let (signal, seen) = (short.clone(), found.clone());
+        let told = Arc::new(AtomicBool::new(false));
+        let (signal, seen, over) = (short.clone(), found.clone(), told.clone());
         let watching = std::thread::Builder::new().name("host-pressure".into()).spawn(move || {
             // The room when an idle process without a GPU could last be ended: the next needs more than it.
             let mut ended: Option<i64> = None;
@@ -492,6 +495,7 @@ impl Host {
                 let room = look.room();
                 if room >= 0 {
                     ended = None;
+                    over.store(false, Ordering::Release);
                     continue;
                 }
                 let may_end = ended.is_none_or(|was| room > was);
@@ -511,7 +515,7 @@ impl Host {
                 return None;
             }
         };
-        Some(Arc::new(Host { short, found, nudge, stop, thread: Mutex::new(Some(thread)) }))
+        Some(Arc::new(Host { short, found, told, nudge, stop, thread: Mutex::new(Some(thread)) }))
     }
 
     /// Signals the `host-pressure` watcher thread to exit and joins it.
@@ -543,10 +547,9 @@ impl Host {
         look
     }
 
-    /// [`Host::nudge`], for one who doesn't keep the watcher.
-    pub(crate) fn nudger(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let nudge = self.nudge.clone();
-        Arc::new(move || nudge.send())
+    /// Whether nobody was told yet that nothing can relieve this shortage; now they are.
+    pub(crate) fn tell(&self) -> bool {
+        !self.told.swap(true, Ordering::AcqRel)
     }
 
     #[cfg(test)]
