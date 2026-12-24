@@ -30,6 +30,10 @@ async function waitForRun(
       if (stop.signal.aborted || run.id !== id) return
       if (run.status === "queued" || run.status === "in_progress") {
         if (run.progress?.stage) status(task + " · " + run.progress.stage)
+      } else if (run.status === "completed" && run.output.some((o) => !o.checkpoint && !o.stays && !o.url && !o.export_error)) {
+        // A completed remote computation can still owe the project an output.
+        // The next step can only resolve its digest after local export (OutputItem::owed).
+        status(task + " · saving to project")
       } else {
         close()
         resolve()
@@ -71,10 +75,14 @@ function steps(connection: Connection, project: string, on: string[], status: St
     if (signal.aborted) cancel()
     try {
       signal.throwIfAborted()
-      if (submitted.run.settled_at_ms == null) await waitForRun(connection, address, id, signal, status, task)
+      await waitForRun(connection, address, id, signal, status, task)
       signal.throwIfAborted()
       const done = await client.runFull(address, signal)
       if (done.status !== "completed") throw new Error(done.reason?.message || task + " · " + done.status)
+      for (const item of done.output) {
+        if (item.export_error) throw new Error(item.export_error)
+        if (item.media_type.startsWith("image/") && !item.url) throw new Error("The image is unavailable in this project.")
+      }
       return done
     } finally {
       signal.removeEventListener("abort", cancel)
@@ -108,7 +116,7 @@ function steps(connection: Connection, project: string, on: string[], status: St
   return { ask, image, upscale, runIds }
 }
 
-const bodyPrompt = "Photographic character turnaround of one person. Use the head detail for facial identity only. Match the actual facial structure, skin, hairline and proportions. Exactly two full-length views side by side on a seamless pale gray studio background. Left: standing straight facing the lens, feet apart, arms relaxed away from the sides, hands empty. Right: the same person in the identical outfit turned 180 degrees, directly from behind. Same scale, whole head and shoes visible, heels on one baseline. Soft even light, neutral expression. No source background, carried objects, lettering, seams, extra panels or other people."
+const bodyPrompt = "Studio catalog photograph. Two head-to-toe views of exactly one adult in a single seamless picture, facing the lens at left and directly away at right. The person at left stands square to camera, head upright and level, eyes straight at lens, relaxed cheeks, closed lips at rest. Both hands open, arms a little clear of the sides, feet shoulder width, both soles on the same ground. Both bodies the same height. The head detail in <image2> shows this person's identity. Copy their actual facial proportions, skin texture, hairline, color and age. Take their clothing and build from <image1>. Pose them afresh, remove props and scenery, create a light gray photo studio with soft even light. Full shoes and top of head visible. No extra figures, details, lettering or borders."
 const facePrompt = "Photographic facial expression sheet of one person. Match the exact identity of the close-up, including eye spacing, teeth, asymmetry, skin texture and hair. Four equal tight headshots in an aligned two-by-two grid on a plain light gray seamless background. Top row: a relaxed neutral expression facing forward, then in profile. Bottom row: the natural smile of this same person facing forward, then three-quarter view. Show the entire head and chin in every view. Even lighting. No lettering, accessories from the background, frames or other people."
 const describe = "These two reference sheets show one character. Write one short factual appearance description under 65 words for reuse in future scenes. Describe distinctive facial features, hairstyle, build, outfit, footwear and colors. Omit expressions, poses, camera, backdrop and image layout. Write only plain prose. No headers, tags or instructions."
 const changeFace = "Does the requested change affect the head, face, hair, age, makeup, headwear or facial features? Answer only yes or no. A clothing-only change below the neck is no. Request: "
@@ -151,14 +159,15 @@ export async function prepareCharacter(
     }
   }
   // Selecting another outfit should never start a chain of edits to edited faces.
-  const [original, wide, ...expressions] = sources ?? [from!.face, from!.body]
+  const [original, wide, ...expressions] = sources?.length ? sources : [from?.face, from?.body]
+  if (!original || !wide) throw new Error("The starting Look has no usable identity or clothing reference.")
   const head = evidence?.find((v) => v.role === "upscaled")?.digest ?? original
   const refs = [...new Set([from?.body ?? wide, head, ...(from ? [from.face] : [])])]
   const guide = from
-    ? "Use <image1> for the outfit and the approved facial sheet for the current hairstyle and makeup. The original crop is identity evidence only. "
-    : "Recreate the person in <image1>. Use <image2> for the exact face. "
-  const outfit = change ? "Apply only this change to the appearance: " + change : "Preserve the original clothing and colors."
-  const body = await image(refs, guide + bodyPrompt + " " + outfit, "Generating front and back")
+    ? "The first view shows the starting outfit. Preserve the approved face sheet's hairstyle and makeup, changing only what is requested. " : ""
+  const setup = refs.length === 1 ? bodyPrompt.replace("<image2>", "<image1>") : bodyPrompt
+  const outfit = change ? " Apply only this change to the appearance: " + change : ""
+  const body = await image(refs, guide + setup + outfit, "Generating front and back")
   if (!face) {
     const views = [...new Set([head, ...expressions, ...(from ? [from.face] : []), body])]
     const roles = views.map((digest, i) => {
