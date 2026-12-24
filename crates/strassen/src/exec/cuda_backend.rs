@@ -8271,6 +8271,28 @@ fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f3
     }
 }
 
+/// `n` elements from byte `base` on, decoded once so an inner loop doesn't check and dispatch
+/// every read.
+fn read_elems_f32(buf: &[u8], base: usize, n: usize, dtype: DType) -> Result<Vec<f32>, ExecError> {
+    let size = if dtype == DType::F32 { 4 } else { 2 };
+    let bytes = buf.get(base..base + n * size).ok_or_else(|| ExecError::Backend {
+        context: format!("read_elems_f32({dtype})"),
+        detail: format!("offset {base} + {n} elements out of bounds (len={})", buf.len()),
+    })?;
+    let half = |f: fn(u16) -> f32| {
+        bytes.as_chunks::<2>().0.iter().map(|b| f(u16::from_le_bytes(*b))).collect()
+    };
+    match dtype {
+        DType::F32 => Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()),
+        DType::Bf16 => Ok(half(bf16_bits_to_f32)),
+        DType::Fp16 => Ok(half(f16_bits_to_f32)),
+        other => Err(ExecError::Backend {
+            context: "read_elems_f32".to_owned(),
+            detail: format!("unsupported dtype {other}"),
+        }),
+    }
+}
+
 fn write_elem_f32(
     buf: &mut [u8],
     base: usize,
@@ -23124,8 +23146,7 @@ impl LiveExecBackend {
                     &self.cpu_staged,
                     weight,
                     weight_slot,
-                )?
-                .to_vec();
+                )?;
                 let b_pair = match bias {
                     Some(b) => Some((
                         resolve_cpu_weight_slice(
@@ -23189,20 +23210,16 @@ impl LiveExecBackend {
                     }
                     return Ok(());
                 }
-                let w_dt = weight_dtype(weight)?;
-                for m in 0..rows {
-                    let x_row = m * *in_features;
+                let x = read_elems_f32(&self.cpu_arena, in_off, rows * *in_features, in_desc.dtype)?;
+                let w = read_elems_f32(w_bytes, 0, *out_features * *in_features, weight_dtype(weight)?)?;
+                for (m, x_row) in x.chunks_exact(*in_features).enumerate() {
                     let y_row = m * *out_features;
-                    for n in 0..*out_features {
+                    for (n, w_row) in w.chunks_exact(*in_features).enumerate() {
                         let mut acc = match &b_pair {
                             Some((bb, bdt)) => read_elem_f32(bb, 0, n, *bdt)?,
                             None => 0.0_f32,
                         };
-                        let w_row = n * *in_features;
-                        for k in 0..*in_features {
-                            let xv =
-                                read_elem_f32(&self.cpu_arena, in_off, x_row + k, in_desc.dtype)?;
-                            let wv = read_elem_f32(&w_bytes, 0, w_row + k, w_dt)?;
+                        for (xv, wv) in x_row.iter().zip(w_row) {
                             acc += xv * wv;
                         }
                         write_elem_f32(
@@ -23549,6 +23566,10 @@ impl LiveExecBackend {
                 let mut scores = vec![0.0_f32; seq_k];
                 let mut out_vec = vec![0.0_f32; head_dim];
                 let causal_offset = valid_sk as isize - valid_sq as isize;
+                let q = read_elems_f32(&self.cpu_arena, q_off, batch * seq_q * heads * head_dim, q_desc.dtype)?;
+                let kv_len = batch * seq_k * kv_heads * head_dim;
+                let k = read_elems_f32(&self.cpu_arena, k_off, kv_len, k_desc.dtype)?;
+                let v = read_elems_f32(&self.cpu_arena, v_off, kv_len, v_desc.dtype)?;
 
                 for b in 0..batch {
                     for h in 0..heads {
@@ -23585,19 +23606,7 @@ impl LiveExecBackend {
                                 }
                                 let k_base = ((b * seq_k + ki) * kv_heads + kvh) * head_dim;
                                 let mut dot = 0.0_f32;
-                                for d in 0..head_dim {
-                                    let qv = read_elem_f32(
-                                        &self.cpu_arena,
-                                        q_off,
-                                        q_base + d,
-                                        q_desc.dtype,
-                                    )?;
-                                    let kv = read_elem_f32(
-                                        &self.cpu_arena,
-                                        k_off,
-                                        k_base + d,
-                                        k_desc.dtype,
-                                    )?;
+                                for (qv, kv) in q[q_base..][..head_dim].iter().zip(&k[k_base..][..head_dim]) {
                                     dot += qv * kv;
                                 }
                                 let s = dot * scale;
@@ -23627,13 +23636,7 @@ impl LiveExecBackend {
                                     continue;
                                 }
                                 let v_base = ((b * seq_k + ki) * kv_heads + kvh) * head_dim;
-                                for (d, acc) in out_vec.iter_mut().enumerate() {
-                                    let vv = read_elem_f32(
-                                        &self.cpu_arena,
-                                        v_off,
-                                        v_base + d,
-                                        v_desc.dtype,
-                                    )?;
+                                for (acc, vv) in out_vec.iter_mut().zip(&v[v_base..][..head_dim]) {
                                     *acc += prob * vv;
                                 }
                             }
@@ -24194,9 +24197,7 @@ impl LiveExecBackend {
                     &self.cpu_staged,
                     weight,
                     weight_slot,
-                )?
-                .to_vec();
-                let w_dt = weight_dtype(weight)?;
+                )?;
                 let b_pair = match bias {
                     Some(b) => Some((
                         resolve_cpu_weight_slice(
@@ -24216,6 +24217,8 @@ impl LiveExecBackend {
                 let [kh, kw] = *kernel;
                 let [sh, sw] = *stride;
                 let [ph, pw] = *padding;
+                let x = read_elems_f32(&self.cpu_arena, in_off, batch * *in_channels * h_in * w_in, in_desc.dtype)?;
+                let w = read_elems_f32(w_bytes, 0, *out_channels * in_per_g * kh * kw, weight_dtype(weight)?)?;
 
                 for n in 0..batch {
                     for oc in 0..*out_channels {
@@ -24249,14 +24252,7 @@ impl LiveExecBackend {
                                             };
                                             let w_idx =
                                                 ((oc * in_per_g + ic_rel) * kh + ky) * kw + kx;
-                                            let xv = read_elem_f32(
-                                                &self.cpu_arena,
-                                                in_off,
-                                                in_idx,
-                                                in_desc.dtype,
-                                            )?;
-                                            let wv = read_elem_f32(&w_bytes, 0, w_idx, w_dt)?;
-                                            acc += xv * wv;
+                                            acc += x[in_idx] * w[w_idx];
                                         }
                                     }
                                 }
@@ -27775,6 +27771,193 @@ fn cpu_adaln_modulate_row(
         *slot = normed * (1.0_f32 + sc) + sh;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cpu_operand_tests {
+    use super::*;
+    use crate::SmArch;
+    use crate::exec::graph::{AttentionParams, GraphBuilder, PrecisionReq, SparsityMask};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+
+    const DTYPES: [(DType, WeightEncoding, usize); 3] = [
+        (DType::F32, WeightEncoding::F32, 4),
+        (DType::Bf16, WeightEncoding::Bf16, 2),
+        (DType::Fp16, WeightEncoding::F16, 2),
+    ];
+
+    #[test]
+    fn decoded_operands_equal_per_element_reads() {
+        let halves: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        let floats: Vec<u8> =
+            (0..1_u32 << 16).flat_map(|i| i.wrapping_mul(0x9E37_79B1).to_le_bytes()).collect();
+        for (dtype, _, size) in DTYPES {
+            let values = if size == 4 { &floats } else { &halves };
+            for base in 0..5 {
+                let buf = [&vec![0xA5; base][..], values].concat();
+                let got = read_elems_f32(&buf, base, 1 << 16, dtype).unwrap();
+                assert_eq!(got.len(), 1 << 16);
+                for (i, v) in got.iter().enumerate() {
+                    let want = read_elem_f32(&buf, base, i, dtype).unwrap();
+                    assert_eq!(v.to_bits(), want.to_bits(), "{dtype} base {base} element {i}");
+                }
+                assert!(read_elems_f32(&buf, base, (1 << 16) + 1, dtype).is_err());
+            }
+        }
+        assert!(read_elems_f32(&halves, 0, 4, DType::I64).is_err());
+    }
+
+    /// `n` values in [-1, 1) as `dtype`.
+    fn operand(n: usize, seed: u32, dtype: DType, size: usize) -> Vec<u8> {
+        let mut out = vec![0; n * size];
+        for i in 0..n {
+            let h = (i as u32 + 1).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8;
+            let v = h as f32 / (1 << 23) as f32 - 1.0;
+            write_elem_f32(&mut out, 0, i, dtype, v).unwrap();
+        }
+        out
+    }
+
+    fn run(op: OpKind, inputs: &[(TensorDesc, &[u8])], weights: &[(&str, &[u8])], out: TensorDesc) -> Vec<u32> {
+        let mut b = GraphBuilder::new();
+        let ids: Vec<ValId> =
+            inputs.iter().enumerate().map(|(i, (d, _))| b.input(format!("in{i}"), d.clone())).collect();
+        let outputs = vec![("out".to_owned(), out)];
+        let precision = PrecisionReq::exact_dense().with_sparsity(SparsityMask::ANY);
+        let y = b.push_op("op", op, ids.clone(), outputs, precision, &[], &[])[0];
+        b.mark_output(y);
+        let graph = b.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
+        for (key, bytes) in weights {
+            backend.insert_weight_bytes("net", *key, bytes.to_vec());
+        }
+        let bound = ids.into_iter().zip(inputs.iter().map(|(_, bytes)| bytes.to_vec())).collect();
+        let done = execute_plan(&graph, ladder.primary().unwrap(), &mut backend, &bound).unwrap();
+        done.outputs[&y].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+    }
+
+    /// The CPU loops against the same sums read one element at a time, bit for bit.
+    #[test]
+    fn cpu_linear_conv_and_attention_equal_per_element_loops() {
+        for (dtype, encoding, size) in DTYPES {
+            let at = |buf: &[u8], i: usize| read_elem_f32(buf, 0, i, dtype).unwrap();
+            let weight = |key: &str, n: usize| WeightRef::new("net", key, (n * size) as u64, encoding);
+
+            let (rows, cin, cout) = (5, 37, 11);
+            let x = operand(rows * cin, 1, dtype, size);
+            let (w, bias) = (operand(cout * cin, 2, dtype, size), operand(cout, 3, dtype, size));
+            let mut want = Vec::new();
+            for m in 0..rows {
+                for n in 0..cout {
+                    let sum = (0..cin).fold(at(&bias, n), |a, k| a + at(&x, m * cin + k) * at(&w, n * cin + k));
+                    want.push(sum.to_bits());
+                }
+            }
+            let op = OpKind::Linear {
+                in_features: cin,
+                out_features: cout,
+                weight: weight("w", cout * cin),
+                bias: Some(weight("b", cout)),
+            };
+            let got = run(
+                op,
+                &[(TensorDesc::contiguous(vec![rows, cin], dtype), &x)],
+                &[("w", &w), ("b", &bias)],
+                TensorDesc::contiguous(vec![rows, cout], DType::F32),
+            );
+            assert_eq!(got, want, "linear {dtype}");
+
+            // Two groups, stride 2 and padding 1, in both layouts.
+            let (n, cin, cout, h, wd, ho, wo) = (2, 4, 6, 7, 5, 4, 3);
+            let x = operand(n * cin * h * wd, 4, dtype, size);
+            let (w, bias) = (operand(cout * cin / 2 * 9, 5, dtype, size), operand(cout, 6, dtype, size));
+            for layout in [Layout::Nchw, Layout::Nhwc] {
+                let nhwc = layout == Layout::Nhwc;
+                let index = |c: usize, h: usize, w: usize, [b, ci, hi, wi]: [usize; 4]| {
+                    if nhwc { ((b * h + hi) * w + wi) * c + ci } else { ((b * c + ci) * h + hi) * w + wi }
+                };
+                let mut want = vec![0; n * cout * ho * wo];
+                for (b, oc, oh, ow) in (0..want.len()).map(|i| (i / (cout * ho * wo), i / (ho * wo) % cout, i / wo % ho, i % wo)) {
+                    let mut sum = at(&bias, oc);
+                    for (ic, ky, kx) in (0..cin / 2 * 9).map(|i| (i / 9, i / 3 % 3, i % 3)) {
+                        let (iy, ix) = ((oh * 2 + ky).wrapping_sub(1), (ow * 2 + kx).wrapping_sub(1));
+                        if iy < h && ix < wd {
+                            let xi = index(cin, h, wd, [b, oc / 3 * 2 + ic, iy, ix]);
+                            sum += at(&x, xi) * at(&w, ((oc * 2 + ic) * 3 + ky) * 3 + kx);
+                        }
+                    }
+                    want[index(cout, ho, wo, [b, oc, oh, ow])] = sum.to_bits();
+                }
+                let op = OpKind::Conv2d {
+                    in_channels: cin,
+                    out_channels: cout,
+                    kernel: [3, 3],
+                    stride: [2, 2],
+                    padding: [1, 1],
+                    groups: 2,
+                    weight: weight("w", cout * cin / 2 * 9),
+                    bias: Some(weight("b", cout)),
+                };
+                let shape = |c, h, w| if nhwc { vec![n, h, w, c] } else { vec![n, c, h, w] };
+                let got = run(
+                    op,
+                    &[(TensorDesc::new(shape(cin, h, wd), dtype, layout), &x)],
+                    &[("w", &w), ("b", &bias)],
+                    TensorDesc::new(shape(cout, ho, wo), DType::F32, layout),
+                );
+                assert_eq!(got, want, "conv2d {dtype} {layout:?}");
+            }
+
+            // Four query heads over two key/value heads, causal.
+            let (b, sq, sk, heads, kv_heads, dim) = (2, 5, 7, 4, 2, 6);
+            let q = operand(b * sq * heads * dim, 7, dtype, size);
+            let k = operand(b * sk * kv_heads * dim, 8, dtype, size);
+            let v = operand(b * sk * kv_heads * dim, 9, dtype, size);
+            let mut want = vec![0; b * sq * heads * dim];
+            for (bi, qi, hd) in (0..b * sq * heads).map(|i| (i / (sq * heads), i / heads % sq, i % heads)) {
+                let q0 = ((bi * sq + qi) * heads + hd) * dim;
+                let kv = |ki: usize| ((bi * sk + ki) * kv_heads + hd / 2) * dim;
+                let live = 0..sk - sq + qi + 1;
+                let scores: Vec<f32> = live
+                    .map(|ki| (0..dim).fold(0.0, |a, d| a + at(&q, q0 + d) * at(&k, kv(ki) + d)) * (1.0 / (dim as f32).sqrt()))
+                    .collect();
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+                let inv = 1.0 / exps.iter().sum::<f32>();
+                for d in 0..dim {
+                    let sum = exps.iter().enumerate().fold(0.0, |a, (ki, e)| a + e * inv * at(&v, kv(ki) + d));
+                    want[q0 + d] = sum.to_bits();
+                }
+            }
+            let op = OpKind::Attention(AttentionParams {
+                heads,
+                kv_heads,
+                head_dim: dim,
+                mask: AttentionMask::Causal,
+                scale: None,
+            });
+            let desc = |s, h, t| TensorDesc::new(vec![b, s, h, dim], t, Layout::Bshd);
+            let got = run(
+                op,
+                &[
+                    (desc(sq, heads, dtype), &q),
+                    (desc(sk, kv_heads, dtype), &k),
+                    (desc(sk, kv_heads, dtype), &v),
+                ],
+                &[],
+                desc(sq, heads, DType::F32),
+            );
+            assert_eq!(got, want, "attention {dtype}");
+        }
+    }
 }
 
 #[cfg(test)]
