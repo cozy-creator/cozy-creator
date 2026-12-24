@@ -7,7 +7,15 @@ sub("        let builtin_handler = self.config.builtin_handler.clone();\n       
 sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {\n", '''                    HostBridgeMsg::Event(WasmHostEvent::Log { msg, .. }) if msg.contains("SAY ") => {
                         let told: Value = serde_json::from_str(&msg).unwrap_or_default();
                         // What is asked now, without the conversation before it.
-                        let msg = told["prompt"].as_str().map_or(msg.clone(), str::to_owned);
+                        fn words_of(value: &Value) -> String {
+                            match value {
+                                Value::String(words) => words.clone(),
+                                Value::Array(parts) => parts.iter().map(words_of).collect::<Vec<_>>().join(" "),
+                                Value::Object(parts) => parts.get("text").map_or_else(|| parts.values().map(words_of).collect::<Vec<_>>().join(" "), words_of),
+                                _ => String::new(),
+                            }
+                        }
+                        let msg = match words_of(&told["prompt"]) { asked if asked.contains("SAY ") => asked, _ => msg };
                         let at = msg.rfind("SAY ").unwrap_or_default();
                         let mut numbers = msg[at + 4..].split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u64>().ok());
                         let (pieces, ms) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
@@ -24,7 +32,8 @@ sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg })
                         }
                         // "RECALL": it answers with the conversation it was given instead. "BREAK <k>": it fails at its k-th word.
                         let given: Vec<String> = told["messages"].as_array().into_iter().flatten().map(|one| {
-                            let words: Vec<&str> = one["text"].as_str().unwrap_or_default().split_whitespace().collect();
+                            let text = words_of(&one["text"]);
+                            let words: Vec<&str> = text.split_whitespace().collect();
                             format!("{} said {} words, “{} … {}”.\n\n", one["role"].as_str().unwrap_or("?"), words.len(), words.iter().take(3).copied().collect::<Vec<_>>().join(" "), words.last().unwrap_or(&""))
                         }).collect();
                         let recall = msg.contains("RECALL");

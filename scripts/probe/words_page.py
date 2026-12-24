@@ -50,11 +50,12 @@ def chatted(p):
 class Page:
     """The chat box, open in Focus in a real browser."""
     def __init__(s, pw, p):
-        s.p, s.bad, s.away, s.shots = p, [], False, 0
+        s.p, s.bad, s.away, s.shots, s.log = p, [], False, 0, []
         s.b = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = page = s.b.new_page(viewport=dict(width=1400, height=1000))
         note = lambda kind, what: s.bad.append((kind, s.away, what[:400]))
         page.on("console", lambda m: m.type == "error" and note("console", f"{m.text} {(m.location or {}).get('url', '')}"))
         page.on("pageerror", lambda e: note("page", str(e))); page.on("response", lambda r: r.status >= 500 and note("5xx", f"{r.status} {r.request.method} {r.url}"))
+        page.on("response", lambda r: r.request.method != "GET" and s.log.append((round(time.time() - T0, 2), r.status, r.request.method, r.url.split("/", 3)[-1], (r.request.post_data or "")[:300])))
         page.goto(p.cozy("open", "--json").json()["url"]); page.locator(".canvas-root").wait_for(timeout=30000)
         page.wait_for_function("() => document.querySelector('.canvas-root')?.canvasInspection?.resources().graphics?.state === 'ready'", timeout=30000); page.evaluate("() => document.querySelector('.canvas-root').canvasInspection.idle()")
         at = page.evaluate("() => document.querySelector('.canvas-root').canvasInspection.pointFor('chat', 'body')"); page.mouse.dblclick(at["x"], at["y"]); s.box.wait_for()
@@ -101,13 +102,16 @@ def talk(pw, p):
         g.click("New conversation"); g.ask("SAY 600 10"); before, *_ = g.until(lambda text, *_: len(text) > 1400); g.away = True; o = h.cozy("restart", "--json"); say(f"  restarted: {o.code}", o.out.strip()[-160:]); g.shot("while-it-restarts")
         after, writing, _ = g.until(lambda text, writing, note: writing and len(text) > len(before) + 200 or not writing and (text or note)); g.shot("after-the-restart"); g.back(); text, _, note = g.answer(); g.page.wait_for_timeout(500); g.shot("whole-after-the-restart")
         check(f"{tag}: 3. after a restart the page shows the words again and goes on to the end", squash(text) == words(600) and not note, (len(before), len(after), writing, len(text), note))
-        g.click("New conversation"); g.ask("SAY 600 10"); before, *_ = g.until(lambda text, *_: len(text) > 1400); g.away = True; h.kill(); g.page.wait_for_timeout(700); g.shot("while-calcifer-is-gone"); h.start()
+        g.click("New conversation"); had = {r["id"] for r in p.runs()}; g.ask("SAY 600 10"); text, writing, note = g.until(lambda text, writing, note: len(text) > 50 or not writing, 20); g.page.wait_for_timeout(500)
+        say(f"  the same question again in a new conversation: {len(text)} characters, writing {writing}, {note!r}; runs", [{k: r.get(k) for k in ("number", "status", "reason", "error")} for r in p.runs() if r["id"] not in had]); g.shot("the-same-question"); [say("   ", *l) for l in g.log[-6:]]
+        g.until(lambda text, writing, note: not writing, 30); g.click("New conversation"); g.ask("SAY 610 10"); before, *_ = g.until(lambda text, *_: len(text) > 1400); g.away = True; h.kill(); g.page.wait_for_timeout(700); g.shot("while-calcifer-is-gone"); h.start()
         text, writing, note = g.until(lambda text, writing, note: not writing and note and text); g.back(); g.shot("after-the-kill"); text, writing, note = g.last()
-        kept = len(squash(text)); check(f"{tag}: 3. after a kill the page shows what was read, less an eighth at most, and says why it ended", words(600).startswith(squash(text)) and kept >= len(before) * 7 // 8 - 8 and note and not writing, (len(before), kept, note)); say(f"  read {len(before)} characters by the kill, shown {kept}: {note!r}")
+        kept = len(squash(text)); check(f"{tag}: 3. after a kill the page shows what was read, less an eighth at most, and says why it ended", words(610).startswith(squash(text)) and kept >= len(before) * 7 // 8 - 8 and note and not writing, (len(before), kept, note)); say(f"  read {len(before)} characters by the kill, shown {kept}: {note!r}")
         g.ask("What did you say just now? RECALL SAY 0 5"); text, _, note = g.answer(); g.shot("next-question-after-the-kill"); say("  it was given:", json.dumps(text)); check(f"{tag}: 3. and the chat goes on from it", f"assistant said {len(squash(words(600))[:kept].split())} words" in text and not note, (text, note))
         g.page.reload(); g.page.locator(".chat-turn").first.wait_for(timeout=30000); g.page.wait_for_timeout(1500); g.shot("the-page-loaded-again"); check(f"{tag}: 3. and all of it is there when the page is loaded again", g.turns.count() == 2 and kept == len(squash(g.turns.first.locator(".chat-answer .md").inner_text())), g.turns.count())
         there, away = [b for b in g.bad if not b[1]], [b for b in g.bad if b[1]]; check(f"{tag}: 4. no console error, no broken page and no 5xx answer while Calcifer is there", not there, there); check(f"{tag}: 4. nor a broken page or 5xx while it's away", not [b for b in away if b[0] != "console"], away)
         say(f"  in the console while it's away: {len(away)}", sorted({b[2] for b in away})[:8])
+        one = p.cozy("run", "show", "3", "--json", "--full"); say("  what a run is given:", one.out[:1500])
     except Exception as e: g.shot("broke"); check(f"{tag}: got to the end", False, f"{type(e).__name__}: {e} {g.page.inner_text('body')[:1200]} {g.bad}")
     finally: g.b.close()
 
