@@ -392,19 +392,21 @@ async fn called_and_returned() {
     let ask = async |mut body: Value| {
         body.as_object_mut().unwrap().extend([("model".into(), json!(TOOL)), ("tools".into(), tools.clone()), ("stream".into(), json!(true))]);
         let reply = crate::responses::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body.to_string()))).await.into_response();
-        let went = reply.status().is_success();
-        drop(reply);
-        went
+        if reply.status().is_success() {
+            return Value::Null;
+        }
+        let said = axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<Value>(&said).unwrap()["error"].take()
     };
     let returned = json!({"type": "function_call_output", "call_id": call, "output": [{"type": "input_text", "text": "A nap."}]});
-    assert!(ask(json!({"previous_response_id": response, "input": [returned]})).await);
+    assert_eq!(ask(json!({"previous_response_id": response, "input": [returned]})).await, Value::Null);
     let again = json!([
         {"role": "developer", "content": "Be brief."}, {"role": "user", "content": "My goal?"},
         {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "I'll look."}]},
         {"type": "function_call", "call_id": call, "namespace": "goals", "name": "get_goal", "arguments": "{}"}, returned,
     ]);
-    assert!(ask(json!({"input": again})).await);
-    assert!(!ask(json!({"input": [{"role": "user", "content": "Hi"}, returned]})).await);
+    assert_eq!(ask(json!({"input": again})).await, Value::Null);
+    assert_ne!(ask(json!({"input": [{"role": "user", "content": "Hi"}, returned]})).await, Value::Null);
     let asked = |number: u32| -> Value {
         let payload = store.run_by_number(number.into()).unwrap().unwrap().spec.payload.unwrap();
         serde_json::from_str(payload.get()).unwrap()

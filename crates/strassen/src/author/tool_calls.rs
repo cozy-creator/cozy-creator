@@ -568,10 +568,7 @@ impl<'s> Reading<'s> {
         /// The words of an enum can hold whole parameters, and then the paths double with each. The first ones go on.
         const MOST: usize = 32;
         let (made, mut on) = (self.0[0].made, Vec::new());
-        self.0 = self.0.into_iter().filter_map(|path| path.step(byte, tags).map(|(path, other)| {
-            on.extend(other);
-            path
-        })).collect();
+        self.0.retain_mut(|path| path.step(byte, tags, &mut on).is_some());
         self.0.append(&mut on);
         self.0.truncate(MOST);
         if let Some(at) = self.0.iter().position(|path| path.made > made) {
@@ -617,10 +614,9 @@ impl<'s> Path<'s> {
         Some((schema, schema.object()?))
     }
 
-    /// With `byte` added; and where it ends a value, also with that value going on.
-    fn step(mut self, byte: u8, tags: bool) -> Option<(Self, Option<Self>)> {
+    /// Adds `byte`, or is None if it can't come next. Where it ends a value, `on` gets the path on which that value goes on.
+    fn step(&mut self, byte: u8, tags: bool, on: &mut Vec<Self>) -> Option<()> {
         self.read += 1;
-        let mut on = None;
         let tag = |tag: &'static str, then| (tags && tag.as_bytes()[0] == byte).then(|| At::Next(&tag[1..], then));
         self.at = match std::mem::replace(&mut self.at, At::Done) {
             At::Words { tag } => match follows(CALL, tag, byte) {
@@ -646,7 +642,7 @@ impl<'s> Path<'s> {
             At::Lines { then, .. } => {
                 self.at = self.then(then);
                 self.read -= 1;
-                return self.step(byte, tags);
+                return self.step(byte, tags, on);
             }
             At::Name(mut written) => {
                 let mut may = self.calls.tools.functions.iter().enumerate().filter(|(_, function)| self.calls.allows(&function.name));
@@ -710,7 +706,7 @@ impl<'s> Path<'s> {
                 if ended {
                     // While the call still needs a parameter this is the value's end, or a model that forgot one couldn't end the call.
                     let whole = self.rules().is_none_or(|(_, rules)| json_schema::may_end(rules, &self.given));
-                    on = (whole && !ways.is_empty()).then(|| Self { at: At::Value(ways), ..self.clone() });
+                    on.extend((whole && !ways.is_empty()).then(|| Self { at: At::Value(ways), ..self.clone() }));
                     let span = self.spans.last_mut()?;
                     span.end = span.start.max(self.read - VALUE_END.len());
                     At::Lines { most: 2, then: Then::Parameter }
@@ -723,7 +719,7 @@ impl<'s> Path<'s> {
             At::CallEnd => tag(CALL_END, Then::Called)?,
             At::Done => return None,
         };
-        Some((self, on))
+        Some(())
     }
 
     fn then(&mut self, then: Then) -> At<'s> {
