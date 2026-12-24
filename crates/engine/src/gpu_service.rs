@@ -4415,7 +4415,6 @@ impl Pool {
             let committed = self.plan_strassen_host_ram_bytes(plan).min(credit);
             (committed, credit)
         };
-        let independent_borrower_path = uses_custom_gpu;
         let shared_llm_model = !uses_custom_gpu
             && api::builtins::find(&record.invocation.package).is_some_and(|bp| {
                 bp.runtime == api::builtins::BuiltinRuntime::Llm && bp.servable().is_ok()
@@ -4436,6 +4435,11 @@ impl Pool {
         } else {
             JobPriority::Normal
         };
+        // Native interactive jobs can run in an isolated standalone worker when borrowing a
+        // busy/suspended GPU (avoiding permanent-worker deadlock while keeping idle `Exclusive`
+        // runs warm on the permanent worker via `exclusive_standalone_path: false`).
+        let independent_borrower_path = uses_custom_gpu || priority == JobPriority::Interactive;
+        let exclusive_standalone_path = uses_custom_gpu;
         let estimated_one_gpu_ms = crate::estimate::whole_ms(engine, record, self.memory_limit_bytes())
             .ok()
             .flatten()
@@ -4470,6 +4474,7 @@ impl Pool {
             cold_load_ms: estimate_load_ms(plan_gpu_bytes(plan), SOONEST_COLD_LOAD_BYTES_PER_SEC),
             enqueued_at: Tick(0),
             independent_borrower_path,
+            exclusive_standalone_path,
             explicit_width,
             shared_llm_model,
             ..JobSpec::default()
@@ -9169,10 +9174,15 @@ mod option_b_pool_tests {
         };
 
         let gang_spec = pool.build_job_spec(&engine, &accept("r-gang4", 4, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        assert_eq!((gang_spec.allowed_widths.as_slice(), gang_spec.explicit_width, gang_spec.independent_borrower_path, gang_spec.per_rank_host_ram_bytes, gang_spec.per_rank_host_ram_credit_bytes), (&[4][..], true, false, 2 * GIB, 32 * GIB));
+        assert_eq!((gang_spec.allowed_widths.as_slice(), gang_spec.explicit_width, gang_spec.independent_borrower_path, gang_spec.exclusive_standalone_path, gang_spec.per_rank_host_ram_bytes, gang_spec.per_rank_host_ram_credit_bytes), (&[4][..], true, false, false, 2 * GIB, 32 * GIB));
+        // Native `Interactive` jobs now set `independent_borrower_path = true` (can borrow a
+        // yielded/busy GPU via standalone worker without deadlocking the permanent worker) while
+        // keeping `exclusive_standalone_path = false` so idle `Exclusive` GPUs stay on the warm
+        // permanent worker.
         let same_int = pool.build_job_spec(&engine, &accept("r-strassen-int", 1, api::machine::RequestPriority::Interactive), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        assert!(!same_int.independent_borrower_path);
+        assert!(same_int.independent_borrower_path && !same_int.exclusive_standalone_path);
         let normal_w1 = pool.build_job_spec(&engine, &accept("r-normal", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        assert!(!normal_w1.independent_borrower_path && !normal_w1.exclusive_standalone_path);
 
         // Drive all specs built by production `build_job_spec` through `Core`:
         // 1) Owner decision (2026-12-20): a 4-GPU gang is NEVER preempted by any interactive request.
@@ -9191,16 +9201,20 @@ mod option_b_pool_tests {
         assert!(core.apply(Tick(14), Event::SubmitJob(same_int.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
         assert!(core.apply(Tick(15), Event::SubmitJob(normal_w1.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
         for g in &gids { assert_eq!(core.gpu_status_overlays()[g].tier2_yield_eta_ms, None); }
-        // When the 4-GPU gang finishes, queued jobs drain without deadlock.
+        // When the 4-GPU gang finishes, queued jobs drain without deadlock; idle `Exclusive`
+        // dispatch for `same_int` is NOT borrowing, so `shell` attaches the warm permanent worker.
         let after_gang = core.apply(Tick(18), Event::JobFinished { job_id: gang_spec.id, ok: true, detail: String::new() });
         assert!(after_gang.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == same_int.id)));
+        assert!(!gids.iter().any(|g| core.is_job_borrowing_gpu(same_int.id, g)));
         let _ = core.apply(Tick(20), Event::JobFinished { job_id: same_int.id, ok: true, detail: String::new() });
         let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         let idle_cmds = core.apply(Tick(22), Event::SubmitJob(idle_norm.clone()));
         assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
 
-        // 2) Single-GPU node with production `build_job_spec` (`B1` + `P1-5`): a same-worker
-        //    Strassen borrower and an ordinary job queue safely without preempting.
+        // 2) Single-GPU node with production `build_job_spec` (`B1` + `P1-5`): an ordinary job
+        //    queues without preempting, while an interactive native Strassen job triggers Tier-2
+        //    preemption and runs via the isolated standalone borrower path (`is_job_borrowing_gpu`)
+        //    without deadlocking the suspended permanent worker.
         let mut s_core = Core::new();
         let g0 = gids[0].clone();
         let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
@@ -9211,10 +9225,19 @@ mod option_b_pool_tests {
         let _ = s_core.apply(Tick(10), Event::SubmitJob(single_victim.clone()));
         let _ = s_core.apply(Tick(11), Event::JobProgress { job_id: single_victim.id, gpu: g0.clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
         assert_eq!(s_core.gpu_status_overlays()[&g0].tier2_yield_eta_ms, Some(500));
-        // (a) Unsupported same-worker Strassen borrower queues safely without preempting.
-        assert!(s_core.apply(Tick(12), Event::SubmitJob(same_int.clone())).is_empty() && !s_core.is_job_suspended(single_victim.id));
-        // (b) Ordinary non-interactive job queues without preempting.
-        assert!(s_core.apply(Tick(13), Event::SubmitJob(normal_w1)).is_empty() && !s_core.is_job_suspended(single_victim.id));
+        // (a) Ordinary non-interactive job queues without preempting.
+        assert!(s_core.apply(Tick(12), Event::SubmitJob(normal_w1)).is_empty() && !s_core.is_job_suspended(single_victim.id));
+        // (b) Native interactive job preempts the 1-GPU victim and dispatches as a standalone borrower.
+        let preempt_cmds = s_core.apply(Tick(13), Event::SubmitJob(same_int.clone()));
+        let stamp = preempt_cmds.iter().find_map(|c| match c { Command::SuspendGang { stamp, job_id, .. } if *job_id == single_victim.id => Some(*stamp), _ => None }).expect("interactive job suspends 1-GPU victim");
+        assert!(s_core.is_job_suspended(single_victim.id));
+        let yield_cmds = s_core.apply(Tick(14), Event::GangStepStopped { stamp, gpu: g0.clone(), step_idx: 2, collectives_drained: true });
+        assert!(matches!(yield_cmds.as_slice(), [Command::YieldLenderVram { .. }]));
+        let borrow_cmds = s_core.apply(Tick(15), Event::AckYielded { stamp, gpu: g0.clone(), freed_vram_bytes: 24 * GIB, post_reclaim_free_bytes: 36 * GIB });
+        assert!(borrow_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, gpu, .. } if *job_id == same_int.id && *gpu == g0)));
+        assert!(s_core.is_job_borrowing_gpu(same_int.id, &g0));
+        let restore_cmds = s_core.apply(Tick(16), Event::JobFinished { job_id: same_int.id, ok: true, detail: String::new() });
+        assert!(restore_cmds.iter().any(|x| matches!(x, Command::RestoreLender { job_id, .. } if *job_id == single_victim.id)));
 
         // B4a: explicit forced width 2 built by production `build_job_spec` carries `explicit_width = true`.
         let forced2 = pool.build_job_spec(&engine, &accept("r-forced2", 2, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 2, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));

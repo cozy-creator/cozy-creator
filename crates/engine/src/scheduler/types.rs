@@ -116,7 +116,13 @@ pub struct JobSpec {
     #[serde(default)] pub per_rank_host_ram_credit_bytes: u64,
     pub shared_slab_key: Option<String>, pub shared_slab_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>, pub is_gang_capable: bool,
+    /// True when this job can execute via an independent standalone worker process while
+    /// borrowing a busy or suspended GPU (so the permanent worker is not deadlocked).
     #[serde(default)] pub independent_borrower_path: bool,
+    /// True when this job ALWAYS executes via a standalone worker even on an idle `Exclusive`
+    /// GPU (custom-GPU `.wasm` workers); native Strassen interactive jobs stay `false` so idle
+    /// GPUs reuse their warm permanent worker while borrowed/co-resident GPUs run standalone.
+    #[serde(default)] pub exclusive_standalone_path: bool,
     #[serde(default)] pub explicit_width: bool,
     /// True when this job targets a native Strassen LLM construction capable of sharing one
     /// persistent worker (`WorkerLlmHost`) concurrently across multiple active chats (`cr-445`).

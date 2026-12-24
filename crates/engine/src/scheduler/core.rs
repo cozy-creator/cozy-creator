@@ -595,6 +595,15 @@ impl Core {
     }
 
     pub(crate) fn live_inc(&self, gpu: &PhysicalGpuId, inc: u64) -> bool { self.gpus.get(gpu).is_some_and(|r| r.registered && r.incarnation == inc) }
+    /// True when `job_id` was admitted onto `gpu` as a Tier-1 co-resident or Tier-2 suspended-lender
+    /// borrower and must therefore execute in an isolated standalone worker process rather than
+    /// attaching to the busy/suspended permanent worker on `gpu`.
+    pub(crate) fn is_job_borrowing_gpu(&self, job_id: JobId, gpu: &PhysicalGpuId) -> bool {
+        self.running.get(&job_id).is_some_and(|run| {
+            (run.borrowed_from_victim.is_some() && run.gang_gpus.contains(gpu))
+                || run.coresident_on.as_ref() == Some(gpu)
+        })
+    }
     pub(super) fn can_borrow_gpu(&self, spec: &JobSpec, gpu: &PhysicalGpuId) -> bool {
         // The permanent worker is parked. The standalone assignee has no permanent
         // worker control channel on which to negotiate a second borrower.
@@ -1340,9 +1349,14 @@ impl Core {
             DispatchMode::Borrowed { victim_job_id } => (Some(victim_job_id), None),
             DispatchMode::Tier1Coresident => (None, gang_gpus.first().cloned()),
         };
+        let is_borrowing = borrowed_from_victim.is_some() || coresident_on.is_some();
         let standalone_on_gpu = (gang_gpus.len() == 1)
             .then(|| gang_gpus[0].clone())
-            .filter(|g| self.has_suspended_parent_on_gpu(g) || spec.independent_borrower_path);
+            .filter(|g| {
+                self.has_suspended_parent_on_gpu(g)
+                    || is_borrowing
+                    || spec.exclusive_standalone_path
+            });
         let credit_ceiling = spec.effective_host_ram_credit_bytes();
         self.running.insert(spec.id, RunningJob {
             attempt_id, priority: spec.priority, gang_gpus, comm, per_rank_host_ram_bytes: spec.per_rank_host_ram_bytes, per_rank_host_ram_credit_bytes: credit_ceiling,

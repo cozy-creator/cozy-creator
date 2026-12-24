@@ -2696,7 +2696,9 @@ impl Reactor {
             };
             host_credit = host_ram_credit_bytes;
             vram_budget = vram_budget_bytes;
-            if !self.core.has_suspended_parent_on_gpu(&gpu) {
+            if !self.core.has_suspended_parent_on_gpu(&gpu)
+                && !self.core.is_job_borrowing_gpu(job_id, &gpu)
+            {
                 if let Some(w) = self
                     .workers
                     .get(&gpu)
