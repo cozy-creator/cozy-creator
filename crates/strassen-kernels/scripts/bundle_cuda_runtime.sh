@@ -51,7 +51,7 @@ stage="$work/stage"
 mkdir -p "$stage"
 
 # fetch <component> <library>...: download the pinned archive, verify its SHA-256, and stage the
-# named libraries (symlinks resolved; Linux RPATH set to `$ORIGIN` so siblings resolve each other).
+# named libraries (symlinks resolved).
 fetch() {
     local component="$1"
     shift
@@ -84,9 +84,6 @@ fetch() {
         [[ -n "$src" ]] || { echo "error: $lib missing from $url" >&2; exit 1; }
         cp -L "$src" "$stage/$lib"
         chmod 0755 "$stage/$lib"
-        if [[ "$platform" == linux-* ]]; then
-            patchelf --force-rpath --set-rpath '$ORIGIN' "$stage/$lib"
-        fi
     done
     rm -rf "$pkg" "$dir"
 }
@@ -96,14 +93,15 @@ fetch cublas "${cublas[@]}"
 fetch nvrtc "${nvrtc[@]}"
 fetch cudnn "${cudnn[@]}"
 
-# Every bundled ELF resolves its CUDA siblings from the bundle and links nothing forbidden.
 if [[ "$platform" == linux-* ]]; then
+    # NVIDIA's files look for each other in their own folder already, except libnvrtc for its builtins. The others stay as
+    # they are: patchelf 0.18 misaligns libcudart and the builtins, and glibc before 2.35 then refuses them (cr-538).
+    patchelf --set-rpath '$ORIGIN' "$stage/libnvrtc.so.13"
+    "${crate_dir}/scripts/check_linux_floor.sh" "$stage"/*
+
+    # Every bundled ELF resolves its CUDA siblings from the bundle and links nothing forbidden.
     for f in "$stage"/*; do
         dyn="$(readelf -d "$f")"
-        if ! grep -qE '\((RPATH|RUNPATH)\).*[$]ORIGIN' <<< "$dyn"; then
-            echo "error: ${f##*/} lacks an \$ORIGIN RPATH" >&2
-            exit 1
-        fi
         while IFS= read -r needed; do
             case "$needed" in
                 *python* | *torch*)
@@ -112,6 +110,7 @@ if [[ "$platform" == linux-* ]]; then
                     ;;
                 libcudart* | libcublas* | libnvrtc* | libcudnn*)
                     [[ -e "$stage/$needed" ]] || { echo "error: ${f##*/} needs unbundled $needed" >&2; exit 1; }
+                    grep -qE '\((RPATH|RUNPATH)\).*[$]ORIGIN' <<< "$dyn" || { echo "error: ${f##*/} lacks an \$ORIGIN RPATH" >&2; exit 1; }
                     ;;
             esac
         done < <(sed -nE 's/.*\(NEEDED\).*\[(.*)\]$/\1/p' <<< "$dyn")

@@ -370,14 +370,12 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
-      - name: Install CMake, Ninja, binutils, and Rust toolchain for codegen
+      - name: Install gcc 13, CMake, Ninja, and Rust toolchain for codegen
         shell: bash
         run: |
           set -euo pipefail
-          DEBIAN_FRONTEND=noninteractive apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            cmake ninja-build ccache curl ca-certificates xz-utils binutils
-          rm -rf /var/lib/apt/lists/*
+          dnf install -y --enablerepo=powertools gcc-toolset-13-gcc-c++ cmake ninja-build xz
+          echo /opt/rh/gcc-toolset-13/root/usr/bin >> "$GITHUB_PATH"
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -470,7 +468,7 @@ jobs:
           [ -n "$url" ] && [ -n "$expected_sha" ] || { echo "::error::missing [cuda_runtime.$ARCH_SLUG] cuDNN pin in TOOLCHAIN-PINS.toml"; exit 1; }
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL --retry 5 --retry-all-errors -o "$tmp/cudnn.tar.xz" "$url"
+          curl -fsSL --retry 5 --retry-connrefused -o "$tmp/cudnn.tar.xz" "$url"
           echo "$expected_sha  $tmp/cudnn.tar.xz" | sha256sum --check --strict -
           tar -xJf "$tmp/cudnn.tar.xz" -C "$tmp" --wildcards '*/include/*'
           rm -rf third_party/cudnn-include
@@ -512,6 +510,7 @@ jobs:
           cp "crates/strassen-kernels/build/sm${SM}/${local_name}" "dist/${asset_name}"
           chmod 0755 "dist/${asset_name}"
           ldd "dist/${asset_name}" || true
+          crates/strassen-kernels/scripts/check_linux_floor.sh "dist/${asset_name}"
 
           # Keep kernel sidecars free of bundled NVRTC artifacts or link-time libnvrtc deps
           # (zero DT_NEEDED libcudnn/libnvrtc is also enforced by verify_sidecar.cmake).

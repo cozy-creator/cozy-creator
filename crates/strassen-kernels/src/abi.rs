@@ -842,6 +842,13 @@ pub struct SidecarProbeInfo {
     pub manifest: SidecarManifest,
 }
 
+/// `libloading` says only "dlopen failed"; the loader's own words ("version `GLIBC_2.38' not found") are its source.
+#[cfg(feature = "cuda")]
+fn load_failure(path: &Path, e: &libloading::Error) -> Error {
+    let why = std::error::Error::source(e).map_or_else(|| e.to_string(), ToString::to_string);
+    Error::Kernel(format!("failed to load Strassen kernel sidecar {}: {why}", path.display()))
+}
+
 #[cfg(feature = "cuda")]
 fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLib> {
     #[cfg(target_os = "linux")]
@@ -853,7 +860,7 @@ fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLi
         // numeric fd and cause glibc `dlopen("/proc/self/fd/<fd>")` to return a cached handle for
         // a different sidecar file.
         let lib = unsafe { Library::new(&fd_path) }
-            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {} (via {fd_path}): {e}", path.display())))?;
+            .map_err(|e| load_failure(path, &e))?;
         Ok(OpenSidecarLib { lib, _backing_file: Some(file) })
     }
     #[cfg(not(target_os = "linux"))]
@@ -861,7 +868,7 @@ fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLi
         drop(file);
         // SAFETY: Loading a native Strassen kernel sidecar library at `path`.
         let lib = unsafe { Library::new(path) }
-            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {}: {e}", path.display())))?;
+            .map_err(|e| load_failure(path, &e))?;
         Ok(OpenSidecarLib { lib, _backing_file: None })
     }
 }
@@ -2211,6 +2218,16 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             matches!(err, SidecarError::InvalidManifest { ref detail, .. } if detail.contains("gemm_nvfp4") && detail.contains("sm89")),
             "expected InvalidManifest rejecting active gemm_nvfp4 on sm89, got: {err:?}"
         );
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn a_library_that_does_not_load_says_why() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let so = dir.path().join("libstrassen_kernels_sm89.so");
+        std::fs::write(&so, [0u8; 4096]).expect("write file");
+        let err = probe_sidecar_abi(&so, None).expect_err("not a library").to_string();
+        assert!(err.contains("invalid ELF header"), "{err}");
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
