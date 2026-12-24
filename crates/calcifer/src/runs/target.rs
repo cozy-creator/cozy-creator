@@ -44,6 +44,14 @@ pub(crate) enum Resolved {
     },
 }
 
+impl Resolved {
+    /// It as placement and a quote read it: this release, not asked for again.
+    pub(crate) fn package(&self) -> crate::project::Package {
+        let Self::Release { package, function, card, release, wasm, builtin_card, .. } = self;
+        crate::project::Package::of_card(package.clone(), function.clone(), card, release.as_deref(), wasm.is_some(), *builtin_card)
+    }
+}
+
 /// Loud refusal for retired Python `pyproject.toml`/`uv.lock` local-code execution.
 pub(crate) fn retired_python_local_code() -> Error {
     Error::new(

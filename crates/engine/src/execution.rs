@@ -161,6 +161,24 @@ impl Cursor {
     }
 }
 
+/// A durable mutation's wait for the disk, made once its caller let go of its locks.
+#[must_use = "the mutation is durable only once this was waited for"]
+enum JournalFlush {
+    Done,
+    Sealed(Arc<crate::sealed_vault::UnlockedScope>, u64),
+    Local(Arc<platform::durable::Durable>, u64),
+}
+
+impl JournalFlush {
+    fn wait(self) -> io::Result<()> {
+        match self {
+            Self::Done => Ok(()),
+            Self::Sealed(scope, generation) => scope.flush_at_least(generation),
+            Self::Local(durable, commit) => durable.wait(commit),
+        }
+    }
+}
+
 pub(crate) struct Engine {
     pub root: PathBuf,
     /// True on remote/rental machines (`!lifecycle.is_local()`): encrypted-at-rest per-scope
@@ -860,21 +878,19 @@ impl Engine {
         self.read_journal(|j| j.bound_generations())
     }
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
-        self.read_journal(|j| j.installations(actor))
+        Ok(self.read_journal(|j| j.installations(actor))?.decoded())
     }
-    /// Durable journal mutation: routes to the active encrypted scope's in-memory SQLite and
-    /// atomically flushes `journal.czvb1` (without holding the journal lock across encryption/fsync)
-    /// when sealed vaults are active.
+    /// Durable journal mutation, on disk when it returns: `journal.czvb1` of the active encrypted scope when sealed vaults are
+    /// active, else the machine's own journal. That wait for the disk is made with the journal free; a project's payloads are
+    /// waited for before it, inside the transaction that names them.
     pub(crate) fn with_journal<T>(&self, f: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
-        if let Some(vault) = &self.sealed_vault {
-            let scope = vault.active_unlocked()?;
-            return scope.with_journal_durable(f);
-        }
-        f(&mut self.local_journal())
+        let (out, flush) = self.with_journal_deferred(f)?;
+        flush.wait()?;
+        Ok(out)
     }
-    /// Coalesced journal mutation for routine non-terminal updates (progress, logs, products,
-    /// telemetry): updates the in-memory SQLite immediately and wakes the background flusher so
-    /// hot paths never block on full-DB serialization, AEAD sealing, and `sync_all`.
+    /// Coalesced journal mutation for what a machine that lost power could lose and still end or start the run right: progress,
+    /// logs, products, telemetry, which executor it has. Seen at once by every reader and kept through any end of this process;
+    /// on disk with the next durable mutation, or the sealed vault's next background flush.
     pub(crate) fn with_journal_coalesced<T>(
         &self,
         f: impl FnOnce(&mut Journal) -> io::Result<T>,
@@ -883,29 +899,22 @@ impl Engine {
             let scope = vault.active_unlocked()?;
             return scope.with_journal_coalesced(f);
         }
-        f(&mut self.local_journal())
+        crate::project_objects::together(|| f(&mut self.local_journal())).0
     }
-    /// Deferred-flush durable journal mutation: runs `f` under the caller's lock (e.g. `progress`)
-    /// without doing disk I/O, returning a flush token that the caller flushes via
-    /// [`Self::flush_journal_token`] immediately after dropping its locks.
+    /// A durable mutation under the caller's locks (e.g. `progress`): once it drops them, it waits for the flush answered.
     fn with_journal_deferred<T>(
         &self,
         f: impl FnOnce(&mut Journal) -> io::Result<T>,
-    ) -> io::Result<(T, Option<(Arc<crate::sealed_vault::UnlockedScope>, u64)>)> {
+    ) -> io::Result<(T, JournalFlush)> {
         if let Some(vault) = &self.sealed_vault {
             let scope = vault.active_unlocked()?;
             let (out, flush_gen) = scope.with_journal_unflushed(f)?;
-            return Ok((out, Some((scope, flush_gen))));
+            return Ok((out, JournalFlush::Sealed(scope, flush_gen)));
         }
-        Ok((f(&mut self.local_journal())?, None))
-    }
-    fn flush_journal_token(
-        token: Option<(Arc<crate::sealed_vault::UnlockedScope>, u64)>,
-    ) -> io::Result<()> {
-        if let Some((scope, target_gen)) = token {
-            scope.flush_at_least(target_gen)?;
-        }
-        Ok(())
+        let mut journal = self.local_journal();
+        let out = f(&mut journal)?;
+        let (durable, commit) = journal.committed();
+        Ok((out, JournalFlush::Local(durable, commit)))
     }
     /// Read-only journal query: routes to the active encrypted scope (returning `VaultLockedError`
     /// when locked), or to the dedicated WAL reader on local unencrypted machines.
@@ -1131,13 +1140,14 @@ impl Engine {
     pub(crate) fn accept_runs(&self, actor: &str, runs: Vec<crate::journal::Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
         let began = std::time::Instant::now();
         let mut owned = self.owned.lock();
-        let accepted = self.with_journal(|journal| {
+        let accept = |journal: &mut Journal| {
             // What an acceptance waited for, said when it was long (cl-1123): another's hold of the journal, or the disk (`Journal`).
             if began.elapsed() > std::time::Duration::from_millis(100) {
                 tracing::info!("an acceptance waited {} ms for the journal's lock", began.elapsed().as_millis());
             }
-            journal.accept_runs(actor, runs, synced)
-        })?;
+            journal.accept_runs(actor, runs)
+        };
+        let (accepted, flush) = if synced { self.with_journal_deferred(accept)? } else { (self.with_journal_coalesced(accept)?, JournalFlush::Done) };
         if let Some(vault) = &self.sealed_vault {
             if let Some(scope_id) = crate::sealed_vault::current_scope() {
                 for (record, _) in accepted.iter().flatten() {
@@ -1160,6 +1170,7 @@ impl Engine {
                 .map(|(record, _)| RunKey::new(scope.clone(), &record.id)),
         );
         drop(owned);
+        flush.wait()?;
         self.notify_activity();
         Ok(accepted)
     }
@@ -1181,9 +1192,9 @@ impl Engine {
         let mut owned = self.owned.lock();
         let mut progress = self.progress.lock();
         let result = self.with_journal_deferred(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
-        let (record, flush_token) = match result {
+        let (record, flush) = match result {
             Ok((bound, token)) => (Ok(bound), token),
-            Err(err) => (Err(err), None),
+            Err(err) => (Err(err), JournalFlush::Done),
         };
         let held = progress.remove(&key);
         if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
@@ -1201,7 +1212,7 @@ impl Engine {
         }
         owned.remove(&key);
         drop((progress, owned));
-        Self::flush_journal_token(flush_token)?;
+        flush.wait()?;
         self.notify_activity();
         record
     }
@@ -1508,7 +1519,7 @@ impl Engine {
         let active_scope = self.current_vault_scope();
         let key = RunKey::new(active_scope.clone(), id);
         let mut owned = self.owned.lock();
-        if owned.contains(&key) || !self.with_journal(|j| j.claim(id, width))? {
+        if owned.contains(&key) || !self.with_journal_coalesced(|j| j.claim(id, width))? {
             return Ok(false);
         }
         owned.insert(key.clone());
@@ -1561,22 +1572,22 @@ impl Engine {
     pub(crate) fn cancel(&self, id: &str, actor: &str) -> io::Result<Execution> {
         let scope = self.current_vault_scope();
         let key = RunKey::new(scope.clone(), id);
-        let (record, halt, flush_token) = {
+        let (record, halt, flush) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let mut flush_token = None;
+            let mut flush = JournalFlush::Done;
             let (mut record, halt) = stop_preparation(&preparations, &key, || {
                 let (rec, token) =
                     self.with_journal_deferred(|j| j.cancel_observed(id, actor, progress.get(&key)))?;
-                flush_token = token;
+                flush = token;
                 Ok(rec)
             })?;
             progress.remove(&key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, halt, flush_token)
+            (record, halt, flush)
         };
-        Self::flush_journal_token(flush_token)?;
+        flush.wait()?;
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&key, &record);
         Ok(record)
@@ -1585,11 +1596,11 @@ impl Engine {
     /// Explicit native cancellation also fences an actor/ID not yet accepted by Run.
     pub(crate) fn cancel_run(&self, actor: &str, id: &str) -> io::Result<Execution> {
         let scope = self.current_vault_scope();
-        let (record, prior_key, halt, flush_token) = {
+        let (record, prior_key, halt, flush) = {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let ((mut record, halt, prior_key), flush_token) =
+            let ((mut record, halt, prior_key), flush) =
                 self.with_journal_deferred(|journal| {
                     let prior = journal.reserve_run_cancellation(actor, id)?;
                     let prior_key = RunKey::new(scope.clone(), &prior.id);
@@ -1611,9 +1622,9 @@ impl Engine {
             }
             progress.remove(&prior_key);
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
-            (record, prior_key, halt, flush_token)
+            (record, prior_key, halt, flush)
         };
-        Self::flush_journal_token(flush_token)?;
+        flush.wait()?;
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&prior_key, &record);
         Ok(record)
@@ -2095,7 +2106,7 @@ impl Engine {
         let held = self.held_memo(id, &outcome);
         let mut progress = self.progress.lock();
         let began = std::time::Instant::now();
-        let (record, flush_token) = self.with_journal_deferred(|journal| {
+        let (record, flush) = self.with_journal_deferred(|journal| {
             if matches!(outcome, Outcome::Completed(_)) {
                 // A warning never stands between a run and its result.
                 if let Err(error) = journal.warn_unapplied_attention(id, progress.get(&key)) {
@@ -2117,7 +2128,7 @@ impl Engine {
             }
         }
         drop(progress);
-        Self::flush_journal_token(flush_token)?;
+        flush.wait()?;
         // An fsync behind a busy disk: said, so a run that sat at its end can be explained.
         if began.elapsed() > std::time::Duration::from_secs(1) {
             tracing::warn!("run {id}: recording its end took {:.1} s", began.elapsed().as_secs_f64());
@@ -2143,11 +2154,11 @@ impl Engine {
     ) -> io::Result<()> {
         let key = self.run_key(id);
         let outcome = self.faulted(id, outcome);
-        let flush_token = {
+        let flush = {
             let progress = self.progress.lock();
             self.with_journal_deferred(|j| j.defer_completion(id, outcome, processes, progress.get(&key)))?.1
         };
-        Self::flush_journal_token(flush_token)?;
+        flush.wait()?;
         Ok(())
     }
 
@@ -2431,7 +2442,8 @@ impl Engine {
         id: &str,
         executor: Option<crate::journal::ExecutorFacts>,
     ) -> io::Result<bool> {
-        match self.with_journal_coalesced(|j| j.running(id, executor)) {
+        // On disk before the package starts: a machine that lost power never starts it a second time.
+        match self.with_journal(|j| j.running(id, executor)) {
             Ok(_) => {
                 self.notify_activity();
                 Ok(true)
@@ -2644,6 +2656,9 @@ impl Engine {
         value: Value,
         paths: Vec<String>,
     ) -> io::Result<ResultRecord> {
+        if paths.is_empty() {
+            return Ok(ResultRecord { value, artifacts: vec![], asset_bindings: vec![], adjustments: vec![] });
+        }
         let encrypt = self.private_storage(id)?.is_none() && self.is_encrypted_fallback();
         let storage_root = self.custody_root(id)?;
         let destination = storage_root.join("results").join(id);
