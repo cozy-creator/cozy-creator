@@ -217,7 +217,11 @@ for side in os.environ.get("SIDES", "rc mine").split():
         for _ in range(20):
             o = sudo("umount", T / "projects")
             if o.returncode == 0: break
+            for l in reversed([l.split()[1] for l in open("/proc/mounts") if l.split()[1].startswith(str(T / "projects") + "/")]): sudo("umount", "-l", l)
             sudo("fuser", "-km", T / "projects"); time.sleep(0.3)
+        if o.returncode: # another disk for what comes, and this round doesn't count
+            say(f"{side} cut {i}: SKIPPED, the disk stays busy:", o.stderr.strip(), sudo("fuser", "-vm", T / "projects").stderr[-600:], "|", [l.strip()[:200] for l in open("/proc/mounts") if "probe" in l], "|", subprocess.run("ps -eo pid,stat,wchan:30,args | grep -v 'ps -eo' | grep -E ' D|cozy|securefs' | cut -c1-200", shell=True, capture_output=True, text=True).stdout[-1500:])
+            sudo("umount", "-l", T / "projects"); image = T / f"disk-{i}.ext4"; subprocess.run(f"truncate -s 4G {image} && mkfs.ext4 -q -m 0 {image} && sudo mount -o loop {image} {T / 'projects'} && sudo chown $(id -u) {T / 'projects'}", shell=True, check=True); continue
         m = sudo("mount", "-o", "loop", image, T / "projects"); say(f"{side} cut {i}: {len(saved)} edits saved; unmounted {o.returncode} {o.stderr.strip()}, mounted {m.returncode} {m.stderr.strip()}")
         kept = KEEP / "now.tgz"; subprocess.run(["tar", "czf", str(T / "now.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); h.start()
         if not judge(p, side, "cut", i, n, saved, True) and len(list(KEEP.iterdir())) < 12: shutil.copy(T / "now.tgz", KEEP / f"{side}-cut-{i}.tgz"); shutil.copy(p.passfile, KEEP / f"{side}-cut-{i}.pass")
