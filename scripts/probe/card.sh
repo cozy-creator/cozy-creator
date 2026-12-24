@@ -5,11 +5,14 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd) who=cardcheck model=qwen/qwen3.5-9b
 say() { echo "$(date +%T) $*"; }
 command -v python3 >/dev/null || { say "no python3 here"; exit 1; }
-busy() { nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . || [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" -gt 600 ]; }
+# A rental's own runtime holds some 500 MiB while it's idle.
+busy() { [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" -gt 600 ]; }
 if busy; then say "another program uses the card, so nothing was started:"; nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv,noheader; exit 1; fi
 id $who >/dev/null 2>&1 && { say "the user $who is still there, from an earlier run?"; exit 1; }
 useradd -m -s /bin/bash $who; home=$(getent passwd $who | cut -d: -f6)
-end() { pkill -TERM -u $who || true; for _ in $(seq 60); do pgrep -u $who >/dev/null || break; sleep 0.5; done; pkill -KILL -u $who || true; rm -rf /root/card-results; [ -d "$home/out" ] && { rm -rf "$home/out/projects" "$home/out/cozy" "$home"/out/*.pass "$home"/out/*.recovery; cp -r "$home/out" /root/card-results; chown -R root: /root/card-results; }; userdel -r $who 2>/dev/null || true; say "left of $who: $(pgrep -u $who 2>/dev/null | wc -l) processes; on the card: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"; echo CARDDONE; }
+end() { pkill -TERM -u $who || true; for _ in $(seq 60); do pgrep -u $who >/dev/null || break; sleep 0.5; done; pkill -KILL -u $who || true; rm -rf /root/card-results; [ -d "$home/out" ] && { rm -rf "$home/out/projects" "$home/out/cozy" "$home"/out/*.pass "$home"/out/*.recovery; cp -r "$home/out" /root/card-results; chown -R root: /root/card-results; }; userdel -r $who 2>/dev/null || true; [ -z "${was:-}" ] || chmod "$was" /var/lib/cozy; say "left of $who: $(pgrep -u $who 2>/dev/null | wc -l) processes; on the card: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"; echo CARDDONE; }
+# A build that sees the image's own machine takes this computer's for that one, and starts none of its own.
+was=$(stat -c %a /var/lib/cozy 2>/dev/null || true); [ -z "$was" ] || chmod 700 /var/lib/cozy
 trap end EXIT; trap 'exit 1' TERM INT HUP
 # The model as it is here: its store is only read, and copied on this disk, which takes seconds. Downloaded only if there's none or no room.
 store=$(timeout 60 find / -maxdepth 9 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -path "*/tensorfs/refs/$model.json" -print 2>/dev/null | head -1 || true); store=${store%/refs/"$model".json}

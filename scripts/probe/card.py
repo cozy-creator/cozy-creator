@@ -12,7 +12,7 @@ import argparse, http.client, json, os, re, shutil, signal, sqlite3, statistics,
 from pathlib import Path
 from urllib.parse import urlparse
 
-a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc words words rc"); a.add_argument("--kinds", default="")
+a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc words words rc rc words words rc"); a.add_argument("--kinds", default="")
 a.add_argument("--tool", default="_/qwen3.5/write"); a.add_argument("--model", default="qwen/qwen3.5-9b@0.2.2"); a.add_argument("--stand-in", action="store_true", help="no card: a tool that says words, to try this script")
 A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount")); A.kinds = A.kinds or ("plain encrypted" if FUSE else "plain")
 def say(*x): print(f"{time.time() - T0:7.1f}", *x, flush=True)
@@ -86,7 +86,7 @@ class Project:
                 if v["type"] == "response.output_text.delta": d.append(time.time()); said += v["delta"]
                 done = v.get("response") or done
         n = (done.get("usage") or {}).get("output_tokens") or len(d); gaps = [y - x for x, y in zip(d, d[1:])] or [0]
-        return {"first_ms": (d[0] - t) * 1e3 if d else None, "tokens": n, "tok_s": (n - 1) / (d[-1] - d[0]) if len(d) > 1 else None, "longest_ms": max(gaps) * 1e3, "tail_ms": (time.time() - d[-1]) * 1e3 if d else None, "status": done.get("status"), **({"said": said} if after else {})}
+        return {"first_ms": (d[0] - t) * 1e3 if d else None, "tokens": n, "tok_s": (n - 1) / (d[-1] - d[0]) if len(d) > 1 else None, "longest_ms": max(gaps) * 1e3, "tail_ms": (time.time() - d[-1]) * 1e3 if d else None, "status": done.get("status"), "said": said}
     def text(s, rid):
         v = cozy("run", "show", rid, "--json", "--full", cwd=s.dir).json or {}; v = v.get("run", v); return v.get("status"), v.get("reason"), (v.get("result") or {}).get("text") or ""
     def gone(s): cozy("lock", "--json", cwd=s.dir) if s.enc else None; shutil.rmtree(s.dir, ignore_errors=True)
@@ -100,19 +100,19 @@ class Peak:
         while s.on: s.most = max([s.most, *(int(x) for x in smi("--query-gpu=memory.used") if x.strip().isdigit())]); time.sleep(0.3)
     def __exit__(s, *_): s.on = False; s.t.join()
 def ram(): return {name: round(int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{pid}/status").read_text())[1]) / 1024) for pid, name in mine() if Path(f"/proc/{pid}/status").exists()}
-P, SPEED = {}, []
+P, SPEED, WORDS = {}, [], {}
 def project(b, kind):
     if (b, kind) not in P: P[b, kind] = Project(f"{b}-{kind}", kind == "encrypted")
     else: P[b, kind].up()
     return P[b, kind]
 def speed(b, turn):
-    build(b); say(f"== {b}, turn {turn}")
+    build(b); say(f"== {b}, turn {turn}"); N[0] = 0  # The same questions in each turn, to a program just started, so the words can be compared.
     for kind in A.kinds.split():
         p = project(b, kind)
         with Peak() as peak:
             for _ in range(2): p.run(short(), 60)
-            for name, n, ask, most in (("short", 6, short, 60), ("400 tokens", 2, long, 400), ("1,500 tokens", 1, lambda: long(1500), 1500)):
-                for _ in range(n): v = p.answer(ask(), most); SPEED.append({"build": b, "turn": turn, "kind": kind, "path": name, **v}); keep("speed", **SPEED[-1], load=os.getloadavg()[0]); say(b, kind, name, {k: round(x, 1) if isinstance(x, float) else x for k, x in v.items()})
+            for name, n, ask, most in (("short", 6, short, 60), ("400 tokens", 3, long, 400), ("1,500 tokens", 2, lambda: long(1500), 1500)):
+                for _ in range(n): v = p.answer(ask(), most); WORDS.setdefault((kind, N[0]), []).append((b, v["said"])); SPEED.append({"build": b, "turn": turn, "kind": kind, "path": name, **v}); keep("speed", **SPEED[-1], load=os.getloadavg()[0]); say(b, kind, name, {k: round(x, 1) if isinstance(x, float) else x for k, x in v.items() if k != "said"})
         SPEED.append({"build": b, "turn": turn, "kind": kind, "path": "memory", "gpu_mib": peak.most, "ram_mib": ram()}); keep("speed", **SPEED[-1]); say(b, kind, "peak MiB on the card", peak.most, "in memory", SPEED[-1]["ram_mib"])
 def flat(t): return " ".join(t.split())
 CUT, HELD = [], []
@@ -162,17 +162,18 @@ def main():
     if lacks: raise SystemExit(f"no build {lacks} in {BINS}")
     if "encrypted" in A.kinds and not FUSE: raise SystemExit("this machine can't mount an encrypted project: it lacks /dev/fuse or fusermount3")
     say("projects:", A.kinds, "" if FUSE else "(no /dev/fuse here, so no encrypted one)")
-    if not A.stand_in and [p for p in smi("--query-compute-apps=pid") if p.strip()]: raise SystemExit("another program uses the card; nothing was started")
+    if not A.stand_in: say("on the card before:", smi("--query-gpu=memory.used"), "MiB,", smi("--query-compute-apps=pid,name,used_memory"))
     if mine(): raise SystemExit(f"this user already runs cozy, and it isn't ours to stop: {mine()}")
     if os.environ.get("COZY_HOME"): raise SystemExit("COZY_HOME is set; it must not be")
     say(*[f"{b} {subprocess.run([BINS / b, '--version'], capture_output=True, text=True).stdout.strip()}" for b in need], *smi("--query-gpu=name,driver_version,memory.total"), "cores", os.cpu_count())
     t = time.time()
     try:
         for b in need if not A.stand_in else ():
-            build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
+            build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); project(b, "plain").run(long(), 400); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
         if BAD: raise SystemExit("so nothing was measured")
         t = time.time(); [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [cut(b) for b in ("rc", "words")]; [held(b) for b in ("rc", "records") if "records" in need]
     finally:
+        for (kind, n), l in WORDS.items(): say(f"question {n}, {kind}: {len({x for _, x in l})} different answers in {len(l)} turns", [(b, len(x), hex(hash(x) & 0xffff)) for b, x in l])
         say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")
     raise SystemExit(1 if BAD else 0)
 if __name__ == "__main__": main()
