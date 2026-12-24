@@ -174,6 +174,10 @@ A native package runs its child functions in its own process, so Engine binds th
 
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
+### Match a video’s color (cl-1492)
+
+`_/color-match/video` is an optional CPU workflow for one aligned SDR shot. Pass the edit as `video`, the original as `reference` and optionally a grayscale `mask` video (white applies the correction). Only the analysis thumbnails are center-fitted to accommodate small aspect ratio differences. A single RGB transform is validated on separate frames. The package rejects mismatched clocks, divergent layouts, weak estimates and negligible gains. It re-encodes H.264 video and copies any audio track from the edit. The mask blends the edit with its own color-corrected pixels. It never restores pixels from the reference. This operation has no model dependencies or automatic application during generation.
+
 ### Reusable results
 
 A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.
@@ -197,10 +201,6 @@ The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) i
 #### Self-description (cr-426)
 
 `cozy __cozy_runtime --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application, revision, 16-hex `schema_hash`, and update time. Step A+B (`#5526`) landed `api::registry::Registry`, `engine::registry::Builtins`, and `GET /v1/packages` fed by `--describe` (replacing `native_executor`'s duplicate describe cache) and moved `crates/cozy-runtime/src/server.rs` off `api::builtins` across all 11 migrated built-in packages (`#5524`). The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) tracks Step C (moving Calcifer & CLI consumers onto `GET /v1/packages`) and deleting `CATALOG`.
-
-#### Match a video’s color (cl-1492)
-
-`_/color-match/video` is an optional CPU workflow for one aligned SDR shot. Pass the edit as `video`, the original as `reference` and optionally a grayscale `mask` video (white applies the correction). Only the analysis thumbnails are center-fitted to accommodate small aspect ratio differences. A single RGB transform is validated on separate frames. The package rejects mismatched clocks, divergent layouts, weak estimates and negligible gains. It re-encodes H.264 video and copies any audio track from the edit. The mask blends the edit with its own color-corrected pixels. It never restores pixels from the reference. This operation has no model dependencies or automatic application during generation.
 
 ### 2.2 Acyclic `strassen-model` Plugin & Session Contract
 
