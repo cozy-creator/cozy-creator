@@ -21,7 +21,7 @@ use crate::kernels::SmArch;
 use crate::{Error, Result};
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::varena_bridge::map_varena_err;
+use crate::cuda_ffi::map_varena_err;
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,

@@ -1164,18 +1164,6 @@ pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
     }
 }
 
-/// Check whether `varena::host_cache` admission has room to hold demoted VMM weights.
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-pub(crate) fn pinned_host_backing_available_for_vmm(
-    total_vmm_bytes: u64,
-    unpinned_vmm_bytes: u64,
-) -> bool {
-    unpinned_vmm_bytes == 0
-        || (usize::try_from(unpinned_vmm_bytes).is_ok_and(varena::live_host_admission_allows)
-            && usize::try_from(total_vmm_bytes)
-                .is_ok_and(|total| varena::global_pinned_host_budget().limit_bytes() >= total))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

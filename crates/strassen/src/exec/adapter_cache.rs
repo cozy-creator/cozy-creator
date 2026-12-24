@@ -744,7 +744,7 @@ impl PreallocatedCudaBakeScratch {
             "lora_bake_scratch_row_gain",
         )?;
         // Budgeted page-locked staging buffers for async H2D + fast D2H during cold LoRA baking;
-        // gracefully omitted when `GlobalPinnedHostBudget` or `MemAvailable` is tight.
+        // gracefully omitted when `varena::PinnedHostBudget` or `MemAvailable` is tight.
         let budget = varena::global_pinned_host_budget();
         let ensure_pinned = |slot: &mut Option<PinnedHostBuf>, needed: usize| {
             if needed == 0 || slot.as_ref().is_some_and(|b| b.len() >= needed) {

@@ -616,7 +616,7 @@ fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader
     None
 }
 
-/// Bind declared primary transformer slots at prewarm and load.
+/// Bind declared primary transformer slots at load.
 pub(crate) struct DeclaredTransformer {
     spec: &'static ModelSpec,
     load: TransformerLoader,
