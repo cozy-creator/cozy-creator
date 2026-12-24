@@ -197,6 +197,7 @@ def again(p, side, kind, i):
     if not all(r.values()): say(f"  {side} {kind} {i} locked and unlocked again: {r} | {'' if o.code == 0 else (o.err or o.out)[-300:].strip()} | {said} | unreadable {bad}")
 def keep(p, tag):
     if len(list(KEEP.iterdir())) < 6: subprocess.run(["tar", "czf", str(KEEP / f"{tag}.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); shutil.copy(p.passfile, KEEP / f"{tag}.pass")
+LATER = os.environ.get("LATER"); RC = HOMES["rc"].binary # another build opens in the same home what this one's Calcifer left damaged
 N3 = int(os.environ.get("REPEATS", 14)); KINDS = os.environ.get("KINDS", "full cut")
 for side in os.environ.get("SIDES", "rc mine").split():
     h = HOMES[side]; h.start()
@@ -212,7 +213,10 @@ for side in os.environ.get("SIDES", "rc mine").split():
         late = threading.Timer(25, q.kill); late.start(); out, err = q.communicate(); late.cancel(); last = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}; ended = (last.get("run") or last).get("status"); SEEN.setdefault((side, "full", "the same Calcifer"), {}).setdefault("the run ends or is refused", []).append(ended in ("completed", "failed", "canceled") or "error" in last); say(f"{side} full {i}: {len(saved)} of {len(asked)} edits saved, the run {ended or out.strip().splitlines()[-1][-200:] if out.strip() else '?'}", (last.get("run") or last).get("reason") or "")
         ok = judge(p, side, "full", i, asked, saved, False); h.kill(signal.SIGTERM); 
         if not ok: keep(p, f"{side}-full-{i}")
-        h.start(); judge(p, side, "full", i, asked, saved, True); again(p, side, "full", i); p.lock(); shutil.rmtree(p.dir, ignore_errors=True)
+        if LATER: h.binary = HOMES[LATER].binary
+        h.start(); judge(p, side, "full", i, asked, saved, True); again(p, side, "full", i); p.lock()
+        if LATER: h.kill(signal.SIGTERM); h.binary = RC; h.start()
+        shutil.rmtree(p.dir, ignore_errors=True)
     h.kill(signal.SIGTERM)
     for i in range(N3 if "cut" in KINDS else 0): # edits are saved and a run goes; the disk's filesystem is cut off; it's mounted again
         h.start(); p = started(side, f"{side}-cut-{i}"); subprocess.run(["sync"]); q = h.popen("run", TOOL, "prompt=SAY 4000 3", "--json", cwd=p.dir); saved = []; stop = time.time() + random.uniform(0.5, 7); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
@@ -233,9 +237,12 @@ for side in os.environ.get("SIDES", "rc mine").split():
             say(f"{side} cut {i}: SKIPPED, the disk stays busy:", o.stderr.strip(), sudo("fuser", "-vm", T / "projects").stderr[-600:], "|", [l.strip()[:200] for l in open("/proc/mounts") if "probe" in l], "|", subprocess.run("ps -eo pid,stat,wchan:30,args | grep -v 'ps -eo' | grep -E ' D|cozy|securefs' | cut -c1-200", shell=True, capture_output=True, text=True).stdout[-1500:])
             sudo("umount", "-l", T / "projects"); image = T / f"disk-{i}.ext4"; subprocess.run(f"truncate -s 4G {image} && mkfs.ext4 -q -m 0 {image} && sudo mount -o loop {image} {T / 'projects'} && sudo chown $(id -u) {T / 'projects'}", shell=True, check=True); continue
         m = sudo("mount", "-o", "loop", image, T / "projects"); say(f"{side} cut {i}: {len(saved)} edits saved; unmounted {o.returncode} {o.stderr.strip()}, mounted {m.returncode} {m.stderr.strip()}")
-        kept = KEEP / "now.tgz"; subprocess.run(["tar", "czf", str(T / "now.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); h.start()
+        kept = KEEP / "now.tgz"; subprocess.run(["tar", "czf", str(T / "now.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True)
+        if LATER: h.binary = HOMES[LATER].binary
+        h.start()
         if not judge(p, side, "cut", i, n, saved, True) and len(list(KEEP.iterdir())) < 12: shutil.copy(T / "now.tgz", KEEP / f"{side}-cut-{i}.tgz"); shutil.copy(p.passfile, KEEP / f"{side}-cut-{i}.pass")
         again(p, side, "cut", i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+        if LATER: h.binary = RC
 for (side, kind, when), r in SEEN.items(): say(f"{side}, {'the disk full' if kind == 'full' else 'cut off'}, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
 finish()
