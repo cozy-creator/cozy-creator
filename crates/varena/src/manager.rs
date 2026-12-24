@@ -1446,6 +1446,14 @@ impl GpuMemoryManager {
         self.effective_ceiling_for_cap(self.vram_cap_bytes())
     }
 
+    /// What Cozy's models and what they keep could have of this GPU at most, whatever holds it now: all of it, or its cap, but for the
+    /// CUDA libraries' own and the slack.
+    pub fn model_ceiling_bytes(&self) -> usize {
+        let capped = self.vram_cap_bytes().map_or(self.total_vram_bytes, |cap| cap.min(self.total_vram_bytes));
+        let libraries = self.external_vram_bytes_by_kind(ExternalVramKind::LibraryBaseline) as usize;
+        capped.saturating_sub(self.safety_slack_bytes()).saturating_sub(libraries)
+    }
+
     fn effective_ceiling_for_cap(&self, cap_bytes: Option<usize>) -> usize {
         let available_device = self
             .total_vram_bytes
