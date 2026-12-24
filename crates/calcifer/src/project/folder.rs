@@ -1884,14 +1884,19 @@ impl Folder {
     /// `change` as one transaction: every write it makes to this project, its history entry and its request's key commit together, or
     /// nothing does. Inside another act of this project, it is part of that one.
     pub(crate) fn act<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        self.acted(change, true)
+    }
+
+    /// `act`, waiting for the disk only if `synced`.
+    fn acted<R>(&self, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
         let id = self.id();
         if acting(id).is_some() {
             return change();
         }
-        crate::store::blocking(|| self.act_outer(id, change))
+        crate::store::blocking(|| self.act_outer(id, change, synced))
     }
 
-    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
         let asked = Instant::now();
         let mut turn = self.writer_turn()?;
         let (began, wait_ms) = (Instant::now(), ms(asked));
@@ -1964,7 +1969,7 @@ impl Folder {
         let mut publication = None;
         let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
             || publication = Some(self.shared.held.lock()))?;
-        let commit = seq.map(|_| self.shared.durable.committed());
+        let commit = seq.map(|_| self.shared.durable.committed()).filter(|_| synced);
         let (seq, shown) = {
             // A no-op rollback does not call before_commit; local-only file facts
             // still use the existing short publication path in that case.
@@ -2506,6 +2511,12 @@ impl Folder {
             walk.bound = (!walk.is_empty()).then_some(bound).flatten();
             Ok(())
         })
+    }
+
+    /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run:
+    /// this one waits for no disk. It is seen at once and outlives this process.
+    pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
+        self.acted(|| self.update_walk(change), false)
     }
 
     /// Who may go on with this project's walk: this project, under this Calcifer. None where no Calcifer runs, which judges nothing.
