@@ -200,6 +200,11 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
         true => rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         false => rusqlite::OpenFlags::default() & !rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
     };
+    // A power loss as a project's first open gives it its WAL leaves a rollback journal. SQLite lets no read-only connection put the
+    // database back from it, and every open begins with one (cl-1532).
+    if read_only && path.with_extension("db-journal").exists() {
+        connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
+    }
     let conn = Connection::open_with_flags(path, flags).map_err(|error| sql(path, error))?;
     conn.busy_timeout(WAIT).map_err(|error| sql(path, error))?;
     Ok(conn)
