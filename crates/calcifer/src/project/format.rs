@@ -1518,7 +1518,10 @@ impl Doc {
         // A tool's key holds what it reads of its inputs.
         let tool = self.tool(i).is_some();
         let active_enh = (!tool).then_some(active_enh).flatten();
-        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        // A rewrite that splits a Character falls back to Original. Its words
+        // must still distinguish such requests in the render cache.
+        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some())
+            && !asset.reads.iter().any(|r| self.assets[r.asset].character().is_some());
         let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
         let mut inputs: Value = Value::Object(
             (asset.written.as_ref().unwrap_or(&asset.inputs).iter())
