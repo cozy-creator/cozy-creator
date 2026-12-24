@@ -978,7 +978,13 @@ impl Answering {
     async fn listen(&mut self) -> bool {
         let received = tokio::select! {
             received = self.tail.recv() => received,
-            () = stopping(&mut self.stop) => return false,
+            () = stopping(&mut self.stop) => {
+                // Calcifer stopping ends the stream, not the run. One that only ended would read as a whole answer.
+                if self.streams {
+                    self.say(json!({"type": "error", "code": ::api::error::STOPPING, "message": "Cozy stopped or restarted, so the end of this answer is missing here. The project keeps all of it with its run.", "param": null}));
+                }
+                return false;
+            }
         };
         match received {
             Ok((id, event)) if id == self.id => self.heard(event),
@@ -996,11 +1002,10 @@ impl Answering {
                 let sent = sse::Event::default().event(name).data(event.to_string());
                 return Some((Ok(sent), self));
             }
-            if self.ended || !self.listen().await {
-                // Calcifer stopping ends the stream, not the run.
-                self.ended = true;
+            if self.ended {
                 return None;
             }
+            self.ended = !self.listen().await || self.ended;
         }
     }
 
@@ -1128,7 +1133,19 @@ mod tests {
     /// The same, whose run ends with `result`.
     async fn ended(stream: bool, first: &[(bool, &str)], second: &[(bool, &str)], result: Value) -> Vec<Value> {
         let dir = tempfile::tempdir().unwrap();
-        let home = platform::paths::Home::under(dir.path());
+        let (api, id, mut answering) = asked(dir.path(), stream).await;
+        attempt(&api.calcifer, &id, first, None).await;
+        attempt(&api.calcifer, &id, second, Some(result)).await;
+        if !stream {
+            return vec![answering.wait().await];
+        }
+        while !answering.ended && answering.listen().await {}
+        answering.pending.drain(..).collect()
+    }
+
+    /// A response asked of a Calcifer in `dir`, whose run a machine holds.
+    async fn asked(dir: &std::path::Path, stream: bool) -> (Arc<Api>, RunId, Answering) {
+        let home = platform::paths::Home::under(dir);
         home.open().unwrap();
         let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
         let mut config = ::api::config::Config::default();
@@ -1136,12 +1153,12 @@ mod tests {
         let machines = crate::machines::Machines::start_with_resume(
             calcifer.clone(),
             home,
-            dir.path(),
+            dir,
             &config,
             false,
         );
         let api = Api::new(calcifer.clone(), machines, "responses-test");
-        let id = accept_test_run(&calcifer, dir.path(), 4, "k-response");
+        let id = accept_test_run(&calcifer, dir, 4, "k-response");
         let asked = serde_json::from_value(
             json!({"model": "qwen3/write", "input": "a fox?", "stream": stream}),
         )
@@ -1155,14 +1172,8 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        let mut answering = Answering::new(&api, &asked, run, calcifer.subscribe());
-        attempt(&calcifer, &id, first, None).await;
-        attempt(&calcifer, &id, second, Some(result)).await;
-        if !stream {
-            return vec![answering.wait().await];
-        }
-        while !answering.ended && answering.listen().await {}
-        answering.pending.drain(..).collect()
+        let answering = Answering::new(&api, &asked, run, calcifer.subscribe());
+        (api, id, answering)
     }
 
     fn said(events: &[Value]) -> String {
@@ -1171,6 +1182,20 @@ mod tests {
             .filter(|event| event["type"] == "response.output_text.delta")
             .filter_map(|event| event["delta"].as_str())
             .collect()
+    }
+
+    /// A stream that just ended would read as a whole answer (cl-1500). Its run isn't canceled: it goes on.
+    #[tokio::test]
+    async fn a_stream_cut_by_a_stop_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, id, mut answering) = asked(dir.path(), true).await;
+        attempt(&api.calcifer, &id, &[(false, "The fox")], None).await;
+        while said(answering.pending.make_contiguous()).is_empty() { answering.listen().await; }
+        api.stop();
+        while answering.listen().await {}
+        assert_eq!(answering.pending.pop_back().unwrap()["code"], ::api::error::STOPPING);
+        while let Some((_, next)) = answering.next().await { answering = next; }
+        assert!(!api.calcifer.maintenance_store().run(id.as_str()).unwrap().unwrap().cancel_requested);
     }
 
     #[tokio::test]
