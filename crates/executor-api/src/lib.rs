@@ -160,19 +160,6 @@ impl std::fmt::Display for PhysicalGpuId {
     }
 }
 
-/// Authoritative fencing stamp carried on EVERY cross-process gang preemption command and
-/// acknowledgement (`cl-1445`). Stale messages from older incarnations, communicator generations,
-/// attempts, or pause epochs are rejected unconditionally.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GangControlStamp {
-    pub job_id: JobId,
-    pub attempt_id: AttemptId,
-    pub worker_incarnation: u64,
-    pub group_generation: u64,
-    pub pause_epoch: u64,
-}
-
 /// NCCL bootstrap lease material distributed by `NodeScheduler` from the gang's rank-0 worker
 /// (`cl-1444`, Owner decision D2 2026-12-18).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,7 +216,7 @@ pub struct GpuResidency {
     pub resident_models: Vec<ResidentModel>,
     /// `true` when emitted from a quiescent (between-invoke) executor point (`Load`, `Map`,
     /// `Release`, post-`Invoke`) where `varena_reclaimable_bytes` includes full idle model
-    /// residency; `false` for live mid-invoke reports (`YieldLenderVram` / `RestoreLender`).
+    /// residency; `false` for live mid-invoke reports.
     #[serde(skip_serializing_if = "is_false")]
     pub quiescent: bool,
     /// `true` when `varena::GpuMemoryManager::is_poisoned()` (or device CUDA poison) is latched
@@ -281,37 +268,16 @@ pub enum Command {
     /// Abort and invalidate an affected NCCL communicator after peer EOF/fault (`cl-1444`),
     /// invalidating captured collectives on this communicator while keeping disjoint groups hot.
     AbortNcclComm(AbortNcclComm),
-    /// Step 1 of the 8-step cross-process gang preemption protocol (`cl-1445`): sent to EVERY rank
-    /// in the gang naming `lending_gpu`. Every rank stops at the exact same completed `step_idx`
-    /// and drains collectives before replying `Event::GangStepStopped` (or `Event::AckNotYieldable`).
-    SuspendGang(SuspendGang),
-    /// Step 3 of the 8-step protocol (`cl-1445`): sent ONLY to `lending_gpu` AFTER all ranks have
-    /// confirmed the exact same `step_idx`, asking it to unmap VMM weights + trim non-registered
-    /// scratch and reply `Event::AckYielded`. Non-lender ranks keep all weights hot in VRAM.
-    YieldLenderVram(YieldLenderVram),
-    /// Step 6 of the 8-step protocol (`cl-1445`): sent ONLY to `lending_gpu` after the interactive
-    /// borrower drains, asking it to restore mappings + verify registration validity and reply
-    /// `Event::LenderRestored`.
-    RestoreLender(RestoreLender),
-    /// Step 7 of the 8-step protocol (`cl-1445`): sent to EVERY rank in the gang ONLY after
-    /// `Event::LenderRestored { ok: true }` commits the round, resuming denoising at `step_idx + 1`.
-    ResumeGang(ResumeGang),
     /// Attach an Engine-owned read-only shared host weight slab (`tfs-316`, `cl-1443`).
     /// The OS slab handle/fd immediately follows this frame via `platform::shm::send_slab_fd`.
     AttachSharedWeightSlab(AttachSharedWeightSlab),
     /// Detach a previously attached read-only shared host weight slab (`tfs-316`, `cl-1443`).
     DetachSharedWeightSlab(DetachSharedWeightSlab),
-    /// Pre-stage weights and warm communicator on a joining GPU before elastic expand (`cr-468`).
-    StageExpandRank(StageExpandRank),
-    /// Abort an in-flight elastic expand pre-staging request on a joining GPU (`cr-468`).
-    CancelExpandStage(CancelExpandStage),
-    /// Reconfigure gang membership at a fenced step boundary (expand or contract, `cr-468`).
-    ReconfigGang(ReconfigGang),
 }
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 24] = [
+    pub const NAMES: [&'static str; 17] = [
         "hello",
         "start",
         "load",
@@ -327,15 +293,8 @@ impl Command {
         "mint_nccl_unique_id",
         "init_nccl_comm",
         "abort_nccl_comm",
-        "suspend_gang",
-        "yield_lender_vram",
-        "restore_lender",
-        "resume_gang",
         "attach_shared_weight_slab",
         "detach_shared_weight_slab",
-        "stage_expand_rank",
-        "cancel_expand_stage",
-        "reconfig_gang",
     ];
 
     /// One command from its wire bytes. An unknown member is ignored and a missing one takes its
@@ -362,15 +321,8 @@ impl Command {
             "mint_nccl_unique_id" => Command::MintNcclUniqueId(one(fields)?),
             "init_nccl_comm" => Command::InitNcclComm(one(fields)?),
             "abort_nccl_comm" => Command::AbortNcclComm(one(fields)?),
-            "suspend_gang" => Command::SuspendGang(one(fields)?),
-            "yield_lender_vram" => Command::YieldLenderVram(one(fields)?),
-            "restore_lender" => Command::RestoreLender(one(fields)?),
-            "resume_gang" => Command::ResumeGang(one(fields)?),
             "attach_shared_weight_slab" => Command::AttachSharedWeightSlab(one(fields)?),
             "detach_shared_weight_slab" => Command::DetachSharedWeightSlab(one(fields)?),
-            "stage_expand_rank" => Command::StageExpandRank(one(fields)?),
-            "cancel_expand_stage" => Command::CancelExpandStage(one(fields)?),
-            "reconfig_gang" => Command::ReconfigGang(one(fields)?),
             other => return Err(format!("unknown command `{other}`")),
         })
     }
@@ -393,15 +345,8 @@ impl Command {
             Self::MintNcclUniqueId(_) => "mint_nccl_unique_id",
             Self::InitNcclComm(_) => "init_nccl_comm",
             Self::AbortNcclComm(_) => "abort_nccl_comm",
-            Self::SuspendGang(_) => "suspend_gang",
-            Self::YieldLenderVram(_) => "yield_lender_vram",
-            Self::RestoreLender(_) => "restore_lender",
-            Self::ResumeGang(_) => "resume_gang",
             Self::AttachSharedWeightSlab(_) => "attach_shared_weight_slab",
             Self::DetachSharedWeightSlab(_) => "detach_shared_weight_slab",
-            Self::StageExpandRank(_) => "stage_expand_rank",
-            Self::CancelExpandStage(_) => "cancel_expand_stage",
-            Self::ReconfigGang(_) => "reconfig_gang",
         }
     }
 }
@@ -656,86 +601,6 @@ pub struct DetachSharedWeightSlab {
     pub slab_id: String,
     #[serde(skip_serializing_if = "is_zero")]
     pub worker_incarnation: u64,
-}
-
-/// Step 1 of the 8-step cross-process gang preemption protocol (`cl-1445`): stop every rank at
-/// the exact same completed `step_idx` and drain collectives.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SuspendGang {
-    pub stamp: GangControlStamp,
-    pub request_id: String,
-    pub lending_gpu: PhysicalGpuId,
-    pub is_lender: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub reason: String,
-}
-
-/// Step 3 of the 8-step cross-process gang preemption protocol (`cl-1445`): sent ONLY to
-/// `lending_gpu` after all ranks confirm the exact same `step_idx`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct YieldLenderVram {
-    pub stamp: GangControlStamp,
-    pub request_id: String,
-    pub lending_gpu: PhysicalGpuId,
-    pub step_idx: u64,
-}
-
-/// Step 6 of the 8-step cross-process gang preemption protocol (`cl-1445`): sent ONLY to
-/// `lending_gpu` after the interactive borrower drains.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RestoreLender {
-    pub stamp: GangControlStamp,
-    pub request_id: String,
-    pub lending_gpu: PhysicalGpuId,
-    /// Optional scheduler-issued host-RAM credit (`None` = absent/legacy no-override,
-    /// `Some(0)` = explicit zero-byte ceiling).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_ram_credit_bytes: Option<u64>,
-}
-
-/// Step 7 of the 8-step cross-process gang preemption protocol (`cl-1445`): sent to EVERY rank in
-/// the gang after `lending_gpu` confirms restoration, resuming at `step_idx + 1`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ResumeGang {
-    pub stamp: GangControlStamp,
-    pub request_id: String,
-    pub step_idx: u64,
-}
-
-/// Pre-stage weights and verify communicator readiness on a joining GPU while rank 0 continues
-/// denoising (`cr-468`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StageExpandRank {
-    pub stamp: GangControlStamp, pub request_id: String, pub target_gpus: Vec<PhysicalGpuId>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_id: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_gen: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub vram_budget_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub host_ram_credit_bytes: Option<u64>,
-}
-
-/// Abort an in-flight elastic expand pre-staging request on a joining GPU (`cr-468`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CancelExpandStage {
-    pub stamp: GangControlStamp, pub request_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")] pub reason: String,
-}
-
-/// Apply an elastic gang membership reconfiguration (expand or contract) at a fenced step
-/// boundary (`cr-468`). When `detach == true`, the worker drops out immediately.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReconfigGang {
-    pub stamp: GangControlStamp, pub request_id: String, pub target_gpus: Vec<PhysicalGpuId>,
-    pub new_rank: u32, pub new_world_size: u32,
-    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_id: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub target_comm_gen: Option<u64>,
-    #[serde(skip_serializing_if = "is_false")] pub detach: bool,
 }
 
 /// Run one prepared request in its own spool, with its inputs, checkpoints and output allowances.
@@ -1043,24 +908,6 @@ pub enum Event {
     NcclInitFailed,
     /// Worker completed `ncclCommAbort` and invalidated captured collectives (`cl-1444`).
     NcclCommAborted,
-    /// Step 2 of 8-step gang preemption (`cl-1445`): rank stopped at `step_idx` with drained collectives.
-    GangStepStopped,
-    /// Step 3 of 8-step gang preemption (`cl-1445`): lending GPU unmapped VMM weights & trimmed scratch.
-    AckYielded,
-    /// Immediate refusal when a victim is in a non-yieldable phase (`PeakDecode` / final step, `cl-1443`).
-    AckNotYieldable,
-    /// Step 6 of 8-step gang preemption (`cl-1445`): lending GPU completed or failed VMM restoration.
-    LenderRestored,
-    /// Step 7 of 8-step gang preemption (`cl-1445`): rank resumed denoising after committed round.
-    GangResumed,
-    /// Elastic gang expand (`cr-468`): joining GPU finished (or failed) pre-staging weights/comm.
-    ExpandRankStaged,
-    /// Elastic gang reconfig (`cr-468`): active rank stopped at `step_idx` with drained collectives.
-    GangReconfigStopped,
-    /// Elastic gang reconfig (`cr-468`): surviving or joining rank resumed at `new_world_size`.
-    GangReconfigResumed,
-    /// Elastic gang reconfig (`cr-468`): cooperative refusal when a rank cannot reconfigure now.
-    GangReconfigRejected,
     #[serde(other)]
     Unknown,
 }
@@ -1160,7 +1007,7 @@ pub struct Hello {
     pub parallel_capabilities: Vec<ParallelCapability>,
     /// Option B per-GPU pure-executor worker capability (`cl-1443`, Owner decision D2 2026-12-18):
     /// `1` when this worker supports per-gang on-first-use NCCL bootstrap (`MintNcclUniqueId`,
-    /// `InitNcclComm`, `AbortNcclComm`) and the 8-step gang preemption handshake.
+    /// `InitNcclComm`, `AbortNcclComm`) and cooperative step-boundary yielding (`Command::Yield`).
     #[serde(skip_serializing_if = "is_zero")]
     pub option_b_worker: u32,
     /// Canonical NVML physical GPU UUID bound to this per-GPU worker process (`cl-1444`).
@@ -1172,8 +1019,8 @@ pub struct Hello {
     /// Dynamically loaded NCCL version integer (e.g. `23203` for 2.32.3; `0` if unavailable).
     #[serde(skip_serializing_if = "is_zero")]
     pub nccl_version: i32,
-    /// Tier 2 cooperative step-boundary VMM yield capability: `1` when this worker handles
-    /// `SuspendGang` / `YieldLenderVram` / `RestoreLender` / `ResumeGang`.
+    /// Cooperative step-boundary yield capability (`cr-497`): `1` when this worker handles
+    /// `Command::Yield` and exits cleanly with `terminal == "paused"` + `PausedCheckpoint`.
     #[serde(skip_serializing_if = "is_zero")]
     pub step_yield: u32,
     /// Cooperative multi-request shared-LLM hosting capability: `1` when this worker multiplexes
@@ -1428,41 +1275,6 @@ pub struct Frame {
     /// Sub-step heartbeat for slow streaming blocks/tiles (`cl-1443`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substep: Option<SubstepProgress>,
-    /// Fencing stamp carried on cross-process gang preemption acks (`cl-1445`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stamp: Option<GangControlStamp>,
-    /// Physical GPU UUID of the lending rank in a gang preemption ack (`cl-1445`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lending_gpu: Option<PhysicalGpuId>,
-    /// `Event::AckYielded`: VMM bytes unmapped at the step boundary (`cl-1445`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub freed_vram_bytes: Option<u64>,
-    /// `Event::AckYielded`: fresh post-reclaim free VRAM measured AFTER unmap (`cl-1445`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_reclaim_free_bytes: Option<u64>,
-    /// `Event::GangStepStopped` / `Event::AckYielded` / `Event::GangResumed`: 0-based step index.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_idx: Option<u64>,
-    /// `Event::GangStepStopped`: true once all outstanding NCCL collectives on this rank drained.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub collectives_drained: bool,
-    /// `Event::AckNotYieldable`: estimated milliseconds until the non-yieldable phase completes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eta_ms: Option<u64>,
-    /// `Event::AckNotYieldable`: typed/human reason why this rank cannot yield right now.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub not_yieldable_reason: String,
-    /// `Event::LenderRestored`: whether restoration succeeded and NCCL registrations remain valid.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore_ok: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registration_valid: Option<bool>,
-    /// `Event::ExpandRankStaged`: whether the joining rank is warm and ready to attach (`cr-468`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expand_ready: Option<bool>,
-    /// `Event::GangReconfigResumed`: committed post-reconfiguration world size (`cr-468`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_world_size: Option<u32>,
     /// `Event::NcclUniqueIdMinted` / `NcclCommReady` / `NcclInitFailed` / `NcclCommAborted`: communicator identity.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub comm_id: u64,
@@ -2215,9 +2027,20 @@ mod tests {
     }
 
     #[test]
-    fn option_b_nccl_preemption_commands_and_legacy_removals_roundtrip() {
-        // Legacy multi-lane / external_gpus / resume commands are retired and decode as unknown.
-        for legacy_cmd in ["open_lane", "external_gpus", "resume"] {
+    fn option_b_nccl_yield_commands_and_legacy_removals_roundtrip() {
+        // Legacy multi-lane / preemption / elastic-reconfig commands are retired and decode as unknown.
+        for legacy_cmd in [
+            "open_lane",
+            "external_gpus",
+            "resume",
+            "suspend_gang",
+            "yield_lender_vram",
+            "restore_lender",
+            "resume_gang",
+            "stage_expand_rank",
+            "cancel_expand_stage",
+            "reconfig_gang",
+        ] {
             let wire = format!(r#"{{"cmd":"{legacy_cmd}"}}"#);
             assert!(
                 Command::decode(wire.as_bytes()).is_err(),
@@ -2336,107 +2159,9 @@ mod tests {
         assert!(Command::NAMES.contains(&"detach_shared_weight_slab"));
         assert!(matches!(Command::decode(&serde_json::to_vec(&detach).unwrap()).unwrap(), Command::DetachSharedWeightSlab(s) if s.slab_id == "slab-0" && s.worker_incarnation == 4));
 
-        let stamp = GangControlStamp {
-            job_id: JobId(42),
-            attempt_id: AttemptId(2),
-            worker_incarnation: 5,
-            group_generation: 7,
-            pause_epoch: 11,
-        };
-        let suspend = Command::SuspendGang(SuspendGang {
-            stamp,
-            request_id: "r-42".into(),
-            lending_gpu: PhysicalGpuId::new("GPU-1"),
-            is_lender: true,
-            reason: "interactive_preempt".into(),
-        });
-        assert_eq!(suspend.name(), "suspend_gang");
-        assert!(matches!(
-            Command::decode(&serde_json::to_vec(&suspend).unwrap()).unwrap(),
-            Command::SuspendGang(s) if s.stamp == stamp && s.is_lender && s.lending_gpu == PhysicalGpuId::new("GPU-1")
-        ));
-
-        let yield_vram = Command::YieldLenderVram(YieldLenderVram {
-            stamp,
-            request_id: "r-42".into(),
-            lending_gpu: PhysicalGpuId::new("GPU-1"),
-            step_idx: 12,
-        });
-        assert_eq!(yield_vram.name(), "yield_lender_vram");
-        assert!(matches!(
-            Command::decode(&serde_json::to_vec(&yield_vram).unwrap()).unwrap(),
-            Command::YieldLenderVram(y) if y.stamp == stamp && y.step_idx == 12
-        ));
-
-        let restore = Command::RestoreLender(RestoreLender {
-            stamp,
-            request_id: "r-42".into(),
-            lending_gpu: PhysicalGpuId::new("GPU-1"),
-            host_ram_credit_bytes: Some(16 << 30),
-        });
-        assert_eq!(restore.name(), "restore_lender");
-        assert!(matches!(
-            Command::decode(&serde_json::to_vec(&restore).unwrap()).unwrap(),
-            Command::RestoreLender(r) if r.stamp == stamp && r.host_ram_credit_bytes == Some(16 << 30)
-        ));
-
-        // Explicit zero credit serializes as `"host_ram_credit_bytes":0` and decodes as `Some(0)`,
-        // distinct from an omitted/legacy field (`None`).
-        let restore_zero = Command::RestoreLender(RestoreLender {
-            stamp,
-            request_id: "r-42-zero".into(),
-            lending_gpu: PhysicalGpuId::new("GPU-1"),
-            host_ram_credit_bytes: Some(0),
-        });
-        let restore_zero_json = serde_json::to_string(&restore_zero).unwrap();
-        assert!(restore_zero_json.contains(r#""host_ram_credit_bytes":0"#));
-        assert!(matches!(
-            Command::decode(restore_zero_json.as_bytes()).unwrap(),
-            Command::RestoreLender(r) if r.host_ram_credit_bytes == Some(0)
-        ));
-        let restore_absent = Command::RestoreLender(RestoreLender {
-            stamp,
-            request_id: "r-42-absent".into(),
-            lending_gpu: PhysicalGpuId::new("GPU-1"),
-            host_ram_credit_bytes: None,
-        });
-        let restore_absent_json = serde_json::to_string(&restore_absent).unwrap();
-        assert!(!restore_absent_json.contains("host_ram_credit_bytes"));
-        assert!(matches!(
-            Command::decode(restore_absent_json.as_bytes()).unwrap(),
-            Command::RestoreLender(r) if r.host_ram_credit_bytes.is_none()
-        ));
-
-        let resume = Command::ResumeGang(ResumeGang {
-            stamp,
-            request_id: "r-42".into(),
-            step_idx: 12,
-        });
-        assert_eq!(resume.name(), "resume_gang");
-        assert!(matches!(
-            Command::decode(&serde_json::to_vec(&resume).unwrap()).unwrap(),
-            Command::ResumeGang(r) if r.stamp == stamp && r.step_idx == 12
-        ));
-
-        let stage = Command::StageExpandRank(StageExpandRank { stamp, request_id: "r-42".into(), target_gpus: gang.clone(), target_comm_id: Some(91), target_comm_gen: Some(7), vram_budget_bytes: Some(16 << 30), host_ram_credit_bytes: Some(8 << 30) });
-        assert_eq!(stage.name(), "stage_expand_rank");
-        assert!(Command::NAMES.contains(&"stage_expand_rank"));
-        assert!(matches!(Command::decode(&serde_json::to_vec(&stage).unwrap()).unwrap(), Command::StageExpandRank(s) if s.stamp == stamp && s.target_gpus == gang && s.target_comm_id == Some(91)));
-        let cancel_stage = Command::CancelExpandStage(CancelExpandStage { stamp, request_id: "r-42".into(), reason: "job_canceled".into() });
-        assert!(cancel_stage.name() == "cancel_expand_stage" && Command::NAMES.contains(&"cancel_expand_stage"));
-        assert!(matches!(Command::decode(&serde_json::to_vec(&cancel_stage).unwrap()).unwrap(), Command::CancelExpandStage(c) if c.stamp == stamp && c.reason == "job_canceled"));
-        let reconfig = Command::ReconfigGang(ReconfigGang { stamp, request_id: "r-42".into(), target_gpus: gang.clone(), new_rank: 1, new_world_size: 2, target_comm_id: Some(91), target_comm_gen: Some(7), detach: false });
-        assert!(reconfig.name() == "reconfig_gang" && Command::NAMES.contains(&"reconfig_gang"));
-        assert!(matches!(Command::decode(&serde_json::to_vec(&reconfig).unwrap()).unwrap(), Command::ReconfigGang(r) if r.stamp == stamp && r.new_rank == 1 && r.new_world_size == 2 && !r.detach));
-        for (ev, ready, ws) in [(Event::ExpandRankStaged, Some(true), None), (Event::GangReconfigStopped, None, None), (Event::GangReconfigResumed, None, Some(2)), (Event::GangReconfigRejected, None, None)] {
-            let f = Frame { event: Some(ev), stamp: Some(stamp), expand_ready: ready, new_world_size: ws, step_idx: Some(5), collectives_drained: true, ..Frame::default() };
-            let dec: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
-            assert_eq!((dec.event, dec.stamp, dec.expand_ready, dec.new_world_size), (Some(ev), Some(stamp), ready, ws));
-        }
-
-        // Invoke carries Option B fields cleanly with defaults for backward compatibility.
+        // Invoke carries Option B fields + resume_checkpoint cleanly with defaults for backward compatibility.
         let gang_invoke = Command::decode(
-            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","job_id":9,"attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368}"#,
+            br#"{"cmd":"invoke","request_id":"r2","construction":"c2","entrypoint":"run","spool":"/tmp/s","job_id":9,"attempt_id":2,"scope_id":3,"worker_incarnation":5,"gpus":[1,2],"group_generation":7,"vram_budget":25769803776,"host_ram_credit_bytes":34359738368,"resume_checkpoint":"/tmp/ckpt.bin"}"#,
         )
         .expect("decode gang invoke");
         match gang_invoke {
@@ -2449,6 +2174,7 @@ mod tests {
                 assert_eq!(inv.group_generation, 7);
                 assert_eq!(inv.vram_budget, Some(25769803776));
                 assert_eq!(inv.host_ram_credit_bytes, Some(34359738368));
+                assert_eq!(inv.resume_checkpoint, Some(PathBuf::from("/tmp/ckpt.bin")));
             }
             other => panic!("expected Invoke, got {other:?}"),
         }
