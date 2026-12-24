@@ -1195,10 +1195,11 @@ mod tests {
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        assert!(
-            refused.contains("LoRA anwoj/flux3-klein-identity-v1@0.1.0 at strength 1e39"),
-            "{refused}"
+        let named = format!(
+            "LoRA {} at strength 1e39",
+            strong["adapters"][0]["ref"].as_str().unwrap()
         );
+        assert!(refused.contains(&named), "{refused}");
 
         // A package-owned adapter and an engine-composed caller adapter may
         // legitimately target the same projection of the selected reference trunk.
