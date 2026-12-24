@@ -10197,6 +10197,10 @@ mod option_b_pool_tests {
         let records = crate::private_io::records(&storage).unwrap();
         records.full(true);
         drop(answer);
+        // Its end is kept, and nobody owns it any more: it's in the way of the next run unless the scheduler knows.
+        while engine.owns_key(&engine.run_key(&run)) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let next = machine.asks("next", OneGpu::GENERATION);
         machine.comes_to(&next, State::Completed);
         assert_eq!(engine.get(&run).unwrap().state, State::Running);
@@ -10212,8 +10216,15 @@ mod option_b_pool_tests {
         machine.service.hold_while(|| true);
         let engine = &machine.service.engine;
         let run = machine.asks("cpu", OneGpu::GENERATION);
-        let mut executor = std::process::Command::new("sleep").arg("600").spawn().unwrap();
-        let birth = Birth::of(executor.id()).unwrap();
+        struct Executor(std::process::Child);
+        impl Drop for Executor {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut executor = Executor(std::process::Command::new("sleep").arg("600").spawn().unwrap());
+        let birth = Birth::of(executor.0.id()).unwrap();
         engine.with_journal(|journal| { assert!(journal.claim(&run, 1)?); journal.register_process(&run, birth)?; journal.running(&run, None) }).unwrap();
         let locked = machine.journal();
         locked.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -10224,9 +10235,7 @@ mod option_b_pool_tests {
         assert_eq!(engine.get(&run).unwrap().state, State::Running);
         locked.execute_batch("ROLLBACK").unwrap();
         machine.comes_to(&run, State::Completed);
-        assert!(executor.try_wait().unwrap().is_none());
-        executor.kill().unwrap();
-        executor.wait().unwrap();
+        assert!(executor.0.try_wait().unwrap().is_none());
     }
 
     #[cfg(unix)]
