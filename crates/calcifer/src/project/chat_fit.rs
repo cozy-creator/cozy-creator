@@ -140,7 +140,7 @@ impl Walk {
             Error::new(Kind::NotFound, compaction::FAILED, said)
         };
         let package = self.again(|| self.host.package(&target.hub, &tool, &self.folder().dir, &target.on, key, None)).await.map_err(|error| gone(&error.message))?;
-        let maker = package.maker()?.ok_or_else(|| gone("it isn't there"))?;
+        let maker = package.maker().map_err(|error| gone(&error.message))?.ok_or_else(|| gone("it isn't there"))?;
         let callable = package.callable(&maker.function).ok_or_else(|| gone("it isn't there"))?;
         let prompt = chat::prompt_of(&callable.request).ok_or_else(|| gone("it reads no conversation"))?.to_owned();
         let mut fields = last.fields.clone().unwrap_or_default();
