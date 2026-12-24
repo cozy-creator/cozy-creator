@@ -3023,26 +3023,27 @@ fn synth_relayvsr_flash_config(comp: &Component, effective_cfg: &Config) -> Resu
         .map_or(64, |s| s[0]);
     let heads = if head_dim > 0 { dim / head_dim } else { 8 };
     let kv_dim = shapes
-        .get("backbone.blocks.0.attention.video_key.weight")
+        .get("backbone.blocks.0.attention.key.weight")
         .filter(|s| s.len() == 2)
         .map_or(head_dim * 2, |s| s[0]);
     let kv_heads = if head_dim > 0 { kv_dim / head_dim } else { 2 };
     let hidden = shapes
-        .get("backbone.blocks.0.feed_forward.gate.weight")
+        .get("backbone.blocks.0.feed_forward.down.weight")
         .filter(|s| s.len() == 2)
-        .map_or(1408, |s| s[0]);
+        .map_or(1408, |s| s[1]);
     let enc0 = shapes.get("lr_encoder.layers.0.weight").filter(|s| s.len() == 4).map_or(64, |s| s[0]);
     let enc1 = shapes.get("lr_encoder.layers.2.weight").filter(|s| s.len() == 4).map_or(128, |s| s[0]);
     let enc2 = shapes.get("lr_encoder.layers.4.weight").filter(|s| s.len() == 4).map_or(128, |s| s[0]);
     let spatial_head_dim = shapes
-        .get("spatial_head.layers.0.weight")
-        .filter(|s| s.len() == 4)
+        .get("spatial_head.0.weight")
+        .filter(|s| s.len() == 2)
         .map_or(1024, |s| s[0]);
     let res_out = shapes
         .get("residual_projection.weight")
-        .filter(|s| s.len() == 4)
-        .map_or(48, |s| s[0]);
-    let upscale_factor = ((res_out / 3) as f64).sqrt().round().max(1.0) as u64;
+        .filter(|s| s.len() == 2)
+        .map_or(768, |s| s[0]);
+    let shuffle_factor = ((res_out / 3) as f64).sqrt().round() as u64;
+    let upscale_factor = (shuffle_factor / 4).max(1);
 
     let mut cfg = effective_cfg.clone();
     cfg.insert("architecture".into(), json!("RelayVSR"));
@@ -5207,5 +5208,70 @@ mod tests {
         assert_eq!(dat2_cfg.get("scale"), Some(&json!(2)));
         assert_eq!(dat2_cfg.get("resi_connection"), Some(&json!("one_conv")));
         assert_eq!(dat2_cfg.get("upsampler"), Some(&json!("pixel_shuffle")));
+
+        // RelayVSR Wan & Flash components with non-default dimensions (ensuring no silent fallback).
+        let relay_wan = Component {
+            name: "wan".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: vec![
+                make_tensor("patch_embedding.weight", vec![768, 32, 1, 2, 2]),
+                make_tensor("lq_proj.conv1.weight", vec![192, 768, 1, 1]),
+                make_tensor("lq_proj.conv2.weight", vec![768, 192, 3, 3]),
+                make_tensor("lq_proj.out_proj.weight", vec![768, 768]),
+                make_tensor("prompt_embeds", vec![1, 256, 2048]),
+                make_tensor("condition_embedder.time_embedder.linear_1.weight", vec![768, 128]),
+                make_tensor("blocks.0.scale_shift_table", vec![1, 6, 768]),
+                make_tensor("blocks.0.ffn.net.0.proj.weight", vec![3072, 768]),
+                make_tensor("blocks.1.ffn.net.0.proj.weight", vec![3072, 768]),
+                make_tensor("proj_out.weight", vec![128, 768]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            detect_cozy_arch(&relay_wan, &[], &Metadata::new()).unwrap(),
+            COZY_ARCH_RELAYVSR_WAN
+        );
+        let wan_cfg = synth_relayvsr_wan_config(&relay_wan, &Config::new()).unwrap();
+        assert_eq!(wan_cfg.get("dim"), Some(&json!(768)));
+        assert_eq!(wan_cfg.get("num_layers"), Some(&json!(2)));
+        assert_eq!(wan_cfg.get("ffn_dim"), Some(&json!(3072)));
+        assert_eq!(wan_cfg.get("out_channels"), Some(&json!(32)));
+
+        let relay_flash = Component {
+            name: "flash".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: vec![
+                make_tensor("condition_encoder.projection.weight", vec![768, 32, 1, 1]),
+                make_tensor("video_type_embedding", vec![1, 1, 768]),
+                make_tensor("lr_encoder.layers.0.weight", vec![32, 3, 3, 3]),
+                make_tensor("lr_encoder.layers.2.weight", vec![64, 32, 3, 3]),
+                make_tensor("lr_encoder.layers.4.weight", vec![96, 64, 3, 3]),
+                make_tensor("backbone.blocks.0.attention.key_norm.weight", vec![64]),
+                make_tensor("backbone.blocks.0.attention.key.weight", vec![192, 768]),
+                make_tensor("backbone.blocks.0.feed_forward.down.weight", vec![768, 2048]),
+                make_tensor("backbone.blocks.1.attention.key_norm.weight", vec![64]),
+                make_tensor("spatial_head.0.weight", vec![1536, 768]),
+                // 3 * (4 * upscale=2)^2 = 3 * 64 = 192
+                make_tensor("residual_projection.weight", vec![192, 1536]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert_eq!(
+            detect_cozy_arch(&relay_flash, &[], &Metadata::new()).unwrap(),
+            COZY_ARCH_RELAYVSR_FLASH
+        );
+        let flash_cfg = synth_relayvsr_flash_config(&relay_flash, &Config::new()).unwrap();
+        assert_eq!(flash_cfg.get("dim"), Some(&json!(768)));
+        assert_eq!(flash_cfg.get("depth"), Some(&json!(2)));
+        assert_eq!(flash_cfg.get("heads"), Some(&json!(12)));
+        assert_eq!(flash_cfg.get("kv_heads"), Some(&json!(3)));
+        assert_eq!(flash_cfg.get("hidden"), Some(&json!(2048)));
+        assert_eq!(flash_cfg.get("spatial_head_dim"), Some(&json!(1536)));
+        assert_eq!(flash_cfg.get("upscale_factor"), Some(&json!(2)));
+        assert_eq!(flash_cfg.get("encoder_channels"), Some(&json!([32, 64, 96])));
     }
 }

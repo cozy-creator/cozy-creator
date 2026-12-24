@@ -684,7 +684,7 @@ pub async fn wan_keyframe_forward<'r>(
 
     match ring.storage_mode() {
         WanKvRingStorageMode::GpuResident => {
-            // Collect per-layer cross K/V, mod6, and prior ring K/V tensors for one fused reusable call.
+            // Collect per-layer cross K/V, mod6, and prior ring K/V tensors for one fused call.
             let mut flat_cross: Vec<Tensor<'r>> = Vec::with_capacity(num_layers * 3);
             for i in 0..num_layers {
                 flat_cross.push(static_state.cross_kv[i].0.clone());

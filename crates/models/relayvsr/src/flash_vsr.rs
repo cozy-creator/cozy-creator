@@ -143,7 +143,7 @@ fn flash_swiglu_ops<'g>(b: &Ops<'g>, x: Value<'g>, cfg: &FlashVsrConfig) -> Auth
 }
 
 /// Prime one keyframe latent `[B, condition_channels, h, w]` through all `FlashVSR` blocks,
-/// returning its unrotated normalized [`FlashCondition`] K/V pairs via one reusable graph call.
+/// returning its unrotated normalized [`FlashCondition`] K/V pairs via one fused graph call.
 pub async fn flash_condition_forward<'r>(
     req: &mut Request<'r>,
     cfg: &FlashVsrConfig,
