@@ -61,6 +61,8 @@ impl Chat {
     }
 
     async fn history(&self) -> History {
+        // A write under way shows in the project just before it does in the history's list.
+        self.project.folder.act(|| Ok(())).unwrap();
         self.http.get(format!("{}/history", self.at)).send().await.unwrap().json().await.unwrap()
     }
 
