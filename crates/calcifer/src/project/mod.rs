@@ -3390,7 +3390,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
     let asked_as = |i: usize| {
         let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| api.machines.prompt_enhancer().as_str());
         // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
-        let files: Vec<_> = doc.upstream[i].iter().map(|&read| &stand[read].files).collect();
+        let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
         hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
     };
     for i in named {
@@ -3747,11 +3747,7 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
                 orders.push(order_key(&project.id, &ask.id));
             }
         }
-        for (key, pending) in walk.pending.iter_mut().filter(|(_, pending)| pending.run > 0) {
-            if wanted(&pending.asset, pending.job_of(key)) {
-                running.push(pending.run);
-            }
-        }
+        running = walk.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))).map(|(_, pending)| pending.run).collect();
     })?;
     for key in &orders {
         api.machines.stop_render_order(key)?;
@@ -7491,9 +7487,19 @@ impl Walk {
             keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }
         if let Some(sha256) = selected {
-            self.select_asked(&pending.ask, &name, number, &sha256)?;
+            self.select_read(&pending.ask, pending.job_of(key), &name, number, &sha256)?;
         }
         Ok(on_its_way(number))
+    }
+
+    /// `select_asked` for render `ask`, whose take `job` this is, and for each that joined it to read it.
+    fn select_read(&self, ask: &str, job: &str, name: &str, number: u32, sha256: &str) -> Result<(), Error> {
+        for mine in self.folder().walk_now()?.walk.asks {
+            if mine.id == ask || mine.takes.iter().any(|take| take.reads.contains(job)) {
+                self.select_asked(&mine.id, name, number, sha256)?;
+            }
+        }
+        Ok(())
     }
 
     /// An initially empty source gains the media this render made. A completed

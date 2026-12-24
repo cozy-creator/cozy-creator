@@ -336,3 +336,63 @@ async fn a_project_with_a_rewrite_edited_by_hand_opens() {
     assert_eq!(node(&api, &project).await["enhanced"][TOOL]["prompt"], json!(REWRITTEN));
     api.down().await.unwrap();
 }
+
+/// Two pictures are going, and a shot is asked with the older one: it reads that one, whichever lands first.
+#[test]
+fn a_shot_reads_the_picture_it_joined() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off"}}}).to_string());
+        let picture = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap().0;
+        assert!(picture.errors.is_empty(), "{picture:?}");
+        landed(&project, "Frame", 1, "c");
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        let mut pictures = vec![];
+        for seed in [1, 2] {
+            pictures.extend(asked(&api, &project, json!({"names": ["Frame"], "seeds": [seed]})).await.unwrap().takes);
+            all_sent(&project).await;
+        }
+        let both = asked(&api, &project, json!({"names": ["Frame", "shot"], "seeds": [1]})).await.unwrap();
+        assert_eq!((both.added, both.takes.contains(&pictures[0])), (1, true));
+
+        let pending = project.folder.walk_now().unwrap().pending;
+        let walk = super::Walk::new(&api, &project);
+        for (take, fill) in [(&pictures[1], "e"), (&pictures[0], "d")] {
+            let (going, sha) = (&pending[take], format!("sha256:{}", fill.repeat(64)));
+            landed(&project, "Frame", going.version.number, fill);
+            walk.select_read(&going.ask, going.job_of(take), "Frame", going.version.number, &sha).unwrap();
+        }
+        let walk = project.folder.walk_now().unwrap().walk;
+        let shot = walk.asks.iter().find(|ask| ask.takes.iter().any(|take| take.asset == "shot")).unwrap();
+        let doc = Doc::asked(&project.folder, &project.folder.asked(shot).unwrap()).unwrap();
+        let read = doc.stand(&project.folder.lock().unwrap())[doc.find("Frame").unwrap()].version();
+        assert_eq!(read, Some(pending[&pictures[0]].version.number));
+        api.down().await.unwrap();
+    });
+}
+
+/// The picture a shot reads has nothing yet, and is described anew: the shot going was asked with the old description.
+#[test]
+fn a_shot_of_a_picture_described_anew_is_another() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let picture = Bytes::from(json!({"nodes": {"Frame": {"flux.3-klein/image": {"prompt": "A platform."}, "rewriter": "off", "description": "a red train"}}}).to_string());
+        let picture = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(picture)).await.unwrap().0;
+        assert!(picture.errors.is_empty(), "{picture:?}");
+        applied(&api, &project, json!({TOOL: {"prompt": "<Frame> comes alive."}, "rewriter": "off"})).await;
+        let both = json!({"names": ["Frame", "shot"]});
+        let first = asked(&api, &project, both.clone()).await.unwrap();
+        assert_eq!((first.added, asked(&api, &project, both.clone()).await.unwrap().added), (2, 0));
+        project.folder.edit(|written| {
+            let at = written.find("Frame").unwrap();
+            written.boxes[at].set("description", json!("a blue boat"));
+            Ok(())
+        }).unwrap();
+        let again = asked(&api, &project, both).await.unwrap();
+        let shot = again.board.jobs.iter().filter(|job| job.asset == "shot").count();
+        assert_eq!((again.added, shot), (1, 2), "{again:?}");
+        api.down().await.unwrap();
+    });
+}
