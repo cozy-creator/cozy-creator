@@ -180,7 +180,7 @@ def judge(p, side, kind, i, asked, saved, restart):
         going = [(x.get("number"), x.get("status")) for x in p.runs() if x.get("status") not in ("completed", "failed", "canceled")] if names is not None else ["?"]
         if not going: break
         time.sleep(1)
-    r["no run is left going"] = not going; kept = p.vault().get("kept") or []; told = [k[:190] for k in kept if "couldn't be read" in k]
+    r["no run is left going"] = not going; kept = p.vault().get("kept") or []; told = [k[:290] for k in kept if "couldn't be read" in k]
     if left or told: say(f"  {side} {kind} {i}{' started again' if restart else ''}: told {told} | left unreadable {left}")
     for k, ok in r.items(): SEEN.setdefault((side, kind, "started again" if restart else "the same Calcifer"), {}).setdefault(k, []).append(ok)
     if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {[saved.index(m) for m in missing]} of {len(saved)} | unreadable {bad}")
@@ -291,7 +291,7 @@ for side in os.environ.get("SIDES", "rc mine").split():
         if LATER: subprocess.run(["tar", "czf", str(T / "now.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); shutil.copy(p.passfile, T / "now.pass"); switch(HOMES[LATER].binary)
         elif not ok: keep(p, f"{side}-full-{i}")
         h.start(); LATER and ran(HOMES[LATER].binary); fine = judge(p, side, "full", i, asked, saved, True)
-        if LATER and (not fine or any((p.view() or p.dir).rglob("*-part"))): shutil.copy(T / "now.tgz", KEEP / f"{side}-full-{i}.tgz"); shutil.copy(T / "now.pass", KEEP / f"{side}-full-{i}.pass")
+        if LATER and (not fine or any((p.view() or p.dir).rglob("*.damaged-*-*"))): (KEEP / f"{side}-full-{i}.saved").write_text(json.dumps(saved)); shutil.copy(T / "now.tgz", KEEP / f"{side}-full-{i}.tgz"); shutil.copy(T / "now.pass", KEEP / f"{side}-full-{i}.pass")
         again(p, side, "full", i); CHANGE and change(p, side, "full", i, saved); p.lock()
         if LATER: h.kill(signal.SIGTERM); switch(RC); h.start(); ran(RC)
         shutil.rmtree(p.dir, ignore_errors=True)
