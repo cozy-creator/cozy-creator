@@ -60,6 +60,11 @@ for plain in (True, False):
         code = q.wait(); took = time.time() - t0; gaps = sorted(b - a for a, b in zip(at, at[1:])); time.sleep(2)
         check(f"{kind} {turn + 1}: all of it came", code == 0 and got == "".join(f"w{i:05} " for i in range(n)), (code, len(got)))
         say(f"{kind} {turn + 1}: {n} words in {took:.1f} s, in {len(at)} pieces | Calcifer's CPU {cpu(pid) - c0:.0f} ms = {(cpu(pid) - c0) / n * 1000:.0f} us a word, disk writes {(wrote(pid) - w0) / 1e6:.1f} MB | between pieces ms: median {gaps[len(gaps) // 2] * 1e3:.1f}, p99 {gaps[int(len(gaps) * .99)] * 1e3:.1f}, worst {gaps[-1] * 1e3:.0f} | log at most {top / 1e6:.2f} MB, after {size(wal) / 1e6:.2f} | database {db0 / 1e6:.2f} before, {rows / 1e6:.2f} at most, {size(db) / 1e6:.2f} after")
+    logs = []
+    for i in range(40):
+        o = h.cozy("run", TOOL, "prompt=SAY 20 1", "--json", cwd=p.dir); logs.append(round(size(wal) / 1e6, 2))
+        if o.code: check(f"{kind}: a short answer", False, o); break
+    say(f"{kind}: the log's MB over 40 short answers:", logs)
 h.kill(signal.SIGTERM)
 import sqlite3
 for kind in ("plain",):

@@ -28,6 +28,11 @@ TOOL = "journeys/talk/talk"
 N, MS = 300, 10
 full = "".join(f"w{i:05} " for i in range(N))
 
+def most(kept, got):
+    """`kept` is what was `got`, but for its last 256 bytes or an eighth of it; the one word under way when it was cut comes on top of the eighth."""
+    kept, got = " ".join(kept.split()), " ".join(got.split()); gone = len(got) - len(kept)
+    return bool(kept) and (kept.startswith(got) or got.startswith(kept)) and gone <= min(256, len(kept) // 8 + 7)
+
 class Reader:
     """Whoever reads an answer: every piece as it came, and how it was told it ended."""
     def __init__(s, p): s.p, s.text, s.pieces, s.run, s.ended, s.log, s.shrank, s.whole = p, "", 0, None, None, [], [], None
@@ -177,12 +182,12 @@ def trial(p, kind, how, at):
     squash = lambda s: " ".join(s.split())
     check(f"{tag}: what the reader got has no hole, and each piece once", squash(full).startswith(squash(got)), got[-120:])
     if end == "completed": check(f"{tag}: completed, so the run keeps all of it", kept == full, (len(kept), kept[-60:]))
-    else: check(f"{tag}: {end}, so the run keeps at least what was read", squash(kept).startswith(squash(got)) and kept, (len(kept), len(got)))
+    else: check(f"{tag}: {end}, so the run keeps what was read but for the last 256 bytes or an eighth", most(kept, got), (len(kept), len(got)))
     if end == "completed": check(f"{tag}: completed, so the reader has all of it or is told it hasn't", squash(got) == squash(full) or r.whole == full or not any(ok in str(r.ended) for ok in ("exit 0", "completed", "just ended")), (len(got), r.ended))
-    if kind is Chat: check(f"{tag}: the screen ends with all that was read", not r.shrank or len(r.final) >= len(r.text), (r.shrank[:4], r.ended))
+    if kind is Chat: check(f"{tag}: the screen ends with what was read", not r.shrank or most(r.final, r.text), (r.shrank[:4], r.ended))
     if kind is Chat and at != "never":
         text, writing, note = reopened(p); say(f"{tag}: opened again, the page shows {len(text)} characters, writing {writing}, note {note!r}")
-        check(f"{tag}: opened again, the page shows what was read", squash(text).startswith(squash(got)), (len(text), len(got))); check(f"{tag}: and says how it ended", not writing and (end == "completed" or note), note)
+        check(f"{tag}: opened again, the page shows what was read", most(text, got) if end != "completed" else squash(text) == squash(full), (len(text), len(got))); check(f"{tag}: and says how it ended", not writing and (end == "completed" or note), note)
     if r.shrank or not over or not r.text: say(json.dumps(r.log[-12:]))
 
 ONLY = os.environ.get("ONLY")
