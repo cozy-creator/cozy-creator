@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
@@ -290,12 +291,13 @@ fn check_slice_in_backing(
     Ok((start, end))
 }
 
+/// The labels are written out only for an error: every output is compared with every live value.
 fn check_no_overlap(
     hazard: AliasHazard,
     context: &str,
-    a_label: &str,
+    a_label: impl Display,
     a: &ArenaSlice,
-    b_label: &str,
+    b_label: impl Display,
     b: &ArenaSlice,
 ) -> Result<(), CheckError> {
     let (a_start, a_end) = slice_range(a, context)?;
@@ -307,10 +309,10 @@ fn check_no_overlap(
         return Err(CheckError::OverlappingArenaSlice {
             hazard,
             context: context.to_owned(),
-            a_label: a_label.to_owned(),
+            a_label: a_label.to_string(),
             a_start,
             a_end,
-            b_label: b_label.to_owned(),
+            b_label: b_label.to_string(),
             b_start,
             b_end,
         });
@@ -1000,9 +1002,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 check_no_overlap(
                     AliasHazard::InputAlias,
                     "graph inputs",
-                    &inp_val.to_string(),
+                    inp_val,
                     &slice,
-                    &other_val.to_string(),
+                    other_val,
                     other_slice,
                 )?;
             }
@@ -1146,9 +1148,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     check_no_overlap(
                         AliasHazard::InputAlias,
                         &format!("tile {} inputs", tile.tile_index),
-                        &val_id.to_string(),
+                        val_id,
                         slice,
-                        &other_val.to_string(),
+                        other_val,
                         other_slice,
                     )?;
                 }
@@ -1680,9 +1682,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         check_no_overlap(
                             AliasHazard::War,
                             &ctx,
-                            &format!("output {out_val}"),
+                            format_args!("output {out_val}"),
                             &out_slice,
-                            &format!("live {live_val}"),
+                            format_args!("live {live_val}"),
                             live_slice,
                         )?;
                     }
@@ -1690,9 +1692,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         check_no_overlap(
                             AliasHazard::Waw,
                             &ctx,
-                            &format!("output {out_val}"),
+                            format_args!("output {out_val}"),
                             &out_slice,
-                            &format!("output {other_out}"),
+                            format_args!("output {other_out}"),
                             &other_slice,
                         )?;
                     }
@@ -1710,7 +1712,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             &ctx,
                             "workspace",
                             ws,
-                            &format!("live {live_val}"),
+                            format_args!("live {live_val}"),
                             live_slice,
                         )?;
                     }
@@ -1720,7 +1722,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             &ctx,
                             "workspace",
                             ws,
-                            &format!("output {out_val}"),
+                            format_args!("output {out_val}"),
                             &out_slice,
                         )?;
                     }

@@ -33,9 +33,9 @@ fn main() -> std::process::ExitCode {
     let _ = platform::exe::record(api::VERSION);
     // This binary embeds `cozy-runtime` behind `__cozy_runtime`, so Engine may fall back to it when no standalone override exists (#4429).
     engine::enable_multi_call_runtime();
-    // Publish verified `OperationDescriptor::schema_hash` values into `api::builtins` so built-in
-    // manifests and typed `Request::spawn` child calls share the exact single generated hash.
-    let _ = cozy_runtime::publish_builtin_schema_hashes();
+    // Built-in manifests and typed `Request::spawn` child calls share the one verified
+    // `OperationDescriptor::schema_hash` the runtime's own registry generates.
+    api::builtins::schema_hashes_from(cozy_runtime::builtin_schema_hashes);
     let args: Vec<std::ffi::OsString> = peek_args.collect();
     let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json").collect();
     match words.as_slice() {

@@ -216,8 +216,10 @@ impl SchedulerEventLog {
                 if let Some(p) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(p)?; }
                 let conn = Connection::open(db_path).map_err(db_io)?;
                 platform::durable::set_mode(db_path, 0o600)?;
+                // A record of decisions for `cozy machine replay`, never read to run anything: a power loss may cost its last events,
+                // so no decision waits for the disk.
                 conn.execute_batch(
-                    "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+                    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
                      CREATE TABLE IF NOT EXISTS boots (boot_id INTEGER PRIMARY KEY, started_unix_ms INTEGER NOT NULL, host_budget_bytes INTEGER NOT NULL, topology_json TEXT NOT NULL);
                      CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, boot_id INTEGER NOT NULL, tick_ms INTEGER NOT NULL, event_json TEXT NOT NULL, post_state_hash INTEGER NOT NULL);
                      CREATE INDEX IF NOT EXISTS idx_events_boot_seq ON events(boot_id, seq);

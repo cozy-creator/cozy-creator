@@ -427,7 +427,8 @@ pub(crate) struct Pending {
     /// Its run's number, once sent.
     #[serde(default)]
     pub run: u64,
-    /// The take it makes, as it was asked. None: nobody asked for it by name, or it was canceled.
+    /// The take it makes, as it was asked, owed again if its run was never recorded (`WalkFile::owe_again`). None: nobody asked for
+    /// it by name, or it was canceled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take: Option<Box<Take>>,
     /// A box of words: the field of its result they're in, which it lands as its version's file (xs-204).
@@ -745,6 +746,19 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
 impl WalkFile {
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.walk.is_empty()
+    }
+
+    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number.
+    pub(crate) fn owe_again(&mut self, key: &str) {
+        let Some(pending) = self.pending.remove(key) else { return };
+        let name = name_key(&pending.asset);
+        if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
+            *last -= 1;
+        }
+        if let (Some(take), Some(ask)) = (pending.take, self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
+            ask.sent.remove(&name);
+            ask.takes.push(Take { asset: pending.asset, ..*take });
+        }
     }
 }
 
@@ -1151,7 +1165,7 @@ struct Shared {
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
     /// writers share a flush.
-    durable: crate::store::Durable,
+    durable: platform::durable::Durable,
     /// Durable flushes in flight outside `writing` (while still holding the vault read lease):
     /// `close_connections` waits for this to hit 0 before checkpointing or unmounting.
     flushing: AtomicUsize,
@@ -1445,7 +1459,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         return held;
     }
     let ended = Arc::new(Ring::default());
-    let durable = crate::store::Durable::for_path(key.1.join(db::DB), false);
+    let durable = platform::durable::Durable::for_path(key.1.join(db::DB), false);
     let held = Arc::new(Shared {
         key: key.clone(),
         writing: Used::new(None, &ended),
@@ -1886,14 +1900,19 @@ impl Folder {
     /// `change` as one transaction: every write it makes to this project, its history entry and its request's key commit together, or
     /// nothing does. Inside another act of this project, it is part of that one.
     pub(crate) fn act<R>(&self, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        self.acted(change, true)
+    }
+
+    /// `act`, waiting for the disk only if `synced`.
+    fn acted<R>(&self, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
         let id = self.id();
         if acting(id).is_some() {
             return change();
         }
-        crate::store::blocking(|| self.act_outer(id, change))
+        crate::store::blocking(|| self.act_outer(id, change, synced))
     }
 
-    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    fn act_outer<R>(&self, id: usize, change: impl FnOnce() -> Result<R, Error>, synced: bool) -> Result<R, Error> {
         let asked = Instant::now();
         let mut turn = self.writer_turn()?;
         let (began, wait_ms) = (Instant::now(), ms(asked));
@@ -1966,7 +1985,7 @@ impl Folder {
         let mut publication = None;
         let seq = db::commit(conn, &self.db(), &act.base, &mut after, &extra, joined, || current = self.version() == seen,
             || publication = Some(self.shared.held.lock()))?;
-        let commit = seq.map(|_| self.shared.durable.committed());
+        let commit = seq.map(|_| self.shared.durable.committed()).filter(|_| synced);
         let (seq, shown) = {
             // A no-op rollback does not call before_commit; local-only file facts
             // still use the existing short publication path in that case.
@@ -2091,11 +2110,11 @@ impl Folder {
     fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> crate::store::Result<()> {
         let _flushing = FlushGuard::begin(&self.shared);
         turn.release_writer();
-        self.shared.durable.wait(commit)
+        crate::store::flushed(&self.shared.durable, commit)
     }
 
     #[cfg(test)]
-    pub(crate) fn durable(&self) -> &crate::store::Durable {
+    pub(crate) fn durable(&self) -> &platform::durable::Durable {
         &self.shared.durable
     }
 
@@ -2325,7 +2344,7 @@ impl Folder {
     /// checkpointing. The commit is still ACID and immediately visible to all readers in WAL
     /// mode, and will be flushed by the next durable write or WAL checkpoint. Use ONLY for
     /// reconstructible UI state such as viewport preferences (`project_view`) and unseen marks
-    /// (`project_unseen`).
+    /// (`project_unseen`), or what a run's machine tells again (`RunJournal::journal_observe`).
     pub(crate) fn journal_write_ephemeral<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
         self.journal_write_with_sync(write, false)
     }
@@ -2508,6 +2527,12 @@ impl Folder {
             walk.bound = (!walk.is_empty()).then_some(bound).flatten();
             Ok(())
         })
+    }
+
+    /// `update_walk` around the recording of a run in this same `project.db`, whose own sync keeps this commit too, before the run:
+    /// this one waits for no disk. It is seen at once and outlives this process.
+    pub(crate) fn note_walk(&self, change: impl FnOnce(&mut WalkFile)) -> Result<(), Error> {
+        self.acted(|| self.update_walk(change), false)
     }
 
     /// Who may go on with this project's walk: this project, under this Calcifer. None where no Calcifer runs, which judges nothing.
