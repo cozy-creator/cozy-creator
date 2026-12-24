@@ -350,6 +350,7 @@ export const CARD_WIDTH = 240
 const GAP_BESIDE = 48
 const NOT_THERE = Symbol("the box went before its turn came")
 const TYPING_PAUSE_MS = 300
+const KEPT_THOUGHTS = 32
 const lasts = (body: AssetPatch) => JSON.stringify(body).length < 48_000
 const LANDED_MS = 1200
 const CLEAR_OF_FRAME = 24
@@ -500,6 +501,8 @@ export class CanvasStore {
   private landedNow: { id: NodeId; name: string; takeId?: string; number: number; sha256?: string }[] = []
   private landedTimer = 0
   private readonly lifecycle = new AbortController()
+  /** What each answer of its chats was thought from, by turn, as this page heard it: it's only ever live, so nothing else keeps it. */
+  private thoughts = new Map<string, string>()
 
   constructor(
     client: Client,
@@ -831,6 +834,7 @@ export class CanvasStore {
     this.estimates.set(new Map())
     this.typedFrom.clear()
     this.lastWords.clear()
+    this.thoughts.clear()
     this.aims.clear()
     this.draftTakes.clear()
     this.persistedDraftTakes = {}
@@ -3079,6 +3083,21 @@ export class CanvasStore {
     return chatField(this.tools.get().get(this.get(name)?.asset?.tool ?? ""))
   }
 
+  thoughtOf(turn: string): string | undefined {
+    return this.thoughts.get(turn)
+  }
+
+  /** Keeps what `turn` was thought from, the newest few turns'. Nothing once retired: a locked project's words leave the page. */
+  keepThought(turn: string, text: string) {
+    if (this.retired) return
+    this.thoughts.delete(turn)
+    this.thoughts.set(turn, text)
+    for (const old of this.thoughts.keys()) {
+      if (this.thoughts.size <= KEPT_THOUGHTS) break
+      this.thoughts.delete(old)
+    }
+  }
+
   /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again. */
   ask(name: string, words: string, answer: Turn | undefined, instead?: Turn) {
     const rec = this.get(name)
@@ -3086,7 +3105,7 @@ export class CanvasStore {
     const take = newTakeId()
     const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
     const sent = (rec.ui.chat?.sent ?? []).filter((one) => one.take !== instead?.id)
-    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words }, after: answer?.id, at }] } })
+    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words }, after: answer?.id, at }], editing: rec.ui.chat?.editing } })
     const pickup = answer?.number === undefined ? undefined : { take: `<${rec.localName}.${answer.number}>`, out_frame: 0 }
     this.run(name, { take, pickup, question: words })
   }

@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import type { ErrorBody, Question, RunEvent, ToolField } from "../api/calcifer"
+import { holdThinking } from "../api/events"
 import { follow } from "../panels/follow"
 import { CopyButton } from "../ui/Copyable"
 import { formatRenderFailure } from "../ui/errorCopy"
@@ -24,14 +25,11 @@ const CUT: Record<string, string> = {
   capacity: "This conversation is as long as the model can read. Start a new one to keep talking.",
 }
 
-/** What each answer was thought from, as this page heard it: it's only ever live, so nothing else keeps it. The newest few. */
-const thoughts = new Map<string, string>()
-const KEPT = 32
-
-/** What turn `id`'s run thinks before it answers, as it comes. */
+/** What turn `id`'s run thinks before it answers, as it comes. Heard to the run's end: its answer comes on another stream, which can be ahead. */
 function useThinking(id: string | undefined, run: number | undefined): string | undefined {
   const { client } = useConnection()
-  const project = useCanvasStore().projectId
+  const store = useCanvasStore()
+  const project = store.projectId
   const [, heard] = useState(0)
   useEffect(() => {
     if (!id || run === undefined || !project) return
@@ -43,12 +41,7 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
     let timer: ReturnType<typeof setTimeout> | undefined
     const keep = () => {
       timer = undefined
-      thoughts.delete(id)
-      thoughts.set(id, text)
-      for (const old of thoughts.keys()) {
-        if (thoughts.size <= KEPT) break
-        thoughts.delete(old)
-      }
+      store.keepThought(id, text)
     }
     const show = () => {
       keep()
@@ -76,14 +69,15 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
       },
       () => ended,
       () => {},
+      holdThinking,
     )
     return () => {
       stop.abort()
       clearTimeout(timer)
       if (timer !== undefined) keep()
     }
-  }, [client, project, id, run])
-  return id ? thoughts.get(id) : undefined
+  }, [client, store, project, id, run])
+  return id ? store.thoughtOf(id) : undefined
 }
 
 /** What was asked: its words, each mention a chip, and the files it mentions as they were sent. */
@@ -139,6 +133,9 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const top = useRef(0)
   // The turn to bring into view, its answer changed for another.
   const look = useRef<string | undefined>(undefined)
+  // Counts what's done here: a long question being read whole to edit is let go once something else is.
+  const doing = useRef(0)
+  useEffect(() => () => void doing.current++, [name])
 
   const chat = view.ui.chat
   const editing = chat?.editing
@@ -155,8 +152,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   if (spoken.current.id !== live?.id) spoken.current = { id: live?.id }
   if (now !== undefined) spoken.current.words = now
   const words = spoken.current.words
-  // Once it answers, it's done thinking.
-  const thinking = useThinking(live?.id, words ? undefined : live?.run)
+  const thinking = useThinking(live?.id, live?.run)
 
   // What has landed is its version's from here.
   useEffect(() => {
@@ -164,8 +160,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     if (chat?.sent?.some((one) => landed.has(one.take))) store.patchUi(name, { chat: { ...chat, sent: chat.sent.filter((one) => !landed.has(one.take)) } })
   }, [store, name, chat, view.asset?.prefixes])
 
-  const value = store.valueOf(name, field.field)
-  const typed = typeof value === "string" ? value : ""
+  const written = () => {
+    const value = store.valueOf(name, field.field)
+    return typeof value === "string" ? value : ""
+  }
+  const typed = written()
   const ready = Boolean(typed.trim()) && !live
 
   const focusComposer = () => element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")?.focus({ preventScroll: true })
@@ -181,25 +180,31 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const compose = (text: string) => store.setDraft(name, field.field, text)
   const send = () => {
     if (!ready) return
+    doing.current++
     atEnd.current = true
     const instead = turns.find((turn) => turn.id === editing?.turn)
     compose(editing?.typed ?? "")
+    if (editing) store.patchUi(name, { chat: { ...chat, editing: undefined } })
     if (instead) void store.askAgain(name, instead, typed)
     else store.ask(name, typed, last && !answered(last) ? turns.find((turn) => turn.id === last.after) : last)
     focusComposer()
   }
   const show = (change: ChatUi) => {
+    doing.current++
     if (editing) compose(editing.typed)
     store.patchUi(name, { chat: { sent: chat?.sent, ...change } })
   }
   const edit = async (turn: Turn) => {
+    const mine = ++doing.current
     const words = turn.asked?.cut ? await store.wordsOf(name, turn) : turn.asked?.text
-    if (words === undefined) return
-    store.patchUi(name, { chat: { ...chat, editing: { turn: turn.id, typed: editing?.typed ?? typed } } })
+    if (words === undefined || doing.current !== mine) return
+    const now = store.get(name)?.ui.chat
+    store.patchUi(name, { chat: { ...now, editing: { turn: turn.id, typed: now?.editing?.typed ?? written() } } })
     compose(words)
     focusComposer()
   }
   const leaveEdit = () => {
+    doing.current++
     if (editing) compose(editing.typed)
     store.patchUi(name, { chat: { ...chat, editing: undefined } })
     focusComposer()
@@ -250,7 +255,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             show({ end: newestFrom(turns, other.id) })
           }
           const answer = turn === live ? words : turn.answer
-          const thought = turn === live ? thinking : thoughts.get(turn.id)
+          const thought = turn === live ? thinking : store.thoughtOf(turn.id)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-writing={turn === live || undefined}>
               {turn.asked && <Asked name={name} asked={turn.asked} />}
@@ -277,6 +282,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                     <>
                       <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={Boolean(live)} onClick={() => void edit(turn)}><Icon name="edit" /></button>
                       <button type="button" className="iconb" aria-label="Answer again" title="Answer again" disabled={Boolean(live)} onClick={() => {
+                        doing.current++
                         if (editing) leaveEdit()
                         atEnd.current = true
                         void store.askAgain(name, turn)

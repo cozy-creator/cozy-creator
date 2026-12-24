@@ -1488,7 +1488,8 @@ export function MentionText({
       event.preventDefault()
       setMenu(null)
       if (openRangeRef.current) closeOpenMention(openRangeRef.current.end)
-      onSave()
+      // A sent message is cleared as it's asked, and that save is enough.
+      if (!(submits && onSubmit)) onSave()
       // Cmd/Ctrl+Enter in any prompt renders (Paul, 11-12).
       if (event.key === "Enter" && onSubmit) {
         event.stopPropagation()

@@ -321,8 +321,11 @@ fn unfinished(words: &Words) -> Option<v1::Json> {
         match index {
             0 => drop(result.insert(output.clone(), text)),
             _ => {
+                // A machine that said this output whole too is wrong about one of them: the whole one stands.
                 let list = result.entry(output.clone()).or_insert_with(|| serde_json::json!([]));
-                list.as_array_mut().expect("a list's words are its items").push(text);
+                if let Some(list) = list.as_array_mut() {
+                    list.push(text);
+                }
             }
         }
     }
@@ -4542,6 +4545,15 @@ fn digest_of(submit: &SubmitRun) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine that says one output both whole and as a list is wrong, and a canceled run of it still keeps its words.
+    #[test]
+    fn an_output_said_whole_and_as_a_list_stays_whole() {
+        let said = [(0, "The fox"), (1, "A cat")].map(|(index, words)| v1::OutputTextDelta::new("text", index, words.into(), 0));
+        let words: Words = said.iter().map(|said| ((said.output().0.to_owned(), said.output().1, false), said.delta.clone())).collect();
+        assert_eq!(words.len(), 2);
+        assert_eq!(unfinished(&words).unwrap().get(), r#"{"text":"The fox"}"#);
+    }
 
     #[test]
     fn done_fraction_caps_incomplete_progress_at_0_99() {

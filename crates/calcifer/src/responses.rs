@@ -5,7 +5,7 @@
 //! each as a server-sent event as it comes, else the Response is answered once the run ends. A client that leaves a streamed response
 //! cancels its run. It is one more route under Calcifer's one access rule: a program brings the CLI's bearer as its API key.
 //!
-//! The project is `metadata.project`, the `OpenAI-Project` header (the SDKs' `project`), or that of the response it goes on from.
+//! The project is `metadata.project`, else the `OpenAI-Project` header (the SDKs' `project`), else that of the response it goes on from.
 //! `model` is the function as `cozy run` names it, `[org/]pkg/fn[@release]`, and `:<checkpoint>` after it sets its model slot
 //! (`qwen3/write`, `qwen3/ask:huihui-ai/huihui-qwen3.5-0.8b-abliterated@0.1.0`). `input` is a string, one user message, or a whole
 //! conversation: messages of `input_text`, `input_image` and `input_video` parts (Cozy's, shaped as `input_image`, with `video_url`), and
@@ -90,12 +90,13 @@ struct Asked {
 
 impl Asked {
     /// The JSON schema its answer must follow. None: plain words.
-    fn schema(&self) -> Option<Value> {
-        let format = self.text.as_ref()?.format.as_ref()?;
-        match format["type"].as_str()? {
-            "json_schema" => Some(format["schema"].clone()),
-            "json_object" => Some(json!({"type": "object"})),
-            _ => None,
+    fn schema(&self) -> Result<Option<Value>, Refusal> {
+        let Some(format) = self.text.as_ref().and_then(|text| text.format.as_ref()) else { return Ok(None) };
+        match format["type"].as_str() {
+            Some("json_schema") if format["schema"].is_object() => Ok(Some(format["schema"].clone())),
+            Some("json_schema") => Err(invalid("invalid_request", "`text.format.schema` must be a JSON schema, an object.")),
+            Some("json_object") => Ok(Some(json!({"type": "object"}))),
+            _ => Ok(None),
         }
     }
 }
@@ -298,8 +299,11 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, headers: HeaderMap, body
     if let Some((name, _, instead)) = unserved.iter().find(|(_, asked, _)| *asked) {
         return Err(invalid("unsupported_parameter", format!("`{name}` isn't served. {instead}")));
     }
-    let named = asked.metadata.as_ref().and_then(|metadata| metadata.get("project")).and_then(Value::as_str);
-    let project = named.or_else(|| headers.get(PROJECT)?.to_str().ok()).map(str::to_owned);
+    // Some apps send a setting left blank: it names none.
+    let said = |name: &&str| !name.trim().is_empty();
+    let in_body = asked.metadata.as_ref().and_then(|metadata| metadata.get("project")).and_then(Value::as_str).filter(said);
+    let in_header = headers.get(PROJECT).and_then(|name| name.to_str().ok()).filter(said);
+    let project = in_body.or(in_header).map(str::to_owned);
     let project = match (project, &asked.previous_response_id) {
         (Some(project), _) => project,
         (None, Some(id)) => ran_in(&api, id)?,
@@ -366,8 +370,7 @@ struct Before {
 
 /// The project the response `id` ran in, of those open now, for a request that names none.
 fn ran_in(api: &Arc<Api>, id: &str) -> Result<String, Refusal> {
-    let run = id.strip_prefix("resp_").unwrap_or(id);
-    let row = api.calcifer.run_store(run).and_then(|store| Ok(store.run(run)?)).ok().flatten();
+    let row = id.strip_prefix("resp_").and_then(|run| api.calcifer.run_store(run).and_then(|store| Ok(store.run(run)?)).ok().flatten());
     let project = row.map(|row| api.calcifer.record(&row)).transpose()?.and_then(|run| run.project_id);
     project.ok_or_else(|| {
         let said = format!("No project open now has the response {id}. Name its project in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`.");
@@ -545,7 +548,7 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, mut system: Strin
         input.insert("prompt".into(), Value::from(last.words()));
         last.files(&mut input);
     }
-    let schema = asked.schema();
+    let schema = asked.schema()?;
     if schema.is_some() && !has("schema") {
         return Err(invalid("unsupported_parameter", format!("{target} can't hold its answer to a JSON schema: leave out `text.format`.")));
     }
