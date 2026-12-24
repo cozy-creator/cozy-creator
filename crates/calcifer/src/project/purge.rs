@@ -286,6 +286,7 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
                     held.versions.clear();
                     held.discarded.clear();
                     held.held = None;
+                    held.held_media.clear();
                     held.deleted_ms.get_or_insert(now);
                 }
             }

@@ -750,16 +750,16 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
     stop_at_machines(api, project, name);
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
-        let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned())))?;
-        let (name, box_id, approved) = held.ok_or_else(unknown)?;
+        let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;
+        let (name, box_id, approved, media) = held.ok_or_else(unknown)?;
         let pin = folder.reading_lock(|lock| format::approved_file(approved.as_ref(), lock))?;
         let at = canvas::row(folder, &name)?;
         folder.edit(|written| written.removed(&name).map(drop))?;
         // Gone from the project, what lands of it lands nothing.
         cancelled(api, project, std::slice::from_ref(&name), &[], &deleted_why).map_err(|Refusal(why)| why)?;
         // What it holds, set aside for Undo: a box that never made anything holds nothing.
-        if pin.is_some() || folder.reading_lock(|lock| lock.asset(&name).is_some())? {
-            folder.update_lock(|lock| lock.set_aside(&name, &box_id, pin.clone()))?;
+        if pin.is_some() || !media.is_empty() || folder.reading_lock(|lock| lock.asset(&name).is_some())? {
+            folder.update_lock(|lock| lock.set_aside(&name, &box_id, pin, media))?;
         }
         canvas::removed(folder, id, &name)?;
         let gone = AssetDeleted { name, at };

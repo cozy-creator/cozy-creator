@@ -974,6 +974,9 @@ fn lapsed(folder: &Folder, lock: &Lock, back: &Boxed) -> bool {
     if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now) || held.files().next().is_none()) {
         return true;
     }
+    if super::media_refs::of_box(back).iter().any(|digest| lock.files.get(digest).is_none_or(|file| folder.missing(file))) {
+        return true;
+    }
     let Some(approved) = back.get("approved").filter(|approved| !approved.is_null()) else { return false };
     super::format::approved_file(Some(approved), lock).is_none_or(|sha256| lock.files.get(&sha256).is_none_or(|file| folder.missing(file)))
 }
