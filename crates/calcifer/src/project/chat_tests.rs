@@ -239,6 +239,26 @@ async fn a_stopped_answer_is_no_finished_one() {
     assert_eq!(project.folder.lock().unwrap().asset("chat").unwrap().made_of("inputs-Hi", None).map(|version| version.number), Some(4));
 }
 
+/// An answer whose machine died partway keeps the words it got to beside why it ended, and its chat goes on from them. It never stands
+/// for a finished one. A failure that said nothing is no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_failed_partway_keeps_its_words() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let walk = Walk::new(&api, &project);
+    let fail = |version: Version, words| walk.land(&sent(&project, version, true), &ended(RunStatus::Failed, words)).unwrap_err();
+    fail(turn(1, 1, None, "Hi"), Some("Hel"));
+    fail(turn(2, 2, None, "Hi"), None);
+    let lock = project.folder.lock().unwrap();
+    let doc = Doc::load(&project.folder).unwrap();
+    assert_eq!(doc.stand(&lock)[doc.find("chat").unwrap()].version(), None);
+    let held = lock.asset("chat").unwrap();
+    let shown = |number| super::main_file(&project.folder, &lock, held.version(number).unwrap()).and_then(|main| main.text);
+    assert_eq!((shown(1).as_deref(), shown(2)), (Some("Hel"), None));
+    assert!([1, 2].iter().all(|number| held.version(*number).unwrap().is_failed()) && !held.version(2).unwrap().answers());
+    assert_eq!(said(&project, "chat", &id_of(1)), ["Hi", "Hel"]);
+}
+
 /// A Responses request's words are only words: `<title>` stays that in a project with a box called title.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_words_name_no_box() {

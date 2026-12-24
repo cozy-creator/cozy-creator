@@ -48,8 +48,8 @@ export interface Turn {
   waits?: boolean
 }
 
-/** Whether something can be said after `turn`: it answered. */
-export const answered = (turn: Turn): boolean => turn.number !== undefined && !turn.failure && turn.asked !== undefined
+/** Whether something can be said after `turn`: it answered, or failed partway with some of its answer. */
+export const answered = (turn: Turn): boolean => turn.number !== undefined && (!turn.failure || Boolean(turn.answer)) && turn.asked !== undefined
 
 /** The question field of a tool that holds a conversation. */
 export const chatField = (tool: Tool | undefined): ToolField | undefined =>

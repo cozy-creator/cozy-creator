@@ -337,9 +337,9 @@ impl Version {
         self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::files))
     }
 
-    /// Whether it's a chat's answer, which the chat can go on from.
+    /// Whether it's a chat's answer, which the chat can go on from: one that failed partway too, with the words it had got to.
     pub(crate) fn answers(&self) -> bool {
-        self.turn.is_some() && !self.is_failed()
+        self.turn.is_some() && (!self.is_failed() || self.files.contains_key(super::format::TEXT))
     }
 
     /// Whether someone stopped it partway: its words end where they had got to.
@@ -354,7 +354,7 @@ impl Version {
 
     /// The file people mean by it: its video, else its picture, else its sound, else its first.
     pub(crate) fn main(&self) -> Option<&String> {
-        if self.is_failed() {
+        if self.is_failed() && !self.answers() {
             return None;
         }
         main_of(&self.files)

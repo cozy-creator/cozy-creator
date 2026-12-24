@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::project::vault;
+use crate::{Speaker, Words, project::vault};
 use platform::durable::Durable;
 use api::{
     calcifer::{Agreed, Call, Event, ItemStatus, Kind, Machine, MachineKind, MachineState, Memo, OutputItem, PeerTier, Reason, Retry, Run, Status, Warning},
@@ -219,6 +219,9 @@ fn output_context(id: &str, name: &str, index: u32, rev: u64, field: &str) -> St
 }
 fn log_context(id: &str, seq: u64) -> String {
     format!("run:{id}:log:{seq}")
+}
+fn words_context(id: &str, output: &str, index: u32, thinking: bool, at: i64) -> String {
+    serde_json::to_string(&("words", id, output, index, thinking, at)).expect("context serializes")
 }
 fn private_error(error: api::error::Error) -> StoreError {
     StoreError::Protected(format!("{}: {}", error.code, error.message))
@@ -757,7 +760,7 @@ fn forget_jobs(tx: &Transaction<'_>, which: &str, values: impl rusqlite::Params)
         statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for (id, key) in &jobs {
-        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1",
+        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM run_words WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1",
                     "UPDATE asks SET run = NULL WHERE run = ?1", "DELETE FROM ended_jobs WHERE run = ?1"] {
             tx.execute(sql, [id])?;
         }
@@ -1427,6 +1430,30 @@ pub(crate) trait RunJournal {
             events.sort_by_key(Event::sequence_number);
             Ok(events)
         })
+    }
+
+    /// Keeps what run `id` said while it goes, until it ends (`end`): `pieces`, each from the byte it begins at, after what is kept, or
+    /// with `anew` in its place.
+    fn keep_words(&self, id: &str, attempt: u32, anew: bool, pieces: &[(Speaker, usize, String)]) -> Result<()> {
+        self.journal_observe(|tx| {
+            if anew {
+                tx.execute("DELETE FROM run_words WHERE run = ?1", [id])?;
+            }
+            let mut keep = tx.prepare(
+                "INSERT INTO run_words (run, attempt, output, idx, thinking, at, text)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM runs WHERE id = ?1 AND state <> 'settled'",
+            )?;
+            for ((output, index, thinking), at, text) in pieces {
+                let at = *at as i64;
+                keep.execute(params![id, attempt, output, index, thinking, at, seal_run_text(tx, id, &words_context(id, output, *index, *thinking, at), text)?])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What run `id` has said so far, and the attempt that said it.
+    fn words(&self, id: &str) -> Result<(u32, Words)> {
+        self.journal_read(|conn| words_in(conn, id))
     }
 
     /// A line of Calcifer's own in the run's log, whatever its machine has said yet (the inputs it
@@ -2115,6 +2142,7 @@ impl Store {
         writer.execute_batch(MEASUREMENTS_DROPPED)?;
         writer.execute_batch(MACHINE_NAMES)?;
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
+        writer.execute_batch(crate::project::journal::WORDS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
         writer.execute_batch(crate::project::journal::ROUTES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
@@ -3370,11 +3398,45 @@ fn lifecycle(tx: &Transaction, id: &str) -> Result<Event> {
 static LAST_ENDED_MS: AtomicI64 = AtomicI64::new(0);
 static STARTED_MS: std::sync::LazyLock<i64> = std::sync::LazyLock::new(now_ms);
 
+/// What run `id` has said so far, and the attempt that said it.
+fn words_in(conn: &Connection, id: &str) -> Result<(u32, Words)> {
+    let mut statement = conn.prepare("SELECT attempt, output, idx, thinking, at, text FROM run_words WHERE run = ?1 ORDER BY output, idx, thinking, at")?;
+    let (mut rows, mut attempt, mut words) = (statement.query([id])?, 0, Words::new());
+    while let Some(row) = rows.next()? {
+        let (output, index, thinking, at): (String, u32, bool, i64) = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        let piece = open_text(&words_context(id, &output, index, thinking, at), &row.get::<_, String>(5)?)?;
+        attempt = row.get(0)?;
+        words.entry((output, index, thinking)).or_default().push_str(&piece);
+    }
+    Ok((attempt, words))
+}
+
+/// Run `id` ends as `status`, not completed: what its journal kept of its answer stands as its result, unless it has one.
+fn keep_unfinished(tx: &Transaction, id: &str, status: &str) -> Result<()> {
+    let Some(said) = crate::unfinished(&words_in(tx, id)?.1) else { return Ok(()) };
+    let mut outcome = run_in(tx, id)?.and_then(|row| row.outcome).unwrap_or_else(|| v1::Outcome { status: status.into(), ..Default::default() });
+    if outcome.result.is_none() {
+        outcome.result = Some(said);
+        let sealed = seal_run(tx, id, &run_context(id, "outcome"), &serde_json::to_vec(&outcome).expect("serializes"))?;
+        tx.execute("UPDATE runs SET outcome = ?2 WHERE id = ?1", params![id, sealed])?;
+    }
+    Ok(())
+}
+
 /// Settles the run: its outputs can no longer change, and its terminal event is the last.
 fn end(tx: &Transaction, id: &str, status: Status, reason: Option<Reason>) -> Result<Vec<Event>> {
     if tx.query_row("SELECT kind <> 'update' FROM runs WHERE id = ?1", [id], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(true) {
         LAST_ENDED_MS.fetch_max(now_ms(), Ordering::Relaxed);
     }
+    let ended = match status {
+        Status::Completed => "completed",
+        Status::Canceled => "canceled",
+        _ => "failed",
+    };
+    if status != Status::Completed {
+        keep_unfinished(tx, id, ended)?;
+    }
+    tx.execute("DELETE FROM run_words WHERE run = ?1", [id])?;
     let mut events = vec![];
     let open: Vec<(String, i64)> = {
         let mut statement = tx.prepare("SELECT name, idx FROM outputs WHERE run = ?1 AND done = 0 ORDER BY created_seq")?;
@@ -3386,11 +3448,7 @@ fn end(tx: &Transaction, id: &str, status: Status, reason: Option<Reason>) -> Re
         "UPDATE runs SET state = 'settled', status = ?2, reason_code = ?3, reason = ?4, settled_at = ?5 WHERE id = ?1",
         params![
             id,
-            match status {
-                Status::Completed => "completed",
-                Status::Canceled => "canceled",
-                _ => "failed",
-            },
+            ended,
             reason
                 .as_ref()
                 .map(|r| seal_run_text(tx, id, &run_context(id, "reason_code"), &r.code))

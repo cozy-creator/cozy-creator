@@ -231,15 +231,26 @@ struct Live {
     slow_asked: Option<Instant>,
     /// The last wait its machine named that its log kept (`wait_said`).
     said_wait: Option<String>,
-    /// What its text outputs said so far, and thought, while it runs (xs-209): memory only, never its record's. All of it is one
-    /// attempt's answer: `attempt`, the first that said so.
+    /// What its text outputs said so far, and thought, while it runs (xs-209). All of it is one attempt's answer: `attempt`, the first
+    /// that said so. `kept`: how much of each its journal has, for the next Calcifer should this one die (cl-1500).
     words: Words,
+    kept: BTreeMap<Speaker, usize>,
     attempt: u32,
     /// Monotonic sequence counter for committed `Event::OutputTextDelta` notifications on this run.
     text_seq: u64,
 }
 
 impl Live {
+    /// What its journal hasn't, each from the byte it begins at, once that is an eighth of what it has of `speaker`'s words or 256
+    /// bytes: an answer cut short keeps nearly all of what was read, and a long one isn't written down word by word.
+    fn unkept(&self, speaker: &Speaker) -> Vec<(Speaker, usize, String)> {
+        let kept = |speaker: &Speaker| self.kept.get(speaker).copied().unwrap_or(0);
+        let due = self.words[speaker].len() - kept(speaker) >= (kept(speaker) / 8).min(256);
+        (self.words.iter().filter(|(speaker, words)| due && words.len() > kept(speaker)))
+            .map(|(speaker, words)| (speaker.clone(), kept(speaker), words[kept(speaker)..].to_owned()))
+            .collect()
+    }
+
     /// It waits no more: what it waited for goes with its words. Returns the words it had.
     fn waits_no_more(&mut self) -> Option<String> {
         self.waits_for = WaitKind::Other;
@@ -313,7 +324,7 @@ fn texts(words: &Words) -> Vec<OutputText> {
         .collect()
 }
 
-/// What a run canceled partway had said, as its result would have held it: `{text: …}`, a list's as `{texts: […]}`. None: nothing.
+/// What a run that ended partway had said, as its result would have held it: `{text: …}`, a list's as `{texts: […]}`. None: nothing.
 fn unfinished(words: &Words) -> Option<v1::Json> {
     let mut result = serde_json::Map::new();
     for ((output, index, _), text) in words.iter().filter(|((_, _, thinking), text)| !thinking && !text.is_empty()) {
@@ -1699,7 +1710,8 @@ impl Calcifer {
             attempt,
             &Words::from([(speaker.clone(), text.to_owned())]),
             &speaker,
-        );
+        )
+        .unwrap();
     }
 
     #[cfg(test)]
@@ -2028,9 +2040,9 @@ impl Calcifer {
     /// What run `id`'s outputs say now, as a stream of `attempt` from its machine heard them whole (`heard`), `speaker`'s words the
     /// newest (xs-209): what Calcifer holds of them grows, and the run's followers hear what was added. A stream that says what is
     /// held (attached again, or another attempt that answers the same) adds nothing. One that says anything else is another answer:
-    /// it takes the place of all that is held, and followers hear it from its start.
-    fn words(&self, id: &RunId, attempt: u32, heard: &Words, speaker: &Speaker) {
-        let news = {
+    /// it takes the place of all that is held, and followers hear it from its start. Its journal has it after they do.
+    fn words(&self, id: &RunId, attempt: u32, heard: &Words, speaker: &Speaker) -> store::Result<()> {
+        let (news, attempt, anew, unkept) = {
             let mut live = lock(&self.live);
             let live = live.entry(id.clone()).or_default();
             if live.progress.is_none() {
@@ -2048,14 +2060,14 @@ impl Calcifer {
                 live.words.get(speaker).map_or("", String::as_str),
             );
             if held.starts_with(now) {
-                return;
+                return Ok(());
             }
             // It is past all that is held, so the stream has said every other item too.
             let same = live
                 .words
                 .iter()
                 .all(|(other, words)| other == speaker || heard.get(other) == Some(words));
-            if let Some(added) = now.strip_prefix(held).filter(|_| same) {
+            let news = if let Some(added) = now.strip_prefix(held).filter(|_| same) {
                 let news = heard_as(
                     speaker,
                     live.attempt,
@@ -2063,17 +2075,40 @@ impl Calcifer {
                     added.to_owned(),
                     live.text_seq,
                 );
-                live.words.insert(speaker.clone(), now.to_owned());
+                live.words.entry(speaker.clone()).or_default().push_str(added);
                 live.text_seq += 1;
                 vec![news]
             } else {
                 live.words.clone_from(heard);
+                live.kept.clear();
                 live.attempt = attempt;
                 spoken(live)
-            }
+            };
+            (news, live.attempt, live.kept.is_empty(), live.unkept(speaker))
         };
         for event in news {
             let _ = self.events.send((id.clone(), event));
+        }
+        if !unkept.is_empty() {
+            self.with_run_store(id.as_str(), |store| store.keep_words(id.as_str(), attempt, anew, &unkept))?;
+            if let Some(live) = lock(&self.live).get_mut(id) {
+                live.kept.extend(unkept.into_iter().map(|(speaker, at, words)| (speaker, at + words.len())));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the Calcifer before this one heard `id` say, for whoever reads it before its machine says it again, or never does.
+    fn recall(&self, id: &RunId) {
+        match self.with_run_store(id.as_str(), |store| store.words(id.as_str())) {
+            Ok((_, words)) if words.is_empty() => {}
+            Ok((attempt, words)) => {
+                let mut live = lock(&self.live);
+                let live = live.entry(id.clone()).or_default();
+                live.kept = words.iter().map(|(speaker, words)| (speaker.clone(), words.len())).collect();
+                (live.attempt, live.words) = (attempt, words);
+            }
+            Err(e) => warn!(run = %id, "{e}"),
         }
     }
 
@@ -2475,7 +2510,7 @@ impl Calcifer {
         tasks.spawn(async move {
             let _driving = me.driving(&id);
             let scope=match me.run_scope(id.as_str()) { Ok(scope)=>scope,Err(error)=>{ let error=error.into_inner(); let _=me.fail(&id,Reason {code:error.code,message:error.message,..Default::default()}); me.driver_done(&id); return; } };
-            private_io::context(scope,me.follow_to_end(&id,&wake)).await;
+            private_io::context(scope,async { me.recall(&id); me.follow_to_end(&id,&wake).await }).await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
             me.driver_done(&id);
@@ -3500,7 +3535,7 @@ impl Calcifer {
                         }
                         if take > 0 {
                             words.push_str(&delta.delta[..take]);
-                            self.words(id, attempt, &heard, &key);
+                            self.words(id, attempt, &heard, &key)?;
                         }
                     }
                     continue;
@@ -3625,7 +3660,7 @@ impl Calcifer {
                         (Some(machines), Some(row)) => machines.verified(&row, outcome).await,
                         _ => outcome,
                     };
-                    if outcome.status == "canceled" && outcome.result.is_none() {
+                    if outcome.status != "succeeded" && outcome.result.is_none() {
                         outcome.result = lock(&self.live).get(id).and_then(|live| unfinished(&live.words));
                     }
                     // Far slower than its function is known to take: said before it settles, so what lands of it says so too.

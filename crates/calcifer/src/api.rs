@@ -1447,6 +1447,31 @@ pub(crate) mod follow_tests {
         }
     }
 
+    /// A run cut with the Calcifer that heard it keeps what was read of it, but for the last 256 bytes or an eighth, and a long one was
+    /// written down in few pieces (cl-1500). Completed, it keeps its result alone.
+    #[tokio::test]
+    async fn a_run_cut_with_its_calcifer_keeps_its_words() {
+        for (words, most, status) in [(20, 20, Status::Failed), (3000, 120, Status::Failed), (20, 20, Status::Completed)] {
+            let dir = tempfile::tempdir().unwrap();
+            let calcifer = Calcifer::open(dir.path()).unwrap();
+            let id = accept_test_run(&calcifer, dir.path(), 7, "k-cut");
+            attempt(&calcifer, &id, &vec![(false, "a word "); words], None).await;
+            drop(calcifer);
+            let calcifer = Calcifer::open(dir.path()).unwrap();
+            let store = calcifer.maintenance_store();
+            let rows = || store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM run_words", [], |row| row.get::<_, u32>(0))?)).unwrap();
+            let (said, kept) = ("a word ".repeat(words), store.words(id.as_str()).unwrap().1.into_values().collect::<String>());
+            assert!(said.starts_with(&kept) && said.len() - kept.len() <= (kept.len() / 8).min(256), "{} of {}", kept.len(), said.len());
+            assert!(rows() <= most, "{} pieces", rows());
+            let done = status == Status::Completed;
+            let result = done.then(|| v1::Json::parse(r#"{"text":"another word"}"#).unwrap());
+            store.settle(id.as_str(), &v1::Outcome { status: if done { "succeeded" } else { "failed" }.into(), result, ..Default::default() }, 9).unwrap();
+            let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+            assert_eq!((run.status, run.result), (status, Some(serde_json::json!({"text": if done { "another word" } else { kept.as_str() }}))));
+            assert_eq!(rows(), 0);
+        }
+    }
+
     fn make_follow(
         calcifer: Arc<Calcifer>,
         id: RunId,
