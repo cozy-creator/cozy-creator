@@ -59,6 +59,7 @@ macro_rules! ask_req {
             stop: &i.stop,
             video: video_params!(i),
             schema: i.schema.as_ref(),
+            tools: i.tools.as_ref(),
             draft_policy: i.draft_policy.as_deref(),
             batch_output: true,
         }
@@ -86,6 +87,7 @@ macro_rules! caption_ask_req {
             stop: &i.stop,
             video: video_params!(i),
             schema: None,
+            tools: None,
             draft_policy: i.draft_policy.as_deref(),
             batch_output: true,
         }
@@ -93,7 +95,7 @@ macro_rules! caption_ask_req {
 }
 
 macro_rules! turn_req {
-    ($i:expr, messages: $messages:expr, top_k: $top_k:expr, schema: $schema:expr) => {{
+    ($i:expr, messages: $messages:expr, top_k: $top_k:expr, schema: $schema:expr, tools: $tools:expr) => {{
         let i = $i;
         LlmPromptTurnRequest {
             prompt: &i.prompt,
@@ -108,6 +110,7 @@ macro_rules! turn_req {
             seed: i.seed,
             presence_penalty: i.presence_penalty,
             schema: $schema,
+            tools: $tools,
             draft_policy: i.draft_policy.as_deref(),
         }
     }};
@@ -116,21 +119,21 @@ macro_rules! turn_req {
 fn qwen35_ask_req(i: &qwen3_5::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
 fn qwen35_caption_req(i: &qwen3_5::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
 fn qwen35_write_req(i: &qwen3_5::WriteInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref())
+    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
 fn qwen3_ask_req(i: &qwen3::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
 fn qwen3_caption_req(i: &qwen3::CaptionInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &[], top_k: i.top_k, schema: None)
+    turn_req!(i, messages: &[], top_k: i.top_k, schema: None, tools: None)
 }
 fn qwen3_write_req(i: &qwen3::WriteInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &i.messages, top_k: i.top_k, schema: i.schema.as_ref())
+    turn_req!(i, messages: &i.messages, top_k: i.top_k, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
 fn qwen4_ask_req(i: &qwen4::AskInput) -> LlmAskRequest<'_> { ask_req!(i) }
 fn qwen4_caption_req(i: &qwen4::CaptionInput) -> LlmAskRequest<'_> { caption_ask_req!(i) }
 fn qwen4_write_req(i: &qwen4::WriteInput) -> LlmPromptTurnRequest<'_> {
-    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref())
+    turn_req!(i, messages: &i.messages, top_k: None, schema: i.schema.as_ref(), tools: i.tools.as_ref())
 }
 
 fn fallback_ask(op: &'static str, req: &LlmAskRequest<'_>) -> Result<strassen_model::LlmResolvedPlan> {

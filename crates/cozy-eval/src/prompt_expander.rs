@@ -328,6 +328,7 @@ pub fn build_arm_calcifer_runs_request(
         rewriter,
         no_enhance,
         verify_plan: false,
+        returned: vec![],
     }
 }
 

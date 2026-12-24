@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
-import type { ErrorBody, Question, RunEvent, ToolField } from "../api/calcifer"
+import type { Called, ErrorBody, Question, Returned, RunEvent, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
 import { follow } from "../panels/follow"
 import { CopyButton } from "../ui/Copyable"
@@ -78,6 +78,56 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
     }
   }, [client, store, project, id, run])
   return id ? store.thoughtOf(id) : undefined
+}
+
+/** `words` laid out as JSON when they are, else as they are. */
+function laidOut(words: string): string {
+  try { return JSON.stringify(JSON.parse(words), null, 2) } catch { return words }
+}
+
+/** What the functions `calls` names returned, as the model was told. */
+function Returns({ calls, returned }: { calls: readonly Called[] | undefined; returned: readonly Returned[] }) {
+  return returned.map((one) => (
+    <div key={one.call} className="chat-call" data-returned>
+      <p><code>{calls?.find((call) => call.id === one.call)?.name ?? "A function"}</code> returned</p>
+      <pre>{laidOut(one.output)}</pre>
+    </div>
+  ))
+}
+
+/** The functions an answer calls. With `onReturn`, what each returned can be written. */
+function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?: (returned: Returned[]) => void }) {
+  const [typed, setTyped] = useState<Record<string, string>>({})
+  const ready = calls.every((call) => typed[call.id]?.trim())
+  return (
+    <form className="chat-calls" onSubmit={(event) => {
+      event.preventDefault()
+      if (ready) onReturn?.(calls.map((call) => ({ call: call.id, output: typed[call.id]! })))
+    }}>
+      {calls.map((call) => (
+        <div key={call.id} className="chat-call">
+          <p>Called <code>{call.name}</code></p>
+          <pre>{laidOut(call.arguments)}</pre>
+          {onReturn && (
+            <textarea
+              className="field area"
+              rows={2}
+              aria-label={`What ${call.name} returned`}
+              placeholder={`What ${call.name} returned`}
+              value={typed[call.id] ?? ""}
+              onChange={(event) => setTyped({ ...typed, [call.id]: event.target.value })}
+            />
+          )}
+        </div>
+      ))}
+      {onReturn && (
+        <p className="chat-return">
+          <span>Cozy doesn't run functions. Write what {calls.length > 1 ? "each" : "it"} returned to go on.</span>
+          <button type="submit" className="run" disabled={!ready}>Send</button>
+        </p>
+      )}
+    </form>
+  )
 }
 
 /** What was asked: its words, each mention a chip, and the files it mentions as they were sent. */
@@ -258,10 +308,17 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const thought = turn === live ? thinking : store.thoughtOf(turn.id)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-writing={turn === live || undefined}>
-              {turn.asked && <Asked name={name} asked={turn.asked} />}
+              {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
+              {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
               <div className="chat-answer">
                 {thought && <Thoughts text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
+                {turn.calls && <Calls calls={turn.calls} onReturn={turn === last && answered(turn) ? (returned) => {
+                  doing.current++
+                  atEnd.current = true
+                  if (editing) leaveEdit()
+                  store.ask(name, "", turn, undefined, returned)
+                } : undefined} />}
                 {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} full above />)}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
@@ -280,7 +337,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   {turn.answer && <CopyButton text={turn.answer} title="Copy answer" />}
                   {turn.asked && (
                     <>
-                      <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={Boolean(live)} onClick={() => void edit(turn)}><Icon name="edit" /></button>
+                      {turn.asked.text.trim() && <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={Boolean(live)} onClick={() => void edit(turn)}><Icon name="edit" /></button>}
                       <button type="button" className="iconb" aria-label="Answer again" title="Answer again" disabled={Boolean(live)} onClick={() => {
                         doing.current++
                         if (editing) leaveEdit()

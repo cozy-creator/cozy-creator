@@ -24,8 +24,10 @@ pub struct AskInput {
     pub videos: Vec<StagedMedia>,
     #[cozy(default, max_length = 64, type_json = LLM_PROMPTS_TYPE_JSON)]
     pub prompts: Vec<Value>,
-    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn.
+    /// The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn
+    /// before called. Send it again with each new turn.
     /// An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    /// Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned.
     #[cozy(default, max_length = 4096, type_json = LLM_MESSAGES_TYPE_JSON)]
     pub messages: Vec<Value>,
     #[cozy(default = "", max_length = 1048576)]
@@ -60,6 +62,10 @@ pub struct AskInput {
     pub video_end: Option<f64>,
     #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub schema: Option<Value>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
+    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
+    pub tools: Option<Value>,
     #[cozy(advanced)]
     pub draft_policy: Option<String>,
 }
@@ -114,6 +120,7 @@ pub struct WriteInput {
     #[cozy(staged_media(image, video), default)]
     pub prompt: PromptInput,
     /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    /// `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing.
     #[cozy(default, max_length = 4096, hidden, type_json = LLM_WRITE_MESSAGES_TYPE_JSON)]
     pub messages: Vec<Value>,
     #[cozy(default = false, advanced)]
@@ -135,6 +142,10 @@ pub struct WriteInput {
     pub seed: Option<u64>,
     #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub schema: Option<Value>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
+    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
+    pub tools: Option<Value>,
     #[cozy(hidden)]
     pub draft_policy: Option<String>,
 }

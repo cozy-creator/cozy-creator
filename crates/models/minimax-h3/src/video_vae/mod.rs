@@ -41,7 +41,7 @@ use crate::{MinimaxH3Error, Result};
 pub const H3_VIDEO_VAE_CANONICAL_TENSOR_COUNT: usize = 703;
 
 /// Derive the exact combined encoder + decoder [`WeightManifest`] purely from `Ops::record`
-/// (single source of truth, zero `WeightLoader`).
+/// (single source of truth).
 pub fn h3_video_vae_manifest(
     enc_cfg: &H3VaeEncoderConfig,
     dec_cfg: &H3ViTDecoderConfig,

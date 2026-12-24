@@ -2081,7 +2081,7 @@ impl H3AdalnSource {
 }
 
 /// Derive the exact single-source-of-truth [`WeightManifest`] for `MiniMaxH3Transformer3DModel`
-/// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears; zero `WeightLoader`).
+/// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears).
 pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManifest> {
     let probe = ProbeWeightResolver;
     let h = cfg.hidden_size as usize;

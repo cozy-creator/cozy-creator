@@ -1,7 +1,7 @@
 //! Pure, stateless [`Ops`] encoder & decoder for Qwen-Image VAEs (`cr-436` Phase 2):
 //! 238-tensor `AutoencoderKLQwenImage21` (16× RGBA, residual `AvgDown3D` / `DupUp3D`, 4D convs —
 //! `qwen-image-2`) and 194-tensor lone-frame `AutoencoderKLQwenImage` (8× RGB, flat encoder,
-//! causal 5D `Conv3d` — `krea-2` / `anima` / `qwen-image`). Zero weight structs, zero `StepCtx`.
+//! causal 5D `Conv3d` — `krea-2` / `anima` / `qwen-image`).
 
 #![forbid(unsafe_code)]
 
@@ -834,8 +834,9 @@ fn affine_channels<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vae::qwen_image::{QWEN2_VAE_RMS_NORM_EPS, QwenImage21Vae, QwenImageVaeVariant};
-    use strassen::author::MemoryWeightResolver;
+    use crate::vae::qwen_image::{QWEN2_VAE_RMS_NORM_EPS, QwenImageVaeVariant};
+    use crate::vae::tests::sized_weights;
+    use strassen::author::{MemoryWeightResolver, ProbeWeightResolver, WeightResolver};
     use strassen::exec::{
         ExecTarget, HardwareBudget, bind_cuda_plan, compile_plan_ladder_prepared,
     };
@@ -887,26 +888,22 @@ mod tests {
             ..cfg_21.clone()
         };
         for (cfg, hp, wp) in [(&cfg_21, 16usize, 16usize), (&cfg_rgb, 8usize, 8usize)] {
-            let mut r = MemoryWeightResolver::new();
-            for w in QwenImage21Vae::manifest_for(cfg.clone()).unwrap().weights {
-                r.insert_bf16("model", w.key, w.shape.to_vec()).unwrap();
-            }
             let s = cfg.spatial_scale_factor() as usize;
             let rgb = TensorDesc::new(vec![1, cfg.in_channels, hp, wp], DType::Bf16, Layout::Nchw);
-            let enc = Ops::record(&[("rgb", rgb)], &r, |o, xs| {
-                qwen_image_vae_encode(o, xs[0], cfg)
-            })
-            .unwrap();
+            let enc = |r: &dyn WeightResolver| {
+                Ops::record(&[("rgb", rgb.clone())], r, |o, xs| qwen_image_vae_encode(o, xs[0], cfg)).unwrap()
+            };
+            let enc = enc(&sized_weights(&enc(&ProbeWeightResolver)));
             check(&enc, &[1, cfg.z_dim, hp / s, wp / s]);
             let lat = TensorDesc::new(
                 vec![1, cfg.z_dim, hp / s, wp / s],
                 DType::Bf16,
                 Layout::Nchw,
             );
-            let dec = Ops::record(&[("latent", lat)], &r, |o, xs| {
-                qwen_image_vae_decode(o, xs[0], cfg)
-            })
-            .unwrap();
+            let dec = |r: &dyn WeightResolver| {
+                Ops::record(&[("latent", lat.clone())], r, |o, xs| qwen_image_vae_decode(o, xs[0], cfg)).unwrap()
+            };
+            let dec = dec(&sized_weights(&dec(&ProbeWeightResolver)));
             check(&dec, &[1, cfg.out_channels, hp, wp]);
         }
     }

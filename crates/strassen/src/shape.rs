@@ -16,8 +16,8 @@ pub const MAX_NDIM: usize = 6;
 /// Compact inline shape / stride vector (up to 6D, zero heap allocations, zero external deps).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct DimVec {
-    pub(crate) dims: [usize; MAX_NDIM],
-    pub(crate) ndim: u8,
+    dims: [usize; MAX_NDIM],
+    ndim: u8,
 }
 
 impl DimVec {
@@ -147,26 +147,6 @@ impl DimVec {
         })
     }
 
-    /// Compute standard contiguous row-major element strides for this shape.
-    pub fn contiguous_strides(&self) -> Result<Self> {
-        let n = self.len();
-        let mut out = Self {
-            dims: [0; MAX_NDIM],
-            ndim: self.ndim,
-        };
-        if n == 0 {
-            return Ok(out);
-        }
-        let mut stride: usize = 1;
-        for i in (0..n).rev() {
-            out.dims[i] = stride;
-            stride = stride.checked_mul(self.dims[i]).ok_or_else(|| {
-                Error::Config(format!("stride overflow for shape {:?}", self.as_slice()))
-            })?;
-        }
-        Ok(out)
-    }
-
     /// Convert to `Vec<u64>` (for `ExpectedTensor` / `tensorfs` interop).
     pub fn to_u64_vec(&self) -> Vec<u64> {
         self.as_slice().iter().map(|&d| d as u64).collect()
@@ -221,59 +201,7 @@ impl<'de> Deserialize<'de> for DimVec {
     }
 }
 
-/// Conversion into a validated non-negative tensor [`DimVec`] shape.
-pub trait IntoShape {
-    fn into_shape(self) -> Result<DimVec>;
-}
-
-impl IntoShape for DimVec {
-    #[inline]
-    fn into_shape(self) -> Result<DimVec> {
-        Ok(self)
-    }
-}
-
-impl IntoShape for &DimVec {
-    #[inline]
-    fn into_shape(self) -> Result<DimVec> {
-        Ok(*self)
-    }
-}
-
-impl<const N: usize> IntoShape for [usize; N] {
-    #[inline]
-    fn into_shape(self) -> Result<DimVec> {
-        DimVec::from_slice(&self)
-    }
-}
-
-impl IntoShape for &[usize] {
-    #[inline]
-    fn into_shape(self) -> Result<DimVec> {
-        DimVec::from_slice(self)
-    }
-}
-
-impl IntoShape for Vec<usize> {
-    #[inline]
-    fn into_shape(self) -> Result<DimVec> {
-        DimVec::from_slice(&self)
-    }
-}
-
-impl IntoShape for &Vec<usize> {
-    #[inline]
-    fn into_shape(self) -> Result<DimVec> {
-        DimVec::from_slice(self)
-    }
-}
-
-/// Semantic axis-order / layout tag for Strassen v1 tensors.
-///
-/// Note: `Layout::Nchw`, `Layout::Nhwc`, `Layout::Bshd`, and `Layout::Bhsd` describe the
-/// **logical axis order** (for example after an O(1) `transpose` or `permute`) and do **not**
-/// guarantee dense contiguous memory on their own. Callers requiring packed storage must also
-/// check [`Tensor::is_contiguous`].
+/// Logical axis order of a tensor. It says nothing about whether the memory is dense.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -302,10 +230,6 @@ mod tests {
         assert_eq!(dv.len(), 6);
         assert_eq!(dv.as_slice(), &[1, 2, 3, 4, 5, 6]);
         assert_eq!(dv.numel().unwrap(), 720);
-        assert_eq!(
-            dv.contiguous_strides().unwrap().as_slice(),
-            &[720, 360, 120, 30, 6, 1]
-        );
         assert!(DimVec::from_slice(&[1, 2, 3, 4, 5, 6, 7]).is_err());
     }
 }

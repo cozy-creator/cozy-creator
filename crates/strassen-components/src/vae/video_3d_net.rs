@@ -340,9 +340,9 @@ fn depth_to_space_3d<'g>(net: &Net<'g>, x: Value<'g>, r1: usize, r2: usize, r3: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vae::hunyuan3d::HunyuanVae3d;
     use strassen::DType;
-    use strassen::author::MemoryWeightResolver;
+    use crate::vae::tests::sized_weights;
+    use strassen::author::{MemoryWeightResolver, ProbeWeightResolver, WeightResolver};
     use strassen::exec::{ExecTarget, HardwareBudget, TensorDesc, bind_cuda_plan, compile_plan_ladder_prepared};
 
     #[test]
@@ -357,15 +357,13 @@ mod tests {
             (Hunyuan3dVaeConfig::tiny_causal_video(), [1, 3, 5, 8, 8], [1, 4, 2, 1, 1]),
             (Hunyuan3dVaeConfig::tiny_dcae_conv3d(), [1, 3, 2, 8, 8], [1, 4, 1, 2, 2]),
         ] {
-            let mut r = MemoryWeightResolver::new();
-            for w in HunyuanVae3d::manifest_for(cfg.clone()).unwrap().weights {
-                r.insert_bf16("model", w.key, w.shape.to_vec()).unwrap();
-            }
             let vid = TensorDesc::contiguous(vid_shape.to_vec(), DType::Bf16);
-            let enc = Net::record(&[("video", vid)], &r, |n, xs| hunyuan3d_vae_encode(n, xs[0], &cfg)).unwrap();
+            let enc = |r: &dyn WeightResolver| Net::record(&[("video", vid.clone())], r, |n, xs| hunyuan3d_vae_encode(n, xs[0], &cfg)).unwrap();
+            let enc = enc(&sized_weights(&enc(&ProbeWeightResolver)));
             check(&enc, &lat_shape);
             let lat = TensorDesc::contiguous(lat_shape.to_vec(), DType::Bf16);
-            let dec = Net::record(&[("latent", lat)], &r, |n, xs| hunyuan3d_vae_decode(n, xs[0], &cfg)).unwrap();
+            let dec = |r: &dyn WeightResolver| Net::record(&[("latent", lat.clone())], r, |n, xs| hunyuan3d_vae_decode(n, xs[0], &cfg)).unwrap();
+            let dec = dec(&sized_weights(&dec(&ProbeWeightResolver)));
             check(&dec, &vid_shape);
         }
     }

@@ -40,6 +40,7 @@ pub mod session;
 pub mod text;
 pub mod tile;
 pub mod tiling;
+mod tool_calls;
 pub mod weights;
 
 pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore};
@@ -112,6 +113,7 @@ pub use sampler::{
 pub use session::{
     AuthorSession, CompiledForward, ExecReceipt, TargetInfo, WeightInvalidationSummary,
 };
+pub use tool_calls::{Function, ToolChoice, Tools};
 pub use text::{
     Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind,

@@ -44,6 +44,7 @@ pub(super) fn checked(field: &ToolField, value: &Value, reads: Reads) -> Result<
             }
         }
         FieldType::Seed => if value.as_u64().is_some() { kept(value) } else { Err(not("a whole number, or null for a new one each render")) },
+        FieldType::Mapping => if value.is_object() { kept(value) } else { Err(not("a mapping")) },
         FieldType::Slot | FieldType::Group | FieldType::Timeline => kept(value),
     }
 }
