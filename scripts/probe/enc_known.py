@@ -18,15 +18,13 @@ for n, tgz in enumerate(found):
     ok = judge(p, "mine", "known", n, 0, saved, True); half(p, tag); again(p, "mine", "known", n); check(f"{tag} opens and works", ok and names is not None, (names, err)); change(p, "mine", "known", n, names or []); p.lock(); shutil.rmtree(p.dir, ignore_errors=True)  # One folder per project: the next part has it again.
     h.kill(signal.SIGTERM); switch(RC); h.start(); ran(RC)
 # One of them whose database is broken besides.
-import sqlite3
 check("some were half saves", len(halves) >= 2, halves)
 for tgz in halves:
     # Broken while the RC has it unlocked, which can't open it anyway: this build opens it as soon as it unlocks it.
     p = there(tgz, f"broken-{tgz.parent.name}-{tgz.stem}"); o = p.unlock(); v = p.view(); say(f"{tgz.parent.name}/{tgz.stem}, broken besides: unlock {o.code}", sorted(f.name for f in v.glob("project.db*")))
-    b = raw(v / "project.db"); (T / "look.db").write_bytes(b); c = sqlite3.connect(f"file:{T / 'look.db'}?immutable=1", uri=True)
-    w = raw(v / "project.db-wal"); there_too = {int.from_bytes(w[i:i + 4], "big") for i in range(32, len(w) - 24, 4120)}
-    root = next(r for r, in c.execute("SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND rootpage > 1 ORDER BY rootpage DESC") if r not in there_too); c.close()
-    size = int.from_bytes(b[16:18], "big"); f = os.open(v / "project.db", os.O_RDWR); os.pwrite(f, b"\xee" * 64, (root - 1) * size); os.fsync(f); os.close(f); before = sums(p); say("  page", root, before)
+    # Every page of a table that the log has no newer version of. Its schema can't be read by SQLite as it is.
+    b, w = raw(v / "project.db"), raw(v / "project.db-wal"); size = int.from_bytes(b[16:18], "big"); there_too = {int.from_bytes(w[i:i + 4], "big") for i in range(32, len(w) - 24, 24 + size)}
+    pages = [n for n in range(2, len(b) // size + 1) if n not in there_too and b[(n - 1) * size] in (5, 13)]; f = os.open(v / "project.db", os.O_RDWR); [os.pwrite(f, b"\xee" * 64, (n - 1) * size) for n in pages]; os.fsync(f); os.close(f); before = sums(p); say("  pages", pages, before)
     h.kill(signal.SIGTERM); switch(MINE); h.start(); ran(MINE); o = p.unlock(); say("  this build: unlock", o.code, (o.err or "")[-300:], "kept:", left(p))
     names, err = boxes(p); say("  opens:", names, err); check("one that can't be put right stays shut, and says why", names is None and "put right" in err, err); say("  kept:", left(p), p.vault().get("kept")); check("its database is as it was", sums(p).get("project.db") == before["project.db"], (before, sums(p)))
     d = p.cozy("vault", "decrypt", "--json"); say("  decrypt:", d.code, (d.err or d.out)[-400:]); check("it isn't decrypted either", d.code != 0); p.unlock(); check("nor changed by that", sums(p).get("project.db") == before["project.db"], (before, sums(p)))
