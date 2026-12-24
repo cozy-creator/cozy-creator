@@ -2409,6 +2409,10 @@ pub(crate) struct LmBucketKey {
     expert_slots: Option<SlotLayers>,
 }
 
+/// A model as [`room_of`] works it out for: its config, its weights and adapters, whether it drafts,
+/// and the card's bytes.
+pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), bool, u64);
+
 /// What an input after the fixed ones binds.
 #[derive(Debug, Clone, Copy)]
 enum Bound {
@@ -7421,6 +7425,107 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
         && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
 }
 
+/// The tokens of a prompt a step is planned for by [`room_of`].
+const ROOM_PIECE: usize = 4096;
+
+/// [`Request::room`].
+pub(crate) fn room_of<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+) -> AuthorResult<Option<usize>> {
+    let own = configured_max_context_len(&host.slot_config_json(&session.role)?);
+    let (Some(limit), Some(card)) = (own, host.model_ceiling_bytes()) else { return Ok(own) };
+    // One piece fits wherever the model runs.
+    if session.consumed <= ROOM_PIECE || limit <= ROOM_PIECE {
+        return Ok(own);
+    }
+    let key = (session.config_digest, host.weights_revision(), session.state.head.is_some(), card);
+    if let Some(&room) = host.lm_rooms().and_then(|rooms| rooms.get(&key)) {
+        return Ok(Some(room));
+    }
+    let room = room_on_card(host, session, model, limit, card).unwrap_or_else(|why| {
+        tracing::warn!("how long a conversation fits this card isn't known: {why}");
+        limit
+    });
+    if let Some(rooms) = host.lm_rooms() {
+        rooms.insert(key, room);
+    }
+    Ok(Some(room))
+}
+
+/// Up to `limit` tokens. Plans a step at one to three lengths.
+fn room_on_card<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    limit: usize,
+    card: u64,
+) -> AuthorResult<usize> {
+    // The state, by the token, and what of it grows with none. Growing takes the largest value twice.
+    let (mut each, mut largest, mut fixed) = (0.0_f64, 0.0_f64, 0_u64);
+    let head = session.state.head.as_ref().map(|head| &head.state);
+    for state in [&session.state.target].into_iter().chain(head) {
+        for (keep, value) in state.kept.values() {
+            let bytes = value.desc().byte_len().unwrap_or(0);
+            match keep {
+                Keep::Rows => {
+                    let row = bytes as f64 / state.cap.max(1) as f64;
+                    (each, largest) = (each + row, largest.max(row));
+                }
+                Keep::Latest => fixed += bytes,
+            }
+        }
+    }
+    let mut takes = |room: usize| -> AuthorResult<(usize, [f64; 2])> {
+        let (ids, positions) = ([0; ROOM_PIECE], [0; ROOM_PIECE]);
+        let step = Step {
+            ids: &ids,
+            positions: &positions,
+            cursor: room - ROOM_PIECE,
+            out_rows: &[ROOM_PIECE as i32 - 1],
+            logits: true,
+            ..Step::default()
+        };
+        let mut recorded = record_step(host, session, model, &step, room, true, false)?;
+        if !recorded.in_place {
+            recorded = record_step(host, session, model, &step, room, false, false)?;
+        }
+        let (whole, least) = host.step_bytes(&recorded.graph)?;
+        let state = fixed as f64 + (each + largest) * room as f64;
+        Ok((room, [whole as f64 + state, least as f64 + state]))
+    };
+    let far = kv_bucket_capacity(limit.min(1 << 17));
+    let mut points = vec![takes(far)?];
+    if points[0].1[0] > card as f64 || far < limit {
+        if far / 2 > ROOM_PIECE {
+            points.insert(0, takes(kv_bucket_capacity(far / 2))?);
+        }
+        if points[0].1[0] > card as f64 {
+            points.insert(0, takes(ROOM_PIECE)?);
+        }
+    }
+    Ok(most_tokens(&points, card, limit))
+}
+
+/// How many tokens fit in `card` bytes, up to `limit`, by what each of `points` takes with all of the
+/// model's weights on the card and with as few as it runs with. The second counts only if the weights
+/// don't fit beside the shortest. What a step takes grows with the tokens, never slower than before.
+fn most_tokens(points: &[(usize, [f64; 2])], card: u64, limit: usize) -> usize {
+    let card = card as f64;
+    let by = usize::from(points[0].1[0] > card);
+    if points.last().is_some_and(|(tokens, takes)| *tokens >= limit && takes[by] <= card) {
+        return limit;
+    }
+    let shortest = points[0].0;
+    let segment = points.windows(2).rev().find(|ends| ends[0].1[by] <= card);
+    let room = segment.map_or(shortest as f64, |ends| {
+        let ((from, low), (to, high)) = ((ends[0].0 as f64, ends[0].1[by]), (ends[1].0 as f64, ends[1].1[by]));
+        if high <= low { limit as f64 } else { from + (to - from) * (card - low) / (high - low) }
+    });
+    (room as usize / 2048 * 2048).max(shortest).min(limit)
+}
+
 enum DecodeModeState {
     Lockstep {
         next_logits: Option<Vec<f32>>,
@@ -9805,6 +9910,28 @@ mod mtp_auto_tests {
         assert_eq!((auto.usage.drafted, auto.usage.accepted), (AUTO_DRAFT_K as u32, 0));
         let forced = run(DraftPolicy::Force(2), Some(stage)).unwrap();
         assert!(matches!(forced.stop, StopReason::Capacity { .. }), "{:?}", forced.stop);
+    }
+
+    /// The state grows with every token, what a step computes only from some length on.
+    #[test]
+    fn a_conversation_can_be_as_long_as_its_card_has_room_for() {
+        let takes = |tokens: usize| {
+            let step = 700e6_f64.max(170e6 + 17e3 * tokens as f64);
+            let all = 2e9 + 40e3 * tokens as f64 + step;
+            (tokens, [20e9 + all, 1e9 + all])
+        };
+        for (card, points, expected) in [
+            (60e9, &[65_536, 131_072][..], 262_144),
+            (26e9, &[65_536, 131_072], 65_536),
+            (24e9, &[4096, 65_536, 131_072], 26_624),
+            // The weights don't fit here whatever its length, so they're streamed.
+            (8e9, &[4096, 65_536, 131_072], 83_968),
+            (3e9, &[4096, 65_536, 131_072], 4096),
+        ] {
+            let points: Vec<_> = points.iter().map(|&tokens| takes(tokens)).collect();
+            assert_eq!(most_tokens(&points, card as u64, 262_144), expected, "{card}");
+        }
+        assert_eq!(most_tokens(&[takes(40_960)], 30e9 as u64, 40_960), 40_960);
     }
 
     #[test]
