@@ -12,7 +12,7 @@ use strassen_media::edit_frame::EditFrame;
 use crate::boundary::BoundaryWirePolicy;
 use crate::ctx::BoundReferenceRecord;
 use crate::entrypoint_pkg::{
-    EntrypointMountPlan, ImageDitPrepareSummary, ImageDitVaeKind, StagedMediaRegistration,
+    CustomSlotMountFn, EntrypointMountPlan, ImageDitPrepareSummary, StagedMediaRegistration,
     TypedEntrypointPackage,
 };
 use crate::geometry::{ImageCanvasSpec, author_edit_frame, validated_edit_frame};
@@ -397,7 +397,7 @@ pub fn resolved_ref_digests(
 pub fn image_dit_package<C, E>(
     spec: &'static ModelSpec,
     wire_policy: BoundaryWirePolicy,
-    vae_kind: ImageDitVaeKind,
+    vae_mount: CustomSlotMountFn,
     extract_dit_config: fn(&tensorfs::format::Component) -> std::result::Result<C, E>,
     te_max_layers: Option<usize>,
     te_fallback_template: Option<fn() -> TextEncodeRequest>,
@@ -412,7 +412,10 @@ where
         .with_wire_policy(wire_policy)
         .with_mount_plan(move |weights, _| {
             let plan = EntrypointMountPlan::image_dit(
-                vae_kind, extract_dit_config, te_max_layers, te_fallback_template,
+                std::sync::Arc::clone(&vae_mount),
+                extract_dit_config,
+                te_max_layers,
+                te_fallback_template,
             );
             Ok(if use_warm_key { plan.with_image_dit_warm_key(weights) } else { plan })
         })

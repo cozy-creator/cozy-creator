@@ -413,7 +413,7 @@ pub fn video_package() -> TypedEntrypointPackage {
         .with_entrypoint(&ORBIT_REGISTRATION, |i, ctx| {
             finalize_h3_hints(prepare_orbit_request(i, dims(ctx))?, ctx)
         })
-        .with_workload(ModelWorkload::H3Turbo)
+        .with_workload(ModelWorkload::VideoDit)
         .with_wire_policy(BoundaryWirePolicy {
             allow_dimensions: true,
             allow_turbo_steps_override: false,

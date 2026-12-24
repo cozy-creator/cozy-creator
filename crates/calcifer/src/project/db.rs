@@ -205,7 +205,7 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    let conn = Connection::open_with_flags(path, flags).map_err(|error| sql(path, error))?;
+    let conn = platform::durable::sealed::open(path, flags).map_err(|error| sql(path, error))?;
     conn.busy_timeout(WAIT).map_err(|error| sql(path, error))?;
     Ok(conn)
 }

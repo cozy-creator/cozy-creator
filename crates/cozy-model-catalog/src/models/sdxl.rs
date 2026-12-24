@@ -129,9 +129,9 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
     sdxl_aux_slot("controlnet", SlotKind::ControlNet, "xinsir/controlnet-union-sdxl-promax@0.1.0", "ControlNet", &["model"], &[("armed", &["model"])], Some("request.control.exists(c, c.strength > 0)")),
     sdxl_aux_slot("image_encoder", SlotKind::VisionEncoder, "laion/clip-vit-h-14-laion2b-s32b-b79k@0.1.0", "ImageEncoder", &["model"], &[("tokens", &["model"])], Some(NEEDS_REF_IMAGE)),
     sdxl_aux_slot("ip_adapter", SlotKind::Checkpoint, "h94/ip-adapter-plus-sdxl-vit-h@0.1.0", "IPAdapter", &["model"], &[("armed", &["model"]), ("tokens", &["model"])], Some(NEEDS_REF_IMAGE)),
-    sdxl_aux_slot("face_identity", SlotKind::Checkpoint, "deepinsight/buffalo-l@0.1.0", "FaceRecognizer", &["recognition"], &[("identities", &["recognition"])], None),
-    sdxl_aux_slot("face_adapter", SlotKind::Checkpoint, "h94/ip-adapter-faceid-plusv2-sdxl@0.1.0", "FaceIDAdapter", &["image_proj", "ip_adapter"], &[("armed", &["ip_adapter"]), ("tokens", &["image_proj"])], None),
-    sdxl_aux_slot("face_lora", SlotKind::Lora, "h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.0", "FaceLoRA", &["unet"], &[("applied", &["unet"])], None),
+    sdxl_aux_slot("face_identity", SlotKind::Checkpoint, "deepinsight/buffalo-l@0.1.1", "FaceRecognizer", &["recognition"], &[("identities", &["recognition"])], None),
+    sdxl_aux_slot("face_adapter", SlotKind::Checkpoint, "h94/ip-adapter-faceid-plusv2-sdxl@0.1.1", "FaceIDAdapter", &["image_proj", "ip_adapter"], &[("armed", &["ip_adapter"]), ("tokens", &["image_proj"])], None),
+    sdxl_aux_slot("face_lora", SlotKind::Lora, "h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.1", "FaceLoRA", &["unet"], &[("applied", &["unet"])], None),
 ];
 
 const UPSCALE_SLOTS: &[SlotSpec] = &[MODEL_SLOT];

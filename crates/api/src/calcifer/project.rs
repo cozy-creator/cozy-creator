@@ -1565,6 +1565,9 @@ pub struct Moved {
     /// Where the trash keeps it, when the OS says (not the Windows Recycle Bin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed: Option<PathBuf>,
+    /// Deleted: a line for each copy from an earlier storage change that Cozy had kept, as the project's record of them goes with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// `POST /v1/projects/{id}/rename`: box `from` called `to`, with its versions, its canvas row and every `<from>` in the
@@ -1931,8 +1934,8 @@ pub struct VaultStatus {
     /// open); empty: not said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub holding: String,
-    /// A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
-    /// delete: said for as long as the copy is there.
+    /// A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
+    /// next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
 }
@@ -1978,6 +1981,9 @@ pub struct VaultChanged {
     /// What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed: Option<String>,
+    /// Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished: Option<String>,
     /// What a lock says when another program holds this computer's project index open: the project's id stays in the index's
     /// write log until that program closes (xs-220).
     #[serde(default, skip_serializing_if = "Option::is_none")]

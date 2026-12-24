@@ -2610,7 +2610,11 @@ path: string,
 /**
  * Where the trash keeps it, when the OS says (not the Windows Recycle Bin).
  */
-trashed?: string | null, };
+trashed?: string | null,
+/**
+ * Deleted: a line for each copy from an earlier storage change that Cozy had kept, as the project's record of them goes with it.
+ */
+kept?: Array<string>, };
 
 /**
  * One requested project's refusal, independent of the other projects on the same stream.
@@ -4083,6 +4087,10 @@ deferred?: Array<string>,
  */
 owed?: string | null,
 /**
+ * Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.
+ */
+unfinished?: string | null,
+/**
  * What a lock says when another program holds this computer's project index open: the project's id stays in the index's
  * write log until that program closes (xs-220).
  */
@@ -4113,8 +4121,8 @@ state: string, path: string, view?: string | null, expires_at_ms?: number | null
  */
 holding?: string,
 /**
- * A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
- * delete: said for as long as the copy is there.
+ * A line for each copy from an earlier storage change, for as long as it's there: one still in the project's folder, which its
+ * next unlock removes, or one Cozy moved out beside it, for the person to check and delete.
  */
 kept?: Array<string>, };
 
