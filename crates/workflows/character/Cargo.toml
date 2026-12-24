@@ -13,7 +13,6 @@ cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 qwen-image-2 = { path = "../../models/qwen-image-2" }
 qwen-lm = { path = "../../models/qwen-lm" }
-upscale-dat2 = { path = "../../models/upscale-dat2" }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }

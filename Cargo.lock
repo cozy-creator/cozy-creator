@@ -568,7 +568,6 @@ dependencies = [
  "strassen",
  "strassen-media",
  "strassen-model",
- "upscale-dat2",
 ]
 
 [[package]]

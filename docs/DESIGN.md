@@ -174,6 +174,10 @@ A native package runs its child functions in its own process, so Engine binds th
 
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
+### Character preparation
+
+The Character workflow uses the same crop from the original photograph at every size. It passes the crop directly to the sheet generator and to background removal for the separate identity reference. The caller can supply a better original if the face is small. No super-resolution model runs implicitly.
+
 ### Reusable results
 
 A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.

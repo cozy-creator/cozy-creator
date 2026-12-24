@@ -65,7 +65,6 @@ const ENTRIES: &[EntrypointSpec] = &[
         .with_calls(&[
             ASK,
             IMAGE,
-            call("upscale-models", "upscale_image", true),
             call("character", "crop", false),
             call("birefnet", "remove_background", true),
         ])

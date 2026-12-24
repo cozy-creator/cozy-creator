@@ -7,7 +7,6 @@ use cozy_model_catalog::models::{
     character::{CropInput, LookInput, PrepareInput, SPEC},
     qwen_image_2::ImageInput,
     qwen4::AskInput,
-    upscale_models::UpscaleImageInput,
 };
 use cozy_plugin_spec::{ModelInputs as _, StagedMedia};
 use serde::{Deserialize, Serialize};
@@ -103,21 +102,7 @@ async fn draw(
 #[entrypoint(package = "_/character")]
 async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let photos = photos::select(req, input.images.len()).await?;
-    let mut head = photos.head.staged_ref();
-    if photos.head.width().max(photos.head.height()) < 512 {
-        req.stage("Enhancing a small head crop");
-        let input = UpscaleImageInput {
-            image: StagedMedia::new(head.clone()).map_err(invalid)?,
-            resolution: "1080p".into(),
-        };
-        match req.spawn(upscale_dat2::UPSCALE_IMAGE, input).await {
-            Ok(image) => head = image.staged_ref(),
-            Err(err) => {
-                req.check_cancelled()?;
-                req.warn(json!({"message":format!("Kept the original crop because upscaling failed: {err}")}));
-            }
-        }
-    }
+    let head = photos.head.staged_ref();
     req.stage("Generating front and back");
     let body = draw(
         req,
