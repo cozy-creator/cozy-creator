@@ -194,6 +194,8 @@ The [ordered package list](../crates/cozy-model-catalog/src/models/mod.rs) decla
 
 The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) imports [typed inputs and metadata](../crates/models/flux-3-klein/src/catalog.rs) and supplies its conversion recipes. Both are required Rust sources under `crates/`. A missing input fails compilation. Models without conversions need no recipe. No model library, directory scan or custom build step is required to read the catalog.
 
+Calcifer binds project prompts against the selected tool’s declared inputs. When a tool requires a single video `plate`, `<Edit:Video1>` supplies that source clip just like `<plate:Video1>`. Both spellings preserve take numbers and frame ranges, reject conflicting plates and leave the clip out of the prompt’s reference list. This binding does not choose a tool or an edit mode.
+
 #### Self-description (cr-426)
 
 `cozy __cozy_runtime --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application, revision, 16-hex `schema_hash`, and update time. Step A+B (`#5526`) landed `api::registry::Registry`, `engine::registry::Builtins`, and `GET /v1/packages` fed by `--describe` (replacing `native_executor`'s duplicate describe cache) and moved `crates/cozy-runtime/src/server.rs` off `api::builtins` across all 11 migrated built-in packages (`#5524`). The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) tracks Step C (moving Calcifer & CLI consumers onto `GET /v1/packages`) and deleting `CATALOG`.
