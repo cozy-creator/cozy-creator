@@ -234,7 +234,7 @@ fn browser(method: &Method, path: &str, headers: &HeaderMap) -> Option<Option<Cl
 /// Owner decision (2026-12-23): "just use the same security system / security boundary as regular requests, when using the responses-api".
 pub(crate) async fn admitted(api: &Api, peer: &Peer, method: &Method, path: &str, route: &str, headers: &HeaderMap) -> Result<Client, Refusal> {
     own_user(peer).await?;
-    let app = [crate::responses::CREATE, crate::responses::MODELS].contains(&route);
+    let app = [crate::responses::CREATE, crate::responses::COMPACT, crate::responses::MODELS].contains(&route);
     let (code, said) = match (browser(method, path, headers), bearer(headers)) {
         (Some(None), _) => ("not_own_page", "Calcifer's API answers its own page only: not another site, another port, an extension, or a URL opened directly"),
         (None, _) if app => return Ok(Client::Native),
