@@ -56,7 +56,7 @@ const fn call(package: &'static str, function: &'static str, gpu: bool) -> CallS
 }
 const ASK: CallSpec = call("qwen4", "ask", true);
 const IMAGE: CallSpec = call("qwen-image-2", "image", true);
-const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
+const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"identity","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
 const PICTURE: &str = r#"{"fields":[{"name":"image","type":{"asset":"image"}}]}"#;
 const ENTRIES: &[EntrypointSpec] = &[
     entrypoint_spec::<PrepareInput>(OutputKind::Multi)
@@ -67,6 +67,7 @@ const ENTRIES: &[EntrypointSpec] = &[
             IMAGE,
             call("upscale-models", "upscale_image", true),
             call("character", "crop", false),
+            call("birefnet", "remove_background", true),
         ])
         .with_result_json(SHEETS),
     entrypoint_spec::<LookInput>(OutputKind::Image)

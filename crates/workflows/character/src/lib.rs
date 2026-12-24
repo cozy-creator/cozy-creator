@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use cozy_model_catalog::models::{
+    birefnet::RemoveBackgroundInput,
     character::{CropInput, LookInput, PrepareInput, SPEC},
     qwen_image_2::ImageInput,
     qwen4::AskInput,
@@ -20,6 +21,8 @@ mod photos;
 pub struct Sheets {
     pub body: Image,
     pub face: Image,
+    /// Original photographic crop, independent of generated expression panels.
+    pub identity: Image,
     pub description: String,
 }
 
@@ -163,7 +166,23 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
             String::new()
         }
     };
+    // Never use generated expressions or a super-resolved face as identity evidence.
+    req.stage("Isolating the original portrait");
+    let cutout = RemoveBackgroundInput {
+        image: StagedMedia::new(photos.head.staged_ref()).map_err(invalid)?,
+        output_mode: "white".into(),
+        output_format: "png".into(),
+    };
+    let identity = match req.spawn(birefnet::REMOVE_BACKGROUND, cutout).await {
+        Ok(image) => image,
+        Err(err) => {
+            req.check_cancelled()?;
+            req.warn(json!({"message":format!("Kept the original crop because background removal failed: {err}")}));
+            photos.head
+        }
+    };
     Ok(Sheets {
+        identity,
         body,
         face,
         description,

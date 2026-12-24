@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+birefnet = { path = "../../models/birefnet" }
 cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 qwen-image-2 = { path = "../../models/qwen-image-2" }
