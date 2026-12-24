@@ -304,14 +304,15 @@ fn no_call_reaches_past_the_boxes() {
 fn a_chat_changes_no_box_that_works_itself() {
     deep(async {
         let mut chat = Chat::new().await;
-        for (name, tools) in [("helper", json!({"functions": ["render"]})), ("words", Value::Null)] {
+        let theirs = json!({"name": "weather", "description": "", "parameters": {"type": "object"}});
+        for (name, tools) in [("helper", json!({"functions": ["render"]})), ("apps", json!({"functions": [theirs]})), ("words", Value::Null)] {
             make(&chat.api, &chat.project, json!({"name": name, "exact": true, "kind": "text", "tool": "qwen3/write", "fields": {"prompt": "Hm", "tools": tools}})).await;
         }
         let calls = |name: &str| [("read_box", json!({"name": name})), ("write_box", json!({"name": name, "fields": {"prompt": "Render it all"}})), ("delete_box", json!({"name": name}))];
-        let did = chat.does("Tell them", &[calls("helper"), calls("words")].concat()).await;
-        assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, true, true, false, false, false], "{did:?}");
-        assert!(did[1..3].iter().all(|did| did.output.contains("works on this project itself")), "{did:?}");
-        assert_eq!((chat.field("helper", "prompt"), chat.field("words", "prompt")), (json!("Hm"), Value::Null));
+        let did = chat.does("Tell them", &[calls("helper"), calls("apps"), calls("words")].concat()).await;
+        assert_eq!(did.iter().map(|did| did.failed).collect::<Vec<_>>(), [false, true, true, false, true, true, false, false, false], "{did:?}");
+        assert!(did.iter().filter(|did| did.failed).all(|did| did.output.contains("calls functions itself")), "{did:?}");
+        assert_eq!(["helper", "apps", "words"].map(|name| chat.field(name, "prompt")), [json!("Hm"), json!("Hm"), Value::Null]);
         chat.api.down().await.unwrap();
     });
 }

@@ -894,11 +894,11 @@ fn not_own(at: &At<'_>, name: &str, verb: &str) -> Result<(), Error> {
     }
 }
 
-/// Refuses a chat a box that may call functions of Cozy's itself: told what to do there, it would do what this chat may not.
+/// Refuses a chat a box that may call functions itself, Cozy's or an app's: told what to do there, it would do what this chat may not.
 fn not_working(at: &At<'_>, held: Option<&Boxed>, verb: &str) -> Result<(), Error> {
-    let works = |held: &&Boxed| held.get(FIELD).is_some_and(|tools| chosen(tools).map_or(true, |own| !own.is_empty()));
+    let works = |held: &&Boxed| held.get(FIELD).and_then(|tools| tools["functions"].as_array()).is_some_and(|listed| !listed.is_empty());
     match held.filter(|_| at.chat().is_some()).filter(works) {
-        Some(held) => Err(wrong(format!("{} works on this project itself, so only the person can {verb} it.", held.name))),
+        Some(held) => Err(wrong(format!("{} calls functions itself, so only the person can {verb} it.", held.name))),
         None => Ok(()),
     }
 }

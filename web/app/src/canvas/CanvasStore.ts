@@ -54,7 +54,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
-import { branch, chatField, endOf, ownFunctions, type Turn, turnsOf } from "./chat"
+import { branch, chatField, endOf, ownFunctions, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -3136,11 +3136,13 @@ export class CanvasStore {
     }
   }
 
-  /** Stops `turn` being answered. What it said stays; with nothing said yet, its question does. */
+  /** Stops `turn` being answered. What it said stays; with nothing said yet, its question does, if someone asked one. */
   stopAsking(name: string, turn: Turn) {
     const rec = this.get(name)
     if (!rec) return
-    if (!rec.ui.chat?.sent?.some((one) => one.take === turn.id) && turn.asked) {
+    if (wentOn(turn)) {
+      this.patchUi(name, { chat: { ...rec.ui.chat, end: turn.after } })
+    } else if (!rec.ui.chat?.sent?.some((one) => one.take === turn.id) && turn.asked) {
       const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
       this.patchUi(name, { chat: { ...rec.ui.chat, sent: [...(rec.ui.chat?.sent ?? []), { take: turn.id, asked: turn.asked, after: turn.after, at }] } })
     }
