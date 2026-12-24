@@ -20524,9 +20524,8 @@ fn launch_cuda_moe_packed_ggml(
     }
     let rw_ptr = resolve_cuda_weight_ptr(state, router_weight, weight_slot)?;
     let rw_dt = weight_dtype(router_weight)?;
-    if rw_dt == DType::F32 {
-        cuda.dtod_async(rw_f32, rw_ptr, experts * in_features * 4)
-            .map_err(|e| map_strassen_err(node_name, 0, e))?;
+    let rw_f32 = if rw_dt == DType::F32 {
+        rw_ptr
     } else {
         cuda.ops()
             .cast_dtype(
@@ -20538,7 +20537,8 @@ fn launch_cuda_moe_packed_ggml(
                 stream,
             )
             .map_err(|e| map_strassen_err(node_name, 0, e))?;
-    }
+        rw_f32
+    };
     cuda.cublas()
         .linear_f32(
             x_f32,
