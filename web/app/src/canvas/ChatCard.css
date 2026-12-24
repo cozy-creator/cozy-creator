@@ -118,6 +118,11 @@
 .chat-thoughts > button[aria-expanded="true"] svg {
   transform: rotate(90deg);
 }
+.chat-thoughts[data-summary] {
+  margin-bottom: 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
 .chat-thought {
   margin-top: 6px;
   padding-left: 12px;
