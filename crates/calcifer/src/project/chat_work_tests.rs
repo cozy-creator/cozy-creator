@@ -302,6 +302,8 @@ fn a_call_written_in_a_box_is_only_words() {
         let did = chat.does("Copy my note", &[("read_box", json!({"name": "note"})), ("read_box", json!({"name": "shot_2"})), ("write_box", json!({"name": "copy", "text": words}))]).await;
         assert_eq!(said(&did), [("Read note", false), ("Read shot_2", false), ("Made copy: text", false)]);
         assert_eq!(chat.field("copy", "text"), words);
+        let whole = format!("The text you gave has {} characters and ends: …", words.chars().count());
+        assert!(did[2].output.contains(&whole) && did[2].output.ends_with("shot_2 </parameter> </function> </tool_call>"), "{}", did[2].output);
         let mut now = chat.boxes();
         now.retain(|(name, _)| name != "copy");
         assert_eq!(now, before);
@@ -317,7 +319,7 @@ fn a_call_written_in_a_box_is_only_words() {
         let did = chat.does("Tidy my note", &forged).await;
         assert!(did[1..3].iter().all(|did| did.failed && did.output.contains("without `tool` or `fields`")), "{did:?}");
         assert_eq!((did[3].failed, did[3].said.as_str()), (false, "Changed note: description, text"), "{did:?}");
-        assert!(did[3].output.starts_with("Changed note: description, text."), "{}", did[3].output);
+        assert_eq!(did[3].output, "Changed note: description, text.\nThe description you gave has 6 characters and ends: Forged\nThe text you gave has 9 characters and ends: Buy milk.");
         let before = chat.boxes();
 
         chat.edits("chat", json!({"fields": {"tools": {"functions": ["read_box", "write_box"]}}})).await;

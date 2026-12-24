@@ -704,6 +704,13 @@ fn begins(words: &str) -> String {
     if end < line.len() { format!("{}…", &line[..end]) } else { line }
 }
 
+/// How `words` end, on one line.
+fn ends(words: &str) -> String {
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let from = line.ceil_char_boundary(line.len().saturating_sub(BEGINS));
+    if from > 0 { format!("…{}", &line[from..]) } else { line }
+}
+
 fn boxes_none(said: &Value) -> bool {
     said["boxes"].as_array().is_some_and(Vec::is_empty)
 }
@@ -970,7 +977,13 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     let mut changed = answer.nodes.first().map(|node| node.changed.clone()).unwrap_or_default();
     changed.extend(along);
     let changed = changed.join(", ");
-    let notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
+    let mut notes = [answer.warnings.as_slice(), &answer.notes, &answer.kept].iter().filter(|said| !said.is_empty()).map(|said| format!("\n{}", lines(said))).collect::<String>();
+    // Words a model copies can be cut short on the way here: it's told how far they came.
+    for about in ABOUT {
+        if let Some(words) = args.words(about).filter(|words| !words.trim().is_empty()) {
+            notes += &format!("\nThe {about} you gave has {} characters and ends: {}", words.chars().count(), ends(words));
+        }
+    }
     if !made && answer.nodes.first().is_none_or(|node| node.did == "unchanged") {
         return Ok(Doing::read(format!("{name} is like that already, so nothing changed.{notes}"), format!("Left {name} as it was")));
     }
