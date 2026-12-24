@@ -1336,6 +1336,7 @@ mod streaming_policy_tests {
         OpGraph {
             values: Vec::new(),
             inputs: Vec::new(),
+            in_place: Default::default(),
             outputs: Vec::new(),
             states: Vec::new(),
             nodes: Vec::new(),

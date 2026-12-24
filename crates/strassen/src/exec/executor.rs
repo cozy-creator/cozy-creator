@@ -605,6 +605,21 @@ pub fn execute_plan_with_bindings<B: ExecBackend>(
     execute_plan_inner(graph, plan, backend, inputs, output_bindings, true)
 }
 
+/// A plan has no room for an `in_place` input: it is read where it is, or not at all.
+pub(super) fn refuse_away_from_its_place(
+    graph: &OpGraph,
+    val: ValId,
+    input: &ExecInput<'_>,
+) -> Result<(), ExecError> {
+    if graph.in_place.contains(&val) && !matches!(input, ExecInput::DeviceDirect(_)) {
+        return Err(ExecError::Backend {
+            context: format!("input {val}"),
+            detail: "it is planned in place and must be bound there".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_plan_inner<B: ExecBackend>(
     graph: &OpGraph,
     plan: &CompiledPlan,
@@ -642,6 +657,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
             })?;
             slice.len
         };
+        refuse_away_from_its_place(graph, inp_val, input)?;
         match input {
             ExecInput::Host(bytes) => {
                 let expected = usize::try_from(expected_u64).map_err(|_| ExecError::Backend {

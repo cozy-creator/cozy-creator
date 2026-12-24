@@ -39,7 +39,9 @@ use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing};
 use crate::exec::executor::execute_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan_inner, gelu_erf};
 #[cfg(feature = "cuda")]
-use crate::exec::executor::{export_bound_outputs, release_exported_device_outputs};
+use crate::exec::executor::{
+    export_bound_outputs, refuse_away_from_its_place, release_exported_device_outputs,
+};
 use crate::exec::graph::{
     AttentionMask, AttnBiasKind, AttnSegKind, DType, ElementwiseOp, FfnAct, GGML_WEIGHT_TAIL_BYTES,
     GateMode, GraphFingerprint, Layout, MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind,
@@ -2507,6 +2509,7 @@ impl LiveExecBackend {
                         context: format!("input {inp_val}"),
                         detail: "missing planned arena slice".to_owned(),
                     })?;
+            refuse_away_from_its_place(graph, inp_val, input)?;
             match input {
                 ExecInput::Host(bytes) => {
                     let expected = usize::try_from(slice.len).map_err(|_| ExecError::Backend {
@@ -9607,6 +9610,12 @@ impl ExecBackend for LiveExecBackend {
             state.direct_device_input_ptrs.insert(val_id, ptr);
             self.sync_tensor_store_stats();
             return Ok(());
+        }
+        if slice.is_outside() {
+            return Err(ExecError::Backend {
+                context: "bind_direct_device_input".to_owned(),
+                detail: "an input the plan has no room for isn't on the card".to_owned(),
+            });
         }
         self.copy_device_input(slice, expected_desc, handle)
     }
@@ -28724,6 +28733,60 @@ mod cr444_runtime_safety_tests {
         be.execute_bound_plan(&g, &plan, &ins, &BTreeMap::new(), true, false).unwrap();
         assert!(!be.tensor_store.is_in_host_ram_tier(&state).unwrap());
         assert!(be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
+    }
+
+    #[test]
+    fn an_input_planned_in_place_has_no_room_and_no_other_place() {
+        let desc = TensorDesc::contiguous([1, 4096], DType::F32);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", desc.clone());
+        let y = gb.push_op(
+            "add",
+            OpKind::Elementwise(ElementwiseOp::Add),
+            vec![x, x],
+            vec![("y".to_owned(), desc.clone())],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        gb.mark_output(y);
+        let copied = gb.finish().unwrap();
+        let in_place = copied.clone().with_in_place(BTreeSet::from([x]));
+        assert_ne!(copied.fingerprint, in_place.fingerprint);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan = |g: &OpGraph| {
+            let ladder = compile_plan_ladder(g, ExecTarget::CpuRef, &budget).unwrap();
+            ladder.primary().unwrap().clone()
+        };
+        assert_eq!(plan(&copied).arena.total_arena_bytes, 2 * 4 * 4096);
+        let plan = plan(&in_place);
+        assert_eq!(plan.arena.total_arena_bytes, 4 * 4096);
+
+        let mut be = LiveExecBackend::with_config(
+            Engine::cpu(SmArch::Sm120),
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                ..LiveBackendConfig::default()
+            },
+        );
+        let bytes = vec![0; 4 * 4096];
+        let held = be.import_tensor(desc, &bytes).unwrap();
+        // Read where it is by a GPU's kernels only, and never copied to where there is no room.
+        for input in [
+            ExecInput::Host(&bytes),
+            ExecInput::Device(held.clone()),
+            ExecInput::DeviceDirect(held),
+        ] {
+            let ins = BTreeMap::from([(x, input)]);
+            let ran = be.execute_bound_plan(&in_place, &plan, &ins, &BTreeMap::new(), true, false);
+            assert!(matches!(ran, Err(ExecError::Backend { .. })));
+        }
     }
 
     /// Q1 Option-B: persistent request tensors exceeding `oom_limit_bytes` move automatically

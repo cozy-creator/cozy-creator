@@ -561,6 +561,8 @@ let y = kv.recurrent(o, layer, "average", desc, |last| {
 })?;
 ```
 
+On a card the kernels read and write these buffers where they are. The recorded graph names them (`OpGraph::in_place`), and its plan has no room for them: bound any other way, a step is refused (`cr-529`).
+
 A buffer that a fork or a saved prompt also holds is copied before the next write. When part of a draft is rejected, a `recurrent` value is put back and the kept tokens are read again: right for any step, but slower than a kernel that leaves a copy after each token, as those of `history` and `delta_net` do.
 
 - [Shared LLM entrypoints](../crates/strassen-model/src/llm_entrypoint.rs) handle conversations, interleaved media, video sampling, draft policy, streaming and completion metadata. Changes to chat preparation and streaming belong here.

@@ -281,7 +281,7 @@ fn check_slice_in_backing(
     context: &str,
 ) -> Result<(u64, u64), CheckError> {
     let (start, end) = slice_range(slice, context)?;
-    if slice.len > 0 && end > arena_backing_bytes {
+    if slice.len > 0 && !slice.is_outside() && end > arena_backing_bytes {
         return Err(CheckError::BackingOutOfBounds {
             context: context.to_owned(),
             required_bytes: end,
@@ -555,6 +555,11 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         });
     }
     for (&val_id, slice) in &plan.arena.value_slices {
+        if slice.is_outside() != (graph.in_place.contains(&val_id) && graph.inputs.contains(&val_id)) {
+            return Err(CheckError::InvalidVmmReservation {
+                context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
+            });
+        }
         let _ = check_slice_in_backing(
             slice,
             arena_backing_bytes,
@@ -995,7 +1000,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 arena_backing_bytes,
                 &format!("graph input {inp_val}"),
             )?;
-            if end > peak_verified_arena_bytes {
+            if !slice.is_outside() && end > peak_verified_arena_bytes {
                 peak_verified_arena_bytes = end;
             }
             for (&other_val, other_slice) in &live_slices {

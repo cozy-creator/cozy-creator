@@ -6706,7 +6706,16 @@ fn record_step<'r>(
                 detail: format!("nothing to bind input {name:?} to"),
             })
     });
-    let bound = bound.collect::<AuthorResult<_>>()?;
+    let bound = bound.collect::<AuthorResult<Vec<_>>>()?;
+    let stays = |bound: &Bound| match *bound {
+        // A value that is replaced at every step has no place of its own to be read from.
+        Bound::Kept(i) => direct && kept[i].left != Left::Whole,
+        Bound::Copies(_) => true,
+        Bound::Ple(_) | Bound::Window(_) => false,
+    };
+    let stay = graph.inputs[descs.len()..].iter().zip(&bound).filter(|(_, bound)| stays(bound));
+    let stay = stay.map(|(&input, _)| input).collect();
+    let graph = graph.with_in_place(stay);
     let recorded = Arc::new(RecordedLmGraph {
         graph,
         kept,
@@ -6868,16 +6877,14 @@ fn keep_step<'r>(
         inputs.extend(em.deepstack.values().map(|(h, _)| FastGraphInput::Device(*h)));
     }
     let mut looked_up = looked_up.iter();
-    for bound in &recorded.bound {
+    let named = &graph.inputs[inputs.len()..];
+    for (bound, input) in recorded.bound.iter().zip(named) {
         inputs.push(match *bound {
             Bound::Kept(i) => {
-                let k = &recorded.kept[i];
-                let handle = state.kept[&k.key].1.handle_id();
-                // A value that is replaced at every step has no place of its own to be read from.
-                if direct && k.left != Left::Whole {
-                    FastGraphInput::DeviceDirect(handle)
-                } else {
-                    FastGraphInput::Device(handle)
+                let handle = state.kept[&recorded.kept[i].key].1.handle_id();
+                match graph.in_place.contains(input) {
+                    true => FastGraphInput::DeviceDirect(handle),
+                    false => FastGraphInput::Device(handle),
                 }
             }
             Bound::Copies(i) => {
