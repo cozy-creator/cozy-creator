@@ -1,6 +1,9 @@
 //! Built-in model specification for `_/face-identity`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use cozy_plugin_spec::{
+    EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind, SlotKind,
+    SlotSpec, StagedMedia, entrypoint_spec,
+};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "extract_faces", summary = "Detect faces in reference images and return cropped, upscaled face portraits.")]
@@ -43,103 +46,46 @@ pub struct SwapFaceInput {
     pub max_faces: i64,
 }
 
-const EXTRACT_FACES_SLOTS: &[SlotSpec] = &[
+const fn face_slot(
+    name: &'static str,
+    kind: SlotKind,
+    required: bool,
+    default_ref: Option<&'static str>,
+    class: &'static str,
+    components: &'static [&'static str],
+    component_use: &'static [(&'static str, &'static [&'static str])],
+) -> SlotSpec {
     SlotSpec {
-        name: "face_detector",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("opencv/yunet-2023mar@0.1.0"),
-        class: Some("FaceDetector"),
-        components: &["face_detector"],
-        component_use: &[
-            ("detect", &["face_detector"]),
-        ],
+        name,
+        kind,
+        required,
+        default_ref,
+        class: Some(class),
+        components,
+        component_use,
         loras: Some(&[]),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY
-    },
-];
+    }
+}
 
-const REFINE_FACES_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "face_detector",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("opencv/yunet-2023mar@0.1.0"),
-        class: Some("FaceDetector"),
-        components: &["face_detector"],
-        component_use: &[
-            ("detect", &["face_detector"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "face_embedder",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("fal/auraface@0.1.0"),
-        class: Some("FaceEmbedder"),
-        components: &["face_embedder"],
-        component_use: &[
-            ("embed", &["face_embedder"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-];
+const FACE_DETECTOR_SLOT: SlotSpec = face_slot(
+    "face_detector", SlotKind::VisionEncoder, true, Some("opencv/yunet-2023mar@0.1.0"),
+    "FaceDetector", &["face_detector"], &[("detect", &["face_detector"])],
+);
+const FACE_EMBEDDER_SLOT: SlotSpec = face_slot(
+    "face_embedder", SlotKind::VisionEncoder, true, Some("fal/auraface@0.1.0"),
+    "FaceEmbedder", &["face_embedder"], &[("embed", &["face_embedder"])],
+);
+const FACE_SWAPPER_SLOT: SlotSpec = face_slot(
+    "face_swapper", SlotKind::Upsampler, false, None,
+    "FaceSwapper", &["face_swapper"], &[("swap", &["face_swapper"])],
+);
 
-const SWAP_FACE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "face_detector",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("opencv/yunet-2023mar@0.1.0"),
-        class: Some("FaceDetector"),
-        components: &["face_detector"],
-        component_use: &[
-            ("detect", &["face_detector"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "face_embedder",
-        kind: SlotKind::VisionEncoder,
-        required: true,
-        default_ref: Some("fal/auraface@0.1.0"),
-        class: Some("FaceEmbedder"),
-        components: &["face_embedder"],
-        component_use: &[
-            ("embed", &["face_embedder"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "face_swapper",
-        kind: SlotKind::Upsampler,
-        required: false,
-        class: Some("FaceSwapper"),
-        components: &["face_swapper"],
-        component_use: &[
-            ("swap", &["face_swapper"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-];
+const EXTRACT_FACES_SLOTS: &[SlotSpec] = &[FACE_DETECTOR_SLOT];
+const REFINE_FACES_SLOTS: &[SlotSpec] = &[FACE_DETECTOR_SLOT, FACE_EMBEDDER_SLOT];
+const SWAP_FACE_SLOTS: &[SlotSpec] = &[FACE_DETECTOR_SLOT, FACE_EMBEDDER_SLOT, FACE_SWAPPER_SLOT];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<ExtractFacesInput>(OutputKind::Multi)
