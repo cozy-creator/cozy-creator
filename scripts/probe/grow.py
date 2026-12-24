@@ -8,7 +8,8 @@ for side in ("COZY_MINE", "COZY_RC"):
         area = p.dir / ".vault-machine"; n, b = collections.Counter(), collections.Counter()
         kind = lambda c: ":".join(x for x in c.split(":") if not x.isdigit() and len(x) < 20)
         if side == "COZY_MINE":
-            for c, size in sqlite3.connect(area / "objects.sqlite3").execute("select context,length(body) from payloads"): n[kind(c)] += 1; b[kind(c)] += size
+            db = sqlite3.connect(area / "objects.sqlite3"); got = db.execute("select context,length(body) from payloads").fetchall(); db.close()  # or its lock keeps the engine out
+            for c, size in got: n[kind(c)] += 1; b[kind(c)] += size
         else:
             for f in (area / "journal").glob("*"): j = json.loads(f.read_text()); n[kind(j["context"])] += 1; b[kind(j["context"])] += f.stat().st_size
         return n, b, sum(f.stat().st_size for f in area.glob("objects.sqlite3*"))

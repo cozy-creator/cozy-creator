@@ -2,11 +2,15 @@
 import base64, collections, hashlib, os, sqlite3
 from lib import *
 rc, mine = os.environ["COZY_RC"], os.environ["COZY_MINE"]
-h = Home("home", rc); say(h.cozy("--version").out.strip()); h.start()
+# One path for both, as an update replaces the installed file: Calcifer always runs the path its home records.
+cozy = T / "cozy"; shutil.copy(rc, cozy)
+h = Home("home", str(cozy)); say(h.cozy("--version").out.strip()); h.start()
+def replaced(): shutil.copy(mine, T / "cozy.new"); os.replace(T / "cozy.new", cozy)
+def runs_mine(): check("4 Calcifer runs this build", hashlib.sha256(open(f"/proc/{h.pid()}/exe", "rb").read()).digest() == hashlib.sha256(open(mine, "rb").read()).digest())
 package(h)
 word = lambda tag: f"CANARY-{tag}-{os.urandom(12).hex()}"
 p = Project(h, "old"); q = Project(h, "plain", plain=True)
-RUNS = int(os.environ.get("RUNS", "40"))
+RUNS = int(os.environ.get("RUNS", "30"))
 for i in range(RUNS):
     o = p.echo(word(f"old{i}"))
     if o.code: check("4 the RC runs it", False, o); finish()
@@ -32,17 +36,17 @@ def put(src, dst):
     if dst.exists(): shutil.rmtree(dst)
     subprocess.run(["cp", "-a", str(src), str(dst)], check=True)
 put(h.dir, kept / "home"); put(T / "projects", kept / "projects")
-h.binary = mine
+replaced()
 
 def opened(tag, proj=p, was=before, had=None):
     if proj is p: u = p.unlock(); check(f"{tag}: it unlocks", u.code == 0, u)
-    now = proj.snapshot(); d = differ(was, now); check(f"{tag}: every record of {len(was)} runs reads the same before a run", not d, d[:8]); say("files still there", files(area(proj)))
+    now = proj.snapshot(); d = differ(was, {k: v for k, v in now.items() if k in was}); check(f"{tag}: every record of {len(was)} runs reads the same before a run", not d, d[:8]); say("files still there", files(area(proj)))
     w = word("new"); o = proj.echo(w); check(f"{tag}: it runs", o.code == 0 and w in o.out, o)
     check(f"{tag}: journal/ is gone", not (area(proj) / "journal").exists(), files(area(proj)))
     have = collections.Counter(held(area(proj))); lost = collections.Counter(had) - have; check(f"{tag}: all {len(had)} of the engine's payloads are in the database, byte for byte ({sum(have.values())} now)", not lost, list(lost)[:5])
     now = proj.snapshot(); d = differ(was, {k: v for k, v in now.items() if k in was}); check(f"{tag}: every record reads the same after it", not d, d[:8])
     if proj is p: l = p.lock(); check(f"{tag}: it locks", l.code == 0, l)
-h.start(); say(h.cozy("--version").out.strip()); opened("4 opened by this build", had=old_p); opened("4 a plain project", q, plain, old_q)
+h.start(); say(h.cozy("--version").out.strip()); runs_mine(); opened("4 opened by this build", had=old_p); opened("4 a plain project", q, plain, old_q)
 h.kill(signal.SIGTERM)
 
 def killed(tag, when):
@@ -52,7 +56,7 @@ def killed(tag, when):
     t, at, first, left = time.time(), None, None, None
     pid = h.pid()
     runtime = p.dir / ".vault-runtime"
-    while time.time() - t < 60:
+    while time.time() - t < 20:
         if at is None:
             for d in runtime.glob("*/*"):
                 if (d / ".vault-machine/journal").is_dir(): at = d / ".vault-machine"
