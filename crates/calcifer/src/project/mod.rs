@@ -1698,7 +1698,7 @@ impl Project {
                 let job = pending.job_of(key);
                 if graph.id(job).is_none() {
                     let node = reading.doc.find(&pending.asset).map(|i| reading.nodes[i].clone()).unwrap_or_default();
-                    graph.adopt(&ask.id, job, &pending.asset, &node, pending.approve);
+                    graph.adopt(&ask.id, job, &pending.asset, &node, pending.approve());
                 }
             }
             graph.add(&ask.id, &mut Now { reading, lock }, &asked_of(ask));
@@ -3030,6 +3030,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
         move_snapshot(&mut pending.version);
         if name_key(&pending.asset) == key {
             pending.asset = to.into();
+            pending.take.iter_mut().for_each(|take| take.asset = to.into());
         }
     }
     for ask in &mut lock.walk.asks {
@@ -3354,7 +3355,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
     let one = asked.names.len() == 1 && named.len() == 1;
     let approve = asked.approve && one;
     let asked_of: HashSet<usize> = named.iter().copied().collect();
-    // Whether anything `i` reads, all the way up, is asked of here too: then what it reads is about to change.
+    // What `i` reads, all the way up, that is asked of here too: then what it reads is about to change.
     let reads_asked = |i: usize| {
         let (mut up, mut seen) = (doc.upstream[i].clone(), HashSet::new());
         while let Some(j) = up.pop() {
@@ -3362,7 +3363,13 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
                 up.extend(&doc.upstream[j]);
             }
         }
-        !seen.is_disjoint(&asked_of)
+        let mut read: Vec<&str> = seen.intersection(&asked_of).map(|&j| doc.assets[j].name.as_str()).collect();
+        read.sort_unstable();
+        read
+    };
+    let asked_as = |i: usize| {
+        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_default();
+        format!("{} {rewriter} {}", doc.key_with_enhanced(i, &stand[i].reads, None), reads_asked(i).join(" "))
     };
     for i in named {
         let asset = &doc.assets[i];
@@ -3373,7 +3380,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         // A cut whose shown version already cuts what it reads now would only be cut the same again: answered now, with nothing queued
         // (cl-910). One only an older version cuts is queued, and lands that film as its newest (cl-1310).
-        if doc.tool(i) == Some(Tool::Cut) && !reads_asked(i)
+        if doc.tool(i) == Some(Tool::Cut) && reads_asked(i).is_empty()
             && let Some(version) = stand[i].inputs.as_deref().and_then(|inputs| shown_cut(&project.folder, &lock, asset, &stand[i], inputs))
         {
             said(&name, format!("{name} version {} already cuts what it reads now, so cutting it again would make the same film", version.number));
@@ -3381,7 +3388,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, chat: None, seed: None, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan });
+            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan, ..Take::default() });
             continue;
         }
         if asset.hollow {
@@ -3410,6 +3417,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         let take = |idx: u32| Take {
             key: new_key(),
             asset: name.clone(),
+            asked_as: asked_as(i),
             target: target.clone(),
             approve,
             pickup: pickup.clone(),
@@ -3478,10 +3486,10 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     project.require_view().map_err(Refusal)?;
     let mut takes = vec![];
     if receipt || join {
-        let (going, board) = (project.folder.walk_now().map_err(Refusal)?.walk.asks, project.jobs.board());
+        let (walk, board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
         takes = match receipt {
-            true => actions::bind(&mut ask, &board, &going, &mut lines).map_err(Refusal)?,
-            false => actions::join(&mut ask, &board, &going, &mut lines),
+            true => actions::bind(&mut ask, &board, &walk, &mut lines).map_err(Refusal)?,
+            false => actions::join(&mut ask, &board, &walk, &mut lines),
         };
     }
     takes.extend(ask.takes.iter().map(|take| take.key.clone()).filter(|id| !takes.contains(id)).collect::<Vec<_>>());
@@ -3709,7 +3717,12 @@ fn stop_jobs(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool, 
                 orders.push(order_key(&project.id, &ask.id));
             }
         }
-        running = walk.pending.iter().filter(|(key, pending)| pending.run > 0 && wanted(&pending.asset, pending.job_of(key))).map(|(_, pending)| pending.run).collect();
+        for (key, pending) in walk.pending.iter_mut().filter(|(_, pending)| pending.run > 0) {
+            if wanted(&pending.asset, pending.job_of(key)) {
+                running.push(pending.run);
+                pending.take = None;
+            }
+        }
     })?;
     for key in &orders {
         api.machines.stop_render_order(key)?;
@@ -6787,9 +6800,7 @@ impl Walk {
             version.pickup = pickup;
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
-            let take_verify_plan = next.take.as_ref().is_some_and(|t| t.verify_plan);
-            let waited = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited);
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, waited, verify_plan: take_verify_plan };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(Box::new), words, target: send_target };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -7003,9 +7014,9 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            verify_plan: pending.verify_plan,
+            verify_plan: pending.take.as_ref().is_some_and(|take| take.verify_plan),
             // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
-            priority: if pending.waited { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
+            priority: if pending.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited) { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
@@ -7442,7 +7453,7 @@ impl Walk {
         let noun = if take { "take" } else { "version" };
         // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads.
         let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
-        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve && !stopped, list_away)? else {
+        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped, list_away)? else {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         };

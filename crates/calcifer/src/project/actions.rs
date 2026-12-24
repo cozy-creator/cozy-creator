@@ -1,7 +1,7 @@
 //! The render receipt is the existing keyed project response, scoped to
 //! exactly the jobs accepted or joined. GET never calls the render planner.
 use super::*;
-use api::calcifer::project::{Board, render_action_key};
+use api::{calcifer::project::{Board, render_action_key}, canonical_prompt::EnhancerMode};
 
 fn key(action: &str) -> Result<String, Refusal> {
     render_action_key(action).ok_or_else(|| {
@@ -87,39 +87,18 @@ pub(super) async fn read(
 
 /// Adopt one matching group in full. Never replace a requested pickup
 /// with an unrelated running job or drop a requested copy.
-pub(super) fn bind(
-    ask: &mut Ask,
-    board: &Board,
-    active: &[Ask],
-    lines: &mut Vec<Said>,
-) -> Result<Vec<String>, Error> {
-    let current: Vec<_> = board
-        .jobs
-        .iter()
-        .filter(|job| {
-            matches!(job.state, JobState::Waiting | JobState::Running)
-                && ask
-                    .takes
-                    .iter()
-                    .any(|take| name_key(&take.asset) == name_key(&job.asset))
-        })
-        .collect();
+pub(super) fn bind(ask: &mut Ask, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Result<Vec<String>, Error> {
+    let named = |job: &&Job| ask.takes.iter().any(|take| name_key(&take.asset) == name_key(&job.asset));
+    let current: Vec<&Job> = board.jobs.iter().filter(|job| open(job)).filter(named).collect();
     if current.is_empty() {
         return Ok(ask.takes.iter().map(|t| t.key.clone()).collect());
     }
-    let matches = active.iter().find(|held| {
-        held.digest == ask.digest
-            && held.order.is_none()
-            && ask.order.is_none()
-            && held.takes.len() == ask.takes.len()
-            && current.len() == ask.takes.len()
-            && held.takes.iter().zip(&ask.takes).all(|(a, b)| {
-                same(a, b)
-                    && a.target == b.target
-                    && current.iter().any(|j| j.id == a.key)
-            })
+    let group = walk.walk.asks.iter().filter(|held| held.order.is_none() && ask.order.is_none()).find_map(|held| {
+        let mut going: Vec<&Take> = live(held, walk).collect();
+        let whole = going.len() == ask.takes.len() && current.len() == ask.takes.len() && going.iter().all(|take| current.iter().any(|job| job.id == take.key));
+        whole.then(|| ask.takes.iter().map(|take| answering(&mut going, take).filter(|held| held.target == take.target)).collect::<Option<Vec<_>>>())?
     });
-    let Some(held) = matches else {
+    let Some(group) = group else {
         return Err(Error::new(
             Kind::Conflict,
             "render_action_busy",
@@ -127,49 +106,53 @@ pub(super) fn bind(
         )
         .next("cozy run ls"));
     };
-    lines.extend(held.takes.iter().map(joined));
+    lines.extend(group.iter().map(|take| joined(take)));
     ask.takes.clear();
-    Ok(held.takes.iter().map(|t| t.key.clone()).collect())
+    Ok(group.iter().map(|take| take.key.clone()).collect())
 }
 
-/// Whether two takes of the same project are asked the same way.
+fn open(job: &Job) -> bool {
+    matches!(job.state, JobState::Waiting | JobState::Running)
+}
+
+/// The takes of `held` that haven't landed: those it owes, and those it sent.
+fn live<'a>(held: &'a Ask, walk: &'a folder::WalkFile) -> impl Iterator<Item = &'a Take> {
+    let sent = walk.pending.values().filter(|pending| pending.ask == held.id).filter_map(|pending| pending.take.as_deref());
+    held.takes.iter().chain(sent)
+}
+
+/// Whether two takes are of the same box, as it was then, asked the same way.
 fn same(a: &Take, b: &Take) -> bool {
+    let rewriter = |take: &Take| take.rewriter.as_deref().map(EnhancerMode::parse_lenient);
     a.asset == b.asset
+        && a.asked_as == b.asked_as
         && a.approve == b.approve
         && a.pickup == b.pickup
         && a.chat == b.chat
         && a.seed == b.seed
-        && a.rewriter == b.rewriter
+        && rewriter(a) == rewriter(b)
         && a.no_enhance == b.no_enhance
         && a.verify_plan == b.verify_plan
+}
+
+/// The one of `going` that is what `take` asks for, taken out of it.
+fn answering<'a>(going: &mut Vec<&'a Take>, take: &Take) -> Option<&'a Take> {
+    let at = going.iter().position(|held| same(held, take))?;
+    Some(going.remove(at))
 }
 
 fn joined(take: &Take) -> Said {
     Said { level: NoteLevel::Info, names: vec![take.asset.clone()], message: format!("{} is rendering: joined", take.asset) }
 }
 
-/// Takes out of `ask` each take that one going already answers (`Runs::join`): asked of the same project, the same way, and rendering
-/// where `ask` may go. The ids of those.
-pub(super) fn join(ask: &mut Ask, board: &Board, active: &[Ask], lines: &mut Vec<Said>) -> Vec<String> {
-    let target = ask.target.clone();
-    let mut going: Vec<&Take> = active
-        .iter()
-        .filter(|held| held.digest == ask.digest)
-        .flat_map(|held| &held.takes)
-        .filter(|held| {
-            board.jobs.iter().any(|job| {
-                job.id == held.key
-                    && matches!(job.state, JobState::Waiting | JobState::Running)
-                    && goes(job, &held.target, &target)
-            })
-        })
-        .collect();
+/// Takes out of `ask` each take that one going already answers (`Runs::join`): of the same box, asked the same way, and rendering where
+/// `ask` may go. The ids of those.
+pub(super) fn join(ask: &mut Ask, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Vec<String> {
+    let fits = |held: &&Take| board.jobs.iter().any(|job| job.id == held.key && open(job) && goes(job, &held.target, &ask.target));
+    let mut going: Vec<&Take> = walk.walk.asks.iter().flat_map(|held| live(held, walk)).filter(fits).collect();
     let mut ids = vec![];
     ask.takes.retain(|take| {
-        let Some(at) = going.iter().position(|held| same(held, take)) else {
-            return true;
-        };
-        let held = going.remove(at);
+        let Some(held) = answering(&mut going, take) else { return true };
         lines.push(joined(held));
         ids.push(held.key.clone());
         false
@@ -181,7 +164,7 @@ pub(super) fn join(ask: &mut Ask, board: &Board, active: &[Ask], lines: &mut Vec
 fn goes(job: &Job, held: &Target, asked: &Target) -> bool {
     let named = |machine: &str| asked.on.iter().any(|on| matches!(on, On::Machine(name) if name.eq_ignore_ascii_case(machine)));
     held.hub == asked.hub
-        && (asked.any
+        && (asked.any || asked.on.contains(&On::Any)
             || match job.machine.as_deref() {
                 Some(machine) => named(machine),
                 None => !held.any && held.on.iter().all(|on| matches!(on, On::Machine(name) if named(name))),
@@ -209,22 +192,30 @@ mod tests {
                 .map(|i| Take {
                     key: format!("key{i}"),
                     asset: "shot".into(),
-                    target: Target::default(),
-                    approve: false,
-                    pickup: None,
-                    chat: None,
-                    seed: None,
-                    rewriter: None,
-                    no_enhance: false,
-                    verify_plan: false,
+                    asked_as: "same".into(),
+                    ..Take::default()
                 })
                 .collect(),
             ..Ask::default()
         }
     }
 
+    /// What a project owes with `ask` going: its takes not sent yet, or all of them sent.
+    fn owed(mut ask: Ask, sent: bool) -> folder::WalkFile {
+        ask.id = "ask".into();
+        let mut walk = folder::WalkFile::default();
+        if sent {
+            for take in std::mem::take(&mut ask.takes) {
+                let pending = json!({"ask": "ask", "asset": take.asset, "version": folder::Version::default(), "run": 1, "take": take, "target": take.target});
+                walk.pending.insert(take.key.clone(), serde_json::from_value(pending).unwrap());
+            }
+        }
+        walk.walk.asks.push(ask);
+        walk
+    }
+
     #[test]
-    fn action_join_requires_the_same_snapshot_and_copy_count() {
+    fn action_join_requires_the_same_box_and_copy_count() {
         let mut board = Board::default();
         let current = shots(2);
         for take in &current.takes {
@@ -234,30 +225,19 @@ mod tests {
                 ..Default::default()
             });
         }
-        let active = std::slice::from_ref(&current);
-        for mut other in [
-            shots(1),
-            shots(3),
-            Ask {
-                digest: "changed".into(),
-                ..shots(2)
-            },
-        ] {
-            let count = other.takes.len();
-            assert_eq!(
-                bind(&mut other, &board, active, &mut vec![])
-                    .unwrap_err()
-                    .code,
-                "render_action_busy"
-            );
-            assert_eq!(other.takes.len(), count);
+        let mut changed = shots(2);
+        changed.takes[1].asked_as = "changed".into();
+        for sent in [false, true] {
+            let walk = owed(current.clone(), sent);
+            for mut other in [shots(1), shots(3), changed.clone()] {
+                let count = other.takes.len();
+                assert_eq!(bind(&mut other, &board, &walk, &mut vec![]).unwrap_err().code, "render_action_busy");
+                assert_eq!(other.takes.len(), count);
+            }
+            let mut same = shots(2);
+            assert_eq!(bind(&mut same, &board, &walk, &mut vec![]).unwrap(), ["key0", "key1"]);
+            assert!(same.takes.is_empty());
         }
-        let mut same = shots(2);
-        assert_eq!(
-            bind(&mut same, &board, active, &mut vec![]).unwrap(),
-            ["key0", "key1"]
-        );
-        assert!(same.takes.is_empty());
     }
 
     /// `cozy render` joins a take that is what it asks for, where it may go; anything else is a new take.
@@ -278,7 +258,7 @@ mod tests {
             let (active, mut ask) = (to(held, 1), to(&target, 1));
             ask.takes[0].key = "new".into();
             change(&mut ask);
-            let ids = join(&mut ask, &going(machine), std::slice::from_ref(&active), &mut vec![]);
+            let ids = join(&mut ask, &going(machine), &owed(active, machine.is_some()), &mut vec![]);
             (ids, ask.takes.len())
         };
         let (joined, alone) = ((vec!["key0".to_owned()], 0), (vec![], 1));
@@ -286,7 +266,7 @@ mod tests {
 
         assert_eq!(asks(&any, Some("aresh"), any.clone(), same), joined);
         let changes: [&dyn Fn(&mut Ask); 5] = [
-            &|ask| ask.digest = "the prompt was edited since".into(),
+            &|ask| ask.takes[0].asked_as = "the prompt was edited since".into(),
             &|ask| ask.takes[0].seed = Some(7),
             &|ask| ask.takes[0].rewriter = Some("native".into()),
             &|ask| ask.takes[0].no_enhance = true,
@@ -301,11 +281,13 @@ mod tests {
         assert_eq!(asks(&on(&["aresh"]), None, on(&["aresh"]), same), joined);
         assert_eq!(asks(&any, None, on(&["aresh"]), same), alone);
         assert_eq!(asks(&any, Some("aresh"), Target { on: vec![On::New(None)], ..Target::default() }, same), alone);
+        assert_eq!(asks(&on(&["aresh"]), Some("aresh"), Target { on: vec![On::Any], ..Target::default() }, same), joined);
+        assert_eq!(asks(&any, Some("aresh"), any.clone(), &|ask| ask.takes[0].rewriter = Some("no-such".into())), alone);
 
         // Two asked and one going: that one, and one more.
         let mut two = to(&any, 2);
         (two.takes[0].key, two.takes[1].key) = ("new-0".into(), "new-1".into());
-        assert_eq!(join(&mut two, &going(None), &[to(&any, 1)], &mut vec![]), ["key0"]);
+        assert_eq!(join(&mut two, &going(None), &owed(to(&any, 1), false), &mut vec![]), ["key0"]);
         assert_eq!(two.takes.len(), 1);
     }
 

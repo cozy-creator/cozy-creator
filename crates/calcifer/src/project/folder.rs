@@ -427,20 +427,14 @@ pub(crate) struct Pending {
     /// Its run's number, once sent.
     #[serde(default)]
     pub run: u64,
-    /// Approved when it lands (`--approve`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub approve: bool,
+    /// The take it makes, as it was asked. None: nobody asked for it by name, or it was canceled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<Box<Take>>,
     /// A box of words: the field of its result they're in, which it lands as its version's file (xs-204).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
     /// Where it goes.
     pub target: Target,
-    /// Someone waits for its words as they're written (`chat::Next::waited`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub waited: bool,
-    /// Strict live StepVerifier qualification mode (`--verify-plan`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_plan: bool,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -759,6 +753,11 @@ impl Pending {
     pub(crate) fn job_of<'a>(&'a self, key: &'a str) -> &'a str {
         if self.job.is_empty() { key } else { &self.job }
     }
+
+    /// Approved when it lands (`--approve`).
+    pub(crate) fn approve(&self) -> bool {
+        self.take.as_ref().is_some_and(|take| take.approve)
+    }
 }
 
 /// One render: the project's boxes as they were when asked (its snapshot, `Folder::asked`), and what it owes. It plans on that
@@ -818,10 +817,13 @@ pub(crate) struct Target {
 }
 
 /// One new version of `asset`, sent under `key`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Take {
     pub key: String,
     pub asset: String,
+    /// What its box was when asked: its key without its rewrite, its rewriter, and the boxes it reads that were asked with it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked_as: String,
     #[serde(flatten)]
     pub target: Target,
     /// Pinned when it lands (`--approve`).

@@ -294,7 +294,7 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
             match lower.as_str() {
                 "auto" | "default" => Ok(None),
                 "off" | "raw" | "none" => Ok(Some("off".to_owned())),
-                "native" => Ok(Some("native".to_owned())),
+                "native" | "official" => Ok(Some(lower)),
                 "qwen4" | "qwen-4" => Ok(Some("qwen4".to_owned())),
                 _ => Err(refused(&json!(raw))),
             }

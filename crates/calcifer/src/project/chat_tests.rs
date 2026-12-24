@@ -49,8 +49,8 @@ fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
 fn sent(project: &Project, version: Version, approve: bool) -> String {
     let key = version.id.clone();
     let pending = Pending {
-        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42, approve,
-        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false,
+        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42,
+        take: Some(Box::new(folder::Take { approve, ..Default::default() })), words: Some("text".into()), target: folder::Target::default(),
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending.clone()))).unwrap();
     key

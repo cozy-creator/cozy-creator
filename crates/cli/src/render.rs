@@ -53,7 +53,7 @@ const EXAMPLES: &str = "Examples
 
 Only the named nodes render: a node reads each box it mentions as it is now, its approved take else its newest, and one with no take
 yet says to render that first. Rendering a node already rendering joins matching active takes (and submits the rest when -n asks for
-more); explicit --on targets only join active takes on those machines (never --on new or --pickup). Stopping this command never cancels
+more); explicit --on targets only join active takes on those machines (never --on new). Stopping this command never cancels
 the render (cozy run cancel <run> does), and running it again joins it.";
 
 /// Render nodes, as the page's Render does, and follow them until their takes land.
