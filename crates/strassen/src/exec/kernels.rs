@@ -1671,16 +1671,21 @@ mod tests {
 
         let mut gb_swi = GraphBuilder::new();
         let x_swi = gb_swi.input("x", TensorDesc::contiguous(vec![16, 512], DType::Bf16));
-        let y_swi = gb_swi.swiglu_linear(
+        let y_swi = gb_swi.push_op(
             "nvfp4_swiglu",
-            x_swi,
-            256,
-            64,
-            false,
-            w,
-            None,
+            OpKind::SwiGluLinear {
+                in_features: 256,
+                out_features: 64,
+                gate_first: false,
+                weight: w,
+                bias: None,
+            },
+            vec![x_swi],
+            vec![("nvfp4_swiglu.out".to_owned(), TensorDesc::contiguous(vec![16, 64], DType::Bf16))],
             PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
-        );
+            &[],
+            &[],
+        )[0];
         gb_swi.mark_output(y_swi);
         let g_swi = gb_swi.finish().expect("nvfp4 swiglu graph");
         let swi_choice = chosen(&g_swi, ExecTarget::Sm120).expect("nvfp4 swiglu on sm120");
