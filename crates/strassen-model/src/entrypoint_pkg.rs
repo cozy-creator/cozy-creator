@@ -301,6 +301,27 @@ impl EntrypointMountPlan {
         self.warm_key = WarmSessionKeySpec::from_image_dit_weights(weights);
         self
     }
+
+    /// Declarative single-slot `"model"` mount plan with fallback slots (`primary`, `transformer`)
+    /// and automatic warm-session primary SHA key for single-component vision/utility packages.
+    pub fn single_slot_custom(weights: &WeightSlots, mount: CustomSlotMountFn) -> Self {
+        let warm_key = weights
+            .primary_model_checkpoint()
+            .map(|ck| WarmSessionKeySpec::new().with_primary_sha(ck.id().sha256.clone()));
+        Self {
+            default_slot: "model".into(),
+            slots: vec![EntrypointSlotMount {
+                slot_name: "model".into(),
+                weight_slot: "model".into(),
+                fallback_weight_slots: vec!["primary".into(), "transformer".into()],
+                required: true,
+                kind: SlotMountKind::Custom { mount },
+            }],
+            declared_roles: vec!["model".into()],
+            warm_key,
+            ..Self::default()
+        }
+    }
 }
 
 /// Request-scoped custom adapter bundle resolved by [`EntrypointPackage::resolve_request_adapters`]
@@ -477,6 +498,27 @@ impl EntrypointPrepareHints {
     /// Set a scheduling feature without requiring model crates to import `serde_json::Value`.
     pub fn set_feature(&mut self, key: impl Into<String>, value: impl Into<Value>) {
         self.features.insert(key.into(), value.into());
+    }
+
+    /// Probe and register one staged image under `artifact_id` when `is_staged` is true,
+    /// recording its precomputed SHA-256 digest and returning `(probed_dims, digest)`.
+    pub fn stage_single_image(
+        &mut self,
+        is_staged: bool,
+        artifact_id: &str,
+        media: &cozy_plugin_spec::StagedMedia,
+    ) -> Result<(Option<(u32, u32)>, String)> {
+        if !is_staged {
+            return Ok((None, String::new()));
+        }
+        let dims = crate::media::probe_staged_image_dims(media);
+        let (reg, digest) = StagedMediaRegistration::from_staged_image(artifact_id, media)?;
+        if !digest.is_empty() {
+            self.staged_media_digests
+                .insert(artifact_id.to_owned(), digest.clone());
+        }
+        self.staged_media.push(reg);
+        Ok((dims, digest))
     }
 
     /// Move out the already-decoded, staged-resolved concrete `#[entrypoint]` input for

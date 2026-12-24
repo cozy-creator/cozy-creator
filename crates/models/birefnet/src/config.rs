@@ -6,10 +6,18 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use strassen::author::{AuthorError, ProbeWeightResolver};
-use strassen::exec::{OpGraph, OpKind};
+use strassen::author::{AuthorError, ProbeWeightResolver, derive_manifest_from_graph};
+use strassen::exec::OpKind;
 use strassen::prelude::{DType, Layout, Ops, TensorDesc};
 use strassen::{Error, Result};
+
+macro_rules! ensure_cfg {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(Error::Config(format!($($arg)+)));
+        }
+    };
+}
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).
 pub const COMPONENT_NAME: &str = "model";
@@ -348,27 +356,19 @@ impl BiRefNetConfig {
 
     /// Validate all architectural invariants upfront (zero panicking on invalid dims/overflows).
     pub fn validate(&self) -> Result<()> {
-        if self.in_channels == 0 {
-            return Err(Error::Config("BiRefNet in_channels must be >= 1".into()));
-        }
-        if self.patch_size == 0 {
-            return Err(Error::Config("BiRefNet patch_size must be >= 1".into()));
-        }
-        if self.embed_dim == 0 {
-            return Err(Error::Config("BiRefNet embed_dim must be >= 1".into()));
-        }
-        if self.window_size < 2 {
-            return Err(Error::Config(format!(
-                "BiRefNet window_size must be >= 2 for W-MSA/SW-MSA, got {}",
-                self.window_size
-            )));
-        }
-        if !self.mlp_ratio.is_finite() || self.mlp_ratio <= 0.0 {
-            return Err(Error::Config(format!(
-                "BiRefNet mlp_ratio must be finite and > 0, got {}",
-                self.mlp_ratio
-            )));
-        }
+        ensure_cfg!(self.in_channels > 0, "BiRefNet in_channels must be >= 1");
+        ensure_cfg!(self.patch_size > 0, "BiRefNet patch_size must be >= 1");
+        ensure_cfg!(self.embed_dim > 0, "BiRefNet embed_dim must be >= 1");
+        ensure_cfg!(
+            self.window_size >= 2,
+            "BiRefNet window_size must be >= 2 for W-MSA/SW-MSA, got {}",
+            self.window_size
+        );
+        ensure_cfg!(
+            self.mlp_ratio.is_finite() && self.mlp_ratio > 0.0,
+            "BiRefNet mlp_ratio must be finite and > 0, got {}",
+            self.mlp_ratio
+        );
 
         let stage_dims = self.backbone_stage_dims()?;
         for (stage, (&dim, (&depth, &heads))) in stage_dims
@@ -376,61 +376,43 @@ impl BiRefNetConfig {
             .zip(self.depths.iter().zip(self.num_heads.iter()))
             .enumerate()
         {
-            if depth == 0 {
-                return Err(Error::Config(format!(
-                    "BiRefNet stage {stage} depth must be >= 1"
-                )));
-            }
-            if heads == 0 || !dim.is_multiple_of(heads) {
-                return Err(Error::Config(format!(
-                    "BiRefNet stage {stage} num_heads ({heads}) must be >= 1 and divide dim ({dim})"
-                )));
-            }
+            ensure_cfg!(depth > 0, "BiRefNet stage {stage} depth must be >= 1");
+            ensure_cfg!(
+                heads > 0 && dim.is_multiple_of(heads),
+                "BiRefNet stage {stage} num_heads ({heads}) must be >= 1 and divide dim ({dim})"
+            );
             let mlp_hidden_f = (dim as f64) * self.mlp_ratio;
-            if !mlp_hidden_f.is_finite()
-                || mlp_hidden_f < 1.0
-                || mlp_hidden_f > (usize::MAX as f64)
-            {
-                return Err(Error::Config(format!(
-                    "BiRefNet stage {stage} mlp_hidden ({mlp_hidden_f}) must be finite and in 1..=usize::MAX"
-                )));
-            }
-            let mlp_hidden = mlp_hidden_f as usize;
-            if mlp_hidden == 0 {
-                return Err(Error::Config(format!(
-                    "BiRefNet stage {stage} mlp_hidden resolved to 0"
-                )));
-            }
+            ensure_cfg!(
+                mlp_hidden_f.is_finite()
+                    && (1.0..=(usize::MAX as f64)).contains(&mlp_hidden_f)
+                    && (mlp_hidden_f as usize) > 0,
+                "BiRefNet stage {stage} mlp_hidden ({mlp_hidden_f}) must be finite and in 1..=usize::MAX"
+            );
         }
 
-        if self.cxt_num > 3 {
-            return Err(Error::Config(format!(
-                "BiRefNet cxt_num must be in 0..=3, got {}",
-                self.cxt_num
-            )));
-        }
+        ensure_cfg!(
+            self.cxt_num <= 3,
+            "BiRefNet cxt_num must be in 0..=3, got {}",
+            self.cxt_num
+        );
 
         let ch = self.lateral_channels()?;
-        if ch[3] / 2 == 0 {
-            return Err(Error::Config(format!(
-                "BiRefNet finest lateral channels {} must be >= 2",
-                ch[3]
-            )));
-        }
+        ensure_cfg!(
+            ch[3] / 2 > 0,
+            "BiRefNet finest lateral channels {} must be >= 2",
+            ch[3]
+        );
         if self.dec_ipt {
-            if self.ipt_inter_channels == 0 {
-                return Err(Error::Config(
-                    "BiRefNet ipt_inter_channels must be >= 1 when dec_ipt is enabled".into(),
-                ));
-            }
-            let ipt = self.ipt_block_channels()?;
-            for (idx, &(in_c, out_c)) in ipt.iter().enumerate() {
-                if in_c == 0 || out_c == 0 {
-                    return Err(Error::Config(format!(
-                        "BiRefNet ipt_blk{} resolved to zero channels ({in_c} -> {out_c}); increase embed_dim",
-                        5 - idx
-                    )));
-                }
+            ensure_cfg!(
+                self.ipt_inter_channels > 0,
+                "BiRefNet ipt_inter_channels must be >= 1 when dec_ipt is enabled"
+            );
+            for (idx, &(in_c, out_c)) in self.ipt_block_channels()?.iter().enumerate() {
+                ensure_cfg!(
+                    in_c > 0 && out_c > 0,
+                    "BiRefNet ipt_blk{} resolved to zero channels ({in_c} -> {out_c}); increase embed_dim",
+                    5 - idx
+                );
             }
         }
 
@@ -438,23 +420,14 @@ impl BiRefNetConfig {
         match self.squeeze_block {
             SqueezeBlock::None => {}
             SqueezeBlock::BasicDecBlk(n) => {
-                if n == 0 {
-                    return Err(Error::Config(
-                        "BiRefNet SqueezeBlock::BasicDecBlk repeat count must be >= 1".into(),
-                    ));
-                }
+                ensure_cfg!(n > 0, "BiRefNet SqueezeBlock::BasicDecBlk repeat count must be >= 1");
                 let _ = self.decoder_inter_channels(squeeze_in)?;
             }
             SqueezeBlock::AsppDeformable(n) => {
-                if n == 0 {
-                    return Err(Error::Config(
-                        "BiRefNet SqueezeBlock::AsppDeformable repeat count must be >= 1".into(),
-                    ));
-                }
+                ensure_cfg!(n > 0, "BiRefNet SqueezeBlock::AsppDeformable repeat count must be >= 1");
             }
         }
 
-        // Validate decoder block intermediate channels.
         let ipt_outs = if self.dec_ipt {
             let ipt = self.ipt_block_channels()?;
             [ipt[0].1, ipt[1].1, ipt[2].1, ipt[3].1]
@@ -468,57 +441,47 @@ impl BiRefNetConfig {
             let _ = self.decoder_inter_channels(in_c)?;
         }
 
-        let uses_aspp = self.dec_att == DecoderAttention::AsppDeformable
-            || matches!(self.squeeze_block, SqueezeBlock::AsppDeformable(_));
-        if uses_aspp {
-            if self.aspp_mid_channels == 0 {
-                return Err(Error::Config(
-                    "BiRefNet aspp_mid_channels must be >= 1 when ASPPDeformable is enabled".into(),
-                ));
-            }
-            if self.aspp_parallel_block_sizes.is_empty() {
-                return Err(Error::Config(
-                    "BiRefNet aspp_parallel_block_sizes must be non-empty".into(),
-                ));
-            }
+        if self.dec_att == DecoderAttention::AsppDeformable
+            || matches!(self.squeeze_block, SqueezeBlock::AsppDeformable(_))
+        {
+            ensure_cfg!(
+                self.aspp_mid_channels > 0,
+                "BiRefNet aspp_mid_channels must be >= 1 when ASPPDeformable is enabled"
+            );
+            ensure_cfg!(
+                !self.aspp_parallel_block_sizes.is_empty(),
+                "BiRefNet aspp_parallel_block_sizes must be non-empty"
+            );
             for &k in &self.aspp_parallel_block_sizes {
-                if k == 0 || k.is_multiple_of(2) {
-                    return Err(Error::Config(format!(
-                        "BiRefNet ASPPDeformable kernel size must be a positive odd integer, got {k}"
-                    )));
-                }
+                ensure_cfg!(
+                    k > 0 && !k.is_multiple_of(2),
+                    "BiRefNet ASPPDeformable kernel size must be a positive odd integer, got {k}"
+                );
             }
         }
 
         if self.out_ref {
-            if !self.ms_supervision {
-                return Err(Error::Config(
-                    "BiRefNet out_ref requires ms_supervision = true".into(),
-                ));
-            }
-            if self.gdt_channels == 0 {
-                return Err(Error::Config(
-                    "BiRefNet gdt_channels must be >= 1 when out_ref is enabled".into(),
-                ));
-            }
+            ensure_cfg!(self.ms_supervision, "BiRefNet out_ref requires ms_supervision = true");
+            ensure_cfg!(
+                self.gdt_channels > 0,
+                "BiRefNet gdt_channels must be >= 1 when out_ref is enabled"
+            );
         }
 
         let min_divisor = self
             .patch_size
             .checked_mul(8)
             .ok_or_else(|| Error::Config("BiRefNet patch_size * 8 overflow".into()))?;
-        if self.input_size == 0 || !self.input_size.is_multiple_of(min_divisor) {
-            return Err(Error::Config(format!(
-                "BiRefNet input_size ({}) must be a positive multiple of {min_divisor}",
-                self.input_size
-            )));
-        }
-        if self.dec_ipt && self.dec_ipt_split && self.patch_size != 4 {
-            return Err(Error::Config(format!(
-                "BiRefNet dec_ipt_split assumes patch_size == 4 (32× spatial stride), got {}",
-                self.patch_size
-            )));
-        }
+        ensure_cfg!(
+            self.input_size > 0 && self.input_size.is_multiple_of(min_divisor),
+            "BiRefNet input_size ({}) must be a positive multiple of {min_divisor}",
+            self.input_size
+        );
+        ensure_cfg!(
+            !(self.dec_ipt && self.dec_ipt_split && self.patch_size != 4),
+            "BiRefNet dec_ipt_split assumes patch_size == 4 (32× spatial stride), got {}",
+            self.patch_size
+        );
 
         for (c, (&m, &s)) in self
             .imagenet_mean
@@ -526,16 +489,11 @@ impl BiRefNetConfig {
             .zip(self.imagenet_std.iter())
             .enumerate()
         {
-            if !m.is_finite() {
-                return Err(Error::Config(format!(
-                    "BiRefNet imagenet_mean[{c}] must be finite, got {m}"
-                )));
-            }
-            if !s.is_finite() || s <= 0.0 {
-                return Err(Error::Config(format!(
-                    "BiRefNet imagenet_std[{c}] must be finite and > 0, got {s}"
-                )));
-            }
+            ensure_cfg!(m.is_finite(), "BiRefNet imagenet_mean[{c}] must be finite, got {m}");
+            ensure_cfg!(
+                s.is_finite() && s > 0.0,
+                "BiRefNet imagenet_std[{c}] must be finite and > 0, got {s}"
+            );
         }
 
         Ok(())
@@ -584,6 +542,11 @@ impl BiRefNetConfig {
     /// `relative_position_bias_table` use `DType::F32`.
     pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>, DType)>> {
         self.validate()?;
+        let map_author = |err: AuthorError| match err {
+            AuthorError::Cancelled => Error::Cancelled,
+            AuthorError::Strassen(e) => e,
+            other => Error::Config(other.to_string()),
+        };
         let in_desc = TensorDesc::new(
             vec![1, self.in_channels, self.input_size, self.input_size],
             DType::Bf16,
@@ -592,12 +555,47 @@ impl BiRefNetConfig {
         let graph = Ops::record(&[("image", in_desc)], &ProbeWeightResolver, |ops, ins| {
             crate::model::birefnet_logits_forward(ops, ins[0], self, false)
         })
-        .map_err(|err| match err {
-            AuthorError::Cancelled => Error::Cancelled,
-            AuthorError::Strassen(e) => e,
-            other => Error::Config(other.to_string()),
-        })?;
-        Ok(extract_birefnet_weight_specs(&graph))
+        .map_err(map_author)?;
+
+        // BatchNorm2d stats/affine params and FP32 WeightConst buffers (`relative_position_bias_table`)
+        // stay FP32; all dense Conv2d/DeformConv2d/Linear/LayerNorm weights use BF16.
+        let mut f32_keys = BTreeSet::new();
+        for node in &graph.nodes {
+            match &node.op {
+                OpKind::BatchNorm2d {
+                    weight,
+                    bias,
+                    running_mean,
+                    running_var,
+                    ..
+                } => {
+                    for w in [weight, bias, running_mean, running_var] {
+                        f32_keys.insert(w.key.as_str());
+                    }
+                }
+                OpKind::WeightConst { weight }
+                    if graph
+                        .value_desc(node.outputs[0])
+                        .is_some_and(|d| d.dtype == DType::F32) =>
+                {
+                    f32_keys.insert(weight.key.as_str());
+                }
+                _ => {}
+            }
+        }
+        let manifest = derive_manifest_from_graph(&graph, |_| false).map_err(map_author)?;
+        Ok(manifest
+            .weights
+            .into_iter()
+            .map(|w| {
+                let dt = if f32_keys.contains(w.key.as_str()) {
+                    DType::F32
+                } else {
+                    DType::Bf16
+                };
+                (w.key, w.shape.as_slice().to_vec(), dt)
+            })
+            .collect())
     }
 
     /// Audit a checkpoint's key list against this configuration's canonical eval weight specs.
@@ -638,98 +636,6 @@ impl BiRefNetConfig {
             unexpected_keys,
         })
     }
-}
-
-fn extract_birefnet_weight_specs(graph: &OpGraph) -> Vec<(String, Vec<usize>, DType)> {
-    let mut seen = BTreeSet::new();
-    let mut specs = Vec::new();
-    let mut push = |key: &str, shape: Vec<usize>, dtype: DType| {
-        if seen.insert(key.to_owned()) {
-            specs.push((key.to_owned(), shape, dtype));
-        }
-    };
-    for node in &graph.nodes {
-        match &node.op {
-            OpKind::Conv2d {
-                in_channels,
-                out_channels,
-                kernel,
-                groups,
-                weight,
-                bias,
-                ..
-            }
-            | OpKind::DeformConv2d {
-                in_channels,
-                out_channels,
-                kernel,
-                groups,
-                weight,
-                bias,
-                ..
-            } => {
-                push(
-                    &weight.key,
-                    vec![
-                        *out_channels,
-                        *in_channels / (*groups).max(1),
-                        kernel[0],
-                        kernel[1],
-                    ],
-                    DType::Bf16,
-                );
-                if let Some(b) = bias {
-                    push(&b.key, vec![*out_channels], DType::Bf16);
-                }
-            }
-            OpKind::Linear {
-                in_features,
-                out_features,
-                weight,
-                bias,
-            } => {
-                push(&weight.key, vec![*out_features, *in_features], DType::Bf16);
-                if let Some(b) = bias {
-                    push(&b.key, vec![*out_features], DType::Bf16);
-                }
-            }
-            OpKind::LayerNorm { weight, bias, .. } => {
-                let dim = graph
-                    .value_desc(node.inputs[0])
-                    .and_then(|d| d.shape.last().copied())
-                    .unwrap_or(0);
-                if let Some(w) = weight {
-                    push(&w.key, vec![dim], DType::Bf16);
-                }
-                if let Some(b) = bias {
-                    push(&b.key, vec![dim], DType::Bf16);
-                }
-            }
-            OpKind::BatchNorm2d {
-                weight,
-                bias,
-                running_mean,
-                running_var,
-                ..
-            } => {
-                let c = graph
-                    .value_desc(node.inputs[0])
-                    .and_then(|d| d.shape.get(1).copied())
-                    .unwrap_or(0);
-                push(&weight.key, vec![c], DType::F32);
-                push(&bias.key, vec![c], DType::F32);
-                push(&running_mean.key, vec![c], DType::F32);
-                push(&running_var.key, vec![c], DType::F32);
-            }
-            OpKind::WeightConst { weight } => {
-                if let Some(desc) = graph.value_desc(node.outputs[0]) {
-                    push(&weight.key, desc.shape.clone(), desc.dtype);
-                }
-            }
-            _ => {}
-        }
-    }
-    specs
 }
 
 /// Structural heuristic identifying a `BiRefNet` (`Swin-L + ASPPDeformable + BiRefNetDecoder`)
