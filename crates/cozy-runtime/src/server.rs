@@ -92,6 +92,8 @@ pub struct ServerConfig {
     pub target_arch_explicit: bool,
     pub transport_challenge: String,
     pub root: Option<PathBuf>,
+    /// Optional TensorFS store directory (`--tensorfs-store`), matching Engine's checkpoint store.
+    pub tensorfs_store: Option<PathBuf>,
     pub kernel_cache: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
     /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
@@ -126,6 +128,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("target_arch", &self.target_arch)
             .field("target_arch_explicit", &self.target_arch_explicit)
             .field("root", &self.root)
+            .field("tensorfs_store", &self.tensorfs_store)
             .field("kernel_cache", &self.kernel_cache)
             .field("sidecar_path", &self.sidecar_path)
             .field("wasm_module", &self.wasm_module)
@@ -150,6 +153,7 @@ impl Default for ServerConfig {
             target_arch_explicit: false,
             transport_challenge: String::new(),
             root: None,
+            tensorfs_store: None,
             kernel_cache: None,
             sidecar_path: None,
             host_ram_budget_bytes: None,
@@ -161,6 +165,33 @@ impl Default for ServerConfig {
             verify_plan: false,
         }
     }
+}
+
+impl ServerConfig {
+    /// Configured TensorFS store root (`--tensorfs-store`), falling back to `--root` when set.
+    pub fn store_root(&self) -> Option<&Path> {
+        self.tensorfs_store.as_deref().or(self.root.as_deref())
+    }
+}
+
+/// Resolve `(source_store, output_store)` for `quantize::execute`.
+///
+/// Engine passes `--tensorfs-store` at worker launch (e.g. `/var/lib/tensorfs`) and may also
+/// specify a per-invoke `Invoke.store`. Falling back to `None` writes quantized blobs to
+/// `$HOME/.cache/tensorfs`, where Engine's `checkpoint_item` publish cannot find them.
+fn quantize_store_paths<'a>(
+    config: &'a ServerConfig,
+    invoke_store: Option<&'a Path>,
+) -> (Option<&'a Path>, Option<&'a Path>) {
+    let source_store = config
+        .tensorfs_store
+        .as_deref()
+        .or(invoke_store)
+        .or(config.root.as_deref());
+    let output_store = invoke_store
+        .or(config.tensorfs_store.as_deref())
+        .or(config.root.as_deref());
+    (source_store, output_store)
 }
 
 #[derive(Serialize)]
@@ -1819,7 +1850,7 @@ impl ExecutorSession {
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: devices.clone(),
             vram_budget_bytes,
-            root: config.root.clone(),
+            root: config.store_root().map(Path::to_path_buf),
         };
         let vram_authority = worker_state.vram_authority();
         let prepared = Arc::new(Mutex::new(PreparedState::default()));
@@ -2773,7 +2804,7 @@ impl ExecutorSession {
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
             vram_budget_bytes: self.vram_budget_bytes,
-            root: self.config.root.clone(),
+            root: self.config.store_root().map(Path::to_path_buf),
         });
     }
 
@@ -3873,7 +3904,7 @@ impl ExecutorSession {
 
         for (idx, binding) in bindings.iter().enumerate() {
             let slot_name = binding_slot_name(binding, idx);
-            let ck = match open_binding_checkpoint(binding, &slot_name, self.config.root.as_deref())
+            let ck = match open_binding_checkpoint(binding, &slot_name, self.config.store_root())
             {
                 Ok(ck) => Arc::new(
                     ck.with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
@@ -4012,7 +4043,9 @@ impl ExecutorSession {
                             .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
                         text_encoder_binding = Some((
                             PathBuf::from(&binding.snapshot),
-                            store_path.clone().or_else(|| self.config.root.clone()),
+                            store_path
+                                .clone()
+                                .or_else(|| self.config.store_root().map(Path::to_path_buf)),
                             comp_name,
                         ));
                         text_encoder_model_name = if !binding.model.trim().is_empty() {
@@ -4294,7 +4327,7 @@ impl ExecutorSession {
             tokenizer,
             tokenizer_2,
             slots,
-            store_root: self.config.root.clone(),
+            store_root: self.config.store_root().map(Path::to_path_buf),
             warm_runner: Arc::new(ConstructionWarmCache::new()),
         };
         // Share warm base-checkpoint `ConstructionWarmCache` across constructions that share the
@@ -6336,13 +6369,15 @@ impl ExecutorSession {
                 .get(&prep.req.lane)
                 .copied()
                 .unwrap_or(u64::MAX);
+            let (source_store, output_store) =
+                quantize_store_paths(&self.config, invoke.store.as_deref());
             let quant_res = quantize::execute(
                 &invoke.request_id,
                 &prep.req,
                 construction_iface.as_ref(),
                 source_ref,
-                self.config.root.as_deref(),
-                invoke.store.as_deref(),
+                source_store,
+                output_store,
                 invoke.tensorfs.as_ref(),
                 max_new_bytes,
                 Arc::clone(&prep.cancelled),
@@ -18653,5 +18688,57 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             inv_reply.outcome.as_ref().map(|o| (o.terminal.as_str(), o.code.as_str())),
             Some(("refused", "invalid_resume_checkpoint"))
         );
+    }
+
+    #[test]
+    fn quantize_store_paths_propagates_configured_tensorfs_store() {
+        let tfs_store = PathBuf::from("/var/lib/tensorfs");
+        let inv_store = PathBuf::from("/var/lib/custom-invoke-store");
+        let work_root = PathBuf::from("/var/lib/cozy/work-root");
+
+        // Production worker case (`leviathan`): `--tensorfs-store` is set, `--root` and
+        // `Invoke.store` are both `None`. Both source and output MUST target `--tensorfs-store`
+        // rather than falling back to `None` (`$HOME/.cache/tensorfs`).
+        let cfg_tfs = ServerConfig {
+            tensorfs_store: Some(tfs_store.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_tfs, None),
+            (Some(tfs_store.as_path()), Some(tfs_store.as_path()))
+        );
+        assert_eq!(cfg_tfs.store_root(), Some(tfs_store.as_path()));
+
+        // Per-invoke `Invoke.store` overrides output_store while preserving configured source store.
+        assert_eq!(
+            quantize_store_paths(&cfg_tfs, Some(inv_store.as_path())),
+            (Some(tfs_store.as_path()), Some(inv_store.as_path()))
+        );
+
+        // When `--tensorfs-store` is absent, `Invoke.store` takes precedence over `--root`.
+        let cfg_root_only = ServerConfig {
+            root: Some(work_root.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_root_only, Some(inv_store.as_path())),
+            (Some(inv_store.as_path()), Some(inv_store.as_path()))
+        );
+        assert_eq!(
+            quantize_store_paths(&cfg_root_only, None),
+            (Some(work_root.as_path()), Some(work_root.as_path()))
+        );
+
+        // `--tensorfs-store` wins over `--root` when both are set.
+        let cfg_both = ServerConfig {
+            root: Some(work_root),
+            tensorfs_store: Some(tfs_store.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_both, None),
+            (Some(tfs_store.as_path()), Some(tfs_store.as_path()))
+        );
+        assert_eq!(cfg_both.store_root(), Some(tfs_store.as_path()));
     }
 }

@@ -374,8 +374,20 @@ pub(crate) async fn show(
         .follow_workflow(&id, after)
         .await
         .map_err(|e| Refusal(map_link_error(&machine_name, e)))?;
+    let workflow_id = id.clone();
+    let upstream_machine = machine_name.clone();
     let events = stream
-        .take_while(|item| std::future::ready(item.is_ok()))
+        .take_while(move |item| {
+            if let Err(err) = item {
+                tracing::warn!(
+                    workflow_id = %workflow_id,
+                    machine = %upstream_machine,
+                    error = %err,
+                    "upstream workflow SSE stream ended with error"
+                );
+            }
+            std::future::ready(item.is_ok())
+        })
         .filter_map(move |item| {
             let machine_name = machine_name.clone();
             let ev = item.ok().map(|mut ev| {

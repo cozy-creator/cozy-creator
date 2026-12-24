@@ -36,8 +36,6 @@ use strassen::exec::{
 };
 use strassen::prelude::{DType, HostImage, Image, Images, Part, RationalFps, Request, TensorDesc, TextDelta, VideoSpec};
 use strassen::tokenizer::Tokenizer;
-use strassen_components::vae::autoencoder_kl_net::mount_autoencoder_kl_slot;
-use strassen_components::vae::{QwenImage21VaeConfig, mount_qwen_image_vae_bf16};
 use strassen_media::image::decode_image_file_rgba;
 use strassen_media::mux::Mp4Reader;
 use strassen_media::resize::fit_resize_rgba8_lanczos;
@@ -1486,107 +1484,6 @@ impl HostAuthorSession {
                         .map_err(map_author_error)?;
                     self.declared_roles.insert(slot.slot_name.clone());
                     self.slot_configs.insert(slot.slot_name.clone(), cfg_json);
-                }
-                SlotMountKind::Flux2Vae {
-                    preferred_components,
-                    fallback_from_primary,
-                } => {
-                    let ckpt_opt = resolve_ckpt().or_else(|| {
-                        (*fallback_from_primary).then(|| weights.checkpoint("model")).flatten()
-                    });
-                    let Some(ckpt) = ckpt_opt else {
-                        if slot.required {
-                            return Err(ModelError::Weights(format!(
-                                "missing required VAE checkpoint slot `{}`",
-                                slot.weight_slot
-                            )));
-                        }
-                        continue;
-                    };
-                    let comp_name = preferred_components
-                        .iter()
-                        .find(|c| ckpt.header().component(c).is_some())
-                        .map(String::as_str)
-                        .or_else(|| {
-                            weights
-                                .component_name(&slot.weight_slot)
-                                .filter(|c| ckpt.header().component(c).is_some())
-                        })
-                        .unwrap_or("vae");
-                    let vae_cfg = mount_autoencoder_kl_slot(
-                        &self.store,
-                        &slot.slot_name,
-                        Arc::clone(ckpt),
-                        comp_name,
-                    )
-                    .map_err(|e| {
-                        ModelError::Weights(format!(
-                            "mount AutoencoderKLFlux2 slot `{}`: {e}",
-                            slot.slot_name
-                        ))
-                    })?;
-                    let vae_cfg_json = serde_json::to_value(&vae_cfg).map_err(|e| {
-                        ModelError::Weights(format!("serialize VAE config: {e}"))
-                    })?;
-                    self.declared_roles.insert(slot.slot_name.clone());
-                    self.slot_configs
-                        .insert(slot.slot_name.clone(), vae_cfg_json);
-                }
-                SlotMountKind::QwenImageVae {
-                    preferred_components,
-                    fallback_from_primary,
-                } => {
-                    let ckpt_opt = resolve_ckpt().or_else(|| {
-                        (*fallback_from_primary)
-                            .then(|| {
-                                weights
-                                    .checkpoint("transformer")
-                                    .or_else(|| weights.checkpoint("model"))
-                            })
-                            .flatten()
-                    });
-                    let Some(ckpt) = ckpt_opt else {
-                        if slot.required {
-                            return Err(ModelError::Weights(format!(
-                                "missing required Qwen-Image VAE checkpoint slot `{}`",
-                                slot.weight_slot
-                            )));
-                        }
-                        continue;
-                    };
-                    let comp_name = preferred_components
-                        .iter()
-                        .find(|c| ckpt.header().component(c).is_some())
-                        .map(String::as_str)
-                        .or_else(|| {
-                            weights
-                                .component_name(&slot.weight_slot)
-                                .filter(|c| ckpt.header().component(c).is_some())
-                        })
-                        .unwrap_or("vae");
-                    let vae_cfg = ckpt
-                        .component(comp_name)
-                        .ok()
-                        .and_then(|c| QwenImage21VaeConfig::from_component(c).ok())
-                        .unwrap_or_else(QwenImage21VaeConfig::qwen_image_21);
-                    mount_qwen_image_vae_bf16(
-                        &self.store,
-                        &slot.slot_name,
-                        Arc::clone(ckpt),
-                        comp_name,
-                    )
-                    .map_err(|e| {
-                        ModelError::Weights(format!(
-                            "mount Qwen-Image VAE slot `{}`: {e}",
-                            slot.slot_name
-                        ))
-                    })?;
-                    let vae_cfg_json = serde_json::to_value(&vae_cfg).map_err(|e| {
-                        ModelError::Weights(format!("serialize Qwen-Image VAE config: {e}"))
-                    })?;
-                    self.declared_roles.insert(slot.slot_name.clone());
-                    self.slot_configs
-                        .insert(slot.slot_name.clone(), vae_cfg_json);
                 }
                 SlotMountKind::NativeTextEncoder {
                     max_layers,

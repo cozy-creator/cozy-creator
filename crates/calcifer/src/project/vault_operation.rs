@@ -1,7 +1,7 @@
 //! A vault mutation is received once and observed over a reconnectable private SSE stream.
 //! The durable receipt holds only an opaque ID, a binding digest and state. Credentials,
 //! filenames, progress and recovery secrets never enter that receipt or the global stream.
-use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
 use api::{calcifer::project::{VaultAsk, VaultChanged, VaultEvent}, error::{Error, Kind}};
 use axum::{Extension, body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}}};
 use futures_util::StreamExt as _;
@@ -15,8 +15,8 @@ use crate::api::{Api, Refusal, parse};
 mod tests;
 
 // A client acknowledges its terminal reply. A lost client cannot retain a recovery
-// secret indefinitely; normal vault locking also removes it immediately.
-const RESULT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+// secret indefinitely.
+const RESULT_LIFETIME_SECONDS: u64 = 15 * 60;
 static OPERATIONS: LazyLock<Mutex<HashMap<String, Arc<Operation>>>> = LazyLock::new(Mutex::default);
 
 struct Operation {
@@ -25,7 +25,8 @@ struct Operation {
     root: Mutex<Option<PathBuf>>,
     binding: String,
     events: watch::Sender<VaultEvent>,
-    finished: Mutex<Option<Instant>>,
+    /// When its reply was ready, by both clocks: one stops while the computer sleeps, the other can be set.
+    finished: Mutex<Option<(Instant, SystemTime)>>,
     readable: Mutex<Option<Arc<AtomicBool>>>,
     available: AtomicBool,
     locked: AtomicBool,
@@ -52,14 +53,17 @@ fn binding(named: &str, ask: &VaultAsk) -> String {
     hex::encode(Sha256::digest(input))
 }
 
-/// Drop completed replies after acknowledgment, expiry or lock; durable admission
-/// tombstones remain so a delayed retry can never perform the mutation twice.
-pub(super) fn expire() {
+/// Drop completed replies after acknowledgment or expiry, or a lock ([`revoke`]); durable admission
+/// tombstones remain so a delayed retry can never perform the mutation twice. When the next one expires, for the vault clock.
+pub(super) fn expire() -> Option<SystemTime> {
+    let mut next = None;
     OPERATIONS.lock().expect("vault operations").retain(|_, operation| {
-        let keep = operation.finished.lock().expect("vault result age").is_none_or(|at| at.elapsed() < RESULT_LIFETIME);
-        if !keep { retire(operation); }
+        let ends = operation.finished.lock().expect("vault result age").and_then(|(at, wall)| project_vault::limit_end(at, wall, RESULT_LIFETIME_SECONDS));
+        let keep = ends.is_none_or(|ends| ends > SystemTime::now());
+        if keep { next = next.into_iter().chain(ends).min(); } else { retire(operation); }
         keep
     });
+    next
 }
 
 fn expired_result() -> VaultEvent {
@@ -75,12 +79,30 @@ fn retire(operation: &Operation) {
     operation.events.send_replace(expired_result());
 }
 
+/// What a reply says once its project locks: nothing of its files. A new recovery secret stays, as no other reply has it.
+fn redact(changed: &mut VaultChanged) {
+    changed.skipped_files.clear();
+    changed.vault.view = None;
+    if changed.vault.state == "unlocked" {
+        changed.vault.state = "locked".into();
+        changed.vault.expires_at_ms = None;
+        changed.vault.next = vec!["cozy vault unlock".into()];
+    }
+}
+
 pub(super) fn revoke(root: &std::path::Path) {
     for operation in OPERATIONS.lock().expect("vault operations").values().filter(|operation| operation.root.lock().expect("vault operation root").as_deref() == Some(root)) {
-        let completed = terminal(&operation.events.borrow());
+        let (completed, secret) = match &*operation.events.borrow() {
+            VaultEvent::Completed { changed } => (true, changed.recovery_secret.is_some()),
+            event => (terminal(event), false),
+        };
         if completed {
             operation.locked.store(true, Ordering::Release);
-            retire(operation);
+            if secret {
+                operation.events.send_modify(|event| if let VaultEvent::Completed { changed } = event { redact(changed); });
+            } else {
+                retire(operation);
+            }
         } else if operation.action != "unlock" {
             operation.locked.store(true, Ordering::Release);
         }
@@ -141,14 +163,11 @@ pub(super) async fn write(State(api): State<Arc<Api>>, Path((named, id)): Path<(
             {
                 let _registry = OPERATIONS.lock().expect("vault operations");
                 sanitize(&mut event, &completed);
-                *completed.finished.lock().expect("vault result age") = Some(Instant::now());
+                *completed.finished.lock().expect("vault result age") = Some((Instant::now(), SystemTime::now()));
                 completed.events.send_replace(event);
             }
-            // Its reply goes once its lifetime is up, if no one acknowledged it first.
-            tokio::spawn(async {
-                tokio::time::sleep(RESULT_LIFETIME).await;
-                expire();
-            });
+            // The clock lets go of the reply once its lifetime is up, if no one acknowledged it first.
+            super::vault::wake_clock();
         });
     }
     let mut receiver = operation.events.subscribe();
@@ -198,10 +217,8 @@ fn sanitize(event: &mut VaultEvent, operation: &Operation) {
         && changed.vault.encrypted
         && !operation.readable.lock().expect("vault result authority").as_ref().is_some_and(|token| token.load(Ordering::Acquire))
     {
-        if operation.action == "lock" {
-            changed.recovery_secret = None;
-            changed.vault.view = None;
-            changed.skipped_files.clear();
+        if operation.action == "lock" || changed.recovery_secret.is_some() {
+            redact(changed);
         } else {
             *event = VaultEvent::Failed { error: Error::new(Kind::Conflict, "project_locked", "The project was locked before its private result could be read. Unlock it to see the result.").next("cozy vault unlock") };
         }

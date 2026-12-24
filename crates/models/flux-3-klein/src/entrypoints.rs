@@ -18,6 +18,7 @@ use strassen::prelude::*;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
+    mount_autoencoder_kl_slot,
 };
 use strassen_media::edit_frame::{OutpaintBlendMode, OutpaintFill, OutpaintStrategy};
 use strassen_media::edit_preserve::SourceImage;
@@ -33,9 +34,9 @@ use strassen_model::diffusion::{
 use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
-    BinaryPacketReader, BinaryPacketWriter, BoundaryWirePolicy, EntrypointPrepareHints,
-    ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
-    ImageDitResolvedLayout, ImageDitVaeKind, ModelError, PrepareMeta, TextEncodeRequest,
+    BinaryPacketReader, BinaryPacketWriter, BoundaryWirePolicy, CustomSlotMountFn,
+    EntrypointPrepareHints, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
+    ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PrepareMeta, TextEncodeRequest,
     TypedEntrypointPackage, TypedPrepareCtx, active_primary_edit_frame, image_dit_package,
     plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
 };
@@ -1019,13 +1020,40 @@ fn finalize_klein_hints(
     Ok(EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout))
 }
 
+fn flux2_vae_mount() -> CustomSlotMountFn {
+    Arc::new(|_engine, store, weights, slot_configs, _resources| {
+        let ckpt = weights
+            .checkpoint(VAE_SLOT)
+            .or_else(|| weights.checkpoint_by_leaf(VAE_SLOT))
+            .or_else(|| weights.checkpoint("transformer"))
+            .or_else(|| weights.checkpoint_by_leaf("transformer"))
+            .or_else(|| weights.checkpoint(DIT_SLOT))
+            .or_else(|| weights.checkpoint_by_leaf(DIT_SLOT))
+            .ok_or_else(|| ModelError::Weights(format!("missing required VAE checkpoint slot `{VAE_SLOT}`")))?;
+        let comp_name = if ckpt.header().component(VAE_SLOT).is_some() {
+            VAE_SLOT
+        } else {
+            weights
+                .component_name(VAE_SLOT)
+                .filter(|c| ckpt.header().component(c).is_some())
+                .unwrap_or(VAE_SLOT)
+        };
+        let vae_cfg = mount_autoencoder_kl_slot(store, VAE_SLOT, Arc::clone(ckpt), comp_name)
+            .map_err(|e| ModelError::Weights(format!("mount AutoencoderKLFlux2 slot `{VAE_SLOT}`: {e}")))?;
+        let vae_cfg_json = serde_json::to_value(&vae_cfg)
+            .map_err(|e| ModelError::Weights(format!("serialize VAE config: {e}")))?;
+        slot_configs.insert(VAE_SLOT.into(), vae_cfg_json);
+        Ok(())
+    })
+}
+
 /// Declarative typed [`TypedEntrypointPackage`] registering FLUX.3 Klein's 4 `#[entrypoint]`
 /// operations (`generate`, `generate_turbo`, `image`, `upscale`) with ZERO raw request JSON.
 pub fn package() -> TypedEntrypointPackage {
     image_dit_package(
         &FLUX3_KLEIN_SPEC,
         BoundaryWirePolicy::image_dit_single(),
-        ImageDitVaeKind::Flux2,
+        flux2_vae_mount(),
         Flux3KleinConfig::from_component,
         Some(FLUX3_TEXT_MAX_LAYER),
         Some((|| flux3_klein_text_encode_request("", Some(Flux3KleinConfig::distilled().joint_attention_dim))) as fn() -> TextEncodeRequest),

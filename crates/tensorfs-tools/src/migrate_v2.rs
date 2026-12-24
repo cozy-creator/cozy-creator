@@ -1520,7 +1520,7 @@ fn untile_cublas_128x4(
 }
 
 /// Fold PyTorch `weight_norm` along dim 0 using f64 accumulation (matching
-/// `strassen_components::bigvgan::fold_weight_norm_dim0`).
+/// `minimax_h3::audio_vae::fold_weight_norm_dim0`).
 pub fn fold_weight_norm_dim0(
     weight_g: &[f32],
     weight_v: &[f32],

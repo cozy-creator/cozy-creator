@@ -27,7 +27,6 @@ wasm = ["cozy-wasm-host/wasm"]
 cuda = [
     "varena/cuda",
     "strassen/cuda",
-    "strassen-components/cuda",
     "strassen-model/cuda",
     "birefnet/cuda",
     "flux-3-klein/cuda",
@@ -39,7 +38,6 @@ cuda = [
 metal = [
     "varena/metal",
     "strassen/metal",
-    "strassen-components/metal",
     "strassen-model/metal",
     "qwen-lm/metal",
 ]
@@ -53,7 +51,6 @@ cozy-plugin-spec.workspace = true
 cozy-wasm-host = { workspace = true }
 platform = { workspace = true, features = ["seams-core"] }
 strassen = { path = "../strassen" }
-strassen-components.workspace = true
 strassen-media.workspace = true
 strassen-model.workspace = true
 executor-api.workspace = true
