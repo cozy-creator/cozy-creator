@@ -120,6 +120,8 @@ mod follow;
 mod residency;
 #[cfg(feature = "cuda")]
 use follow::{DirectInputs, NO_PLACES, Trace, hash_place};
+#[cfg(feature = "cuda")]
+use residency::GRAPHS_PART_OF_MEMORY;
 #[cfg(any(feature = "cuda", test))]
 use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
 use residency::{PinnedWeightCache, WeightKey};
@@ -770,6 +772,7 @@ mod graph_lease_tests {
 
     use super::{
         CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS, graph_slot_key,
+        residency::Places,
     };
     use crate::exec::graph::GraphFingerprint;
     use crate::engine::GraphSlotTable;
