@@ -157,31 +157,65 @@ p = P2["mine"]; h = p.h; up(p); f = records(p); since = set(); ask(p, "warm", 60
 # Another project on the same machine, which nothing may hold up.
 q2 = Project(h, "beside", True); q2.id = q2.info.get("id") or q2.info["project"]["id"]; installed(h, q2); ask(q2, "beside, nothing held", 60)
 def told_of(a): return [(s, m) for s, m in a[2] if "objects.sqlite3 is open in another program" in m]
+def ended(p, rid, bound=30):
+    """How run `rid` ended, and after how many s."""
+    t = time.time()
+    while time.time() - t < bound:
+        v = p.cozy("run", "show", rid, "--json").json() or {}; v = v.get("run", v)
+        if v.get("status") in ("completed", "failed", "canceled"): return v["status"], v.get("reason"), round(time.time() - t, 1)
+        time.sleep(0.3)
+    return v.get("status"), v.get("reason"), None
+def free(p, tag, bound=10):
+    """The last run has ended: another program writes again."""
+    t = time.time(); q, said = hold(records(p), "write"); drop(q); check(f"{kind}, {tag}: another program can write again", said == "held", (said, time.time() - t))
 def runs(tag, q, how, after):
-    """A run asked while `q` holds the file, for `after` s."""
-    a = ask(p, tag, after + 60, q, after); check(f"{kind}, {tag}: the run completes", (a[1] or {}).get("status") == "completed", a[1])
+    """A run asked while `q` holds the file, for `after` s, and one of another project meanwhile."""
+    beside = []; late = threading.Timer(3, lambda: beside.append(ask(q2, f"beside, {tag}", 60)[0])); late.start()
+    a = ask(p, tag, after + 60, q, after); late.join(); check(f"{kind}, {tag}: the run completes", (a[1] or {}).get("status") == "completed", a[1])
+    check(f"{kind}, {tag}: another project's run waits for nothing", beside[0] and beside[0] < 3, beside)
     if how == "read": check(f"{kind}, {tag}: it waits for nothing", a[0] and a[0] < 3, a[0])
     else:
         check(f"{kind}, {tag}: its reader is told which file, within 8 s", told_of(a) and told_of(a)[0][0] < 8, a[2]); check(f"{kind}, {tag}: nobody blames the machine", not any("hasn't answered" in m for _, m in a[2]), a[2])
         check(f"{kind}, {tag}: it goes on within 12 s of the file's release", a[0] and a[3] and a[0] - a[3][0] < 12, (a[0], a[3]))
-    health(h, since)
-for how, after in (("read", 15), ("write", 15), ("write", 45)):
+    free(p, tag); health(h, since)
+for how, after in (("read", 12), ("write", 12), ("write", 45)):
     q, said = hold(f, how); check(f"{kind}, open: another program gets its {how}", said == "held", said); runs(f"a {how} of {after} s begun while it's open", q, how, after); drop(q)
-for how, after in (("read", 15), ("write", 40)):
+for how, after in (("read", 12), ("write", 30)):
     h.kill(signal.SIGTERM); up(p); q, said = hold(f, how); check(f"{kind}, just started: another program gets its {how}", said == "held", said); runs(f"a {how} of {after} s begun before", q, how, after); drop(q)
-# Begun while a run says its words, and let go long after its end; a run of another project meanwhile.
-for how, seconds in (("read", 30), ("write", 30), ("write", 60)):
-    beside = []
+# Tried in the middle of a run: a read is let in, a write isn't, and the run goes on as if neither were there.
+for how in ("read", "write"):
+    was = []
     def then(rid):
-        q, said = hold(f, how); t = time.time(); say("held in the middle:", said)
-        time.sleep(14)  # The machine runs one of them at a time: until the first has said its words.
-        while time.time() - t < seconds: beside.append(ask(q2, f"beside, a {how} held", 60)[0]); time.sleep(2)
-        drop(q)
-    got, end, rid, top = asked(p, f"{kind}, a {how} of {seconds} s begun in the middle", 300, then, seconds + 60); status, kept = text(p, rid)
-    check(f"{kind}, a {how} of {seconds} s begun in the middle: every word came", got == whole, len(got)); check(f"{kind}, a {how} of {seconds} s begun in the middle: it completed whole", status == "completed" and kept == whole, (status, len(kept), end))
-    check(f"{kind}, a {how} of {seconds} s begun in the middle: the other project's runs go on", all(x and x < 3 for x in beside), beside); health(h, since)
+        q, said = hold(f, how); was.append(said); time.sleep(4); drop(q)
+    got, end, rid, top = asked(p, f"{kind}, a {how} tried in the middle", 300, then); status, kept = text(p, rid); LONGEST[how] = round(top, 1)
+    check(f"{kind}, a {how} tried in the middle: " + ("it's let in" if how == "read" else "it's refused as locked"), was and (was[0] == "held") == (how == "read") and (how == "read" or "locked" in was[0]), was)
+    check(f"{kind}, a {how} tried in the middle: every word came, and it completed whole", got == whole and status == "completed" and kept == whole, (len(got), status, len(kept), end)); free(p, f"a {how} tried in the middle"); health(h, since)
+def sent(p, prompt): o = p.cozy("run", TOOL, prompt, "--detach", "--json"); v = o.json() or {}; v = v.get("run", v); check("a run is sent", v.get("id"), o); return v.get("id")
+# Stop: of a run the machine hasn't taken yet, as a program writes, and of one that says its words, with another waiting behind it.
+q, said = hold(f, "write"); rid = sent(p, "prompt=SAY 20 5"); time.sleep(5); o = p.cozy("run", "cancel", rid, "--json"); was = ended(p, rid); check(f"{kind}, a write held: a run waiting for it can be stopped", was[0] == "canceled" and was[2] is not None and was[2] < 5, (o, was)); drop(q)
+one = sent(p, f"prompt=SAY {N2} {MS}"); time.sleep(3); two = sent(p, "prompt=SAY 20 5"); three = sent(p, "prompt=SAY 20 5"); p.cozy("run", "cancel", two, "--json"); p.cozy("run", "cancel", one, "--json")
+was = [ended(p, x)[0] for x in (one, two, three)]; check(f"{kind}, stopped as it runs and as it waits, and the one behind them completes", was == ["canceled", "canceled", "completed"], was); free(p, "runs stopped"); health(h, since)
+# A reader keeps one snapshot through many runs: how the log grows, and that it begins again after.
+wal = Path(str(f) + "-wal"); size = lambda: wal.stat().st_size if wal.exists() else 0
+q, said = hold(f, "read"); sizes = [size()]
+for i in range(12): ask(p, "under a reader", 60); sizes.append(size())
+n = sent(p, f"prompt=SAY {N2} {MS}"); ended(p, n, 60); sizes.append(size()); drop(q); after = [size()]
+for i in range(12): ask(p, "after the reader", 60); after.append(size())
+say(f"{kind}, the log's KiB: under a reader", [x >> 10 for x in sizes], "after it", [x >> 10 for x in after]); check(f"{kind}, once the reader is gone the log doesn't grow on", after[-1] <= sizes[-1] + (1 << 20), (sizes, after))
+# Another program checks, repairs and empties the log of the records of an open project without a run.
+c = sqlite3.connect(f, isolation_level=None, timeout=5); did = [c.execute(x).fetchall() for x in ("PRAGMA integrity_check", "REINDEX", "VACUUM", "PRAGMA wal_checkpoint(TRUNCATE)")]; c.close(); a = ask(p, "after another program's repair", 60)
+check(f"{kind}, open and without a run: another program checks, repairs and packs the file, and the next run completes", did[0] == [("ok",)] and (a[1] or {}).get("status") == "completed", (did, a[1]))
+# Killed with a run under way, while a reader is there; then with a writer in between the kill and the next start.
+for how in ("read", "write"):
+    rid = sent(p, f"prompt=SAY {N2} {MS}"); time.sleep(4); q, said = hold(f, "read") if how == "read" else (None, None); h.kill()
+    if how == "write": q, said = hold(f, "write"); say("after the kill:", said)
+    up(p); beside = ask(q2, f"beside, after a kill, a {how} held", 60); check(f"{kind}, killed, a {how} held: another project's run goes on", (beside[1] or {}).get("status") == "completed" and beside[0] < 5, beside[:2])
+    if how == "write": time.sleep(8); drop(q)
+    was = ended(p, rid, 90); say(f"{kind}, killed, a {how} held: the run", was); check(f"{kind}, killed, a {how} held: the interrupted run ends", was[2] is not None, was)
+    if how == "read": drop(q)
+    a = ask(p, f"after the kill, a {how}", 60); check(f"{kind}, killed, a {how} held: the next run completes", (a[1] or {}).get("status") == "completed", a[1]); free(p, f"killed, a {how} held"); health(h, since)
 # Calcifer stops with a run waiting for the file, and starts again.
-q, said = hold(f, "write"); r = h.popen("run", TOOL, "prompt=SAY 20 5", "--json", cwd=p.dir); time.sleep(8); t = time.time(); h.kill(signal.SIGTERM); say(f"{kind}, a write held: Calcifer stopped in {time.time() - t:.1f} s"); r.kill(); r.wait(); drop(q); health(h, since)
+q, said = hold(f, "write"); r = h.popen("run", TOOL, "prompt=SAY 20 5", "--json", cwd=p.dir); time.sleep(8); t = time.time(); h.kill(signal.SIGTERM); gone = time.time() - t; r.kill(); r.wait(); drop(q); check(f"{kind}, a write held: Calcifer stops", gone < 15, gone); health(h, since)
 up(p); ask(p, "after it all", 60)
-h.kill(signal.SIGTERM); up(p); c = sqlite3.connect(f, timeout=20); check(f"{kind}, the records are sound", c.execute("PRAGMA integrity_check").fetchall() == [("ok",)]); c.close(); h.kill(signal.SIGTERM); logs(h); health(h, since)
+h.kill(signal.SIGTERM); up(p); c = sqlite3.connect(f, timeout=20); check(f"{kind}, the records are sound", c.execute("PRAGMA integrity_check").fetchall() == [("ok",)]); c.close(); h.kill(signal.SIGTERM); logs(h); health(h, since); say(LONGEST)
 finish()
