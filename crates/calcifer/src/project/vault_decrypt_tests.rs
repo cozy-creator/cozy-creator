@@ -736,6 +736,16 @@ async fn a_storage_change_stopped_while_copying_undoes_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_change_left_unfinished_is_undone_beside_the_answers_after_a_start() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    project.api.calcifer.store().project_opened(&project.id, "film", &project.root, None, None).unwrap();
+    super::super::resume(&project.api);
+    start_tests::until("undone", || project.cleaned_up()).await;
+    assert!(project.original_is_whole(&project.root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_project_keeps_its_source_until_it_opens() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
     let project = Replacing::new(false);

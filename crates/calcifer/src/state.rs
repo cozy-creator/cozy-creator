@@ -190,6 +190,14 @@ impl Store {
         self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE id = ?1"), [id], known).optional()?)).map(|entry| entry.map(|entry| self.settled(entry)))
     }
 
+    /// Every known project's id and folder as the index has them, with no look at the folders (`known_projects` resolves each).
+    pub(crate) fn project_roots(&self) -> Result<Vec<(String, PathBuf)>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare("SELECT id, path FROM projects")?;
+            Ok(statement.query_map([], |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// When each project's deleted boxes are next due (`project::purge`), kept so a start opens only those: a project with none has
     /// nothing to purge until a box of it is deleted, or it opens (cl-1010).
     pub(crate) fn purge_due(&self) -> Result<Vec<(String, i64)>> {

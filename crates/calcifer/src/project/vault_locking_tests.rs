@@ -703,12 +703,19 @@ async fn isolated_homes_do_not_adopt_each_other_and_unadopted_vault_scrubs_state
     assert!(record_a.exists(), "isolated home B must never reap home A's mount record");
     assert!(sock_a.exists(), "isolated home B must never reap home A's socket");
 
-    // Home A running adopt_live reaps the dead record/socket and scrubs the un-adopted project
-    // back to an opaque `locked-*` row in home A's state.db (cl-984).
+    // Home A running adopt_live reaps the dead record/socket, and what it takes up beside its answers scrubs the un-adopted project
+    // back to an opaque `locked-*` row in home A's state.db (cl-984), but never while an operation has it.
     adopt_live(&api_a);
     assert!(!record_a.exists(), "dead mount record must be reaped");
     assert!(!sock_a.exists(), "dead mount socket must be reaped");
-    let known_a = api_a.calcifer.store().known_projects().unwrap();
+    let known = || api_a.calcifer.store().known_projects().unwrap();
+    let operation = operating(&proj_root);
+    known().iter().for_each(|project| scrub_index(&api_a, project));
+    assert_eq!(known()[0].id, id);
+    drop(operation);
+    super::super::resume(&api_a);
+    start_tests::until("scrubbed", || known()[0].id != id).await;
+    let known_a = known();
     assert_eq!(known_a.len(), 1);
     assert!(
         known_a[0].id.starts_with("locked-"),
