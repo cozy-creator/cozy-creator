@@ -18,7 +18,7 @@ use super::{
     db::{CardRow, OpRow, Stored},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
     format::{self, SELECTED_VERSION, SELECTED_VERSION_ID},
-    graph::{mention, mention_moved, mentions_in, name_key},
+    graph::{mention, mention_moved, mentions_in, name_key, strip_role},
     written::{Boxed, Written, rename_field_mentions},
 };
 
@@ -322,15 +322,16 @@ impl Document {
     /// being the heads their changes merged from, so every computer that merges them makes the same of it. What each box parted here was called; none, if nothing changed.
     pub(super) fn settle_names(&mut self, sides: &[ChangeHash]) -> Result<Option<Names>, Error> {
         let mut names = self.names();
+        // As the project's reader compares them.
+        let read = |name: &str| name_key(&format::read_as(name));
         // Gone ones count, so that one brought back finds its name.
         let mut taken: BTreeSet<String> = ["boxes", "assets"].into_iter()
-            .flat_map(|key| record_entries(&self.projection, key)).map(|(_, row)| name_key(&text(row, "name"))).collect();
+            .flat_map(|key| record_entries(&self.projection, key)).map(|(_, row)| read(&text(row, "name"))).collect();
         let (mut held, mut parted) = (BTreeSet::new(), Names::new());
         for (id, name) in &mut names {
-            // As the project's reader compares them.
-            if !held.insert(name_key(&format::read_as(name))) {
-                let is = format::free_of(|name| taken.contains(&name_key(name)), &Lock::default(), name);
-                taken.insert(name_key(&is));
+            if !held.insert(read(name)) {
+                let is = format::free_of(|name| taken.contains(&read(name)), &Lock::default(), &format::read_as(name));
+                taken.insert(read(&is));
                 parted.insert(id.clone(), std::mem::replace(name, is));
             }
         }
@@ -812,7 +813,12 @@ impl Side {
 
     /// `said`, a mention or a bare name as this side meant it, by its box's name now. None: it stands.
     fn now(&self, said: &str) -> Option<String> {
-        let key = name_key(mention(said)?.name);
+        let read = mention(said)?;
+        let (key, whole) = (name_key(read.name), name_key(strip_role(said).1));
+        // A name from before they couldn't hold a `.` is all of it, not a take of another box.
+        if whole != key && let Some(is) = self.called.get(&whole) {
+            return (name_key(is) != whole).then(|| format!("{}{is}", read.written_prefix()));
+        }
         self.called.get(&key).filter(|is| name_key(is) != key).and_then(|is| mention_moved(said, &key, is))
     }
 }

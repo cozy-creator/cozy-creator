@@ -325,7 +325,7 @@ pub(crate) struct Wants {
     pub takes: BTreeMap<String, u32>,
     /// The boxes it's for, each one's name by its id. Their yes is to these boxes, their no to these names, until they write again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub boxes: BTreeMap<String, String>,
+    pub of: BTreeMap<String, String>,
 }
 
 enum Then {
@@ -1139,7 +1139,7 @@ async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         Some((last, rest)) if !rest.is_empty() => format!("render {} and {last}", rest.join(", ")),
         _ => format!("render {}", each.join("")),
     };
-    let wants = Wants { what, takes: takes.clone(), boxes: boxes.clone() };
+    let wants = Wants { what, takes: takes.clone(), of: boxes.clone() };
     Ok(Doing { did: Did::default(), asks: Some(wants), then: Then::Render { names, n, takes, boxes, said } })
 }
 

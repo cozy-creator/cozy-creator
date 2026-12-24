@@ -281,6 +281,28 @@ async fn a_box_renamed_or_deleted_as_another_computer_merges_keeps_its_mentions(
     }
 }
 
+/// A name from before names couldn't hold a `.` reads as its `_` form: the one a merge gives is free as the project reads it, and a mention
+/// of such a box stays its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_name_a_merge_gives_is_free_as_the_project_reads_it() {
+    for (older, ours, theirs, is, said, says) in [
+        ("hero.2", "hero", "hero", "hero_3", "<hero> by <hero.2>", "<hero_3> by <hero.2>"),
+        ("other", "hero_v1", "hero.v1", "hero_v1_2", "<edit:hero.v1>", "<edit:hero_v1_2>"),
+    ] {
+        let f = Fixture::new().await;
+        put_box(&f.a, id_of(B, 9), older, "an old one");
+        f.replicas().await;
+        put_box(&f.a, hero(A), ours, "a hero");
+        put_box(&f.b, hero(B), theirs, "a hero");
+        put_box(&f.b, shot(B), "shot_7", said);
+        settled(&f, &[&f.a, &f.b]).await;
+        for dir in [&f.a, &f.b] {
+            assert_eq!([hero(A), hero(B), id_of(B, 9)].map(|id| boxed(dir, &id).0), [ours, is, older]);
+            assert_eq!(boxed(dir, &shot(B)).1, says);
+        }
+    }
+}
+
 /// One box back from a delete as another computer gives its name to a new one, and two names given one box at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mention_follows_a_box_brought_back_and_one_renamed_twice() {

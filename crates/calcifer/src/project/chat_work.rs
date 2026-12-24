@@ -96,7 +96,7 @@ impl Work {
             // Asked again by what it would do now, once they say yes.
             Some(Waited::Yes { wants, given }) => {
                 functions::renamed(given, from, to);
-                wants.boxes.values_mut().for_each(renamed);
+                wants.of.values_mut().for_each(renamed);
                 wants.takes = std::mem::take(&mut wants.takes).into_iter().map(|(mut name, n)| { renamed(&mut name); (name, n) }).collect();
             }
             None => {}
@@ -309,7 +309,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     if functions::asks(&call.name) {
         let wants = doing.asks.unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
         // Their no stands until they write again.
-        if wants.boxes.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
+        if wants.of.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
             let output = format!("The person said no to this: {}. They weren't asked again.", wants.what);
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
         }
@@ -534,7 +534,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
         WorkSay::Refuse { answer, call } => {
             let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
             let output = format!("The person said no to this: {}. Don't ask for it again unless they do.", wants.what);
-            let did = Did { refused: wants.boxes.into_values().collect(), ..Did::failed(output, "You said no") };
+            let did = Did { refused: wants.of.into_values().collect(), ..Did::failed(output, "You said no") };
             if !keep(&project, &answer, &call, did).map_err(Refusal)? {
                 return Err(Refusal(gone()));
             }

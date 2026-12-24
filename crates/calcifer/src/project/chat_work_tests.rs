@@ -863,6 +863,55 @@ fn a_yes_is_to_the_box_it_was_asked_of() {
     });
 }
 
+/// A question that waits as #5633 wrote it, before it kept its boxes' ids: what's queued and on its way beside it goes on, and the first
+/// yes is asked again.
+#[test]
+fn a_question_kept_without_ids_is_asked_again() {
+    deep(async {
+        let written = r#"{"project-01010101010101010101010101010101":{"name":"chat","target":{"on":[],"hub":""},"waits":{"call":"call_0","for":{"yes":{"wants":{"what":"render shot_2","takes":{"shot_2":1},"boxes":["shot_2"]},"given":{"names":["shot_2"]}}}}}}"#;
+        let mut chat = Chat::new().await;
+        make(&chat.api, &chat.project, json!({"name": "shot_3", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "<shot_1> at night"}})).await;
+        chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+        chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
+        let asks = |chat: &Chat| json!(chat.work()[0].asks);
+        let shown = asks(&chat);
+        let both = serde_json::from_value(json!({"names": ["shot_1", "shot_3"], "on": ["rental"], "no_enhance": true})).unwrap();
+        super::render(&chat.api, &chat.project.id, both).await.map_err(|refused| refused.0).unwrap();
+        chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)).await;
+        let goes = |project: &Project| {
+            let walk = project.folder.walk_now().unwrap();
+            let queued: Vec<_> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.asset.clone()).collect();
+            (walk.pending.values().map(|pending| (pending.asset.clone(), pending.run)).collect::<Vec<_>>(), queued)
+        };
+        let going = goes(&chat.project);
+        assert_eq!((going.0.len(), &going.1[..]), (1, &["shot_3".to_owned()][..]));
+
+        chat.api.down().await.unwrap();
+        let Chat { root, api, project, http, n, .. } = chat;
+        drop((api, project));
+        let dir = root.path().join("project");
+        {
+            let db = super::db::open(&dir.join(super::db::DB)).unwrap();
+            let record: String = db.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).unwrap();
+            let mut record: Value = serde_json::from_str(&record).unwrap();
+            record["walk"]["works"] = serde_json::from_str(written).unwrap();
+            assert_eq!(db.execute("UPDATE walk SET record = ?1 WHERE id = 1", [record.to_string()]).unwrap(), 1);
+        }
+        let api = build_test_api(root.path());
+        let project = api.projects.open(&api, &dir).unwrap();
+        assert_eq!(goes(&project), going);
+        let at = serve(&api, &project).await;
+        let chat = Chat { root, api, project, at, http, n };
+        assert_eq!(asks(&chat), shown);
+        let renders = |chat: &Chat| goes(&chat.project).1.iter().filter(|name| *name == "shot_2").count();
+        for rendered in [0, 1] {
+            let (status, now) = chat.says(json!({"say": "agree", "answer": id_of(1), "asked": shown})).await;
+            assert_eq!((status, renders(&chat), now[0]["asks"].is_null()), (200, rendered, rendered == 1), "{now}");
+        }
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// One that gets nowhere, or on and on, stops and says so, and goes on when its person says.
 #[test]
 fn it_stops_when_it_gets_nowhere() {
