@@ -396,6 +396,8 @@ pub(crate) struct Look {
     /// Outside this machine, on a shared computer, and what its other programs keep of it; -1 where neither counts.
     pub outside: i64,
     pub reserve: i64,
+    /// Whether an idle process without a GPU may end: none has yet, or the last end raised the budget.
+    pub may_end: bool,
 }
 
 impl Look {
@@ -412,11 +414,12 @@ impl Look {
 /// own events, where the kernel gives none), is a look. What the calls running on these GPUs
 /// must keep free, each process's measured anonymous peak less its anonymous bytes now plus
 /// the growth seen past it ([`Growth`]), against the live budget, page cache counted as room.
-/// Short, the events thread hears it ([`Woke::HostShort`]): the pool ends one idle process without a
-/// GPU, or has those with one give back the host RAM they keep (never what is on the GPU), and
-/// the next event looks again. Another is ended only once the last end measurably raised the
-/// budget: when ending cannot help (a growing call alone exceeds the host), the call meets its
-/// own limit and the idle processes stay. A look that is not short starts over. No timer.
+/// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool ends one
+/// idle process without a GPU, or has those with one give back what is missing of the host RAM they
+/// keep (never what is on the GPU), and each answer is a look. Another process is ended only once
+/// the last end measurably raised the budget: when ending cannot help (a growing call alone exceeds
+/// the host), the call meets its own limit and the idle processes stay. A look that is not short
+/// starts over. No timer.
 pub(crate) struct Host {
     short: Arc<Signal>,
     /// The look that signalled short last.
@@ -430,6 +433,45 @@ impl Host {
     /// Watches until [`Host::stop`] or drop; None (a memory-log note says why) where the platform
     /// gives no pressure events.
     pub(crate) fn watch(mode: HostMode, gpus: Vec<Arc<Gpu>>, running: Running, log: &MemoryLog) -> Option<Arc<Host>> {
+        let notes = log.clone();
+        let mut keep = Keep::default();
+        // The processes and peaks the last note named: a note when they change.
+        let mut noted: Vec<(u32, Option<u64>)> = vec![];
+        // The contained machine's limit the last note named.
+        let mut limit: Option<u64> = None;
+        Self::watch_with(mode, log, move || {
+            // A contained machine's limit follows the computer's other programs first: the
+            // budget read below is then the kernel's.
+            let reserve = varena::ledger::host::budget().reserve.max(0) as u64;
+            match platform::contain::follow(varena::ledger::host::machine) {
+                Some(Ok(budget)) if limit != Some(budget.max) => {
+                    notes.note(serde_json::json!({"event": "host_limit", "budget": budget}));
+                    limit = Some(budget.max);
+                }
+                Some(Err(error)) if limit.is_some() => {
+                    notes.note(serde_json::json!({"event": "host_limit_unwritten", "why": error.to_string()}));
+                    limit = None;
+                }
+                _ => (),
+            }
+            let calls = host_calls(&running, &gpus);
+            let named: Vec<(u32, Option<u64>)> = calls.iter().map(|call| (call.pid, call.peak)).collect();
+            if named != noted {
+                notes.note(serde_json::json!({"event": "host_calls", "calls": calls}));
+                noted = named;
+            }
+            Look {
+                available: host_memory::read().room(),
+                need: i64::try_from(keep.look(calls)).unwrap_or(i64::MAX),
+                outside: if mode == HostMode::Shared { host_memory::available_outside() } else { -1 },
+                reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
+                may_end: false,
+            }
+        })
+    }
+
+    /// [`Host::watch`], with `look` for what each look reads.
+    pub(crate) fn watch_with(mode: HostMode, log: &MemoryLog, mut read: impl FnMut() -> Look + Send + 'static) -> Option<Arc<Host>> {
         let armed = host_pressure::Pressure::arm(mode).and_then(|pressure| Ok((pressure, Arc::new(Signal::new()?))));
         let (mut pressure, short) = armed
             .inspect_err(|error| log.note(serde_json::json!({"event": "host_unwatched", "mode": format!("{mode:?}"), "why": error.to_string()})))
@@ -438,54 +480,28 @@ impl Host {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let found = Arc::new(Mutex::new(Look::default()));
-        let (signal, seen, notes) = (short.clone(), found.clone(), log.clone());
+        let (signal, seen) = (short.clone(), found.clone());
         let watching = std::thread::Builder::new().name("host-pressure".into()).spawn(move || {
-            let mut keep = Keep::default();
-            // The room when short was last signalled: the next signal needs more than it.
-            let mut signalled: Option<i64> = None;
-            // The processes and peaks the last note named: a note when they change.
-            let mut noted: Vec<(u32, Option<u64>)> = vec![];
-            // The contained machine's limit the last note named.
-            let mut limit: Option<u64> = None;
+            // The room when an idle process without a GPU could last be ended: the next needs more than it.
+            let mut ended: Option<i64> = None;
             while !stopped.load(Ordering::Acquire) && pressure.wait().is_ok() {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                // A contained machine's limit follows the computer's other programs first: the
-                // budget read below is then the kernel's.
-                let reserve = varena::ledger::host::budget().reserve.max(0) as u64;
-                match platform::contain::follow(varena::ledger::host::machine) {
-                    Some(Ok(budget)) if limit != Some(budget.max) => {
-                        notes.note(serde_json::json!({"event": "host_limit", "budget": budget}));
-                        limit = Some(budget.max);
-                    }
-                    Some(Err(error)) if limit.is_some() => {
-                        notes.note(serde_json::json!({"event": "host_limit_unwritten", "why": error.to_string()}));
-                        limit = None;
-                    }
-                    _ => (),
-                }
-                let calls = host_calls(&running, &gpus);
-                let named: Vec<(u32, Option<u64>)> = calls.iter().map(|call| (call.pid, call.peak)).collect();
-                if named != noted {
-                    notes.note(serde_json::json!({"event": "host_calls", "calls": calls}));
-                    noted = named;
-                }
-                let need = i64::try_from(keep.look(calls)).unwrap_or(i64::MAX);
-                let look = Look {
-                    available: host_memory::read().room(),
-                    need,
-                    outside: if mode == HostMode::Shared { host_memory::available_outside() } else { -1 },
-                    reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
-                };
+                let look = read();
                 let room = look.room();
                 if room >= 0 {
-                    signalled = None;
-                } else if signalled.is_none_or(|was| room > was) {
-                    *seen.lock().unwrap_or_else(PoisonError::into_inner) = look;
-                    signal.set();
-                    signalled = Some(room);
+                    ended = None;
+                    continue;
                 }
+                let may_end = ended.is_none_or(|was| room > was);
+                if may_end {
+                    ended = Some(room);
+                }
+                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                // One the events thread hasn't heard yet still counts.
+                *seen = Look { may_end: may_end || seen.may_end, ..look };
+                signal.set();
             }
         });
         let thread = match watching {
@@ -521,8 +537,18 @@ impl Host {
 
     /// The look that signalled short last.
     pub(crate) fn found(&self) -> Look {
-        *self.found.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        let look = *found;
+        found.may_end = false;
+        look
     }
+
+    /// [`Host::nudge`], for one who doesn't keep the watcher.
+    pub(crate) fn nudger(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let nudge = self.nudge.clone();
+        Arc::new(move || nudge.send())
+    }
+
     #[cfg(test)]
     pub(crate) fn is_joined(&self) -> bool {
         self.thread.lock().unwrap_or_else(PoisonError::into_inner).is_none()
