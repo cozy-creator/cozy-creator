@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
-    folder::Version, functions, made_new, migrate_tests::build_test_api,
+    folder::Version, functions, made_new, migrate_tests::build_test_api, plain_tests::rental,
 };
 use crate::api::Api;
 
@@ -16,7 +16,7 @@ fn all() -> Vec<&'static str> {
     vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"]
 }
 
-/// A project open over its own routes, with a chat that lists all of Cozy's functions, and two shots.
+/// A project open over its own routes, whose runs wait for a rental, with a chat that lists all of Cozy's functions, and two shots.
 struct Chat {
     root: tempfile::TempDir,
     api: Arc<Api>,
@@ -31,6 +31,8 @@ impl Chat {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = chat_in(root.path(), json!({"tools": {"functions": all()}})).await;
+        rental(&api, root.path());
+        project.folder.set_machines(&["rental".into()]).unwrap();
         for (name, prompt) in [("shot_1", "A fox at dawn"), ("shot_2", "The fox sleeps")] {
             make(&api, &project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": prompt}})).await;
         }
@@ -100,7 +102,7 @@ impl Chat {
         chat_work::works_now(&self.project.folder.walk_now().unwrap()).remove("chat").unwrap_or_default()
     }
 
-    /// Whether the chat asked its model on from `answer`, whatever became of that here, where no machine is.
+    /// Whether the chat asked its model on from `answer`, whatever became of that here, where no machine answers.
     fn went_on(&self, answer: &str) -> bool {
         let walk = self.project.folder.walk_now().unwrap();
         let asked = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.chat.as_ref().is_some_and(|next| next.after.as_deref() == Some(answer)));
@@ -450,7 +452,7 @@ fn a_render_is_a_persons_to_agree_to() {
         let (status, now) = chat.says(json!({"say": "agree", "asked": asks(&chat)})).await;
         assert_eq!(status, 200, "{now}");
         assert_eq!(chat.says(json!({"say": "refuse", "call": "call_0"})).await.0, 409);
-        // With no machine here it comes to nothing, or waits: someone stops that on its own box, and the chat goes on by it.
+        // It waits for the rental: someone stops it on its own box, and the chat goes on by that.
         let _ = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await;
         let answer = id_of(3);
         chat.till(|chat| chat.went_on(&answer)).await;

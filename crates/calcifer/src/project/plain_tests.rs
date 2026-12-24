@@ -35,11 +35,17 @@ pub(super) async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, St
         lock.files.insert(sha.clone(), File { sha256: sha.clone(), path, here: true, ..Default::default() });
         lock.asset_mut("Performer", "image").versions.push(Version { number: 1, files: Files::from([("image".into(), sha.clone())]), ..Default::default() });
     }).unwrap();
+    rental(&api, root);
+    (api, project, sha)
+}
+
+/// A machine still booting, called rental: a run on it is recorded and waits. One on this computer's machine would start that, and it
+/// takes the one store of whoever runs the tests from every other test.
+pub(super) fn rental(api: &Api, root: &std::path::Path) {
     api.calcifer.maintenance_store().put_machine(&MachineRow {
         name: "rental".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
         key: root.join("pod.key"), state: MachineState::Booting, served: true, reason: None, tier: None,
     }).unwrap();
-    (api, project, sha)
 }
 
 /// The first run of `project` to be recorded: what it runs, and its payload.
