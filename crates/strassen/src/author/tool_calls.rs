@@ -808,7 +808,8 @@ impl CallReader {
         }
         loop {
             if self.call.is_none() {
-                if let Some(at) = self.places(CALL).next() {
+                let begins = self.places(CALL).next();
+                if let Some(at) = begins {
                     let mut words: String = self.held.drain(..at + CALL.len()).collect();
                     words.truncate(at);
                     let said = match self.calls.form {
