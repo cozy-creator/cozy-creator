@@ -98,10 +98,7 @@ pub(crate) fn unquoted(root: &Value, name: &str, text: &str) -> Value {
         let named = rules.get("properties").and_then(|named| named.get(name));
         named.or_else(|| rules.get("additionalProperties").filter(|rules| rules.is_object()))
     });
-    let mut kinds = Vec::new();
-    if let Some(rules) = rules {
-        kinds_of(root, rules, 0, &mut kinds);
-    }
+    let kinds = rules.map(|rules| kinds_of(root, rules)).unwrap_or_default();
     let words = Value::from(text);
     let json = match text.trim() {
         "True" => Some(true.into()),
@@ -123,34 +120,34 @@ pub(crate) fn unquoted(root: &Value, name: &str, text: &str) -> Value {
 }
 
 /// The kinds of value `rules` name, in their order; none if they don't say.
-fn kinds_of<'s>(root: &'s Value, rules: &'s Value, depth: u8, kinds: &mut Vec<&'s str>) {
-    const DEEPEST: u8 = 8;
-    if depth > DEEPEST {
-        return;
+fn kinds_of<'s>(root: &'s Value, rules: &'s Value) -> Vec<&'s str> {
+    let (mut left, mut met, mut kinds) = (vec![rules], HashSet::new(), Vec::new());
+    while let Some(rules) = left.pop() {
+        if !met.insert(ptr::from_ref(rules)) {
+            continue;
+        }
+        if rules.get("type").is_some() {
+            kinds.extend(types(rules));
+        } else if rules.get("properties").is_some() {
+            kinds.push("object");
+        } else if rules.get("items").is_some() {
+            kinds.push("array");
+        } else {
+            let listed = rules.get("enum").and_then(Value::as_array).into_iter().flatten().chain(rules.get("const"));
+            kinds.extend(listed.map(|value| match value {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }));
+            let any = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| rules.get(*key)?.as_array()).flatten();
+            let inner: Vec<_> = rules.get("$ref").and_then(|to| referred(root, to)).into_iter().chain(any).collect();
+            left.extend(inner.into_iter().rev());
+        }
     }
-    let inner = |kinds: &mut Vec<&'s str>| {
-        let target = rules.get("$ref").and_then(|to| referred(root, to));
-        let any = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| rules.get(*key)?.as_array()).flatten();
-        target.into_iter().chain(any).for_each(|rules| kinds_of(root, rules, depth + 1, kinds));
-    };
-    let listed = rules.get("enum").and_then(Value::as_array).into_iter().flatten().chain(rules.get("const"));
-    if rules.get("type").is_some() {
-        kinds.extend(types(rules));
-    } else if rules.get("properties").is_some() {
-        kinds.push("object");
-    } else if rules.get("items").is_some() {
-        kinds.push("array");
-    } else {
-        inner(kinds);
-        kinds.extend(listed.map(|value| match value {
-            Value::Null => "null",
-            Value::Bool(_) => "boolean",
-            Value::Number(_) => "number",
-            Value::String(_) => "string",
-            Value::Array(_) => "array",
-            Value::Object(_) => "object",
-        }));
-    }
+    kinds
 }
 
 /// Everything in `schema` is followed by [`Reading`], and some value fits it: any other is refused
@@ -1091,6 +1088,10 @@ mod tests {
         };
         assert!(JsonSchema::parse(&chain(200)).is_ok());
         assert!(matches!(JsonSchema::parse(&chain(50_000)), Err(Refused::Unsupported(_))));
+        let again: Value = serde_json::from_str(&chain(50_000)).unwrap();
+        assert_eq!(kinds_of(&again, &again), ["null"]);
+        let itself = json!({"anyOf": vec![json!({"$ref": "#"}); 1000]});
+        assert!(kinds_of(&itself, &itself).is_empty());
     }
 
     #[test]
