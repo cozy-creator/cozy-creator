@@ -4,7 +4,7 @@
 //! read that fails: it refuses the whole database. So here a full disk leaves no such block in a log, and a log whose last save has
 //! one all the same is put right before SQLite reads it (`torn`, cl-1535).
 #![allow(unsafe_code)]
-use super::torn;
+use super::{Durable, torn};
 use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use std::{
     ffi::{CStr, c_int, c_void},
@@ -150,6 +150,8 @@ struct Ours {
     /// Where the last write to a log ended, and how far the log reached then.
     next: i64,
     room: i64,
+    /// Of a log: its database, which the same connection has open.
+    database: *mut ffi::sqlite3_file,
     /// Of a database: its log, and what is known of it as it is copied from.
     log: *mut ffi::sqlite3_file,
     copies: Copies,
@@ -157,6 +159,8 @@ struct Ours {
     /// so now.
     keeps: bool,
     kept: bool,
+    /// Of a database: whether its log's commits are flushed elsewhere (`flushed_by`).
+    flushed: bool,
 }
 
 /// Whether a checkpoint is under way, and all of the log it copies can be read.
@@ -190,9 +194,12 @@ unsafe extern "C" fn open_file(
         if opened == ffi::SQLITE_OK && (log || database) && !name.is_null() {
             let own = (*file).pMethods;
             let mut methods = *own;
+            let mut database = ptr::null_mut();
             if log {
                 methods.xWrite = Some(write);
-                (*ours(ffi::sqlite3_database_file_object(name))).log = file;
+                methods.xSync = Some(flush);
+                database = ffi::sqlite3_database_file_object(name);
+                (*ours(database)).log = file;
             } else {
                 if methods.xShmMap.is_some() {
                     methods.xShmLock = Some(lock);
@@ -200,16 +207,23 @@ unsafe extern "C" fn open_file(
                 }
                 methods.xFileControl = Some(control);
                 methods.xWrite = Some(copy);
+                // A write cut short breaks its whole block, not only the bytes that it writes. Told so, SQLite ends a flushed commit
+                // where a block does, by writing its last page once more, and the next commit begins behind that.
+                let mut only_those = 0;
+                let (what, with) = (ffi::SQLITE_FCNTL_POWERSAFE_OVERWRITE, &raw mut only_those);
+                (*own).xFileControl.expect("a file answers")(file, what, with.cast());
             }
             ours(file).write(Ours {
                 own,
                 methods,
                 next: -1,
                 room: 0,
+                database,
                 log: ptr::null_mut(),
                 copies: Copies::Not,
                 keeps: false,
                 kept: false,
+                flushed: false,
             });
             (*file).pMethods = &raw const (*ours(file)).methods;
         }
@@ -265,6 +279,30 @@ unsafe extern "C" fn lock(
         }
         (*(*ours(file)).own).xShmLock.expect("it locks")(file, first, count, flags)
     }
+}
+
+/// A flush of a log: as its header is written, before a checkpoint, or as a commit ends, which may be left to `flushed_by`. Those two
+/// are asked for as `SQLITE_SYNC_FULL` then.
+unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
+    // SAFETY: SQLite's own call, on its own method, and on the database that the log is of.
+    unsafe {
+        if (*ours((*ours(file)).database)).flushed && how & 0x0f == ffi::SQLITE_SYNC_NORMAL {
+            return ffi::SQLITE_OK;
+        }
+        (*(*ours(file)).own).xSync.expect("a file is flushed")(file, how)
+    }
+}
+
+/// From now on `durable` flushes the commits of `database`, many at once, or none does if none need be flushed. SQLite only gives a
+/// commit a block of its own to end in if it is to flush it (`synchronous=FULL`), so it's told to, and that flush is left out.
+pub fn flushed_by(database: &Connection, durable: &Durable) -> rusqlite::Result<()> {
+    let flushed = durable.flushes();
+    // SAFETY: this module opened the file.
+    unsafe { (*ours(file(database)?)).flushed = flushed };
+    database.execute_batch(match flushed {
+        true => "PRAGMA checkpoint_fullfsync=ON; PRAGMA synchronous=FULL",
+        false => "PRAGMA synchronous=OFF",
+    })
 }
 
 /// Gives back the lock on writing, if this connection has it and SQLite doesn't know.

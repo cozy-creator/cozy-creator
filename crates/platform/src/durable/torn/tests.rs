@@ -2,7 +2,7 @@
 //! as a whole, and a torn one only written.
 #![allow(unsafe_code)]
 use super::{BACKING, Kept, beside, kept};
-use crate::durable::sealed;
+use crate::durable::{Durable, sealed};
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::{
     collections::BTreeMap,
@@ -173,9 +173,10 @@ fn try_open(database: &Path) -> rusqlite::Result<Connection> {
     sealed::open(database, OpenFlags::default(), Duration::from_secs(5))
 }
 
+/// Whose saves end where the next one begins, as those of earlier builds.
 fn create(database: &Path) -> Connection {
     let open = try_open(database).unwrap();
-    open.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE saved(n INTEGER PRIMARY KEY, what TEXT); CREATE INDEX by_what ON saved(what)").unwrap();
+    open.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL; CREATE TABLE saved(n INTEGER PRIMARY KEY, what TEXT); CREATE INDEX by_what ON saved(what)").unwrap();
     open
 }
 
@@ -342,6 +343,22 @@ fn a_torn_block_costs_the_last_save_at_most() {
             assert_eq!(count(&to), there + 1);
         }
         assert!(opened > 0 || copied == 20);
+    }
+}
+
+/// A save ends before the block that the next one begins in, which a power loss tears as that one is written. So none of it is lost.
+#[test]
+fn a_save_shares_no_block_with_the_next() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create(&from);
+    sealed::flushed_by(&writer, &Durable::for_path(from.clone(), true)).unwrap();
+    for n in 1..=40 {
+        save(&writer, n);
+        Was::of(&from).put(&to);
+        tear(&to, end(&writer) / BLOCK);
+        assert_eq!(count(&to), n);
     }
 }
 

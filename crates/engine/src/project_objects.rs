@@ -75,7 +75,7 @@ impl Records {
         CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);",
             )
             .map_err(failed)?;
-        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(failed)?;
+        sealed::flushed_by(&connection, &durable).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
         crate::private_journal::adopt_files(&mut connection, area)?;
         // From here on a write is one try: the machine's own journal is locked meanwhile, and all its runs wait for that.
