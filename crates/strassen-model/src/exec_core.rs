@@ -1,0 +1,1090 @@
+//! Unified Strassen execution host core (`ExecHostCore`) shared by [`crate::HostAuthorSession`]
+//! and [`crate::WorkerLlmHost`].
+//!
+//! Single authority for:
+//! - `Engine` / `CheckpointWeightStore` / `BakedWeightCache` / `AuthorSession` / `LiveExecBackend`
+//!   lifecycle and monotonic hardware VRAM budgeting.
+//! - Mounted slot registry (`default_slot`, `slot_configs`, `session_resources`, `tokenizers`,
+//!   `declared_roles`, `native_llm_slot`).
+//! - Atomic LoRA / DoRA / companion-slice synchronization (`active_lora_fp`, `sync_loras`,
+//!   canonical HF→GGUF key mapping, and failure rollback).
+//! - Lock-free residency telemetry atomics ([`ResidencyAtomics`]) and deterministic idle
+//!   reclamation (`WarmCacheReclaimGuard`, [`reclaim_idle_session`], `forget_project`,
+//!   `release_scratch`, `demote`, `reclaim_idle_with_vmm`).
+//! - Base [`SessionRequestHost`] builder and staged media registration.
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
+
+#![forbid(unsafe_code)]
+
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use strassen::Engine;
+use strassen::adapter::{LoraAdapter, LoraSet};
+use strassen::author::facade::SessionRequestHost;
+use strassen::author::{
+    AdapterOverlay, ArtifactStore, AuthorError, AuthorSession, CheckpointWeightStore, ComputeHost,
+    HostTensor, OperationId, RequestSpec, WeightInvalidationSummary, WeightResolver, WeightSlot,
+};
+use strassen::engine::{ProcessGroup, WarmCacheReclaimGuard};
+use strassen::exec::{
+    BakedWeightCache, BakedWeightCacheStats, ExecError, HardwareBudget, LiveBackendConfig,
+    LiveBackendStats, LiveExecBackend, PinnedDmaConfig, compute_lora_set_digest,
+};
+use strassen::prelude::{DType, HostImage, RationalFps, TensorDesc, VideoSpec};
+use strassen::tokenizer::Tokenizer;
+use strassen_media::image::decode_image_file_rgba;
+use strassen_media::mux::Mp4Reader;
+use strassen_media::resize::fit_resize_rgba8_lanczos;
+
+use crate::entrypoint_pkg::{StagedMediaRegistration, StagedVideoRegistration};
+use crate::error::{ModelError, Result};
+use crate::native_llm::{
+    DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, MountedLlmRuntime, MountedNativeLlm,
+    check_generative_llm_checkpoint_header, load_checkpoint_prompt_formatter,
+    load_checkpoint_system_prompt, mount_cozytensors_llm_into_store,
+};
+
+pub(crate) const CPU_TEST_DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const UNMEASURED_PCIE_H2D_GBPS: f64 = 16.0;
+pub(crate) const UNMEASURED_BLOCK_COMPUTE_MS: f64 = 1.0;
+
+/// Lock-free GPU residency counters mirrored from [`AuthorSession`] for `varena` `WarmCache`
+/// estimation and host status queries without acquiring the session mutex.
+#[derive(Debug, Default)]
+pub struct ResidencyAtomics {
+    pinned_bytes: AtomicU64,
+    scratch_bytes: AtomicU64,
+    tensor_bytes: AtomicU64,
+    host_ram_tier_in_use: AtomicBool,
+}
+
+impl ResidencyAtomics {
+    /// Snapshot residency counters from a locked [`AuthorSession`].
+    pub fn sync_from_session(&self, sess: &AuthorSession) {
+        self.pinned_bytes
+            .store(sess.backend().resident_pinned_bytes(), Ordering::Release);
+        self.scratch_bytes.store(
+            sess.backend().idle_scratch_bytes() as u64,
+            Ordering::Release,
+        );
+        self.tensor_bytes.store(
+            sess.tensor_store().resident_tensor_bytes(),
+            Ordering::Release,
+        );
+        self.host_ram_tier_in_use.store(
+            sess.tensor_store().host_ram_tier_bytes() > 0,
+            Ordering::Release,
+        );
+    }
+
+    #[inline]
+    pub fn pinned_bytes(&self) -> u64 {
+        self.pinned_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn tensor_bytes(&self) -> u64 {
+        self.tensor_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn host_ram_tier_in_use(&self) -> bool {
+        self.host_ram_tier_in_use.load(Ordering::Acquire)
+    }
+
+    /// Total settled GPU bytes across pinned weights, idle scratch/arena, and cached device tensors.
+    #[inline]
+    pub fn total_gpu_bytes(&self) -> u64 {
+        self.pinned_bytes()
+            .saturating_add(self.scratch_bytes())
+            .saturating_add(self.tensor_bytes())
+    }
+}
+
+/// Exact GPU memory reclamation breakdown returned by idle reclaim hooks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleReclaimReport {
+    /// Pinned weight bytes retired from `LiveExecBackend` (`before - after`).
+    pub retired_pinned_bytes: usize,
+    /// Activation arena / scratch bytes retired from `LiveExecBackend` (`before - after`).
+    pub retired_arena_bytes: usize,
+    /// Cached LLM prefix / device tensor bytes released from `DeviceTensorStore` (`before - after`).
+    pub retired_tensor_bytes: usize,
+    /// VMM weight bytes unmapped synchronously via `Engine::reclaim_own_vmm_weights*`.
+    pub reclaimed_vmm_bytes: usize,
+}
+
+impl IdleReclaimReport {
+    /// Total bytes released across backend pinned/arena/tensor storage and VMM weight regions.
+    #[inline]
+    pub const fn total_released_bytes(&self) -> usize {
+        self.retired_pinned_bytes
+            .saturating_add(self.retired_arena_bytes)
+            .saturating_add(self.retired_tensor_bytes)
+            .saturating_add(self.reclaimed_vmm_bytes)
+    }
+
+    /// Bytes already physically unmapped outside `varena::PersistentPool` for direct crediting by
+    /// `varena::GpuMemoryManager` inside a `HookPriority::WarmCache` callback (`DeviceBuf` drops
+    /// enqueue stream-fenced `PersistentPool` retirements polled and credited by `varena` right
+    /// after the hook returns, matching `var-050` proportional reclaim).
+    #[inline]
+    pub const fn direct_varena_freed_bytes(&self) -> usize {
+        self.reclaimed_vmm_bytes
+    }
+}
+
+pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
+    match err {
+        AuthorError::Cancelled
+        | AuthorError::Exec(ExecError::Cancelled)
+        | AuthorError::Strassen(strassen::Error::Cancelled) => ModelError::Cancelled,
+        AuthorError::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+        } => ModelError::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+        },
+        // Child-local cancel MUST NOT be conflated with parent request cancellation (R-A S9).
+        AuthorError::ChildCancelled { call_index } => {
+            ModelError::Execution(format!("child operation {call_index} cancelled"))
+        }
+        AuthorError::Exec(
+            err @ (ExecError::OutOfMemory { .. } | ExecError::LadderExhausted { .. }),
+        ) => ModelError::Strassen(strassen::Error::OutOfMemory(err.to_string())),
+        AuthorError::ResourceExhausted(msg) => {
+            ModelError::Strassen(strassen::Error::OutOfMemory(msg))
+        }
+        AuthorError::Exec(ExecError::Backend { context, detail }) => {
+            ModelError::Strassen(strassen::Error::Kernel(format!("{context}: {detail}")))
+        }
+        err @ AuthorError::ContextLengthExceeded { .. } => ModelError::InvalidInput(err.to_string()),
+        AuthorError::Unsupported { op, detail } => {
+            ModelError::Strassen(strassen::Error::Unsupported(format!("{op}: {detail}")))
+        }
+        AuthorError::Exec(ExecError::Unsupported { context, detail }) => {
+            ModelError::Strassen(strassen::Error::Unsupported(format!("{context}: {detail}")))
+        }
+        AuthorError::Strassen(e) => ModelError::from(e),
+        other => ModelError::Execution(other.to_string()),
+    }
+}
+
+/// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize)
+/// and videos (with real `ffprobe` source FPS + per-frame `frame_times`) into the caller-owned
+/// artifact store.
+pub(crate) fn stage_entrypoint_media_into_store(
+    artifacts: &Arc<Mutex<ArtifactStore>>,
+    images: &[StagedMediaRegistration],
+    image_digests: &BTreeMap<String, String>,
+    image_max_edge: Option<u32>,
+    videos: &[StagedVideoRegistration],
+    default_vision_fps: f64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    for staged in images {
+        if !staged.media_type.is_empty() && !staged.media_type.starts_with("image/") {
+            continue;
+        }
+        let lookup_digest = || {
+            image_digests
+                .get(&staged.artifact_id)
+                .and_then(|s| crate::media::parse_sha256_bytes(s))
+        };
+        let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
+            ModelError::Execution(format!(
+                "decode staged image `{}` ({}): {e}",
+                staged.artifact_id,
+                staged.path.display()
+            ))
+        })?;
+        let (width, height, rgba, precomputed_digest) = match image_max_edge {
+            Some(lim) if lim > 0 && width.max(height) > lim => {
+                let (dw, dh, resized) =
+                    fit_resize_rgba8_lanczos(rgba, width, height, lim).map_err(|e| {
+                        ModelError::Execution(format!(
+                            "resize staged image `{}` to max_edge={lim}: {e}",
+                            staged.artifact_id
+                        ))
+                    })?;
+                (dw, dh, resized, None)
+            }
+            _ => (width, height, rgba, lookup_digest()),
+        };
+        let host_img = HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
+        artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_staged_image_with_digest(
+                &staged.artifact_id,
+                &staged.media_type,
+                host_img,
+                precomputed_digest,
+            )
+            .map_err(map_author_error)?;
+    }
+    for vid in videos {
+        let source_fps = Mp4Reader::probe(&vid.path)
+            .ok()
+            .filter(|p| p.fps_num > 0 && p.fps_den > 0)
+            .map(|p| RationalFps::new(p.fps_num, p.fps_den))
+            .unwrap_or_else(|| {
+                let fps_num = ((default_vision_fps * 1000.0).round().max(1.0)) as u32;
+                RationalFps::new(fps_num, 1000)
+            });
+        let (frames, frame_times) = Mp4Reader::sample_video_frames_rgb8(
+            &vid.path,
+            vid.fps,
+            vid.min_frames,
+            vid.max_frames,
+            vid.max_edge,
+            vid.video_end,
+            Some(cancel),
+        )
+        .map_err(|e| {
+            ModelError::Execution(format!(
+                "decode staged video `{}` ({}): {e}",
+                vid.artifact_id,
+                vid.path.display()
+            ))
+        })?;
+        let first = frames.first().ok_or_else(|| {
+            ModelError::Execution(format!(
+                "staged video `{}` decoded 0 frames",
+                vid.artifact_id
+            ))
+        })?;
+        let (w, h) = (first.width as u32, first.height as u32);
+        let host_frames: Vec<HostTensor> = frames
+            .into_iter()
+            .map(|f| {
+                HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![f.height, f.width, 3], DType::U8),
+                    f.data,
+                )
+                .map_err(map_author_error)
+            })
+            .collect::<Result<_>>()?;
+        let spec = VideoSpec::mp4(w, h, source_fps);
+        artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_staged_video_with_id(&vid.artifact_id, &spec, host_frames, &frame_times, None)
+            .map_err(map_author_error)?;
+    }
+    Ok(())
+}
+
+/// Canonicalize & validate requested LLM LoRA adapters (e.g. `magic_prompt_lora`) against mounted
+/// weights in `store`, mapping HF PEFT keys -> mounted GGUF/Strassen keys and refusing empty or
+/// unmatched adapters loudly (NEVER silently ignoring LoRAs).
+pub(crate) fn canonicalize_llm_lora_set(
+    store: &CheckpointWeightStore,
+    slot_name: &str,
+    mounted: &MountedNativeLlm,
+    loras: &LoraSet,
+) -> Result<LoraSet> {
+    let arch_label = mounted.arch_id;
+    let key_map = mounted.spec.weight_key_map();
+    let resolve_stem = |raw_target: &str| -> Option<String> {
+        let trimmed = raw_target.trim().trim_end_matches(".weight");
+        if store.contains(slot_name, &format!("{trimmed}.weight")) {
+            return Some(trimmed.to_owned());
+        }
+        let stripped = trimmed
+            .strip_prefix("base_model.model.")
+            .or_else(|| trimmed.strip_prefix("base_model."))
+            .unwrap_or(trimmed);
+        if store.contains(slot_name, &format!("{stripped}.weight")) {
+            return Some(stripped.to_owned());
+        }
+        if let Some(mapped) = key_map.and_then(|map| map(&format!("{stripped}.weight")))
+            && store.contains(slot_name, &mapped)
+        {
+            return Some(mapped.trim_end_matches(".weight").to_owned());
+        }
+        None
+    };
+
+    let mut canonical = LoraSet::empty();
+    for adapter in loras.adapters() {
+        if adapter.is_empty() {
+            return Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+                "LLM LoRA `{}` contains 0 layer deltas; refusing to ignore empty LoRA",
+                adapter.name
+            ))));
+        }
+        let mut unmatched = Vec::new();
+        let mut mapped_layers = Vec::with_capacity(adapter.len());
+        for target_key in adapter.target_modules() {
+            let Some(delta) = adapter.get(target_key) else {
+                continue;
+            };
+            if let Some(stem) = resolve_stem(&delta.target_module) {
+                let mut d = delta.clone();
+                d.target_module = stem;
+                mapped_layers.push(d);
+            } else if unmatched.len() < 8 {
+                unmatched.push(delta.target_module.clone());
+            }
+        }
+        if !unmatched.is_empty() {
+            return Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+                "LLM LoRA `{}` targets unmatched weight(s) absent from mounted `{arch_label}` checkpoint: {:?}; refusing to ignore unsupported LoRA",
+                adapter.name, unmatched
+            ))));
+        }
+        canonical.push(LoraAdapter::from_layers(
+            adapter.name.clone(),
+            adapter.format,
+            adapter.strength,
+            mapped_layers,
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Mount a generative native LLM checkpoint slot into `store` with upfront header validation
+/// and build the typed, session-scoped runtime used by all entrypoints.
+pub(crate) fn mount_native_llm_checkpoint_slot(
+    store: &CheckpointWeightStore,
+    slot_name: &str,
+    ckpt: &Arc<tensorfs::store::Checkpoint>,
+    component: Option<&str>,
+) -> Result<(MountedNativeLlm, MountedLlmRuntime)> {
+    let (_spec, comp_name) =
+        check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| match e {
+            strassen::Error::Unsupported(_) => {
+                ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
+            }
+            other => ModelError::Strassen(other),
+        })?;
+    let mounted = mount_cozytensors_llm_into_store(store, slot_name, ckpt, Some(&comp_name), false)
+        .map_err(|e| match e {
+            strassen::Error::Unsupported(_) => {
+                ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
+            }
+            other => ModelError::Strassen(other),
+        })?;
+    let default_system_prompt = load_checkpoint_system_prompt(ckpt, Some(&comp_name));
+    let prompt_formatter = load_checkpoint_prompt_formatter(ckpt, Some(&comp_name));
+    let runtime = mounted.runtime(slot_name, default_system_prompt, prompt_formatter);
+    Ok((mounted, runtime))
+}
+
+/// Compute strictly monotonic usable VRAM for CUDA planning after reserving measured cuBLAS
+/// workspace + CUDA context/cuDNN runtime headroom (`#5415` review #8).
+pub(crate) fn compute_monotonic_usable_vram(
+    is_cuda: bool,
+    measured_ws_bytes: u64,
+    raw_usable: u64,
+    vram_cap_bytes: Option<u64>,
+) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const MIN_CUDA_OVERHEAD: u64 = 384 * MIB;
+    const MAX_CUDA_RESERVE: u64 = 1536 * MIB;
+
+    let capped = match vram_cap_bytes {
+        Some(cap) if cap > 0 => raw_usable.min(cap),
+        _ => raw_usable,
+    };
+    if !is_cuda {
+        return capped;
+    }
+    let base_floor = measured_ws_bytes.saturating_add(MIN_CUDA_OVERHEAD);
+    let proportional = capped / 16;
+    let reserve = proportional
+        .max(base_floor)
+        .min(MAX_CUDA_RESERVE)
+        .min(capped / 4);
+    capped.saturating_sub(reserve)
+}
+
+/// Apply the same device budget and measured workspace allowance for nested services.
+#[doc(hidden)]
+pub fn build_engine_budget(
+    engine: &Engine,
+    vram_cap_bytes: Option<u64>,
+    steps_hint: usize,
+) -> Result<HardwareBudget> {
+    build_budget_with_grant(engine, None, vram_cap_bytes, steps_hint)
+}
+
+pub(crate) fn build_budget_with_grant(
+    engine: &Engine,
+    grant_bytes: Option<u64>,
+    vram_cap_bytes: Option<u64>,
+    steps_hint: usize,
+) -> Result<HardwareBudget> {
+    let grant = grant_bytes.filter(|&b| b > 0);
+    let engine_budget = Some(engine.vram_budget_bytes()).filter(|&b| b > 0);
+    let live_free = engine
+        .mem_info()
+        .map(|(used, total)| total.saturating_sub(used))
+        .filter(|&b| b > 0);
+
+    let raw_usable = match [grant, engine_budget]
+        .into_iter()
+        .flatten()
+        .min()
+        .or(live_free)
+    {
+        Some(bytes) => bytes,
+        None if engine.is_cuda() => {
+            return Err(ModelError::Execution(
+                "cannot resolve real GPU VRAM grant: InvocationEnv grant, Engine::vram_budget_bytes(), and Engine::mem_info() all reported 0"
+                    .into(),
+            ));
+        }
+        None => vram_cap_bytes.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES),
+    };
+
+    let usable_vram_bytes = compute_monotonic_usable_vram(
+        engine.is_cuda(),
+        engine.cuda_workspace_overhead_bytes(),
+        raw_usable,
+        vram_cap_bytes,
+    );
+    Ok(HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: UNMEASURED_PCIE_H2D_GBPS,
+        steps: steps_hint.max(1),
+        block_compute_ms_hint: UNMEASURED_BLOCK_COMPUTE_MS,
+    })
+}
+
+pub(crate) fn build_live_backend(
+    engine: Arc<Engine>,
+    enable_cuda_graphs: bool,
+    oom_limit_bytes: Option<u64>,
+    require_cuda: bool,
+    process_group: Option<Arc<ProcessGroup>>,
+) -> Result<LiveExecBackend> {
+    let config = LiveBackendConfig {
+        enable_cuda_graphs,
+        oom_limit_bytes,
+    };
+    let mut backend = if require_cuda {
+        LiveExecBackend::with_config_cuda(engine, config)
+            .map_err(|e| ModelError::Execution(e.to_string()))?
+    } else {
+        LiveExecBackend::with_config(engine, config)
+    };
+    backend.set_pinned_dma_config(PinnedDmaConfig::default());
+    backend.set_retain_pinned_within_budget(true);
+    if let Some(pg) = process_group {
+        backend.set_process_group(Some(pg));
+    }
+    Ok(backend)
+}
+
+/// Non-blocking idle-session reclaim callback invoked from `varena::HookPriority::WarmCache`.
+///
+/// Uses `try_lock` so active execution paths never recursively deadlock; `DeviceBuf` drops
+/// enqueue stream-fenced `PersistentPool` retirements credited by `varena` after the callback.
+pub(crate) fn reclaim_idle_session(
+    target: usize,
+    session: &Mutex<AuthorSession>,
+    residency: &ResidencyAtomics,
+) -> usize {
+    let Ok(mut sess) = session.try_lock() else {
+        return 0;
+    };
+    let before = (sess.backend().resident_pinned_bytes() as usize)
+        .saturating_add(sess.backend().idle_scratch_bytes())
+        .saturating_add(sess.tensor_store().resident_tensor_bytes() as usize);
+    if before > 0 && target > 0 {
+        sess.reclaim_idle_storage(target);
+    }
+    residency.sync_from_session(&sess);
+    // DeviceBuf drops enqueue stream-fenced PersistentPool retirements. Varena credits
+    // the actual slabs after this callback, once their retirement fences have completed.
+    0
+}
+
+fn compute_companion_slices_digest(
+    slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    slot_config: Option<&(&str, Option<Value>)>,
+) -> [u8; 32] {
+    let mut h = tensorfs::sha256::Sha256::new();
+    h.update(b"strassen_model.companion_slices/1:");
+    match slot_slices {
+        None => h.update(&[0]),
+        Some((slot, prefix, maybe_tensor)) => {
+            h.update(&[1]);
+            h.update(&(slot.len() as u64).to_le_bytes());
+            h.update(slot.as_bytes());
+            h.update(&(prefix.len() as u64).to_le_bytes());
+            h.update(prefix.as_bytes());
+            match maybe_tensor {
+                None => h.update(&[0]),
+                Some(t) => {
+                    h.update(&[1]);
+                    let dt = format!("{:?}", t.dtype());
+                    h.update(&(dt.len() as u64).to_le_bytes());
+                    h.update(dt.as_bytes());
+                    h.update(&(t.shape().len() as u64).to_le_bytes());
+                    for &dim in t.shape() {
+                        h.update(&(dim as u64).to_le_bytes());
+                    }
+                    h.update(t.bytes());
+                }
+            }
+        }
+    }
+    match slot_config {
+        None => h.update(&[0]),
+        Some((slot, maybe_cfg)) => {
+            h.update(&[1]);
+            h.update(&(slot.len() as u64).to_le_bytes());
+            h.update(slot.as_bytes());
+            match maybe_cfg {
+                None => h.update(&[0]),
+                Some(v) => {
+                    h.update(&[1]);
+                    if let Ok(bytes) = serde_json::to_vec(v) {
+                        h.update(&bytes);
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Shared execution-host state composed by both [`crate::HostAuthorSession`] and
+/// [`crate::WorkerLlmHost`].
+pub struct ExecHostCore {
+    pub(crate) session: Arc<Mutex<AuthorSession>>,
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) store: Arc<CheckpointWeightStore>,
+    pub(crate) baked_cache: Arc<BakedWeightCache>,
+    pub(crate) residency: Arc<ResidencyAtomics>,
+    pub(crate) default_slot: String,
+    pub(crate) slot_configs: BTreeMap<String, Value>,
+    pub(crate) session_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    pub(crate) tokenizers: BTreeMap<String, Tokenizer>,
+    pub(crate) declared_roles: BTreeSet<String>,
+    pub(crate) native_llm_slot: Option<(String, MountedNativeLlm)>,
+    pub(crate) active_lora_fp: Option<[u8; 32]>,
+    pub(crate) active_companion_slices_fp: Option<[u8; 32]>,
+}
+
+impl ExecHostCore {
+    /// Wrap an initialized [`LiveExecBackend`], [`CheckpointWeightStore`], and [`BakedWeightCache`]
+    /// into a unified [`ExecHostCore`].
+    pub(crate) fn from_backend(
+        engine: Arc<Engine>,
+        backend: LiveExecBackend,
+        spec: RequestSpec,
+        store: Arc<CheckpointWeightStore>,
+        baked_cache: Arc<BakedWeightCache>,
+        residency: Option<Arc<ResidencyAtomics>>,
+    ) -> Self {
+        let mut session = AuthorSession::with_backend(backend, spec);
+        session.rebind_weights(Arc::clone(&store));
+        let residency = residency.unwrap_or_else(|| Arc::new(ResidencyAtomics::default()));
+        residency.sync_from_session(&session);
+        Self {
+            session: Arc::new(Mutex::new(session)),
+            engine,
+            store,
+            baked_cache,
+            residency,
+            default_slot: WeightSlot::DEFAULT.to_owned(),
+            slot_configs: BTreeMap::new(),
+            session_resources: BTreeMap::new(),
+            tokenizers: BTreeMap::new(),
+            declared_roles: BTreeSet::new(),
+            native_llm_slot: None,
+            active_lora_fp: Some([0u8; 32]),
+            active_companion_slices_fp: Some([0u8; 32]),
+        }
+    }
+
+    /// Open an [`ExecHostCore`] with a fresh `BakedWeightCache` attached to `store` and cleared
+    /// adapters.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_store(
+        engine: Arc<Engine>,
+        enable_cuda_graphs: bool,
+        oom_limit_bytes: Option<u64>,
+        require_cuda: bool,
+        process_group: Option<Arc<ProcessGroup>>,
+        spec: RequestSpec,
+        store: Arc<CheckpointWeightStore>,
+        baked_cache: Option<Arc<BakedWeightCache>>,
+        clear_store_adapters: bool,
+        residency: Option<Arc<ResidencyAtomics>>,
+    ) -> Result<Self> {
+        let backend = build_live_backend(
+            Arc::clone(&engine),
+            enable_cuda_graphs,
+            oom_limit_bytes,
+            require_cuda,
+            process_group,
+        )?;
+        if clear_store_adapters {
+            store.clear_adapters();
+        }
+        let baked_cache = match baked_cache {
+            Some(c) => c,
+            None => {
+                let c = Arc::new(BakedWeightCache::default());
+                store.attach_baked_cache(Arc::clone(&c));
+                c
+            }
+        };
+        Ok(Self::from_backend(
+            engine,
+            backend,
+            spec,
+            store,
+            baked_cache,
+            residency,
+        ))
+    }
+
+    /// Register a `varena` `WarmCache` reclaim hook bound to this core's session & residency
+    /// atomics. Callers MUST store the returned [`WarmCacheReclaimGuard`] in a field dropped
+    /// BEFORE this [`ExecHostCore`].
+    pub(crate) fn register_reclaim_hook(&self, tag: &str) -> WarmCacheReclaimGuard {
+        let dev = self.engine.device_ordinal();
+        let weak_sess = Arc::downgrade(&self.session);
+        let est_res = Arc::clone(&self.residency);
+        let reclaim_res = Arc::clone(&self.residency);
+        self.engine.register_warm_cache_reclaim_hook(
+            format!("gpu{dev}:{tag}"),
+            move || est_res.total_gpu_bytes() as usize,
+            move |target_bytes| {
+                let Some(sess_arc) = weak_sess.upgrade() else {
+                    return 0;
+                };
+                reclaim_idle_session(target_bytes, &sess_arc, &reclaim_res)
+            },
+        )
+    }
+
+    #[inline]
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+
+    #[inline]
+    pub fn store(&self) -> &Arc<CheckpointWeightStore> {
+        &self.store
+    }
+
+    #[inline]
+    pub fn residency(&self) -> &Arc<ResidencyAtomics> {
+        &self.residency
+    }
+
+    #[inline]
+    pub fn sync_residency_locked(&self, sess: &AuthorSession) {
+        self.residency.sync_from_session(sess);
+    }
+
+    #[inline]
+    pub fn resident_pinned_bytes(&self) -> u64 {
+        self.residency.pinned_bytes()
+    }
+
+    #[inline]
+    pub fn resident_gpu_bytes(&self) -> u64 {
+        self.residency.total_gpu_bytes()
+    }
+
+    #[inline]
+    pub fn has_resident_gpu_weights(&self) -> bool {
+        self.resident_pinned_bytes() > 0
+    }
+
+    #[inline]
+    pub fn has_mapped_gpu_weights(&self) -> bool {
+        self.resident_gpu_bytes() > 0 || self.engine.vmm_weight_vram_bytes() > 0
+    }
+
+    /// Whether this host keeps anything in host RAM besides GPU residency (`cr-514`):
+    /// offloaded chat prefix state, mounted LoRA adapters, or baked adapter weights.
+    pub fn keeps_host_ram(&self) -> bool {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.tensor_store().host_ram_tier_bytes() > 0
+            || !self.store.adapter_names().is_empty()
+            || self.baked_cache.stats().current_bytes > 0
+    }
+
+    #[inline]
+    pub fn default_vision_fps(&self) -> f64 {
+        self.native_llm_slot
+            .as_ref()
+            .map(|(_, mounted)| mounted.effective_video_sample_fps())
+            .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS)
+    }
+
+    pub fn resident_pinned_weight_count(&self) -> usize {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend()
+            .resident_pinned_weight_count()
+    }
+
+    pub fn backend_stats(&self) -> LiveBackendStats {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .backend()
+            .stats()
+            .clone()
+    }
+
+    pub fn last_weight_invalidation(&self) -> WeightInvalidationSummary {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_weight_invalidation()
+            .clone()
+    }
+
+    pub fn baked_cache_stats(&self) -> BakedWeightCacheStats {
+        self.baked_cache.stats()
+    }
+
+    pub fn active_request_spec(&self) -> RequestSpec {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .request_spec()
+            .clone()
+    }
+
+    /// Rebind `self.store` onto the underlying [`AuthorSession`].
+    pub fn rebind_weights(&mut self) {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.rebind_weights(Arc::clone(&self.store));
+        self.residency.sync_from_session(&sess);
+    }
+
+    /// Mount a generative native LLM checkpoint slot onto `slot_name` inside `self.store` and
+    /// register its config, runtime resource, tokenizer, and `native_llm_slot`.
+    pub fn mount_native_llm_slot(
+        &mut self,
+        slot_name: &str,
+        ckpt: &Arc<tensorfs::store::Checkpoint>,
+        comp: Option<&str>,
+        set_as_default: bool,
+    ) -> Result<()> {
+        let (mounted, runtime) =
+            mount_native_llm_checkpoint_slot(&self.store, slot_name, ckpt, comp)?;
+        if set_as_default {
+            self.default_slot = slot_name.to_owned();
+        }
+        self.declared_roles.insert(slot_name.to_owned());
+        self.slot_configs
+            .insert(slot_name.to_owned(), mounted.config_json.clone());
+        self.session_resources
+            .insert(LLM_RUNTIME_RESOURCE_KEY.to_owned(), Arc::new(runtime));
+        self.tokenizers
+            .insert(slot_name.to_owned(), mounted.tokenizer.clone());
+        self.native_llm_slot = Some((slot_name.to_owned(), mounted));
+        // Remounting a native LLM slot invalidates any cached LoRA fingerprint.
+        self.active_lora_fp = None;
+        Ok(())
+    }
+
+    /// Evict cached reusable LLM prefixes scoped strictly to `project`.
+    pub fn forget_project(&mut self, project: &str) -> usize {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = sess.forget_llm_prefix_scope(project);
+        self.residency.sync_from_session(&sess);
+        dropped
+    }
+
+    /// Release ephemeral GPU scratch buffers while preserving warm pinned weights.
+    pub fn release_scratch(&mut self) {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.drain_ephemeral_keep_pinned();
+        self.residency.sync_from_session(&sess);
+    }
+
+    /// Release all GPU backing (arena, staging slots, pinned weights) and invalidate the baked
+    /// LoRA host cache for this store.
+    pub fn drain_all(&mut self) {
+        {
+            let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            sess.drain_ephemeral();
+            self.residency.sync_from_session(&sess);
+        }
+        self.baked_cache.invalidate_source(self.store.source_id());
+    }
+
+    /// Demote all resident GPU weights, ephemeral buffers, VMM weight pages, and pending
+    /// `PersistentPool` fences back to host RAM.
+    pub fn demote(&mut self) {
+        self.drain_all();
+        self.engine.release_ephemeral_buffers();
+        let _ = self.engine.reclaim_own_vmm_weights();
+        let _ = self.engine.flush_pending_persistent_vram();
+    }
+
+    /// Deterministically reclaim idle pinned weights, arena/scratch buffers, cached prefix
+    /// tensors, and VMM weights, returning the exact freed-byte breakdown.
+    pub fn reclaim_idle_with_vmm(&mut self, target_bytes: usize) -> IdleReclaimReport {
+        if target_bytes == 0 {
+            return IdleReclaimReport::default();
+        }
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned_before = sess.backend().resident_pinned_bytes() as usize;
+        let arena_before = sess.backend().idle_scratch_bytes();
+        let tensors_before = sess.tensor_store().resident_tensor_bytes() as usize;
+        let vmm_before = self.engine.vmm_weight_vram_bytes() as usize;
+        if pinned_before > 0 || arena_before > 0 || tensors_before > 0 {
+            sess.reclaim_idle_storage(target_bytes);
+        }
+        let pinned_after = sess.backend().resident_pinned_bytes() as usize;
+        let arena_after = sess.backend().idle_scratch_bytes();
+        let tensors_after = sess.tensor_store().resident_tensor_bytes() as usize;
+        let retired_pinned_bytes = pinned_before.saturating_sub(pinned_after);
+        let retired_arena_bytes = arena_before.saturating_sub(arena_after);
+        let retired_tensor_bytes = tensors_before.saturating_sub(tensors_after);
+        let backend_retired = retired_pinned_bytes
+            .saturating_add(retired_arena_bytes)
+            .saturating_add(retired_tensor_bytes);
+        let reclaimed_vmm_bytes = if vmm_before == 0 {
+            0
+        } else if target_bytes == usize::MAX {
+            self.engine.reclaim_own_vmm_weights()
+        } else {
+            self.engine
+                .reclaim_own_vmm_weights_up_to(target_bytes.saturating_sub(backend_retired))
+        };
+        self.residency.sync_from_session(&sess);
+        IdleReclaimReport {
+            retired_pinned_bytes,
+            retired_arena_bytes,
+            retired_tensor_bytes,
+            reclaimed_vmm_bytes,
+        }
+    }
+
+    /// Replace all active adapter overlays on this core's weight store.
+    pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> Result<u64> {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let res = sess.set_adapters(overlay).map_err(map_author_error);
+        self.residency.sync_from_session(&sess);
+        res
+    }
+
+    /// Atomically replace the entire named adapter stack on this core's weight store.
+    pub fn set_adapter_stack(&mut self, stack: Vec<(String, AdapterOverlay)>) -> Result<u64> {
+        self.set_adapter_stack_with_dim0_slices(stack, None)
+    }
+
+    /// Atomically replace the named adapter stack together with optional dim-0 slice overrides on
+    /// a companion slot.
+    pub fn set_adapter_stack_with_dim0_slices(
+        &mut self,
+        stack: Vec<(String, AdapterOverlay)>,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+    ) -> Result<u64> {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let res = sess
+            .set_adapter_stack_with_dim0_slices(stack, slot_slices)
+            .map_err(map_author_error);
+        self.residency.sync_from_session(&sess);
+        res
+    }
+
+    /// Push or update a named adapter overlay on this core's weight store.
+    pub fn push_adapter(
+        &mut self,
+        name: impl Into<String>,
+        overlay: impl Into<AdapterOverlay>,
+    ) -> Result<u64> {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let res = sess.push_adapter(name, overlay).map_err(map_author_error);
+        self.residency.sync_from_session(&sess);
+        res
+    }
+
+    /// Remove a named adapter overlay from this core's weight store.
+    pub fn remove_adapter(&mut self, name: &str) -> Result<(bool, u64)> {
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let res = sess.remove_adapter(name).map_err(map_author_error);
+        self.residency.sync_from_session(&sess);
+        res
+    }
+
+    /// Clear all active adapter overlays and invalidate backend weight bindings.
+    pub fn clear_adapters(&mut self) -> u64 {
+        let digest = self.store.clear_adapters();
+        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        sess.rebind_weights(Arc::clone(&self.store));
+        self.residency.sync_from_session(&sess);
+        drop(sess);
+        self.active_lora_fp = None;
+        digest
+    }
+
+    /// Synchronize an explicit [`LoraSet`] onto `self.store` atomically under `adapter_name`,
+    /// rolling back & invalidating bindings on failure. Returns `Ok(true)` if the active adapter
+    /// state changed.
+    pub fn sync_loras(&mut self, loras: &Arc<LoraSet>, adapter_name: &str) -> Result<bool> {
+        let incoming_fp = compute_lora_set_digest(loras);
+        // O(1) warm-hit fast path: avoid deep-cloning LLM LoRA weight buffers when unchanged.
+        if self.active_lora_fp == Some(incoming_fp) {
+            return Ok(false);
+        }
+        let is_empty = loras.is_empty() || incoming_fp == [0u8; 32];
+
+        let effective_loras: Arc<LoraSet> = if !is_empty
+            && let Some((ref llm_slot, ref mounted)) = self.native_llm_slot
+        {
+            Arc::new(canonicalize_llm_lora_set(
+                &self.store,
+                llm_slot,
+                mounted,
+                loras,
+            )?)
+        } else {
+            Arc::clone(loras)
+        };
+
+        if self.active_lora_fp.is_none() {
+            if is_empty {
+                self.store.clear_adapters();
+                self.rebind_weights();
+            } else {
+                self.store.clear_adapters();
+                if let Err(err) = self.push_adapter(
+                    adapter_name,
+                    AdapterOverlay::from_lora_set(Arc::clone(&effective_loras)),
+                ) {
+                    self.active_lora_fp = None;
+                    self.rebind_weights();
+                    return Err(err);
+                }
+            }
+            self.active_lora_fp = Some(incoming_fp);
+            return Ok(true);
+        }
+
+        let res = if is_empty {
+            self.remove_adapter(adapter_name).map(|_| ())
+        } else {
+            self.push_adapter(
+                adapter_name,
+                AdapterOverlay::from_lora_set(Arc::clone(&effective_loras)),
+            )
+            .map(|_| ())
+        };
+        if let Err(err) = res {
+            self.active_lora_fp = None;
+            self.rebind_weights();
+            return Err(err);
+        }
+        self.active_lora_fp = Some(incoming_fp);
+        Ok(true)
+    }
+
+    /// Synchronize an explicit [`LoraSet`] together with optional companion dim-0 slice overrides
+    /// (e.g. Fun-Acc PDD per-step heads) and companion slot config in one atomic transaction.
+    pub fn sync_loras_with_dim0_slices(
+        &mut self,
+        loras: &Arc<LoraSet>,
+        adapter_name: &str,
+        slot_slices: Option<(&str, &str, Option<&HostTensor>)>,
+        slot_config: Option<(&str, Option<Value>)>,
+    ) -> Result<bool> {
+        let incoming_lora_fp = compute_lora_set_digest(loras);
+        let incoming_slices_fp =
+            compute_companion_slices_digest(slot_slices, slot_config.as_ref());
+        if self.active_lora_fp == Some(incoming_lora_fp)
+            && self.active_companion_slices_fp == Some(incoming_slices_fp)
+        {
+            return Ok(false);
+        }
+
+        let is_empty = loras.is_empty() || incoming_lora_fp == [0u8; 32];
+        let stack = if is_empty {
+            Vec::new()
+        } else {
+            vec![(
+                adapter_name.to_owned(),
+                AdapterOverlay::from_lora_set(Arc::clone(loras)),
+            )]
+        };
+
+        self.set_adapter_stack_with_dim0_slices(stack, slot_slices)?;
+
+        if let Some((slot_name, maybe_cfg)) = slot_config {
+            match maybe_cfg {
+                Some(cfg_val) => {
+                    self.declared_roles.insert(slot_name.to_owned());
+                    self.slot_configs.insert(slot_name.to_owned(), cfg_val);
+                }
+                None => {
+                    self.declared_roles.remove(slot_name);
+                    self.slot_configs.remove(slot_name);
+                }
+            }
+        }
+        self.active_lora_fp = Some(incoming_lora_fp);
+        self.active_companion_slices_fp = Some(incoming_slices_fp);
+        Ok(true)
+    }
+
+    /// Roll back an adapter pushed for a failed request on an already-locked [`AuthorSession`].
+    pub(crate) fn rollback_lora_locked(&self, sess: &mut AuthorSession, adapter_name: &str) {
+        let _ = self.store.remove_adapter(adapter_name);
+        sess.rebind_weights(Arc::clone(&self.store));
+        self.residency.sync_from_session(sess);
+    }
+
+    /// Build the base [`SessionRequestHost`] wired with this core's `default_slot`,
+    /// `slot_configs`, `session_resources`, `tokenizers`, and `declared_roles`.
+    pub fn build_base_request_host<'a>(
+        &self,
+        session: &'a mut AuthorSession,
+    ) -> SessionRequestHost<'a> {
+        let mut host =
+            SessionRequestHost::new(session).with_default_slot(self.default_slot.clone());
+        for (role, cfg) in &self.slot_configs {
+            host = host.with_slot_config_json(role, cfg.clone());
+        }
+        for (key, res) in &self.session_resources {
+            host = host.with_host_resource_any(key.clone(), Arc::clone(res));
+        }
+        for (role, tok) in &self.tokenizers {
+            host = host.with_tokenizer(role, tok.clone());
+        }
+        for role in &self.declared_roles {
+            host = host.with_declared_role(role);
+        }
+        host
+    }
+}
+
+/// Build an initial [`RequestSpec`] for opening a new [`ExecHostCore`].
+pub(crate) fn initial_request_spec(
+    package: &'static str,
+    name: &'static str,
+    budget: HardwareBudget,
+) -> RequestSpec {
+    RequestSpec::new(1, OperationId::new(package, name), budget)
+}

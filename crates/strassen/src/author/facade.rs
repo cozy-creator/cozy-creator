@@ -14,6 +14,7 @@
 pub const PREPARED_STATE_RESOURCE_KEY: &str = "__cozy_prepared_state__";
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
@@ -1246,6 +1247,62 @@ pub enum SampleOutcome<'r, T> {
     },
 }
 
+/// Per-request / per-lane state swapped atomically in O(1) via [`RequestHost::swap_lane`]
+/// when a cooperative worker interleaves concurrent requests on one [`SessionRequestHost`].
+pub struct LaneState {
+    pub request_id: Option<u64>,
+    pub cancel_token: CancelToken,
+    pub authority_scope: Option<String>,
+    pub active_stream_item: usize,
+    pub artifacts: Arc<Mutex<ArtifactStore>>,
+    pub text_delta_tx: Option<std::sync::mpsc::Sender<TextDelta>>,
+    pub output_meta: BTreeMap<String, serde_json::Value>,
+    pub video_meta: BTreeMap<String, serde_json::Value>,
+    pub model_override: Option<String>,
+    pub warnings: Vec<serde_json::Value>,
+    pub sidecars: Vec<SidecarArtifactSpec>,
+    pub slot_config_overrides: BTreeMap<String, serde_json::Value>,
+    pub host_resource_overrides: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
+    pub llm_stats: LlmRuntimeStats,
+}
+
+impl LaneState {
+    /// Construct a fresh lane state bound to `cancel_token`.
+    pub fn new(cancel_token: CancelToken) -> Self {
+        Self {
+            request_id: None,
+            cancel_token,
+            authority_scope: None,
+            active_stream_item: 0,
+            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
+            text_delta_tx: None,
+            output_meta: BTreeMap::new(),
+            video_meta: BTreeMap::new(),
+            model_override: None,
+            warnings: Vec::new(),
+            sidecars: Vec::new(),
+            slot_config_overrides: BTreeMap::new(),
+            host_resource_overrides: BTreeMap::new(),
+            llm_stats: LlmRuntimeStats::default(),
+        }
+    }
+
+    /// Normalize an optional authority / project scope by trimming whitespace and collapsing
+    /// empty strings to `None`.
+    pub fn normalize_authority_scope(scope: Option<String>) -> Option<String> {
+        scope.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+    }
+}
+
+impl Default for LaneState {
+    fn default() -> Self {
+        Self::new(CancelToken::new())
+    }
+}
+
 /// Host runtime seam backing [`Request<'r>`] (NEVER exported in `strassen::prelude`).
 /// Declarative workload query passed to [`Request::attention_policy`] so the host resolves the
 /// exact validated [`crate::adapter::AttentionPolicy`] from its hardware `SmArch`, active
@@ -1384,41 +1441,10 @@ pub trait RequestHost {
         0
     }
     fn set_active_stream_item(&mut self, _item: usize) {}
-    fn set_lane_cancel_token(&mut self, _token: CancelToken) {}
-    fn set_lane_authority_scope(&mut self, _scope: Option<String>) {}
-    fn set_lane_request_id(&mut self, _request_id: Option<u64>) {}
-    /// Exchange the active namespace for all artifact lookups, including nested
-    /// encoder calls. The cooperative worker swaps it back after each poll.
-    fn swap_lane_artifacts(&mut self, other: &mut Arc<Mutex<ArtifactStore>>);
-    fn swap_lane_text_delta_tx(
-        &mut self,
-        _tx: Option<std::sync::mpsc::Sender<TextDelta>>,
-    ) -> Option<std::sync::mpsc::Sender<TextDelta>> {
-        None
-    }
-    fn swap_lane_output_meta(
-        &mut self,
-        meta: BTreeMap<String, serde_json::Value>,
-    ) -> BTreeMap<String, serde_json::Value> {
-        meta
-    }
-    fn swap_lane_slot_config(
-        &mut self,
-        _role: &str,
-        cfg: Option<serde_json::Value>,
-    ) -> Option<serde_json::Value> {
-        cfg
-    }
-    fn swap_lane_host_resource(
-        &mut self,
-        _key: &str,
-        res: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Option<Arc<dyn Any + Send + Sync>> {
-        res
-    }
-    fn take_lane_llm_stats(&mut self) -> LlmRuntimeStats {
-        LlmRuntimeStats::default()
-    }
+    /// Atomically swap all per-lane state (`request_id`, `cancel_token`, `authority_scope`,
+    /// `active_stream_item`, `artifacts`, `text_delta_tx`, `output_meta`, per-lane slot-config
+    /// and host-resource overrides, and `llm_stats`) in O(1) without cloning.
+    fn swap_lane(&mut self, lane: &mut LaneState);
     fn forget_llm_prefix_scope(&mut self, _project: &str) -> usize {
         0
     }
@@ -1628,7 +1654,7 @@ pub trait RequestHost {
         })
     }
 
-    fn slot_configs_map(&self) -> Option<&BTreeMap<String, serde_json::Value>> {
+    fn slot_configs_map(&self) -> Option<Cow<'_, BTreeMap<String, serde_json::Value>>> {
         None
     }
 
@@ -3249,12 +3275,13 @@ impl<'r> Request<'r> {
         let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
         let graph = {
             let h = self.host.borrow();
+            let slot_configs = h.slot_configs_map();
             Ops::record_multi_with_context(
                 h.default_weight_slot(),
                 h.ulysses_rank(),
                 &descs,
                 h.weight_resolver(),
-                h.slot_configs_map(),
+                slot_configs.as_deref(),
                 |ops, vals| {
                     let mut ctx = BindContext::new(
                         vals,
@@ -3962,12 +3989,13 @@ impl<'r> Request<'r> {
         let auto_i64 = RefCell::new(BTreeMap::<ValId, i64>::new());
         let graph = {
             let h = self.host.borrow();
+            let slot_configs = h.slot_configs_map();
             Ops::record_multi_with_context(
                 h.default_weight_slot(),
                 h.ulysses_rank(),
                 &descs,
                 h.weight_resolver(),
-                h.slot_configs_map(),
+                slot_configs.as_deref(),
                 |ops, vals| {
                     let mut ctx = BindContext::new(
                         vals,
@@ -4472,12 +4500,13 @@ impl<'r> Request<'r> {
                         let guidance_for_rec = guidance_spec.as_ref().map(|(g, _)| *g);
                         let graph = {
                             let h = self.host.borrow();
+                            let slot_configs = h.slot_configs_map();
                             Ops::record_multi_with_context(
                                 h.default_weight_slot(),
                                 h.ulysses_rank(),
                                 &descs,
                                 h.weight_resolver(),
-                                h.slot_configs_map(),
+                                slot_configs.as_deref(),
                                 |ops, vals| {
                                     let x_val = vals[0];
                                     let hist_vals = &vals[1..1 + hist_len];
@@ -5150,12 +5179,13 @@ impl<'r> Request<'r> {
                         let mut captured_auto_i64 = BTreeMap::<ValId, i64>::new();
                         let graph = {
                             let h = self.host.borrow();
+                            let slot_configs = h.slot_configs_map();
                             Ops::record_multi_with_context(
                                 h.default_weight_slot(),
                                 h.ulysses_rank(),
                                 &descs,
                                 h.weight_resolver(),
-                                h.slot_configs_map(),
+                                slot_configs.as_deref(),
                                 |ops, vals| {
                                     let cur_xs = &vals[0..state_count];
                                     let dt_vals = &vals[base_stream_dt..base_stream_dt + state_count];
@@ -5777,13 +5807,12 @@ pub struct SessionRequestHost<'a> {
     resolver: Option<&'a dyn WeightResolver>,
     empty_resolver: MemoryWeightResolver,
     default_slot: String,
-    cancel_token: CancelToken,
+    lane: LaneState,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     yield_gate: Option<Arc<StepYieldGate>>,
     resume_checkpoint: Option<Arc<[u8]>>,
     pause_checkpoint_path: Option<PathBuf>,
-    artifacts: Arc<Mutex<ArtifactStore>>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
     tokenizers: BTreeMap<String, Tokenizer>,
@@ -5798,7 +5827,6 @@ pub struct SessionRequestHost<'a> {
     run_io_history: Vec<(u64, u64)>,
     last_graph_output_backings: Vec<(u64, DeviceTensorId)>,
     transfer_totals: RequestTransferTotals,
-    llm_stats: LlmRuntimeStats,
     capture_prefill_logits: bool,
     last_prefill_logits: Option<Vec<f32>>,
     prefill_logits_history: Vec<Vec<f32>>,
@@ -5819,10 +5847,6 @@ pub struct SessionRequestHost<'a> {
     progress_cb: Option<ProgressFn<'a>>,
     preview_sink: Option<PreviewSinkFn<'a>>,
     text_delta_cb: Option<TextDeltaFn<'a>>,
-    text_delta_tx: Option<std::sync::mpsc::Sender<TextDelta>>,
-    authority_scope: Option<String>,
-    active_stream_item: usize,
-    request_id_override: Option<u64>,
     logit_filter: Option<Box<dyn LlmLogitFilter + 'a>>,
     tap_sink: Option<TapSink>,
     tap_f32_cb: Option<TapF32Fn<'a>>,
@@ -5833,11 +5857,6 @@ pub struct SessionRequestHost<'a> {
     host_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
     relieve_vram_cb: Option<RelieveVramFn<'a>>,
     release_ephemera_cb: Option<ReleaseEphemeraFn<'a>>,
-    output_meta: BTreeMap<String, serde_json::Value>,
-    video_meta: BTreeMap<String, serde_json::Value>,
-    model_override: Option<String>,
-    warnings: Vec<serde_json::Value>,
-    sidecars: Vec<SidecarArtifactSpec>,
 }
 
 impl<'a> SessionRequestHost<'a> {
@@ -5849,13 +5868,12 @@ impl<'a> SessionRequestHost<'a> {
             resolver: None,
             empty_resolver: MemoryWeightResolver::new(),
             default_slot: WeightSlot::DEFAULT.to_owned(),
-            cancel_token,
+            lane: LaneState::new(cancel_token),
             child_dispatcher: None,
             wait_permit: None,
             yield_gate: None,
             resume_checkpoint: None,
             pause_checkpoint_path: None,
-            artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
             tokenizers: BTreeMap::new(),
@@ -5870,7 +5888,6 @@ impl<'a> SessionRequestHost<'a> {
             run_io_history: Vec::new(),
             last_graph_output_backings: Vec::new(),
             transfer_totals: RequestTransferTotals::default(),
-            llm_stats: LlmRuntimeStats::default(),
             capture_prefill_logits: false,
             last_prefill_logits: None,
             prefill_logits_history: Vec::new(),
@@ -5891,10 +5908,6 @@ impl<'a> SessionRequestHost<'a> {
             progress_cb: None,
             preview_sink: None,
             text_delta_cb: None,
-            text_delta_tx: None,
-            authority_scope: None,
-            active_stream_item: 0,
-            request_id_override: None,
             logit_filter: None,
             tap_sink: None,
             tap_f32_cb: None,
@@ -5905,11 +5918,6 @@ impl<'a> SessionRequestHost<'a> {
             host_resources: BTreeMap::new(),
             relieve_vram_cb: None,
             release_ephemera_cb: None,
-            output_meta: BTreeMap::new(),
-            video_meta: BTreeMap::new(),
-            model_override: None,
-            warnings: Vec::new(),
-            sidecars: Vec::new(),
         }
     }
 
@@ -5924,7 +5932,7 @@ impl<'a> SessionRequestHost<'a> {
     }
 
     pub fn with_artifact_store(mut self, store: Arc<Mutex<ArtifactStore>>) -> Self {
-        self.artifacts = store;
+        self.lane.artifacts = store;
         self
     }
 
@@ -6097,7 +6105,7 @@ impl<'a> SessionRequestHost<'a> {
     /// Override the `varena::PinnedHostBudget` enforced on streaming video writes/reads in this
     /// host's [`ArtifactStore`] (`review-5400-delta` A13).
     pub fn with_host_budget(self, budget: Arc<varena::PinnedHostBudget>) -> Self {
-        if let Ok(mut store) = self.artifacts.lock() {
+        if let Ok(mut store) = self.lane.artifacts.lock() {
             store.set_host_budget(budget);
         }
         self
@@ -6105,7 +6113,7 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Override the streaming video chunk flush threshold (bytes) on this host's [`ArtifactStore`].
     pub fn with_video_chunk_bytes(self, chunk_bytes: usize) -> Self {
-        if let Ok(mut store) = self.artifacts.lock() {
+        if let Ok(mut store) = self.lane.artifacts.lock() {
             store.set_video_chunk_bytes(chunk_bytes);
         }
         self
@@ -6120,28 +6128,28 @@ impl<'a> SessionRequestHost<'a> {
     /// Inspect structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
     #[inline]
     pub fn output_meta(&self) -> &BTreeMap<String, serde_json::Value> {
-        &self.output_meta
+        &self.lane.output_meta
     }
 
     /// Take structured output metadata recorded by the entrypoint via [`Request::set_output_meta`].
     pub fn take_output_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
-        std::mem::take(&mut self.output_meta)
+        std::mem::take(&mut self.lane.output_meta)
     }
 
     pub fn take_video_meta(&mut self) -> BTreeMap<String, serde_json::Value> {
-        std::mem::take(&mut self.video_meta)
+        std::mem::take(&mut self.lane.video_meta)
     }
 
     pub fn take_model_override(&mut self) -> Option<String> {
-        self.model_override.take()
+        self.lane.model_override.take()
     }
 
     pub fn take_warnings(&mut self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut self.warnings)
+        std::mem::take(&mut self.lane.warnings)
     }
 
     pub fn take_sidecars(&mut self) -> Vec<SidecarArtifactSpec> {
-        std::mem::take(&mut self.sidecars)
+        std::mem::take(&mut self.lane.sidecars)
     }
 
     pub fn with_inference_profile(mut self, profile: crate::adapter::InferenceProfile) -> Self {
@@ -6254,17 +6262,14 @@ impl<'a> SessionRequestHost<'a> {
 
     /// Attach an explicit project / authority scope isolating cross-request reusable LLM KV prefixes.
     pub fn with_authority_scope(mut self, scope: Option<String>) -> Self {
-        self.authority_scope = scope.and_then(|s| {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
+        self.lane.authority_scope = LaneState::normalize_authority_scope(scope);
         self
     }
 
     /// Attach a non-blocking channel sink receiving every committed [`TextDelta`] during
     /// `Request::generate` (`Stream::Parts`).
     pub fn with_text_delta_tx(mut self, tx: std::sync::mpsc::Sender<TextDelta>) -> Self {
-        self.text_delta_tx = Some(tx);
+        self.lane.text_delta_tx = Some(tx);
         self
     }
 
@@ -6337,7 +6342,7 @@ impl<'a> SessionRequestHost<'a> {
     /// Access the host-owned [`ArtifactStore`].
     #[inline]
     pub fn artifact_store(&self) -> &Arc<Mutex<ArtifactStore>> {
-        &self.artifacts
+        &self.lane.artifacts
     }
 
     /// Inject a one-shot commit failure on member `slot_index` of the next coupled
@@ -6435,13 +6440,13 @@ impl<'a> SessionRequestHost<'a> {
     /// bucket grows, and `.reusable()` prefix cache hits/misses — host telemetry only).
     #[inline]
     pub fn llm_stats(&self) -> LlmRuntimeStats {
-        self.llm_stats
+        self.lane.llm_stats
     }
 
     /// Reset native LLM execution counters (conformance/measurement helper).
     #[inline]
     pub fn clear_llm_stats(&mut self) {
-        self.llm_stats = LlmRuntimeStats::default();
+        self.lane.llm_stats = LlmRuntimeStats::default();
     }
 
     /// Unique non-marker kernel IDs executed on the underlying [`AuthorSession`].
@@ -6484,7 +6489,7 @@ impl<'a> SessionRequestHost<'a> {
     /// Preflight every handle before the first optional transfer. Handle equality includes
     /// store, generation, descriptor and visible length, unlike a bare device address.
     fn snapshot_reusable(&mut self, key: ReusableResultKey, hids: &[u64]) -> Option<()> {
-        if self.cancel_token.is_cancelled() {
+        if self.lane.cancel_token.is_cancelled() {
             return None;
         }
         let mut seen = HashMap::new();
@@ -6522,7 +6527,7 @@ impl<'a> SessionRequestHost<'a> {
         let charge = Arc::new(reservation);
         let mut unique_outputs = Vec::with_capacity(unique.len());
         for (idx, dev) in unique.into_iter().enumerate() {
-            if self.cancel_token.is_cancelled() {
+            if self.lane.cancel_token.is_cancelled() {
                 return None;
             }
             let payload = self.session.readback_tensor(dev).ok()?;
@@ -6535,10 +6540,10 @@ impl<'a> SessionRequestHost<'a> {
             }
             unique_outputs.push((dev.desc().clone(), Arc::new(payload)));
             if self.cancel_reusable_snapshot_after_readback == Some(idx) {
-                self.cancel_token.cancel();
+                self.lane.cancel_token.cancel();
             }
         }
-        if !self.cancel_token.is_cancelled() {
+        if !self.lane.cancel_token.is_cancelled() {
             self.session.insert_reusable_result(
                 key,
                 ReusableCachedOutputs {
@@ -6602,82 +6607,29 @@ impl Drop for SessionRequestHost<'_> {
 
 impl RequestHost for SessionRequestHost<'_> {
     fn request_id(&self) -> u64 {
-        self.request_id_override
+        self.lane
+            .request_id
             .unwrap_or_else(|| self.session.request_spec().request_id)
     }
 
     fn authority_scope(&self) -> Option<&str> {
-        self.authority_scope.as_deref()
+        self.lane
+            .authority_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     fn active_stream_item(&self) -> usize {
-        self.active_stream_item
+        self.lane.active_stream_item
     }
 
     fn set_active_stream_item(&mut self, item: usize) {
-        self.active_stream_item = item;
+        self.lane.active_stream_item = item;
     }
 
-    fn set_lane_cancel_token(&mut self, token: CancelToken) {
-        self.cancel_token = token;
-    }
-
-    fn set_lane_authority_scope(&mut self, scope: Option<String>) {
-        self.authority_scope = scope.and_then(|s| {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        });
-    }
-
-    fn set_lane_request_id(&mut self, request_id: Option<u64>) {
-        self.request_id_override = request_id;
-    }
-
-    fn swap_lane_artifacts(&mut self, other: &mut Arc<Mutex<ArtifactStore>>) {
-        std::mem::swap(&mut self.artifacts, other);
-    }
-
-    fn swap_lane_text_delta_tx(
-        &mut self,
-        tx: Option<std::sync::mpsc::Sender<TextDelta>>,
-    ) -> Option<std::sync::mpsc::Sender<TextDelta>> {
-        std::mem::replace(&mut self.text_delta_tx, tx)
-    }
-
-    fn swap_lane_output_meta(
-        &mut self,
-        meta: BTreeMap<String, serde_json::Value>,
-    ) -> BTreeMap<String, serde_json::Value> {
-        std::mem::replace(&mut self.output_meta, meta)
-    }
-
-    fn swap_lane_slot_config(
-        &mut self,
-        role: &str,
-        cfg: Option<serde_json::Value>,
-    ) -> Option<serde_json::Value> {
-        match cfg {
-            Some(v) => {
-                self.declared_roles.insert(role.to_owned());
-                self.slot_configs.insert(role.to_owned(), v)
-            }
-            None => self.slot_configs.remove(role),
-        }
-    }
-
-    fn swap_lane_host_resource(
-        &mut self,
-        key: &str,
-        res: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Option<Arc<dyn Any + Send + Sync>> {
-        match res {
-            Some(v) => self.host_resources.insert(key.to_owned(), v),
-            None => self.host_resources.remove(key),
-        }
-    }
-
-    fn take_lane_llm_stats(&mut self) -> LlmRuntimeStats {
-        std::mem::take(&mut self.llm_stats)
+    fn swap_lane(&mut self, lane: &mut LaneState) {
+        std::mem::swap(&mut self.lane, lane);
     }
 
     fn forget_llm_prefix_scope(&mut self, project: &str) -> usize {
@@ -6706,11 +6658,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel_token.is_cancelled()
+        self.lane.cancel_token.is_cancelled()
     }
 
     fn cancel_token(&self) -> CancelToken {
-        self.cancel_token.clone()
+        self.lane.cancel_token.clone()
     }
 
     fn next_child_id(&mut self) -> u64 {
@@ -6802,7 +6754,7 @@ impl RequestHost for SessionRequestHost<'_> {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         for (key, hids) in pending {
-            if !hids.is_empty() && key.authority_scope == self.authority_scope {
+            if !hids.is_empty() && key.authority_scope.as_deref() == self.authority_scope() {
                 let _ = self.snapshot_reusable(key, &hids);
             }
         }
@@ -7122,7 +7074,7 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(out)
     }
     fn emit_text_delta(&mut self, delta: &TextDelta) {
-        if let Some(tx) = self.text_delta_tx.as_ref() {
+        if let Some(tx) = self.lane.text_delta_tx.as_ref() {
             let _ = tx.send(delta.clone());
         }
         if let Some(cb) = self.text_delta_cb.as_mut() {
@@ -7487,7 +7439,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &result,
             Err(AuthorError::Exec(crate::exec::ExecError::ValueLost { .. }))
         ) {
-            self.cancel_token.cancel();
+            self.lane.cancel_token.cancel();
         }
         result
     }
@@ -7508,7 +7460,7 @@ impl RequestHost for SessionRequestHost<'_> {
                 }
             });
         if fail_injected {
-            self.cancel_token.cancel();
+            self.lane.cancel_token.cancel();
             return Err(AuthorError::InvalidOp {
                 op: "restore_undo_region".into(),
                 detail: format!("injected undo restore failure on undo attempt {attempt_idx}"),
@@ -7516,7 +7468,7 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         self.session
             .restore_undo_region(undo)
-            .inspect_err(|_| self.cancel_token.cancel())
+            .inspect_err(|_| self.lane.cancel_token.cancel())
     }
 
     fn write_slice_unpublished(
@@ -7570,7 +7522,7 @@ impl RequestHost for SessionRequestHost<'_> {
             .ok_or_else(|| AuthorError::UnknownSlot {
                 slot: role.to_owned(),
             })?;
-        let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let artifacts = self.lane.artifacts.lock().unwrap_or_else(|e| e.into_inner());
         encoder.as_role().encode_scoped(
             role,
             spec,
@@ -7592,7 +7544,7 @@ impl RequestHost for SessionRequestHost<'_> {
             .ok_or_else(|| AuthorError::UnknownSlot {
                 slot: role.to_owned(),
             })?;
-        let artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let artifacts = self.lane.artifacts.lock().unwrap_or_else(|e| e.into_inner());
         encoder.as_role().encode_batch_scoped(
             role,
             specs,
@@ -7602,16 +7554,26 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn slot_config_json(&self, role: &str) -> AuthorResult<serde_json::Value> {
-        self.slot_configs
+        self.lane
+            .slot_config_overrides
             .get(role)
+            .or_else(|| self.slot_configs.get(role))
             .cloned()
             .ok_or_else(|| AuthorError::UnknownSlot {
                 slot: role.to_owned(),
             })
     }
 
-    fn slot_configs_map(&self) -> Option<&BTreeMap<String, serde_json::Value>> {
-        Some(&self.slot_configs)
+    fn slot_configs_map(&self) -> Option<Cow<'_, BTreeMap<String, serde_json::Value>>> {
+        if self.lane.slot_config_overrides.is_empty() {
+            Some(Cow::Borrowed(&self.slot_configs))
+        } else {
+            let mut merged = self.slot_configs.clone();
+            for (k, v) in &self.lane.slot_config_overrides {
+                merged.insert(k.clone(), v.clone());
+            }
+            Some(Cow::Owned(merged))
+        }
     }
 
     fn has_text_encoder_role(&self, role: &str) -> bool {
@@ -7680,30 +7642,28 @@ impl RequestHost for SessionRequestHost<'_> {
 
     #[allow(private_interfaces)]
     fn record_llm_stat(&mut self, event: LlmStatEvent) {
+        let stats = &mut self.lane.llm_stats;
         match event {
             LlmStatEvent::GraphRecorded => {
-                self.llm_stats.graph_recordings = self.llm_stats.graph_recordings.saturating_add(1);
+                stats.graph_recordings = stats.graph_recordings.saturating_add(1);
             }
             LlmStatEvent::GraphReused => {
-                self.llm_stats.graph_reuses = self.llm_stats.graph_reuses.saturating_add(1);
+                stats.graph_reuses = stats.graph_reuses.saturating_add(1);
             }
             LlmStatEvent::InPlaceKvWrite => {
-                self.llm_stats.in_place_kv_writes =
-                    self.llm_stats.in_place_kv_writes.saturating_add(1);
+                stats.in_place_kv_writes = stats.in_place_kv_writes.saturating_add(1);
             }
             LlmStatEvent::CowKvWrite => {
-                self.llm_stats.cow_kv_writes = self.llm_stats.cow_kv_writes.saturating_add(1);
+                stats.cow_kv_writes = stats.cow_kv_writes.saturating_add(1);
             }
             LlmStatEvent::KvGrow => {
-                self.llm_stats.kv_grows = self.llm_stats.kv_grows.saturating_add(1);
+                stats.kv_grows = stats.kv_grows.saturating_add(1);
             }
             LlmStatEvent::PrefixCacheHit => {
-                self.llm_stats.prefix_cache_hits =
-                    self.llm_stats.prefix_cache_hits.saturating_add(1);
+                stats.prefix_cache_hits = stats.prefix_cache_hits.saturating_add(1);
             }
             LlmStatEvent::PrefixCacheMiss => {
-                self.llm_stats.prefix_cache_misses =
-                    self.llm_stats.prefix_cache_misses.saturating_add(1);
+                stats.prefix_cache_misses = stats.prefix_cache_misses.saturating_add(1);
             }
             LlmStatEvent::Timing {
                 prefill_us,
@@ -7713,12 +7673,12 @@ impl RequestHost for SessionRequestHost<'_> {
                 prefill_tokens,
                 decode_steps,
             } => {
-                self.llm_stats.last_prefill_us = prefill_us;
-                self.llm_stats.last_ttft_us = ttft_us;
-                self.llm_stats.last_first_visible_text_us = first_visible_text_us;
-                self.llm_stats.last_decode_us = decode_us;
-                self.llm_stats.last_prefill_tokens = prefill_tokens;
-                self.llm_stats.last_decode_steps = decode_steps;
+                stats.last_prefill_us = prefill_us;
+                stats.last_ttft_us = ttft_us;
+                stats.last_first_visible_text_us = first_visible_text_us;
+                stats.last_decode_us = decode_us;
+                stats.last_prefill_tokens = prefill_tokens;
+                stats.last_decode_steps = decode_steps;
             }
         }
     }
@@ -7744,6 +7704,7 @@ impl RequestHost for SessionRequestHost<'_> {
     fn has_role(&self, role: &str) -> bool {
         self.declared_roles.contains(role)
             || self.text_roles.contains_key(role)
+            || self.lane.slot_config_overrides.contains_key(role)
             || self.slot_configs.contains_key(role)
             || self.tokenizers.contains_key(role)
     }
@@ -7758,7 +7719,7 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn artifact_store(&self) -> AuthorResult<Arc<Mutex<ArtifactStore>>> {
-        Ok(Arc::clone(&self.artifacts))
+        Ok(Arc::clone(&self.lane.artifacts))
     }
 
     fn on_stage(&mut self, stage: &str) {
@@ -7783,7 +7744,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let Some(gate) = self.yield_gate.as_ref().cloned() else {
             return Ok(false);
         };
-        let cancel_flag = self.cancel_token.local_flag();
+        let cancel_flag = self.lane.cancel_token.local_flag();
         let yielded = gate.maybe_yield_at_step_boundary_with(
             step_idx,
             Some(cancel_flag.as_ref()),
@@ -7849,7 +7810,7 @@ impl RequestHost for SessionRequestHost<'_> {
                 detail: "preview is not available on this host".into(),
             });
         };
-        let store = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let store = self.lane.artifacts.lock().unwrap_or_else(|e| e.into_inner());
         sink(artifact, &store)
     }
 
@@ -7879,11 +7840,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value) {
-        self.output_meta.insert(key.to_owned(), value);
+        self.lane.output_meta.insert(key.to_owned(), value);
     }
 
     fn push_warning(&mut self, warning: serde_json::Value) {
-        self.warnings.push(warning);
+        self.lane.warnings.push(warning);
     }
 
     fn record_encoded_video_meta(
@@ -7893,12 +7854,12 @@ impl RequestHost for SessionRequestHost<'_> {
         model_override: Option<String>,
         sidecars: Vec<SidecarArtifactSpec>,
     ) {
-        self.video_meta.extend(video_meta);
-        self.output_meta.extend(output_meta);
+        self.lane.video_meta.extend(video_meta);
+        self.lane.output_meta.extend(output_meta);
         if let Some(model) = model_override {
-            self.model_override = Some(model);
+            self.lane.model_override = Some(model);
         }
-        self.sidecars.extend(sidecars);
+        self.lane.sidecars.extend(sidecars);
     }
 
     fn resolve_attention_policy(
@@ -7993,7 +7954,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.host_resources.get(key).cloned()
+        self.lane
+            .host_resource_overrides
+            .get(key)
+            .or_else(|| self.host_resources.get(key))
+            .cloned()
     }
 
     fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {

@@ -1,5 +1,5 @@
-//! Text-encoder service trait exposed on [`crate::RunCtx::text_encoder`] so `cr-401` wires
-//! native Strassen text encoders through `RunCtx` instead of `*_app.rs`.
+//! Text-encoder service trait exposed on [`crate::InvocationEnv::text_encoder`] so `cr-401` wires
+//! native Strassen text encoders through `InvocationEnv` instead of `*_app.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -367,7 +367,7 @@ impl TextEncodeOutput {
     }
 }
 
-/// Abstract text-encoder provider injected into [`crate::RunCtx`].
+/// Abstract text-encoder provider injected into [`crate::InvocationEnv`].
 pub trait TextEncoderService: Send + Sync {
     /// Encode `req` into hidden states (+ optional mask / pooled vector).
     fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput>;
@@ -447,7 +447,7 @@ pub struct NullTextEncoder;
 impl TextEncoderService for NullTextEncoder {
     fn encode(&self, _req: &TextEncodeRequest) -> Result<TextEncodeOutput> {
         Err(ModelError::TextEncoder(
-            "no text encoder is wired into RunCtx".into(),
+            "no text encoder is wired into InvocationEnv".into(),
         ))
     }
 }

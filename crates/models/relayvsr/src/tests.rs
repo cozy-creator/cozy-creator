@@ -87,11 +87,11 @@ fn bypass_returns_input_frames_unchanged_with_warning() {
     let eng = Engine::cpu(SmArch::Sm120);
     let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, store).unwrap();
     let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
-    let mut ctx = harness.ctx().unwrap();
+    let mut env = harness.env();
     let frame = RgbFrame::new(1920, 1080, vec![128u8; 1920 * 1080 * 3]).unwrap();
     let opts = UpscaleOptions::default();
     let res = host
-        .run_request(&mut ctx, 1, move |req| {
+        .run_request(&mut env, 1, move |req| {
             Box::pin(async move { upscale_rgb_frames(req, &cfg, &[frame], &opts, DType::Bf16).await })
         })
         .unwrap();
@@ -126,10 +126,10 @@ fn end_to_end_wan_and_flash_gpu_resident_matches_host_streamed_across_ring_wrap(
             HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, Arc::clone(&store))
                 .expect("open CPU HostAuthorSession");
         let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
-        let mut ctx = harness.ctx().unwrap();
+        let mut env = harness.env();
         let cfg_c = cfg.clone();
         let frames_c = frames.clone();
-        host.run_request(&mut ctx, 1, move |req| {
+        host.run_request(&mut env, 1, move |req| {
             Box::pin(async move {
                 let static_state =
                     wan_precompute_static_prompt(req, &cfg_c.wan, 1, DType::Bf16).await?;
