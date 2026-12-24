@@ -11301,6 +11301,7 @@ impl LiveExecBackend {
                     n_idx_heads,
                     idx_dim,
                     kpool,
+                    top_k_blocks,
                     has_cache,
                     has_scatter_pos,
                     ..
@@ -11338,7 +11339,8 @@ impl LiveExecBackend {
                 let pos4_b = align(4 * seq_q, 4);
                 let tile_q = seq_q.min(512).max(1);
                 let scores_b = align(tile_q * max_pools, 4);
-                let topk_b = align(tile_q * max_pools, 4);
+                let topk_b = align(tile_q * max_pools.min(*top_k_blocks), 4);
+                let select_b = crate::cuda_ffi::ggml_top_k_scratch_bytes(max_pools, tile_q) as u64;
                 Ok(iq_b
                     .saturating_add(ik_b)
                     .saturating_add(dpos_b)
@@ -11348,6 +11350,7 @@ impl LiveExecBackend {
                     .saturating_add(pos4_b)
                     .saturating_add(scores_b)
                     .saturating_add(topk_b)
+                    .saturating_add(select_b)
                     .max(256))
             }
             (
@@ -19938,7 +19941,10 @@ impl LiveExecBackend {
                 let (_, new_pool_pos4) = bump_off(4 * seq_q * 4);
                 let tile_q_max = seq_q.min(512).max(1);
                 let (_, scores_ws) = bump_off(tile_q_max * max_pools * 4);
-                let (_, topk_ids_ws) = bump_off(tile_q_max * max_pools * 4);
+                let top_k = (*top_k_blocks).min(active_n_pools);
+                let (_, topk_ids_ws) = bump_off(tile_q_max * top_k * 4);
+                let (_, select_ws) =
+                    bump_off(crate::cuda_ffi::ggml_top_k_scratch_bytes(active_n_pools, tile_q_max));
 
                 let kw_ptr = resolve_cuda_weight_ptr(state, k_norm_weight, weight_slot)?;
                 let kw_gt = GgmlType::from_dtype(weight_dtype(k_norm_weight)?).ok_or_else(|| {
@@ -20068,12 +20074,13 @@ impl LiveExecBackend {
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     cuda.ops()
-                        .ggml_argsort_f32(
+                        .ggml_top_k_f32(
                             scores_ws,
                             topk_ids_ws,
-                            active_n_pools as i32,
-                            tile as i32,
-                            true,
+                            active_n_pools,
+                            tile,
+                            top_k,
+                            select_ws,
                             stream,
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -20086,8 +20093,8 @@ impl LiveExecBackend {
                             mask_gt.as_raw(),
                             tile as i32,
                             active_n_pools as i32,
-                            *top_k_blocks as i32,
-                            active_n_pools as i32,
+                            top_k as i32,
+                            top_k as i32,
                             *kpool as i32,
                             kv_cap as i32,
                             stream,
@@ -31409,6 +31416,173 @@ mod cr444_runtime_safety_tests {
             .expect("unpublished copy HostRamTier -> CudaDevice must succeed");
         assert_eq!(be.readback_tensor(&dst_small_dev).unwrap(), row_bytes);
         eprintln!("[pass] HostRamTier <-> CudaDevice KV copy + transactional undo verified on live CUDA");
+    }
+
+    /// The card picks the pools the reference's plain sort picks, at any length, also where equal
+    /// scores lie on both sides of the cut.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn sparse_attention_picks_the_same_pools_at_any_length() {
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] sparse_attention_picks_the_same_pools_at_any_length: no CUDA GPU");
+            return;
+        };
+        const HEADS: usize = 4;
+        const KPOOL: usize = 4;
+        const TOP: usize = 512;
+        let budget = HardwareBudget {
+            usable_vram_bytes: 4 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 20.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        for pools in [600usize, 8_191, 8_192, 8_193, 262_144] {
+            // ggml scores up to 32,768 pools of 128 values, our own kernel the rest.
+            let dim = if pools > 32_768 { 8 } else { 128 };
+            let cap = pools * KPOOL;
+            // Every pool in sight, every score the same, half the pools, fewer pools than are picked.
+            let positions = [cap - 1, cap - 2, cap / 2, 100];
+            let rows = positions.len();
+            let store = Arc::new(CheckpointWeightStore::new());
+            store
+                .insert_f32("model", "k_norm.weight", [dim], &vec![1.0; dim])
+                .unwrap();
+            let g = Net::record(
+                &[
+                    (
+                        "iq",
+                        TensorDesc::contiguous(vec![1, rows, HEADS, dim], DType::F32),
+                    ),
+                    ("ik", TensorDesc::contiguous(vec![rows, dim], DType::F32)),
+                    ("pos", TensorDesc::contiguous(vec![rows], DType::I32)),
+                    ("prefix", TensorDesc::contiguous(vec![1], DType::I64)),
+                    ("valid", TensorDesc::contiguous(vec![1], DType::I64)),
+                    (
+                        "key_cache",
+                        TensorDesc::contiguous(vec![cap, dim], DType::F32),
+                    ),
+                    (
+                        "pool_keys",
+                        TensorDesc::contiguous(vec![pools, dim], DType::F32),
+                    ),
+                ],
+                store.as_ref(),
+                |net, xs| {
+                    let (mask, _) = net.qsa_index_mask(
+                        "qsa",
+                        xs[0],
+                        xs[1],
+                        xs[2],
+                        Some(xs[3]),
+                        xs[4],
+                        Some(xs[5]),
+                        Some(xs[6]),
+                        Some(xs[2]),
+                        "k_norm.weight",
+                        HEADS,
+                        dim,
+                        KPOOL,
+                        TOP,
+                        0,
+                        false,
+                        10_000.0,
+                        [0; 4],
+                        1e-6,
+                        false,
+                        true,
+                        DType::Fp16,
+                    )?;
+                    Ok(mask)
+                },
+            )
+            .unwrap();
+            let mut iq = vec![0.0; rows * HEADS * dim];
+            for row in [0, 2, 3] {
+                iq[row * HEADS * dim] = 1.0;
+            }
+            // Whole numbers, about a hundred pools each, a third of them below zero.
+            let kinds = (pools / 100) as i64;
+            let mut pool_keys = vec![0.0; pools * dim];
+            for (p, key) in pool_keys.chunks_exact_mut(dim).enumerate() {
+                key[0] = (((p as i64 * 2_654_435_761) >> 16) % kinds - kinds / 3) as f32;
+            }
+            let pos = positions
+                .iter()
+                .flat_map(|&p| (p as i32).to_le_bytes())
+                .collect();
+            let inputs: BTreeMap<_, _> = g
+                .inputs
+                .iter()
+                .copied()
+                .zip([
+                    f32s(&iq),
+                    vec![0; rows * dim * 4],
+                    pos,
+                    0i64.to_le_bytes().to_vec(),
+                    (rows as i64).to_le_bytes().to_vec(),
+                    vec![0; cap * dim * 4],
+                    f32s(&pool_keys),
+                ])
+                .collect();
+
+            let mut cpu = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+            cpu.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+            let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+                .unwrap()
+                .plans
+                .remove(0);
+            let want = execute_plan(&g, &plan, &mut cpu, &inputs)
+                .unwrap()
+                .outputs
+                .remove(&g.outputs[0])
+                .unwrap();
+            let open = |row: usize| {
+                (0..cap)
+                    .filter(|c| want[(row * cap + c) * 2..][..2] == [0, 0])
+                    .count()
+            };
+            assert_eq!(
+                [open(0), open(3)],
+                [TOP * KPOOL, 101],
+                "{pools} pools: the reference"
+            );
+
+            let mut gpu = LiveExecBackend::with_config(
+                Arc::clone(&engine),
+                LiveBackendConfig {
+                    enable_cuda_graphs: true,
+                    ..LiveBackendConfig::default()
+                },
+            );
+            gpu.bind_weight_source(store as Arc<dyn WeightByteSource>);
+            let plan = compile_plan_for(&g, &gpu, &budget).unwrap().plans.remove(0);
+            for run in ["captured", "replayed"] {
+                let got = gpu
+                    .execute_plan_with_graph_capture(&g, &plan, &inputs)
+                    .unwrap();
+                let got = &got.outputs[&g.outputs[0]];
+                let wrong = got
+                    .chunks_exact(2)
+                    .zip(want.chunks_exact(2))
+                    .position(|(a, b)| a != b);
+                assert_eq!(
+                    wrong.map(|i| (i / cap, i % cap)),
+                    None,
+                    "{pools} pools, {run}: row and column"
+                );
+            }
+            let stats = gpu.stats();
+            assert_eq!(
+                (stats.cuda_graph_captures, stats.cuda_graph_replays > 0, stats.cuda_graph_fallbacks),
+                (1, true, 0),
+                "{pools} pools: a graph was captured and replayed"
+            );
+        }
     }
 }
 
