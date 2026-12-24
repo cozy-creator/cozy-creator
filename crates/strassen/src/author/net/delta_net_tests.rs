@@ -163,8 +163,9 @@ fn in_f32(plan: &CompiledPlan) -> &F32GdnLayerPlan {
 }
 
 #[test]
-fn only_a_layer_whose_projections_have_their_own_launch_is_kept_in_f32() {
-    // Whether the second projection joins the first one's launch depends on where the arena puts them.
+fn projections_read_in_slices_each_have_a_launch_of_their_own() {
+    // Read where they lie, the slices have the launch write to the value's own place, not to the
+    // scratch that a joined launch fills.
     for layer in [
         Layer::Two(WeightEncoding::GgmlQ8_0),
         Layer::Two(WeightEncoding::GgmlQ4K),
@@ -172,10 +173,9 @@ fn only_a_layer_whose_projections_have_their_own_launch_is_kept_in_f32() {
     ] {
         let (_, plan) = planned(layer, false);
         let fused = &plan.segment_opts[0].plan.decode_fusions;
-        assert_eq!(fused.fused_sibling_linear.len() + fused.f32_gdn_layers.len(), 1);
+        assert!(fused.fused_sibling_linear.is_empty());
+        assert_eq!(in_f32(&plan).out_gate.gate, ElementwiseOp::Sigmoid);
     }
-    let (_, alone) = planned(Layer::Two(WeightEncoding::GgmlQ8_0), false);
-    assert_eq!(in_f32(&alone).out_gate.gate, ElementwiseOp::Sigmoid);
 }
 
 #[test]

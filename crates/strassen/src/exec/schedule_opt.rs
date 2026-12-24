@@ -17,7 +17,7 @@ use crate::exec::graph::{
     QUANT_PART_ALIGN, ValId, WeightEncoding,
 };
 use crate::exec::kernels::ExecTarget;
-use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp};
+use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, view_offset};
 
 mod decode;
 mod late_reads;
@@ -836,42 +836,6 @@ pub(super) fn plan_analyzed_range(
                     opt.skip_ops.insert(idx);
                 }
             }
-            OpKind::Expand { target_shape } => {
-                let (in_val, out_val) = (ins[0].0, outs[0].0);
-                if graph_outputs.contains(&out_val)
-                    || graph_inputs.contains(&in_val)
-                    || target_shape.len() == 2
-                {
-                    continue;
-                }
-                let (Some(in_d), Some(out_d)) =
-                    (graph.value_desc(in_val), graph.value_desc(out_val))
-                else {
-                    continue;
-                };
-                if in_d.dtype != out_d.dtype || in_d.numel().ok() != out_d.numel().ok() {
-                    continue;
-                }
-                let src = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
-                let lu = last_use.get(&out_val).copied().unwrap_or(idx);
-                if lu >= end_op {
-                    continue;
-                }
-                let clobbered = ((idx + 1)..=lu).any(|mid| {
-                    slice_overlaps_op_writes(
-                        src,
-                        mid,
-                        &opt.skip_ops,
-                        &opt.fused_gn_silu,
-                        &opt.fused_mod_quant,
-                        &opt.fused_act_prologues,
-                    )
-                });
-                if !clobbered {
-                    opt.alias_slice.insert(out_val, src);
-                    opt.skip_ops.insert(idx);
-                }
-            }
             OpKind::Permute { dims } => {
                 let (in_val, out_val) = (ins[0].0, outs[0].0);
                 if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
@@ -921,28 +885,20 @@ pub(super) fn plan_analyzed_range(
                     opt.skip_ops.insert(idx);
                 }
             }
-            OpKind::Slice { axis, start, len } => {
+            OpKind::Slice { .. } | OpKind::Expand { .. } => {
                 let (in_val, out_val) = (ins[0].0, outs[0].0);
                 if graph_outputs.contains(&out_val) || graph_inputs.contains(&in_val) {
                     continue;
                 }
-                let Some(in_d) = graph.value_desc(in_val) else {
+                let Some(offset) = view_offset(graph, node) else {
                     continue;
                 };
-                let outer: usize = in_d.shape[..*axis].iter().product();
-                if outer != 1 {
+                let Some(width) = graph.value_desc(out_val).and_then(|d| d.byte_len().ok()) else {
                     continue;
-                }
-                let inner: usize = in_d.shape[*axis + 1..].iter().product();
-                let eb = in_d.dtype.byte_size();
-                let x_off = (*start * inner * eb) as u64;
-                let width = (*len * inner * eb) as u64;
-                if !x_off.is_multiple_of(256) {
-                    continue;
-                }
+                };
                 let base = opt.alias_slice.get(&in_val).copied().unwrap_or(ins[0].1);
                 let src = ArenaSlice {
-                    offset: base.offset + x_off,
+                    offset: base.offset + offset,
                     len: width,
                     align: base.align,
                     first_def: outs[0].1.first_def,
@@ -2190,8 +2146,14 @@ mod tests {
 
         let opt = &plan.segment_opts[0].plan;
         // Pass D skipped both Reshapes (op 1 and op 6).
-        assert!(opt.skip_ops.contains(&1), "reshape_exp should be aliased by Pass D");
-        assert!(opt.skip_ops.contains(&6), "reshape_cat should be aliased by Pass D");
+        assert!(
+            opt.skip_ops.contains(&1),
+            "reshape_exp should be aliased by Pass D"
+        );
+        assert!(
+            opt.skip_ops.contains(&6),
+            "reshape_cat should be aliased by Pass D"
+        );
         // Pass E MUST NOT skip `exp_solo` (op 0) or `cat` (op 5) or `e0`/`e1` (ops 3/4)!
         assert!(
             !opt.skip_ops.contains(&0),
@@ -2202,6 +2164,46 @@ mod tests {
             "Concat whose consumer is an aliased Reshape must NOT be skipped!"
         );
         assert!(!opt.skip_ops.contains(&3) && !opt.skip_ops.contains(&4));
+    }
+
+    /// One token's slices, and an expand that repeats nothing, are read where they lie, also when
+    /// other values are written before their reader comes.
+    #[test]
+    fn small_values_stay_for_their_views() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 260], DType::Bf16));
+        let both = push_add(&mut gb, "both", x, x, vec![1, 260]);
+        let low = push_slice(&mut gb, "low", both, 1, 0, 256, vec![1, 256]);
+        let inject = push_slice(&mut gb, "inject", both, 1, 256, 4, vec![1, 4]);
+        let doubled = push_add(&mut gb, "doubled", low, low, vec![1, 256]);
+        let weight = push_reshape(&mut gb, "weight", doubled, vec![1, 4, 64]);
+        let same = push_expand(&mut gb, "same", weight, vec![1, 4, 64]);
+        let mut streams = push_reshape(&mut gb, "streams", low, vec![1, 4, 64]);
+        for i in 0..4 {
+            streams = push_add(
+                &mut gb,
+                &format!("between.{i}"),
+                streams,
+                streams,
+                vec![1, 4, 64],
+            );
+        }
+        let scaled = push_add(&mut gb, "scaled", streams, same, vec![1, 4, 64]);
+        let injected = push_add(&mut gb, "injected", inject, inject, vec![1, 4]);
+        gb.mark_output(scaled);
+        gb.mark_output(injected);
+        let graph = gb.finish().expect("finish graph");
+        let plan = compile_cuda_plan(&graph);
+        verify_schedule(&graph, &plan).expect("verify_schedule");
+        let opt = &plan.segment_opts[0].plan;
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            let view = matches!(node.op, OpKind::Slice { .. } | OpKind::Expand { .. });
+            assert!(
+                !view || opt.skip_ops.contains(&idx),
+                "{} is copied",
+                node.name
+            );
+        }
     }
 
     /// Edge Case #5 (`GEMINI-NEXT-9` §3.4):
