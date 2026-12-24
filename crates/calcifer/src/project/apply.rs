@@ -106,6 +106,9 @@ struct Wrote {
     rev: Option<String>,
     kind: Option<String>,
     asset_type: FieldPresence<String>,
+    /// One project-owned document on a tool-less image. Treat it as a unit so
+    /// a concurrent edit cannot silently combine different sets of takes.
+    editorial: Option<(&'static str, Value)>,
     description: Option<String>,
     text: Option<String>,
     /// Canvas attachment target (text node only): `Present(host)` attaches, `Null` detaches.
@@ -128,6 +131,7 @@ impl Wrote {
     fn says(&self) -> bool {
         self.kind.is_some()
             || self.asset_type.is_set()
+            || self.editorial.is_some()
             || self.description.is_some()
             || self.text.is_some()
             || self.attached_to.is_set()
@@ -150,6 +154,7 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         rev: None,
         kind: None,
         asset_type: FieldPresence::Absent,
+        editorial: None,
         description: None,
         text: None,
         attached_to: FieldPresence::Absent,
@@ -184,6 +189,18 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                     Err(_) => told.error(path, format!("asset_type is character, prop, environment or null, not {value}")),
                 },
             },
+            "character" | "storyboard" => {
+                let (field, list) = if key == "character" { ("character", "looks") } else { ("storyboard", "shots") };
+                if wrote.editorial.is_some() {
+                    told.error(path, "a node can hold either a Character or a Storyboard");
+                } else if !value[list].as_array().is_some_and(|items| items.iter().all(Value::is_object)) {
+                    told.error(path, format!("{field} needs a {list} list"));
+                } else if field == "character" && !value["raws"].as_array().is_some_and(|items| items.iter().all(Value::is_string)) {
+                    told.error(path, "character needs a raws list of project references");
+                } else {
+                    wrote.editorial = Some((field, value.clone()));
+                }
+            }
             "description" => wrote.description = words(key, value, told),
             "text" => wrote.text = words(key, value, told),
             "attached_to" => match value {
@@ -651,6 +668,21 @@ impl Planning<'_> {
     }
 
     fn plan(&mut self, wrote: &Wrote) -> Option<Planned> {
+        let existing = self.written.get(&wrote.name);
+        let held = existing.filter(|b| b.get("tool").and_then(Value::as_str).is_none_or(str::is_empty))
+            .and_then(|b| ["character", "storyboard"].into_iter().find(|key| b.get(key).is_some()));
+        if let Some(key) = wrote.editorial.as_ref().map(|(k, _)| *k).or(held) {
+            if wrote.tool.is_some() || wrote.kind.as_deref().is_some_and(|k| k != "image")
+                || !wrote.files.is_empty() || held.is_some_and(|old| old != key)
+                || existing.is_some_and(|b| {
+                    let view = nodes::view(b, self.lock, self.folder);
+                    view.kind != "image" || view.tool.is_some()
+                })
+            {
+                self.told.error(format!("{}.{key}", wrote.name), "use a separate image node with no tool or imported take");
+                return None;
+            }
+        }
         match self.written.get(&wrote.name).cloned() {
             None => self.new_node(wrote),
             Some(boxed) => self.existing(wrote, boxed),
@@ -671,6 +703,9 @@ impl Planning<'_> {
             return None;
         }
         let mut fields = Map::new();
+        if let Some((key, value)) = &wrote.editorial {
+            fields.insert((*key).to_owned(), value.clone());
+        }
         if let Some(description) = wrote.description.as_ref().filter(|words| !words.trim().is_empty()) {
             fields.insert("description".to_owned(), json!(description));
         }
@@ -690,6 +725,9 @@ impl Planning<'_> {
             (TEXT, wrote.text.is_some()),
             (ENHANCED, wrote.enhanced.as_ref().is_some_and(|map| !map.is_empty())),
         ].into_iter().filter(|(_, said)| *said).map(|(key, _)| key.to_owned()).collect();
+        if let Some((key, _)) = &wrote.editorial {
+            changed.push((*key).to_owned());
+        }
         let (mut ask, element, kind) = match &wrote.tool {
             Some((id, None)) => {
                 self.told.error(format!("{name}.{id}"), "null takes a tool off; a new node has none");
@@ -841,6 +879,18 @@ impl Planning<'_> {
         }
         let NodeMerge { mut ask, mut changed, approved, card: card_change, .. } = merge;
         let path = |key: &str| format!("{name}.{key}");
+        if let Some((key, mine)) = &wrote.editorial {
+            let base = was.fields.get(*key).unwrap_or(&Value::Null);
+            let theirs = now.fields.get(*key).unwrap_or(&Value::Null);
+            self.kept(&path(key), mine, base, theirs, &name, Some(key), rev);
+            if let Some(merged) = self.scalar(&path(key), mine, base, theirs, rev, &name, Some(key))
+                && merged != *theirs
+            {
+                self.change(&path(key), theirs.clone(), merged.clone());
+                ask.fields.insert((*key).to_owned(), merged);
+                changed.push((*key).to_owned());
+            }
+        }
         if let Some((id, block)) = &wrote.tool {
             self.tool_block(&name, id, block.as_ref(), &was, &now, &heads, rev, &mut ask, &mut changed);
         }
@@ -1034,6 +1084,7 @@ impl Planning<'_> {
         });
         let same_collapsed = wrote.collapsed.is_none_or(|flag| flag == now_collapsed);
         wrote.kind.as_ref().is_none_or(|kind| *kind == now.kind)
+            && wrote.editorial.as_ref().is_none_or(|(key, mine)| now.fields.get(*key) == Some(mine))
             && wrote.asset_type.as_option().is_none_or(|asset_type| asset_type == now.asset_type.as_ref())
             && words(&wrote.description, &now.description)
             && words(&wrote.text, now.text.as_deref().unwrap_or_default())

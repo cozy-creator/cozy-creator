@@ -15,7 +15,7 @@ pub const KINDS: [&str; 5] = ["image", "video", "audio", "text", "edit"];
 /// Semantic asset categories for reference handling.
 pub const ASSET_TYPES: [&str; 3] = ["character", "prop", "environment"];
 /// A node's own keys, in the file's order; the tool block goes after `text`.
-pub const KEYS: [&str; 10] = ["kind", "asset_type", "description", "text", "attached_to", "collapsed", "enhanced", "approved", "takes", "rev"];
+pub const KEYS: [&str; 12] = ["kind", "asset_type", "character", "storyboard", "description", "text", "attached_to", "collapsed", "enhanced", "approved", "takes", "rev"];
 /// A tool block's LoRAs, beside its fields and model slots.
 pub const LORAS: &str = "loras";
 /// What a take can be.
@@ -225,6 +225,19 @@ pub fn schema(tools: &[Tool]) -> Value {
     let mut properties = Map::from_iter([
         ("kind".to_owned(), json!({"enum": KINDS, "description": "What it is. Implied by its tool, or by a take's file, on create"})),
         ("asset_type".to_owned(), json!({"enum": ["character", "prop", "environment", null], "description": "Semantic asset category for reference handling"})),
+        ("character".to_owned(), json!({
+            "type":"object", "required":["raws","looks"],
+            "description":"Character sources and Looks on an image node without a tool",
+            "properties":{
+                "raws":{"type":"array","items":{"type":"string"}},
+                "looks":{"type":"array","items":{"type":"object"}}
+            }
+        })),
+        ("storyboard".to_owned(), json!({
+            "type":"object","required":["shots"],
+            "description":"Ordered shots and panel placements on an image node without a tool",
+            "properties":{"shots":{"type":"array","items":{"type":"object"}}}
+        })),
         ("description".to_owned(), json!({"type": "string", "description": "What it is, for whatever mentions it"})),
         ("text".to_owned(), json!({"type": "string", "description": "A text node's words: a mention of it reads them in place"})),
         ("attached_to".to_owned(), json!({"type": ["string", "null"], "description": "Text node only: host node name to attach beside on the canvas (layout metadata only; never a generation input)"})),
@@ -250,6 +263,13 @@ pub fn schema(tools: &[Tool]) -> Value {
     let mut patterns = Map::new();
     let mut dependent = Map::new();
     let ids: Vec<&str> = tools.iter().map(|tool| tool.id.as_str()).collect();
+    for (field, other) in [("character", "storyboard"), ("storyboard", "character")] {
+        dependent.insert(field.to_owned(), json!({
+            "properties":{"kind":{"const":"image"}},
+            "propertyNames":{"not":{"pattern":"/"}},
+            "not":{"required":[other]}
+        }));
+    }
     for tool in tools {
         let def = pointer(&tool.id);
         defs.insert(tool.id.clone(), block_schema(tool));
@@ -422,6 +442,8 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         "A file: node name to node, each in this order:".to_owned(),
         row("kind", "image, video, audio, text or edit; implied by its tool or a take's file"),
         row("asset_type", "character, prop or environment, or null"),
+        row("character", "image node without a tool: raws and looks. Each Look selects its approved take by ID"),
+        row("storyboard", "image node without a tool: ordered shots and their selected panel takes"),
         row("description", "text, for whatever mentions it"),
         row("text", "a text node's words"),
         row("attached_to", "text node only: host node name to attach beside on the canvas, or null"),

@@ -256,6 +256,12 @@ fn node(view: &View, card: Option<&api::calcifer::project::Card>, tool: Option<&
     }
     if let Some(id) = &view.tool {
         node.insert(id.clone(), Value::Object(block(&view.fields, tool)));
+    } else if view.kind == "image" {
+        for key in ["character", "storyboard"] {
+            if let Some(value) = view.fields.get(key) {
+                node.insert(key.to_owned(), value.clone());
+            }
+        }
     }
     if !view.enhanced.is_empty() {
         node.insert(ENHANCED.to_owned(), format::enhanced_to_value(&view.enhanced));

@@ -681,7 +681,11 @@ impl Doc {
             }
         }
         for i in 0..doc.assets.len() {
-            if doc.assets[i].hollow && doc.assets[i].character().is_none() && doc.assets[i].pin.is_none() && doc.assets[i].description.is_empty() && doc.assets[i].text.is_none() && lock.asset(&doc.assets[i].name).is_none_or(|held| !held.has_succeeded()) {
+            let asset = &doc.assets[i];
+            if asset.tool.is_none() && asset.kind == "image" && (asset.character().is_some() || asset.inputs.contains_key("storyboard")) {
+                continue;
+            }
+            if asset.hollow && asset.pin.is_none() && asset.description.is_empty() && asset.text.is_none() && lock.asset(&asset.name).is_none_or(|held| !held.has_succeeded()) {
                 let (name, said) = (doc.assets[i].name.clone(), doc.nothing_to_make(i));
                 doc.warn(&name, said);
             }
