@@ -29,7 +29,7 @@ use crate::exec::planner::ResidencyMode;
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf};
 #[cfg(feature = "cuda")]
-use crate::v1::engine::CudaEngineInner;
+use crate::engine::CudaEngineInner;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -2553,7 +2553,7 @@ mod tests {
     use crate::exec::graph::{DType, ElementwiseOp, GraphBuilder, OpKind, PrecisionReq};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
-    use crate::v1::engine::Engine;
+    use crate::engine::Engine;
 
     fn f32_bytes(vals: &[f32]) -> Vec<u8> {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()

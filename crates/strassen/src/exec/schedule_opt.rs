@@ -1647,7 +1647,7 @@ mod tests {
                     let m = n / (*in_features).max(1);
                     let f32_need = ((m * (*out_features) * 4) as u64).next_multiple_of(256);
                     let q8_need =
-                        ((m * crate::v1::nn::ggml::GgmlType::q8_1_row_bytes(*in_features)) as u64)
+                        ((m * crate::exec::ggml_types::GgmlType::q8_1_row_bytes(*in_features)) as u64)
                             .next_multiple_of(256);
                     return Ok(f32_need.saturating_add(q8_need).saturating_add(4096));
                 }

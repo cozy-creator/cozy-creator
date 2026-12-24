@@ -1166,7 +1166,7 @@ pub mod gpu {
         } else {
             cublas.linear_bf16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
         }
-        crate::v1::telemetry::inc_gemm_cublas_bf16();
+        crate::telemetry::inc_gemm_cublas_bf16();
         Ok(())
     }
 
@@ -1231,7 +1231,7 @@ pub mod gpu {
         } else {
             cublas.linear_fp16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
         }
-        crate::v1::telemetry::inc_gemm_cublas_fp16();
+        crate::telemetry::inc_gemm_cublas_fp16();
         Ok(())
     }
 
@@ -1286,7 +1286,7 @@ pub mod gpu {
             })?;
             c_ops.add_bias_f32(out.ptr(), b.ptr(), m, n, stream)?;
         }
-        crate::v1::telemetry::inc_gemm_cublas_f32();
+        crate::telemetry::inc_gemm_cublas_f32();
         Ok(())
     }
 
@@ -1584,7 +1584,7 @@ pub mod gpu {
                 stream,
             )? {
                 CublasLtRowwiseFp8Status::Executed => {
-                    crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
+                    crate::telemetry::inc_gemm_fp8_rowwise_cublas();
                     return Ok(Fp8GemmFamily::CublasLtRowwise);
                 }
                 CublasLtRowwiseFp8Status::ExecutedNeedsBias => {
@@ -1595,7 +1595,7 @@ pub mod gpu {
                             ops.add_bias_bf16(out.ptr(), b.ptr(), m as i64, n as i32, stream)?;
                         }
                     }
-                    crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
+                    crate::telemetry::inc_gemm_fp8_rowwise_cublas();
                     return Ok(Fp8GemmFamily::CublasLtRowwise);
                 }
                 CublasLtRowwiseFp8Status::Unsupported => {}
@@ -1623,12 +1623,12 @@ pub mod gpu {
                 )?;
                 match fallback {
                     Fp8GemmFamily::Wgmma | Fp8GemmFamily::Tcgen05 => {
-                        crate::v1::telemetry::inc_gemm_fp8_rowwise_tma();
+                        crate::telemetry::inc_gemm_fp8_rowwise_tma();
                     }
                     Fp8GemmFamily::MmaSyncSm120
                     | Fp8GemmFamily::CublasLtRowwise
                     | Fp8GemmFamily::DequantCublasLt => {
-                        crate::v1::telemetry::inc_gemm_fp8_rowwise_mma();
+                        crate::telemetry::inc_gemm_fp8_rowwise_mma();
                     }
                 }
                 return Ok(fallback);
@@ -1652,9 +1652,9 @@ pub mod gpu {
                 stream,
             )?;
             if out_half {
-                crate::v1::telemetry::inc_gemm_cublas_fp16();
+                crate::telemetry::inc_gemm_cublas_fp16();
             } else {
-                crate::v1::telemetry::inc_gemm_cublas_bf16();
+                crate::telemetry::inc_gemm_cublas_bf16();
             }
             return Ok(Fp8GemmFamily::DequantCublasLt);
         }
@@ -1678,12 +1678,12 @@ pub mod gpu {
         )?;
         match family {
             Fp8GemmFamily::Wgmma | Fp8GemmFamily::Tcgen05 => {
-                crate::v1::telemetry::inc_gemm_fp8_rowwise_tma();
+                crate::telemetry::inc_gemm_fp8_rowwise_tma();
             }
             Fp8GemmFamily::MmaSyncSm120
             | Fp8GemmFamily::CublasLtRowwise
             | Fp8GemmFamily::DequantCublasLt => {
-                crate::v1::telemetry::inc_gemm_fp8_rowwise_mma();
+                crate::telemetry::inc_gemm_fp8_rowwise_mma();
             }
         }
         Ok(family)
@@ -1955,7 +1955,7 @@ pub mod gpu {
                 sms,
                 stream,
             )?;
-            crate::v1::telemetry::inc_gemm_int8_gemv();
+            crate::telemetry::inc_gemm_int8_gemv();
             return Ok(backend);
         }
 
@@ -2014,9 +2014,9 @@ pub mod gpu {
                     stream,
                 )?;
                 if backend == Int8GemmBackend::TmaWgmma {
-                    crate::v1::telemetry::inc_gemm_int8_tma_wgmma();
+                    crate::telemetry::inc_gemm_int8_tma_wgmma();
                 } else {
-                    crate::v1::telemetry::inc_gemm_int8_tma_tcgen05();
+                    crate::telemetry::inc_gemm_int8_tma_tcgen05();
                 }
             }
             Int8GemmBackend::MmaSyncSm80 => {
@@ -2037,7 +2037,7 @@ pub mod gpu {
                     workspace,
                     stream,
                 )?;
-                crate::v1::telemetry::inc_gemm_int8_mma_sync();
+                crate::telemetry::inc_gemm_int8_mma_sync();
             }
             Int8GemmBackend::Gemv => unreachable!("handled above"),
         }
@@ -2223,9 +2223,9 @@ pub mod gpu {
                     stream,
                 )?;
                 if backend == Int8GemmBackend::TmaWgmma {
-                    crate::v1::telemetry::inc_gemm_int8_tma_wgmma();
+                    crate::telemetry::inc_gemm_int8_tma_wgmma();
                 } else {
-                    crate::v1::telemetry::inc_gemm_int8_tma_tcgen05();
+                    crate::telemetry::inc_gemm_int8_tma_tcgen05();
                 }
             }
             Int8GemmBackend::MmaSyncSm80 => {
@@ -2246,7 +2246,7 @@ pub mod gpu {
                     workspace,
                     stream,
                 )?;
-                crate::v1::telemetry::inc_gemm_int8_mma_sync();
+                crate::telemetry::inc_gemm_int8_mma_sync();
             }
             Int8GemmBackend::Gemv => unreachable!("has_int8_gemv disabled for prepared inputs"),
         }
@@ -2368,7 +2368,7 @@ pub mod gpu {
             r_i32,
             stream,
         )?;
-        crate::v1::telemetry::inc_gemm_svdq_nvfp4();
+        crate::telemetry::inc_gemm_svdq_nvfp4();
         Ok(())
     }
 
@@ -2507,7 +2507,7 @@ pub mod gpu {
             config,
             stream,
         )?;
-        crate::v1::telemetry::inc_gemm_w4a8_fused();
+        crate::telemetry::inc_gemm_w4a8_fused();
         Ok(())
     }
 
@@ -2581,7 +2581,7 @@ pub mod gpu {
             k_i32,
             stream,
         )?;
-        crate::v1::telemetry::inc_gemm_nvfp4();
+        crate::telemetry::inc_gemm_nvfp4();
         Ok(())
     }
 
@@ -4029,7 +4029,7 @@ mod tests {
     #[test]
     fn exhaustive_op_x_sm_dispatch_matrix() {
         use crate::kernels::KernelRegistry;
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy};
+        use crate::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy};
 
         let reg = KernelRegistry::native_inventory();
         let all_caps = QuantKernelCapabilities {
@@ -4239,7 +4239,7 @@ mod tests {
     #[test]
     fn test_op_arch_matrix_invariants() {
         use crate::kernels::catalog::ARCH_SPECS;
-        use crate::v1::adapter::{
+        use crate::adapter::{
             AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload,
         };
 

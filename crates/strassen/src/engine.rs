@@ -1,4 +1,4 @@
-//! Safe execution engine & multi-GPU Ulysses [`ProcessGroup`] (`strassen::v1::engine`).
+//! Safe execution engine & multi-GPU Ulysses [`ProcessGroup`] (`strassen::engine`).
 //!
 //! Encapsulates 100% of CUDA primary-context ownership, `cuBLASLt`, precompiled sidecar kernel
 //! handles (`StrassenKernelOps` + `StrassenConvVaeOps`), `varena` VMM device/upload plumbing,
@@ -27,12 +27,13 @@ use crate::kernels::{QuantLane, SmArch};
 use crate::models::BlockGroupKind;
 use crate::raw_weights::BlockRegionLayout;
 use crate::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-use crate::v1::adapter::{
+use crate::adapter::{
     LoraExecutionMode, LoraSet, QuantBakeSupport, QuantPolicy, canonicalize_module_key,
     choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
 };
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
-use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
+use crate::shape::DimVec;
+use crate::v1::tensor::{DType, PersistentBacking, StorageRef, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 
@@ -51,7 +52,7 @@ use crate::cuda_ffi::{
     VmmScratchSlab,
 };
 #[cfg(feature = "cuda")]
-use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
+use crate::adapter::{QuantBakeGrid, QuantBakeRounding};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
@@ -60,8 +61,6 @@ use crate::nccl_ffi::{NcclDataType, NcclRankComm};
 pub use crate::nccl_ffi::{NcclProcessRankComm, NcclUniqueId};
 #[cfg(feature = "cuda")]
 use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
-#[cfg(feature = "cuda")]
-use crate::v1::graph::CaptureSegmentError;
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalContext, map_metal_err};
 #[cfg(feature = "metal")]
@@ -933,6 +932,28 @@ type ConvOhwiCache = HashMap<(u64, usize, usize, usize, usize), Arc<DeviceBuf>>;
 
 #[cfg(feature = "cuda")]
 type BicubicWeightCache = HashMap<(usize, usize, bool), Arc<DeviceBuf>>;
+
+/// Classified failure from starting, ending, instantiating, or launching a CUDA graph capture
+/// segment.
+#[derive(Debug)]
+pub(crate) enum CaptureSegmentError {
+    /// `cuStreamBeginCapture_v2`, `cuStreamEndCapture`, or `cuGraphInstantiate*` failed with a
+    /// non-sticky driver error BEFORE any kernels in this segment executed on GPU.
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    RecoverableCapture(Error),
+    /// Fatal or post-execution error (sticky GPU fault, `cuGraphLaunch` failure, slot collision,
+    /// nested capture, scratch leak, or failure after an earlier `no_graph` segment already ran).
+    Fatal(Error),
+}
+
+impl CaptureSegmentError {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::RecoverableCapture(err) | Self::Fatal(err) => err,
+        }
+    }
+}
 
 /// Process-local registry of `varena::plan::Plan` instances owned by [`crate::v1::weights::StreamedBlocks`]
 /// attached to one CUDA [`Engine`].
@@ -7511,7 +7532,7 @@ impl ProcessGroup {
             local_sdpa,
         );
         if let Some(t0) = t0 {
-            crate::v1::telemetry::record_ulysses_exchange_us(t0.elapsed().as_micros() as u64);
+            crate::telemetry::record_ulysses_exchange_us(t0.elapsed().as_micros() as u64);
         }
         res
     }
@@ -9131,7 +9152,7 @@ mod tests {
     #[test]
     fn select_baked_overlay_targets_handles_shared_block_norms_dora_and_revert_safely() {
         use crate::raw_weights::{BoundPart, BoundTensor};
-        use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
 
         let make_part = |role: &str, offset: u64, length: u64| BoundPart {
             role: role.into(),

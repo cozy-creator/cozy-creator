@@ -19,8 +19,10 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, Linear};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::{DType, Layout};
+use strassen::tensor::Tensor;
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen_media::image::{
     PixelIntegrityStats, encode_png_rgba_auto, f32_chw_to_rgba_u8, rgb8_to_rgba8,
     rgba8_has_transparency, rgba8_to_nchw_neg1_1, rgba8_to_rgb8,
@@ -2804,7 +2806,7 @@ mod tests {
     use strassen::engine::Engine;
     use strassen::{QuantLane, SmArch};
     use strassen::nn::{Conv2d, Conv2dConfig};
-    use strassen::tensor::Layout;
+    use strassen::Layout;
     use strassen::weights::WeightLoader;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 

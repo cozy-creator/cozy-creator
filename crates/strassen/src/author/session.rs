@@ -33,7 +33,7 @@ use crate::exec::tensor_store::{
     BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
     SliceUndoRegion, StateSlot, StateSlotId,
 };
-use crate::v1::engine::Engine;
+use crate::engine::Engine;
 
 /// Default maximum compiled plans retained in [`AuthorSession`]'s bounded LRU cache.
 pub const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 64;
@@ -2258,7 +2258,7 @@ mod tests {
     fn maybe_yield_step_reclaims_pinned_weights_and_resumes_state() {
         use crate::exec::WeightEncoding;
         use crate::DType;
-        use crate::v1::yield_gate::{
+        use crate::yield_gate::{
             CrossProcessRestoreOutcome, CrossProcessStopOutcome, CrossProcessYieldOutcome,
             StepYieldGate,
         };

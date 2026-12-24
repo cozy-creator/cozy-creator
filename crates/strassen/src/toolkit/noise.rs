@@ -9,7 +9,8 @@
 #![forbid(unsafe_code)]
 
 use crate::v1::ctx::StepCtx;
-use crate::v1::tensor::{DType, IntoShape, Tensor};
+use crate::shape::IntoShape;
+use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
 
 const MT_N: usize = 624;

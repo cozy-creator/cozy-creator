@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use strassen::adapter::{LoraSet, SafetensorsArchive};
-use strassen::weights::{SideFileTable, TensorNeedSet};
+use strassen::manifest::{SideFileTable, TensorNeedSet};
 use strassen::{Error, Result};
 use strassen_model::{
     HostLatentMemo, align_checkpoint_tensors_on_store, decode_checkpoint_tensor_f32,

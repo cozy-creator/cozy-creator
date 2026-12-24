@@ -145,7 +145,7 @@ pub use story::{
 
 use serde::{Deserialize, Serialize};
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::weights::WeightManifest;
+use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 
 /// Fixed frame rate of MiniMax-H3 (24 fps).

@@ -19,7 +19,7 @@ use crate::exec::graph::{
     CanonicalF32, DType, ElementwiseOp, OpGraph, OpKind, OpNode, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::planner::{ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
-use crate::v1::nn::ggml::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
+use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 
 use super::{ScheduleAnalysis, ScheduleOptPlan, ranges_overlap};
 

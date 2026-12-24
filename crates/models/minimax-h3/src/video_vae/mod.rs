@@ -7,7 +7,7 @@ pub mod tiling;
 
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::prelude::*;
-use strassen::weights::WeightManifest;
+use strassen::manifest::WeightManifest;
 
 pub use decoder::{
     H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3ViTDecoderConfig, PH3_IMAGE_FRAME_POSITION,

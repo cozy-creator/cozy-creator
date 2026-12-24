@@ -12,9 +12,10 @@ use std::sync::Arc;
 use varena::metal::MetalBufferHandle;
 
 use crate::metal_ffi::{CopyStridedParams, ElemParams, MTLSize, MetalBufSlice, MetalContext, MetalDType, MetalFnConst, to_u32};
-use crate::tensor::DType;
+use crate::DType;
 use crate::v1::ctx::StepCtx;
-use crate::v1::nn::ggml::{GGML_QK8_1, GgmlFattnVecConfig, GgmlGdnConfig, GgmlGluOp, GgmlMmvqFusion, GgmlRopeMode, GgmlRopeParams, GgmlSsmConvConfig, GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType};
+use crate::exec::ggml_types::{GGML_QK8_1, GgmlGluOp, GgmlRopeMode, GgmlType};
+use crate::v1::nn::ggml::{GgmlFattnVecConfig, GgmlGdnConfig, GgmlMmvqFusion, GgmlRopeParams, GgmlSsmConvConfig, GgmlSsmConvStateConfig, GgmlTopkMoeConfig};
 use crate::v1::nn::ops::UnaryOp;
 use crate::v1::tensor::Tensor;
 use crate::{Error, Result};

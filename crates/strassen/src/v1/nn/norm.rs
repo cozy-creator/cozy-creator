@@ -21,7 +21,8 @@ use crate::v1::nn::ops::{
     GateMode, causal_pad3d, contiguous, copy_into, gate_residual_in_place_with_mode,
     resolve_rows_per_mod, to_layout,
 };
-use crate::v1::tensor::{DType, Layout, Tensor};
+use crate::shape::Layout;
+use crate::v1::tensor::{DType, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
 #[cfg(feature = "metal")]

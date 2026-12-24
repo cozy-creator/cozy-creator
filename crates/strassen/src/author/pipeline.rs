@@ -32,10 +32,10 @@ use crate::exec::planner::{
     HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, compile_plan_ladder_prepared,
     compile_plan_ladder_prepared_with_policy,
 };
-use crate::model::RunCallbacks;
+use crate::author::callbacks::RunCallbacks;
 use crate::toolkit::diffusion::{TimestepSchedule, bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::toolkit::noise::TorchCpuRng;
-use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Plan `graph` for `backend`, asking the backend to prepare each kernel whose workspace only
 /// preparation can measure (cuDNN / cuBLASLt plans, D18) instead of planning on a guess.

@@ -42,7 +42,7 @@ use crate::exec::schedule_opt::{
     ggml_weight_encoding_type, is_scratch_in_ptr_consumer, ranges_overlap, weight_dense_dtype,
 };
 use crate::exec::ulysses::plan_graph_ulysses;
-use crate::v1::nn::ggml::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
+use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 
 // Verify original logical shapes before row tiling can flatten two different
 // prefixes into the same tile. Direct CPU dispatch calls this rule too.

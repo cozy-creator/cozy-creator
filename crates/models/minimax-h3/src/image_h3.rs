@@ -8,7 +8,7 @@ use strassen::adapter::AttentionPolicy;
 use strassen::author::{BiasMode, ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::*;
-use strassen::weights::WeightManifest;
+use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;

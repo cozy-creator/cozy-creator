@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use executor_api::PhysicalGpuId;
 use platform::shm::SharedSlabRo;
-use strassen::weights::{SharedHostWeightMapping, SharedWeightProvider};
+use strassen::shared_weights::{SharedHostWeightMapping, SharedWeightProvider};
 
 use crate::stage_memo::StageMemoCache;
 use crate::gpu_residency::NodeGpuResidency as GpuMemoryAuthority;

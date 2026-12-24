@@ -3,8 +3,8 @@
 //!
 //! Architecture invariants (Owner decisions 2026-12-06, 2026-12-07 & 2026-12-15):
 //! - **Pure model-agnostic library boundary**: `crates/strassen` exposes a `#![forbid(unsafe_code)]`
-//!   PyTorch-style developer surface at the crate root ([`tensor`], [`engine`], [`ctx`],
-//!   [`weights`], [`nn`], [`graph`], [`adapter`], [`model`], [`diffusion`], and [`prelude`]).
+//!   PyTorch-style developer surface at the crate root ([`author`], [`exec`], [`engine`],
+//!   [`adapter`], [`diffusion`], and [`prelude`]).
 //!   It has ZERO `executor-api`, ZERO CLI binary, and ZERO hardcoded Cozy model families.
 //! - **Internal FFI & v0 compatibility (`strassen::internal`)**: Low-level CUDA Driver / cuBLASLt
 //!   / NCCL / Metal FFI, per-SM C-ABI kernel
@@ -27,10 +27,17 @@ pub(crate) mod metal_ggml;
 mod tokenizer_regex;
 mod v1;
 
+pub mod adapter;
 pub mod author;
+pub mod engine;
 pub mod exec;
+pub mod manifest;
 pub mod prelude;
+pub mod shape;
+pub mod shared_weights;
+pub mod telemetry;
 pub mod toolkit;
+pub mod yield_gate;
 
 #[doc(hidden)]
 pub use author::facade::__bindings_private;
@@ -89,9 +96,7 @@ pub use exec::{
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
 };
-pub use v1::{
-    adapter, ctx, engine, graph, model, nn, telemetry, tensor, weights, yield_gate,
-};
+pub use v1::{ctx, graph, nn, tensor, weights};
 
 pub use crate::ctx::StepCtx;
 pub use crate::engine::{Engine, EngineConfig};
@@ -99,10 +104,10 @@ pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tenso
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
 pub use crate::author::facade::Tensor;
-pub use crate::tensor::{DType, Layout};
-pub use crate::weights::{
-    PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
-};
+pub use crate::internal::tensor::DType;
+pub use crate::shape::Layout;
+pub use crate::manifest::{SideFileTable, TensorNeedSet, WeightManifest};
+pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 pub use crate::yield_gate::{
     StepYieldGangGuard, StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle,
     YieldWaitOutcome,

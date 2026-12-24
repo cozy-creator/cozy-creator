@@ -9,12 +9,13 @@ use std::sync::Arc;
 use crate::Result;
 use crate::dist::reference_sdpa_f32;
 use crate::kernels::{QuantLane, SmArch};
-use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 use crate::v1::ctx::StepCtx;
-use crate::v1::engine::{Engine, ProcessGroup, encode_f32_to_bytes};
+use crate::engine::{Engine, ProcessGroup, encode_f32_to_bytes};
 use crate::v1::graph::{StepGraph, geometry_hash};
 use crate::v1::nn;
-use crate::v1::tensor::{DType, Layout, Tensor};
+use crate::shape::Layout;
+use crate::v1::tensor::{DType, Tensor};
 use crate::v1::weights::WeightLoader;
 
 // ============================================================================
@@ -1670,7 +1671,7 @@ fn copy_into_host_upload_capture_guard_and_broadcast_channel_add_shape_validatio
 
 #[test]
 fn xs237e_v1_api_polish_parity_and_streamed_block_graph_isolation() {
-    use crate::v1::adapter::QuantPolicy;
+    use crate::adapter::QuantPolicy;
     use crate::v1::graph::GraphState;
 
     let engine = Engine::cpu(SmArch::Sm89);
@@ -1806,7 +1807,7 @@ fn xs238_cpu_ctx() -> (Arc<Engine>, StepCtx) {
     (engine, ctx)
 }
 
-fn xs238_from_bf16(ctx: &StepCtx, vals: &[f32], shape: impl crate::v1::tensor::IntoShape) -> Tensor {
+fn xs238_from_bf16(ctx: &StepCtx, vals: &[f32], shape: impl crate::shape::IntoShape) -> Tensor {
     let bytes = encode_f32_to_bytes(vals, DType::Bf16).unwrap();
     ctx.from_host_bf16(&bytes, shape).unwrap()
 }
@@ -2074,7 +2075,7 @@ fn xs238_situ_sigmoid_mul_and_linear_prologue_situ() {
 
 #[test]
 fn xs238_conv3d_f32_and_bf16_pointwise_and_causal() {
-    use crate::v1::tensor::DimVec;
+    use crate::shape::DimVec;
 
     let (eng, ctx) = xs238_cpu_ctx();
 
@@ -2215,7 +2216,7 @@ fn xs238_pad_1d_replicate_and_kaiser_sinc_resample1d() {
 
 #[test]
 fn xs238_weight_loader_from_host_bytes_on_engine_validates_strictly() {
-    use crate::v1::tensor::DimVec;
+    use crate::shape::DimVec;
 
     let (eng, ctx) = xs238_cpu_ctx();
 
@@ -2641,7 +2642,7 @@ fn xs238_t2_attention_row_bias_gqa_and_masked_rows() {
 
 #[test]
 fn xs238_t2_quant_policy_and_loader_w4a8_nvfp4() {
-    use crate::v1::adapter::QuantPolicy;
+    use crate::adapter::QuantPolicy;
     use crate::v1::weights::CheckpointSpec;
 
     let ck = CheckpointSpec::from_keys("transformer", vec!["x_in.weight".into()])

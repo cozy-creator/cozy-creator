@@ -13,7 +13,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::ulysses::UlyssesRankConfig;
-pub use crate::tensor::{DType, Layout};
+pub use crate::DType;
+pub use crate::shape::Layout;
 
 /// Scoped value handle local to one [`OpGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -15,9 +15,9 @@ use std::sync::{Arc, Mutex, Weak};
 use serde::{Deserialize, Serialize};
 
 use crate::toolkit::graph_cache::{GraphKey as StructuralGraphKey, TensorSig, quant_policy_hash};
-use crate::v1::adapter::AttentionPolicy;
+use crate::adapter::AttentionPolicy;
 use crate::v1::ctx::{ScratchArena, StepCtx};
-use crate::v1::engine::{Engine, GraphSlotLease};
+use crate::engine::{CaptureSegmentError, Engine, GraphSlotLease};
 use crate::v1::tensor::Tensor;
 use crate::{Error, Result};
 
@@ -143,28 +143,6 @@ pub struct GraphStats {
 
 /// Canonical alias for [`GraphStats`] exposed through [`StepCtx::graph_stats`].
 pub type StepGraphStats = GraphStats;
-
-/// Classified failure from starting, ending, instantiating, or launching a CUDA graph capture
-/// segment.
-#[derive(Debug)]
-pub(crate) enum CaptureSegmentError {
-    /// `cuStreamBeginCapture_v2`, `cuStreamEndCapture`, or `cuGraphInstantiate*` failed with a
-    /// non-sticky driver error BEFORE any kernels in this segment executed on GPU.
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-    RecoverableCapture(Error),
-    /// Fatal or post-execution error (sticky GPU fault, `cuGraphLaunch` failure, slot collision,
-    /// nested capture, scratch leak, or failure after an earlier `no_graph` segment already ran).
-    Fatal(Error),
-}
-
-impl CaptureSegmentError {
-    #[cfg(feature = "cuda")]
-    pub(crate) fn into_error(self) -> Error {
-        match self {
-            Self::RecoverableCapture(err) | Self::Fatal(err) => err,
-        }
-    }
-}
 
 /// Replayable eager closure recorded inside a [`StepCtx::no_graph`] breakable graph segment.
 pub type EagerThunk = Arc<dyn Fn(&mut StepCtx) -> Result<()> + Send + Sync>;
@@ -306,7 +284,7 @@ struct GraphEntry {
     slot_leases: Vec<GraphSlotLease>,
     segments: Vec<GraphSegment>,
     segment_cursors: Vec<usize>,
-    captured_ops: crate::v1::telemetry::CapturedKernelOps,
+    captured_ops: crate::telemetry::CapturedKernelOps,
     has_eager_segments: bool,
 }
 
@@ -672,18 +650,18 @@ impl StepGraph {
     #[inline] pub fn max_entries(&self) -> usize { self.max_entries }
 
     #[cfg(test)]
-    pub(crate) fn resolve_slot_for_test(&self, table: &mut crate::v1::engine::GraphSlotTable, b: usize, p: u16, s: u16) -> Result<usize> {
+    pub(crate) fn resolve_slot_for_test(&self, table: &mut crate::engine::GraphSlotTable, b: usize, p: u16, s: u16) -> Result<usize> {
         self.resolve_structural_slot_for_test(table, b, p, s, 0).map(|(l, _)| l.slot_idx)
     }
     #[cfg(test)]
-    pub(crate) fn resolve_structural_slot_for_test(&self, table: &mut crate::v1::engine::GraphSlotTable, b: usize, p: u16, s: u16, fp: u64) -> Result<(GraphSlotLease, Vec<usize>)> {
+    pub(crate) fn resolve_structural_slot_for_test(&self, table: &mut crate::engine::GraphSlotTable, b: usize, p: u16, s: u16, fp: u64) -> Result<(GraphSlotLease, Vec<usize>)> {
         let owner = Arc::downgrade(&self.owner);
         table.resolve_with_evictions((self.slot_namespace, b, p, s, fp), &owner, &[], &[])
     }
     #[cfg(test)]
     pub(crate) fn resolve_structural_slot_protected_for_test(
         &self,
-        table: &mut crate::v1::engine::GraphSlotTable,
+        table: &mut crate::engine::GraphSlotTable,
         b: usize,
         p: u16,
         s: u16,
@@ -792,7 +770,7 @@ impl StepGraph {
         if !self.entries.is_empty() {
             let n = self.entries.len() as u64;
             self.stats.invalidations += n;
-            crate::v1::telemetry::inc_graph_invalidation(n);
+            crate::telemetry::inc_graph_invalidation(n);
             self.entries.clear();
         }
     }
@@ -803,7 +781,7 @@ impl StepGraph {
         self.entries.retain(|_, e| e.geometry_hash == geometry_hash);
         let removed = (before - self.entries.len()) as u64;
         self.stats.invalidations += removed;
-        crate::v1::telemetry::inc_graph_invalidation(removed);
+        crate::telemetry::inc_graph_invalidation(removed);
     }
 
     fn fallback_to_eager_after_capture_failure(
@@ -833,10 +811,10 @@ impl StepGraph {
         ctx.engine().destroy_graph_slots(&leases);
         self.invalidate_all();
         self.stats.capture_fallbacks += 1;
-        crate::v1::telemetry::inc_graph_capture_fallback();
+        crate::telemetry::inc_graph_capture_fallback();
         record(ctx)?;
         self.stats.eager_runs += 1;
-        crate::v1::telemetry::inc_graph_eager();
+        crate::telemetry::inc_graph_eager();
         Ok(GraphRunOutcome::Eager)
     }
 
@@ -869,7 +847,7 @@ impl StepGraph {
         if !self.enabled || ctx.engine().is_metal() {
             record(ctx)?;
             self.stats.eager_runs += 1;
-            crate::v1::telemetry::inc_graph_eager();
+            crate::telemetry::inc_graph_eager();
             return Ok(GraphRunOutcome::Eager);
         }
 
@@ -883,7 +861,7 @@ impl StepGraph {
                 Self::destroy_entry_graph_slots(ctx.engine(), &evicted);
             }
             self.stats.invalidations += 1;
-            crate::v1::telemetry::inc_graph_invalidation(1);
+            crate::telemetry::inc_graph_invalidation(1);
         }
 
         let fallback_key = GraphKey::new(block_id, phase_id, geometry_hash);
@@ -910,12 +888,12 @@ impl StepGraph {
                         slot_leases: Vec::new(),
                         segments: Vec::new(),
                         segment_cursors: Vec::new(),
-                        captured_ops: crate::v1::telemetry::CapturedKernelOps::default(),
+                        captured_ops: crate::telemetry::CapturedKernelOps::default(),
                         has_eager_segments: false,
                     },
                 );
                 self.stats.warmups += 1;
-                crate::v1::telemetry::inc_graph_warmup();
+                crate::telemetry::inc_graph_warmup();
                 Ok(GraphRunOutcome::Warmup)
             }
             Some(GraphState::WarmedUp) => {
@@ -968,7 +946,7 @@ impl StepGraph {
                     Err(CaptureSegmentError::Fatal(err)) => return Err(err),
                 };
 
-                let snap_before_capture = crate::v1::telemetry::snapshot_current();
+                let snap_before_capture = crate::telemetry::snapshot_current();
                 if let Err(rec_err) = record(ctx) {
                     let cursor_after_err = ctx.scratch().cursor();
                     if let Some(cap_err) =
@@ -984,7 +962,7 @@ impl StepGraph {
                     }
                     return Err(rec_err);
                 }
-                let snap_after_capture = crate::v1::telemetry::snapshot_current();
+                let snap_after_capture = crate::telemetry::snapshot_current();
 
                 let cursor_end = ctx.scratch().cursor();
                 let (segments, segment_cursors, slot_leases) =
@@ -1038,13 +1016,13 @@ impl StepGraph {
                 entry.slot_leases = slot_leases;
                 entry.segments = segments;
                 entry.segment_cursors = segment_cursors;
-                entry.captured_ops = crate::v1::telemetry::CapturedKernelOps::from_delta(
+                entry.captured_ops = crate::telemetry::CapturedKernelOps::from_delta(
                     snap_before_capture,
                     snap_after_capture,
                 );
                 entry.has_eager_segments = has_eager_segments;
                 self.stats.captures += 1;
-                crate::v1::telemetry::inc_graph_capture();
+                crate::telemetry::inc_graph_capture();
                 ctx.record_graph_capture();
                 Ok(GraphRunOutcome::Captured)
             }
@@ -1106,7 +1084,7 @@ impl StepGraph {
                 entry.last_used_tick = tick;
                 entry.replays += 1;
                 self.stats.replays += 1;
-                crate::v1::telemetry::inc_graph_replay();
+                crate::telemetry::inc_graph_replay();
                 ctx.record_graph_replay();
                 Ok(GraphRunOutcome::Replayed)
             }
@@ -1229,7 +1207,7 @@ impl<K: Eq + Hash + Clone> RegimeStepGraphCache<K> {
         if !self.enabled || ctx.engine().is_metal() {
             f(ctx)?;
             self.archived_stats.eager_runs += 1;
-            crate::v1::telemetry::inc_graph_eager();
+            crate::telemetry::inc_graph_eager();
             return Ok(GraphRunOutcome::Eager);
         }
         let geom = io_tensors_sig("", io_tensors);
@@ -1836,7 +1814,7 @@ mod tests {
 
     #[test]
     fn step_graph_slot_table_refuses_live_collision_and_reuses_dropped_owner() {
-        use crate::v1::engine::GraphSlotTable;
+        use crate::engine::GraphSlotTable;
 
         let mut table = GraphSlotTable::new(4);
 
@@ -1917,7 +1895,7 @@ mod tests {
     #[test]
     fn release_ephemeral_buffers_rematerializes_scratch_slab_on_reinvoke_and_recaptures_graph() {
         use crate::kernels::SmArch;
-        use crate::v1::engine::Engine;
+        use crate::engine::Engine;
         use crate::v1::nn::norm::RMSNorm;
         use crate::v1::tensor::DType;
 
@@ -2016,7 +1994,7 @@ mod tests {
     #[test]
     fn vmm_stable_va_scratch_preserves_captured_step_graph_across_release_ephemeral_buffers() {
         use crate::kernels::SmArch;
-        use crate::v1::engine::Engine;
+        use crate::engine::Engine;
         use crate::v1::nn::norm::RMSNorm;
 
         const GRAN: usize = 2 * 1024 * 1024;
@@ -2121,7 +2099,7 @@ mod tests {
     #[test]
     fn vmm_scratch_overflow_raw_fallback_invalidates_captured_step_graph() {
         use crate::kernels::SmArch;
-        use crate::v1::engine::Engine;
+        use crate::engine::Engine;
         use crate::v1::tensor::DType;
 
         const GRAN: usize = 2 * 1024 * 1024;
@@ -2182,7 +2160,7 @@ mod tests {
     #[test]
     fn vmm_stable_va_scratch_survives_release_ephemeral_buffers_between_warmup_and_capture() {
         use crate::kernels::SmArch;
-        use crate::v1::engine::Engine;
+        use crate::engine::Engine;
         use crate::v1::nn::norm::RMSNorm;
 
         const GRAN: usize = 2 * 1024 * 1024;
@@ -2651,7 +2629,7 @@ mod tests {
 
     #[test]
     fn bounded_lru_graph_slot_table_recycles_discarded_and_evicts_lru_owners() {
-        use crate::v1::engine::GraphSlotTable;
+        use crate::engine::GraphSlotTable;
         let mut table = GraphSlotTable::new(2);
         {
             let (o1, o2) = (StepGraph::with_slot_namespace(true, 10), StepGraph::with_slot_namespace(true, 11));
@@ -2710,7 +2688,7 @@ mod tests {
     #[test]
     fn step_graph_bounded_lru_structural_key_recaptures_on_mutations_and_trims() {
         use crate::toolkit::graph_cache::{GraphCache, TensorSig};
-        use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, QuantPolicy};
+        use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, QuantPolicy};
         let mut ctx = StepCtx::new(64 * 1024);
         let mut graph = StepGraph::with_capacity(true, 2);
         let mk = |shape: &[usize], dt: DType, comm: u64, ranks: Vec<u32>, lora: u64, qp: &QuantPolicy| {
@@ -2765,7 +2743,7 @@ mod tests {
 
     #[test]
     fn attn_policy_structural_hash_and_ctx_sig_invalidate_graphs_on_any_policy_change() {
-        use crate::v1::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
+        use crate::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
         let base = AttentionPolicy::auto();
         for (i, v) in [
             base.clone().with_profile(InferenceProfile::Fast),
@@ -2807,7 +2785,7 @@ mod tests {
 
     #[test]
     fn regime_step_graph_cache_preserves_slots_evicts_lru_and_invalidates_structurally() {
-        use crate::v1::adapter::{AttentionBackend, AttentionPolicy};
+        use crate::adapter::{AttentionBackend, AttentionPolicy};
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         enum Regime { Dense, Sparse, Uncond }
 

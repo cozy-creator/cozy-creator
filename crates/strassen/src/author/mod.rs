@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod callbacks;
 pub mod child;
 pub mod contract;
 pub mod facade;
@@ -40,6 +41,7 @@ pub mod tiling;
 pub mod weights;
 
 pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore};
+pub use callbacks::{NoopCallbacks, RunCallbacks};
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
     ChildFuture, ChildRawOutcome, ChildWaitPermit, Children, NextChildEvent, NextCompleted,
@@ -137,8 +139,8 @@ mod tests {
         HardwareBudget, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES, compile_plan_ladder,
     };
     use crate::kernels::SmArch;
-    use crate::model::{NoopCallbacks, RunCallbacks};
-    use crate::v1::engine::Engine;
+    use crate::author::callbacks::{NoopCallbacks, RunCallbacks};
+    use crate::engine::Engine;
 
     const MIB: u64 = 1024 * 1024;
 

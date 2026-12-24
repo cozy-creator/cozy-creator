@@ -13,7 +13,7 @@ use strassen::diffusion::bf16_bits_to_f32;
 use strassen::exec::WeightEncoding;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::*;
-use strassen::weights::WeightManifest;
+use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 

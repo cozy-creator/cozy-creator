@@ -10,7 +10,8 @@ use crate::v1::ctx::StepCtx;
 use crate::v1::nn::ops::{cat, contiguous};
 #[cfg(feature = "cuda")]
 use crate::v1::nn::ops::tiled_single_head_sdpa_bf16_scaled;
-use crate::v1::tensor::{DType, Layout, Tensor};
+use crate::shape::Layout;
+use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
 
 #[cfg(any(feature = "cuda", test))]
@@ -21,7 +22,7 @@ use crate::kernels::SmArch;
 use crate::ops::{SdpaBackend, select_sdpa_backend};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalBufSlice, MetalDType, SdpaParams, to_u32};
-use crate::v1::adapter::AttentionBackend;
+use crate::adapter::AttentionBackend;
 
 /// Resolved Sol block-sparse launch parameters for `(mode, prefix_clamped)`.
 ///
@@ -677,7 +678,7 @@ fn handle_missing_attn_sidecar_symbol(
     if explicit_backend {
         return Err(Error::Unsupported(msg));
     }
-    crate::v1::telemetry::inc_attn_policy_fallback();
+    crate::telemetry::inc_attn_policy_fallback();
     warn_once.call_once(|| {
         tracing::warn!(
             backend = ?backend,
@@ -707,7 +708,7 @@ fn handle_unimplemented_attn_backend(
     if explicit_backend {
         return Err(Error::Unsupported(msg));
     }
-    crate::v1::telemetry::inc_attn_policy_fallback();
+    crate::telemetry::inc_attn_policy_fallback();
     warn_once.call_once(|| {
         tracing::warn!(
             backend = ?backend,
@@ -729,7 +730,7 @@ fn record_int8_attn_fallback(
     reason: &str,
     warn_once: &'static Once,
 ) {
-    crate::v1::telemetry::inc_attn_policy_fallback();
+    crate::telemetry::inc_attn_policy_fallback();
     let sm = arch.sm_code();
     warn_once.call_once(|| {
         tracing::warn!(
@@ -1036,7 +1037,7 @@ impl Attention {
         if policy.backend.is_lossy()
             && (spec.is_exact_layer || policy.outlier_layers.contains(&spec.layer_idx))
         {
-            crate::v1::telemetry::inc_attn_exact_layer_override();
+            crate::telemetry::inc_attn_exact_layer_override();
         }
 
         let q_vals = ctx.engine().read_tensor_f32_cpu(q)?;
@@ -2074,7 +2075,7 @@ impl Attention {
         if policy.backend.is_lossy()
             && (spec.is_exact_layer || policy.outlier_layers.contains(&spec.layer_idx))
         {
-            crate::v1::telemetry::inc_attn_exact_layer_override();
+            crate::telemetry::inc_attn_exact_layer_override();
         }
         // Ensure this thread has the engine's CUDA primary context bound before any cuDNN 9
         // runtime/driver call (multi-lane warm reuse can execute on a fresh OS thread).
@@ -2284,7 +2285,7 @@ impl Attention {
                             2048,
                             scale,
                         )?;
-                        crate::v1::telemetry::inc_attn_tiled_single_head();
+                        crate::telemetry::inc_attn_tiled_single_head();
                     }
                     SdpaKernelChoice::FlashAttentionD512 => {
                         let q_c = contiguous(ctx, q)?;
@@ -2308,7 +2309,7 @@ impl Attention {
                             scale,
                             cuda.compute_stream(),
                         )?;
-                        crate::v1::telemetry::inc_attn_conv_vae_sdpa();
+                        crate::telemetry::inc_attn_conv_vae_sdpa();
                     }
                     other => {
                         return Err(Error::Unsupported(format!(
@@ -2769,7 +2770,7 @@ impl Attention {
                                     // exact 16-bit lossless dense attention ONLY when the Sol pass
                                     // did not fuse `sink_q_tokens` in-kernel.
                                     if needs_exact_prefix_pass && prefix_clamped > 0 {
-                                        crate::v1::telemetry::inc_attn_prefix_exact();
+                                        crate::telemetry::inc_attn_prefix_exact();
                                         let pref_desc = SdpaKernelDesc {
                                             sq: prefix_clamped as i32,
                                             hkv: h_q as i32,
@@ -3228,7 +3229,7 @@ impl Attention {
                         2048,
                         scale,
                     )?;
-                    crate::v1::telemetry::inc_attn_tiled_single_head();
+                    crate::telemetry::inc_attn_tiled_single_head();
                 }
                 SdpaKernelChoice::FlashAttentionD512 => {
                     let q_c = contiguous(ctx, q)?;
@@ -3252,7 +3253,7 @@ impl Attention {
                         scale,
                         cuda.compute_stream(),
                     )?;
-                    crate::v1::telemetry::inc_attn_conv_vae_sdpa();
+                    crate::telemetry::inc_attn_conv_vae_sdpa();
                 }
                 SdpaKernelChoice::CudnnSdpa => {
                     cuda.ops().cudnn_sdpa_f16_with_workspace(
@@ -3902,7 +3903,7 @@ mod gqa_tests {
 
     #[test]
     fn sol_cpu_reference_tau_neg_1000_matches_dense_and_tau_1_matches_dual_branch_formula() {
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile};
+        use crate::adapter::{AttentionPolicy, InferenceProfile};
 
         // 5 blocks of 64 + ragged tail of 13 = 333 tokens, protected prefix = 32 (< 29.29% cutoff!).
         let (seq_len, heads, head_dim, prefix) = (333usize, 2usize, 16usize, 32usize);
@@ -4079,7 +4080,7 @@ mod gqa_tests {
     #[test]
     fn missing_attn_sidecar_symbol_warns_on_auto_and_errors_on_explicit_pin() {
         use crate::kernels::SmArch;
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
+        use crate::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 
         static TEST_ONCE: Once = Once::new();
         let auto_policy =
@@ -4119,7 +4120,7 @@ mod gqa_tests {
     #[test]
     fn unimplemented_attn_backends_warn_on_auto_and_error_on_explicit_pin() {
         use crate::kernels::SmArch;
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
+        use crate::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 
         static TEST_ONCE_FP8: Once = Once::new();
         static TEST_ONCE_SOL_FP8: Once = Once::new();
@@ -4333,7 +4334,7 @@ mod gqa_tests {
     #[test]
     fn fp16_accum_sdpa_eligibility_prefix_exact_and_cudnn_fallback() {
         use crate::kernels::SmArch;
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
+        use crate::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 
         // 1. Default policies (Quality/Fast) on sm_86/sm_89/sm_120/sm_121 stay on FP32-accumulate
         //    `Auto`/cuDNN; explicit `Fp16Accum` opt-in pins route eligible D=128 non-causal
@@ -4472,8 +4473,8 @@ mod gqa_tests {
     #[cfg(feature = "cuda")]
     fn cuda_flash_causal_test_ctx(scratch_bytes: usize) -> StepCtx {
         use std::sync::Arc;
-        use crate::v1::adapter::AttentionPolicy;
-        use crate::v1::engine::{Engine, EngineConfig};
+        use crate::adapter::AttentionPolicy;
+        use crate::engine::{Engine, EngineConfig};
         let engine = Engine::cuda(EngineConfig::default()).expect("live CUDA GPU + sidecar required");
         let policy = AttentionPolicy::auto().with_backend(AttentionBackend::FlashAttention).with_exact_backend(AttentionBackend::FlashAttention);
         StepCtx::with_engine(Arc::clone(&engine), scratch_bytes).expect("StepCtx::with_engine").with_attn_policy(policy)
@@ -4501,7 +4502,7 @@ mod gqa_tests {
             let seed = 0x5194_0000_u64 + (i as u64) * 16;
             let (qf, kf, vf) = (make_deterministic_bf16_f32(b * sq * h * d, seed), make_deterministic_bf16_f32(b * sk * h * d, seed + 1), make_deterministic_bf16_f32(b * sk * h * d, seed + 2));
             let (q, k, v) = (ctx.from_host_f32_as_bf16(&qf, [b, sq, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&kf, [b, sk, h, d]).unwrap(), ctx.from_host_f32_as_bf16(&vf, [b, sk, h, d]).unwrap());
-            let scope = crate::v1::telemetry::enter_scope();
+            let scope = crate::telemetry::enter_scope();
             let out = Attention::new(h, d).forward(&ctx, &q, &k, &v, AttnSpec::new().with_causal(true)).unwrap();
             assert_eq!((scope.snapshot().attn_fa2_causal_d128, scope.snapshot().attn_cudnn9_causal), (1, 0), "({b},{sq},{sk},{h}) must run flash_attention_d128_causal");
             drop(scope);
@@ -4513,7 +4514,7 @@ mod gqa_tests {
         let qkv_f = make_deterministic_bf16_f32(b * s * (3 * h) * d, 0x5194_9999);
         let qkv = ctx.from_host_f32_as_bf16(&qkv_f, [b, s, 3 * h, d]).unwrap();
         let (qv, kv, vv) = (qkv.narrow(2, 0, h).unwrap(), qkv.narrow(2, h, h).unwrap(), qkv.narrow(2, 2 * h, h).unwrap());
-        let scope = crate::v1::telemetry::enter_scope();
+        let scope = crate::telemetry::enter_scope();
         let out_s = Attention::new(h, d).forward(&ctx, &qv, &kv, &vv, AttnSpec::new().with_causal(true)).unwrap();
         assert_eq!(scope.snapshot().attn_fa2_causal_d128, 1);
         drop(scope);
@@ -4562,7 +4563,7 @@ mod gqa_tests {
         let (mut out_eager, mut out_graph, attn) = (ctx.alloc_persistent_zeroed([b, sq, h, d], DType::Bf16).unwrap(), ctx.alloc_persistent_zeroed([b, sq, h, d], DType::Bf16).unwrap(), Attention::new(h, d));
 
         ctx.begin_step();
-        let s_eager = crate::v1::telemetry::enter_scope();
+        let s_eager = crate::telemetry::enter_scope();
         attn.forward_into(&ctx, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_eager).unwrap();
         assert_eq!((s_eager.snapshot().attn_fa2_causal_d128, s_eager.snapshot().attn_cudnn9_causal), (1, 0));
         drop(s_eager);
@@ -4574,7 +4575,7 @@ mod gqa_tests {
         assert_eq!(graph.run(&mut ctx, key, |c| attn.forward_into(c, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_graph)).unwrap(), GraphRunOutcome::Warmup);
         ctx.upload_bf16_into(&mut out_graph, &zeros).unwrap();
         ctx.begin_step();
-        let s_cap = crate::v1::telemetry::enter_scope();
+        let s_cap = crate::telemetry::enter_scope();
         assert_eq!(graph.run(&mut ctx, key, |c| { assert!(c.is_capturing()); attn.forward_into(c, &q, &k, &v, AttnSpec::new().with_causal(true), &mut out_graph) }).unwrap(), GraphRunOutcome::Captured);
         assert_eq!((s_cap.snapshot().attn_fa2_causal_d128, s_cap.snapshot().attn_cudnn9_causal), (1, 0));
         drop(s_cap);

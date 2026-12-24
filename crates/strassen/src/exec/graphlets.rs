@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, OpNode, SlotId, WeightRef};
 use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
 #[cfg(any(feature = "cuda", test))]
-use crate::v1::engine::{GraphSlotKey, GraphSlotLease};
+use crate::engine::{GraphSlotKey, GraphSlotLease};
 
 /// Default bounded-LRU capacity for [`GraphletCache`] (covers 50-block DiTs across dense+sparse
 /// regimes and multi-phase ClipRows transitions without eviction; `DEFAULT_MAX_GRAPH_SLOTS = 1024`).
@@ -591,7 +591,7 @@ mod tests {
     use crate::exec::graph::{DType, TensorDesc};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, ResidencyMode, compile_plan_ladder};
-    use crate::v1::engine::GraphSlotTable;
+    use crate::engine::GraphSlotTable;
 
     fn runs_of(p: &CompiledPlan, g: &OpGraph) -> Vec<(usize, usize, usize, bool, usize, usize)> {
         let (mut cur, mut out) = (0usize, Vec::new());

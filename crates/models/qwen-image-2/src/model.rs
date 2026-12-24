@@ -12,7 +12,7 @@
 use strassen::author::{WeightMeta, WeightResolver, derive_manifest_from_graphs};
 use strassen::exec::WeightEncoding;
 use strassen::prelude::*;
-use strassen::weights::WeightManifest;
+use strassen::manifest::WeightManifest;
 
 use crate::pdd::QWEN2_PDD_SLOT;
 use crate::{PrefixScatterRun, PrefixSegment, QwenImage2Config, is_quantizable_block_linear};

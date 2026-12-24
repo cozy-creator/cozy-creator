@@ -26,8 +26,9 @@ use strassen::exec::{
     CudaExecBackend, ExecBackend, LiveBackendStats, LiveExecBackend, OomStepDownRunner, TensorDesc,
     WeightByteSource,
 };
-use strassen::tensor::{DType, Layout};
-use strassen::weights::{WeightLoader, WeightManifest};
+use strassen::{DType, Layout};
+use strassen::manifest::WeightManifest;
+use strassen::weights::WeightLoader;
 use strassen_media::{
     RgbImage, RoundingMode, nchw_f32_to_rgb8, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1,
 };

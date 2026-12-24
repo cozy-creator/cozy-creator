@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::nn::{LayerNorm, Linear, add_in_place};
 use strassen::tensor::Tensor;
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 
 use crate::clip::{ClipActivation, PreNormEncoderLayer, load_encoder_layers};
 use crate::{Error, Result};
@@ -250,7 +251,7 @@ mod tests {
     use std::sync::Arc;
     use strassen::engine::Engine;
     use strassen::kernels::{QuantLane, SmArch};
-    use strassen::tensor::DType;
+    use strassen::DType;
     use super::*;
 
     #[test]

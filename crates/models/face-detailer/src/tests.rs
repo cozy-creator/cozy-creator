@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use strassen::{QuantLane, SmArch};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::tensor::{DType, Layout};
+use strassen::{DType, Layout};
 use strassen::weights::WeightLoader;
 use strassen_media::RgbImage;
 

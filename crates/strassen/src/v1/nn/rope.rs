@@ -1399,7 +1399,7 @@ impl RopeTable {
     #[allow(clippy::too_many_arguments)]
     fn apply_cuda_dispatch(
         &self,
-        cuda: &crate::v1::engine::CudaEngineInner,
+        cuda: &crate::engine::CudaEngineInner,
         q: &Tensor,
         k: Option<&Tensor>,
         norm_q: Option<&RMSNorm>,

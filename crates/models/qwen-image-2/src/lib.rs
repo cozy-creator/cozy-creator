@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
-use strassen::weights::WeightManifest;
+use strassen::manifest::WeightManifest;
 use tensorfs::format::Component;
 
 pub const QWEN2_SIZE_MULTIPLE: u32 = 32;

@@ -10,8 +10,10 @@ use strassen::nn::{
     self, AttnSpec, Attention, Conv3d, Conv3dConfig, GroupNorm, Linear, UlyssesMode, add_in_place,
     cat, clamp_in_place, contiguous, copy_into, scale_in_place, tiled_single_head_sdpa_bf16,
 };
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest};
+use strassen::DType;
+use strassen::tensor::Tensor;
+use strassen::manifest::WeightManifest;
+use strassen::weights::{PinnedModule, WeightLoader};
 use tensorfs::format::Component;
 
 use crate::hires::{compute_tile_ranges, raised_cosine_tile_weight_1d};

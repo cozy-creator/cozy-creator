@@ -25,7 +25,9 @@ use strassen::nn::{
 };
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::engine::Engine;
-use strassen::tensor::{DType, DimVec, Layout, Tensor};
+use strassen::{DType, Layout};
+use strassen::shape::DimVec;
+use strassen::tensor::Tensor;
 use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen_media::RgbImage;
 
