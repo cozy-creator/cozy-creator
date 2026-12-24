@@ -461,7 +461,7 @@ typedef struct StrassenGgmlTopkMoeDesc {
 } StrassenGgmlTopkMoeDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (253 slots)
+ * C-ABI kernel prototypes (252 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
