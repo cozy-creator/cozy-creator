@@ -592,10 +592,8 @@ impl Runs {
             };
             let declaration =
                 entrypoint(&interface, &record.invocation.entrypoint)?;
-            schema_digest =
-                Some(identity(api::interface::result(declaration).ok_or_else(|| {
-                    Error::conflict("precondition_failed", "result schema absent")
-                })?)?);
+            let result_schema = api::interface::result(declaration);
+            schema_digest = result_schema.map(identity).transpose()?;
             let mut references = std::collections::HashMap::new();
             for binding in &result.asset_bindings {
                 let index = result
@@ -867,8 +865,17 @@ impl Runs {
         if record.submission.as_ref().is_some_and(|s| !s.actor.is_empty() && s.actor != actor) {
             return Err(Error::not_found("output_not_found", "this machine has no such run or output"));
         }
-        if !scope_allows(&record) {
-            return Err(Error::forbidden("private_storage_scope", "the run belongs to another project storage scope"));
+        let current_project = crate::private_io::current().map(|s| s.project_id);
+        let record_project = record
+            .invocation
+            .local_private
+            .as_ref()
+            .map(|s| s.project_id.as_str());
+        if !scope_allows(&record) || current_project.as_deref() != record_project {
+            return Err(Error::forbidden(
+                "private_storage_scope",
+                "the run belongs to another project storage scope",
+            ));
         }
         self.open_output_record(&record, output, index)
     }

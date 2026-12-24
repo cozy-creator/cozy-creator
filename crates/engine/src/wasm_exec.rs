@@ -16,7 +16,7 @@
 //! - immediate cancellation & timeout propagation to both Wasmtime epoch watchdog and all active
 //!   child runs.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -53,16 +53,36 @@ fn now_ms() -> i64 {
 }
 
 /// Bounded in-process cache of compiled `cozy:package@0.3.0` components keyed by lowercase 64-hex
-/// `wasm_sha256`, plus an active-run cancellation registry for clean Engine shutdown.
-#[derive(Default)]
+/// `wasm_sha256`, plus an active-run cancellation & lease-tracking registry for clean shutdown
+/// and orphaned `wasm-pin:*` lease sweeping.
 pub(crate) struct CompiledPackageCache {
+    boot_id: String,
     entries: Mutex<HashMap<String, (Arc<CompiledPackage>, u64)>>,
     use_seq: AtomicU64,
     active_cancels: Mutex<HashMap<u64, CancelSignal>>,
+    active_runs: Mutex<HashMap<u64, RunKey>>,
     cancel_seq: AtomicU64,
 }
 
+impl Default for CompiledPackageCache {
+    fn default() -> Self {
+        Self {
+            boot_id: crate::uuid::simple()[..8].to_owned(),
+            entries: Mutex::new(HashMap::new()),
+            use_seq: AtomicU64::new(0),
+            active_cancels: Mutex::new(HashMap::new()),
+            active_runs: Mutex::new(HashMap::new()),
+            cancel_seq: AtomicU64::new(0),
+        }
+    }
+}
+
 impl CompiledPackageCache {
+    /// Per-process boot identifier embedded into `wasm-pin:<boot>:<exec_id>:<nonce>:<hex>` leases.
+    pub(crate) fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
     /// Fetch a cached [`CompiledPackage`] for `wasm_sha256` or compile it safely from `wasm_path`.
     /// Returns `(package, cache_hit)`.
     pub(crate) fn get_or_compile(
@@ -108,13 +128,18 @@ impl CompiledPackageCache {
         Ok((compiled, false))
     }
 
-    /// Register an active invocation's cancel signal so [`Self::cancel_all`] interrupts it on shutdown.
-    fn register_active(&self, signal: CancelSignal) -> u64 {
+    /// Register an active invocation's cancel signal and run key so [`Self::cancel_all`]
+    /// interrupts it on shutdown and [`Self::sweep_stale_leases`] never sweeps its live leases.
+    fn register_active(&self, signal: CancelSignal, run_key: RunKey) -> u64 {
         let token = self.cancel_seq.fetch_add(1, Ordering::Relaxed) + 1;
         self.active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(token, signal);
+        self.active_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token, run_key);
         token
     }
 
@@ -123,6 +148,93 @@ impl CompiledPackageCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&token);
+        self.active_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&token);
+    }
+
+    /// Sweeps orphaned `wasm-pin:*` leases across every currently accessible journal scope
+    /// (global, every unlocked sealed-vault scope, and every currently open local private project),
+    /// strictly preserving leases belonging to currently active in-process `.wasm` runs and all
+    /// non-`wasm-pin:*` client leases (`lease-*`).
+    pub(crate) fn sweep_stale_leases(&self, engine: &Engine) -> io::Result<usize> {
+        let mut total = 0usize;
+        for scope in engine.dispatch_scopes() {
+            match crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
+                let mut swept =
+                    self.sweep_stale_leases_in_current_scope(engine, scope.as_deref())?;
+                if scope.is_none() {
+                    for private in crate::private_io::verified_scopes() {
+                        if let Ok(n) = crate::private_io::within(Some(private), || {
+                            self.sweep_stale_leases_in_current_scope(engine, None)
+                        }) {
+                            swept += n;
+                        }
+                    }
+                }
+                Ok(swept)
+            }) {
+                Ok(n) => total += n,
+                Err(err) if crate::sealed_vault::downcast_locked(&err).is_some() => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(total)
+    }
+
+    /// Sweeps orphaned `wasm-pin:*` leases inside the currently active vault/private scope.
+    pub(crate) fn sweep_stale_leases_in_current_scope(
+        &self,
+        engine: &Engine,
+        vault_scope: Option<&str>,
+    ) -> io::Result<usize> {
+        let candidates = engine.read_journal(|j| j.list_artifact_leases_by_prefix("wasm-pin:"))?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let active_keys: HashSet<RunKey> = self
+            .active_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut swept = 0usize;
+        for (lease_id, actor_key) in candidates {
+            let mut parts = lease_id.splitn(5, ':');
+            let is_stale = match (parts.next(), parts.next(), parts.next()) {
+                (Some("wasm-pin"), Some(boot), Some(exec_id)) => {
+                    if boot != self.boot_id {
+                        true
+                    } else {
+                        let key = RunKey::new(vault_scope.map(str::to_owned), exec_id);
+                        if active_keys.contains(&key) {
+                            false
+                        } else {
+                            match engine.get(exec_id) {
+                                Ok(rec) => rec.state.terminal(),
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                                Err(_) => false,
+                            }
+                        }
+                    }
+                }
+                _ => true,
+            };
+            if !is_stale {
+                continue;
+            }
+            if let Ok(crate::journal::DeleteLeaseOutcome::Deleted { .. }) =
+                engine.release_artifact_lease(&actor_key, &lease_id)
+            {
+                swept += 1;
+            }
+        }
+        if swept > 0 {
+            crate::reclaim::wake_all();
+        }
+        Ok(swept)
     }
 
     /// Cancel every currently executing in-process `.wasm` run (called by `Pool::stop`).
@@ -502,6 +614,7 @@ struct SharedBackendState {
     cancel_signal: CancelSignal,
     timed_out: Arc<AtomicBool>,
     max_input_bytes: usize,
+    max_output_bytes: usize,
     step_seq: AtomicU32,
     active_children: Arc<Mutex<Vec<String>>>,
     output_index: Mutex<OutputIndex>,
@@ -619,11 +732,12 @@ impl SharedBackendState {
         let Some(runs) = &self.runs else {
             return Ok(None);
         };
+        let scope = crate::memo::MemoScope::current();
         let digest = runs
             .wasm_memo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&self.actor, key);
+            .get(&scope, &self.actor, key);
         let Some(digest) = digest else {
             return Ok(None);
         };
@@ -654,10 +768,11 @@ impl SharedBackendState {
                 )
             })?;
         self.pin_active_object(&hex, value.len() as u64);
+        let scope = crate::memo::MemoScope::current();
         runs.wasm_memo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .put(&self.actor, key, digest);
+            .put(scope, &self.actor, key, digest);
         Ok(())
     }
 
@@ -795,55 +910,105 @@ impl SharedBackendState {
         if let Some(ref key) = memo {
             if let Some(cached_bytes) = self.memo_get_inner(key)? {
                 if let Ok(cached) = serde_json::from_slice::<Value>(&cached_bytes) {
-                    if let Some(result_json) = cached.get("result_json").and_then(Value::as_str) {
-                        if let (Some(req_id), Some(exec_id)) = (
-                            cached.get("child_request_id").and_then(Value::as_str),
-                            cached.get("child_exec_id").and_then(Value::as_str),
-                        ) {
-                            self.output_index
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .child_exec_ids
-                                .insert(req_id.to_owned(), exec_id.to_owned());
-                        }
-                        if let Ok(result_val) = serde_json::from_str::<Value>(result_json) {
-                            if let Some(outputs) =
-                                result_val.get("outputs").and_then(Value::as_array)
-                            {
-                                for item in outputs {
-                                    if let (Some(digest), Some(length)) = (
-                                        item.get("digest").and_then(Value::as_str),
-                                        item.get("length").and_then(Value::as_u64),
-                                    ) {
-                                        if let Some(hex) = parse_sha256_hex(digest) {
-                                            self.pin_active_object(hex, length);
-                                        }
+                    if let (Some(result_json), Some(req_id), Some(exec_id)) = (
+                        cached.get("result_json").and_then(Value::as_str),
+                        cached.get("child_request_id").and_then(Value::as_str),
+                        cached.get("child_exec_id").and_then(Value::as_str),
+                    ) {
+                        let parsed_products: Option<Vec<v1::Product>> =
+                            serde_json::from_str::<Value>(result_json)
+                                .ok()
+                                .map(|result_val| {
+                                    result_val
+                                        .get("outputs")
+                                        .and_then(Value::as_array)
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|item| {
+                                                    Some(v1::Product {
+                                                        output: item
+                                                            .get("output")?
+                                                            .as_str()?
+                                                            .to_owned(),
+                                                        index: item
+                                                            .get("index")
+                                                            .and_then(Value::as_u64)
+                                                            .unwrap_or(0)
+                                                            as u32,
+                                                        digest: item
+                                                            .get("digest")?
+                                                            .as_str()?
+                                                            .to_owned(),
+                                                        media_type: item
+                                                            .get("media_type")
+                                                            .and_then(Value::as_str)
+                                                            .unwrap_or("application/octet-stream")
+                                                            .to_owned(),
+                                                        length: item
+                                                            .get("length")
+                                                            .and_then(Value::as_u64)
+                                                            .unwrap_or(0),
+                                                        ..Default::default()
+                                                    })
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                });
+                        if let Some(products) = parsed_products {
+                            let all_live = if products.is_empty() {
+                                true
+                            } else if let Some(runs) = &self.runs {
+                                products.iter().all(|p| {
+                                    let idx_opt = (p.index > 0).then_some(p.index);
+                                    !p.digest.is_empty()
+                                        && matches!(
+                                            runs.objects.stat(&self.actor, &p.digest),
+                                            Ok(Some(_))
+                                        )
+                                        && runs
+                                            .open_output_for_actor(
+                                                &self.actor,
+                                                exec_id,
+                                                &p.output,
+                                                idx_opt,
+                                            )
+                                            .is_ok()
+                                })
+                            } else {
+                                false
+                            };
+                            if all_live {
+                                self.record_child_outputs(exec_id, req_id, &products);
+                                for p in &products {
+                                    if let Some(hex) = parse_sha256_hex(&p.digest) {
+                                        self.pin_active_object(hex, p.length);
                                     }
                                 }
+                                let artifacts = cached
+                                    .get("artifacts")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|v| {
+                                                Some(ArtifactDescriptor {
+                                                    id: v.get("id")?.as_str()?.to_owned(),
+                                                    media_type: v
+                                                        .get("media_type")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("application/octet-stream")
+                                                        .to_owned(),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                return Ok(CallOutput {
+                                    result_json: result_json.to_owned(),
+                                    artifacts,
+                                });
                             }
                         }
-                        let artifacts = cached
-                            .get("artifacts")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| {
-                                        Some(ArtifactDescriptor {
-                                            id: v.get("id")?.as_str()?.to_owned(),
-                                            media_type: v
-                                                .get("media_type")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("application/octet-stream")
-                                                .to_owned(),
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        return Ok(CallOutput {
-                            result_json: result_json.to_owned(),
-                            artifacts,
-                        });
                     }
                 }
             }
@@ -1302,18 +1467,39 @@ impl PackageHostBackend for EnginePackageBackend {
         Ok(bytes)
     }
 
-    fn emit_output(&mut self, name: &str, artifact_id: &str) -> Result<String, HostError> {
+    fn on_write_output(&mut self, _name: &str, asset_ref: &str, media_type: &str) {
+        self.shared
+            .spool_media_types
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(asset_ref.to_owned(), media_type.to_owned());
+    }
+
+    fn emit_output(
+        &mut self,
+        name: &str,
+        artifact_id: &str,
+        media_type: &str,
+    ) -> Result<String, HostError> {
         validate_output_name(name).map_err(HostError::invalid_input)?;
-        let (bytes, media_type) = self
+        let (bytes, resolved_mime) = self
             .shared
-            .read_artifact_bytes_and_mime(artifact_id, self.shared.max_input_bytes)?;
+            .read_artifact_bytes_and_mime(artifact_id, self.shared.max_output_bytes)?;
+        let effective_mime = if !media_type.trim().is_empty()
+            && (resolved_mime == "application/octet-stream"
+                || media_type.trim() != "application/octet-stream")
+        {
+            media_type.trim()
+        } else {
+            resolved_mime.as_str()
+        };
         let (object, _) = crate::products::publish_bytes(
             &self.shared.engine,
             &self.shared.actor,
             &self.shared.parent_record.id,
             &self.shared.request_id,
             name,
-            &media_type,
+            effective_mime,
             &bytes,
         )
         .map_err(|e| {
@@ -1416,6 +1602,21 @@ pub(crate) fn execute_in_process(
     wasm_sha256: &str,
     calls: Option<&Arc<Calls>>,
 ) -> io::Result<()> {
+    let private_scope = engine.private_storage(id)?;
+    crate::private_io::within(private_scope, || {
+        execute_in_process_scoped(pool, engine, id, held, wasm_path, wasm_sha256, calls)
+    })
+}
+
+fn execute_in_process_scoped(
+    pool: &Arc<Pool>,
+    engine: &Arc<Engine>,
+    id: &str,
+    held: HeldGeneration,
+    wasm_path: &Path,
+    wasm_sha256: &str,
+    calls: Option<&Arc<Calls>>,
+) -> io::Result<()> {
     let record = engine.get(id)?;
     if record.cancel_actor.is_some() {
         engine.finish(id, Outcome::Canceled)?;
@@ -1437,6 +1638,7 @@ pub(crate) fn execute_in_process(
 
     let sandbox = WasmSandboxConfig::default();
     let max_output_bytes = sandbox.max_output_bytes;
+    let max_output_read_bytes = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
     let max_input_bytes = sandbox.max_input_bytes;
     let (package, _cache_hit) =
         match pool
@@ -1472,7 +1674,10 @@ pub(crate) fn execute_in_process(
     let timed_out = Arc::new(AtomicBool::new(false));
     let active_children = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let cancel_token = pool.wasm_packages().register_active(cancel_signal.clone());
+    let parent_key = engine.run_key(id);
+    let cancel_token = pool
+        .wasm_packages()
+        .register_active(cancel_signal.clone(), parent_key.clone());
     let _active_guard = ActiveCancelGuard {
         cache: Arc::clone(pool.wasm_packages()),
         token: cancel_token,
@@ -1483,22 +1688,31 @@ pub(crate) fn execute_in_process(
         runs: calls.and_then(|c| c.runs()),
         calls: calls.cloned(),
         parent_record: record.clone(),
-        parent_key: engine.run_key(id),
+        parent_key,
         actor: actor.clone(),
         request_id: request_id.clone(),
         spool: spool.0.clone(),
         cancel_signal: cancel_signal.clone(),
         timed_out: Arc::clone(&timed_out),
         max_input_bytes,
+        max_output_bytes: max_output_read_bytes,
         step_seq: AtomicU32::new(0),
         active_children: Arc::clone(&active_children),
         output_index: Mutex::new(OutputIndex::default()),
         pin_leases: Mutex::new(HashMap::new()),
         emitted_artifacts: Mutex::new(BTreeSet::new()),
         spool_media_types: Mutex::new(HashMap::new()),
-        boot_id: record.acceptance_boot_id.clone(),
+        boot_id: pool.wasm_packages().boot_id().to_owned(),
         lease_nonce: crate::uuid::simple()[..8].to_owned(),
     });
+
+    struct PinLeaseGuard(Arc<SharedBackendState>);
+    impl Drop for PinLeaseGuard {
+        fn drop(&mut self) {
+            self.0.release_all_pin_leases();
+        }
+    }
+    let _pin_lease_guard = PinLeaseGuard(Arc::clone(&shared));
 
     // Propagate run cancellation immediately to both Wasmtime epoch watchdog and active child runs.
     let run_stop = engine.run_stop(id);
@@ -1590,40 +1804,67 @@ pub(crate) fn execute_in_process(
                 .clone();
             let mut bindings: Vec<AssetBinding> = Vec::new();
             for output in &res.outputs {
-                if let Some(filename) = spool_filename_for_attempt_ref(&output.asset_ref) {
-                    if let Ok(bytes) =
-                        read_spool_file_bounded(&spool.0, &filename, max_input_bytes)
-                    {
-                        if !emitted.contains(&output.asset_ref) {
-                            let out_name = output_name_from_attempt_ref(&output.asset_ref)
-                                .unwrap_or("output");
-                            if let Err(err) = crate::products::publish_bytes(
-                                engine,
-                                &actor,
-                                id,
-                                &request_id,
-                                out_name,
-                                &output.media_type,
-                                &bytes,
-                            ) {
-                                engine.finish(
-                                    id,
-                                    Outcome::Failed(Failure::custody(&format!(
-                                        "failed to publish wasm output {out_name:?}: {err}"
-                                    ))),
-                                )?;
-                                return Ok(());
-                            }
-                        }
-                        if res.response_json.contains(&output.asset_ref) {
-                            bindings.push(AssetBinding {
-                                relative_path: filename,
-                                asset_ref: output.asset_ref.clone(),
-                                media_type: output.media_type.clone(),
-                                length: bytes.len() as u64,
-                            });
-                        }
+                let Some(filename) = spool_filename_for_attempt_ref(&output.asset_ref) else {
+                    engine.finish(
+                        id,
+                        Outcome::Failed(Failure::custody(&format!(
+                            "wasm output {:?} has unrecognized spool reference {:?}",
+                            output.output_id, output.asset_ref
+                        ))),
+                    )?;
+                    return Ok(());
+                };
+                let bytes = match read_spool_file_bounded(&spool.0, &filename, max_output_read_bytes)
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        engine.finish(
+                            id,
+                            Outcome::Failed(Failure {
+                                status: 2,
+                                cause: 1,
+                                origin: 2,
+                                code: err.code,
+                                message: format!(
+                                    "failed to read wasm output {:?}: {}",
+                                    output.output_id, err.message
+                                ),
+                            }),
+                        )?;
+                        return Ok(());
                     }
+                };
+                if !emitted.contains(&output.asset_ref) {
+                    let out_name = if output.output_id.trim().is_empty() {
+                        output_name_from_attempt_ref(&output.asset_ref).unwrap_or("output")
+                    } else {
+                        output.output_id.as_str()
+                    };
+                    if let Err(err) = crate::products::publish_bytes(
+                        engine,
+                        &actor,
+                        id,
+                        &request_id,
+                        out_name,
+                        &output.media_type,
+                        &bytes,
+                    ) {
+                        engine.finish(
+                            id,
+                            Outcome::Failed(Failure::custody(&format!(
+                                "failed to publish wasm output {out_name:?}: {err}"
+                            ))),
+                        )?;
+                        return Ok(());
+                    }
+                }
+                if res.response_json.contains(&output.asset_ref) {
+                    bindings.push(AssetBinding {
+                        relative_path: filename,
+                        asset_ref: output.asset_ref.clone(),
+                        media_type: output.media_type.clone(),
+                        length: bytes.len() as u64,
+                    });
                 }
             }
 
@@ -1987,5 +2228,474 @@ mod tests {
         assert_ne!(base, call_memo(&mk("_/flux-2/image", r#"{"seed":2}"#, "shared-step-key")).unwrap());
         assert_ne!(base, "shared-step-key");
         assert!(call_memo(&CallSpec { target: "_/flux-2/image".into(), input_json: "{}".into(), memo_key: None }).is_none());
+    }
+
+    /// Component that writes two un-emitted PNG outputs ("thumb", "full") plus emits three
+    /// non-image MIME outputs ("clip" video/mp4, "meta" application/json, "table" text/csv).
+    fn build_multi_output_and_mime_wasm() -> Vec<u8> {
+        wat::parse_str(
+            r#"
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "artifact" (type $art (sub resource)))
+    (export "write-output" (func (param "name" string) (param "mime" string) (param "bytes" (list u8)) (result (result (own $art) (error $err)))))
+    (export "emit-output" (func (param "name" string) (param "art" (borrow $art)) (result (result (error $err)))))
+  ))
+  (alias export $host "error" (type $herr))
+  (alias export $host "artifact" (type $hart))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get 3) (i32.const 7)) (i32.const -8))))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+
+  (alias export $host "write-output" (func $f_write))
+  (alias export $host "emit-output" (func $f_emit))
+  (core func $c_write (canon lower (func $f_write) (memory $mem) (realloc $realloc)))
+  (core func $c_emit (canon lower (func $f_emit) (memory $mem) (realloc $realloc)))
+  (core func $c_drop (canon resource.drop $hart))
+
+  (core instance $hc
+    (export "write-output" (func $c_write))
+    (export "emit-output" (func $c_emit))
+    (export "art-drop" (func $c_drop))
+  )
+
+  (core module $core
+    (import "mem" "memory" (memory 2))
+    (import "h" "write-output" (func $write (param i32 i32 i32 i32 i32 i32 i32)))
+    (import "h" "emit-output" (func $emit (param i32 i32 i32 i32)))
+    (import "h" "art-drop" (func $drop (param i32)))
+
+    (data (i32.const 100) "thumb")
+    (data (i32.const 120) "full")
+    (data (i32.const 140) "image/png")
+    (data (i32.const 160) "\89PNG\0d\0a\1a\0aTHMB")
+    (data (i32.const 180) "\89PNG\0d\0a\1a\0aFULL")
+    (data (i32.const 200) "clip")
+    (data (i32.const 220) "video/mp4")
+    (data (i32.const 240) "FAKE_MP4_DATA")
+    (data (i32.const 260) "meta")
+    (data (i32.const 280) "application/json")
+    (data (i32.const 310) "{\"a\":1}")
+    (data (i32.const 330) "table")
+    (data (i32.const 350) "text/csv")
+    (data (i32.const 370) "k,v\n1,2\n")
+    (data (i32.const 400) "{\"ok\":true}")
+
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (local $h i32)
+      ;; 1. Two un-emitted write-output PNGs ("thumb" and "full")
+      (call $write (i32.const 100) (i32.const 5) (i32.const 140) (i32.const 9) (i32.const 160) (i32.const 12) (i32.const 2000))
+      (call $drop (i32.load (i32.const 2004)))
+      (call $write (i32.const 120) (i32.const 4) (i32.const 140) (i32.const 9) (i32.const 180) (i32.const 12) (i32.const 2020))
+      (call $drop (i32.load (i32.const 2024)))
+
+      ;; 2. write-output + emit-output for video/mp4, application/json, text/csv
+      (call $write (i32.const 200) (i32.const 4) (i32.const 220) (i32.const 9) (i32.const 240) (i32.const 13) (i32.const 2040))
+      (local.set $h (i32.load (i32.const 2044)))
+      (call $emit (i32.const 200) (i32.const 4) (local.get $h) (i32.const 2060))
+      (call $drop (local.get $h))
+
+      (call $write (i32.const 260) (i32.const 4) (i32.const 280) (i32.const 16) (i32.const 310) (i32.const 7) (i32.const 2080))
+      (local.set $h (i32.load (i32.const 2084)))
+      (call $emit (i32.const 260) (i32.const 4) (local.get $h) (i32.const 2100))
+      (call $drop (local.get $h))
+
+      (call $write (i32.const 330) (i32.const 5) (i32.const 350) (i32.const 8) (i32.const 370) (i32.const 8) (i32.const 2120))
+      (local.set $h (i32.load (i32.const 2124)))
+      (call $emit (i32.const 330) (i32.const 5) (local.get $h) (i32.const 2140))
+      (call $drop (local.get $h))
+
+      (i32.store8 (i32.const 4200) (i32.const 0))
+      (i32.store (i32.const 4204) (i32.const 400))
+      (i32.store (i32.const 4208) (i32.const 11))
+      (i32.const 4200)
+    )
+  )
+
+  (core instance $ci (instantiate $core (with "mem" (instance $mem_inst)) (with "h" (instance $hc))))
+  (alias core export $ci "invoke" (core func $c_invoke))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_invoke) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+        )
+        .expect("valid multi-output component")
+    }
+
+    #[test]
+    fn write_output_preserves_distinct_output_names_and_emit_output_preserves_exact_mime_types() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let gens_dir = engine_dir.join("generations");
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let machine = Machine::new(store.clone(), None).unwrap();
+        let service = Service::open(&engine_dir, &gens_dir, 2, store.clone()).unwrap();
+        let cfg: GpuConfig = serde_json::from_value(json!({ "devices": "" })).unwrap();
+        let pool = Pool::new(&engine_dir.join("pool"), cfg.checked().unwrap(), store).unwrap();
+        service.configure_pool(pool.clone()).unwrap();
+        let publisher = Publisher::new(machine.clone());
+        service.configure_publisher(publisher.clone());
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+        let runs = Arc::new(Runs {
+            service: service.clone(),
+            objects: objects.clone(),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            wasm_memo: Default::default(),
+            need_fetches: Default::default(),
+        });
+        let _calls = Calls::configure(&service, machine, Some(&runs)).unwrap();
+        let actor = VerifiedActor {
+            public_key: [11u8; 32],
+            owner: true,
+            owns_machine: true,
+        };
+        let actor_str = crate::runs::actor_id(actor);
+
+        let wasm_bytes = build_multi_output_and_mime_wasm();
+        let wasm_sha = sha256::hex_digest(&wasm_bytes);
+        let iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/multi-out",
+            "release": "0.1.0",
+            "module": { "sha256": wasm_sha, "length": wasm_bytes.len(), "world": "cozy:package@0.3.0" },
+            "functions": [{
+                "name": "run",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "models": []
+            }]
+        });
+        let card_doc = json!({
+            "interface": iface,
+            "digest": format!("sha256:{wasm_sha}"),
+            "wasm": { "sha256": wasm_sha, "length": wasm_bytes.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
+        });
+        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let card_digest = format!("sha256:{}", sha256::hex_digest(&card_bytes));
+        objects.carried(&actor_str, &card_digest, &card_bytes).unwrap();
+        objects
+            .carried(&actor_str, &format!("sha256:{wasm_sha}"), &wasm_bytes)
+            .unwrap();
+
+        let req = v1::RunRequest {
+            id: "multi-out-1".into(),
+            spec: v1::RunSpec {
+                kind: v1::RunKind::Call,
+                source: Some(v1::Source::Release(v1::Release {
+                    package: "acme/multi-out".into(),
+                    release: "0.1.0".into(),
+                    card: card_digest,
+                    ..Default::default()
+                })),
+                entrypoint: "run".into(),
+                payload: Some(v1::Json::parse("{}").unwrap()),
+                ..Default::default()
+            },
+        };
+        assert!(runs.accept(actor, vec![req]).unwrap()[0].is_ok());
+        let mut log = RunLog::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let outcome = 'wait: loop {
+            assert!(Instant::now() < deadline, "timed out waiting for multi-out-1");
+            for ev in runs.read(actor, "multi-out-1", &mut log).unwrap() {
+                if let v1::Event::Outcome(o) = ev.event {
+                    break 'wait o;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(outcome.status, "succeeded", "multi-out failed: {outcome:?}");
+
+        let read_out = |name: &str| {
+            let snap = runs.open_output(actor, "multi-out-1", name, None).unwrap();
+            let mt = snap.media_type.clone();
+            let mut buf = Vec::new();
+            for (mut part, _) in snap.parts {
+                part.read_to_end(&mut buf).unwrap();
+            }
+            (buf, mt)
+        };
+
+        // Two un-emitted write-output PNGs must publish under their own names, never colliding under "image".
+        let (thumb_bytes, thumb_mt) = read_out("thumb");
+        assert_eq!(thumb_bytes, b"\x89PNG\r\n\x1a\nTHMB");
+        assert_eq!(thumb_mt, "image/png");
+        let (full_bytes, full_mt) = read_out("full");
+        assert_eq!(full_bytes, b"\x89PNG\r\n\x1a\nFULL");
+        assert_eq!(full_mt, "image/png");
+
+        // emit-output must preserve exact non-image MIME types.
+        let (clip_bytes, clip_mt) = read_out("clip");
+        assert_eq!(clip_bytes, b"FAKE_MP4_DATA");
+        assert_eq!(clip_mt, "video/mp4");
+        let (meta_bytes, meta_mt) = read_out("meta");
+        assert_eq!(meta_bytes, b"{\"a\":1}");
+        assert_eq!(meta_mt, "application/json");
+        let (table_bytes, table_mt) = read_out("table");
+        assert_eq!(table_bytes, b"k,v\n1,2\n");
+        assert_eq!(table_mt, "text/csv");
+
+        service.stop();
+    }
+
+    #[test]
+    fn private_projects_isolate_memo_and_outputs_and_close_purges_memo() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let gens_dir = engine_dir.join("generations");
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let machine = Machine::new(store.clone(), None).unwrap();
+        let service = Service::open(&engine_dir, &gens_dir, 2, store.clone()).unwrap();
+        let cfg: GpuConfig = serde_json::from_value(json!({ "devices": "" })).unwrap();
+        let pool = Pool::new(&engine_dir.join("pool"), cfg.checked().unwrap(), store).unwrap();
+        service.configure_pool(pool.clone()).unwrap();
+        let publisher = Publisher::new(machine.clone());
+        service.configure_publisher(publisher.clone());
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+        let runs = Arc::new(Runs {
+            service: service.clone(),
+            objects: objects.clone(),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            wasm_memo: Default::default(),
+            need_fetches: Default::default(),
+        });
+        let _calls = Calls::configure(&service, machine, Some(&runs)).unwrap();
+        let actor = VerifiedActor {
+            public_key: [13u8; 32],
+            owner: true,
+            owns_machine: true,
+        };
+        let actor_str = crate::runs::actor_id(actor);
+
+        let setup_private = |proj_id: &str, seed: u8| -> api::machine::LocalPrivateStorage {
+            let raw = dir.path().join(proj_id);
+            fs::create_dir_all(&raw).unwrap();
+            let view_root = platform::durable::canonical(&raw).unwrap();
+            let token = format!("{:064x}", u64::from(seed) + 1);
+            let descriptor = api::machine::LocalPrivateStorage {
+                project_id: proj_id.to_owned(),
+                generation: 1,
+                view_root: view_root.clone(),
+                ordinary: false,
+            };
+            let marker = api::machine::LocalPrivateMarker {
+                format_version: 1,
+                storage: descriptor.clone(),
+                token: token.clone(),
+            };
+            fs::write(
+                view_root.join(api::machine::LOCAL_PRIVATE_MARKER),
+                serde_json::to_vec(&marker).unwrap(),
+            )
+            .unwrap();
+            crate::private_io::admit(&descriptor, &token, &actor_str).unwrap();
+            descriptor
+        };
+
+        let proj_a = setup_private(&format!("priv-wasm-a-{}", &crate::uuid::simple()[..8]), 1);
+        let proj_b = setup_private(&format!("priv-wasm-b-{}", &crate::uuid::simple()[..8]), 2);
+
+        let wasm_bytes = build_in_process_demo_wasm();
+        let wasm_sha = sha256::hex_digest(&wasm_bytes);
+        let iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/priv-demo",
+            "release": "0.1.0",
+            "module": { "sha256": wasm_sha, "length": wasm_bytes.len(), "world": "cozy:package@0.3.0" },
+            "functions": [{
+                "name": "run",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "models": []
+            }]
+        });
+        let card_doc = json!({
+            "interface": iface,
+            "digest": format!("sha256:{wasm_sha}"),
+            "wasm": { "sha256": wasm_sha, "length": wasm_bytes.len(), "wit_version": "cozy:package@0.3.0", "url": "" }
+        });
+        let card_bytes = serde_json::to_vec(&card_doc).unwrap();
+        let card_digest = format!("sha256:{}", sha256::hex_digest(&card_bytes));
+
+        let run_in_scope = |scope: &api::machine::LocalPrivateStorage, req_id: &str| {
+            crate::private_io::within_http(Some(scope.clone()), || {
+                objects.carried(&actor_str, &card_digest, &card_bytes).unwrap();
+                objects
+                    .carried(&actor_str, &format!("sha256:{wasm_sha}"), &wasm_bytes)
+                    .unwrap();
+                let req = v1::RunRequest {
+                    id: req_id.into(),
+                    spec: v1::RunSpec {
+                        kind: v1::RunKind::Call,
+                        source: Some(v1::Source::Release(v1::Release {
+                            package: "acme/priv-demo".into(),
+                            release: "0.1.0".into(),
+                            card: card_digest.clone(),
+                            ..Default::default()
+                        })),
+                        entrypoint: "run".into(),
+                        payload: Some(v1::Json::parse("{}").unwrap()),
+                        ..Default::default()
+                    },
+                };
+                assert!(runs.accept(actor, vec![req]).unwrap()[0].is_ok());
+                let mut log = RunLog::default();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let outcome = 'wait: loop {
+                    assert!(Instant::now() < deadline, "timed out waiting for {req_id}");
+                    for ev in runs.read(actor, req_id, &mut log).unwrap() {
+                        if let v1::Event::Outcome(o) = ev.event {
+                            break 'wait o;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                outcome
+            })
+        };
+
+        // 1. Project A first run: memo miss, writes memo-val strictly inside Project A's private store.
+        let oa1 = run_in_scope(&proj_a, "priv-a-1");
+        assert_eq!(oa1.status, "succeeded", "proj A run 1 failed: {oa1:?}");
+        let ra1: Value = serde_json::from_str(oa1.result.as_ref().unwrap().get()).unwrap();
+        assert_eq!(ra1["cached"], false);
+
+        // Memo payload must NOT leak into the global object store!
+        let memo_digest = format!("sha256:{}", sha256::hex_digest(b"memo-val"));
+        assert!(
+            objects.read(&actor_str, &memo_digest).unwrap().is_none(),
+            "private project memo bytes must never be written into the global object store"
+        );
+        // Memo payload IS stored inside Project A's private object store.
+        let in_a = crate::private_io::within(Some(proj_a.clone()), || {
+            objects.read(&actor_str, &memo_digest).unwrap()
+        });
+        assert_eq!(in_a.as_deref(), Some(b"memo-val".as_slice()));
+
+        // 2. Project A second run hits Project A's private memo.
+        let oa2 = run_in_scope(&proj_a, "priv-a-2");
+        assert_eq!(oa2.status, "succeeded");
+        let ra2: Value = serde_json::from_str(oa2.result.as_ref().unwrap().get()).unwrap();
+        assert_eq!(ra2["cached"], true);
+
+        // 3. Project B with the exact same memo key MUST miss (no cross-project memo leak!).
+        let ob1 = run_in_scope(&proj_b, "priv-b-1");
+        assert_eq!(ob1.status, "succeeded");
+        let rb1: Value = serde_json::from_str(ob1.result.as_ref().unwrap().get()).unwrap();
+        assert_eq!(
+            rb1["cached"], false,
+            "Project B must never hit Project A's private memo"
+        );
+
+        // 4. `open_output_for_actor` in Project B's private_io scope MUST refuse Project A's run.
+        let a_exec = crate::private_io::within(Some(proj_a.clone()), || {
+            service
+                .engine
+                .get_public(Some(&actor_str), "priv-a-1")
+                .unwrap()
+        });
+        let cross_err = crate::private_io::within(Some(proj_b.clone()), || {
+            runs.open_output_for_actor(&actor_str, &a_exec.id, "hero", None)
+                .err()
+        })
+        .expect("Project B must be forbidden from opening Project A's output");
+        assert_eq!(cross_err.code, "private_storage_scope");
+
+        // 5. Purging Project A's memo (as `close_private` does) evicts Project A's entries cleanly
+        //    without affecting Project B.
+        let purged = runs
+            .wasm_memo
+            .lock()
+            .unwrap()
+            .purge_private_project(&proj_a.project_id);
+        assert!(purged >= 1, "expected Project A memo entries to be purged");
+        let oa3 = run_in_scope(&proj_a, "priv-a-3");
+        let ra3: Value = serde_json::from_str(oa3.result.as_ref().unwrap().get()).unwrap();
+        assert_eq!(
+            ra3["cached"], false,
+            "Project A must miss after close_private purges its memo scope"
+        );
+        let ob2 = run_in_scope(&proj_b, "priv-b-2");
+        let rb2: Value = serde_json::from_str(ob2.result.as_ref().unwrap().get()).unwrap();
+        assert_eq!(
+            rb2["cached"], true,
+            "purging Project A must not evict Project B's memo"
+        );
+
+        service.stop();
+        let _ = crate::private_io::close(&proj_a, &actor_str);
+        let _ = crate::private_io::close(&proj_b, &actor_str);
+    }
+
+    #[test]
+    fn sweep_stale_wasm_pin_leases_cleans_dead_boot_and_preserves_active_and_client_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let gens_dir = engine_dir.join("generations");
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&engine_dir, &gens_dir, 2, store).unwrap();
+        let engine = &service.engine;
+
+        let cache = CompiledPackageCache::default();
+        let active_key = RunKey::new(None, "42");
+        let active_token = cache.register_active(CancelSignal::new(), active_key);
+
+        let obj = ObjectRef {
+            sha256: "a".repeat(64),
+            length: 128,
+        };
+        let now = now_ms();
+        let stale_id = format!("wasm-pin:deadboot:99:1111:{}", obj.sha256);
+        let active_id = format!("wasm-pin:{}:42:2222:{}", cache.boot_id(), obj.sha256);
+        let client_id = "lease-keep-client-pin".to_owned();
+
+        engine
+            .with_journal(|j| {
+                j.create_artifact_lease(&stale_id, "actor-1", &obj, i64::MAX, now)?;
+                j.create_artifact_lease(&active_id, "actor-1", &obj, i64::MAX, now)?;
+                j.create_artifact_lease(&client_id, "actor-1", &obj, i64::MAX, now)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let swept = cache.sweep_stale_leases(engine).unwrap();
+        assert_eq!(swept, 1, "only stale prior-boot wasm-pin lease should be swept");
+        assert!(engine.read_journal(|j| j.get_artifact_lease(&stale_id)).unwrap().is_none());
+        assert!(engine.read_journal(|j| j.get_artifact_lease(&active_id)).unwrap().is_some());
+        assert!(engine.read_journal(|j| j.get_artifact_lease(&client_id)).unwrap().is_some());
+
+        // Once the active run finishes and unregisters, its dangling lease (for a nonexistent run)
+        // is also cleanly swept on the next pass while client leases remain intact.
+        cache.unregister_active(active_token);
+        let swept2 = cache.sweep_stale_leases(engine).unwrap();
+        assert_eq!(swept2, 1);
+        assert!(engine.read_journal(|j| j.get_artifact_lease(&active_id)).unwrap().is_none());
+        assert!(engine.read_journal(|j| j.get_artifact_lease(&client_id)).unwrap().is_some());
+
+        service.stop();
     }
 }

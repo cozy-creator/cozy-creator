@@ -305,27 +305,48 @@ fn spooled(spool: &Path, local: &Path, length: u64) -> Option<Vec<u8>> {
     (raw.len() as u64 == length).then_some(raw)
 }
 
-/// Maximum actor-scoped `(actor, key) -> sha256:<hex>` entries tracked in RAM for `.wasm`
+/// Isolation scope for in-process `.wasm` package `memo-get`/`memo-put` entries (`cl-1497`).
+/// Prevents any cross-project or cross-vault collision between global, private-project, and
+/// sealed-vault executions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct MemoScope {
+    pub vault_scope: Option<String>,
+    pub private_project_id: Option<String>,
+}
+
+impl MemoScope {
+    /// Captures the active thread/task's sealed-vault and local-private project scope.
+    pub(crate) fn current() -> Self {
+        Self {
+            vault_scope: crate::sealed_vault::current_scope(),
+            private_project_id: crate::private_io::current().map(|s| s.project_id),
+        }
+    }
+}
+
+/// Maximum scoped `(scope, actor, key) -> sha256:<hex>` entries tracked in RAM for `.wasm`
 /// package `memo-get`/`memo-put` calls (`cl-1497`).
 const MAX_PACKAGE_MEMO_ENTRIES: usize = 1024;
 
-/// Bounded actor-scoped index mapping `(actor, memo_key)` -> `sha256:<hex>` digest stored in
-/// Engine's `Objects` store for in-process `cozy:package@0.3.0` `.wasm` runs.
+type MemoKey = (MemoScope, String, String);
+
+/// Bounded scope- and actor-isolated index mapping `(MemoScope, actor, memo_key)` -> `sha256:<hex>`
+/// digest stored in Engine's `Objects` store for in-process `cozy:package@0.3.0` `.wasm` runs.
 #[derive(Default)]
 pub(crate) struct MemoStore {
-    order: std::collections::VecDeque<(String, String)>,
-    entries: HashMap<(String, String), String>,
+    order: std::collections::VecDeque<MemoKey>,
+    entries: HashMap<MemoKey, String>,
 }
 
 impl MemoStore {
-    pub(crate) fn get(&self, actor: &str, key: &str) -> Option<String> {
+    pub(crate) fn get(&self, scope: &MemoScope, actor: &str, key: &str) -> Option<String> {
         self.entries
-            .get(&(actor.to_owned(), key.to_owned()))
+            .get(&(scope.clone(), actor.to_owned(), key.to_owned()))
             .cloned()
     }
 
-    pub(crate) fn put(&mut self, actor: &str, key: &str, digest: String) {
-        let map_key = (actor.to_owned(), key.to_owned());
+    pub(crate) fn put(&mut self, scope: MemoScope, actor: &str, key: &str, digest: String) {
+        let map_key = (scope, actor.to_owned(), key.to_owned());
         if self.entries.contains_key(&map_key) {
             self.entries.insert(map_key, digest);
             return;
@@ -339,5 +360,27 @@ impl MemoStore {
         }
         self.order.push_back(map_key.clone());
         self.entries.insert(map_key, digest);
+    }
+
+    /// Purge every memo entry associated with local private project `project_id`
+    /// (called on `close_private`, `project_gone`, and `project_gone_at`).
+    pub(crate) fn purge_private_project(&mut self, project_id: &str) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(scope, _, _), _| scope.private_project_id.as_deref() != Some(project_id));
+        self.order
+            .retain(|(scope, _, _)| scope.private_project_id.as_deref() != Some(project_id));
+        before.saturating_sub(self.entries.len())
+    }
+
+    /// Purge every memo entry associated with sealed vault scope `vault_scope`
+    /// (called on `lock_vault_scope`).
+    pub(crate) fn purge_vault_scope(&mut self, vault_scope: &str) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(scope, _, _), _| scope.vault_scope.as_deref() != Some(vault_scope));
+        self.order
+            .retain(|(scope, _, _)| scope.vault_scope.as_deref() != Some(vault_scope));
+        before.saturating_sub(self.entries.len())
     }
 }

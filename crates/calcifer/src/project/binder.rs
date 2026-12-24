@@ -315,7 +315,11 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             continue;
         }
         if declared.fields.iter().all(|field| field.name != **written) {
-            if call.own.is_none() {
+            if declared.open {
+                if let Some(value) = call.fields.get(written) {
+                    binder.bound.payload.insert(written.clone(), value.clone());
+                }
+            } else if call.own.is_none() {
                 // Owner decision (2026-12-22 / cr-455 / cl-1453): direct `cozy run` calls fail
                 // fast on undeclared fields instead of silently warning and dropping them.
                 unknown_direct.push(written.clone());
@@ -470,6 +474,13 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
     binder.apply_slot_bindings();
     let mut payload = std::mem::take(&mut binder.bound.payload);
     binder.rows(&call.callable.request, &mut payload, call.name);
+    if call.callable.request.open {
+        for (k, v) in call.fields {
+            if !payload.contains_key(k) {
+                payload.insert(k.clone(), v.clone());
+            }
+        }
+    }
     payload
 }
 

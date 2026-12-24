@@ -1238,9 +1238,15 @@ impl InProcessMachine {
             let scope = descriptor.clone();
             let vault_scope = crate::sealed_vault::current_scope();
             tokio::task::spawn_blocking(move || {
-                crate::sealed_vault::within_optional_scope(vault_scope, || {
+                crate::sealed_vault::within_optional_scope(vault_scope.clone(), || {
                     crate::private_io::within(Some(scope.clone()), || {
                         runs.service.engine.reconcile()?;
+                        if let Some(pool) = runs.service.pool() {
+                            let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(
+                                &runs.service.engine,
+                                vault_scope.as_deref(),
+                            );
+                        }
                         crate::runs::resume_private(&runs, &scope.project_id)
                     })
                 })
@@ -1300,6 +1306,10 @@ impl InProcessMachine {
                     tracing::warn!("a project whose folder is gone: its executors: {error}");
                 }
             }
+            runs.wasm_memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .purge_private_project(&project);
             Ok(())
         })
         .await?;
@@ -1338,6 +1348,10 @@ impl InProcessMachine {
                     std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
                     _ => Error::conflict("private_storage_busy", error.to_string()),
                 })?;
+                runs.wasm_memo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .purge_private_project(&project);
             }
             crate::private_io::forget_births(&view);
             Ok(())
@@ -1369,6 +1383,10 @@ impl InProcessMachine {
                 runs.service.engine.close_private_storage(&descriptor.project_id).map_err(|_| {
                     Error::conflict("private_storage_busy", "private output custody is still active")
                 })?;
+                runs.wasm_memo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .purge_private_project(&descriptor.project_id);
                 crate::private_io::close(&descriptor, &actor).map_err(|_| {
                     Error::conflict("private_storage_busy", "private input/output handles are still in use")
                 })

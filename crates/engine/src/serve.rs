@@ -699,6 +699,11 @@ pub(crate) fn wire_runs(
         }
     }));
     crate::calls::Calls::configure(service, machine.clone(), Some(&runs))?;
+    if let Some(pool) = service.pool() {
+        if let Err(error) = pool.wasm_packages().sweep_stale_leases(&service.engine) {
+            tracing::warn!("startup wasm pin lease sweep failed: {error}");
+        }
+    }
     if service.engine.sealed_vault().is_none() {
         runs.restore_warm_sets()?;
         crate::runs::resume(&runs)?;
@@ -744,6 +749,41 @@ fn start_api(
     })?;
     crate::machine::identity::write_atomic(&root.join("api-ready.json"), &ready, 0o600)?;
     let runtime = machine_runtime()?;
+    // Sweep orphaned `wasm-pin:*` leases on sealed-vault unlock, private-project open, and
+    // periodically so crashes/SIGKILLs never leak `i64::MAX` pin leases permanently.
+    {
+        let mut status_rx = crate::activity::status_changes();
+        let service_weak = Arc::downgrade(service);
+        runtime.spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    changed = status_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {}
+                }
+                let Some(svc) = service_weak.upgrade() else {
+                    break;
+                };
+                let Some(pool) = svc.pool() else {
+                    continue;
+                };
+                let engine = svc.engine.clone();
+                let cache = Arc::clone(pool.wasm_packages());
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = cache.sweep_stale_leases(&engine) {
+                        tracing::warn!("periodic wasm pin lease sweep failed: {error}");
+                    }
+                })
+                .await;
+            }
+        });
+    }
     std::thread::Builder::new()
         .name("machine-api".into())
         .spawn(move || {

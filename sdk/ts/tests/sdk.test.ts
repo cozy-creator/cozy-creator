@@ -267,3 +267,79 @@ test("CozyClient joinAll, memo, askJson, typed models, RAII release, and unified
   assert.equal(lastSubmitted.target, "run");
   assert.equal((lastSubmitted.code as { at?: string } | undefined)?.at, "demo.wasm");
 });
+
+test("runWasm auto-discovers project before uploading blobs and preserves mixed-case entrypoints", async () => {
+  const uploadedPaths: string[] = [];
+  const submittedBodies: Array<Record<string, unknown>> = [];
+
+  const mockFetch: typeof globalThis.fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input.toString());
+    const method = init?.method ?? "GET";
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    const parsed = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+
+    if (method === "GET" && url.pathname === "/v1/projects") {
+      return new Response(JSON.stringify({ projects: [{ id: "proj-private-auto" }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (method === "POST" && url.pathname === "/v1/project-files/held") {
+      assert.equal(url.searchParams.get("project"), "proj-private-auto");
+      return new Response(JSON.stringify({ held: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    const decodedPath = decodeURIComponent(url.pathname);
+    if (method === "PUT") {
+      uploadedPaths.push(`${decodedPath}${url.search}`);
+      assert.ok(
+        decodedPath.startsWith("/v1/project-files/sha256:"),
+        `expected project-scoped upload, got ${decodedPath}`,
+      );
+      assert.equal(url.searchParams.get("project"), "proj-private-auto");
+      const digest = decodedPath.split("/").pop() ?? "";
+      return new Response(JSON.stringify({ digest, length: 8, media_type: "application/wasm" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (method === "POST" && url.pathname === "/v1/projects/proj-private-auto/runs/submit") {
+      submittedBodies.push(parsed);
+      return new Response(
+        JSON.stringify({
+          run: {
+            id: "run-auto-1",
+            status: "completed",
+            target: String(parsed.target ?? ""),
+            result: { ok: true },
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(`unexpected ${method} ${url.pathname}`, { status: 404 });
+  };
+
+  // Note: NO explicit `project` configured; must auto-discover BEFORE uploading `.wasm` blobs.
+  const client = new CozyClient({
+    baseUrl: "http://127.0.0.1:9999",
+    fetch: mockFetch,
+  });
+  const wasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const res = await client.runWasm({
+    wasm,
+    name: "hero.wasm",
+    entrypoint: "heroShot",
+    input: { concept: "studio watch" },
+  });
+  assert.equal(res.run.status, "completed");
+  assert.equal(uploadedPaths.length, 2, "must upload both .wasm and tree manifest to project store");
+  assert.equal(submittedBodies.length, 1);
+  assert.equal(
+    submittedBodies[0].target,
+    "heroShot",
+    "mixed-case .wasm entrypoint must not be lowercased",
+  );
+});

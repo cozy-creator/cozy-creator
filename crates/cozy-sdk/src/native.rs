@@ -1185,13 +1185,25 @@ impl NativeBackend {
         ))
     }
 
+    async fn runs_prefix(&self) -> Result<String, CozyError> {
+        match self.resolve_project(true).await? {
+            Some(project) => Ok(format!("/v1/projects/{}/runs", encode_segment(&project))),
+            None => Ok("/v1/runs".to_owned()),
+        }
+    }
+
     pub(crate) async fn submit_wasm_run_bytes(
         &self,
         wasm_bytes: &[u8],
         opts: LaunchWasmRunOptions,
     ) -> Result<RunState, CozyError> {
         let sha256 = validate_wasm_bytes(wasm_bytes)?;
-        let project = self.resolve_project(false).await?;
+        let project = self.resolve_project(true).await?.ok_or_else(|| {
+            CozyError::validation(
+                "project_required",
+                "running a .wasm package requires a project; pass ClientConfig::with_project or set COZY_PROJECT",
+            )
+        })?;
         let raw_name = opts
             .name
             .as_deref()
@@ -1204,7 +1216,7 @@ impl NativeBackend {
             format!("{raw_name}.wasm")
         };
         let _wasm_digest = self
-            .upload_bytes(wasm_bytes, "application/wasm", project.as_deref())
+            .upload_bytes(wasm_bytes, "application/wasm", Some(project.as_str()))
             .await?;
         let tree_doc = json!({
             "entries": [{
@@ -1221,7 +1233,7 @@ impl NativeBackend {
             .upload_bytes(
                 &tree_bytes,
                 "application/vnd.cozy.tree-manifest",
-                project.as_deref(),
+                Some(project.as_str()),
             )
             .await?;
 
@@ -1229,7 +1241,7 @@ impl NativeBackend {
         for (name, media) in opts.files {
             let wire = match media {
                 MediaInput::Ref(r) => r,
-                MediaInput::LocalFile(p) => self.upload_file(&p, project.as_deref()).await?,
+                MediaInput::LocalFile(p) => self.upload_file(&p, Some(project.as_str())).await?,
             };
             files_wire.push(json!({ "name": name, "file": wire }));
         }
@@ -1252,14 +1264,9 @@ impl NativeBackend {
         if let Some(m) = opts.machine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             payload.insert("on".into(), json!([m]));
         }
-        if let Some(ref proj) = project {
-            payload.insert("project".into(), Value::String(proj.clone()));
-        }
+        payload.insert("project".into(), Value::String(project.clone()));
 
-        let path = match project.as_deref() {
-            Some(p) => format!("/v1/projects/{}/runs/submit", encode_segment(p)),
-            None => "/v1/runs".to_owned(),
-        };
+        let path = format!("/v1/projects/{}/runs/submit", encode_segment(&project));
         let resp = self
             .send_checked(
                 self.http
@@ -1281,16 +1288,17 @@ impl NativeBackend {
     }
 
     pub(crate) async fn list_runs(&self, machine: Option<&str>) -> Result<RunList, CozyError> {
+        let path = self.runs_prefix().await?;
         let mut req = self
             .http
-            .get(self.url("/v1/runs"))
+            .get(self.url(&path))
             .header(ACCEPT, "application/json");
         if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.query(&[("machine", m)]);
         }
-        let resp = self.send_checked(req, "GET", "/v1/runs").await?;
+        let resp = self.send_checked(req, "GET", &path).await?;
         let val: Value = resp.json().await.map_err(|e| {
-            CozyError::validation("invalid_response", format!("GET /v1/runs invalid JSON: {e}"))
+            CozyError::validation("invalid_response", format!("GET {path} invalid JSON: {e}"))
         })?;
         if val.is_array() {
             let runs: Vec<RunState> = serde_json::from_value(val)?;
@@ -1300,7 +1308,8 @@ impl NativeBackend {
     }
 
     pub(crate) async fn get_run(&self, id: &str) -> Result<RunState, CozyError> {
-        let path = format!("/v1/runs/{}", encode_segment(id));
+        let prefix = self.runs_prefix().await?;
+        let path = format!("{prefix}/{}", encode_segment(id));
         let resp = self
             .send_checked(
                 self.http.get(self.url(&path)).header(ACCEPT, "application/json"),
@@ -1319,7 +1328,8 @@ impl NativeBackend {
         after: u64,
         mut on_event: impl FnMut(RunEvent),
     ) -> Result<RunState, CozyError> {
-        let path = format!("/v1/runs/{}/events", encode_segment(id));
+        let prefix = self.runs_prefix().await?;
+        let path = format!("{prefix}/{}/events", encode_segment(id));
         let mut req = self
             .http
             .get(self.url(&path))
@@ -1384,7 +1394,8 @@ impl NativeBackend {
     }
 
     pub(crate) async fn cancel_run(&self, id: &str) -> Result<RunState, CozyError> {
-        let path = format!("/v1/runs/{}/cancel", encode_segment(id));
+        let prefix = self.runs_prefix().await?;
+        let path = format!("{prefix}/{}/cancel", encode_segment(id));
         let resp = self
             .send_checked(
                 self.http.post(self.url(&path)).header(ACCEPT, "application/json"),
@@ -1402,8 +1413,9 @@ impl NativeBackend {
         id: &str,
         name: &str,
     ) -> Result<Vec<u8>, CozyError> {
+        let prefix = self.runs_prefix().await?;
         let path = format!(
-            "/v1/runs/{}/outputs/{}",
+            "{prefix}/{}/outputs/{}",
             encode_segment(id),
             encode_segment(name),
         );

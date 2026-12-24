@@ -303,6 +303,90 @@ class CozyClientIntegrationTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_run_wasm_auto_discovers_project_before_upload_and_preserves_mixed_case_entrypoint(
+        self,
+    ) -> None:
+        uploaded_paths: list[str] = []
+        submitted_bodies: list[dict[str, object]] = []
+
+        class AutoDiscoverHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                _ = (format, args)
+
+            def _send_json(self, status: int, payload: object) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path.split("?")[0] == "/v1/projects":
+                    self._send_json(200, {"projects": [{"id": "proj-py-auto"}]})
+                    return
+                self._send_json(404, {"error": {"code": "not_found", "message": "not found"}})
+
+            def do_PUT(self) -> None:
+                from urllib.parse import unquote
+
+                uploaded_paths.append(unquote(self.path))
+                path_only = unquote(self.path.split("?")[0])
+                if path_only.startswith("/v1/project-files/sha256:") and "project=proj-py-auto" in self.path:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    digest = path_only.rsplit("/", 1)[-1]
+                    self._send_json(200, {"digest": digest, "length": len(raw), "media_type": "application/wasm"})
+                    return
+                self._send_json(400, {"error": {"code": "unexpected_global_upload", "message": self.path}})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b""
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                if self.path.split("?")[0] == "/v1/project-files/held":
+                    self._send_json(200, {"held": []})
+                    return
+                if self.path == "/v1/projects/proj-py-auto/runs/submit":
+                    submitted_bodies.append(body)
+                    self._send_json(
+                        200,
+                        {
+                            "run": {
+                                "id": "run-auto-1",
+                                "status": "completed",
+                                "target": body.get("target", ""),
+                                "result": {"ok": True},
+                            }
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": {"code": "not_found", "message": self.path}})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AutoDiscoverHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # No explicit `project` passed: must auto-discover BEFORE uploading `.wasm` + manifest.
+            client = cozy.CozyClient(base_url=f"http://127.0.0.1:{server.server_port}")
+            wasm_bytes = b"\x00asm\x01\x00\x00\x00"
+            res = client.run_wasm(
+                wasm_bytes,
+                {"concept": "studio watch"},
+                entrypoint="heroShot",
+                name="hero.wasm",
+            )
+            self.assertEqual(res.run.status, "completed")
+            self.assertEqual(len(uploaded_paths), 2)
+            for p in uploaded_paths:
+                self.assertTrue(p.startswith("/v1/project-files/sha256:"), p)
+                self.assertIn("project=proj-py-auto", p)
+            self.assertEqual(len(submitted_bodies), 1)
+            self.assertEqual(submitted_bodies[0]["target"], "heroShot")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -799,7 +799,18 @@ class CozyClient:
         raw_name = (inferred_name or "package.wasm").strip()
         wasm_name = raw_name if raw_name.endswith(".wasm") else f"{raw_name}.wasm"
 
-        self.upload_file(raw, project=project, media_type="application/wasm")
+        # Resolve the target project with auto-discovery BEFORE uploading blobs so encrypted/private
+        # projects store `.wasm` + tree manifest inside the project's private store instead of global `/v1/files`.
+        effective_project = self._resolve_project(project, auto_discover=True)
+        if effective_project is None:
+            raise CozyError(
+                "Running a .wasm package requires a Cozy project.",
+                kind="usage",
+                code="project_required",
+                remedy="Pass `project=...`, set COZY_PROJECT, configure `project_dir`, or create a project with `cozy new`.",
+            )
+
+        self.upload_file(raw, project=effective_project, media_type="application/wasm")
         manifest_bytes = json.dumps(
             {
                 "entries": [
@@ -814,14 +825,14 @@ class CozyClient:
         ).encode("utf-8")
         tree_uploaded = self.upload_file(
             manifest_bytes,
-            project=project,
+            project=effective_project,
             media_type="application/vnd.cozy.tree-manifest",
         )
         return self.run(
             entrypoint,
             inputs,
             code=LocalCodeRef(tree=tree_uploaded.digest, at=wasm_name),
-            project=project,
+            project=effective_project,
             on=on,
             hub=hub,
             idempotency_key=idempotency_key,
@@ -1671,8 +1682,10 @@ class CozyClient:
         Handles `Submitted.preparing` automatically by following each prepare run and re-submitting
         under the exact same `Idempotency-Key`.
         """
-        canonical_target = normalize_target(target)
-        needs_project = warm is None and not _is_maintenance_target(canonical_target)
+        # Local `.wasm` code runs pass `target` as the case-sensitive entrypoint name, not a
+        # lowercased `[org/]package[/function]` target.
+        canonical_target = target.strip() if code is not None else normalize_target(target)
+        needs_project = warm is None and (code is not None or not _is_maintenance_target(canonical_target))
         effective_project = self._resolve_project(project, auto_discover=needs_project)
         if needs_project and effective_project is None:
             raise CozyError(

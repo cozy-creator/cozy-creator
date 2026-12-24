@@ -544,7 +544,12 @@ fn package_0_3_0_exercises_all_unified_host_imports_raii_artifacts_media_and_des
                 .insert(key.to_owned(), value.to_vec());
             Ok(())
         }
-        fn emit_output(&mut self, name: &str, artifact_id: &str) -> Result<String, HostError> {
+        fn emit_output(
+            &mut self,
+            name: &str,
+            artifact_id: &str,
+            _media_type: &str,
+        ) -> Result<String, HostError> {
             self.emitted
                 .lock()
                 .unwrap()
@@ -1268,4 +1273,102 @@ fn shared_engine_epoch_timeout_does_not_interrupt_sibling_invocation() {
         .expect("Store A's epoch timeout must not interrupt sibling Store B");
     assert_eq!(sibling_res.response_json, r#"{"done":true}"#);
     assert!(sibling_res.fuel_consumed > 0);
+}
+
+#[test]
+fn convert_call_output_overflow_drops_all_returned_artifacts_including_uninserted_tail() {
+    let wasm = wat_bytes(
+        r#"
+(component
+  (import "cozy:package/host@0.3.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "artifact" (type $art (sub resource)))
+    (type $spec_t (record (field "target" string) (field "input-json" string) (field "memo-key" (option string))))
+    (export "call-spec" (type $spec (eq $spec_t)))
+    (type $out_t (record (field "result-json" string) (field "artifacts" (list (own $art)))))
+    (export "call-output" (type $out (eq $out_t)))
+    (export "call" (func (param "spec" $spec) (result (result $out (error $err)))))
+  ))
+  (alias export $host "error" (type $herr))
+  (alias export $host "call" (func $f_call))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get 3) (i32.const 7)) (i32.const -8))))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+  (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
+  (core instance $hc (export "call" (func $c_call)))
+
+  (core module $core
+    (import "mem" "memory" (memory 2))
+    (import "h" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 100) "acme/many/run")
+    (data (i32.const 120) "{}")
+    (data (i32.const 140) "{\"overflow\":true}")
+    (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+      (call $call (i32.const 100) (i32.const 13) (i32.const 120) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2000))
+      (i32.store8 (i32.const 4200) (i32.const 0))
+      (i32.store (i32.const 4204) (i32.const 140))
+      (i32.store (i32.const 4208) (i32.const 17))
+      (i32.const 4200)
+    )
+  )
+  (core instance $ci (instantiate $core (with "mem" (instance $mem_inst)) (with "h" (instance $hc))))
+  (alias core export $ci "invoke" (core func $c_invoke))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_invoke) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+    );
+    let pkg = CompiledPackage::from_bytes(&wasm, None, WasmSandboxConfig::default()).unwrap();
+    let dropped = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    struct OverflowBackend(Arc<Mutex<Vec<String>>>);
+    impl PackageHostBackend for OverflowBackend {
+        fn call(&mut self, _spec: CallSpec) -> Result<CallOutput, HostError> {
+            let total = cozy_wasm_host::MAX_ARTIFACT_HANDLES + 3;
+            let artifacts = (0..total)
+                .map(|i| ArtifactDescriptor {
+                    id: format!("run:overflow/outputs/a{i}"),
+                    media_type: "image/png".into(),
+                })
+                .collect();
+            Ok(CallOutput {
+                result_json: "{}".into(),
+                artifacts,
+            })
+        }
+        fn on_artifact_dropped(&mut self, artifact_id: &str, _was_emitted: bool) {
+            self.0.lock().unwrap().push(artifact_id.to_owned());
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = test_invoke_ctx("req-overflow", "run", tmp.path().to_path_buf());
+    let res = pkg
+        .invoke(
+            ctx,
+            Box::new(NullEventSink),
+            Box::new(OverflowBackend(Arc::clone(&dropped))),
+        )
+        .unwrap();
+    assert_eq!(res.response_json, r#"{"overflow":true}"#);
+    let dropped = dropped.lock().unwrap();
+    let expected = cozy_wasm_host::MAX_ARTIFACT_HANDLES + 3;
+    assert_eq!(
+        dropped.len(),
+        expected,
+        "rollback must notify on_artifact_dropped for inserted, failing, and remaining uninserted artifacts"
+    );
 }

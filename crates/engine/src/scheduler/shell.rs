@@ -571,7 +571,8 @@ struct WorkerClient {
     reused: Arc<AtomicBool>,
     /// Native constructions currently loaded in `cozy-runtime` (`constructions`/`weightless_constructions`; preserved across `Start`).
     loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; cleared unconditionally on every `Start`).
+    /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; preserved
+    /// across `Start` switches and pruned on `Release` or worker-reported cache eviction).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
     /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
     /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
@@ -3630,6 +3631,16 @@ fn run_single_rank(
                 return Err(err);
             }
             *r.client.started_context.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
+            if let Some(evicted) = reply
+                .fields
+                .get("evicted_wasm_constructions")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut g = r.client.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner());
+                for name in evicted.iter().filter_map(serde_json::Value::as_str) {
+                    g.remove(name);
+                }
+            }
             last_reply = reply;
         }
         if let Some(ref load_tpl) = payload.load_template {
@@ -3662,7 +3673,21 @@ fn run_single_rank(
                     }
                     return Err(err);
                 }
-                loaded_set.lock().unwrap_or_else(|e| e.into_inner()).insert(payload.construction.clone());
+                {
+                    let mut g = loaded_set.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_wasm {
+                        if let Some(evicted) = reply
+                            .fields
+                            .get("evicted_wasm_constructions")
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            for name in evicted.iter().filter_map(serde_json::Value::as_str) {
+                                g.remove(name);
+                            }
+                        }
+                    }
+                    g.insert(payload.construction.clone());
+                }
                 resident_lease_id = attempt.commit();
                 last_reply = reply;
             }

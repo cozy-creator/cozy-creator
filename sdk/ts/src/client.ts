@@ -1187,8 +1187,20 @@ export class CozyClient {
     const wasmName = rawName.endsWith(".wasm") ? rawName : `${rawName}.wasm`;
     const wasmSha256 = await sha256Hex(bytes);
 
+    // Resolve the target project with auto-discovery BEFORE uploading blobs so encrypted/private
+    // projects store `.wasm` + tree manifest inside the project's private store instead of global `/v1/files`.
+    const effectiveProject = await this.resolveProject(options.project, true, options.signal);
+    if (!effectiveProject) {
+      throw new CozyError("Running a .wasm package requires a Cozy project.", {
+        kind: "usage",
+        code: "project_required",
+        remedy:
+          "Pass `project`, set COZY_PROJECT, configure `projectDir`, or create a project with `cozy new`.",
+      });
+    }
+
     await this.uploadFile(bytes, {
-      project: options.project,
+      project: effectiveProject,
       mediaType: "application/wasm",
       signal: options.signal,
     });
@@ -1204,7 +1216,7 @@ export class CozyClient {
       }),
     );
     const treeUploaded = await this.uploadFile(manifestBytes, {
-      project: options.project,
+      project: effectiveProject,
       mediaType: "application/vnd.cozy.tree-manifest",
       signal: options.signal,
     });
@@ -1213,7 +1225,7 @@ export class CozyClient {
       code: { tree: treeUploaded.digest, at: wasmName },
       input: options.input,
       inputs: options.inputs,
-      project: options.project,
+      project: effectiveProject,
       on: options.on,
       hub: options.hub,
       idempotencyKey: options.idempotencyKey,
@@ -1292,8 +1304,13 @@ export class CozyClient {
     target: string,
     options: RunOptions = {},
   ): Promise<RunResult<TJson>> {
-    const canonicalTarget = normalizeTarget(target);
-    const needsProject = options.warm === undefined && !isMaintenanceTarget(canonicalTarget);
+    // Local `.wasm` code runs pass `target` as the case-sensitive entrypoint name, not a
+    // lowercased `[org/]package[/function]` target.
+    const canonicalTarget =
+      options.code !== undefined ? target.trim() : normalizeTarget(target);
+    const needsProject =
+      options.warm === undefined &&
+      (options.code !== undefined || !isMaintenanceTarget(canonicalTarget));
     const effectiveProject = await this.resolveProject(
       options.project,
       needsProject,

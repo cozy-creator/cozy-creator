@@ -9,37 +9,157 @@ pub const WIT_HOST_WORLD: &str = "cozy:package@0.3.0";
 /// Canonical versioned WIT native media operations interface.
 pub const WIT_MEDIA_OPS: &str = "cozy:media/ops@0.2.0";
 
+/// Structured error matching `cozy:package/host@0.3.0.error`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl HostError {
+    pub fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable,
+        }
+    }
+}
+
+/// Severity level matching `cozy:package/host@0.3.0.log-level`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Tool call specification matching `cozy:package/host@0.3.0.call-spec`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallSpec {
+    pub target: String,
+    pub input_json: String,
+    pub memo_key: Option<String>,
+}
+
+/// Completed tool call output matching `cozy:package/host@0.3.0.call-output`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallOutput<A> {
+    pub result_json: String,
+    pub artifacts: Vec<A>,
+}
+
+/// Local LLM/VLM request matching `cozy:package/host@0.3.0.llm-request`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LlmRequest {
+    pub model: Option<String>,
+    pub system: Option<String>,
+    pub prompt: String,
+    pub images: Vec<String>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub json_schema: Option<String>,
+}
+
+/// Local LLM/VLM response matching `cozy:package/host@0.3.0.llm-response`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmResponse {
+    pub text: String,
+    pub model: String,
+    pub finish_reason: Option<String>,
+}
+
+/// Host-managed RAII artifact handle matching `cozy:package/host@0.3.0.artifact`.
+pub trait Artifact {
+    fn id(&self) -> String;
+    fn media_type(&self) -> String;
+    fn read_bytes(&self) -> Result<Vec<u8>, HostError>;
+}
+
 /// Host interface matching `cozy:package/host@0.3.0`.
 pub trait Host {
-    /// Stream a progress update to Engine / Calcifer.
-    fn report_progress(&mut self, stage: &str, fraction: Option<f32>, detail: Option<&str>);
+    type Artifact: Artifact;
 
-    /// Emit a retained log line (`"debug"`, `"info"`, `"warning"`, or `"error"`).
-    fn log(&mut self, level: &str, msg: &str);
+    /// Invoke a Cozy tool locally (`call(spec)`).
+    fn call(&mut self, spec: CallSpec) -> Result<CallOutput<Self::Artifact>, HostError>;
 
-    /// Delegate a sub-call to another Cozy package function (`call(function, request-json)`).
-    fn call(&mut self, function: &str, request_json: &str) -> Result<String, String>;
+    /// Invoke a bounded batch of Cozy tools in parallel (`call-batch(specs)`).
+    fn call_batch(
+        &mut self,
+        specs: Vec<CallSpec>,
+    ) -> Result<Vec<Result<CallOutput<Self::Artifact>, HostError>>, HostError>;
 
-    /// Stream an intermediate preview image/frame (PNG, WebP, or JPEG bytes).
-    fn report_preview(&mut self, mime: &str, bytes: &[u8]) -> Result<(), String>;
+    /// Ask a local Cozy LLM/VLM model a single-turn question (`llm-ask(req)`).
+    fn llm_ask(&mut self, req: LlmRequest) -> Result<LlmResponse, HostError>;
 
-    /// Read raw bytes of an allowlisted staged input handle.
-    fn read_input(&mut self, handle: &str) -> Result<Vec<u8>, String>;
+    /// Read a memoized byte payload by key (`memo-get(key)`).
+    fn memo_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, HostError>;
 
-    /// Write an output artifact into the invocation's spool directory, returning its `asset_ref`.
-    fn write_output(&mut self, name: &str, mime: &str, bytes: &[u8]) -> Result<String, String>;
+    /// Store a memoized byte payload by key (`memo-put(key, value)`).
+    fn memo_put(&mut self, key: &str, value: &[u8]) -> Result<(), HostError>;
+
+    /// Acquire an owned RAII artifact handle for a named input (`get-input(name)`).
+    fn get_input(&mut self, name: &str) -> Option<Self::Artifact>;
+
+    /// Write an output artifact into the invocation's spool directory (`write-output`).
+    fn write_output(
+        &mut self,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<Self::Artifact, HostError>;
+
+    /// Register a named run output referencing a borrowed artifact (`emit-output`).
+    fn emit_output(&mut self, name: &str, art: &Self::Artifact) -> Result<(), HostError>;
+
+    /// Stream a progress update to Engine / Calcifer (`progress`).
+    fn progress(&mut self, stage: &str, fraction: Option<f32>, detail: Option<&str>);
+
+    /// Emit a structured log line (`log`).
+    fn log(&mut self, level: LogLevel, msg: &str);
+
+    /// Stream an intermediate preview image/frame (`report-preview`).
+    fn report_preview(&mut self, mime: &str, bytes: &[u8]) -> Result<(), HostError>;
+
+    /// Discover models, LoRAs, or tools matching `query_json` (`discover`).
+    fn discover(&mut self, query_json: &str) -> Result<String, HostError>;
+
+    /// Fetch the prompting/lineage guide JSON for `model` (`guide`).
+    fn guide(&mut self, model: &str) -> Result<String, HostError>;
 
     /// Typed JSON convenience wrapper around [`Host::call`].
     fn call_json<Req: Serialize, Resp: DeserializeOwned>(
         &mut self,
-        function: &str,
+        target: &str,
         request: &Req,
-    ) -> Result<Resp, String> {
-        let req_json = serde_json::to_string(request)
-            .map_err(|e| format!("failed to encode request for {function}: {e}"))?;
-        let resp_json = self.call(function, &req_json)?;
-        serde_json::from_str(&resp_json)
-            .map_err(|e| format!("failed to decode response from {function}: {e}"))
+        memo_key: Option<String>,
+    ) -> Result<(Resp, Vec<Self::Artifact>), HostError> {
+        let input_json = serde_json::to_string(request).map_err(|e| {
+            HostError::new(
+                "invalid_input",
+                format!("failed to encode request for {target}: {e}"),
+                false,
+            )
+        })?;
+        let out = self.call(CallSpec {
+            target: target.to_owned(),
+            input_json,
+            memo_key,
+        })?;
+        let resp = serde_json::from_str(&out.result_json).map_err(|e| {
+            HostError::new(
+                "invalid_response",
+                format!("failed to decode response from {target}: {e}"),
+                false,
+            )
+        })?;
+        Ok((resp, out.artifacts))
     }
 }
 

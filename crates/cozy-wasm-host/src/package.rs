@@ -344,9 +344,18 @@ pub trait PackageHostBackend: Send {
     }
 
     /// Register a named output referencing `artifact_id` and return the canonical ref.
-    fn emit_output(&mut self, _name: &str, artifact_id: &str) -> Result<String, HostError> {
+    fn emit_output(
+        &mut self,
+        _name: &str,
+        artifact_id: &str,
+        _media_type: &str,
+    ) -> Result<String, HostError> {
         Ok(artifact_id.to_owned())
     }
+
+    /// Called automatically when `write-output` writes a new spool artifact so backends can
+    /// record its exact `media_type` alongside `asset_ref`.
+    fn on_write_output(&mut self, _name: &str, _asset_ref: &str, _media_type: &str) {}
 
     /// Called automatically when the last guest RAII `artifact` handle for `artifact_id` drops.
     /// Backends use this to release un-emitted intermediate artifact leases early.
@@ -629,6 +638,14 @@ mod runtime {
             self.emitted_ids.insert(artifact_id.to_owned());
         }
 
+        fn has_live(&self, artifact_id: &str) -> bool {
+            self.ref_counts.contains_key(artifact_id)
+        }
+
+        fn is_emitted(&self, artifact_id: &str) -> bool {
+            self.emitted_ids.contains(artifact_id)
+        }
+
         /// Remove handle `rep`. Returns `Some((artifact_id, was_emitted))` when the last live
         /// handle referencing `artifact_id` is released.
         fn remove(&mut self, rep: u32) -> Option<(String, bool)> {
@@ -718,7 +735,9 @@ mod runtime {
             output: CallOutput,
         ) -> Result<wit_host::CallOutput, HostError> {
             let mut handles = Vec::with_capacity(output.artifacts.len());
-            for desc in output.artifacts {
+            let mut iter = output.artifacts.into_iter();
+            while let Some(desc) = iter.next() {
+                let id = desc.id.clone();
                 match self
                     .artifacts
                     .insert(desc.id, desc.media_type, ArtifactBacking::Backend)
@@ -726,8 +745,19 @@ mod runtime {
                     Ok(h) => handles.push(h),
                     Err(err) => {
                         for h in handles {
-                            if let Some((id, emitted)) = self.artifacts.remove(h.rep()) {
-                                self.backend.on_artifact_dropped(&id, emitted);
+                            if let Some((dropped_id, emitted)) = self.artifacts.remove(h.rep()) {
+                                self.backend.on_artifact_dropped(&dropped_id, emitted);
+                            }
+                        }
+                        let mut uninserted = BTreeSet::new();
+                        uninserted.insert(id);
+                        for rem in iter {
+                            uninserted.insert(rem.id);
+                        }
+                        for dropped_id in uninserted {
+                            if !self.artifacts.has_live(&dropped_id) {
+                                let emitted = self.artifacts.is_emitted(&dropped_id);
+                                self.backend.on_artifact_dropped(&dropped_id, emitted);
                             }
                         }
                         return Err(err);
@@ -1072,6 +1102,7 @@ mod runtime {
                 .insert(asset_ref.clone(), media_type.clone(), backing)
                 .map_err(wit_host::Error::from)?;
             self.artifacts.mark_emitted(&asset_ref);
+            self.backend.on_write_output(&name, &asset_ref, &media_type);
             self.total_output_bytes = next_total;
             self.outputs.push(Output {
                 output_id: name,
@@ -1113,7 +1144,7 @@ mod runtime {
                 })?;
             let canonical_ref = self
                 .backend
-                .emit_output(&name, &artifact_id)
+                .emit_output(&name, &artifact_id, &media_type)
                 .map_err(wit_host::Error::from)?;
             self.artifacts.mark_emitted(&artifact_id);
             if canonical_ref != artifact_id {

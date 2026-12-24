@@ -287,19 +287,83 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
             ),
         )
         .route(
-            "/v1/projects/{project}/runs/{run_id}/events",
-            get(|Path((_, id)): Path<(String, String)>| async move {
-                let said = |attempt: u32, delta: &str| json!({ "type": "output_text.delta", "attempt": attempt, "output_index": 0, "item_id": "texts/1", "delta": delta, "byte_offset": 0 });
-                let run = json!({ "id": id, "status": "completed", "target": "qwen3.5/ask", "result": { "texts": [ASKED] } });
-                // The run starts over partway, and what the second attempt said comes again, as to a client that reconnects.
-                let events = [said(1, "It isn't"), said(2, &ASKED[..12]), said(2, ASKED), json!({ "type": "run.completed", "sequence_number": 1, "run": run })];
-                let sse: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
-                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+            "/v1/projects",
+            get(|| async { Json(json!({ "projects": [{ "id": "proj-auto" }] })) }),
+        )
+        .route(
+            "/v1/projects/{project}/runs",
+            get(|State(st): State<Arc<MockServerState>>| async move {
+                let runs = st.runs.lock().unwrap().values().cloned().collect();
+                Json(RunList { runs })
             }),
         )
         .route(
+            "/v1/projects/{project}/runs/{run_id}",
+            get(
+                |State(st): State<Arc<MockServerState>>, Path((_, id)): Path<(String, String)>| async move {
+                    let run = st.runs.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                    Json(run)
+                },
+            ),
+        )
+        .route(
+            "/v1/projects/{project}/runs/{run_id}/events",
+            get(
+                |State(st): State<Arc<MockServerState>>, Path((_, id)): Path<(String, String)>| async move {
+                    if let Some(mut run) = st.runs.lock().unwrap().get(&id).cloned() {
+                        run.status = RunStatus::Completed;
+                        let ev1 = RunEvent {
+                            kind: "run.progress".into(),
+                            sequence_number: None,
+                            run: None,
+                            item: None,
+                            progress: Some(json!({ "stage": "generate", "fraction": 0.5 })),
+                            delta: None,
+                        };
+                        let ev2 = RunEvent {
+                            kind: "run.completed".into(),
+                            sequence_number: Some(2),
+                            run: Some(run),
+                            item: None,
+                            progress: None,
+                            delta: None,
+                        };
+                        let body = format!(
+                            "data: {}\n\nid: 2\ndata: {}\n\n",
+                            serde_json::to_string(&ev1).unwrap(),
+                            serde_json::to_string(&ev2).unwrap(),
+                        );
+                        return ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body);
+                    }
+                    let said = |attempt: u32, delta: &str| json!({ "type": "output_text.delta", "attempt": attempt, "output_index": 0, "item_id": "texts/1", "delta": delta, "byte_offset": 0 });
+                    let run = json!({ "id": id, "status": "completed", "target": "qwen3.5/ask", "result": { "texts": [ASKED] } });
+                    // The run starts over partway, and what the second attempt said comes again, as to a client that reconnects.
+                    let events = [said(1, "It isn't"), said(2, &ASKED[..12]), said(2, ASKED), json!({ "type": "run.completed", "sequence_number": 1, "run": run })];
+                    let sse: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+                },
+            ),
+        )
+        .route(
+            "/v1/projects/{project}/runs/{run_id}/cancel",
+            post(
+                |State(st): State<Arc<MockServerState>>, Path((_, id)): Path<(String, String)>| async move {
+                    let mut guard = st.runs.lock().unwrap();
+                    let run = guard.get_mut(&id).expect("run exists");
+                    run.status = RunStatus::Canceled;
+                    Json(run.clone())
+                },
+            ),
+        )
+        .route(
             "/v1/projects/{project}/runs/{run_id}/outputs/{name}",
-            get(|| async { (StatusCode::OK, b"\x89PNG-MOCK".to_vec()) }),
+            get(|Path((_, _, name)): Path<(String, String, String)>| async move {
+                if name == "final" {
+                    (StatusCode::OK, b"RUN_OUTPUT_BYTES".to_vec())
+                } else {
+                    (StatusCode::OK, b"\x89PNG-MOCK".to_vec())
+                }
+            }),
         )
         .route(
             "/v1/artifacts/release",
@@ -326,63 +390,12 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
         )
         .route(
             "/v1/runs",
-            get(|State(st): State<Arc<MockServerState>>| async move {
-                let runs = st.runs.lock().unwrap().values().cloned().collect();
-                Json(RunList { runs })
+            get(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "not_in_a_project", "message": "Ask a project for its runs." } })),
+                )
             }),
-        )
-        .route(
-            "/v1/runs/{id}",
-            get(|State(st): State<Arc<MockServerState>>, Path(id): Path<String>| async move {
-                let run = st.runs.lock().unwrap().get(&id).cloned().unwrap_or_default();
-                Json(run)
-            }),
-        )
-        .route(
-            "/v1/runs/{id}/events",
-            get(
-                |State(st): State<Arc<MockServerState>>, Path(id): Path<String>| async move {
-                    let mut run = st.runs.lock().unwrap().get(&id).cloned().unwrap_or_default();
-                    run.status = RunStatus::Completed;
-                    let ev1 = RunEvent {
-                        kind: "run.progress".into(),
-                        sequence_number: None,
-                        run: None,
-                        item: None,
-                        progress: Some(json!({ "stage": "generate", "fraction": 0.5 })),
-                        delta: None,
-                    };
-                    let ev2 = RunEvent {
-                        kind: "run.completed".into(),
-                        sequence_number: Some(2),
-                        run: Some(run),
-                        item: None,
-                        progress: None,
-                        delta: None,
-                    };
-                    let body = format!(
-                        "data: {}\n\nid: 2\ndata: {}\n\n",
-                        serde_json::to_string(&ev1).unwrap(),
-                        serde_json::to_string(&ev2).unwrap(),
-                    );
-                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body)
-                },
-            ),
-        )
-        .route(
-            "/v1/runs/{id}/cancel",
-            post(
-                |State(st): State<Arc<MockServerState>>, Path(id): Path<String>| async move {
-                    let mut guard = st.runs.lock().unwrap();
-                    let run = guard.get_mut(&id).expect("run exists");
-                    run.status = RunStatus::Canceled;
-                    Json(run.clone())
-                },
-            ),
-        )
-        .route(
-            "/v1/runs/{id}/outputs/{name}",
-            get(|| async { (StatusCode::OK, b"RUN_OUTPUT_BYTES".to_vec()) }),
         )
         .with_state(Arc::clone(&state));
 
@@ -569,6 +582,8 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
         .unwrap();
     assert_eq!(done.status, RunStatus::Completed);
     assert_eq!(seen_events.len(), 2);
+    let fetched = ctx.runs().get(&launched.id).await.unwrap();
+    assert_eq!(fetched.id, launched.id);
     let out_bytes = ctx
         .runs()
         .download_output(&launched.id, "final")
@@ -577,4 +592,26 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
     assert_eq!(out_bytes, b"RUN_OUTPUT_BYTES");
     let canceled = ctx.runs().cancel(&launched.id).await.unwrap();
     assert_eq!(canceled.status, RunStatus::Canceled);
+
+    // 7. Auto-discovered project (no explicit `with_project`) still uses project-scoped routes
+    //    for `.wasm` upload, submit, list, get, watch, output download, and cancel.
+    let auto_ctx = CozyCtx::from_config(ClientConfig::default().with_base_url(&base_url))
+        .expect("build auto-discover CozyCtx");
+    let auto_launched = auto_ctx
+        .runs()
+        .submit_wasm_bytes(
+            &valid_wasm,
+            LaunchWasmRunOptions {
+                name: Some("auto.wasm".into()),
+                entrypoint: Some("heroShot".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_launched.target, "heroShot");
+    let auto_list = auto_ctx.runs().list(None).await.unwrap();
+    assert!(auto_list.runs.iter().any(|r| r.id == auto_launched.id));
+    let auto_got = auto_ctx.runs().get(&auto_launched.id).await.unwrap();
+    assert_eq!(auto_got.id, auto_launched.id);
 }
