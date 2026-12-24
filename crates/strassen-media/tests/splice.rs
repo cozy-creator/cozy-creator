@@ -141,10 +141,10 @@ fn a_retake_changes_only_its_own_time() {
     ] {
         let mut source = clip(dir.path(), "source.mp4", &made);
         if name.ends_with(".mpg") {
-            // Less its encoder's lead-in, the sound is `SOUND` from the file's start on.
+            // Both end at 6 s. Less its encoder's lead-in, the sound is `SOUND` from the file's start on.
+            let picture = ["-t", "6", "-fps_mode", "passthrough", "-c:v", "mpeg2video", "-q:v", "2"];
             let sound = ["-af", "atrim=start_sample=481", "-c:a", "mp2", "-b:a", "384k"];
-            let picture = ["-fps_mode", "passthrough", "-c:v", "mpeg2video", "-q:v", "2"];
-            source = late_picture(&source, "0.2", "source.mpg", &[picture, sound].concat());
+            source = late_picture(&source, "0.2", "source.mpg", &[&picture[..], &sound].concat());
         }
         let was = Mp4Reader::probe(&source).unwrap();
         let end_s = if to_the_end { 6.0 + 1.0 / 24.0 } else { 4.5 };
