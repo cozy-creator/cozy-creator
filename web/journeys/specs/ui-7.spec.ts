@@ -95,11 +95,11 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     expect(takes("shot_2")).toBe(1)
     await shots.snap(page, "rendered")
 
-    // 4. It sees what it made.
-    await ask(page, "Look at the picture shot_2 has now. Is it day or night in it? One word.")
+    // 4. It sees what it made: what's asked isn't in any prompt.
+    await ask(page, "Look at the picture shot_2 has now. Is the cabin in its left half, its right half or the middle? One word.")
     await done(page)
     await expect(did(page).filter({ hasText: "Looked at shot_2 take 1" })).not.toHaveCount(0)
-    await expect(turns(page).last().locator(".chat-answer .md")).toContainText(/night/i)
+    await expect(turns(page).last().locator(".chat-answer .md")).toContainText(/left|right|middle|cent/i)
     await shots.snap(page, "looked")
 
     // 5. Undo takes back its edit, and says whose it was.
