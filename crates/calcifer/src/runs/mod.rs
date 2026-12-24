@@ -1333,8 +1333,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
-        Resolved::Release { package, card, .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, package, &card.release, &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
+        Resolved::Release { .. } if set.len() > 1 || estimates || one => {
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -1370,8 +1370,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
             offers = offered;
         }
-        Resolved::Release { package, card, .. } if should_consider_instead_of_renting(&on, ask.gpus) => {
-            let run = Weighed { project: ask.project.as_deref(), hub: &hub, package, release: &card.release, function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
+        Resolved::Release { .. } if should_consider_instead_of_renting(&on, ask.gpus) => {
+            let run = Weighed { project: ask.project.as_deref(), hub: &hub, read: resolved.package(), function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
             if let Some((machine, said, offered)) = instead_of_renting(api, run).await {
                 // Not what was asked: said as a warning, which every client shows.
                 notes.push(Note { level: NoteLevel::Warning, message: format!("{named}: {said}") });
@@ -1416,8 +1416,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
 struct Weighed<'a> {
     project: Option<&'a str>,
     hub: &'a str,
-    package: &'a str,
-    release: &'a str,
+    read: crate::project::Package,
     function: &'a str,
     spec: &'a v1::RunSpec,
     size: v1::JobSize,
@@ -1440,7 +1439,7 @@ async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, Str
         return None;
     }
     let input: Option<serde_json::Value> = run.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
-    let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, run.package, run.release, run.function, input.as_ref(), &run.spec.models, run.size.clone(), run.gpus, run.gpu, 1, false, &[]).await;
+    let (chosen, offers, _) = crate::project::run_on(api, &set, run.hub, &run.read, run.function, input.as_ref(), &run.spec.models, run.size.clone(), run.gpus, run.gpu, 1, false, &[]).await;
     let (chosen, _) = chosen.ok()?;
     let offer = offers.first()?.iter().find(|offer| offer.machine == chosen && offer.fits)?.clone();
     let rental = api.machines.new_rental(run.hub, run.spec).await.ok()?;
@@ -1448,7 +1447,7 @@ async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, Str
     // Its time on that card: this computer's runs there, else its release's benchmarks (cl-1024). A machine whose finish is known wins
     // over a rental whose time is unknown, and one whose finish is unknown never over a rental's known one (Paul, 11-19); with both
     // unknown, what is up now goes before a new rental.
-    let target = format!("{}/{}@{}", run.package, run.function, run.release);
+    let target = run.read.estimated(run.function);
     let one_ms = api.calcifer.typical_ms(&target, &way.card, &run.size).map(|(ms, _)| ms);
     let prepare_ms = api::estimate::prepare_ms(false, rental.weight_bytes, api::estimate::LINK, 0.0);
     let now = crate::store::now_ms();

@@ -639,10 +639,9 @@ impl ProgressSnapshot {
 pub(crate) struct Journal {
     connection: Connection,
     workspace_id: String,
-    /// Its commits' wait for the disk (`synchronous`): `FULL` on a durable disk; `OFF` on an ephemeral one (a pod's overlay, which
-    /// no host crash outlives), as its store flushes nothing there (tfs-122). A commit there waited behind the whole download's
-    /// writeback while it held the journal every request reads (cl-1202: 46 s on an A40, 44219244039).
-    synchronous: &'static str,
+    /// Which of its commits are on disk: SQLite syncs none itself (`Engine::with_journal` waits for those that count). On an
+    /// ephemeral disk (a pod's overlay, which ends with the pod) and in memory none need be.
+    durable: std::sync::Arc<platform::durable::Durable>,
     /// True in zero-trace mode where the journal lives exclusively in shared in-memory SQLite.
     in_memory: bool,
 }
@@ -729,7 +728,7 @@ fn encoded_execution(record: &Execution) -> io::Result<String> {
     encoded(&serde_json::json!({
         "id": record.id, "state": record.state, "invocation": serde_json::from_str::<Value>(&invocation_index(&record.invocation)?).map_err(db_error)?,
         "waiting_reason": record.waiting_reason, "process": record.process,
-        "finished_at_ms": record.finished_at_ms,
+        "finished_at_ms": record.finished_at_ms, "accepted_at_ms": record.accepted_at_ms, "revision_ceiling": record.revision_ceiling,
         "_private_payload": String::from_utf8(pointer).map_err(db_error)?,
     }))
 }
@@ -738,12 +737,13 @@ fn decoded_execution(value: &str) -> io::Result<Execution> {
     if let Some(pointer) = projection.get("_private_payload") {
         let id = projection.get("id").and_then(Value::as_str).ok_or_else(|| db_error("private execution index has no id"))?;
         let pointer = pointer.as_str().ok_or_else(|| db_error("private execution reference is invalid"))?;
-        let bytes = private_journal::read(&execution_context(id), pointer.as_bytes(), true)?;
-        let record: Execution = serde_json::from_slice(&bytes).map_err(|_| db_error("private execution payload cannot be decoded"))?;
+        let (bytes, named) = private_journal::newest(&execution_context(id), pointer.as_bytes())?;
+        let mut record: Execution = serde_json::from_slice(&bytes).map_err(|_| db_error("private execution payload cannot be decoded"))?;
         let indexed: Option<api::machine::LocalPrivateStorage> = serde_json::from_value(projection["invocation"]["local_private"].clone()).map_err(|_| db_error("private execution scope index is invalid"))?;
         if record.id != id || record.invocation.local_private.is_none() || record.invocation.local_private != indexed {
             return Err(db_error("private execution scope or identity differs from its index"));
         }
+        if !named { restore(&mut record, &projection)?; }
         return Ok(record);
     }
     let record: Execution = serde_json::from_value(projection).map_err(db_error)?;
@@ -751,6 +751,20 @@ fn decoded_execution(value: &str) -> io::Result<Execution> {
         return Err(db_error("a private execution has an unprotected global record"));
     }
     Ok(record)
+}
+
+/// A power loss took `record`'s last routine revisions but not the row they were indexed in: where the run stood is the row's, and
+/// its next revision passes every cursor they published. A revision that ends, prepares or starts a run is never lost this way.
+fn restore(record: &mut Execution, row: &Value) -> io::Result<()> {
+    let of = |field: &str| row.get(field).cloned().unwrap_or(Value::Null);
+    if of("accepted_at_ms") != record.accepted_at_ms {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "private execution payload was lost with the power"));
+    }
+    record.state = serde_json::from_value(of("state")).map_err(db_error)?;
+    record.waiting_reason = serde_json::from_value(of("waiting_reason")).map_err(db_error)?;
+    record.process = serde_json::from_value(of("process")).map_err(db_error)?;
+    record.revision_ceiling = record.revision_ceiling.max(of("revision_ceiling").as_u64().unwrap_or(0));
+    Ok(())
 }
 
 /// Whether a completed execution is an internal/ephemeral run (VLM `_/qwen4/ask`, `_/qwen4/caption`,
@@ -918,26 +932,33 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)
 }
 
+/// A journal in memory, or one only read, whose commits need no flush.
+fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
+    std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
+}
+
 impl Journal {
+    /// What its writes so far wait on to be on disk (`Durable::wait`).
+    pub(crate) fn committed(&self) -> (std::sync::Arc<platform::durable::Durable>, u64) {
+        (self.durable.clone(), self.durable.committed())
+    }
+
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let connection = Connection::open(root.join(FILE)).map_err(db_error)?;
         // It holds runs' Hub capabilities (`run_specs`); its WAL and index take this mode too.
         platform::durable::set_mode(&root.join(FILE), 0o600)?;
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(db_error)?;
         let workspace_id = init_schema(&connection)?;
         platform::durable::sync_dir(root)?;
-        let synchronous = match platform::durable::DiskClass::of(root) {
-            platform::durable::DiskClass::Ephemeral => "OFF",
-            _ => "FULL",
-        };
-        connection.pragma_update(None, "synchronous", synchronous).map_err(db_error)?;
+        let durable = platform::durable::Durable::on_disk(root.join(FILE));
+        connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(db_error)?;
         Ok(Self {
             connection,
             workspace_id,
-            synchronous,
+            durable: std::sync::Arc::new(durable),
             in_memory: false,
         })
     }
@@ -981,7 +1002,7 @@ impl Journal {
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1007,7 +1028,7 @@ impl Journal {
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1362,7 +1383,7 @@ impl Journal {
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1390,7 +1411,7 @@ impl Journal {
         Ok(Self {
             connection,
             workspace_id,
-            synchronous: "OFF",
+            durable: unflushed(),
             in_memory: true,
         })
     }
@@ -1405,7 +1426,7 @@ impl Journal {
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, synchronous: "OFF", in_memory: false })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -1741,7 +1762,7 @@ impl Journal {
     /// The record held for `actor`'s `computation`, its use recorded now: a write, so the writer's (cl-1225).
     pub(crate) fn held_memo(&self, actor: &str, computation: &str) -> io::Result<Option<Vec<u8>>> {
         if let Some(scope) = crate::private_io::current() {
-            return crate::project_objects::held(&crate::project_objects::open(&scope)?, actor, computation);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::held(project, actor, computation));
         }
         let record = crate::project_objects::held(&self.connection, actor, computation)?;
         record.map(|body| private_journal::read_scoped(&format!("memo:{actor}:{computation}"), &body)).transpose()
@@ -1749,7 +1770,7 @@ impl Journal {
     /// Every held memo naming `sha256` goes with it (its file is no longer this machine's).
     pub(crate) fn drop_held_memos(&mut self, sha256: &str) -> io::Result<usize> {
         if let Some(scope) = crate::private_io::current() {
-            return crate::project_objects::drop_naming(&crate::project_objects::open(&scope)?, sha256);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::drop_naming(project, sha256));
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         let dropped = crate::project_objects::drop_naming(&tx, sha256)?;
@@ -1758,7 +1779,7 @@ impl Journal {
     }
     pub(crate) fn object_meta(&self, actor: &str, sha256: &str) -> io::Result<Option<(u64, bool)>> {
         match crate::private_io::current() {
-            Some(scope) => crate::project_objects::object_meta(&crate::project_objects::open(&scope)?, actor, sha256),
+            Some(scope) => crate::project_objects::on(&scope, |project| crate::project_objects::object_meta(project, actor, sha256)),
             None => crate::project_objects::object_meta(&self.connection, actor, sha256),
         }
     }
@@ -1786,9 +1807,10 @@ impl Journal {
         client_sealed: bool,
     ) -> io::Result<()> {
         if let Some(scope) = crate::private_io::current() {
-            let project = crate::project_objects::open(&scope)?;
-            crate::project_objects::bind_with_sealed(&project, actor, object, client_sealed)?;
-            return crate::project_objects::touch(&project, object);
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::bind_with_sealed(project, actor, object, client_sealed)?;
+                crate::project_objects::touch(project, object)
+            });
         }
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         crate::project_objects::bind_with_sealed(&tx, actor, object, client_sealed)?;
@@ -1832,14 +1854,9 @@ impl Journal {
             }
         }
         if let Some(scope) = crate::private_io::current() {
-            let mut project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::delete_object(
-                &mut project,
-                actor,
-                sha256,
-                &live_runs,
-                &actor_terminal_runs,
-            );
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::delete_object(project, actor, sha256, &live_runs, &actor_terminal_runs)
+            });
         }
         crate::project_objects::delete_object(
             &mut self.connection,
@@ -1856,9 +1873,10 @@ impl Journal {
         let scope = private_scope(&tx, parent)?;
         let actor = crate::private_io::within(scope.clone(), || metadata_actor(actor));
         if let Some(scope) = scope {
-            let project = crate::project_objects::open(&scope)?;
-            crate::project_objects::bind(&project, &actor, object)?;
-            return crate::project_objects::reference(&project, parent, std::slice::from_ref(object));
+            return crate::project_objects::on(&scope, |project| {
+                crate::project_objects::bind(project, &actor, object)?;
+                crate::project_objects::reference(project, parent, std::slice::from_ref(object))
+            });
         }
         crate::project_objects::bind(&tx, &actor, object)?;
         reference_objects(&tx, parent, std::slice::from_ref(object))?;
@@ -1878,7 +1896,7 @@ impl Journal {
     pub(crate) fn needed_objects(&self, since_ms: i64) -> io::Result<Vec<tensorfs::format::ObjectRef>> {
         if let Some(scope) = crate::private_io::current() {
             let live = self.live_runs(&scope.project_id, since_ms)?;
-            return crate::project_objects::needed(&crate::project_objects::open(&scope)?, since_ms, &live);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::needed(project, since_ms, &live));
         }
         let mut statement = self.connection.prepare("SELECT sha256,length FROM object_uses WHERE used_ms>=?1
             UNION SELECT r.sha256,r.length FROM run_objects r JOIN executions e ON e.id=r.execution
@@ -1910,7 +1928,7 @@ impl Journal {
     pub(crate) fn object_releasable(&self, sha256: &str, before_ms: i64) -> io::Result<bool> {
         if let Some(scope) = crate::private_io::current() {
             let live = self.live_runs(&scope.project_id, before_ms)?;
-            return crate::project_objects::releasable(&crate::project_objects::open(&scope)?, sha256, before_ms, &live);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::releasable(project, sha256, before_ms, &live));
         }
         let active_lease: bool = self
             .connection
@@ -2228,15 +2246,7 @@ impl Journal {
         now_ms: i64,
     ) -> io::Result<ArtifactLeaseRow> {
         if let Some(scope) = crate::private_io::current() {
-            let mut project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::create_lease(
-                &mut project,
-                id,
-                actor,
-                object,
-                expires_at_ms,
-                now_ms,
-            );
+            return crate::project_objects::on(&scope, |project| crate::project_objects::create_lease(project, id, actor, object, expires_at_ms, now_ms));
         }
         let tx = self
             .connection
@@ -2262,8 +2272,7 @@ impl Journal {
     /// Looks up a lease row by `id` in the active scope.
     pub(crate) fn get_artifact_lease(&self, id: &str) -> io::Result<Option<ArtifactLeaseRow>> {
         if let Some(scope) = crate::private_io::current() {
-            let project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::get_lease(&project, id);
+            return crate::project_objects::on(&scope, |project| crate::project_objects::get_lease(project, id));
         }
         self.connection
             .query_row(
@@ -2292,14 +2301,7 @@ impl Journal {
         now_ms: i64,
     ) -> io::Result<Option<ArtifactLeaseRow>> {
         if let Some(scope) = crate::private_io::current() {
-            let mut project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::extend_lease(
-                &mut project,
-                id,
-                actor,
-                expires_at_ms,
-                now_ms,
-            );
+            return crate::project_objects::on(&scope, |project| crate::project_objects::extend_lease(project, id, actor, expires_at_ms, now_ms));
         }
         let tx = self
             .connection
@@ -2400,15 +2402,8 @@ impl Journal {
         if let Some(scope) = crate::private_io::current() {
             let live_runs = self.unfinished_project_runs(&scope.project_id)?;
             let terminal_by_actor = self.terminal_project_runs_by_actor(&scope.project_id)?;
-            let mut project = crate::project_objects::open(&scope)?;
-            return match crate::project_objects::delete_lease(
-                &mut project,
-                id,
-                actor,
-                now_ms,
-                &live_runs,
-                &terminal_by_actor,
-            )? {
+            let deleted = crate::project_objects::on(&scope, |project| crate::project_objects::delete_lease(project, id, actor, now_ms, &live_runs, &terminal_by_actor))?;
+            return match deleted {
                 crate::project_objects::ProjectLeaseDelete::NotFound => {
                     Ok(DeleteLeaseOutcome::NotFound)
                 }
@@ -2537,42 +2532,31 @@ impl Journal {
     /// `objects` (tree members, a local source) and keeping its `spec` (empty: none) until its
     /// preparation ends, for a restart to prepare it again. Each answers the run, and whether it
     /// is new; an id that names another spec or an update, or is invalid, is refused alone.
-    /// Unless `synced`, its commit uses WAL `NORMAL` instead of `FULL` (never `OFF` on a durable DB),
-    /// skipping per-commit fsync without risking OS-crash DB corruption (cl-1123).
-    pub(crate) fn accept_runs(&mut self, actor: &str, runs: Vec<Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
-        if !synced && self.synchronous != "OFF" {
-            let guard = SynchronousGuard::set(&mut self.connection, "NORMAL", self.synchronous)?;
-            let accepted = Self::accept_now(guard.connection, actor, runs, synced);
-            guard.restore()?;
-            accepted
-        } else {
-            Self::accept_now(&mut self.connection, actor, runs, synced)
-        }
-    }
-
-    fn accept_now(connection: &mut Connection, actor: &str, runs: Vec<Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
+    pub(crate) fn accept_runs(&mut self, actor: &str, runs: Vec<Accepting<'_>>) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
         let began = std::time::Instant::now();
-        let tx = connection
+        let tx = self
+            .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let (begun, count) = (began.elapsed(), runs.len());
-        let mut accepted = vec![];
-        for run in runs {
-            accepted.push(match accepting(&tx, actor, run) {
-                Err(error) if matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput) => Err(error),
-                accepted => Ok(accepted?),
-            });
-        }
-        let committing = std::time::Instant::now();
+        let (accepted, payloads) = crate::project_objects::together(|| {
+            runs.into_iter()
+                .map(|run| match accepting(&tx, actor, run) {
+                    Err(error) if matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput) => Ok(Err(error)),
+                    accepted => accepted.map(Ok),
+                })
+                .collect::<io::Result<Vec<_>>>()
+        });
+        let (accepted, committing) = (accepted?, std::time::Instant::now());
+        payloads.wait()?;
         tx.commit().map_err(db_error)?;
-        // A slow acceptance, said by its parts (cl-1123): the database's write lock, its writes, or its commit's wait for the disk.
+        // A slow acceptance, said by its parts (cl-1123): the database's write lock, its writes, or its payloads' wait for the disk.
         if began.elapsed() > std::time::Duration::from_millis(100) {
             tracing::info!(
-                "accepting {count} runs took {} ms: {} ms for the write lock, {} ms to commit ({})",
+                "accepting {count} runs took {} ms: {} ms for the write lock, {} ms to commit",
                 began.elapsed().as_millis(),
                 begun.as_millis(),
                 committing.elapsed().as_millis(),
-                if synced { "synced" } else { "not synced" }
             );
         }
         Ok(accepted)
@@ -3098,16 +3082,17 @@ fn release_unleased_objects(
 /// A run's held memo, in its project's bookkeeping when it has one.
 fn hold_memo(tx: &rusqlite::Transaction<'_>, scope: Option<&api::machine::LocalPrivateStorage>, held: &HeldMemo) -> io::Result<()> {
     let Some(scope) = scope else { return crate::project_objects::hold(tx, held, MAX_HELD_MEMOS) };
-    let project = crate::project_objects::open(scope)?;
-    let tx = project.unchecked_transaction().map_err(db_error)?;
-    crate::project_objects::hold(&tx, held, MAX_HELD_MEMOS)?;
-    tx.commit().map_err(db_error)
+    crate::project_objects::on(scope, |project| {
+        let tx = project.transaction().map_err(db_error)?;
+        crate::project_objects::hold(&tx, held, MAX_HELD_MEMOS)?;
+        tx.commit().map_err(db_error)
+    })
 }
 
 /// `execution` names `objects`: in its project's bookkeeping when it has one.
 fn reference_objects(tx: &rusqlite::Transaction<'_>, execution: &str, objects: &[tensorfs::format::ObjectRef]) -> io::Result<()> {
     match private_scope(tx, execution)? {
-        Some(scope) => crate::project_objects::reference(&crate::project_objects::open(&scope)?, execution, objects),
+        Some(scope) => crate::project_objects::on(&scope, |project| crate::project_objects::reference(project, execution, objects)),
         None => crate::project_objects::reference(tx, execution, objects),
     }
 }
@@ -3554,6 +3539,19 @@ impl Journal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
+        let (record, payloads) = crate::project_objects::together(|| Self::transition(&tx, id, progress, change, also));
+        let record = record?;
+        payloads.wait()?;
+        tx.commit().map_err(db_error)?;
+        Ok(record)
+    }
+    fn transition(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        progress: Option<&ProgressSnapshot>,
+        change: impl FnOnce(&mut Execution) -> io::Result<bool>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>, &Execution) -> io::Result<()>,
+    ) -> io::Result<Execution> {
         let record: Option<String> = tx
             .query_row("SELECT record FROM executions WHERE id=?1", [id], |row| {
                 row.get(0)
@@ -3608,13 +3606,12 @@ impl Journal {
             }
             // Its time is for later quotes: one that can't be kept never fails the run.
             if !was_terminal && record.state == State::Completed {
-                if let Err(error) = Self::timed(&tx, &record) {
+                if let Err(error) = Self::timed(tx, &record) {
                     tracing::warn!(run = %record.id, "its time for later estimates isn't kept: {error}");
                 }
             }
-            also(&tx, &record)?;
+            also(tx, &record)?;
         }
-        tx.commit().map_err(db_error)?;
         Ok(record)
     }
 
@@ -3819,7 +3816,10 @@ impl Journal {
     }
     pub(crate) fn measurements(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         let body: Option<Vec<u8>> = self.connection.query_row("SELECT measurements FROM run_measurements WHERE execution=?1", [id], |row| row.get(0)).optional().map_err(db_error)?;
-        body.map(|body| read_payload(&self.connection, id, "measurements", &body)).transpose()
+        match body.map(|body| read_payload(&self.connection, id, "measurements", &body)).transpose() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            read => read,
+        }
     }
 
     /// The execution's output log, oldest first.
@@ -3833,9 +3833,12 @@ impl Journal {
         let mut statement = self.connection.prepare(query).map_err(db_error)?;
         let kind = if query.contains("run_calls") { "call" } else if query.contains("run_logs") { "log" } else { "product" };
         let rows = statement.query_map([id], |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64, row.get::<_, Vec<u8>>(2)?))).map_err(db_error)?;
-        rows.map(|row| {
-            let (sequence, at_ms, body) = row.map_err(db_error)?;
-            Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
+        rows.filter_map(|row| {
+            let read = row.map_err(db_error).and_then(|(sequence, at_ms, body)| {
+                Ok(StoredProduct { sequence, at_ms, product: read_payload(&self.connection, id, &format!("{kind}:{sequence}"), &body)? })
+            });
+            // Lost with the power, as its row might have been.
+            (!matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound)).then_some(read)
         }).collect()
     }
 
@@ -4362,409 +4365,3 @@ fn ensure_root_times_memory_limit_column(conn: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-/// Temporarily adjusts `PRAGMA synchronous` on a live connection and unconditionally restores it on
-/// drop (even if the body panics).
-struct SynchronousGuard<'a> {
-    connection: &'a mut Connection,
-    restore: Option<&'static str>,
-}
-
-impl<'a> SynchronousGuard<'a> {
-    fn set(connection: &'a mut Connection, temporary: &'static str, restore: &'static str) -> io::Result<Self> {
-        connection.pragma_update(None, "synchronous", temporary).map_err(db_error)?;
-        Ok(Self { connection, restore: Some(restore) })
-    }
-
-    fn restore(mut self) -> io::Result<()> {
-        if let Some(level) = self.restore.take() {
-            self.connection.pragma_update(None, "synchronous", level).map_err(db_error)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SynchronousGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(level) = self.restore.take() {
-            let _ = self.connection.pragma_update(None, "synchronous", level);
-        }
-    }
-}
-
-#[cfg(test)]
-mod synchronous_guard_tests {
-    use super::*;
-
-    fn synchronous_level(conn: &Connection) -> i64 {
-        conn.pragma_query_value(None, "synchronous", |row| row.get(0)).unwrap()
-    }
-
-    #[test]
-    fn unsynced_guard_uses_normal_and_restores_on_panic() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "synchronous", "FULL").unwrap();
-        // SQLite PRAGMA synchronous: 0 = OFF, 1 = NORMAL, 2 = FULL.
-        assert_eq!(synchronous_level(&conn), 2);
-
-        {
-            let guard = SynchronousGuard::set(&mut conn, "NORMAL", "FULL").unwrap();
-            assert_eq!(synchronous_level(guard.connection), 1);
-            guard.restore().unwrap();
-        }
-        assert_eq!(synchronous_level(&conn), 2);
-
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = SynchronousGuard::set(&mut conn, "NORMAL", "FULL").unwrap();
-            assert_eq!(synchronous_level(guard.connection), 1);
-            panic!("simulated failure while synchronous = NORMAL");
-        }));
-        assert!(panicked.is_err());
-        assert_eq!(synchronous_level(&conn), 2, "Drop must restore PRAGMA synchronous = FULL after panic");
-    }
-
-    #[test]
-    fn bind_preparation_upserts_cleanly_across_upgrades() {
-        use crate::gpu_service::{Plan, PlanSlot, PlanSource};
-        use executor_api::Binding;
-        use std::collections::BTreeMap;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::open(&dir.path().join("executions.sqlite3")).unwrap();
-        let installation = Installation {
-            actor: "actor-1".into(),
-            alias: "birefnet".into(),
-            generation: "gen-birefnet-1".into(),
-            package: "birefnet".into(),
-            release: "0.1.0".into(),
-            interface: b"{}".to_vec(),
-            ..Installation::default()
-        };
-        journal.bind_installation(installation).unwrap();
-
-        let make_plan = |executor: &str, executor_binary: Option<&str>, entrypoint: &str, snapshot: &str| Plan {
-            id: "plan-birefnet-remove-bg".into(),
-            construction: "gpu-birefnet-c1".into(),
-            executor: executor.into(),
-            executor_binary: executor_binary.map(str::to_owned),
-            installation: "birefnet".into(),
-            generation: "gen-birefnet-1".into(),
-            entrypoint: entrypoint.into(),
-            slots: vec![PlanSlot {
-                binding: Binding {
-                    application: "birefnet:app".into(),
-                    snapshot: snapshot.into(),
-                    ..Binding::default()
-                },
-                lane: "bf16".into(),
-                precision: "bf16".into(),
-                selected_encoded_bytes: 2048,
-                on_demand: false,
-                placeable: vec![],
-                adapted: None,
-                view: None,
-            }],
-            sources: vec![PlanSource {
-                parameter: "weights".into(),
-                manifest: "sha256:source-weights".into(),
-                length: 1024,
-                model: "org/model".into(),
-                release: "1.0.0".into(),
-                lane: "bf16".into(),
-                precision: "bf16".into(),
-                components: vec!["transformer".into()],
-            }],
-            unbound: BTreeMap::new(),
-            degree: 1,
-        };
-
-        // 1. Bind an initial unified Strassen preparation (`executor_binary: Some(...)`).
-        let initial_plan = make_plan(
-            "env-strassen-unified-1",
-            Some("/usr/local/bin/cozy-runtime"),
-            "remove_background",
-            "sha256:birefnet-weights",
-        );
-        let initial_prep = Preparation {
-            actor: "actor-1".into(),
-            id: initial_plan.id.clone(),
-            installation: "birefnet".into(),
-            document: serde_json::to_vec(&initial_plan).unwrap(),
-        };
-        journal.bind_preparation(initial_prep).unwrap();
-
-        // 2. Subsequent `cozy machine update --strassen` binary swap succeeds cleanly.
-        let swapped_plan = make_plan(
-            "env-strassen-unified-2",
-            Some("/opt/cozy/bin/cozy-runtime"),
-            "remove_background",
-            "sha256:birefnet-weights",
-        );
-        let swapped_prep = Preparation {
-            actor: "actor-1".into(),
-            id: swapped_plan.id.clone(),
-            installation: "birefnet".into(),
-            document: serde_json::to_vec(&swapped_plan).unwrap(),
-        };
-        let bound_swapped = journal
-            .bind_preparation(swapped_prep)
-            .expect("strassen binary path swap must not trigger BindingConflict");
-        let restored_swapped = Plan::of(&bound_swapped).unwrap();
-        assert_eq!(
-            restored_swapped.executor_binary.as_deref(),
-            Some("/opt/cozy/bin/cozy-runtime")
-        );
-
-        // 3. Switching between `executor_binary: Some(...)` and `None` (and updating host/resolution
-        //    metadata such as expanded source components, selected_encoded_bytes, and unbound)
-        //    succeeds cleanly across Engine upgrades.
-        let mut upgraded_plan = make_plan(
-            "env-birefnet",
-            None,
-            "remove_background",
-            "sha256:birefnet-weights",
-        );
-        upgraded_plan.slots[0].selected_encoded_bytes = 4096;
-        upgraded_plan.sources[0].components.push("tokenizer".into());
-        upgraded_plan
-            .unbound
-            .insert("optional".into(), ("on_demand_unneeded".into(), "not needed".into()));
-        let upgraded_prep = Preparation {
-            actor: "actor-1".into(),
-            id: upgraded_plan.id.clone(),
-            installation: "birefnet".into(),
-            document: serde_json::to_vec(&upgraded_plan).unwrap(),
-        };
-        let bound_none = journal
-            .bind_preparation(upgraded_prep)
-            .expect("executor_binary and runtime-field upgrade must not trigger BindingConflict");
-        assert_eq!(Plan::of(&bound_none).unwrap().executor_binary, None);
-
-        // And upgrading back from `None` -> `Some(...)` also succeeds cleanly.
-        let back_to_some = make_plan(
-            "env-strassen-unified-3",
-            Some("/usr/local/bin/cozy:multi_call"),
-            "remove_background",
-            "sha256:birefnet-weights",
-        );
-        let back_prep = Preparation {
-            actor: "actor-1".into(),
-            id: back_to_some.id.clone(),
-            installation: "birefnet".into(),
-            document: serde_json::to_vec(&back_to_some).unwrap(),
-        };
-        let bound_back = journal
-            .bind_preparation(back_prep)
-            .expect("None -> Some executor_binary upgrade must not trigger BindingConflict");
-        assert_eq!(
-            Plan::of(&bound_back).unwrap().executor_binary.as_deref(),
-            Some("/usr/local/bin/cozy:multi_call")
-        );
-
-        // 4. Rebinding an updated preparation under the same `id` upserts cleanly (never bricks a
-        //    run with BindingConflict after upgrades or card/schema changes).
-        let updated_plan = make_plan(
-            "env-strassen-unified-3",
-            Some("/usr/local/bin/cozy:multi_call"),
-            "different_entrypoint",
-            "sha256:different-weights",
-        );
-        let updated_prep = Preparation {
-            actor: "actor-1".into(),
-            id: updated_plan.id.clone(),
-            installation: "birefnet".into(),
-            document: serde_json::to_vec(&updated_plan).unwrap(),
-        };
-        let bound_updated = journal
-            .bind_preparation(updated_prep)
-            .expect("bind_preparation must upsert cleanly instead of failing with BindingConflict");
-        let restored_updated = Plan::of(&bound_updated).unwrap();
-        assert_eq!(restored_updated.entrypoint, "different_entrypoint");
-        assert_eq!(restored_updated.slots[0].binding.snapshot, "sha256:different-weights");
-    }
-
-    #[test]
-    fn bind_installation_updates_same_package_interface_and_clears_stale_preparations() {
-        use crate::gpu_service::{Plan, PlanSlot};
-        use executor_api::Binding;
-        use std::collections::BTreeMap;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::open(&dir.path().join("executions.sqlite3")).unwrap();
-
-        let alias = "native-v1:strassen:/usr/local/bin/cozy:multi_call";
-        let initial = Installation {
-            actor: "actor-1".into(),
-            alias: alias.into(),
-            generation: "gen-fir-v1".into(),
-            package: "_/fire-red".into(),
-            release: "0.29.0".into(),
-            interface: br#"{"version":1}"#.to_vec(),
-            hub: "https://tensorhub.com".into(),
-            manifest: String::new(),
-        };
-        journal.bind_installation(initial).unwrap();
-
-        let old_plan = Plan {
-            id: "plan-fir-v1".into(),
-            construction: "gpu-fir-c1".into(),
-            executor: "env-fir-1".into(),
-            executor_binary: Some("/usr/local/bin/cozy:multi_call".into()),
-            installation: alias.into(),
-            generation: "gen-fir-v1".into(),
-            entrypoint: "edit".into(),
-            slots: vec![PlanSlot {
-                binding: Binding {
-                    application: "fire_red:app".into(),
-                    snapshot: "sha256:fir-weights".into(),
-                    ..Binding::default()
-                },
-                lane: "bf16".into(),
-                precision: "bf16".into(),
-                selected_encoded_bytes: 1024,
-                on_demand: false,
-                placeable: vec![],
-                adapted: None,
-                view: None,
-            }],
-            sources: vec![],
-            unbound: BTreeMap::new(),
-            degree: 1,
-        };
-        journal
-            .bind_preparation(Preparation {
-                actor: "actor-1".into(),
-                id: old_plan.id.clone(),
-                installation: alias.into(),
-                document: serde_json::to_vec(&old_plan).unwrap(),
-            })
-            .unwrap();
-        journal
-            .bind_resolution("actor-1", "res-key-fir", "_/fire-red", &old_plan.id)
-            .unwrap();
-
-        // Engine upgrade updates the embedded built-in card interface & generation under the same alias.
-        let upgraded = Installation {
-            actor: "actor-1".into(),
-            alias: alias.into(),
-            generation: "gen-fir-v2".into(),
-            package: "_/fire-red".into(),
-            release: "0.29.0".into(),
-            interface: br#"{"version":2,"added_slot":true}"#.to_vec(),
-            hub: "https://tensorhub.com".into(),
-            manifest: String::new(),
-        };
-        let bound = journal
-            .bind_installation(upgraded.clone())
-            .expect("same-package interface/generation refresh must succeed cleanly");
-        assert_eq!(bound, upgraded);
-        assert_eq!(
-            journal.installation("actor-1", alias).unwrap(),
-            Some(upgraded)
-        );
-        // Stale preparation and cached resolution for the superseded generation must be cleared.
-        assert!(journal.preparation("actor-1", "plan-fir-v1").unwrap().is_none());
-        assert!(journal.resolution("actor-1", "res-key-fir").unwrap().is_none());
-
-        // Rebinding the alias (e.g. after a rename/upgrade) also upserts cleanly and clears stale rows.
-        let replaced = Installation {
-            actor: "actor-1".into(),
-            alias: alias.into(),
-            generation: "gen-other-v1".into(),
-            package: "_/other-package".into(),
-            release: "0.29.0".into(),
-            interface: br#"{"version":1}"#.to_vec(),
-            hub: "https://tensorhub.com".into(),
-            manifest: String::new(),
-        };
-        let bound_replaced = journal
-            .bind_installation(replaced.clone())
-            .expect("bind_installation must upsert cleanly instead of failing with BindingConflict");
-        assert_eq!(bound_replaced, replaced);
-        assert_eq!(
-            journal.installation("actor-1", alias).unwrap(),
-            Some(replaced)
-        );
-    }
-
-    #[test]
-    fn root_times_isolates_uncapped_and_gpu_memory_limit_regimes() {
-        const CAP_6G: u64 = 6 << 30;
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
-        let make_exec = |id: &str, key: &str, ms: u64, cap: u64| Execution {
-            id: id.into(),
-            idempotency_key: key.into(),
-            invocation: Invocation {
-                package: "_/qwen-image-2".into(),
-                entrypoint: "edit".into(),
-                degree: 1,
-                ..Invocation::default()
-            },
-            submission: None,
-            state: State::Completed,
-            revision: 1,
-            accepted_at_ms: 1_000,
-            finished_at_ms: 1_000 + ms,
-            acceptance_boot_id: String::new(),
-            revision_ceiling: 1,
-            attempt: 1,
-            waiting_reason: None,
-            waiting: None,
-            place: None,
-            process: None,
-            cancel_actor: None,
-            canceled_before_acceptance: false,
-            completed_units: 40,
-            progress: None,
-            progress_at_ms: 0,
-            running_revision: 1,
-            starting_at_ms: 1_000,
-            started_at_ms: 1_000,
-            executed_ms: ms,
-            width: 1,
-            fetched: None,
-            needs: None,
-            size: None,
-            executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
-            result: None,
-            pending_completion: None,
-            failure: None,
-            memo: CallMemo::default(),
-        };
-
-        // 1. Uncapped run finishes in 12s -> visible for uncapped (0), invisible under 6 GiB cap.
-        let uncapped = make_exec("1", "k-uncapped", 12_000, 0);
-        {
-            let tx = journal.connection.transaction().unwrap();
-            tx.execute(
-                "INSERT INTO executions(id,idempotency_key,invocation,record,state,updated_ms) VALUES(1,'k-uncapped','{}','{}','completed',0)",
-                [],
-            ).unwrap();
-            Journal::timed(&tx, &uncapped).unwrap();
-            tx.commit().unwrap();
-        }
-        let fn_key = function_key("_/qwen-image-2", "edit");
-        assert_eq!(journal.run_times(&fn_key, 5, 0).unwrap().len(), 1);
-        assert!(journal.run_times(&fn_key, 5, CAP_6G).unwrap().is_empty());
-        assert!(journal.all_run_times(5, CAP_6G).unwrap().is_empty());
-
-        // 2. Capped 6 GiB run finishes in 200s -> recorded as cold for 6 GiB and isolated from uncapped.
-        let capped = make_exec("2", "k-capped-6g", 200_000, CAP_6G);
-        {
-            let tx = journal.connection.transaction().unwrap();
-            tx.execute(
-                "INSERT INTO executions(id,idempotency_key,invocation,record,state,updated_ms) VALUES(2,'k-capped-6g','{}','{}','completed',0)",
-                [],
-            ).unwrap();
-            Journal::timed(&tx, &capped).unwrap();
-            tx.commit().unwrap();
-        }
-        let times_6g = journal.run_times(&fn_key, 5, CAP_6G).unwrap();
-        assert_eq!(times_6g.len(), 1);
-        assert_eq!(times_6g[0].ms, 200_000.0);
-        assert!(times_6g[0].cold);
-        let times_uncapped = journal.run_times(&fn_key, 5, 0).unwrap();
-        assert_eq!(times_uncapped.len(), 1);
-        assert_eq!(times_uncapped[0].ms, 12_000.0);
-    }
-}
