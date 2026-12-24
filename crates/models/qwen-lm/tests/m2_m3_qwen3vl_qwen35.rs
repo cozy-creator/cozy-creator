@@ -3171,8 +3171,11 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             impl LlmLogitFilter for ForcedSeqFilter {
                 fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
                     let target = self.ids[self.step.min(self.ids.len() - 1)] as usize;
+                    // Only takes away, as a filter does: the schema must pick from what is left, not from its own favorite.
                     for (i, v) in logits.iter_mut().enumerate() {
-                        *v = if i == target { 10.0 } else { f32::NEG_INFINITY };
+                        if i != target {
+                            *v = f32::NEG_INFINITY;
+                        }
                     }
                     Ok(())
                 }

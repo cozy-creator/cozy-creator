@@ -3905,6 +3905,12 @@ fn keep_to_schema(
     let written = stream.written();
     let read = schema.begin().with(&written).ok_or_else(|| refuse("the answer no longer fits its schema"))?;
     let ends = end_token_ids(tok);
+    // The newlines after a thought aren't kept, so they make no room for more blanks.
+    let skips = stream.skip_newlines && written.is_empty();
+    let fits = |bytes: &[u8]| {
+        let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
+        read.with(&bytes[skipped..]).is_some()
+    };
     // Qwen3's template leaves it to the model to begin its thought.
     let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
     let legal = |id: &u32| {
@@ -3915,7 +3921,7 @@ fn keep_to_schema(
             return read.complete();
         }
         !tok.is_special_token(*id)
-            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && read.with(&b).is_some())
+            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && fits(&b))
     };
     let mut ids: Vec<u32> = (0..logits.len() as u32).filter(|&id| logits[id as usize].is_finite()).collect();
     let falling = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
@@ -4164,7 +4170,7 @@ fn refuse_nan_and_inf(logits: &[f32], which: &str) -> AuthorResult<()> {
     })
 }
 
-/// Apply penalties, grammar/host masks, temperature scaling, `top_k`, softmax, `min_p`, and
+/// Apply penalties, the host's filter, the grammar (last, so nothing undoes it), temperature scaling, `top_k`, softmax, `min_p`, and
 /// `top_p` in one shared pipeline used by both non-speculative `select_next_token` and
 /// speculative rejection sampling.
 #[allow(clippy::too_many_arguments)]
@@ -4183,8 +4189,8 @@ fn build_filtered_sample_probs(
 ) -> AuthorResult<Vec<(usize, f64)>> {
     validate_unmasked_logits(logits)?;
     apply_penalties(logits, history, prompt_len, &opts.penalties);
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, top_k as usize)?;
     host.apply_logit_filter(logits)?;
+    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, top_k as usize)?;
 
     refuse_nan_and_inf(logits, "masked")?;
 
@@ -4288,8 +4294,8 @@ fn select_next_token(
     validate_unmasked_logits(logits)?;
     // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
     apply_penalties(logits, history, prompt_len, &opts.penalties);
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, 1)?;
     host.apply_logit_filter(logits)?;
+    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, 1)?;
 
     let mut best_id: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
@@ -4385,9 +4391,14 @@ impl StreamAccumulator {
         }
     }
 
-    /// The answer's bytes so far, those held back included.
+    /// The answer's bytes so far, those held back included, as they'll be kept.
     fn written(&self) -> Vec<u8> {
-        [self.visible_text.as_bytes(), self.holdback.as_bytes(), &self.utf8_pending].concat()
+        let mut written = [self.visible_text.as_bytes(), self.holdback.as_bytes(), &self.utf8_pending].concat();
+        if self.skip_newlines {
+            let skipped = written.iter().take_while(|&&byte| byte == b'\n').count();
+            written.drain(..skipped);
+        }
+        written
     }
 
     fn drain_new_events(&mut self, dst: &mut VecDeque<TextDelta>) {
@@ -12502,6 +12513,36 @@ Reasoning effort is set to xhigh. Please think carefully through the task
 {%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- else %}{{- '<think>\n' }}{%- endif %}{%- endif %}"#;
 
     const QWEN25_NON_THINKING_TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+    /// Whatever a schema lets through right after a thought, the answer can still go on from.
+    #[test]
+    fn a_schema_holds_an_answer_as_it_is_kept_after_a_thought() {
+        let words = ["<think>", "</think>", "\n", "\n\n", " ", "  ", "\n {", "\n  {", "\n\n{", "  {", "{", "}"];
+        let tok = Tokenizer::from_whitespace_vocab(&words);
+        let schema = read_json_schema(r#"{"type": "object"}"#).unwrap();
+        let kept = |stream: &StreamAccumulator| {
+            let mut logits = vec![1.0; words.len()];
+            keep_to_schema(&mut logits, &schema, &tok, stream, 0).unwrap();
+            words.into_iter().enumerate().filter(|(id, _)| logits[*id].is_finite()).map(|(_, word)| word).collect::<Vec<_>>()
+        };
+        // A stop string that begins with a newline has the stream hold newlines back.
+        for stops in [vec![], vec!["\n\nUser:".to_owned()]] {
+            let mut stream = StreamAccumulator::new(0, "<think>\n", stops, false);
+            stream.push_bytes(b"a thought</think>", None);
+            for before in ["", "\n", "\n\n"] {
+                let mut stream = stream.clone();
+                stream.push_bytes(before.as_bytes(), None);
+                let first = kept(&stream);
+                assert!(["\n {", "\n\n{", "{"].iter().all(|word| first.contains(word)), "{before:?}: {first:?}");
+                assert!(!first.contains(&"\n  {") && !first.contains(&"  {"), "{before:?}: {first:?}");
+                for word in first {
+                    let mut stream = stream.clone();
+                    stream.push_bytes(word.as_bytes(), None);
+                    assert!(!kept(&stream).is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn qwen4_reasoning_off_emits_effort_off_and_closed_compact_think_block() {
