@@ -16989,8 +16989,8 @@ impl LiveExecBackend {
             OpKind::WriteSlice { axes, const_starts } => {
                 let base_desc = input_descs[0];
                 let upd_desc = input_descs[1];
-                let base_ptr = ptr_of(&input_slices[0].1)?;
-                let upd_ptr = ptr_of(&input_slices[1].1)?;
+                let base_ptr = in_ptr(0)?;
+                let upd_ptr = in_ptr(1)?;
                 let dst_ptr = ptr_of(&output_slices[0].1)?;
                 cuda.dtod_async(dst_ptr, base_ptr, input_slices[0].1.len as usize)
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
