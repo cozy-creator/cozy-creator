@@ -21,6 +21,7 @@ pub mod child;
 pub mod contract;
 pub mod facade;
 pub mod gguf;
+pub mod host_net;
 pub mod host_tensor;
 mod json_schema;
 pub mod llm;
@@ -54,6 +55,7 @@ pub use contract::{
     derive_weight_contract_from_graphs,
 };
 pub use gguf::{GgufMetadata, GgufMountOptions, GgufValue};
+pub use host_net::HostNet;
 pub use host_tensor::{
     HostTensor, checked_max_abs_diff_f32, checked_max_abs_diff_tensors, decode_graph_outputs,
     validate_graph_inputs, validate_graph_inputs_map,
