@@ -1378,7 +1378,22 @@ pub(crate) mod follow_tests {
         said: &[(bool, &str)],
         result: Option<serde_json::Value>,
     ) {
-        let store = calcifer.maintenance_store();
+        let lost = result.is_none();
+        say(calcifer, id, said, result).await;
+        if lost {
+            lose(calcifer, id);
+        }
+    }
+
+    /// Run `id`'s machine is lost, and `pod-test` takes it again.
+    pub(crate) fn lose(calcifer: &Calcifer, id: &RunId) {
+        let store = calcifer.run_store(id.as_str()).unwrap();
+        store.requeue_machine("pod-test", "it was lost", &|id| calcifer.unkept(id)).unwrap();
+        take(&store, id);
+    }
+
+    /// Run `id`'s machine says `said`, and ends it with `result`.
+    pub(crate) async fn say(calcifer: &Calcifer, id: &RunId, said: &[(bool, &str)], result: Option<serde_json::Value>) {
         let mut events = vec![v1::Event::State(v1::RunState {
             id: id.to_string(),
             state: "running".into(),
@@ -1406,7 +1421,7 @@ pub(crate) mod follow_tests {
                 event,
             })
         }));
-        let row = store.run(id.as_str()).unwrap().unwrap();
+        let row = calcifer.run_store(id.as_str()).unwrap().run(id.as_str()).unwrap().unwrap();
         let link = Link::from_machine(Arc::new(FakeMachine::new("pod-test")));
         let followed = calcifer
             .follow(
@@ -1422,59 +1437,17 @@ pub(crate) mod follow_tests {
         if let Err(stop) = followed {
             panic!("{stop:?}");
         }
-        if result.is_none() {
-            store.requeue_machine("pod-test", "it was lost", &Default::default()).unwrap();
-            take(store, id);
-        }
     }
 
-    /// A run that ends with no outcome of its machine's keeps every word its Calcifer heard, those not written down yet too: canceled
-    /// as its machine is gone or never answers, canceled back in the queue, or lost with its last attempt.
+    /// Nothing encrypts Calcifer's own database: no run's words go into it.
     #[tokio::test]
-    async fn a_run_keeps_its_words_without_its_machine() {
-        for (how, status) in [("gone", Status::Canceled), ("silent", Status::Canceled), ("queued", Status::Canceled), ("lost", Status::Failed)] {
-            let dir = tempfile::tempdir().unwrap();
-            let calcifer = Calcifer::open(dir.path()).unwrap();
-            let id = accept_test_run(&calcifer, dir.path(), 6, "k-stopped");
-            attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox is quick"), (false, ".")], None).await;
-            let store = calcifer.maintenance_store();
-            assert_eq!(store.words(id.as_str()).unwrap().1[&("text".to_owned(), 0, false)], "The fox is quick");
-            let lose = || drop(store.requeue_machine("pod-test", "it was lost", &calcifer.unfinished()).unwrap());
-            let cancel = || drop(store.request_cancel(id.as_str()).unwrap());
-            match how {
-                "gone" => { cancel(); calcifer.machine_ended("pod-test", "gone").unwrap(); }
-                "silent" => { cancel(); store.cancel_unanswered(id.as_str(), "pod-test", "internal", "no", &calcifer.unfinished()).unwrap(); }
-                "queued" => { lose(); cancel(); }
-                _ => { lose(); take(store, &id); lose(); }
-            }
-            let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
-            assert_eq!((run.status, run.result), (status, Some(serde_json::json!({"text": "The fox is quick."}))), "{how}");
-        }
-    }
-
-    /// A run cut with the Calcifer that heard it keeps what was read of it, but for the last 256 bytes or an eighth, and a long one was
-    /// written down in few pieces (cl-1500). Completed, it keeps its result alone.
-    #[tokio::test]
-    async fn a_run_cut_with_its_calcifer_keeps_its_words() {
-        for (words, most, status) in [(20, 20, Status::Failed), (3000, 120, Status::Failed), (20, 20, Status::Completed)] {
-            let dir = tempfile::tempdir().unwrap();
-            let calcifer = Calcifer::open(dir.path()).unwrap();
-            let id = accept_test_run(&calcifer, dir.path(), 7, "k-cut");
-            attempt(&calcifer, &id, &vec![(false, "a word "); words], None).await;
-            drop(calcifer);
-            let calcifer = Calcifer::open(dir.path()).unwrap();
-            let store = calcifer.maintenance_store();
-            let rows = || store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM run_words", [], |row| row.get::<_, u32>(0))?)).unwrap();
-            let (said, kept) = ("a word ".repeat(words), store.words(id.as_str()).unwrap().1.into_values().collect::<String>());
-            assert!(said.starts_with(&kept) && said.len() - kept.len() <= (kept.len() / 8).min(256), "{} of {}", kept.len(), said.len());
-            assert!(rows() <= most, "{} pieces", rows());
-            let done = status == Status::Completed;
-            let result = done.then(|| v1::Json::parse(r#"{"text":"another word"}"#).unwrap());
-            store.settle(id.as_str(), &v1::Outcome { status: if done { "succeeded" } else { "failed" }.into(), result, ..Default::default() }, 9).unwrap();
-            let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
-            assert_eq!((run.status, run.result), (status, Some(serde_json::json!({"text": if done { "another word" } else { kept.as_str() }}))));
-            assert_eq!(rows(), 0);
-        }
+    async fn no_words_go_into_calcifers_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        let id = accept_test_run(&calcifer, dir.path(), 6, "k-own");
+        attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox is quick")], None).await;
+        assert!(!calcifer.live(&id).is_empty());
+        assert!(calcifer.maintenance_store().words(id.as_str()).unwrap().1.is_empty());
     }
 
     fn make_follow(

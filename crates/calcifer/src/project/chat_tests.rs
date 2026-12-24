@@ -9,7 +9,8 @@ use super::{
     Ask, Doc, Error, Kind, Project, Read, Run, RunStatus, Runs, Walk, assets, audit_tests::sample_run, chat, folder::{self, Pending, Version},
     made_new, migrate_tests::build_test_api, planned, state, takes_now,
 };
-use crate::{api::{Api, follow_tests::accept_run}, store::RunJournal as _};
+use super::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
+use crate::{api::{Api, follow_tests::{accept_run, lose, say}}, store::RunJournal as _};
 
 const TOOL: &str = "qwen3/write";
 
@@ -279,6 +280,76 @@ async fn words_never_wait_for_the_database() {
     other.execute_batch("ROLLBACK").unwrap();
     say("The fox is quick.");
     assert_eq!(kept(), "The fox is quick.");
+}
+
+/// A run that ends with no outcome of its machine's keeps every word its Calcifer heard, those not written down yet too: canceled as its
+/// machine is gone or never answers, back in the queue, or in its second attempt, past where the first stopped; or lost with its last. The same in an
+/// encrypted project, where no file is left of what it thought.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_keeps_its_words_without_its_machine() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let first = [(true, "Hm, a fox."), (false, "The fox is quick"), (false, ".")];
+    let more = [&first[..], &[(false, " It jumps over the lazy dog"), (false, " and rests")][..]].concat();
+    for encrypted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = encrypted.then(|| open_test_vault(&api, root.path(), "words", "a passphrase"));
+        let dir = vault.as_ref().map_or_else(|| root.path().join("project"), |vault| vault.root.clone());
+        if !encrypted {
+            std::fs::create_dir(&dir).unwrap();
+            made_new(&api, &dir, "Words", false).unwrap();
+        }
+        let project = api.projects.open(&api, &dir).unwrap();
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let calcifer = &api.calcifer;
+        for (n, how) in ["gone", "silent", "queued", "again", "lost"].into_iter().enumerate() {
+            let id = accept_run(calcifer, &store, Some(project.id.clone()), Default::default(), &project.root, 6 + n as u8, how);
+            say(calcifer, &id, &first, None).await;
+            assert_eq!(store.words(id.as_str()).unwrap().1[&("text".to_owned(), 0, false)], "The fox is quick");
+            let cancel = || drop(store.request_cancel(id.as_str()).unwrap());
+            match how {
+                "gone" => cancel(),
+                "silent" => { cancel(); store.cancel_unanswered(id.as_str(), "pod-test", "internal", "no", &|id| calcifer.unkept(id)).unwrap(); }
+                "queued" => { store.requeue_machine("pod-test", "it was lost", &|id| calcifer.unkept(id)).unwrap(); cancel(); }
+                "again" => { lose(calcifer, &id); say(calcifer, &id, &more, None).await; cancel(); }
+                _ => { lose(calcifer, &id); lose(calcifer, &id); }
+            }
+            calcifer.machine_ended("pod-test", "gone").unwrap();
+            let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+            let status = if how == "lost" { RunStatus::Failed } else { RunStatus::Canceled };
+            let text = if how == "again" { "The fox is quick. It jumps over the lazy dog and rests" } else { "The fox is quick." };
+            assert_eq!((run.status, run.result), (status, Some(json!({"text": text}))), "{how}, encrypted: {encrypted}");
+            assert!(store.words(id.as_str()).unwrap().1.is_empty());
+        }
+        let sealed = std::fs::read_dir(project.folder.dir.join(".vault-journal")).into_iter().flatten();
+        let sealed: Vec<Value> = sealed.map(|file| serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap()).collect();
+        assert_eq!(!sealed.is_empty(), encrypted);
+        assert!(sealed.iter().all(|record| !record["context"].as_str().unwrap().contains("words")), "{sealed:?}");
+    }
+}
+
+/// A run cut with the Calcifer that heard it keeps what was read of it, but for the last 256 bytes or an eighth, and a long one was
+/// written down in few pieces (cl-1500). Completed, it keeps its result alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cut_with_its_calcifer_keeps_its_words() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let store = api.projects.store(&api, &project.id).await.unwrap();
+    for (n, (words, most, succeeds)) in [(20, 20, false), (3000, 120, false), (20, 20, true)].into_iter().enumerate() {
+        let id = accept_run(&api.calcifer, &store, Some(project.id.clone()), Default::default(), &project.root, 7 + n as u8, &format!("k-cut-{n}"));
+        say(&api.calcifer, &id, &vec![(false, "a word "); words], None).await;
+        api.calcifer.clear_live_for_test(&id);
+        let rows = || store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM run_words", [], |row| row.get::<_, u32>(0))?)).unwrap();
+        let (said, kept) = ("a word ".repeat(words), store.words(id.as_str()).unwrap().1.into_values().collect::<String>());
+        assert!(said.starts_with(&kept) && said.len() - kept.len() <= (kept.len() / 8).min(256), "{} of {}", kept.len(), said.len());
+        assert!(rows() <= most, "{} pieces", rows());
+        let (status, ended, text) = if succeeds { ("succeeded", RunStatus::Completed, "another word") } else { ("failed", RunStatus::Failed, kept.as_str()) };
+        let result = succeeds.then(|| v1::Json::parse(r#"{"text":"another word"}"#).unwrap());
+        store.settle(id.as_str(), &v1::Outcome { status: status.into(), result, ..Default::default() }, 9).unwrap();
+        let run = api.calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+        assert_eq!((run.status, run.result), (ended, Some(json!({"text": text}))));
+        assert_eq!(rows(), 0);
+    }
 }
 
 /// A Responses request's words are only words: `<title>` stays that in a project with a box called title.

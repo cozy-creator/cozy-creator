@@ -220,9 +220,6 @@ fn output_context(id: &str, name: &str, index: u32, rev: u64, field: &str) -> St
 fn log_context(id: &str, seq: u64) -> String {
     format!("run:{id}:log:{seq}")
 }
-fn words_context(id: &str, output: &str, index: u32, thinking: bool, at: i64) -> String {
-    serde_json::to_string(&("words", id, output, index, thinking, at)).expect("context serializes")
-}
 fn private_error(error: api::error::Error) -> StoreError {
     StoreError::Protected(format!("{}: {}", error.code, error.message))
 }
@@ -760,7 +757,7 @@ fn forget_jobs(tx: &Transaction<'_>, which: &str, values: impl rusqlite::Params)
         statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for (id, key) in &jobs {
-        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM run_words WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1",
+        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1",
                     "UPDATE asks SET run = NULL WHERE run = ?1", "DELETE FROM ended_jobs WHERE run = ?1"] {
             tx.execute(sql, [id])?;
         }
@@ -793,8 +790,8 @@ pub(crate) struct Unkept {
     pub(crate) pieces: Vec<(Speaker, usize, String)>,
 }
 
-/// What each running run said that its journal hasn't, by its id.
-pub(crate) type Unfinished = std::collections::HashMap<String, Unkept>;
+/// What a run said that its journal hasn't, asked for within the write that keeps it: none of its words is kept in between.
+pub(crate) type Said<'a> = &'a dyn Fn(&RunId) -> Option<Unkept>;
 
 /// Shared run-journal operations across maintenance (`Store`), project (`ProjectStore`),
 /// routed (`RunStore`), and vault-transition (`SealingStore`) journals.
@@ -1559,7 +1556,7 @@ pub(crate) trait RunJournal {
 
     /// Returns run `id` to Calcifer's queue, its machine lost, saying `why` (`requeue_in`, cl-1132). `unsent`: only one never sent,
     /// as a machine that doesn't answer may hold one it was sent. `said`: what its journal hasn't of its words.
-    fn requeue(&self, id: &str, why: &str, unsent: bool, said: &Unfinished) -> Result<Vec<Event>> {
+    fn requeue(&self, id: &str, why: &str, unsent: bool, said: Said<'_>) -> Result<Vec<Event>> {
         self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && (!unsent || row.state == State::Queued) => {
                 let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
@@ -1571,10 +1568,10 @@ pub(crate) trait RunJournal {
 
     /// Settles a canceled run its machine keeps answering an internal failure about. Anything else stays unsettled: only its
     /// machine's outcome settles it. It keeps what it had `said`.
-    fn cancel_unanswered(&self, id: &str, machine: &str, code: &str, message: &str, said: &Unfinished) -> Result<Vec<Event>> {
+    fn cancel_unanswered(&self, id: &str, machine: &str, code: &str, message: &str, said: Said<'_>) -> Result<Vec<Event>> {
         self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && row.cancel_requested => {
-                keep_said(tx, id, said)?;
+                keep_said(tx, &row.id, said)?;
                 let message = format!("canceled, though {machine} wouldn't answer: {code}: {message}");
                 end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message, ..Default::default() }))
             }
@@ -1647,7 +1644,7 @@ pub(crate) trait RunJournal {
 
     /// Returns every unsettled run on `machine` to Calcifer's queue, saying `why` (`requeue_in`, cl-1132): it ended, or is no machine
     /// here. `said`: what each one's journal hasn't of its words. Answers the events, by run.
-    fn requeue_machine(&self, machine: &str, why: &str, said: &Unfinished) -> Result<Vec<(RunId, Event)>> {
+    fn requeue_machine(&self, machine: &str, why: &str, said: Said<'_>) -> Result<Vec<(RunId, Event)>> {
         self.journal_write(|tx| {
             let mut statement = tx.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs WHERE machine = ?1 AND state <> 'settled' AND (?2 IS NULL OR owner=?2) ORDER BY number"
@@ -2046,7 +2043,7 @@ impl Store {
         RunJournal::drop_measurements(self, before_ms)
     }
 
-    pub(crate) fn machine_ended(&self, machine: &str, reason: &str, said: &Unfinished) -> Result<Vec<(RunId, Event)>> {
+    pub(crate) fn machine_ended(&self, machine: &str, reason: &str, said: Said<'_>) -> Result<Vec<(RunId, Event)>> {
         self.machine(machine)?.ok_or_else(|| StoreError::UnknownMachine(machine.into()))?;
         self.write(|tx| {
             tx.execute("UPDATE machines SET state = 'ended', reason = ?2, ended_at = coalesce(ended_at, ?3) WHERE name = ?1", params![machine, reason, now_ms()])?;
@@ -3341,9 +3338,9 @@ fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
 /// it fails in one line. A pin is to a machine: a rental whose order never filled (it never served) was none yet, so a call asked of
 /// it is placed again, as `--on new`'s is (Paul 11-19). One its asker canceled ends canceled. What it `said` goes into its journal first,
 /// for whichever end it comes to, now or from the queue.
-fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: &Unfinished) -> Result<Vec<Event>> {
+fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Said<'_>) -> Result<Vec<Event>> {
     let id = row.id.as_str();
-    keep_said(tx, id, said)?;
+    keep_said(tx, &row.id, said)?;
     if row.cancel_requested {
         return end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message: format!("canceled; {why}"), ..Default::default() }));
     }
@@ -3391,25 +3388,25 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: &Un
     Ok(vec![log_event(seq, at_ms, "warning".to_owned(), text), lifecycle(tx, id)?])
 }
 
-/// `words` of run `id` into its journal: a piece written before, and grown since, in its own place.
+/// `words` of run `id` into its project's journal, as they are: an encrypted project's lies in its encrypted folder. Calcifer's own,
+/// which nothing encrypts, takes none. A piece written before, and grown since, keeps its place.
 fn keep_in(tx: &Transaction, id: &str, words: &Unkept) -> Result<()> {
     if words.anew {
         tx.execute("DELETE FROM run_words WHERE run = ?1", [id])?;
     }
     let mut keep = tx.prepare(
         "INSERT INTO run_words (run, attempt, output, idx, thinking, at, text)
-         SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM runs WHERE id = ?1 AND state <> 'settled'
+         SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM runs WHERE id = ?1 AND state <> 'settled' AND cozy_project_root() IS NOT NULL
          ON CONFLICT DO UPDATE SET attempt = excluded.attempt, text = excluded.text WHERE length(excluded.text) > length(run_words.text)",
     )?;
     for ((output, index, thinking), at, text) in &words.pieces {
-        let at = *at as i64;
-        keep.execute(params![id, words.attempt, output, index, thinking, at, seal_run_text(tx, id, &words_context(id, output, *index, *thinking, at), text)?])?;
+        keep.execute(params![id, words.attempt, output, index, thinking, *at as i64, text])?;
     }
     Ok(())
 }
 
-fn keep_said(tx: &Transaction, id: &str, said: &Unfinished) -> Result<()> {
-    said.get(id).map_or(Ok(()), |words| keep_in(tx, id, words))
+fn keep_said(tx: &Transaction, id: &RunId, said: Said<'_>) -> Result<()> {
+    said(id).map_or(Ok(()), |words| keep_in(tx, id.as_str(), &words))
 }
 
 fn lifecycle(tx: &Transaction, id: &str) -> Result<Event> {
@@ -3429,10 +3426,9 @@ fn words_in(conn: &Connection, id: &str) -> Result<(u32, Words)> {
     let mut statement = conn.prepare("SELECT attempt, output, idx, thinking, at, text FROM run_words WHERE run = ?1 ORDER BY output, idx, thinking, at")?;
     let (mut rows, mut attempt, mut words) = (statement.query([id])?, 0, Words::new());
     while let Some(row) = rows.next()? {
-        let (output, index, thinking, at): (String, u32, bool, i64) = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
-        let piece = open_text(&words_context(id, &output, index, thinking, at), &row.get::<_, String>(5)?)?;
+        let (at, piece): (i64, String) = (row.get(4)?, row.get(5)?);
         attempt = row.get(0)?;
-        let said: &mut String = words.entry((output, index, thinking)).or_default();
+        let said: &mut String = words.entry((row.get(1)?, row.get(2)?, row.get(3)?)).or_default();
         // A piece may begin with words had already. One past a gap isn't joined on: what is kept is always how the answer began.
         if let Some(new) = said.len().checked_sub(at as usize).and_then(|had| piece.get(had..)) {
             said.push_str(new);

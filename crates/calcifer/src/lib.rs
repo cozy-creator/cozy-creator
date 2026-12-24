@@ -556,7 +556,7 @@ macro_rules! cancel_unanswered {
             let Some(row) = store.run(id.as_str())? else { continue };
             if row.machine.as_deref() != Some(machine) { continue; }
             let mut events = store.request_cancel(id.as_str())?;
-            events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &calcifer.unfinished())?);
+            events.extend(store.cancel_unanswered(id.as_str(), machine, "machine_not_answering", "the project was locked", &|id| calcifer.unkept(id))?);
             if lock(&calcifer.driving).contains(&id) { lock(&calcifer.let_go).insert(id.clone()); }
             calcifer.publish(&id, events); calcifer.wake(&id); canceled.push(row.number);
         }
@@ -1793,14 +1793,14 @@ impl Calcifer {
     /// Records the machine as gone for good: what it held returns to Calcifer's queue (`Store::requeue_machine`, cl-1132). A project's
     /// run held under a name it had before returns as its driver finds that name is this machine. Answers the runs it moved.
     pub(crate) fn machine_ended(&self, name: &str, reason: &str) -> Result<HashSet<RunId>, Error> {
-        let events = self.store.machine_ended(name, reason, &self.unfinished())?;
+        let events = self.store.machine_ended(name, reason, &|id| self.unkept(id))?;
         self.requeued(name, events, &store::ended_why(name, reason))
     }
 
     /// A rental its Hub is placing on another host (th-405): what its last host held returns to Calcifer's queue as from a machine
     /// lost, saying `why`. The rental stays, booting.
     pub(crate) fn machine_replaced(&self, name: &str, why: &str) -> Result<(), Error> {
-        let events = self.store.requeue_machine(name, why, &self.unfinished())?;
+        let events = self.store.requeue_machine(name, why, &|id| self.unkept(id))?;
         self.requeued(name, events, why)?;
         Ok(())
     }
@@ -1809,11 +1809,10 @@ impl Calcifer {
     /// and nothing dials the address it had. A project whose requeue errs is said and passed over: its runs' drivers, woken by the
     /// machine's change, settle them (`drive`'s ended machine).
     fn requeued(&self, name: &str, mut events: Vec<(RunId, Event)>, why: &str) -> Result<HashSet<RunId>, Error> {
-        let said = self.unfinished();
         for owner in self.owners() {
             // Tried, as every project is: one under a lock keeps its runs as they were.
             if let Ok(store) = owner.try_store() {
-                match store.requeue_machine(name, why, &said) {
+                match store.requeue_machine(name, why, &|id| self.unkept(id)) {
                     Ok(left) => events.extend(left),
                     Err(e) => warn!(machine = name, "a project's runs on it, back to the queue: {e}"),
                 }
@@ -1982,14 +1981,15 @@ impl Calcifer {
         let _ = self.events.send((id.clone(), Event::Progress { progress }));
     }
 
-    /// What each running run has said that its journal hasn't: written there as its machine is lost, or never says how it ended.
-    fn unfinished(&self) -> store::Unfinished {
-        lock(&self.live).iter().filter_map(|(id, live)| Some((id.as_str().to_owned(), live.unkept()?))).collect()
+    /// What run `id` has said that its journal hasn't: written there as its machine is lost, or never says how it ended. Its journal's
+    /// write asks (`store::Said`), so `live` is never held while a journal is waited for.
+    fn unkept(&self, id: &RunId) -> Option<store::Unkept> {
+        lock(&self.live).get(id).and_then(Live::unkept)
     }
 
     /// Returns the run to Calcifer's queue, its machine lost (`Store::requeue`, cl-1132); `unsent`: only one never sent.
     fn requeue(&self, id: &RunId, why: &str, unsent: bool) {
-        match self.with_run_store(id.as_str(), |store| store.requeue(id.as_str(), why, unsent, &self.unfinished())) {
+        match self.with_run_store(id.as_str(), |store| store.requeue(id.as_str(), why, unsent, &|id| self.unkept(id))) {
             Ok(events) => self.publish(id, events),
             Err(e) => warn!(run = %id, "{e}"),
         }
@@ -2124,8 +2124,7 @@ impl Calcifer {
 
     /// Writes all that run `id` said into its journal, waited for: it ends partway, or is sent again.
     fn keep_all(&self, id: &RunId) -> store::Result<()> {
-        let unkept = lock(&self.live).get(id).and_then(Live::unkept);
-        unkept.map_or(Ok(()), |words| self.with_run_store(id.as_str(), |store| store.keep_words(id.as_str(), &words, false)))
+        self.unkept(id).map_or(Ok(()), |words| self.with_run_store(id.as_str(), |store| store.keep_words(id.as_str(), &words, false)))
     }
 
     /// What the Calcifer before this one heard `id` say, for whoever reads it before its machine says it again, or never does.
@@ -2604,7 +2603,7 @@ impl Calcifer {
                 }
                 Ok(None) => {
                     let gone = format!("{name} is no machine here");
-                    match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &gone, &self.unfinished())) {
+                    match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &gone, &|id| self.unkept(id))) {
                         Ok(events) => {
                             for (left, event) in events {
                                 self.publish(&left, vec![event]);
@@ -2714,7 +2713,7 @@ impl Calcifer {
                 // This run's own store, again: a run whose machine ended never stays on it. A requeue that errs fails it at once in one
                 // line naming the machine (cl-1316: a project's requeue erred, and its run sat on a destroyed pod for 5 min).
                 let why = store::ended_why(&name, &reason);
-                match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &why, &self.unfinished())) {
+                match self.with_run_store(id.as_str(), |store| store.requeue_machine(&name, &why, &|id| self.unkept(id))) {
                     Ok(left) if left.is_empty() => pause.wait(wake, None).await,
                     Ok(left) => {
                         for (run, event) in left {
@@ -2855,7 +2854,7 @@ impl Calcifer {
                 // still be running there, so only its outcome settles it; a cancel doesn't wait for it. Nothing runs again either way.
                 Err(Stop::Broken(code, message)) => {
                     if run.cancel_requested {
-                        match self.with_run_store(id.as_str(), |store| store.cancel_unanswered(id.as_str(), &name, &code, &message, &self.unfinished())) {
+                        match self.with_run_store(id.as_str(), |store| store.cancel_unanswered(id.as_str(), &name, &code, &message, &|id| self.unkept(id))) {
                             Ok(events) => self.publish(id, events),
                             Err(e) => warn!(run = %id, "{e}"),
                         }
