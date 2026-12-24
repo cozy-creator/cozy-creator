@@ -1707,13 +1707,10 @@ impl PluginHost {
             run_ctx.writer_mut(),
             Arc::clone(&cancel_token),
         );
-        let step_ctx = strassen::ctx::StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024)?
-            .with_cancel(Arc::clone(&cancel_token));
         let fallback_te = strassen_model::NullTextEncoder;
         let empty_staged = PluginStagedInputs::new();
         let mut plugin_ctx = PluginRunCtx::new(
             Arc::clone(&engine),
-            step_ctx,
             &weights,
             &fallback_te,
             &empty_staged,
@@ -2496,12 +2493,7 @@ impl PluginHost {
                     run_ctx.writer_mut(),
                     Arc::clone(&cancel_token),
                 );
-                let step_ctx = strassen::ctx::StepCtx::with_engine(
-                    Arc::clone(&primary_engine),
-                    16 * 1024 * 1024,
-                )?
-                .with_cancel(Arc::clone(&cancel_token))
-                .with_loras(Arc::clone(&lease.active_loras));
+                primary_engine.bind_current_thread_context()?;
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
                     Some(enc) => enc,
@@ -2515,7 +2507,6 @@ impl PluginHost {
                 );
                 let mut plugin_ctx = PluginRunCtx::new(
                     Arc::clone(&primary_engine),
-                    step_ctx,
                     &run_weights,
                     te_ref,
                     &empty_staged,
@@ -2566,11 +2557,7 @@ impl PluginHost {
                 let emitted_videos = plugin_ctx.take_emitted_videos();
                 let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
                 run_warnings = std::mem::take(&mut meta.warnings);
-                let mut returned_step_ctx = plugin_ctx.into_step_ctx();
-                if !returned_step_ctx.is_capturing() {
-                    let _ = returned_step_ctx.release_idle_run_leases();
-                }
-                drop(returned_step_ctx);
+                drop(plugin_ctx);
                 if let Err(err) = primary_engine.release_all_idle_run_leases() {
                     tracing::warn!(
                         package = spec.id,

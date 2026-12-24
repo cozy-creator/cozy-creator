@@ -269,7 +269,7 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | **Flux & Rectified-Flow Image** | `Flux3KleinPlugin`, `Flux2Plugin`, `Krea2Plugin`, `MossImagePlugin`, `AnimaPlugin` | `flux-3-klein`, `flux-2`, `krea-2`, `moss-image`, `anima`; INT8 ConvRot / FP8 / NVFP4 / W4A8; turbo & full slots; named `CfgArgs` |
 | **Multimodal & Edit Image** | `QwenImage2Plugin`, `Ideogram46Plugin`, `Fibo2Plugin` (companion `rmbg-3`), `HiDreamO1Plugin`, `HunyuanImage3Plugin`, `HyNomasPlugin`, `MinimaxH3ImagePlugin`, `PH3ImagePlugin` | Native reference-image edit chains, Qwen-VL / structured prompt conditioning, descending `TimestepSchedule` (`ideogram-4-6`) |
 | **SDXL** | `SdxlPlugin` | Dual CLIP-L / OpenCLIP-G text encoders, component-scoped LoRAs, img2img / inpainting |
-| **Video & Audio-Video** | `MinimaxH3Plugin` (companion `_/orbit`), `Ltx25Plugin`, `Kandinsky6Plugin`, `SteppeH3VideoPlugin` | Layer streaming up to 121.9 GiB (`ltx-2.5`), 6 GiB activation striping (`minimax-h3`), Ulysses multi-GPU SP, synchronized AAC audio, native `_/orbit` 360° workflow |
+| **Video & Audio-Video** | `MinimaxH3Plugin` (companion `_/orbit`), `Ltx25Plugin`, `Kandinsky6Plugin` | Layer streaming up to 121.9 GiB (`ltx-2.5`), 6 GiB activation striping (`minimax-h3`), Ulysses multi-GPU SP, synchronized AAC audio, native `_/orbit` 360° workflow |
 | **Vision, Matting & Upscaling** | `birefnet::package()`, `upscale_dat2::package()`, `FaceIdentityPlugin` (`face-swap`), `RelayVsrPlugin` | Sub-second matting, 4× tiled RGBA-preserving image upscale (`req.tile_map` `ALIGN=32` / `Accum::F64`), face identity/detailer, video super-resolution |
 | **Native LLM / VLM (`NativeLlm`)** | `qwen3`, `qwen3.5`, `qwen3.6`, `qwen4` (`crates/models/qwen-lm`) | Declared in `ALL_SPECS` alongside the 23 Strassen models (**27** total built-in `ModelSpec`s) |
 
@@ -290,7 +290,7 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | 11 | `_/kandinsky-6` | `Strassen` | `kandinsky_6::Kandinsky6Plugin` | Video generation (Ulysses multi-GPU SP) |
 | 12 | `_/krea-2` | `Strassen` | `krea_2::Krea2Plugin` | Photorealistic turbo/full image generation |
 | 13 | `_/ltx-2.5` | `Strassen` | `ltx_2_5::Ltx25Plugin` | Joint video + audio generation (121.9 GiB VMM streaming, Ulysses SP) |
-| 14 | `_/minimax-h3` | `Strassen` | `minimax_h3::MinimaxH3Plugin` | Joint video + stereo AAC (6 GiB activation striping, Ulysses SP; companion `steppe-h3-video`) |
+| 14 | `_/minimax-h3` | `Strassen` | `minimax_h3::MinimaxH3Plugin` | Joint video + stereo AAC (6 GiB activation striping, Ulysses SP) |
 | 15 | `_/minimax-h3-image` | `Strassen` | `minimax_h3::MinimaxH3ImagePlugin` | MiniMax H3 still image generation |
 | 16 | `_/moss-image` | `Strassen` | `moss_image::MossImagePlugin` | High-resolution rectified-flow image generation |
 | 17 | `_/orbit` | `Strassen` | `minimax_h3::MinimaxH3Plugin` (companion `_/orbit`) | Multi-stage native workflow composition |

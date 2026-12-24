@@ -19,7 +19,7 @@ use strassen::author::{
     spawn_via_dispatcher,
 };
 use strassen::engine::ProcessGroup;
-use strassen::{Engine, StepCtx, StepYieldGate};
+use strassen::{Engine, StepYieldGate};
 
 use crate::error::{ModelError, Result};
 use crate::text_encoder::{NullTextEncoder, TextEncodeOutput, TextEncodeRequest, TextEncoderService};
@@ -356,7 +356,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// cancellation token.
 pub struct RunCtx<'a> {
     engine: Arc<Engine>,
-    step_ctx: StepCtx,
     weights: &'a WeightSlots,
     text_encoder: &'a dyn TextEncoderService,
     staged_inputs: &'a StagedInputs,
@@ -390,7 +389,6 @@ impl<'a> RunCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<Engine>,
-        step_ctx: StepCtx,
         weights: &'a WeightSlots,
         text_encoder: &'a dyn TextEncoderService,
         staged_inputs: &'a StagedInputs,
@@ -401,7 +399,6 @@ impl<'a> RunCtx<'a> {
         let cancel_token = CancelToken::from_flag(Arc::clone(&cancel));
         Self {
             engine,
-            step_ctx,
             weights,
             text_encoder,
             staged_inputs,
@@ -611,25 +608,6 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
-    }
-
-    /// Borrow the active Strassen [`StepCtx`].
-    #[inline]
-    pub fn step_ctx(&self) -> &StepCtx {
-        &self.step_ctx
-    }
-
-    /// Mutably borrow the active Strassen [`StepCtx`].
-    #[inline]
-    pub fn step_ctx_mut(&mut self) -> &mut StepCtx {
-        &mut self.step_ctx
-    }
-
-    /// Consume this [`RunCtx`] and return its owned [`StepCtx`] so warm host runners can persist
-    /// the exact same [`strassen::ctx::ScratchArena`] virtual address across invocations.
-    #[inline]
-    pub fn into_step_ctx(self) -> StepCtx {
-        self.step_ctx
     }
 
     /// Named weight slots & shared sub-model resources bound for this invocation.
@@ -987,10 +965,8 @@ impl LocalRunHarness {
 
     /// Borrow a live [`RunCtx`] over this harness's services.
     pub fn ctx(&mut self) -> Result<RunCtx<'_>> {
-        let step_ctx = StepCtx::with_engine(Arc::clone(&self.engine), 4 * 1024 * 1024)?;
         let mut ctx = RunCtx::new(
             Arc::clone(&self.engine),
-            step_ctx,
             &self.weights,
             self.text_encoder.as_ref(),
             &self.staged_inputs,

@@ -4,7 +4,7 @@
 //! - All networks (`model` DiT, `vae_encoder`, `vae_decoder`, `audio_vae`, `latent_upscaler`)
 //!   share ONE `CheckpointWeightStore` (0 bytes GPU VRAM at mount!).
 //! - `execute_minimax_h3_on_request`: `generate`, `edit`, `retake`, `fl2va_segment`,
-//!   `ref2va_segment`, `pickup`, multi-GPU Ulysses SP, Steppe-H3-Video latent 2× upscaling,
+//!   `ref2va_segment`, `pickup`, multi-GPU Ulysses SP,
 //!   canonical `256×256` tiled `H3ViTDecoder` with typed OOM retry, BT.709 H.264+AAC MP4 mux,
 //!   and `AVContext` v3 `.safetensors` sidecar export.
 //! - `execute_minimax_h3_upscale_on_request`: Open-H3-Regenerate-2K (`upscale`/`regenerate_shot`).
@@ -18,15 +18,11 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steppe_h3_video::{
-    SteppeH3VideoConfig, SteppeH3VideoPipeline, looks_like_steppe_h3_video_component,
-};
 use strassen::adapter::{InferenceProfile, LoraSet};
 use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
@@ -718,38 +714,6 @@ pub(crate) fn build_h3_adapter_stack_for_trunk(
 // Unified Host Session Metadata, Custom Mounting & Warm Adapter Resolution
 // ============================================================================
 
-/// Lazily loaded Steppe-H3-Video latent upscaler (0 bytes GPU VRAM unless requested!).
-pub(crate) struct LazySteppeUpscaler {
-    engine: Arc<Engine>,
-    checkpoint: Arc<Checkpoint>,
-    component_name: String,
-    config: SteppeH3VideoConfig,
-    loaded: Mutex<Option<Arc<SteppeH3VideoPipeline>>>,
-}
-
-impl LazySteppeUpscaler {
-    fn get_or_load(&self) -> AuthorResult<Arc<SteppeH3VideoPipeline>> {
-        let mut guard = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref pipe) = *guard {
-            return Ok(Arc::clone(pipe));
-        }
-        let pipe = Arc::new(
-            SteppeH3VideoPipeline::load_from_checkpoint(
-                Arc::clone(&self.engine),
-                Arc::clone(&self.checkpoint),
-                &self.component_name,
-                self.config.clone(),
-            )
-            .map_err(|e| AuthorError::InvalidOp {
-                op: "SteppeH3VideoPipeline::load_from_checkpoint".into(),
-                detail: e.to_string(),
-            })?,
-        );
-        *guard = Some(Arc::clone(&pipe));
-        Ok(pipe)
-    }
-}
-
 /// Immutable per-session metadata populated ONCE by [`mount_h3_video_slots`] on ONE unified
 /// `CheckpointWeightStore` (0 bytes GPU VRAM at mount; ZERO `dit_host`/`aux_host` split!).
 pub(crate) struct H3VideoSessionMeta {
@@ -763,7 +727,6 @@ pub(crate) struct H3VideoSessionMeta {
     pub audio_cfg: H3AudioVaeConfig,
     pub has_audio_vae: bool,
     pub latent_resizer: Option<(LatentResizer3DConfig, DType)>,
-    pub steppe_upscaler: Option<LazySteppeUpscaler>,
     pub base_adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
     pub vae_identity: String,
     pub is_cuda: bool,
@@ -836,38 +799,8 @@ pub(crate) fn mount_h3_video_slots(
     };
 
     let mut latent_resizer = None;
-    let mut steppe_upscaler = None;
     if let Some(ref up_ck) = checkpoints.latent_upscaler {
-        let steppe_comp = ["upscaler", "transformer", "latent_upscaler", "model"]
-            .into_iter()
-            .find(|name| {
-                up_ck
-                    .header()
-                    .component(name)
-                    .is_some_and(looks_like_steppe_h3_video_component)
-            })
-            .map(str::to_owned)
-            .or_else(|| {
-                up_ck
-                    .header()
-                    .components()
-                    .iter()
-                    .find(|c| looks_like_steppe_h3_video_component(c))
-                    .map(|c| c.name.clone())
-            });
-        if let Some(sc_name) = steppe_comp {
-            if let Ok(sc) = up_ck.component(&sc_name)
-                && let Ok(sc_cfg) = SteppeH3VideoConfig::from_component(sc)
-            {
-                steppe_upscaler = Some(LazySteppeUpscaler {
-                    engine: Arc::clone(engine),
-                    checkpoint: Arc::clone(up_ck),
-                    component_name: sc_name,
-                    config: sc_cfg,
-                    loaded: Mutex::new(None),
-                });
-            }
-        } else if let Some(up_comp_name) = ["upscaler", "latent_upsampler", "upsampler"]
+        if let Some(up_comp_name) = ["upscaler", "latent_upsampler", "upsampler"]
             .into_iter()
             .find(|c| up_ck.header().component(c).is_some())
         {
@@ -907,7 +840,6 @@ pub(crate) fn mount_h3_video_slots(
             audio_cfg,
             has_audio_vae,
             latent_resizer,
-            steppe_upscaler,
             base_adaln_tables,
             vae_identity,
             is_cuda: engine.is_cuda(),
@@ -1669,55 +1601,6 @@ fn unpack_h3_vae_decode_packet(raw: &[u8]) -> ModelResult<Option<H3VaeDecodePack
         spatial_plan: meta.spatial_plan,
         z_denorm_bytes,
     }))
-}
-
-fn run_steppe_upscale_on_request(
-    req: &mut Request<'_>,
-    steppe: &SteppeH3VideoPipeline,
-    video_ncthw_f32: &[f32],
-    shape: [usize; 5],
-    steppe_opts: &steppe_h3_video::SteppeUpscaleOptions,
-) -> AuthorResult<steppe_h3_video::SteppeUpscaleResult> {
-    req.check_cancelled()?;
-    req.stage("upscaling");
-    let yield_gate = req.yield_gate().filter(|g| g.world_size() == 1);
-    if let Some(ref gate) = yield_gate {
-        gate.clear_not_yieldable();
-    }
-    let cancel_token = req.cancel_token();
-    let cancel_flag = cancel_token.local_flag();
-    if cancel_token.is_cancelled() {
-        cancel_flag.store(true, Ordering::Release);
-        return Err(AuthorError::Cancelled);
-    }
-    let mut on_step = |step: usize, total: usize, sigma: f64| {
-        if cancel_token.is_cancelled() {
-            cancel_flag.store(true, Ordering::Release);
-        }
-        req.progress_with_sigma(step, total, Some(sigma));
-    };
-    let hooks = steppe_h3_video::SteppeRunHooks {
-        yield_gate,
-        cancel: Some(cancel_flag.as_ref()),
-        on_step: Some(&mut on_step),
-        on_tap: None,
-    };
-    let up = steppe
-        .upscale_with_hooks(video_ncthw_f32, shape, steppe_opts, None, hooks)
-        .map_err(|err| match err {
-            steppe_h3_video::SteppeH3VideoError::Strassen(Error::Cancelled) => {
-                AuthorError::Cancelled
-            }
-            steppe_h3_video::SteppeH3VideoError::Strassen(err @ Error::OutOfMemory(_)) => {
-                AuthorError::Strassen(err)
-            }
-            other => AuthorError::InvalidOp {
-                op: "SteppeH3VideoPipeline::upscale".into(),
-                detail: other.to_string(),
-            },
-        })?;
-    req.check_cancelled()?;
-    Ok(up)
 }
 
 // ============================================================================
@@ -3933,7 +3816,7 @@ pub async fn execute_minimax_h3_on_request(
 
     let low_vram_budget =
         req.vram_budget_bytes() > 0 && req.vram_budget_bytes() <= H3_LOW_VRAM_BUDGET_BYTES;
-    if eff_req.steppe_upscale.is_some() || low_vram_budget {
+    if low_vram_budget {
         req.relieve_vram_for_decode(0, true);
     }
 
@@ -3962,62 +3845,6 @@ pub async fn execute_minimax_h3_on_request(
         req.tap_host_f32(TAP_AUDIO_WAV, None, vec![2, n], &wav_probe);
     }
 
-    // 8b. Optional Steppe-H3-Video latent 2× spatial / 2× temporal upscaling.
-    let (
-        decode_latents_f32,
-        decode_f_lat,
-        decode_h_lat,
-        decode_w_lat,
-        out_width,
-        out_height,
-        out_num_frames,
-        out_fps,
-    ) = if let Some(ref steppe_opts) = eff_req.steppe_upscale {
-        req.check_cancelled()?;
-        let lazy_steppe = meta.steppe_upscaler.as_ref().ok_or_else(|| {
-            AuthorError::MissingWeight {
-                slot: LATENT_UPSCALER_SLOT.into(),
-                key: "steppe-h3-video".into(),
-            }
-        })?;
-        let steppe = lazy_steppe.get_or_load()?;
-        let up = run_steppe_upscale_on_request(
-            req,
-            &steppe,
-            &video_ncthw_f32,
-            [1, v_channels, f_lat, h_lat, w_lat],
-            steppe_opts,
-        )?;
-        req.release_ephemera();
-        req.stage_phase("decoding", "peak_decode");
-        (
-            Some(up.latents_f32),
-            up.t_out,
-            up.h_out,
-            up.w_out,
-            (up.w_out as u32) * H3_VAE_SPATIAL_COMPRESSION,
-            (up.h_out as u32) * H3_VAE_SPATIAL_COMPRESSION,
-            up.pixel_frames_out as u32,
-            if steppe_opts.upscale_mode.is_temporal() {
-                H3_FPS * 2
-            } else {
-                H3_FPS
-            },
-        )
-    } else {
-        (
-            None,
-            f_lat,
-            h_lat,
-            w_lat,
-            eff_req.width,
-            eff_req.height,
-            effective_num_frames,
-            H3_FPS,
-        )
-    };
-    let decode_video_ref: &[f32] = decode_latents_f32.as_deref().unwrap_or(&video_ncthw_f32);
-
     // 9. Stream decoded video frames into BT.709 H.264+AAC MP4.
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
     if !ffmpeg_available() {
@@ -4026,10 +3853,10 @@ pub async fn execute_minimax_h3_on_request(
             detail: "ffmpeg is required on PATH for MiniMax-H3 BT.709 H.264+AAC MP4 muxing".into(),
         });
     }
-    let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, out_width, out_height)
+    let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, eff_req.width, eff_req.height)
         .with_metadata_tag("title", "cozy-runtime minimax-h3")
         .with_preset("ultrafast");
-    mp4_cfg.fps = out_fps;
+    mp4_cfg.fps = H3_FPS;
     if eff_req.retake.is_some() {
         mp4_cfg = mp4_cfg.with_keyframe_interval(1);
     }
@@ -4040,32 +3867,31 @@ pub async fn execute_minimax_h3_on_request(
         }
     })?);
 
-    let fps_scale = (out_fps / H3_FPS).max(1) as usize;
     let (deliver_start_frame, deliver_end_frame) = if let Some(ref rexec) = retake_exec {
         let actual_prefix = carried_context
             .as_ref()
             .map_or(rexec.prefix_frames, |c| c.carry().frames);
-        let lo = (actual_prefix as usize) * fps_scale;
-        let hi = ((actual_prefix + rexec.replacement_frames) as usize) * fps_scale;
-        let clamped_hi = hi.min(out_num_frames as usize);
+        let lo = actual_prefix as usize;
+        let hi = (actual_prefix + rexec.replacement_frames) as usize;
+        let clamped_hi = hi.min(effective_num_frames as usize);
         (lo.min(clamped_hi), clamped_hi)
     } else if let Some(plate_n) = plate_num_frames
         && plate_n > 0
         && eff_req.retake.is_none()
     {
-        (0, (out_num_frames as usize).min(plate_n * fps_scale))
+        (0, (effective_num_frames as usize).min(plate_n))
     } else {
-        (0, out_num_frames as usize)
+        (0, effective_num_frames as usize)
     };
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
 
-    let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
+    let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
     let capture_tap = req.tap_enabled();
     decode_h3_video_with_canonical_tiling_and_oom_retry_on_request(
         req,
         &meta,
-        decode_video_ref,
+        &video_ncthw_f32,
         latent_shape,
         H3VaeBroadcastMode::Standard,
         &mp4_cfg,
@@ -4110,14 +3936,14 @@ pub async fn execute_minimax_h3_on_request(
 
     let mut mp4_writer = mp4_writer.take().expect("mp4_writer initialized");
     let (audio_left_slice, audio_right_slice): (&[f32], &[f32]) =
-        if deliver_start_frame == 0 && deliver_end_frame == out_num_frames as usize {
+        if deliver_start_frame == 0 && deliver_end_frame == effective_num_frames as usize {
             (&audio_left, &audio_right)
         } else {
             let max_len = audio_left.len().min(audio_right.len());
-            let a_start = (((deliver_start_frame as f64) / f64::from(out_fps))
+            let a_start = (((deliver_start_frame as f64) / f64::from(H3_FPS))
                 * f64::from(H3_AUDIO_SAMPLING_RATE))
             .round() as usize;
-            let a_end = (((deliver_end_frame as f64) / f64::from(out_fps))
+            let a_end = (((deliver_end_frame as f64) / f64::from(H3_FPS))
                 * f64::from(H3_AUDIO_SAMPLING_RATE))
             .round() as usize;
             let lo = a_start.min(max_len);
@@ -4145,7 +3971,7 @@ pub async fn execute_minimax_h3_on_request(
             (
                 rexec.plan.start,
                 rexec.plan.end,
-                (rexec.source.num_frames as u32).saturating_mul(fps_scale as u32),
+                rexec.source.num_frames as u32,
             )
         } else {
             (
@@ -4272,11 +4098,11 @@ pub async fn execute_minimax_h3_on_request(
     Ok(MinimaxH3ExecOutput {
         mp4_bytes,
         has_audio: summary.has_audio,
-        width: out_width,
-        height: out_height,
+        width: eff_req.width,
+        height: eff_req.height,
         num_frames: final_out_num_frames,
-        fps: out_fps,
-        duration_s: f64::from(final_out_num_frames) / f64::from(out_fps),
+        fps: H3_FPS,
+        duration_s: f64::from(final_out_num_frames) / f64::from(H3_FPS),
         av_context_safetensors,
         av_context_provenance,
         effective_prompt: eff_req.effective_prompt.clone(),
@@ -5796,143 +5622,5 @@ mod tests {
             let re_wire = HostTensor::from_f32_as(&back_f32, shape.to_vec(), dt).unwrap();
             assert_eq!(re_wire.bytes(), wire_ht.bytes());
         }
-    }
-
-    #[test]
-    fn steppe_upscale_on_request_respects_cancel_and_yield_gate() {
-        use steppe_h3_video::{
-            SteppeH3VideoConfig, SteppeH3VideoPipeline, SteppeH3VideoTransformer,
-            SteppeUpscaleMode, SteppeUpscaleOptions,
-        };
-        use strassen::{QuantLane, SmArch, StepYieldGate, WeightLoader, YieldWaitOutcome};
-        use strassen_model::{HostAuthorSession, LocalRunHarness};
-
-        let steppe_engine = Engine::cpu(SmArch::Sm120);
-        let cfg = SteppeH3VideoConfig {
-            in_channels: 24,
-            width: 32,
-            depth: 2,
-            head_dim: 16,
-            mlp_ratio: 2,
-            condition_dim: 32,
-            frequency_dim: 16,
-            source_encoder_blocks: 1,
-            source_encoder_groups: 8,
-            spatiotemporal_every: 4,
-            window_size: 8,
-            rope_base: 100.0,
-            norm_eps: 1e-6,
-            guided: true,
-        };
-        let loader = WeightLoader::synthetic_on(Arc::clone(&steppe_engine), QuantLane::Bf16, 42);
-        let model = SteppeH3VideoTransformer::load(cfg, &loader).unwrap();
-        let pipe = SteppeH3VideoPipeline::new(steppe_engine, model);
-
-        let src: Vec<f32> = (0..(24 * 2 * 4 * 4))
-            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
-            .collect();
-        let opts = SteppeUpscaleOptions::fast_4step(SteppeUpscaleMode::Spatial);
-        let baseline = pipe.upscale(&src, [1, 24, 2, 4, 4], &opts).unwrap();
-
-        // 1. Pre-request cancellation aborts immediately without executing any Steppe steps.
-        let mut harness_cancel = LocalRunHarness::new();
-        harness_cancel.cancel.store(true, Ordering::Release);
-        let mut host_cancel = HostAuthorSession::open_cpu(
-            Arc::clone(&harness_cancel.engine),
-            Arc::new(CheckpointWeightStore::new()),
-        )
-        .unwrap();
-        let env = (&pipe, &src, &opts);
-        let res_cancel = {
-            let mut ctx = harness_cancel.ctx().unwrap();
-            host_cancel.run_request_with(&mut ctx, 4, &env, |req, (p, s, o)| {
-                Box::pin(async move {
-                    run_steppe_upscale_on_request(req, p, s.as_slice(), [1, 24, 2, 4, 4], o)
-                })
-            })
-        };
-        assert!(
-            matches!(res_cancel, Err(ModelError::Cancelled)),
-            "expected Cancelled, got {res_cancel:?}"
-        );
-        assert!(
-            harness_cancel.sink.progress_events.is_empty(),
-            "pre-cancelled Steppe run must emit 0 step progress events"
-        );
-
-        // 2. Host StepYieldGate preempts Steppe at step 0 and resumes bit-identically.
-        let gate = StepYieldGate::new_arc();
-        let handle = gate.request_yield();
-        let waiter = std::thread::spawn(move || {
-            let outcome = handle.wait_until_yielded();
-            handle.release_yield();
-            outcome
-        });
-        let mut harness_yield = LocalRunHarness::new().with_yield_gate(Arc::clone(&gate));
-        let mut host_yield = HostAuthorSession::open_cpu(
-            Arc::clone(&harness_yield.engine),
-            Arc::new(CheckpointWeightStore::new()),
-        )
-        .unwrap();
-        let yielded_out = {
-            let mut ctx = harness_yield.ctx().unwrap();
-            host_yield
-                .run_request_with(&mut ctx, 4, &env, |req, (p, s, o)| {
-                    Box::pin(async move {
-                        run_steppe_upscale_on_request(req, p, s.as_slice(), [1, 24, 2, 4, 4], o)
-                    })
-                })
-                .expect("yielded Steppe run must resume and finish cleanly")
-        };
-        let outcome = waiter.join().unwrap();
-        assert!(
-            matches!(outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }),
-            "expected step-0 preemption via Request yield_gate, got {outcome:?}"
-        );
-        assert_eq!(gate.stats().yield_count, 1);
-        assert_eq!(harness_yield.sink.progress_events.len(), 4);
-        assert_eq!(yielded_out.latents_f32, baseline.latents_f32);
-
-        // 3. Cancellation while paused inside StepYieldGate wakes immediately without running
-        //    remaining steps.
-        let gate_cancel = StepYieldGate::new_arc();
-        let handle_cancel = gate_cancel.request_yield();
-        let mut harness_mid = LocalRunHarness::new().with_yield_gate(Arc::clone(&gate_cancel));
-        let mid_cancel_flag = Arc::clone(&harness_mid.cancel);
-        let gate_cancel_bg = Arc::clone(&gate_cancel);
-        let cancel_waiter = std::thread::spawn(move || {
-            let outcome = handle_cancel.wait_until_yielded();
-            mid_cancel_flag.store(true, Ordering::Release);
-            gate_cancel_bg.cancel();
-            drop(handle_cancel);
-            outcome
-        });
-        let mut host_mid = HostAuthorSession::open_cpu(
-            Arc::clone(&harness_mid.engine),
-            Arc::new(CheckpointWeightStore::new()),
-        )
-        .unwrap();
-        let mid_res = {
-            let mut ctx = harness_mid.ctx().unwrap();
-            host_mid.run_request_with(&mut ctx, 4, &env, |req, (p, s, o)| {
-                Box::pin(async move {
-                    run_steppe_upscale_on_request(req, p, s.as_slice(), [1, 24, 2, 4, 4], o)
-                })
-            })
-        };
-        let mid_outcome = cancel_waiter.join().unwrap();
-        assert!(
-            matches!(mid_outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }),
-            "expected pause at step 0 before cancellation, got {mid_outcome:?}"
-        );
-        assert!(
-            matches!(mid_res, Err(ModelError::Cancelled)),
-            "expected Cancelled during Steppe yield pause, got {mid_res:?}"
-        );
-        assert_eq!(
-            harness_mid.sink.progress_events.len(),
-            1,
-            "mid-run cancel at step 0 boundary must stop before step 2"
-        );
     }
 }
