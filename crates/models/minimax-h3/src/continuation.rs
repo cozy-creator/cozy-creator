@@ -1,4 +1,5 @@
-//! Zero-roundtrip MiniMax-H3 motion continuation (`AVContext` schema v1, safetensors codec,
+//! Zero-roundtrip MiniMax-H3 motion continuation (`AVContext` schema v1 via
+//! [`strassen::adapter::SafetensorsArchive`] + [`strassen_model::encode_f32_safetensors`],
 //! `ContinuationPlan`, double-form `align_context_rows` + `unprotect_carried`) and range redo
 //! (`RetakePlan` + shot-change detector).
 //!
@@ -8,7 +9,11 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use strassen::DType;
+use strassen::adapter::SafetensorsArchive;
+use strassen_media::fit::{DeliveredFrameSlicer, FrameGrid};
 pub use strassen_media::rational::Rational;
+use strassen_model::encode_f32_safetensors;
 
 use crate::ref2va::Ref2VaPackedPlan;
 use crate::{
@@ -18,40 +23,34 @@ use crate::{
     MinimaxH3Error, Result,
 };
 
-/// Safetensors schema identifier for MiniMax-H3 zero-roundtrip AV continuation contexts.
 pub const CONTEXT_SCHEMA: &str = "cozy.minimax-h3.av-context/1";
-/// Allowed carried picture windows (whole VAE cycles `17k + 5` -> `7, 12, 17` latents).
 pub const CONTEXT_FRAMES: [u32; 3] = [22, 39, 56];
-/// Allowed carried video latent frame counts corresponding to [`CONTEXT_FRAMES`].
 pub const CONTEXT_LATENT_FRAMES: [usize; 3] = [7, 12, 17];
-/// One second of carried audio = `24` frames = `40` ticks @ 40 Hz (`80` stereo rows).
 pub const AUDIO_FRAMES: u32 = H3_FPS;
 pub const AUDIO_TICKS: usize = H3_AUDIO_LATENTS_PER_SECOND as usize;
 pub const AUDIO_TICKS_PER_S: u32 = H3_AUDIO_LATENTS_PER_SECOND;
-/// Audio samples per 40 Hz latent tick at 32 kHz (`32_000 / 40 = 800`).
 pub const SAMPLES_PER_TICK: u32 = H3_AUDIO_HOP_LENGTH;
-/// Maximum serialized `AVContext` safetensors payload size (`16 MiB`).
 pub const MAX_CONTEXT_BYTES: usize = 16 << 20;
-/// Maximum safetensors JSON header length (`64 KiB`, matching `continuation.py::decode_context`).
 pub const MAX_CONTEXT_HEADER_BYTES: usize = 65_536;
-/// Maximum provenance string length (`16 KiB`).
 pub const MAX_PROVENANCE_BYTES: usize = 16_384;
-/// Maximum carried canvas area (`1344 * 768 * 5 / 4`).
 pub const MAX_CONTEXT_PIXELS: u32 = H3_DEFAULT_WIDTH * H3_DEFAULT_HEIGHT * 5 / 4;
-/// Video VAE latent channel count (`24`) and audio VAE latent channel count (`32`).
 pub const VIDEO_LATENT_CHANNELS: usize = 24;
 pub const AUDIO_LATENT_CHANNELS: usize = 32;
 
-/// Retake constants (`retake.py`).
 pub const RETAKE_PREFIX_FRAMES: u32 = 22;
 pub const RETAKE_SUFFIX_FRAMES: u32 = 39;
 pub const RETAKE_SNAP_FRAMES: u32 = H3_FRAMES_PER_CHUNK;
 pub const RETAKE_TAIL_FRAMES: u32 = 4;
 pub const RETAKE_FLASH_FRAMES: usize = 4;
-const RETAKE_MOST_NEW: u32 = H3_MAX_FRAMES - RETAKE_PREFIX_FRAMES; // 340
-const RETAKE_LEAST_NEW: u32 = H3_MIN_FRAMES - RETAKE_PREFIX_FRAMES; // 102
+const RETAKE_MOST_NEW: u32 = H3_MAX_FRAMES - RETAKE_PREFIX_FRAMES;
+const RETAKE_LEAST_NEW: u32 = H3_MIN_FRAMES - RETAKE_PREFIX_FRAMES;
 
-/// Exact MiniMax-H3 audio ticks per video frame (`40 Hz / 24 fps = 5 / 3`).
+const H3_FRAME_GRID: FrameGrid = FrameGrid::new(
+    H3_FRAMES_PER_CHUNK,
+    H3_LATENTS_PER_CHUNK,
+    H3_MIN_FRAMES,
+    H3_MAX_FRAMES,
+);
 const H3_TICKS_PER_FRAME: Rational = Rational::from_ratio_const(5, 3);
 
 fn refuse_continuation(msg: impl Into<String>) -> MinimaxH3Error {
@@ -141,11 +140,9 @@ impl ContinuationPlan {
         suffix: Carry,
         tail: u32,
     ) -> Result<Self> {
-        // Re-validate Carry fields in case struct literals were passed directly.
         Carry::new(carried.frames, carried.audio)?;
         Carry::new(successor.frames, successor.audio)?;
         Carry::new(suffix.frames, suffix.audio)?;
-
         let plan = Self {
             frames,
             carried,
@@ -206,10 +203,7 @@ impl ContinuationPlan {
     /// Snapped up onto `17n + 5`: `f + (5 - f) mod 17`.
     #[inline]
     pub const fn sample_frames(&self) -> u32 {
-        let f = self.prefix_frames() + self.frames + self.cut_tail();
-        let rem = (H3_LATENTS_PER_CHUNK + H3_FRAMES_PER_CHUNK - (f % H3_FRAMES_PER_CHUNK))
-            % H3_FRAMES_PER_CHUNK;
-        f + rem
+        H3_FRAME_GRID.snap_up(self.prefix_frames() + self.frames + self.cut_tail())
     }
 
     #[inline]
@@ -247,34 +241,34 @@ impl ContinuationPlan {
     /// Exact offset where the carried second of sound ends past the picture join:
     /// `sound_end - (5/3) * delivery_end ∈ [-1/3, +1/3]` ticks.
     pub fn exit_offset(&self) -> Rational {
-        self.sound_end()
-            - H3_TICKS_PER_FRAME * Rational::from_int(i64::from(self.delivery_end()))
+        self.sound_end() - H3_TICKS_PER_FRAME * Rational::from_int(i64::from(self.delivery_end()))
     }
 
-    /// Delivered audio sample slice `[start_sample, end_sample)` at `sample_rate` (default 32 kHz -> 800 samples/tick).
+    /// Delivered audio sample slice `[start_sample, end_sample)` at `sample_rate`.
     pub fn audio_samples(&self, entry: Rational, sample_rate: u32) -> Result<(usize, usize)> {
         let entry_adj = if self.carried.audio {
             entry
         } else {
             Rational::ZERO
         };
-        let start = H3_TICKS_PER_FRAME * Rational::from_int(i64::from(self.prefix_frames()))
-            + entry_adj;
-        let end = self.sound_end();
+        let start =
+            H3_TICKS_PER_FRAME * Rational::from_int(i64::from(self.prefix_frames())) + entry_adj;
         if start < Rational::ZERO {
             return Err(refuse_continuation(
                 "carried sound ends before this segment begins",
             ));
         }
-        let per_tick = Rational::new(i64::from(sample_rate), i64::from(AUDIO_TICKS_PER_S))?;
-        let s_idx = (start * per_tick).round_ties_to_even();
-        let e_idx = (end * per_tick).round_ties_to_even();
-        Ok((s_idx as usize, e_idx as usize))
+        Ok(Rational::audio_sample_range(
+            start,
+            self.sound_end(),
+            sample_rate,
+            AUDIO_TICKS_PER_S,
+        )?)
     }
 }
 
 // ============================================================================
-// Provenance & `AVContext` v3 + Strict Safetensors Codec (<= 16 MiB)
+// Provenance & `AVContext` v3 + Safetensors Codec (`SafetensorsArchive`, <= 16 MiB)
 // ============================================================================
 
 /// Model provenance recorded inside `AVContext` safetensors metadata.
@@ -286,14 +280,15 @@ pub struct RenderProvenance {
 }
 
 fn is_sha256_manifest(raw: &str) -> bool {
-    let Some(hex) = raw.strip_prefix("sha256:") else {
-        return false;
-    };
-    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    raw.strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 impl RenderProvenance {
-    pub fn new(model_manifest: impl Into<String>, turbo_lora_manifest: impl Into<String>) -> Result<Self> {
+    pub fn new(
+        model_manifest: impl Into<String>,
+        turbo_lora_manifest: impl Into<String>,
+    ) -> Result<Self> {
         let model_manifest = model_manifest.into();
         let turbo_lora_manifest = turbo_lora_manifest.into();
         if !is_sha256_manifest(&model_manifest) {
@@ -317,14 +312,12 @@ impl RenderProvenance {
     }
 }
 
-/// Carried normalized video latent window `f32 [1, 24, T_carry, H_lat, W_lat]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AVContextVideo {
     pub shape: [usize; 5],
     pub data: Vec<f32>,
 }
 
-/// Carried normalized stereo audio latent rows `f32 [80, 32]` (40 ticks × 2 channels).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AVContextAudio {
     pub shape: [usize; 2],
@@ -357,7 +350,6 @@ impl AVContext {
         Ok(ctx)
     }
 
-    /// Canvas `(height, width)` in pixels of the carried picture window, if present.
     pub fn canvas(&self) -> Option<(u32, u32)> {
         self.video.as_ref().and_then(|v| {
             let h = u32::try_from(v.shape[3])
@@ -370,7 +362,6 @@ impl AVContext {
         })
     }
 
-    /// Corresponding [`Carry`] descriptor (`frames ∈ {0, 22, 39, 56}`, `audio: bool`).
     pub fn carry(&self) -> Carry {
         let frames = self
             .video
@@ -388,7 +379,6 @@ impl AVContext {
         }
     }
 
-    /// Packed video row count of this context's video window under `patch_size`.
     pub fn picture_rows(&self, patch_size: [u32; 3]) -> usize {
         let Some(ref v) = self.video else {
             return 0;
@@ -424,8 +414,7 @@ impl AVContext {
                     "context video must hold finite float32 latents matching its shape",
                 ));
             }
-            let canvas = self.canvas();
-            if canvas.is_none_or(|(h, w)| !carries(h, w)) {
+            if self.canvas().is_none_or(|(h, w)| !carries(h, w)) {
                 return Err(refuse_continuation(
                     "context picture is outside the qualified H3 window or canvas",
                 ));
@@ -442,12 +431,8 @@ impl AVContext {
                 ));
             }
         }
-        let third = Rational::new(1, 3)?;
-        let neg_third = Rational::new(-1, 3)?;
-        if self.audio_offset.den() <= 0
-            || 3 % self.audio_offset.den() != 0
-            || self.audio_offset < neg_third
-            || self.audio_offset > third
+        let third = Rational::from_ratio_const(1, 3);
+        if !self.audio_offset.is_on_bounded_grid(3, third)
             || (self.audio.is_none() && !self.audio_offset.is_zero())
         {
             return Err(refuse_continuation(
@@ -462,235 +447,89 @@ impl AVContext {
         Ok(())
     }
 
-    /// Encode this `AVContext` to standard HuggingFace Safetensors bytes (`cozy.minimax-h3.av-context/1`, ≤16 MiB).
+    /// Encode this `AVContext` to standard Safetensors bytes (`cozy.minimax-h3.av-context/1`, ≤16 MiB).
     pub fn encode_safetensors(&self) -> Result<Vec<u8>> {
         self.validate()?;
-
-        let mut header_map = serde_json::Map::new();
-        let mut meta = serde_json::Map::new();
-        meta.insert(
-            "schema".to_owned(),
-            serde_json::Value::String(CONTEXT_SCHEMA.to_owned()),
-        );
-        meta.insert(
-            "audio_offset".to_owned(),
-            serde_json::Value::String(self.audio_offset.to_string()),
-        );
-        meta.insert(
-            "provenance".to_owned(),
-            serde_json::Value::String(self.provenance.clone()),
-        );
-        header_map.insert("__metadata__".to_owned(), serde_json::Value::Object(meta));
-
-        let mut body_offset = 0usize;
-        let mut raw_body = Vec::new();
-
+        let mut meta = BTreeMap::new();
+        meta.insert("schema".to_owned(), CONTEXT_SCHEMA.to_owned());
+        meta.insert("audio_offset".to_owned(), self.audio_offset.to_string());
+        meta.insert("provenance".to_owned(), self.provenance.clone());
+        let mut tensors: Vec<(&str, &[usize], &[f32])> = Vec::with_capacity(2);
         if let Some(ref v) = self.video {
-            let nbytes = v.data.len() * 4;
-            let start = body_offset;
-            let end = start + nbytes;
-            body_offset = end;
-            header_map.insert(
-                "video".to_owned(),
-                serde_json::json!({
-                    "dtype": "F32",
-                    "shape": v.shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-            raw_body.reserve(nbytes);
-            for &x in &v.data {
-                raw_body.extend_from_slice(&x.to_le_bytes());
-            }
+            tensors.push(("video", &v.shape[..], &v.data[..]));
         }
-
         if let Some(ref a) = self.audio {
-            let nbytes = a.data.len() * 4;
-            let start = body_offset;
-            let end = start + nbytes;
-            header_map.insert(
-                "audio".to_owned(),
-                serde_json::json!({
-                    "dtype": "F32",
-                    "shape": a.shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-            raw_body.reserve(nbytes);
-            for &x in &a.data {
-                raw_body.extend_from_slice(&x.to_le_bytes());
-            }
+            tensors.push(("audio", &a.shape[..], &a.data[..]));
         }
-
-        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
-        let total_len = 8 + header_bytes.len() + raw_body.len();
-        if total_len > MAX_CONTEXT_BYTES {
-            return Err(refuse_continuation(
-                "encoded context exceeds its 16 MiB bound",
-            ));
-        }
-
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&header_bytes);
-        out.extend_from_slice(&raw_body);
-        Ok(out)
+        encode_f32_safetensors(&meta, &tensors, MAX_CONTEXT_BYTES)
+            .map_err(|e| refuse_continuation(e.to_string()))
     }
 
-    /// Decode and strictly validate an `AVContext` v3 safetensors payload (`continuation.py::decode_context`).
+    /// Decode and strictly validate an `AVContext` v3 safetensors payload via [`SafetensorsArchive`].
     pub fn decode_safetensors(data: &[u8]) -> Result<Self> {
         if data.len() < 8 || data.len() > MAX_CONTEXT_BYTES {
             return Err(refuse_continuation(
                 "context carrier is absent or exceeds its 16 MiB bound",
             ));
         }
-        let header_len = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
-        let max_hdr = MAX_CONTEXT_HEADER_BYTES.min(data.len() - 8);
-        if header_len < 2 || header_len > max_hdr {
-            return Err(refuse_continuation(
-                "context header is invalid or exceeds its bound",
-            ));
-        }
-        let header_slice = &data[8..8 + header_len];
-        let body = &data[8 + header_len..];
-
-        let root: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(header_slice)
-                .map_err(|_| refuse_continuation("invalid safetensors JSON header"))?;
-
-        let metadata = root
-            .get("__metadata__")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| refuse_continuation("context metadata missing"))?;
-        let schema = metadata
-            .get("schema")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
+        let archive =
+            SafetensorsArchive::from_bytes_with_max_header(data, MAX_CONTEXT_HEADER_BYTES as u64)
+                .map_err(|e| refuse_continuation(format!("invalid context safetensors: {e}")))?;
+        let schema = archive.metadata_str("schema").unwrap_or("");
         if schema != CONTEXT_SCHEMA {
             return Err(refuse_continuation(format!(
                 "context schema {schema:?} does not match expected {CONTEXT_SCHEMA:?}"
             )));
         }
-        let offset_str = metadata
-            .get("audio_offset")
-            .and_then(serde_json::Value::as_str)
+        let offset_str = archive
+            .metadata_str("audio_offset")
             .ok_or_else(|| refuse_continuation("context metadata missing audio_offset"))?;
         let audio_offset = Rational::from_str(offset_str)?;
-        let provenance = metadata
-            .get("provenance")
-            .and_then(serde_json::Value::as_str)
+        let provenance = archive
+            .metadata_str("provenance")
             .ok_or_else(|| refuse_continuation("context metadata missing provenance"))?
             .to_owned();
 
-        let mut parsed: BTreeMap<&str, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for (key, val) in &root {
-            if key == "__metadata__" {
-                continue;
-            }
-            if key != "video" && key != "audio" {
+        let mut video = None;
+        let mut audio = None;
+        for view in archive.iter() {
+            if view.dtype != DType::F32 {
                 return Err(refuse_continuation(format!(
-                    "context holds unexpected tensor {key:?}"
+                    "context tensor {:?} must be F32, got {}",
+                    view.name, view.dtype
                 )));
             }
-            let obj = val
-                .as_object()
-                .ok_or_else(|| refuse_continuation("malformed tensor entry in context header"))?;
-            let dtype = obj
-                .get("dtype")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if dtype != "F32" {
-                return Err(refuse_continuation(format!(
-                    "context tensor {key:?} must be F32, got {dtype:?}"
-                )));
-            }
-            let shape_arr = obj
-                .get("shape")
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| refuse_continuation("missing tensor shape"))?;
-            let mut shape = Vec::with_capacity(shape_arr.len());
-            for dim in shape_arr {
-                let d_u64 = dim
-                    .as_u64()
-                    .ok_or_else(|| refuse_continuation("invalid tensor dimension"))?;
-                let d = usize::try_from(d_u64)
-                    .map_err(|_| refuse_continuation("tensor dimension overflows usize"))?;
-                shape.push(d);
-            }
-            let offsets = obj
-                .get("data_offsets")
-                .and_then(serde_json::Value::as_array)
-                .filter(|a| a.len() == 2)
-                .ok_or_else(|| refuse_continuation("missing tensor data_offsets"))?;
-            let start_u64 = offsets[0]
-                .as_u64()
-                .ok_or_else(|| refuse_continuation("invalid start offset"))?;
-            let end_u64 = offsets[1]
-                .as_u64()
-                .ok_or_else(|| refuse_continuation("invalid end offset"))?;
-            let start = usize::try_from(start_u64)
-                .map_err(|_| refuse_continuation("start offset overflows usize"))?;
-            let end = usize::try_from(end_u64)
-                .map_err(|_| refuse_continuation("end offset overflows usize"))?;
-
-            let elems: usize = shape
-                .iter()
-                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                .ok_or_else(|| refuse_continuation("tensor shape overflow"))?;
-            let expected_bytes = elems
-                .checked_mul(4)
-                .ok_or_else(|| refuse_continuation("tensor byte length overflow"))?;
-            if start > end || end > body.len() || (end - start) != expected_bytes {
-                return Err(refuse_continuation(
-                    "tensor data_offsets out of bounds or disagree with shape",
-                ));
-            }
-            for &(prev_start, prev_end) in &ranges {
-                if start < prev_end && prev_start < end {
-                    return Err(refuse_continuation(
-                        "context tensor data_offsets overlap",
-                    ));
+            let vals = view
+                .to_f32_vec()
+                .map_err(|e| refuse_continuation(format!("decode context {:?}: {e}", view.name)))?;
+            match view.name {
+                "video" => {
+                    let shape: [usize; 5] = view
+                        .shape
+                        .try_into()
+                        .map_err(|_| refuse_continuation("context video must be rank-5"))?;
+                    video = Some(AVContextVideo { shape, data: vals });
+                }
+                "audio" => {
+                    let shape: [usize; 2] = view
+                        .shape
+                        .try_into()
+                        .map_err(|_| refuse_continuation("context audio must be rank-2"))?;
+                    audio = Some(AVContextAudio { shape, data: vals });
+                }
+                other => {
+                    return Err(refuse_continuation(format!(
+                        "context holds unexpected tensor {other:?}"
+                    )));
                 }
             }
-            ranges.push((start, end));
-            let raw = &body[start..end];
-            let mut values = Vec::with_capacity(elems);
-            for chunk in raw.as_chunks::<4>().0 {
-                values.push(f32::from_le_bytes(*chunk));
-            }
-            parsed.insert(key.as_str(), (shape, values));
         }
-
-        let video = match parsed.remove("video") {
-            Some((shape, data)) => {
-                let arr: [usize; 5] = shape
-                    .try_into()
-                    .map_err(|_| refuse_continuation("context video must be rank-5"))?;
-                Some(AVContextVideo { shape: arr, data })
-            }
-            None => None,
-        };
-        let audio = match parsed.remove("audio") {
-            Some((shape, data)) => {
-                let arr: [usize; 2] = shape
-                    .try_into()
-                    .map_err(|_| refuse_continuation("context audio must be rank-2"))?;
-                Some(AVContextAudio { shape: arr, data })
-            }
-            None => None,
-        };
-
         Self::new(video, audio, audio_offset, provenance)
     }
 }
 
 /// Slice a successor's [`AVContext`] directly from a segment's denoised normalized latents
-/// (`continuation.py::export_context`), enforcing `(total_latents - T_carry) % 5 == 0` so the
-/// carried window stays in exact `1/4/4/4/4` VAE phase!
-///
-/// - `video`: `[1, 24, T, H_lat, W_lat]` contiguous f32
-/// - `audio`: `[2, 32, N_aud]` contiguous f32
+/// (`continuation.py::export_context`), enforcing `(total_latents - T_carry) % 5 == 0`.
 pub fn export_context(
     video: &[f32],
     video_shape: [usize; 5],
@@ -726,9 +565,7 @@ pub fn export_context(
         let hw = h * w;
         let mut out = Vec::with_capacity(c * tokens * hw);
         for ch in 0..c {
-            let src_start = (ch * total + t_start) * hw;
-            let src_end = (ch * total + total) * hw;
-            out.extend_from_slice(&video[src_start..src_end]);
+            out.extend_from_slice(&video[(ch * total + t_start) * hw..(ch * total + total) * hw]);
         }
         Some(AVContextVideo {
             shape: [1, c, tokens, h, w],
@@ -760,7 +597,6 @@ pub fn export_context(
             ));
         }
         let start = end - AUDIO_TICKS;
-        // Permute `[2, 32, N]` sliced to `[start..end]` -> channel-major `[80, 32]`.
         let mut rows = Vec::with_capacity(2 * AUDIO_TICKS * AUDIO_LATENT_CHANNELS);
         for ch in 0..(H3_AUDIO_CHANNELS as usize) {
             for t in start..end {
@@ -789,13 +625,17 @@ pub fn export_context(
 // Double-Form Alignment (`align_context_rows` + `unprotect_carried`)
 // ============================================================================
 
-/// Shift carried context rows (and optional retake suffix rows), packed as the last private
-/// condition rows, directly onto this clip's target rotary timeline (`continuation.py::align_context_rows`):
-/// - Carried video rotary times shift onto target frames `[0..T_carry)` in exact phase.
-/// - Suffix video rotary times shift onto the last `T_suffix` target frames of `sample_frames`.
-/// - Carried audio rotary times shift to `origin + (5/3 * head_frames + audio_offset - 40)` in
-///   exact FP64 sub-tick phase.
-/// - Suffix audio rotary times shift to `origin + (5/3 * (sample_frames - suffix_frames) + suffix.audio_offset)`.
+fn shift_rotary_times(position_ids: &mut [[f64; 3]], indices: &[usize], target_t: f64) {
+    if let Some(&first_idx) = indices.first() {
+        let delta = target_t - position_ids[first_idx][0];
+        for &packed_idx in indices {
+            position_ids[packed_idx][0] += delta;
+        }
+    }
+}
+
+/// Shift carried context rows (and optional retake suffix rows) onto this clip's target rotary
+/// timeline (`continuation.py::align_context_rows`).
 pub fn align_context_rows(
     plan: &mut Ref2VaPackedPlan,
     context: &AVContext,
@@ -819,13 +659,11 @@ pub fn align_context_rows(
                 "context packed picture geometry is inconsistent",
             ));
         }
-        let rows_start = targets - held - count;
-        let rows_end = targets - held;
-        let first_t = plan.position_ids[plan.video_indices[rows_start]][0];
-        let delta = origin - first_t;
-        for &packed_idx in &plan.video_indices[rows_start..rows_end] {
-            plan.position_ids[packed_idx][0] += delta;
-        }
+        shift_rotary_times(
+            &mut plan.position_ids,
+            &plan.video_indices[targets - held - count..targets - held],
+            origin,
+        );
     }
 
     if let Some(suf) = suffix
@@ -849,20 +687,18 @@ pub fn align_context_rows(
                 "sample_frames shorter than suffix latent window",
             ));
         }
-        let first = total_lat - suf_frames_lat;
-        let at_idx = targets + first * per_frame;
+        let at_idx = targets + (total_lat - suf_frames_lat) * per_frame;
         if at_idx >= plan.video_indices.len() {
             return Err(refuse_continuation(
                 "suffix alignment target frame out of range",
             ));
         }
         let at_t = plan.position_ids[plan.video_indices[at_idx]][0];
-        let rows_start = targets - held;
-        let first_t = plan.position_ids[plan.video_indices[rows_start]][0];
-        let delta = at_t - first_t;
-        for &packed_idx in &plan.video_indices[rows_start..targets] {
-            plan.position_ids[packed_idx][0] += delta;
-        }
+        shift_rotary_times(
+            &mut plan.position_ids,
+            &plan.video_indices[targets - held..targets],
+            at_t,
+        );
     }
 
     let sounds = plan.num_condition_audio_rows;
@@ -877,17 +713,15 @@ pub fn align_context_rows(
                 "context packed sound geometry is inconsistent",
             ));
         }
-        let rows_start = sounds - later - count;
-        let rows_end = sounds - later;
         let ticks = H3_TICKS_PER_FRAME
             * Rational::from_int(i64::from(context.carry().head_frames()))
             + context.audio_offset
             - Rational::from_int(AUDIO_TICKS as i64);
-        let first_t = plan.position_ids[plan.audio_indices[rows_start]][0];
-        let delta = origin + ticks.to_f64() - first_t;
-        for &packed_idx in &plan.audio_indices[rows_start..rows_end] {
-            plan.position_ids[packed_idx][0] += delta;
-        }
+        shift_rotary_times(
+            &mut plan.position_ids,
+            &plan.audio_indices[sounds - later - count..sounds - later],
+            origin + ticks.to_f64(),
+        );
     }
 
     if let Some(suf) = suffix
@@ -898,23 +732,20 @@ pub fn align_context_rows(
                 "suffix packed sound geometry is inconsistent",
             ));
         }
-        let rows_start = sounds - later;
         let ticks = H3_TICKS_PER_FRAME
             * Rational::from_int(i64::from(sample_frames) - i64::from(suf.carry().frames))
             + suf.audio_offset;
-        let first_t = plan.position_ids[plan.audio_indices[rows_start]][0];
-        let delta = origin + ticks.to_f64() - first_t;
-        for &packed_idx in &plan.audio_indices[rows_start..sounds] {
-            plan.position_ids[packed_idx][0] += delta;
-        }
+        shift_rotary_times(
+            &mut plan.position_ids,
+            &plan.audio_indices[sounds - later..sounds],
+            origin + ticks.to_f64(),
+        );
     }
-
     Ok(())
 }
 
-/// Permute carried picture rows (and optional retake suffix picture rows) out of
-/// `protected_prefix` right before the first target video row (`reference_rows.py::unprotect_carried`)
-/// so Sol sparse attention routes them after dense steps.
+/// Permute carried picture rows (and optional retake suffix picture rows) out of `protected_prefix`
+/// right before the first target video row (`reference_rows.py::unprotect_carried`).
 pub fn unprotect_carried(
     plan: &mut Ref2VaPackedPlan,
     context: &AVContext,
@@ -939,8 +770,7 @@ pub fn unprotect_carried(
     Ok(total_moved)
 }
 
-/// Streaming frame-chunk delivery slicer matching `continuation.py::DeliveredFrames`:
-/// selects frames `[plan.prefix_frames(), plan.delivery_end())` out of a streamed decode.
+/// Streaming frame-chunk delivery slicer matching `continuation.py::DeliveredFrames`.
 #[derive(Debug, Clone)]
 pub struct DeliveredFrames {
     pub plan: ContinuationPlan,
@@ -957,28 +787,30 @@ impl DeliveredFrames {
         }
     }
 
-    /// Given a decoded chunk of `chunk_frames`, returns the local `[start..end)` frame range to emit.
-    pub fn push_range(&mut self, chunk_frames: u32) -> std::ops::Range<usize> {
-        let start = self.plan.prefix_frames().saturating_sub(self.seen).min(chunk_frames);
-        let end = self
-            .plan
-            .delivery_end()
-            .saturating_sub(self.seen)
-            .min(chunk_frames);
-        let end = end.max(start);
-        self.seen += chunk_frames;
-        self.delivered += end - start;
-        (start as usize)..(end as usize)
+    fn slicer(&self) -> DeliveredFrameSlicer {
+        DeliveredFrameSlicer {
+            prefix_frames: self.plan.prefix_frames(),
+            delivery_end: self.plan.delivery_end(),
+            sample_frames: self.plan.sample_frames(),
+            seen: self.seen,
+            delivered: self.delivered,
+        }
     }
 
-    /// Verify exact frame counts at stream end.
+    pub fn push_range(&mut self, chunk_frames: u32) -> std::ops::Range<usize> {
+        let mut slicer = self.slicer();
+        let range = slicer.push_range(chunk_frames);
+        self.seen = slicer.seen;
+        self.delivered = slicer.delivered;
+        range
+    }
+
     pub fn finish(&self) -> Result<u32> {
-        if self.seen != self.plan.sample_frames() || self.delivered != self.plan.delivered_frames() {
-            return Err(refuse_continuation(
+        self.slicer().finish().map_err(|_| {
+            refuse_continuation(
                 "completed continuation decode differs from its sampled/delivered frame plan",
-            ));
-        }
-        Ok(self.delivered)
+            )
+        })
     }
 }
 
@@ -986,22 +818,13 @@ impl DeliveredFrames {
 // `RetakePlan` & Shot-Change Detection (`retake.py`)
 // ============================================================================
 
-/// Complete retake window plan (`retake.py::Window`):
-/// - Prefix: `22` frames (`7` latents) + 1 s audio before `start`.
-/// - Clean-cut branch (`suffix == false`, `cut == true`): stops cleanly on a shot change within
-///   `17` frames of `end` with a `>= 4`-frame cut tail (no suffix, no `last_frame` anchor).
-/// - Continuous-suffix branch (`suffix == true`): holds next `39` frames (`12` latents) + first
-///   1 s of sound as a double-form suffix aligned onto the last `12` target latents of the final
-///   segment, plus `last_frame` anchor at `end + 39`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetakePlan {
     pub start: u32,
     pub end: u32,
     pub suffix: bool,
     pub cut: bool,
-    /// Per-segment new delivered frame counts in order.
     pub lengths: Vec<u32>,
-    /// Frame index of the `last_frame` keyframe anchor (`Some(end + 39)` when `suffix == true`).
     pub last_frame_anchor: Option<u32>,
     pub warnings: Vec<String>,
 }
@@ -1030,13 +853,7 @@ fn split_retake_segments(total: u32, least: u32, most: u32) -> Vec<u32> {
 }
 
 impl RetakePlan {
-    /// Compute the exact retake window for `[start, end)` inside a take of `length` frames
-    /// (`retake.py::window`).
-    ///
-    /// - `phased`: whether the take carries native H3 latents (`start` snaps onto `17k + 5` and
-    ///   continuous suffix `end` onto a multiple of `17`).
-    /// - `cut`: optional shot-change frame index (first frame of the next shot) within `17` frames
-    ///   of `end`.
+    /// Compute the exact retake window for `[start, end)` inside a take of `length` frames.
     pub fn plan(
         start: u32,
         end: u32,
@@ -1058,12 +875,7 @@ impl RetakePlan {
             ));
         }
         let a = if phased {
-            let k = start
-                .saturating_sub(H3_LATENTS_PER_CHUNK)
-                .checked_div(H3_FRAMES_PER_CHUNK)
-                .unwrap_or(0)
-                .max(1);
-            H3_FRAMES_PER_CHUNK * k + H3_LATENTS_PER_CHUNK
+            H3_FRAME_GRID.snap_down(start, 1)
         } else {
             start.max(RETAKE_PREFIX_FRAMES)
         };
@@ -1111,11 +923,12 @@ impl RetakePlan {
             end.max(a + 1).div_ceil(H3_FRAMES_PER_CHUNK) * H3_FRAMES_PER_CHUNK
         } else {
             let span = end.saturating_sub(a).max(1);
-            let rem = (12 + H3_FRAMES_PER_CHUNK - (span % H3_FRAMES_PER_CHUNK)) % H3_FRAMES_PER_CHUNK;
+            let rem =
+                (12 + H3_FRAMES_PER_CHUNK - (span % H3_FRAMES_PER_CHUNK)) % H3_FRAMES_PER_CHUNK;
             a + span + rem
         };
 
-        let least = H3_MIN_FRAMES - RETAKE_PREFIX_FRAMES - RETAKE_SUFFIX_FRAMES; // 63
+        let least = H3_MIN_FRAMES - RETAKE_PREFIX_FRAMES - RETAKE_SUFFIX_FRAMES;
         while b - a < least {
             b += H3_FRAMES_PER_CHUNK;
         }
@@ -1130,7 +943,11 @@ impl RetakePlan {
                 end: length,
                 suffix: false,
                 cut: false,
-                lengths: split_retake_segments(length - a, 1, RETAKE_MOST_NEW - RETAKE_TAIL_FRAMES),
+                lengths: split_retake_segments(
+                    length - a,
+                    1,
+                    RETAKE_MOST_NEW - RETAKE_TAIL_FRAMES,
+                ),
                 last_frame_anchor: None,
                 warnings,
             });
@@ -1154,8 +971,6 @@ impl RetakePlan {
         })
     }
 
-    /// Build the ordered [`ContinuationPlan`] for every segment of this retake window
-    /// (`retake.py::Window.plans`).
     pub fn segment_plans(&self, sound: bool) -> Result<Vec<ContinuationPlan>> {
         let carry = Carry::new(RETAKE_PREFIX_FRAMES, true)?;
         let first = Carry::new(RETAKE_PREFIX_FRAMES, sound)?;
@@ -1174,21 +989,20 @@ impl RetakePlan {
             } else {
                 RETAKE_TAIL_FRAMES.max(RETAKE_LEAST_NEW.saturating_sub(frames))
             };
-            plans.push(ContinuationPlan::new(frames, carried, successor, suffix, tail)?);
+            plans.push(ContinuationPlan::new(
+                frames, carried, successor, suffix, tail,
+            )?);
         }
         Ok(plans)
     }
 }
 
-/// Detect shot-change frame indices (`retake.py::shot_changes`):
-/// 64px MAD `>= max(0.08, 4 * median)` AND 16-bin RGB histogram TV `>= max(0.10, 4 * median)`,
-/// isolated from neighboring motion and holding across `FLASH = 4` frames on both sides.
+/// Detect shot-change frame indices via `strassen_media::mux::detect_shot_cuts`.
 pub fn detect_shot_changes(frames: &[&[u8]], height: usize, width: usize) -> Result<Vec<usize>> {
     strassen_media::mux::detect_shot_cuts(frames, width as u32, height as u32)
         .map_err(|e| refuse_continuation(e.to_string()))
 }
 
-/// Default audio sample rate re-export helper for continuation audio slicing (`32_000` Hz).
 pub const CONTINUATION_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 
 #[cfg(test)]
@@ -1197,9 +1011,6 @@ mod tests {
 
     #[test]
     fn continuation_drift_alignment_and_retake_plan_invariants() {
-        // 1. ContinuationPlan chained across 10 segments has zero cumulative A/V drift:
-        //    `exit_offset` stays in `[-1/3, +1/3]` ticks and summed audio samples match
-        //    `total_frames / 24 * 32000` within <= 1 tick (800 samples) regardless of segment count.
         let seg0 = ContinuationPlan::new(
             124,
             Carry::new(0, false).unwrap(),
@@ -1243,7 +1054,6 @@ mod tests {
             "10-segment cumulative A/V drift exceeded 1 tick: got {total_samples} vs expected {expected_samples}"
         );
 
-        // 2. DeliveredFrames trims carried prefix cleanly and matches total new frames.
         let sample_total = seg_next.sample_frames();
         let expected_delivered = seg_next.delivered_frames();
         let mut del = DeliveredFrames::new(seg_next);
@@ -1253,15 +1063,47 @@ mod tests {
         assert_eq!(r1.len() + r0.len(), expected_delivered as usize);
         assert_eq!(del.finish().unwrap(), expected_delivered);
 
-        // 3. RetakePlan over a 362-frame shot replaces middle window [120..240] cleanly with valid segments.
         let retake = RetakePlan::plan(120, 240, 362, false, None).unwrap();
         let segs = retake.segment_plans(true).unwrap();
         assert!(!segs.is_empty());
         for seg in &segs {
             seg.validate().unwrap();
         }
-        // Out-of-bounds start must fail cleanly instead of panicking.
         assert!(RetakePlan::plan(362, 400, 362, false, None).is_err());
     }
-}
 
+    #[test]
+    fn av_context_safetensors_roundtrip_and_strict_validation() {
+        let vid = AVContextVideo {
+            shape: [1, VIDEO_LATENT_CHANNELS, 7, 2, 2],
+            data: vec![0.25_f32; VIDEO_LATENT_CHANNELS * 7 * 4],
+        };
+        let aud = AVContextAudio {
+            shape: [2 * AUDIO_TICKS, AUDIO_LATENT_CHANNELS],
+            data: vec![-0.5_f32; 2 * AUDIO_TICKS * AUDIO_LATENT_CHANNELS],
+        };
+        let ctx = AVContext::new(
+            Some(vid),
+            Some(aud),
+            Rational::new(1, 3).unwrap(),
+            r#"{"model_manifest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        let encoded = ctx.encode_safetensors().unwrap();
+        let decoded = AVContext::decode_safetensors(&encoded).unwrap();
+        assert_eq!(decoded, ctx);
+
+        // Unexpected tensor name must be refused loudly.
+        let mut meta = BTreeMap::new();
+        meta.insert("schema".to_owned(), CONTEXT_SCHEMA.to_owned());
+        meta.insert("audio_offset".to_owned(), "0".to_owned());
+        meta.insert("provenance".to_owned(), "ok".to_owned());
+        let bad = encode_f32_safetensors(
+            &meta,
+            &[("extra", &[1][..], &[1.0][..])],
+            MAX_CONTEXT_BYTES,
+        )
+        .unwrap();
+        assert!(AVContext::decode_safetensors(&bad).is_err());
+    }
+}

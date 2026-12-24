@@ -56,6 +56,7 @@ use strassen_model::{
     PrepareMeta, PreparedInvocation, Result, RunCtx, TextEncodeRequest, TextEncodeRgbImage,
     VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
 };
+use tensorfs::ExecLayout;
 use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
@@ -771,11 +772,19 @@ fn tokens_to_chw_f32(tokens: &[f32], hw: usize, channels: usize) -> Vec<f32> {
 // Backend-Agnostic Checkpoint WeightByteSource (with Live LoRA Hot-Swap)
 // ============================================================================
 
+#[derive(Debug, Clone)]
+struct Fibo2CheckpointWeight {
+    phys_key: String,
+    src_dtype: CozyDtype,
+    encoding: WeightEncoding,
+    shape: Vec<usize>,
+}
+
 enum BaseWeightStore {
     Checkpoint {
         checkpoint: Arc<Checkpoint>,
         component: String,
-        key_map: BTreeMap<String, (String, CozyDtype)>,
+        key_map: BTreeMap<String, Fibo2CheckpointWeight>,
     },
     Memory(BTreeMap<String, Vec<u8>>),
 }
@@ -786,53 +795,195 @@ struct Fibo2WeightSource {
     loras: Arc<RwLock<Arc<LoraSet>>>,
 }
 
+fn pack_fibo2_encoded_tensor_bytes(
+    checkpoint: &Checkpoint,
+    component: &str,
+    phys: &str,
+    encoding: WeightEncoding,
+    shape: &[usize],
+) -> std::result::Result<Vec<u8>, ExecError> {
+    let tensor = checkpoint.tensor(component, phys).map_err(|e| ExecError::Backend {
+        context: format!("checkpoint.tensor({component}/{phys})"),
+        detail: e.to_string(),
+    })?;
+    let layout = encoding.quant_layout(shape).ok_or_else(|| ExecError::Backend {
+        context: phys.to_owned(),
+        detail: format!("no canonical {encoding} device layout for shape {shape:?}"),
+    })?;
+    let total = usize::try_from(layout.bytes).map_err(|_| ExecError::Backend {
+        context: phys.to_owned(),
+        detail: format!("{encoding} layout length {} overflows usize", layout.bytes),
+    })?;
+    let mut out = vec![0u8; total];
+    for part_spec in layout.parts() {
+        let part = tensor.part(part_spec.role).ok_or_else(|| ExecError::Backend {
+            context: phys.to_owned(),
+            detail: format!("{encoding} missing encoded part {:?}", part_spec.role),
+        })?;
+        let off = usize::try_from(part_spec.offset).map_err(|_| ExecError::Backend {
+            context: phys.to_owned(),
+            detail: "quant part offset overflows usize".into(),
+        })?;
+        let dst_len = usize::try_from(part_spec.bytes).map_err(|_| ExecError::Backend {
+            context: phys.to_owned(),
+            detail: "quant part length overflows usize".into(),
+        })?;
+        let widen_to_f32 = matches!(
+            (encoding, part_spec.role),
+            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale")
+                | (WeightEncoding::NvFp4, "scale_2")
+        );
+        if widen_to_f32 {
+            let src_len = usize::try_from(part.length).map_err(|_| ExecError::Backend {
+                context: format!("{phys}:{}", part.role),
+                detail: format!("part length {} overflows usize", part.length),
+            })?;
+            let mut raw = vec![0u8; src_len];
+            checkpoint
+                .bytes_into(&part.at(), &mut raw)
+                .map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.bytes_into({component}/{phys}:{})", part.role),
+                    detail: e.to_string(),
+                })?;
+            let src_dt = match &part.dtype {
+                CozyDtype::F32 => DType::F32,
+                CozyDtype::BF16 => DType::Bf16,
+                CozyDtype::F16 => DType::Fp16,
+                other => {
+                    return Err(ExecError::Backend {
+                        context: format!("{phys}:{}", part.role),
+                        detail: format!("unsupported quantized scale dtype {other:?}"),
+                    });
+                }
+            };
+            let widened = if src_dt == DType::F32 {
+                raw
+            } else {
+                let vals = decode_f32_slice(&raw, src_dt).map_err(|e| ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: e.to_string(),
+                })?;
+                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: e.to_string(),
+                })?
+            };
+            if widened.len() != dst_len {
+                return Err(ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: format!(
+                        "widened scale length {} != expected {dst_len}",
+                        widened.len()
+                    ),
+                });
+            }
+            out[off..off + dst_len].copy_from_slice(&widened);
+        } else {
+            if part.length != part_spec.bytes {
+                return Err(ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: format!(
+                        "part length {} != expected {}",
+                        part.length, part_spec.bytes
+                    ),
+                });
+            }
+            checkpoint
+                .bytes_into(&part.at(), &mut out[off..off + dst_len])
+                .map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.bytes_into({component}/{phys}:{})", part.role),
+                    detail: e.to_string(),
+                })?;
+        }
+    }
+    Ok(out)
+}
+
 impl WeightByteSource for Fibo2WeightSource {
+    fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
+        matches!(
+            encoding,
+            WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+        )
+    }
+
     fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
-        let base_bytes = match &self.base {
+        let (base_bytes, encoding) = match &self.base {
             BaseWeightStore::Checkpoint {
                 checkpoint,
                 component,
                 key_map,
             } => {
-                let (phys, src_dt) = key_map.get(key).ok_or_else(|| ExecError::MissingWeight {
+                let entry = key_map.get(key).ok_or_else(|| ExecError::MissingWeight {
                     slot: slot.to_owned(),
                     key: key.to_owned(),
                 })?;
-                let raw = checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
-                    context: format!("checkpoint.read({component}/{phys})"),
-                    detail: e.to_string(),
-                })?;
-                let src_dtype = match src_dt {
-                    CozyDtype::BF16 => DType::Bf16,
-                    CozyDtype::F16 => DType::Fp16,
-                    CozyDtype::F32 => DType::F32,
-                    other => {
-                        return Err(ExecError::Backend {
-                            context: phys.clone(),
-                            detail: format!("unsupported Fibo 2.0 weight dtype {other:?}"),
-                        });
-                    }
-                };
-                if src_dtype == self.target_dtype {
-                    raw
+                if matches!(
+                    entry.encoding,
+                    WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                ) {
+                    let packed = pack_fibo2_encoded_tensor_bytes(
+                        checkpoint,
+                        component,
+                        &entry.phys_key,
+                        entry.encoding,
+                        &entry.shape,
+                    )?;
+                    (packed, entry.encoding)
                 } else {
-                    let vals = decode_f32_slice(&raw, src_dtype).map_err(|e| ExecError::Backend {
-                        context: phys.clone(),
-                        detail: e.to_string(),
-                    })?;
-                    encode_f32_slice(&vals, self.target_dtype).map_err(|e| ExecError::Backend {
-                        context: phys.clone(),
-                        detail: e.to_string(),
-                    })?
+                    let raw = checkpoint
+                        .read(component, &entry.phys_key)
+                        .map_err(|e| ExecError::Backend {
+                            context: format!("checkpoint.read({component}/{})", entry.phys_key),
+                            detail: e.to_string(),
+                        })?;
+                    let src_dtype = match &entry.src_dtype {
+                        CozyDtype::BF16 => DType::Bf16,
+                        CozyDtype::F16 => DType::Fp16,
+                        CozyDtype::F32 => DType::F32,
+                        other => {
+                            return Err(ExecError::Backend {
+                                context: entry.phys_key.clone(),
+                                detail: format!("unsupported Fibo 2.0 weight dtype {other:?}"),
+                            });
+                        }
+                    };
+                    let bytes = if src_dtype == self.target_dtype {
+                        raw
+                    } else {
+                        let vals = decode_f32_slice(&raw, src_dtype).map_err(|e| {
+                            ExecError::Backend {
+                                context: entry.phys_key.clone(),
+                                detail: e.to_string(),
+                            }
+                        })?;
+                        encode_f32_slice(&vals, self.target_dtype).map_err(|e| {
+                            ExecError::Backend {
+                                context: entry.phys_key.clone(),
+                                detail: e.to_string(),
+                            }
+                        })?
+                    };
+                    (bytes, entry.encoding)
                 }
             }
             BaseWeightStore::Memory(map) => {
-                map.get(key)
-                    .cloned()
-                    .ok_or_else(|| ExecError::MissingWeight {
-                        slot: slot.to_owned(),
-                        key: key.to_owned(),
-                    })?
+                let bytes = map.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?;
+                let enc = match self.target_dtype {
+                    DType::Bf16 => WeightEncoding::Bf16,
+                    DType::Fp16 => WeightEncoding::F16,
+                    DType::F32 => WeightEncoding::F32,
+                    other => {
+                        return Err(ExecError::Backend {
+                            context: key.to_owned(),
+                            detail: format!("unsupported Fibo 2.0 target dtype {other}"),
+                        });
+                    }
+                };
+                (bytes, enc)
             }
         };
         let Some(module_key) = key.strip_suffix(".weight") else {
@@ -846,7 +997,20 @@ impl WeightByteSource for Fibo2WeightSource {
         if deltas.is_empty() {
             return Ok(base_bytes);
         }
-        apply_lora_deltas_bytes(&base_bytes, self.target_dtype, &deltas)
+        let dtype = match encoding {
+            WeightEncoding::Bf16 => DType::Bf16,
+            WeightEncoding::F16 => DType::Fp16,
+            WeightEncoding::F32 => DType::F32,
+            other => {
+                return Err(ExecError::Backend {
+                    context: key.to_owned(),
+                    detail: format!(
+                        "unsupported host LoRA overlay on quantized Fibo 2.0 encoding {other}"
+                    ),
+                });
+            }
+        };
+        apply_lora_deltas_bytes(&base_bytes, dtype, &deltas)
     }
 }
 
@@ -909,11 +1073,11 @@ fn resolver_and_key_map_from_checkpoint(
     ckpt: &Checkpoint,
     component_name: &str,
     target_dtype: DType,
-) -> Result<(MemoryWeightResolver, BTreeMap<String, (String, CozyDtype)>)> {
+) -> Result<(MemoryWeightResolver, BTreeMap<String, Fibo2CheckpointWeight>)> {
     let comp = ckpt
         .component(component_name)
         .map_err(|e| ModelError::Weights(e.to_string()))?;
-    let enc = match target_dtype {
+    let dense_enc = match target_dtype {
         DType::Bf16 => WeightEncoding::Bf16,
         DType::Fp16 => WeightEncoding::F16,
         DType::F32 => WeightEncoding::F32,
@@ -926,11 +1090,35 @@ fn resolver_and_key_map_from_checkpoint(
     let mut resolver = MemoryWeightResolver::new();
     let mut key_map = BTreeMap::new();
     for t in &comp.tensors {
+        let canon = strassen::weights::canonical_component_tensor_key(comp, &t.key).into_owned();
+        let layout =
+            ExecLayout::validate_canonical(t).map_err(|e| ModelError::Weights(e.to_string()))?;
+        let enc = match layout {
+            ExecLayout::Plain(CozyDtype::F32 | CozyDtype::F16 | CozyDtype::BF16) => dense_enc,
+            ExecLayout::Plain(_) => continue,
+            ExecLayout::Int8ConvRot => WeightEncoding::Int8,
+            ExecLayout::Fp8Rowwise => WeightEncoding::Fp8,
+            ExecLayout::Nvfp4 => WeightEncoding::NvFp4,
+            other => {
+                return Err(ModelError::Weights(format!(
+                    "Fibo 2.0 tensor {:?}: canonical layout {other:?} has no native Strassen exec WeightEncoding",
+                    t.key
+                )));
+            }
+        };
         let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
         resolver
-            .insert_shaped("model", &t.key, shape, enc)
+            .insert_shaped("model", &canon, shape.clone(), enc)
             .map_err(map_author_err)?;
-        key_map.insert(t.key.clone(), (t.key.clone(), t.dtype.clone()));
+        key_map.insert(
+            canon,
+            Fibo2CheckpointWeight {
+                phys_key: t.key.clone(),
+                src_dtype: t.dtype.clone(),
+                encoding: enc,
+                shape,
+            },
+        );
     }
     Ok((resolver, key_map))
 }
@@ -2877,5 +3065,223 @@ mod plugin_tests {
             Noise::torch_cpu(42).randn_f32(32),
             "Fibo 2.0 initial noise must be torch_cpu(seed)"
         );
+    }
+
+    #[test]
+    fn fibo2_weight_source_supports_encoded_layouts_and_composed_adapter_keys() {
+        use strassen::author::WeightResolver;
+        use tensorfs::format::{
+            Body, CHUNKS_DIR, ClassRef, Config, Encoding, GlobalScale, HEADER_PATH, Header,
+            Location, Metadata, NibbleOrder, ObjectRef, Part, ScaleLayout, Tensor as CozyTensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(CHUNKS_DIR)).unwrap();
+
+        let mut chunk = vec![0u8; 32 * 1024];
+        // int8.convrot [64, 64] weight + F32 scale
+        let i8_w: Vec<u8> = (0..(64 * 64)).map(|i| (i % 127) as u8).collect();
+        let i8_s: Vec<u8> = (0..64)
+            .flat_map(|i| ((i as f32 + 1.0) * 0.125).to_le_bytes())
+            .collect();
+        chunk[0..4096].copy_from_slice(&i8_w);
+        chunk[4096..4096 + 256].copy_from_slice(&i8_s);
+        // nvfp4 [64, 64] weight + scale + scale_2
+        let nv_w = vec![0x21u8; 2048];
+        let nv_s = vec![0x38u8; 256];
+        let nv_s2 = 2.0f32.to_le_bytes();
+        chunk[8192..8192 + 2048].copy_from_slice(&nv_w);
+        chunk[12288..12288 + 256].copy_from_slice(&nv_s);
+        chunk[16384..16388].copy_from_slice(&nv_s2);
+
+        let chunk_ref = ObjectRef::of(&chunk);
+        std::fs::write(dir.path().join(CHUNKS_DIR).join(&chunk_ref.sha256), &chunk).unwrap();
+
+        let adapter_asset = br#"{"adapters":[]}"#;
+        let adapter_ref = ObjectRef::of(adapter_asset);
+        std::fs::write(
+            dir.path().join(CHUNKS_DIR).join(&adapter_ref.sha256),
+            adapter_asset,
+        )
+        .unwrap();
+
+        let tensors = vec![
+            CozyTensor {
+                key: "layers.0.attention.to_q.base_layer.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![64, 64],
+                body: Body::Encoded {
+                    encoding: Encoding::int8_convrot(16),
+                    parts: vec![
+                        Part {
+                            role: "weight".into(),
+                            dtype: CozyDtype::I8,
+                            shape: vec![64, 64],
+                            chunk: 0,
+                            offset: 0,
+                            length: 4096,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: CozyDtype::F32,
+                            shape: vec![64],
+                            chunk: 0,
+                            offset: 4096,
+                            length: 256,
+                        },
+                    ],
+                },
+            },
+            CozyTensor {
+                key: "layers.0.feed_forward.w1.base_layer.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![64, 64],
+                body: Body::Encoded {
+                    encoding: Encoding::nvfp4(
+                        GlobalScale::Multiply,
+                        NibbleOrder::LowFirst,
+                        ScaleLayout::RowMajor,
+                    ),
+                    parts: vec![
+                        Part {
+                            role: "weight".into(),
+                            dtype: CozyDtype::F4,
+                            shape: vec![64, 64],
+                            chunk: 0,
+                            offset: 8192,
+                            length: 2048,
+                        },
+                        Part {
+                            role: "scale".into(),
+                            dtype: CozyDtype::F8_E4M3,
+                            shape: vec![64, 4],
+                            chunk: 0,
+                            offset: 12288,
+                            length: 256,
+                        },
+                        Part {
+                            role: "scale_2".into(),
+                            dtype: CozyDtype::F32,
+                            shape: vec![1],
+                            chunk: 0,
+                            offset: 16384,
+                            length: 4,
+                        },
+                    ],
+                },
+            },
+            CozyTensor {
+                key: "layers.0.attention_norm1.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![64],
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset: 20480,
+                    length: 128,
+                }),
+            },
+        ];
+
+        // 1. Composed adapter view (`model_adapters.json` present) canonicalizes `.base_layer.weight`
+        //    and packs canonical `int8.convrot` & `nvfp4` tensors.
+        let mut composed_assets = BTreeMap::new();
+        composed_assets.insert(
+            strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            adapter_ref,
+        );
+        let composed_hdr = Header::new(
+            vec![chunk_ref.clone()],
+            None,
+            vec![tensorfs::format::Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.35.0", "BriaFibo2Transformer2DModel"),
+                config: Config::new(),
+                tensors: tensors.clone(),
+                assets: composed_assets,
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(HEADER_PATH), composed_hdr.to_cbor().unwrap()).unwrap();
+        let ckpt = Arc::new(Checkpoint::folder(dir.path(), None).unwrap());
+        let (resolver, key_map) =
+            resolver_and_key_map_from_checkpoint(&ckpt, "transformer", DType::Bf16).unwrap();
+
+        assert_eq!(
+            resolver
+                .resolve("model", "layers.0.attention.to_q.weight")
+                .unwrap()
+                .encoding,
+            WeightEncoding::Int8
+        );
+        assert_eq!(
+            resolver
+                .resolve("model", "layers.0.feed_forward.w1.weight")
+                .unwrap()
+                .encoding,
+            WeightEncoding::NvFp4
+        );
+        assert_eq!(
+            resolver
+                .resolve("model", "layers.0.attention_norm1.weight")
+                .unwrap()
+                .encoding,
+            WeightEncoding::Bf16
+        );
+
+        let src = Fibo2WeightSource {
+            base: BaseWeightStore::Checkpoint {
+                checkpoint: Arc::clone(&ckpt),
+                component: "transformer".into(),
+                key_map,
+            },
+            target_dtype: DType::Bf16,
+            loras: Arc::new(RwLock::new(LoraSet::empty_arc())),
+        };
+        assert!(src.serves_packed_encoding(WeightEncoding::Int8));
+        assert!(src.serves_packed_encoding(WeightEncoding::Fp8));
+        assert!(src.serves_packed_encoding(WeightEncoding::NvFp4));
+
+        let q_packed = src
+            .load_weight_bytes("model", "layers.0.attention.to_q.weight")
+            .unwrap();
+        let q_layout = WeightEncoding::Int8.quant_layout(&[64, 64]).unwrap();
+        assert_eq!(q_packed.len(), q_layout.bytes as usize);
+        assert_eq!(&q_packed[..4096], &i8_w);
+        let scale_part = q_layout.parts().iter().find(|p| p.role == "scale").unwrap();
+        assert_eq!(
+            &q_packed[scale_part.offset as usize..(scale_part.offset + scale_part.bytes) as usize],
+            &i8_s
+        );
+
+        let w1_packed = src
+            .load_weight_bytes("model", "layers.0.feed_forward.w1.weight")
+            .unwrap();
+        let w1_layout = WeightEncoding::NvFp4.quant_layout(&[64, 64]).unwrap();
+        assert_eq!(w1_packed.len(), w1_layout.bytes as usize);
+        assert_eq!(&w1_packed[..2048], &nv_w);
+
+        // 2. Non-composed checkpoint (without `model_adapters.json`) MUST NOT strip `.base_layer.weight`.
+        let raw_hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![tensorfs::format::Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.35.0", "BriaFibo2Transformer2DModel"),
+                config: Config::new(),
+                tensors,
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(HEADER_PATH), raw_hdr.to_cbor().unwrap()).unwrap();
+        let raw_ckpt = Checkpoint::folder(dir.path(), None).unwrap();
+        let (raw_resolver, _) =
+            resolver_and_key_map_from_checkpoint(&raw_ckpt, "transformer", DType::Bf16).unwrap();
+        assert!(!raw_resolver.contains("model", "layers.0.attention.to_q.weight"));
+        assert!(raw_resolver.contains("model", "layers.0.attention.to_q.base_layer.weight"));
     }
 }

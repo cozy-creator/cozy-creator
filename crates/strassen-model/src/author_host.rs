@@ -29,7 +29,6 @@ use strassen::author::{
     CheckpointMount, CheckpointWeightStore, ComputeHost, EncodedHostOutput, HostTensor, LayerPack,
     Media, OperationId, OperationRegistry, RequestSpec, SidecarArtifactSpec, Tap, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind, Video, WeightResolver, WeightSlot,
-    hf_llm_to_gguf_key,
 };
 use strassen::exec::{
     BakedWeightCache, ExecError, HardwareBudget, LiveBackendConfig, LiveExecBackend,
@@ -39,9 +38,9 @@ use strassen::prelude::{DType, HostImage, Image, Images, Part, RationalFps, Requ
 use strassen::tokenizer::Tokenizer;
 use strassen_components::vae::autoencoder_kl_net::mount_autoencoder_kl_slot;
 use strassen_components::vae::{QwenImage21VaeConfig, mount_qwen_image_vae_bf16};
-use strassen_media::image::{decode_image_file_rgb, decode_image_file_rgba};
+use strassen_media::image::decode_image_file_rgba;
 use strassen_media::mux::Mp4Reader;
-use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::resize::fit_resize_rgba8_lanczos;
 
 use crate::ctx::{EmittedSidecar, PreviewFrame, RunCtx, RunProgressSink};
 use crate::entrypoint_pkg::{
@@ -50,8 +49,9 @@ use crate::entrypoint_pkg::{
 };
 use crate::error::{ModelError, Result};
 use crate::native_llm::{
-    MountedNativeLlm, check_generative_llm_checkpoint_header, find_sibling_mmproj_gguf,
-    inspect_cozytensors_te_arch, inspect_gguf_te_arch, load_checkpoint_h3_image_pe_assets,
+    DEFAULT_VIDEO_SAMPLE_FPS, LLM_RUNTIME_RESOURCE_KEY, MountedLlmRuntime, MountedNativeLlm,
+    check_generative_llm_checkpoint_header, find_sibling_mmproj_gguf,
+    inspect_cozytensors_te_arch, inspect_gguf_te_arch, load_checkpoint_prompt_formatter,
     load_checkpoint_system_prompt, mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
 };
 use crate::text_encoder::{
@@ -121,36 +121,9 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
     }
 }
 
-pub(crate) fn fit_resize_rgb8_lanczos(
-    rgb: Vec<u8>,
-    w: u32,
-    h: u32,
-    max_edge: u32,
-) -> Result<(u32, u32, Vec<u8>)> {
-    let longest = w.max(h);
-    if max_edge == 0 || longest <= max_edge {
-        return Ok((w, h, rgb));
-    }
-    let scale = f64::from(max_edge) / f64::from(longest);
-    let dw = (f64::from(w) * scale).round().max(1.0) as u32;
-    let dh = (f64::from(h) * scale).round().max(1.0) as u32;
-    if (dw, dh) == (w, h) {
-        return Ok((w, h, rgb));
-    }
-    let resized = resize_lanczos3_rgb8(
-        &rgb,
-        w as usize,
-        h as usize,
-        dw as usize,
-        dh as usize,
-        RoundingMode::TiesToEven,
-    )
-    .map_err(|e| ModelError::Execution(format!("resize staged image to {dw}x{dh}: {e}")))?;
-    Ok((dw, dh, resized))
-}
-
-/// Stage declared images (with optional Lanczos3 max-edge resize) and videos (with real `ffprobe`
-/// source FPS + per-frame `frame_times`) into the caller-owned artifact store.
+/// Stage declared images as RGBA8 (with optional premultiplied-alpha Lanczos3 max-edge resize)
+/// and videos (with real `ffprobe` source FPS + per-frame `frame_times`) into the caller-owned
+/// artifact store.
 pub(crate) fn stage_entrypoint_media_into_store(
     artifacts: &Arc<Mutex<ArtifactStore>>,
     images: &[StagedMediaRegistration],
@@ -169,37 +142,27 @@ pub(crate) fn stage_entrypoint_media_into_store(
                 .get(&staged.artifact_id)
                 .and_then(|s| crate::media::parse_sha256_bytes(s))
         };
-        let (host_img, precomputed_digest) = if let Some(lim) = image_max_edge {
-            let (width, height, rgb) = decode_image_file_rgb(&staged.path).map_err(|e| {
-                ModelError::Execution(format!(
-                    "decode staged image `{}` ({}): {e}",
-                    staged.artifact_id,
-                    staged.path.display()
-                ))
-            })?;
-            let (width, height, rgb, digest) = if width.max(height) > lim {
-                let (dw, dh, resized) = fit_resize_rgb8_lanczos(rgb, width, height, lim)?;
+        let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
+            ModelError::Execution(format!(
+                "decode staged image `{}` ({}): {e}",
+                staged.artifact_id,
+                staged.path.display()
+            ))
+        })?;
+        let (width, height, rgba, precomputed_digest) = match image_max_edge {
+            Some(lim) if lim > 0 && width.max(height) > lim => {
+                let (dw, dh, resized) =
+                    fit_resize_rgba8_lanczos(rgba, width, height, lim).map_err(|e| {
+                        ModelError::Execution(format!(
+                            "resize staged image `{}` to max_edge={lim}: {e}",
+                            staged.artifact_id
+                        ))
+                    })?;
                 (dw, dh, resized, None)
-            } else {
-                (width, height, rgb, lookup_digest())
-            };
-            (
-                HostImage::from_rgb8(width, height, rgb).map_err(map_author_error)?,
-                digest,
-            )
-        } else {
-            let (width, height, rgba) = decode_image_file_rgba(&staged.path).map_err(|e| {
-                ModelError::Execution(format!(
-                    "decode staged image `{}` ({}): {e}",
-                    staged.artifact_id,
-                    staged.path.display()
-                ))
-            })?;
-            (
-                HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?,
-                lookup_digest(),
-            )
+            }
+            _ => (width, height, rgba, lookup_digest()),
         };
+        let host_img = HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?;
         artifacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -269,9 +232,11 @@ pub(crate) fn stage_entrypoint_media_into_store(
 pub(crate) fn canonicalize_llm_lora_set(
     store: &CheckpointWeightStore,
     slot_name: &str,
-    arch_label: &str,
+    mounted: &MountedNativeLlm,
     loras: &LoraSet,
 ) -> Result<LoraSet> {
+    let arch_label = mounted.arch_id;
+    let key_map = mounted.spec.weight_key_map();
     let resolve_stem = |raw_target: &str| -> Option<String> {
         let trimmed = raw_target.trim().trim_end_matches(".weight");
         if store.contains(slot_name, &format!("{trimmed}.weight")) {
@@ -284,7 +249,7 @@ pub(crate) fn canonicalize_llm_lora_set(
         if store.contains(slot_name, &format!("{stripped}.weight")) {
             return Some(stripped.to_owned());
         }
-        if let Some(mapped) = hf_llm_to_gguf_key(&format!("{stripped}.weight"))
+        if let Some(mapped) = key_map.and_then(|map| map(&format!("{stripped}.weight")))
             && store.contains(slot_name, &mapped)
         {
             return Some(mapped.trim_end_matches(".weight").to_owned());
@@ -331,14 +296,14 @@ pub(crate) fn canonicalize_llm_lora_set(
 }
 
 /// Mount a generative native LLM checkpoint slot into `store` with upfront header validation
-/// (zero tracker IDs in errors) and extract `llm_meta` JSON for pure `#[entrypoint]` code.
+/// and build the typed, session-scoped runtime used by all entrypoints.
 pub(crate) fn mount_native_llm_checkpoint_slot(
     store: &CheckpointWeightStore,
     slot_name: &str,
     ckpt: &Arc<tensorfs::store::Checkpoint>,
     component: Option<&str>,
-) -> Result<(MountedNativeLlm, serde_json::Value)> {
-    let (_arch, comp_name) =
+) -> Result<(MountedNativeLlm, MountedLlmRuntime)> {
+    let (_spec, comp_name) =
         check_generative_llm_checkpoint_header(ckpt, component).map_err(|e| match e {
             strassen::Error::Unsupported(_) => {
                 ModelError::LlmUnavailable(cozy_plugin_spec::LlmUnavailable)
@@ -353,24 +318,9 @@ pub(crate) fn mount_native_llm_checkpoint_slot(
             other => ModelError::Strassen(other),
         })?;
     let default_system_prompt = load_checkpoint_system_prompt(ckpt, Some(&comp_name));
-    let h3_pe_assets = load_checkpoint_h3_image_pe_assets(ckpt, Some(&comp_name));
-    let vision_sample_fps = mounted
-        .config_json
-        .get("vision")
-        .and_then(|v| v.get("video_sample_fps"))
-        .and_then(serde_json::Value::as_f64)
-        .filter(|&f| f.is_finite() && f > 0.0)
-        .unwrap_or(strassen_llm::qwen3_vl::DEFAULT_VIDEO_SAMPLE_FPS);
-    let llm_meta = serde_json::json!({
-        "arch": mounted.arch.as_str(),
-        "slot": slot_name,
-        "has_vision": mounted.has_vision,
-        "default_system_prompt": default_system_prompt,
-        "h3_pe_assets": h3_pe_assets,
-        "vision_sample_fps": vision_sample_fps,
-        "retained_layers": mounted.retained_layers,
-    });
-    Ok((mounted, llm_meta))
+    let prompt_formatter = load_checkpoint_prompt_formatter(ckpt, Some(&comp_name));
+    let runtime = mounted.runtime(slot_name, default_system_prompt, prompt_formatter);
+    Ok((mounted, runtime))
 }
 
 fn resolve_vram_cap(ctx: &RunCtx<'_>) -> Option<u64> {
@@ -471,7 +421,12 @@ fn build_real_budget(
         .map(|(used, total)| total.saturating_sub(used))
         .filter(|&b| b > 0);
 
-    let raw_usable = match ctx_grant.or(engine_budget).or(live_free) {
+    let raw_usable = match [ctx_grant, engine_budget]
+        .into_iter()
+        .flatten()
+        .min()
+        .or(live_free)
+    {
         Some(bytes) => bytes,
         None if engine.is_cuda() => {
             return Err(ModelError::Execution(
@@ -1632,9 +1587,7 @@ impl HostAuthorSession {
                     if let Some(ckpt) = resolve_ckpt() {
                         let comp = weights.component_name(&slot.weight_slot);
                         if inspect_cozytensors_te_arch(ckpt, comp)
-                            .ok()
-                            .and_then(|a| a.to_native_llm())
-                            .is_some()
+                            .is_ok_and(|probe| probe.is_registered())
                         {
                             let m = self.mount_native_text_encoder_checkpoint(
                                 &slot.slot_name,
@@ -1655,9 +1608,7 @@ impl HostAuthorSession {
                             .extension()
                             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
                         && inspect_gguf_te_arch(path)
-                            .ok()
-                            .and_then(|a| a.to_native_llm())
-                            .is_some()
+                            .is_ok_and(|probe| probe.is_registered())
                     {
                         let mmproj = find_sibling_mmproj_gguf(path);
                         let m = self.mount_native_text_encoder_gguf(
@@ -1671,9 +1622,7 @@ impl HostAuthorSession {
                         for (_, ckpt) in weights.checkpoints() {
                             if ckpt.header().component("text_encoder").is_some()
                                 && inspect_cozytensors_te_arch(ckpt, Some("text_encoder"))
-                                    .ok()
-                                    .and_then(|a| a.to_native_llm())
-                                    .is_some()
+                                    .is_ok_and(|probe| probe.is_registered())
                             {
                                 let m = self.mount_native_text_encoder_checkpoint(
                                     &slot.slot_name,
@@ -1729,17 +1678,17 @@ impl HostAuthorSession {
                         }
                         continue;
                     };
-                    let (mounted, llm_meta) = mount_native_llm_checkpoint_slot(
+                    let (mounted, runtime) = mount_native_llm_checkpoint_slot(
                         &self.store,
                         &slot.slot_name,
                         ckpt,
                         comp,
                     )?;
                     self.declared_roles.insert(slot.slot_name.clone());
-                    self.declared_roles.insert("llm_meta".to_owned());
                     self.slot_configs
                         .insert(slot.slot_name.clone(), mounted.config_json.clone());
-                    self.slot_configs.insert("llm_meta".to_owned(), llm_meta);
+                    self.session_resources
+                        .insert(LLM_RUNTIME_RESOURCE_KEY.to_owned(), Arc::new(runtime));
                     self.tokenizers
                         .insert(slot.slot_name.clone(), mounted.tokenizer.clone());
                     self.native_llm_slot = Some((slot.slot_name.clone(), mounted));
@@ -1940,9 +1889,7 @@ impl HostAuthorSession {
         {
             let comp = weights.component_name(role);
             if inspect_cozytensors_te_arch(ck, comp)
-                .ok()
-                .and_then(|a| a.to_native_llm())
-                .is_some()
+                .is_ok_and(|probe| probe.is_registered())
             {
                 let mounted =
                     self.mount_native_text_encoder_checkpoint(role, Arc::clone(ck), comp)?;
@@ -1955,9 +1902,7 @@ impl HostAuthorSession {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
             && inspect_gguf_te_arch(path)
-                .ok()
-                .and_then(|a| a.to_native_llm())
-                .is_some()
+                .is_ok_and(|probe| probe.is_registered())
         {
             let mmproj = find_sibling_mmproj_gguf(path);
             let mounted = self.mount_native_text_encoder_gguf(role, path, mmproj.as_deref())?;
@@ -1967,9 +1912,7 @@ impl HostAuthorSession {
         for (_, ck) in weights.checkpoints() {
             if ck.header().component("text_encoder").is_some()
                 && inspect_cozytensors_te_arch(ck, Some("text_encoder"))
-                    .ok()
-                    .and_then(|a| a.to_native_llm())
-                    .is_some()
+                    .is_ok_and(|probe| probe.is_registered())
             {
                 let mounted = self.mount_native_text_encoder_checkpoint(
                     role,
@@ -2191,13 +2134,9 @@ impl HostAuthorSession {
         // 1. Stage declared reference / input images & timestamped videos into ArtifactStore ONCE
         //    under their exact IDs (preserving RGBA alpha when unresized; cleaned up automatically
         //    by `_artifact_cleanup` on drop).
-        let default_vision_fps = self
-            .slot_configs
-            .get("llm_meta")
-            .and_then(|v| v.get("vision_sample_fps"))
-            .and_then(serde_json::Value::as_f64)
-            .filter(|&f| f.is_finite() && f > 0.0)
-            .unwrap_or(strassen_llm::qwen3_vl::DEFAULT_VIDEO_SAMPLE_FPS);
+        let default_vision_fps = self.native_llm_slot.as_ref()
+            .map(|(_, mounted)| mounted.effective_video_sample_fps())
+            .unwrap_or(DEFAULT_VIDEO_SAMPLE_FPS);
         let cancel_ref = ctx.cancellation();
         stage_entrypoint_media_into_store(
             &self.artifacts,
@@ -2926,7 +2865,7 @@ impl HostAuthorSession {
             Arc::new(canonicalize_llm_lora_set(
                 &self.store,
                 llm_slot,
-                mounted.arch.as_str(),
+                mounted,
                 loras,
             )?)
         } else {
@@ -3761,18 +3700,83 @@ mod tests {
     }
 
     #[test]
-    fn host_author_session_auto_mounts_native_qwen3_cozytensors_and_encodes_on_device() {
+    fn host_author_session_auto_mounts_registered_llm_arch_and_encodes_on_device() {
+        use strassen::prelude::{Kv, Lm, LmOut, Ops, Pos, Toks};
         use tensorfs::format::{
-            ALIGN, Body, ClassRef, Component, Config, Dtype as CozyDtype, Header, Location,
-            Metadata, Tensor as CozyTensor,
+            ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location, Metadata,
+            Tensor as CozyTensor,
         };
+        use crate::native_llm::{
+            CozytensorsConfigCtx, GgufConfigCtx, LlmArchSpec, MountedArchFacts,
+            ParsedLlmConfig, compact_arch_tag, register_global_llm_arch,
+        };
+
+        fn tiny_embed_forward<'g>(
+            o: &Ops<'g>,
+            t: &Toks<'g>,
+            _p: &Pos<'g>,
+            _kv: &mut Kv<'g>,
+        ) -> strassen::prelude::Result<LmOut<'g>> {
+            let emb = t.embed(o, "token_embd", 1.0)?;
+            let shape = o.shape(emb)?;
+            let x = o.reshape(emb, [1, shape[0], shape[1]])?;
+            let x = o.tap_layer("l_out", Some(0), x);
+            let x = o.tap_layer("result_pre_norm", None, x);
+            let _z = o.tap_layer("result_norm", None, x);
+            Ok(LmOut {
+                logits: None,
+                hidden: None,
+            })
+        }
+
+        const TINY_LM: Lm = Lm {
+            forward: tiny_embed_forward,
+            media: None,
+            draft: None,
+        };
+
+        struct TinyTeArchSpec;
+        impl LlmArchSpec for TinyTeArchSpec {
+            fn id(&self) -> &'static str {
+                "tiny_test_te"
+            }
+            fn matches_tag(&self, raw_tag: &str) -> bool {
+                compact_arch_tag(raw_tag) == "tinytestte"
+            }
+            fn model(&self) -> &'static Lm {
+                &TINY_LM
+            }
+            fn parse_cozytensors_config(
+                &self,
+                _ctx: &CozytensorsConfigCtx<'_>,
+            ) -> strassen::Result<ParsedLlmConfig> {
+                Ok(ParsedLlmConfig {
+                    config_json: serde_json::json!({ "layers": 1 }),
+                    facts: MountedArchFacts {
+                        declared_layers: 1,
+                        retained_layers: 1,
+                        hidden_size: 8,
+                        kv_heads: 1,
+                        vocab_size: 16,
+                        has_vision: false,
+                        video_sample_fps: None,
+                        eos_token_ids: vec![],
+                        has_mtp_draft: false,
+                    },
+                })
+            }
+            fn parse_gguf_config(
+                &self,
+                _ctx: &GgufConfigCtx<'_>,
+            ) -> strassen::Result<ParsedLlmConfig> {
+                Err(strassen::Error::Unsupported("unused".into()))
+            }
+        }
+        static TINY_TE_ARCH: TinyTeArchSpec = TinyTeArchSpec;
 
         let dir = tempfile::tempdir().unwrap();
         let store_fs = tensorfs::store::Store::shared(dir.path()).unwrap();
 
-        // Build a tiny 1-layer HF-keyed Qwen3 checkpoint (vocab=16, hidden=8, heads=2, kv_heads=1,
-        // head_dim=4, intermediate=16) with `vocab.json` + `merges.txt` (exercising MiniMax-H3's
-        // non-tokenizer.json fallback too!).
         let mut chunk_bytes: Vec<u8> = Vec::new();
         let mut tensors = Vec::new();
         let mut push_f32 = |key: &str, shape: Vec<u64>, val: f32| {
@@ -3797,35 +3801,18 @@ mod tests {
             });
         };
 
-        push_f32("model.embed_tokens.weight", vec![16, 8], 0.1);
+        push_f32("token_embd.weight", vec![16, 8], 0.1);
         push_f32("model.layers.0.input_layernorm.weight", vec![8], 1.0);
-        push_f32("model.layers.0.self_attn.q_proj.weight", vec![8, 8], 0.05);
-        push_f32("model.layers.0.self_attn.k_proj.weight", vec![4, 8], 0.05);
-        push_f32("model.layers.0.self_attn.v_proj.weight", vec![4, 8], 0.05);
-        push_f32("model.layers.0.self_attn.q_norm.weight", vec![4], 1.0);
-        push_f32("model.layers.0.self_attn.k_norm.weight", vec![4], 1.0);
-        push_f32("model.layers.0.self_attn.o_proj.weight", vec![8, 8], 0.05);
-        push_f32("model.layers.0.post_attention_layernorm.weight", vec![8], 1.0);
-        push_f32("model.layers.0.mlp.gate_proj.weight", vec![16, 8], 0.05);
-        push_f32("model.layers.0.mlp.up_proj.weight", vec![16, 8], 0.05);
-        push_f32("model.layers.0.mlp.down_proj.weight", vec![8, 16], 0.05);
-        push_f32("model.norm.weight", vec![8], 1.0);
         let final_len = (chunk_bytes.len() as u64).next_multiple_of(ALIGN);
         chunk_bytes.resize(final_len as usize, 0);
         let chunk_ref = store_fs.put_bytes(&chunk_bytes).unwrap();
 
         let cfg_map = serde_json::json!({
-            "architectures": ["Qwen3Model"],
-            "model_type": "qwen3",
+            "architectures": ["TinyTestTe"],
+            "model_type": "tiny_test_te",
             "num_hidden_layers": 1,
             "hidden_size": 8,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 1,
-            "head_dim": 4,
-            "intermediate_size": 16,
-            "vocab_size": 16,
-            "rms_norm_eps": 1e-6,
-            "rope_theta": 1_000_000.0
+            "vocab_size": 16
         })
         .as_object()
         .unwrap()
@@ -3849,7 +3836,7 @@ mod tests {
 
         let te_comp = Component {
             name: "text_encoder".into(),
-            class: ClassRef::new("transformers", "4.57.0", "Qwen3Model"),
+            class: ClassRef::new("transformers", "4.57.0", "TinyTestTe"),
             config: cfg_map,
             tensors,
             assets,
@@ -3859,10 +3846,9 @@ mod tests {
         let href = store_fs.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
         let ckpt = Arc::new(store_fs.checkpoint(&href).unwrap());
 
-        let mut harness = LocalRunHarness::new();
-        harness
-            .weights
-            .insert_checkpoint("text_encoder", Arc::clone(&ckpt), Some("text_encoder".into()));
+        register_global_llm_arch(&TINY_TE_ARCH);
+        let mut weights = WeightSlots::new();
+        weights.insert_checkpoint("text_encoder", ckpt, Some("text_encoder".into()));
 
         let ws = Arc::new(CheckpointWeightStore::new());
         let mut eye = vec![0.0_f32; 64];
@@ -3871,12 +3857,14 @@ mod tests {
         }
         ws.insert_f32("model", "dit_proj.weight", [8, 8], &eye)
             .unwrap();
-
+        let mut harness = LocalRunHarness::new();
         let mut ctx = harness.ctx().unwrap();
         let mut host = HostAuthorSession::open_inner(&ctx, Arc::clone(&ws), false).unwrap();
+        let mounted = host.try_mount_native_text_encoder_from_weights(&weights, "text_encoder")
+            .unwrap().expect("registered text encoder must be discovered through the production host");
+        assert_eq!(mounted.arch_id, "tiny_test_te");
         assert!(host.has_native_text_encoder("text_encoder"));
         assert!(ws.contains("text_encoder", "token_embd.weight"));
-        assert!(ws.contains("text_encoder", "blk.0.attn_q.weight"));
 
         let (backend_id, shape, vals) = host
             .run_request(&mut ctx, 1, |req| {
@@ -3884,11 +3872,9 @@ mod tests {
                     let enc = req
                         .encode_text(
                             "text_encoder",
-                            &TextEncode::raw(&strassen_llm::qwen3::MODEL, "he")
-                                .with_special(false, false),
+                            &TextEncode::raw(&TINY_LM, "he").with_special(false, false),
                         )
                         .await?;
-                    // Consume encoded hidden state immediately on-device without readback!
                     let y = req
                         .compute(&enc.hidden, |ops, h| ops.linear("dit_proj", h, 8))
                         .await?;
@@ -3930,5 +3916,91 @@ mod tests {
         let u_6_cap =
             compute_monotonic_usable_vram(true, ws, 24 * 1024 * MIB, Some(6 * 1024 * MIB));
         assert!(u_6_cap < 6 * 1024 * MIB && u_6_cap >= 5 * 1024 * MIB);
+    }
+
+    #[test]
+    fn build_real_budget_takes_strictest_positive_bound() {
+        const MIB: u64 = 1024 * 1024;
+        let run = |ctx_grant: Option<u64>, engine_budget: u64, cap: Option<u64>| -> u64 {
+            let engine =
+                strassen::Engine::cpu_with_vram_budget(strassen::SmArch::Sm89, engine_budget);
+            let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine));
+            if let Some(g) = ctx_grant {
+                harness
+                    .weights
+                    .insert_resource(VRAM_BUDGET_BYTES_RESOURCE_KEY, Arc::new(g));
+            }
+            let ctx = harness.ctx().unwrap();
+            build_real_budget(&ctx, &engine, cap, 1)
+                .unwrap()
+                .usable_vram_bytes
+        };
+
+        // Strictest positive bound wins in BOTH orderings.
+        assert_eq!(run(Some(256 * MIB), 128 * MIB, None), 128 * MIB);
+        assert_eq!(run(Some(128 * MIB), 256 * MIB, None), 128 * MIB);
+        // Zero values are treated as unset, never collapsing budget to 0.
+        assert_eq!(run(Some(0), 192 * MIB, None), 192 * MIB);
+        assert_eq!(run(Some(192 * MIB), 0, None), 192 * MIB);
+        // Both unset falls back to vram_cap_bytes or CPU default.
+        assert_eq!(run(None, 0, Some(96 * MIB)), 96 * MIB);
+        assert_eq!(run(None, 0, None), CPU_TEST_DEFAULT_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn stage_entrypoint_media_preserves_rgba_and_alpha_under_max_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("alpha.png");
+        let mut rgba = Vec::with_capacity(16 * 8 * 4);
+        for _y in 0..8 {
+            for x in 0..16 {
+                if x < 8 {
+                    rgba.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        std::fs::write(
+            &img_path,
+            strassen_media::image::encode_png_rgba(&rgba, 16, 8).unwrap(),
+        )
+        .unwrap();
+
+        let store = Arc::new(Mutex::new(ArtifactStore::new()));
+        let staged = vec![StagedMediaRegistration {
+            artifact_id: "img0".into(),
+            path: img_path,
+            media_type: "image/png".into(),
+        }];
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        stage_entrypoint_media_into_store(
+            &store,
+            &staged,
+            &BTreeMap::new(),
+            Some(8),
+            &[],
+            2.0,
+            &cancel,
+        )
+        .unwrap();
+
+        let guard = store.lock().unwrap();
+        let handle = guard.get_image_handle("img0").unwrap();
+        let host = guard.resolve_image(&handle).unwrap();
+        assert_eq!(host.size(), [8, 4]);
+        assert_eq!(host.format(), strassen::prelude::HostPixelFormat::Rgba8);
+        let mut saw_opaque = false;
+        let mut saw_transparent = false;
+        for px in host.bytes().chunks_exact(4) {
+            if px[3] > 0 {
+                saw_opaque = true;
+                assert!(px[0] >= 250 && px[1] == 0 && px[2] == 0, "dark fringe in {px:?}");
+            } else {
+                saw_transparent = true;
+                assert_eq!(px, &[0u8, 0, 0, 0][..]);
+            }
+        }
+        assert!(saw_opaque && saw_transparent);
     }
 }

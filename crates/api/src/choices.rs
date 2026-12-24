@@ -28,7 +28,7 @@ pub struct Adapter {
     pub reference: String,
     /// A canonical decimal; empty when none was given, which Calcifer fills with the LoRA's recommended
     /// strength, else 1, as it records the run.
-    pub scale: String,
+    pub strength: String,
 }
 
 /// The choices for one function: its own slots and those of the calls it makes.
@@ -155,7 +155,7 @@ impl<'a> Choices<'a> {
             }
             None => self.lora_slots(written)?,
         };
-        let scale = if strength.trim().is_empty() { String::new() } else { model_ref::strength(strength)? };
+        let weight = if strength.trim().is_empty() { String::new() } else { model_ref::strength(strength)? };
         // A LoRA slot (a raw checkpoint of no layout, which the function hands to a call by its ref: Orbit's `lora`, cl-1281)
         // takes the LoRA as its model, as `models.<slot>.ref` does: Paul, every LoRA is overridable.
         if let [param] = slots.as_slice()
@@ -163,11 +163,11 @@ impl<'a> Choices<'a> {
         {
             let (param, default) = (own.param.clone(), own.default.clone().unwrap_or_default());
             self.choose(&param, reference.to_owned())?;
-            let strength = if scale.is_empty() { String::new() } else { format!(" at its default strength (custom strength {scale} is not supported for this LoRA slot yet)") };
+            let strength = if weight.is_empty() { String::new() } else { format!(" at its default strength (custom strength {weight} is not supported for this LoRA slot yet)") };
             self.replaced.push(format!("--lora {written}: {reference} is the model of LoRA slot {param}, in place of {default}{strength}"));
             return Ok(());
         }
-        let adapter = Adapter { reference: reference.to_owned(), scale };
+        let adapter = Adapter { reference: reference.to_owned(), strength: weight };
         self.at(slots, |choice| {
             choice.adapters.push(adapter.clone());
             Ok(())
@@ -315,7 +315,7 @@ pub fn wire(models: &[Choice]) -> Result<Vec<ModelChoice>, Error> {
                 None => ModelChoice { parameter: choice.slot.clone(), ..Default::default() },
             };
             for adapter in &choice.adapters {
-                out.adapters.push(ModelRef::parse(&adapter.reference)?.adapter(&adapter.scale));
+                out.adapters.push(ModelRef::parse(&adapter.reference)?.adapter(&adapter.strength));
             }
             Ok(out)
         })

@@ -219,6 +219,67 @@ struct LoadedSlot {
     store_path: Option<PathBuf>,
 }
 
+/// Compute exact `(total_stored_bytes, pinned_bytes, block_bytes)` directly from a `cozytensors/2`
+/// header's pack-time [`tensorfs::format::GroupMeta`] table (`tfs-325` Phase 2.5), bypassing
+/// `DitArchitecture` / `CheckpointResolver::resolve` dummy `OpGraph` recording.
+///
+/// Subtracts CPU-resident tensors (e.g., Qwen4 PLE embedding tables) from `PinnedShared` so GPU
+/// VRAM admission never over-counts host-only tables.
+fn extract_v2_header_group_layout(
+    header: &tensorfs::format::Header,
+    component: &str,
+) -> Option<(u64, u64, Vec<u64>)> {
+    let groups = header.component_groups(component)?;
+    if groups.is_empty() {
+        return None;
+    }
+    let cpu_resident_bytes: u64 = header
+        .component(component)
+        .map(|comp| {
+            comp.tensors
+                .iter()
+                .filter(|t| tensorfs::precision::is_cpu_resident_tensor(&t.key))
+                .map(|t| {
+                    let loc_bytes: u64 = t.locations().into_iter().map(|(_, at)| at.length).sum();
+                    match &t.body {
+                        tensorfs::format::Body::Data(_) => {
+                            loc_bytes.max(t.dtype.byte_len(&t.shape).unwrap_or(0))
+                        }
+                        tensorfs::format::Body::Encoded { .. } => loc_bytes,
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    let mut pinned: u64 = 0;
+    let mut total: u64 = 0;
+    let mut by_block: BTreeMap<u32, u64> = BTreeMap::new();
+    for meta in groups.values() {
+        total = total.saturating_add(meta.aligned_bytes);
+        match meta.kind {
+            tensorfs::format::GroupKind::PinnedShared
+            | tensorfs::format::GroupKind::StageOnly => {
+                pinned = pinned.saturating_add(meta.aligned_bytes);
+            }
+            tensorfs::format::GroupKind::StreamedBlock { index } => {
+                let entry = by_block.entry(index).or_insert(0);
+                *entry = entry.saturating_add(meta.aligned_bytes);
+            }
+        }
+    }
+    if cpu_resident_bytes > 0 {
+        let deduct = cpu_resident_bytes.min(pinned);
+        pinned = pinned.saturating_sub(deduct);
+        total = total.saturating_sub(deduct);
+    }
+    let blocks: Vec<u64> = by_block.into_values().collect();
+    if blocks.is_empty() {
+        Some((total, total, Vec::new()))
+    } else {
+        Some((total, pinned, blocks))
+    }
+}
+
 struct DitLoadedPlan {
     weights: ResolvedModelWeights,
     regime: varena::ExecutionRegime,
@@ -240,13 +301,17 @@ struct LoadedConstruction {
     /// unified `cozy-runtime` process per GPU lane to serve multiple distinct apps concurrently.
     application: String,
     /// Parsed `cozy.package.interface/1` document for this construction's package (if supplied on
-    /// `Load` or matched via `api::builtins::find_by_application`).
+    /// `Load` or matched via `describe::interface_for_application`).
     package_interface: Option<Value>,
     model: ResolvedCheckpoint,
     dit_plan: Option<DitLoadedPlan>,
+    /// Execution regime selected directly from a `cozytensors/2` header's pack-time
+    /// `component_groups` (`tfs-325` Phase 2.5), bypassing `DitArchitecture` / `CheckpointResolver`.
+    v2_regime: Option<varena::ExecutionRegime>,
     /// Physical per-layer weight layout `(total_stored_bytes, pinned_bytes, block_bytes)` parsed
-    /// from native LLM checkpoint headers (`extract_llm_block_layout`), guaranteeing 100% total
-    /// weight coverage for VRAM regime selection and live admission (`cr-445`).
+    /// from `cozytensors/2` `component_groups` (`extract_v2_header_group_layout`) or native LLM
+    /// checkpoint headers (`extract_llm_block_layout`), guaranteeing 100% total weight coverage
+    /// for VRAM regime selection and live admission (`cr-445`, `tfs-325`).
     llm_layout: Option<(u64, u64, Vec<u64>)>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     primary_checkpoint: Arc<Checkpoint>,
@@ -337,6 +402,8 @@ impl LoadedConstruction {
         let mut total = 0u64;
         if let Some(plan) = &self.dit_plan {
             total = total.saturating_add(plan.weights.total_stored_bytes);
+        } else if let Some((layout_total, _, _)) = &self.llm_layout {
+            total = total.saturating_add(*layout_total);
         }
         if total == 0 {
             for slot in self.slots.values() {
@@ -541,7 +608,9 @@ impl LoadedConstruction {
     fn residency_mode_value(&self) -> Option<Value> {
         self.dit_plan
             .as_ref()
-            .map(|p| Value::String(execution_regime_name(p.regime).to_owned()))
+            .map(|p| p.regime)
+            .or(self.v2_regime)
+            .map(|regime| Value::String(execution_regime_name(regime).to_owned()))
     }
 
     /// Explicit [`RegimeWeightProfile`] for `varena::select_regime` (zero subtraction).
@@ -582,15 +651,26 @@ impl LoadedConstruction {
     /// Infer the model's hidden dimension directly from its resolved block tensor shapes
     /// (zero hardcoded model names; defaults to `3072` when no 2D block weights exist).
     fn inferred_hidden_dim(&self) -> usize {
-        let Some(plan) = self.dit_plan.as_ref() else {
-            return 3072;
-        };
         let mut dims: Vec<usize> = Vec::new();
-        if let Some(first_block) = plan.weights.blocks.first() {
-            for t in &first_block.tensors {
-                if t.logical_shape.len() == 2 {
-                    let d0 = usize::try_from(t.logical_shape[0]).unwrap_or(0);
-                    let d1 = usize::try_from(t.logical_shape[1]).unwrap_or(0);
+        if let Some(plan) = self.dit_plan.as_ref() {
+            if let Some(first_block) = plan.weights.blocks.first() {
+                for t in &first_block.tensors {
+                    if t.logical_shape.len() == 2 {
+                        let d0 = usize::try_from(t.logical_shape[0]).unwrap_or(0);
+                        let d1 = usize::try_from(t.logical_shape[1]).unwrap_or(0);
+                        let smaller = d0.min(d1);
+                        if smaller >= 512 && smaller <= 16384 {
+                            dims.push(smaller);
+                        }
+                    }
+                }
+            }
+        } else if self.primary_checkpoint.header().is_v2() {
+            let hdr = self.primary_checkpoint.header();
+            for t in hdr.group_tensors(self.model.component_name(), 1) {
+                if t.shape.len() == 2 {
+                    let d0 = usize::try_from(t.shape[0]).unwrap_or(0);
+                    let d1 = usize::try_from(t.shape[1]).unwrap_or(0);
                     let smaller = d0.min(d1);
                     if smaller >= 512 && smaller <= 16384 {
                         dims.push(smaller);
@@ -1569,8 +1649,10 @@ impl BackgroundPrewarmCoordinator {
 }
 
 /// Resolve the per-construction `(application, package_interface)` from `Load.models` bindings
-/// (falling back to built-in package interfaces or session defaults when bindings omit them).
+/// (falling back to runtime-described built-in package interfaces or session defaults when
+/// bindings omit them).
 fn resolve_binding_app_and_interface(
+    registry: &crate::plugin_host::PluginRegistry,
     models: &[executor_api::Binding],
     fallback_app: &str,
     fallback_iface: Option<&Value>,
@@ -1590,9 +1672,8 @@ fn resolve_binding_app_and_interface(
     let package_interface = from_file
         .or_else(|| {
             (!application.is_empty())
-                .then(|| api::builtins::find_by_application(&application))
+                .then(|| crate::describe::interface_for_application(registry, &application))
                 .flatten()
-                .map(|b| b.interface_value())
         })
         .or_else(|| fallback_iface.cloned());
 
@@ -3470,8 +3551,11 @@ impl ExecutorSession {
                 }
             };
             self.package_interface = Some(doc);
-        } else if let Some(builtin) = api::builtins::find_by_application(&self.application) {
-            self.package_interface = Some(builtin.interface_value());
+        } else if let Some(iface) = crate::describe::interface_for_application(
+            self.plugin_host.registry(),
+            &self.application,
+        ) {
+            self.package_interface = Some(iface);
         }
         let wasm_path = start
             .wasm_module
@@ -3708,6 +3792,7 @@ impl ExecutorSession {
         }
 
         let (construction_application, construction_interface) = resolve_binding_app_and_interface(
+            self.plugin_host.registry(),
             &load.models,
             &self.application,
             self.package_interface.as_ref(),
@@ -4085,56 +4170,79 @@ impl ExecutorSession {
                     .saturating_sub(crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES)
             });
         let header = primary_checkpoint.header();
-        let llm_layout = if model.family() == "llm" {
-            strassen_model::native_llm::extract_llm_block_layout(header, model.component_name())
-        } else {
-            None
-        };
-        let (dit_plan, stored_bytes, dominant_lane) = if let Some(arch) = model.as_dit() {
-            let weights = match CheckpointResolver::resolve(header, arch) {
-                Ok(w) => w,
-                Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+        let v2_layout = header
+            .is_v2()
+            .then(|| extract_v2_header_group_layout(header, model.component_name()))
+            .flatten();
+        let llm_layout = v2_layout.or_else(|| {
+            if model.family() == "llm" {
+                strassen_model::native_llm::extract_llm_block_layout(header, model.component_name())
+            } else {
+                None
+            }
+        });
+        let (dit_plan, v2_regime, stored_bytes, dominant_lane) =
+            if let (true, Some((total, pinned, blocks))) = (header.is_v2(), llm_layout.as_ref()) {
+                let max_block = blocks.iter().copied().max().unwrap_or(0);
+                let v2_profile = RegimeWeightProfile {
+                    total_weight_bytes: *total,
+                    pinned_weight_bytes: *pinned,
+                    max_block_bytes: max_block,
+                    tiled_activation_bytes: 0,
+                };
+                let regime =
+                    varena::select_regime(v2_profile.to_regime_input(load_usable, 0)).regime;
+                let lane = header
+                    .component(model.component_name())
+                    .map(strassen_model::detect_component_quant_lane)
+                    .unwrap_or(QuantLane::Bf16);
+                (None, Some(regime), *total, lane)
+            } else if let Some(arch) = model.as_dit() {
+                let weights = match CheckpointResolver::resolve(header, arch) {
+                    Ok(w) => w,
+                    Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
+                };
+                let max_block = weights
+                    .blocks
+                    .iter()
+                    .map(|b| b.aligned_bytes)
+                    .max()
+                    .unwrap_or(0);
+                let dit_profile = RegimeWeightProfile {
+                    total_weight_bytes: weights.total_stored_bytes,
+                    pinned_weight_bytes: weights.pinned.aligned_bytes,
+                    max_block_bytes: max_block,
+                    tiled_activation_bytes: 0,
+                };
+                let dit_regime = varena::select_regime(dit_profile.to_regime_input(load_usable, 0));
+                let total_bytes = weights.total_stored_bytes;
+                let lane = weights.dominant_lane;
+                (
+                    Some(DitLoadedPlan {
+                        weights,
+                        regime: dit_regime.regime,
+                    }),
+                    None,
+                    total_bytes,
+                    lane,
+                )
+            } else {
+                let total_bytes = llm_layout
+                    .as_ref()
+                    .map(|(t, _, _)| *t)
+                    .unwrap_or_else(|| {
+                        header
+                            .component(model.component_name())
+                            .map(|c| {
+                                c.tensors
+                                    .iter()
+                                    .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
+                                    .sum::<u64>()
+                            })
+                            .unwrap_or(0)
+                    });
+                (None, None, total_bytes, QuantLane::Bf16)
             };
-            let max_block = weights
-                .blocks
-                .iter()
-                .map(|b| b.aligned_bytes)
-                .max()
-                .unwrap_or(0);
-            let dit_profile = RegimeWeightProfile {
-                total_weight_bytes: weights.total_stored_bytes,
-                pinned_weight_bytes: weights.pinned.aligned_bytes,
-                max_block_bytes: max_block,
-                tiled_activation_bytes: 0,
-            };
-            let dit_regime = varena::select_regime(dit_profile.to_regime_input(load_usable, 0));
-            let total_bytes = weights.total_stored_bytes;
-            let lane = weights.dominant_lane;
-            (
-                Some(DitLoadedPlan {
-                    weights,
-                    regime: dit_regime.regime,
-                }),
-                total_bytes,
-                lane,
-            )
-        } else {
-            let total_bytes = llm_layout
-                .as_ref()
-                .map(|(t, _, _)| *t)
-                .unwrap_or_else(|| {
-                    header
-                        .component(model.component_name())
-                        .map(|c| {
-                            c.tensors
-                                .iter()
-                                .map(|t| t.dtype.byte_len(&t.shape).unwrap_or(0))
-                                .sum::<u64>()
-                        })
-                        .unwrap_or(0)
-                });
-            (None, total_bytes, QuantLane::Bf16)
-        };
 
         let variant = model.variant_name().to_owned();
         let family = model.family();
@@ -4178,6 +4286,7 @@ impl ExecutorSession {
             package_interface: construction_interface,
             model,
             dit_plan,
+            v2_regime,
             llm_layout,
             primary_checkpoint,
             vae_checkpoint,
@@ -4552,6 +4661,11 @@ impl ExecutorSession {
             .as_ref()
             .and_then(|d| d.get("package").and_then(Value::as_str))
             .filter(|p| self.plugin_host.registry().contains(p))
+            .or_else(|| {
+                (!construction_app.is_empty()
+                    && self.plugin_host.registry().contains(construction_app))
+                .then_some(construction_app)
+            })
             .unwrap_or(family);
         let variant = loaded.variant_name();
         let block_count = loaded.block_count();
@@ -9845,25 +9959,26 @@ fn send_child_cancel<W: Write>(
     )
 }
 
-/// Resolve a `call-builtin` target strictly against `api::builtins::all()`.
+/// Resolve a `call-builtin` target strictly against this runtime's registered built-in
+/// packages (`describe::default_registry()`).
 ///
 /// Accepts `<package>/<function>`, `<org>/<package>/<function>`, or `<module>:<export>`,
-/// rejecting any non-builtin or internal callable so a `.wasm` guest can never escape the
-/// built-in Strassen/LLM catalog or invoke arbitrary/self targets.
+/// rejecting any non-builtin, unmigrated, or internal callable so a `.wasm` guest can never
+/// escape the built-in Strassen/LLM registry or invoke arbitrary/self targets.
 pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, String), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("call-builtin target must not be empty".into());
     }
+    let registry = crate::describe::default_registry();
     if let Some((module, export)) = trimmed.split_once(':') {
         if module.is_empty() || export.is_empty() {
             return Err(format!(
                 "invalid call-builtin target {target:?}; expected `<module>:<export>`"
             ));
         }
-        for builtin in api::builtins::all() {
-            let doc = builtin.interface_value();
-            for entry in api::interface::entrypoints(&doc) {
+        for pkg in &registry.packages {
+            for entry in api::interface::entrypoints(&pkg.interface) {
                 if api::interface::internal(entry) {
                     continue;
                 }
@@ -9886,18 +10001,17 @@ pub fn resolve_builtin_target(target: &str) -> std::result::Result<(String, Stri
             ));
         }
     };
-    let Some(builtin) = api::builtins::find(&pkg) else {
+    let Some(entry) = registry.find(&pkg) else {
         return Err(format!(
             "builtin_not_found: {target:?} does not match any installed built-in Strassen/LLM package"
         ));
     };
-    let doc = builtin.interface_value();
-    for entry in api::interface::entrypoints(&doc) {
-        if api::interface::internal(entry) {
+    for func_entry in api::interface::entrypoints(&entry.interface) {
+        if api::interface::internal(func_entry) {
             continue;
         }
-        if api::interface::name(entry) == Some(func)
-            && let Some((module, export)) = api::interface::callable(entry)
+        if api::interface::name(func_entry) == Some(func)
+            && let Some((module, export)) = api::interface::callable(func_entry)
         {
             return Ok((module.to_owned(), export.to_owned()));
         }
@@ -9986,7 +10100,9 @@ fn write_text_spool_doc(
 fn is_llm_application(app: &str) -> bool {
     let t = app.trim();
     if t.is_empty() { return false; }
-    if let Some(b) = api::builtins::find_by_application(t) { return b.runtime == api::builtins::BuiltinRuntime::Llm; }
+    if let Some(entry) = crate::describe::default_registry().find_by_application(t) {
+        return entry.is_llm();
+    }
     let lc = t.to_ascii_lowercase();
     lc == "llm:app" || ["qwen3:", "qwen3_5:", "qwen3_6:", "qwen4:", "gemma4:"].iter().any(|p| lc.starts_with(p))
 }
@@ -12265,9 +12381,8 @@ mod tests {
     #[test]
     fn every_registered_builtin_accepts_only_its_own_detected_family() {
         let registry = crate::plugin_host::PluginRegistry::default_builtin();
-        let doc = api::builtins::find_by_application("flux_3_klein:app")
-            .expect("flux_3_klein:app")
-            .interface_value();
+        let doc = crate::describe::interface_for_application(&registry, "flux_3_klein:app")
+            .expect("flux_3_klein:app");
         let own = ResolvedCheckpoint::non_dit("flux3-klein", "flux3-klein", "transformer");
         assert!(foreign_weights_detail(&registry, Some(&doc), &own).is_none());
         for foreign in ["flux2", "qwen-image-2", "sdxl", "minimax-h3"] {
@@ -12285,9 +12400,8 @@ mod tests {
         }
 
         // BiRefNet accepts only `bi-ref-net` weights and refuses foreign checkpoints.
-        let biref_doc = api::builtins::find_by_application("birefnet:app")
-            .expect("birefnet:app")
-            .interface_value();
+        let biref_doc = crate::describe::interface_for_application(&registry, "birefnet:app")
+            .expect("birefnet:app");
         let biref_own = ResolvedCheckpoint::non_dit("bi-ref-net", "birefnet-swin-l", "model");
         assert!(foreign_weights_detail(&registry, Some(&biref_doc), &biref_own).is_none());
         for foreign in ["flux3-klein", "qwen-image-2", "minimax-h3", "llm"] {
@@ -12955,10 +13069,45 @@ mod tests {
             }))
             .expect("start reply");
         assert!(reply.ok);
-        assert!(
-            session.package_interface.is_some(),
-            "built-in application must fall back to embedded manifest offline"
+        let iface = session
+            .package_interface
+            .as_ref()
+            .expect("built-in application must fall back to runtime-described manifest offline");
+        // cr-426 Step B + #5469 invariant: runtime-internal lookups preserve every verified
+        // 16-hex `OperationDescriptor::schema_hash` on `package_interface`.
+        for (op, expected) in [
+            ("generate", flux_3_klein::GENERATE.schema_hash()),
+            ("generate_turbo", flux_3_klein::GENERATE_TURBO.schema_hash()),
+            ("image", flux_3_klein::IMAGE.schema_hash()),
+            ("upscale", flux_3_klein::UPSCALE.schema_hash()),
+        ] {
+            let func = iface["functions"]
+                .as_array()
+                .expect("functions")
+                .iter()
+                .find(|f| f["name"] == op)
+                .unwrap_or_else(|| panic!("missing {op} on start interface"));
+            assert_eq!(
+                func["schema_hash"].as_str(),
+                Some(format!("{expected:016x}").as_str()),
+                "on_start fallback must preserve exact 16-hex schema_hash for {op}"
+            );
+        }
+        let (_, binding_iface) = resolve_binding_app_and_interface(
+            session.plugin_host.registry(),
+            &[executor_api::Binding {
+                application: "flux_3_klein:app".into(),
+                ..Default::default()
+            }],
+            "",
+            None,
         );
+        assert_eq!(binding_iface.as_ref(), Some(iface));
+        assert!(is_llm_application("qwen3:app"));
+        assert!(is_llm_application("qwen3_5:app"));
+        assert!(is_llm_application("qwen4:app"));
+        assert!(!is_llm_application("flux_3_klein:app"));
+        assert!(!is_llm_application("birefnet:app"));
         assert_eq!(
             session.resolve_output_schema("image"),
             OutputSchema::Single("image".into())
@@ -13388,6 +13537,7 @@ mod tests {
             package_interface: None,
             model: ResolvedCheckpoint::from_dit(Box::new(Flux3KleinModel::distilled())),
             dit_plan: None,
+            v2_regime: None,
             llm_layout: None,
             primary_checkpoint: Arc::clone(&full_ck),
             vae_checkpoint: Some(Arc::clone(&full_ck)),
@@ -14917,6 +15067,7 @@ mod tests {
             package_interface: Some(pkg_iface),
             model,
             dit_plan: None,
+            v2_regime: None,
             llm_layout: None,
             primary_checkpoint: base_dit,
             vae_checkpoint: Some(vae_ck),

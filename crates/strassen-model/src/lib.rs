@@ -2,9 +2,9 @@
 //!
 //! Architecture invariants (`cr-402`, `cr-419`, `cr-420`, `Owner decision 2026-12-22`):
 //! - Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`.
-//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-components`, `strassen-llm`,
+//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-components`,
 //!   `strassen-media`, `varena`, `serde`, `serde_json`, and `thiserror` — **ZERO `cozy-runtime`
-//!   dependency!**
+//!   or model-crate dependency!**
 //! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`RunCtx`],
 //!   [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin` and `ModelSession` are
 //!   hard-cut deleted.
@@ -20,19 +20,25 @@ pub mod diffusion;
 pub mod entrypoint_pkg;
 pub mod error;
 pub mod geometry;
+pub mod llm_arch;
+pub mod llm_entrypoint;
 pub mod llm_worker;
 pub mod media;
 pub mod native_llm;
 pub mod pdd;
 pub mod prepare;
 pub mod text_encoder;
+pub mod video_sample;
 pub mod weights;
 
 pub use crate::adapters::{
     AdapterStackCache, ComposedCheckpointLora, LoadedComposedPddAdapters, LoadedPddOverlay,
-    PDD_HEADS_KEY, PDD_SLOT, PddPlan, checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32,
-    load_checkpoint_lora_component, load_composed_checkpoint_loras, load_composed_pdd_adapters,
-    load_pdd_overlay_from_checkpoint, load_peft_lora_from_checkpoint, read_pdd_plan,
+    PDD_HEADS_KEY, PDD_SLOT, PddPlan, PeftParseOptions, assemble_lokr_factor,
+    checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32, decode_checkpoint_tensor_i32,
+    encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
+    load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
+    load_peft_lora_from_checkpoint, parse_checkpoint_peft_lora, read_pdd_plan,
+    safetensors_read_i32,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
@@ -44,15 +50,16 @@ pub use crate::ctx::{
     RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::diffusion::{
-    STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER,
-    SupportedPolicies, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
+    OUTPAINT_LATENT_CLAMP_FRACTION, STAGE_DECODING, STAGE_DENOISING, STAGE_ENCODING_PROMPT,
+    STAGE_LOADING_TEXT_ENCODER, SupportedPolicies, attach_flow_outpaint_tables,
+    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     enter_text_encode_stage, estimate_reference_tokens, finish_rgba8_webp_output, import_rope_pair,
-    is_vram_oom_error, planar_f32_neg1_pos1_to_rgba8, reference_conditioned_noise_stream,
-    reference_conditioned_seed, reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas,
-    resize_rgba8_and_white_rgb8, resolve_image_attention_policy_for_lane,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, validate_author_request_policy,
-    validate_quant_policy, validate_text_hidden_seq,
+    is_vram_oom_error, outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
+    reference_conditioned_noise_stream, reference_conditioned_seed,
+    reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,
+    resolve_image_attention_policy_for_lane, rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1,
+    validate_author_request_policy, validate_quant_policy, validate_text_hidden_seq,
 };
 pub use crate::boundary::{
     BoundaryOverrides, BoundaryWirePolicy, PreparedBoundaryState, PreparedInput, TypedInput,
@@ -65,6 +72,23 @@ pub use crate::entrypoint_pkg::{
     ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration,
     StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec,
 };
+pub use crate::llm_arch::{
+    CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
+    DEFAULT_VIDEO_SAMPLE_FPS, GgufConfigCtx, LLM_RUNTIME_RESOURCE_KEY,
+    LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults, LlmWeightKeyMap, MountedArchFacts,
+    MountedLlmRuntime, ParsedLlmConfig, register_global_llm_arch, register_global_llm_archs,
+    register_global_prompt_asset_loader, with_global_llm_arch_registry,
+};
+pub use crate::llm_entrypoint::{
+    BatchCompletionSummary, DEFAULT_CAPTION_PROMPT, DEFAULT_LLM_MODEL_SLOT, DEFAULT_MAX_TOKENS,
+    LlmAskRequest, LlmPromptTurnRequest, LlmResolvedPlan,
+    MEDIA_MARKER, PlanMessage, PlanPart, PlanRole, TextBatchOutput, TextOutput,
+    VideoSamplingParams, aggregate_finish_reason, build_llm_ask_plan, build_llm_mount_plan,
+    build_llm_prompt_turn_plan, finalize_llm_hints, llm_package, opened, parse_draft_policy,
+    placed, prepare_llm_ask_hints, prepare_llm_prompt_turn_hints, run_llm_batch_entrypoint,
+    run_llm_plan, run_llm_text_entrypoint, stop_reason_wire, summarize_batch_completion,
+    usage_wire_json, user_message, validate_llm_before_load,
+};
 pub use crate::llm_worker::{
     LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,
 };
@@ -73,9 +97,14 @@ pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
     ResolvedBaseCanvas, active_primary_edit_frame, apply_primary_edit_frame_rgb,
     author_edit_frame, patch_token_count, prepare_conditioned_edit_frame_rgb,
-    prepare_conditioned_edit_frame_rgba, preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
+    prepare_conditioned_edit_frame_rgb_with_fill, prepare_conditioned_edit_frame_rgba,
+    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgb_as_rgba8,
+    preserve_outpaint_rgba8,
 };
-pub use crate::media::{parse_sha256_bytes, staged_media_digest};
+pub use crate::media::{
+    MultimodalRefLimits, parse_positive_canvas_pair, parse_quality_profile, parse_sha256_bytes,
+    resolve_attention_policy_with_override, staged_media_digest, validate_time_range,
+};
 pub use crate::pdd::{
     AdalnPrunedHostTables, AdalnTableLayout, PDD_AUDIO_HEAD_PREFIX, PDD_VIDEO_HEAD_PREFIX,
     PddBlockSchedule, PddOutputHeadBank, PddOutputHeads, format_f32_hex, parse_f32_hex,
@@ -90,6 +119,14 @@ pub use crate::prepare::{
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
     TextEncodeRgbImage, TextEncodeVideoClip, TextEncoderService, encode_text_bf16,
+};
+pub use crate::video_sample::{
+    UlyssesRowShardPlan, build_local_row_runs, canonical_f32_bits, center_crop_rgb8_frames,
+    decode_audio_file_stereo_f32, extract_stereo_audio_window, gather_row_runs_f32,
+    load_safetensors_5d_latents_f32, readback_tensor_bf16_bytes,
+    recover_streaming_mp4_writer_on_oom, resample_frame_indices, resolve_work_dir_on_request,
+    retry_streaming_mp4_on_typed_oom, scatter_rank_shards_f32, trim_stereo_audio_to_frames,
+    ulysses_broadcast_f32_slices, verify_mp4_mux_summary,
 };
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,

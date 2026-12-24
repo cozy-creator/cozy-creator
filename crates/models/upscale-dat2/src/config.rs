@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::weights::WeightManifest;
+use strassen::prelude::DType;
 use strassen::{Error, Result};
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).
@@ -268,25 +268,6 @@ impl Dat2Config {
         Ok(())
     }
 
-    /// Infer [`Dat2Config`] from a `strassen::v1::weights::WeightManifest`.
-    pub fn from_manifest(manifest: &WeightManifest) -> Result<Self> {
-        let mut shapes = BTreeMap::new();
-        for w in &manifest.weights {
-            shapes.insert(w.key.clone(), w.shape.as_slice().to_vec());
-        }
-        Self::from_shapes(&shapes)
-    }
-
-    /// Infer [`Dat2Config`] from a [`WeightManifest`] and strictly verify `rpe_biases[-1]`.
-    pub fn from_manifest_with_rpe_last(
-        manifest: &WeightManifest,
-        rpe_biases_last: [f32; 2],
-    ) -> Result<Self> {
-        let cfg = Self::from_manifest(manifest)?;
-        cfg.verify_rpe_biases_last(rpe_biases_last)?;
-        Ok(cfg)
-    }
-
     /// Infer [`Dat2Config`] from a tensor key -> shape map (matching `spandrel` `DATArch.load`
     /// and `upscale_models/model.py`).
     ///
@@ -495,9 +476,8 @@ impl Dat2Config {
     }
 
     /// Declarative list of `(key, shape, dtype)` for every weight tensor belonging to this DAT2
-    /// architecture (single source of truth for checkpoint manifest registration and test fixtures).
-    pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>, strassen::DType)>> {
-        use strassen::DType;
+    /// architecture (single source of truth for checkpoint mounting and test fixtures).
+    pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>, DType)>> {
         self.validate()?;
         let dim = self.embed_dim;
         let ffn_hidden = self.ffn_hidden_dim();
@@ -724,7 +704,8 @@ pub fn looks_like_upscale_dat2_component(component: &tensorfs::format::Component
         && has("layers.0.blocks.0.norm1.weight")
 }
 
-/// Infer [`Dat2Config`] and tensor key prefix (`""` or `"model."`) from a `cozytensors/1` component.
+/// Infer [`Dat2Config`] and tensor key prefix (`""` or `"model."`) from a `cozytensors/1` component,
+/// auditing that every required eval tensor is present with the expected shape.
 pub fn infer_dat2_config_from_component(
     component: &tensorfs::format::Component,
 ) -> Result<(Dat2Config, String)> {
@@ -744,6 +725,41 @@ pub fn infer_dat2_config_from_component(
             "upscale-dat2 component is missing conv_first.weight".into(),
         ));
     };
-    let config = Dat2Config::from_shapes(&shapes)?;
+    let config = if !component.config.is_empty()
+        && let Ok(parsed) = component.config_as::<Dat2Config>()
+    {
+        parsed.validate()?;
+        parsed
+    } else {
+        Dat2Config::from_shapes(&shapes)?
+    };
+    let specs = config.weight_specs()?;
+    let mut missing = Vec::new();
+    for (key, expected_shape, dt) in specs {
+        if dt != DType::F32 {
+            continue;
+        }
+        let full_key = if key_prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{key_prefix}{key}")
+        };
+        match shapes.get(&full_key) {
+            None => missing.push(key),
+            Some(found) if found != &expected_shape => {
+                return Err(Error::Config(format!(
+                    "upscale-dat2 checkpoint tensor {full_key:?} shape {found:?} != expected {expected_shape:?}"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    if !missing.is_empty() {
+        return Err(Error::Config(format!(
+            "upscale-dat2 checkpoint is missing {} required eval tensors (first: {:?})",
+            missing.len(),
+            missing.first()
+        )));
+    }
     Ok((config, key_prefix))
 }

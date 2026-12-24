@@ -240,9 +240,9 @@ impl SteppeH3VideoConfig {
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::canonical_base();
 
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let model_cfg = json.get("model_config").unwrap_or(&json);
         let get_usize = |k: &str| {
             model_cfg

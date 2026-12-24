@@ -2155,6 +2155,39 @@ impl Mp4Probe {
             f64::from(self.fps_num) / f64::from(self.fps_den)
         }
     }
+
+    /// Estimate total frame count on `target_fps`'s presentation clock, returning
+    /// `(frames_at_target_fps, is_exact_fps_match)`.
+    pub fn frame_count_at_fps(&self, target_fps: u32) -> Option<(usize, bool)> {
+        if target_fps == 0 {
+            return None;
+        }
+        let tfps = f64::from(target_fps);
+        let fps = self.fps();
+        if fps.is_finite()
+            && (fps - tfps).abs() <= 0.05
+            && let Some(fc) = self.frame_count
+            && fc > 0
+        {
+            return Some((fc as usize, true));
+        }
+        if let Some(dur) = self.duration_secs
+            && dur.is_finite()
+            && dur > 0.0
+        {
+            let frames = (dur * tfps).round().max(1.0) as usize;
+            return Some((frames, false));
+        }
+        if let Some(fc) = self.frame_count
+            && fc > 0
+            && fps.is_finite()
+            && fps > 0.0
+        {
+            let frames = (((fc as f64) / fps) * tfps).round().max(1.0) as usize;
+            return Some((frames, false));
+        }
+        None
+    }
 }
 
 /// Decoded RGB8 video frames returned by [`Mp4Reader::read_video_frames_rgb8`].

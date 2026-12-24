@@ -8,7 +8,7 @@ have different recovery guarantees.
 
 | Event | Retained state | State that must be reconstructed |
 | --- | --- | --- |
-| Executor replacement while the service lives | Verified TensorFS disk objects/metadata, Engine-owned sealed CPU buffers, eligible exported GPU allocation handles, journal and collected outputs | Runtime's Python/PyTorch model objects, CUDA context/mappings, streams, activations and interrupted computation |
+| Executor replacement while the service lives | Verified TensorFS disk objects/metadata, Engine-owned store leases, journal and collected outputs | Runtime's Strassen / `qwen-lm` model sessions, `varena::GpuMemoryManager` VMM mappings, CUDA/Metal context, streams, activations and interrupted computation |
 | Service or supervisor restart with the same machine root | Machine identity, journal, verified disk objects, package generations, collected outputs and held memos | Host memory cache, GPU residency, leases, executor contexts and in-memory credentials |
 | Replacement rental without the same durable storage | Only artifacts and records acknowledged by external custody | Local journal, disk cache, model residency and unfinished computation |
 
@@ -34,16 +34,16 @@ calls answered, which is distinct from replaying an interrupted inference. See [
 
 ## Software updates
 
-An update first prepares its SDK and optional bundled machine executable in a fresh generation.
-Caller operation IDs identify receipts; they never select filesystem paths or replace an older
-generation's bytes. Activation closes
-admission, drains accepted work, and records rollback targets before publishing the new links.
-Only after both links are durable does the update enter `starting`. Readiness of that new service
-commits `succeeded`. An interrupted publication rolls back before service startup; an ordinary
-publication error rolls back while admission is still closed. A candidate that exits twice
-before readiness is rolled back by the stable supervisor. Healthy work is not killed by an
-update timer. A selected SDK or executable that has disappeared is rolled back while activation
-is pending; it never silently falls back to the image and reports success.
+An update first prepares its native `cozy` executable (and optional Strassen kernel sidecars) in a
+fresh candidate directory. Caller operation IDs identify receipts; they never select filesystem
+paths or replace an older candidate's bytes. Activation closes admission, drains accepted work, and
+records the rollback target before publishing the new active link. Only after publication is durable
+does the update enter `starting`. Readiness of that new service commits `succeeded`. An interrupted
+publication rolls back before service startup; an ordinary publication error rolls back while
+admission is still closed. A candidate that exits twice before readiness is rolled back by the
+stable supervisor. Healthy work is not killed by an update timer. A selected executable or sidecar
+that has disappeared is rolled back while activation is pending; it never silently falls back to the
+image and reports success.
 
 If readiness succeeds but committing its outcome cannot write durable state, the service remains
 available and the update stays nonterminal. Its observer receives `FailedPrecondition` with

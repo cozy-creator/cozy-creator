@@ -27,6 +27,7 @@ members = [
     "crates/models/qwen-image-2",
     "crates/models/qwen-lm",
     "crates/models/steppe-h3-video",
+    "crates/models/upscale-dat2",
     "crates/needs",
     "crates/platform",
     "crates/project-vault",
@@ -35,7 +36,6 @@ members = [
     "crates/strassen-components",
     "crates/strassen-kernels",
     "crates/strassen-kernels/codegen",
-    "crates/strassen-llm",
     "crates/strassen-media",
     "crates/strassen-model",
     "crates/tensorfs",
@@ -75,12 +75,12 @@ project-mount = { path = "crates/project-mount" }
 engine = { path = "crates/engine" }
 strassen-components = { path = "crates/strassen-components" }
 strassen-kernels = { path = "crates/strassen-kernels", default-features = false }
-strassen-llm = { path = "crates/strassen-llm" }
 strassen-media = { path = "crates/strassen-media" }
 strassen-model = { path = "crates/strassen-model" }
 # Without `net` unless a member asks for it: api needs only the format.
 tensorfs = { path = "crates/tensorfs", default-features = false }
-tensorfs-tools = { path = "crates/tensorfs-tools" }
+# Without `import` unless a member needs offline converters/keeps/gguf/export: runtime workers link none.
+tensorfs-tools = { path = "crates/tensorfs-tools", default-features = false }
 # Pure-CPU `ledger` by default; GPU crates opt into `cuda` (+ `kernel-fork-guard`).
 varena = { path = "crates/varena", default-features = false }
 

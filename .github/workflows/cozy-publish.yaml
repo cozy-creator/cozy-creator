@@ -271,17 +271,10 @@ jobs:
           ${{ matrix.packages_install }}
       # The normal installer and cozy update retain one executable. Embed the pinned encrypted
       # filesystem helper in that executable, so encrypted projects work offline after update.
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        if: ${{ !matrix.container }}
-        with:
-          python-version: '3.12'
       - name: Prepare the pinned encrypted filesystem provider
         shell: bash
-        env:
-          # manylinux is AlmaLinux, outside setup-python's hosted Ubuntu distributions.
-          VAULT_BUILD_PYTHON: ${{ matrix.container && '/opt/python/cp312-cp312/bin/python' || 'python' }}
         run: |
-          "$VAULT_BUILD_PYTHON" scripts/prepare-securefs.py --target '${{ matrix.targets[0] }}' --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
+          bash scripts/prepare-securefs.sh --target '${{ matrix.targets[0] }}' --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
       - name: Build artifacts
         run: |
           # Actually do builds and make zips and whatnot
@@ -294,27 +287,39 @@ jobs:
         env:
           TARGET: ${{ matrix.targets[0] }}
           EXPECTED_INPUT_HASH: ${{ needs.kernels.outputs.kernel_input_hash }}
-          VERIFY_PYTHON: ${{ matrix.container && '/opt/python/cp312-cp312/bin/python' || 'python' }}
         run: |
           set -euo pipefail
+          if ! command -v jq >/dev/null 2>&1; then
+            if command -v dnf >/dev/null 2>&1; then
+              dnf install -y jq >&2
+            elif command -v yum >/dev/null 2>&1; then
+              yum install -y jq >&2
+            else
+              echo "::error::jq is required to verify compiled-in kernel pins"
+              exit 1
+            fi
+          fi
           bin=""
           for cand in "target/${TARGET}/dist/cozy" "target/${TARGET}/dist/cozy.exe" "target/dist/cozy" "target/dist/cozy.exe"; do
             if [ -f "$cand" ]; then bin="$cand"; break; fi
           done
           [ -n "$bin" ] || { echo "::error::built cozy binary not found for target $TARGET"; exit 1; }
-          "$bin" __cozy_runtime --print-kernel-pins | "$VERIFY_PYTHON" -c '
-          import json, os, sys
-          rep = json.load(sys.stdin)
-          strict_val = rep.get("strict")
-          assert strict_val is True, f"expected strict=true, got {strict_val!r}"
-          exp = os.environ["EXPECTED_INPUT_HASH"]
-          got = rep.get("kernel_input_hash")
-          assert got == exp, f"input hash {got} != {exp}"
-          pins = rep.get("pins") or []
-          assert len(pins) >= 20, f"expected >=20 PlatformSet::All pins, got {len(pins)}"
-          bad = [p for p in pins if len(p.get("sha256", "")) != 64]
-          assert not bad, f"invalid sha256 in pins: {bad}"
-          print(f"Verified strict KERNEL_PINS: strict=true, {len(pins)} pins, input_hash={exp[:12]}")'
+          pins_json=$("$bin" __cozy_runtime --print-kernel-pins)
+          jq -er --arg exp "$EXPECTED_INPUT_HASH" '
+            if .strict != true then
+              error("expected strict=true, got \(.strict)")
+            elif ($exp | length) == 0 then
+              error("EXPECTED_INPUT_HASH is empty")
+            elif .kernel_input_hash != $exp then
+              error("input hash \(.kernel_input_hash) != \($exp)")
+            elif ((.pins | type) != "array") or ((.pins | length) < 20) then
+              error("expected >=20 PlatformSet::All pins, got \(if (.pins | type) == "array" then (.pins | length) else (.pins | type) end)")
+            elif ([.pins[] | select(((.sha256 // "") | type != "string") or (((.sha256 // "") | test("^[0-9a-f]{64}$")) | not))] | length) > 0 then
+              error("invalid sha256 in pins")
+            else
+              "Verified strict KERNEL_PINS: strict=true, \(.pins | length) pins, input_hash=\($exp[0:12])"
+            end
+          ' <<< "$pins_json"
       - name: Attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:

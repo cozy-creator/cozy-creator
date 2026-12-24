@@ -926,6 +926,30 @@ pub struct RemovedRelease {
     pub hub: String,
 }
 
+/// Keep the original string on the wire for automatic selection. A pin changes the type of the
+/// required lane so older controllers reject it instead of ignoring an extra recipe field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(untagged, deny_unknown_fields)]
+pub enum QuantizeLane {
+    Auto(String),
+    Pinned { name: String, recipe: String },
+}
+
+impl Default for QuantizeLane {
+    fn default() -> Self {
+        Self::Auto(String::new())
+    }
+}
+
+impl QuantizeLane {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Auto(name) | Self::Pinned { name, .. } => name,
+        }
+    }
+}
+
 /// `cozy/model_quantize`'s input: a new checkpoint of `model` in `lane`, written from a checkpoint (or a release's original weights) by
 /// the recipe the package declares for that lane, as a run of its `quantize` on the machine, which uploads it. The package is
 /// `package`, or the request's `code`.
@@ -934,8 +958,8 @@ pub struct RemovedRelease {
 pub struct ModelQuantize {
     /// `org/name@sha256:<checkpoint>`, or `org/name[@release]` (none: the newest).
     pub model: String,
-    /// The lane to write: a recipe the package declares for this model.
-    pub lane: String,
+    /// The output lane, optionally pinned to one declared recipe.
+    pub lane: QuantizeLane,
     /// `org/name[@release]`; empty with `code`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub package: String,
@@ -960,7 +984,23 @@ pub struct Published {
     pub uploaded_bytes: u64,
     pub hub: String,
     pub warnings: Vec<String>,
-    /// The `uv.lock` it made first, the package having none, for the client to write.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lock: Option<String>,
+}
+
+#[cfg(test)]
+mod quantize_recipe_tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn old_lane_only_shape_roundtrips_and_old_controllers_cannot_ignore_pins() {
+        let old = json!({"model":"author/model", "lane":"int8", "package":"author/pkg"});
+        let mut request: ModelQuantize = from_value(old.clone()).unwrap();
+        assert_eq!(to_value(&request).unwrap(), old);
+        request.lane = QuantizeLane::Pinned { name: "int8".into(), recipe: "klein_int8".into() };
+        let pinned = to_value(&request).unwrap();
+        assert_eq!(pinned["lane"], json!({"name":"int8", "recipe":"klein_int8"}));
+        assert_eq!(from_value::<ModelQuantize>(pinned.clone()).unwrap(), request);
+        assert!(from_value::<String>(pinned["lane"].clone()).is_err());
+        assert!(from_value::<QuantizeLane>(json!({"name":"int8"})).is_err());
+    }
 }

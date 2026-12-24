@@ -561,6 +561,9 @@ pub const RECIPES: &str = "quantize";
 /// One declared recipe: the lane it writes and the model it reads.
 #[derive(Debug, Deserialize)]
 pub struct Recipe {
+    /// Older package cards can declare unnamed recipes. Only named recipes can be pinned.
+    #[serde(default, deserialize_with = "or_default")]
+    pub name: String,
     pub lane: String,
     pub model: RecipeModel,
 }

@@ -71,8 +71,7 @@ impl ClipTextConfig {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::vit_l_14();
-        let json: Value = serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let json = &component.config;
         let get_usize = |k: &str| json.get(k).and_then(Value::as_u64).map(|v| v as usize);
         if let Some(v) = get_usize("vocab_size") {
             cfg.vocab_size = v;

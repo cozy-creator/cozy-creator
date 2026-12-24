@@ -7,32 +7,36 @@
 //! `packages/minimax-h3/minimax_h3/{reference_rows,guide_rows,official}.py` verbatim.
 
 use serde::{Deserialize, Serialize};
+use strassen_media::fit::{clamp_aspect_dims, sample_uniform_video_frames, scaled_grid_size};
+use strassen_model::MultimodalRefLimits;
 
 use crate::{
-    H3_AUDIO_CHANNELS, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_FRAMES_PER_CHUNK,
-    H3_KEYFRAME_NOISE_AUG, H3_LATENTS_PER_CHUNK, H3_ROPE_FRAME_RESCALE,
-    H3_ROPE_FRAMES_PER_LATENT, H3_TEXT_TAG, H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG,
-    H3DualSchedule, KeyframeAnchor, MinimaxH3Error, MinimaxH3Scheduler, Result,
+    H3_AUDIO_CHANNELS, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG,
+    H3_ROPE_FRAME_RESCALE, H3_ROPE_FRAMES_PER_LATENT, H3_TEXT_TAG, H3_VAE_SPATIAL_COMPRESSION,
+    H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor, MinimaxH3Error, MinimaxH3Scheduler, Result,
     audio_latent_num_frames, patchify_video_latents, resolve_canvas_size, spatial_position_grid,
     temporal_position_grid, video_latent_num_frames,
 };
 
-/// Official MiniMax-H3 Ref2VA reference limits (`official.py`).
 pub const H3_MAX_IMAGE_REFERENCES: usize = 9;
 pub const H3_MAX_VIDEO_REFERENCES: usize = 3;
 pub const H3_MAX_AUDIO_REFERENCES: usize = 3;
 pub const H3_MAX_REFERENCES: usize = 12;
-/// Default reference image short edge for official Ref2VA encoding.
 pub const H3_REFERENCE_IMAGE_SHORT_EDGE: u32 = 2048;
-/// Maximum canvas aspect ratio (4:1 either way; wider/taller media center-crops to 4:1).
 pub const H3_MAX_CANVAS_RATIO: u32 = 4;
-/// Cozy 3-cut video-ref compression constants (`reference_rows.py`).
 pub const H3_MOTION_CANVAS_DIVISOR: u32 = 2;
 pub const H3_MOTION_FRAME_STRIDE: usize = 2;
 pub const H3_MOTION_GRID: u32 = H3_CANVAS_MULTIPLE;
-/// Default Qwen3-VL sampling rate for reference video vision blocks (2.0 fps, merged in pairs).
 pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
+
+const H3_REF_LIMITS: MultimodalRefLimits = MultimodalRefLimits {
+    max_images: H3_MAX_IMAGE_REFERENCES,
+    max_videos: H3_MAX_VIDEO_REFERENCES,
+    max_audios: H3_MAX_AUDIO_REFERENCES,
+    max_total: H3_MAX_REFERENCES,
+    require_visual_with_audio: true,
+};
 
 // ============================================================================
 // Reference Policy Limits & Canvas / Motion Sizing
@@ -56,105 +60,50 @@ pub struct RefPolicyFacts {
     pub total: usize,
 }
 
-/// Validate the official ordered-reference cardinality policy before encoding:
-/// - At most `9` images, `3` videos, `3` standalone audios, `12` total, and at least `1`.
-/// - Refuses audio-only requests loudly (`MinimaxH3Error::InvalidRequest`).
+/// Validate the official ordered-reference cardinality policy before encoding
+/// (`<= 9` images, `<= 3` videos, `<= 3` audios, `1..=12` total, never audio-only).
 pub fn validate_reference_policy(kinds: &[RefKind]) -> Result<RefPolicyFacts> {
     let images = kinds.iter().filter(|&&k| k == RefKind::Image).count();
     let videos = kinds.iter().filter(|&&k| k == RefKind::Video).count();
     let audios = kinds.iter().filter(|&&k| k == RefKind::Audio).count();
-    let total = kinds.len();
-
-    if images > H3_MAX_IMAGE_REFERENCES {
-        return Err(MinimaxH3Error::InvalidRequest(format!(
-            "MiniMax-H3 accepts at most {H3_MAX_IMAGE_REFERENCES} image references, got {images}"
-        )));
-    }
-    if videos > H3_MAX_VIDEO_REFERENCES {
-        return Err(MinimaxH3Error::InvalidRequest(format!(
-            "MiniMax-H3 accepts at most {H3_MAX_VIDEO_REFERENCES} video references, got {videos}"
-        )));
-    }
-    if audios > H3_MAX_AUDIO_REFERENCES {
-        return Err(MinimaxH3Error::InvalidRequest(format!(
-            "MiniMax-H3 accepts at most {H3_MAX_AUDIO_REFERENCES} audio references, got {audios}"
-        )));
-    }
-    if !(1..=H3_MAX_REFERENCES).contains(&total) {
-        return Err(MinimaxH3Error::InvalidRequest(format!(
-            "MiniMax-H3 needs 1..={H3_MAX_REFERENCES} references, got {total}"
-        )));
-    }
-    if audios == total {
-        return Err(MinimaxH3Error::InvalidRequest(
-            "audio-only Ref2VA requests are refused: an audio reference must be paired with at least one image or video reference".into(),
-        ));
-    }
-
+    H3_REF_LIMITS
+        .validate("MiniMax-H3", images, videos, audios)
+        .map_err(|e| MinimaxH3Error::InvalidRequest(e.to_string()))?;
     Ok(RefPolicyFacts {
         images,
         videos,
         audios,
-        total,
+        total: kinds.len(),
     })
 }
 
-/// Clamp a frame's `(width, height)` so its aspect ratio stays within `[1/4, 4]`
-/// (matching `official.py::within_ratio`).
+/// Clamp `(width, height)` so its aspect ratio stays within `[1/4, 4]` (`official.py::within_ratio`).
 pub fn within_ratio(width: u32, height: u32) -> (u32, u32) {
-    (
-        width.min(H3_MAX_CANVAS_RATIO.saturating_mul(height)),
-        height.min(H3_MAX_CANVAS_RATIO.saturating_mul(width)),
-    )
+    clamp_aspect_dims(width, height, H3_MAX_CANVAS_RATIO)
 }
 
-/// Cozy 3-cut Cut 1 (`reference_rows.py::motion_size`): shrink a canvas `(height, width)` to
-/// half-edge rounded to the nearest `32` (ties-to-even, matching Python `round()`), clamped `>= 32`.
-/// Reduces public video-reference latent rows & Qwen vision tokens by ~4×.
+/// Cozy 3-cut Cut 1 (`reference_rows.py::motion_size`): shrink `(height, width)` to half-edge
+/// rounded to nearest `32` (ties-to-even), clamped `>= 32`.
 pub fn motion_size(height: u32, width: u32) -> (u32, u32) {
-    let shrink = |edge: u32| -> u32 {
-        let cells = (f64::from(edge) / f64::from(H3_MOTION_CANVAS_DIVISOR) / f64::from(H3_MOTION_GRID))
-            .round_ties_even() as u32;
-        (cells * H3_MOTION_GRID).max(H3_MOTION_GRID)
-    };
-    (shrink(height), shrink(width))
+    scaled_grid_size(height, width, H3_MOTION_CANVAS_DIVISOR, H3_MOTION_GRID)
 }
 
-/// Resolve the `(height, width)` a clip is read at (`official.py::clip_size`):
-/// - `guide == true`: full canvas snapped to `32` (short edge `768`, max pixels `768 * 1344`).
-/// - `guide == false`: `motion_size` of that canvas (~4× fewer tokens).
+/// Resolve the `(height, width)` a clip is read at (`official.py::clip_size`).
 pub fn clip_size(width: u32, height: u32, guide: bool) -> Result<(u32, u32)> {
     let (cw, ch) = within_ratio(width, height);
     let canvas = resolve_canvas_size(f64::from(cw), f64::from(ch))?;
-    if guide {
-        Ok((canvas.height, canvas.width))
+    Ok(if guide {
+        (canvas.height, canvas.width)
     } else {
-        Ok(motion_size(canvas.height, canvas.width))
-    }
-}
-
-/// Snap a reference/guide clip's frame count *down* to `17 * n + 5` (`n >= 1`), matching
-/// `official.py::_snapped` so the video VAE encodes without padding.
-pub fn snap_clip_frames(frames: u32) -> u32 {
-    let chunks = frames
-        .saturating_sub(H3_LATENTS_PER_CHUNK)
-        .checked_div(H3_FRAMES_PER_CHUNK)
-        .unwrap_or(0)
-        .max(1);
-    chunks * H3_FRAMES_PER_CHUNK + H3_LATENTS_PER_CHUNK
-}
-
-/// Latent frame count for a snapped clip (`official.py::_clip_latent_frames`).
-pub fn clip_latent_frames(frames: u32) -> Result<u32> {
-    video_latent_num_frames(snap_clip_frames(frames))
+        motion_size(canvas.height, canvas.width)
+    })
 }
 
 // ============================================================================
 // Exact FP64 RoPE Helpers & Ref2VA Packed Sequence Builder
 // ============================================================================
 
-/// Pairwise FP64 summation matching NumPy `np.sum` (used for FL2VA / `anchor_rows` last-frame
-/// rotary anchor time to preserve bit-exact last-ULP parity from 16 latent frames onwards).
+/// Pairwise FP64 summation matching NumPy `np.sum` for bit-exact last-frame rotary anchor time.
 fn pairwise_sum_f64(xs: &[f64]) -> f64 {
     if xs.len() <= 8 {
         xs.iter().copied().sum()
@@ -183,7 +132,35 @@ pub fn frame_position_grid(
     (frame_hw, w_grid)
 }
 
-/// Fill one channel-major stereo audio block in `position_ids[start..start + audio_channels * n_aud]`.
+/// Compute continuous FP64 `(h, w)` RoPE coordinates for a sub-rectangle `(patch_row_off,
+/// patch_col_off, ref_lat_h, ref_lat_w)` embedded inside a target canvas `(target_lat_h,
+/// target_lat_w)` (used by [`strassen_media::edit_frame::OutpaintStrategy::UnpaddedShiftedRope`]).
+pub fn subrect_frame_position_grid(
+    ref_latent_h: u32,
+    ref_latent_w: u32,
+    patch_row_off: u32,
+    patch_col_off: u32,
+    target_latent_h: u32,
+    target_latent_w: u32,
+    patch_h: u32,
+    patch_w: u32,
+) -> Vec<(f64, f64)> {
+    let sqrt_area = (f64::from(target_latent_h) * f64::from(target_latent_w)).sqrt();
+    let full_h = spatial_position_grid(target_latent_h, patch_h, sqrt_area);
+    let full_w = spatial_position_grid(target_latent_w, patch_w, sqrt_area);
+    let (rh_p, rw_p) = ((ref_latent_h / patch_h) as usize, (ref_latent_w / patch_w) as usize);
+    let (r0, c0) = (patch_row_off as usize, patch_col_off as usize);
+    let mut frame_hw = Vec::with_capacity(rh_p * rw_p);
+    for r in 0..rh_p {
+        let hv = full_h[(r0 + r).min(full_h.len().saturating_sub(1))];
+        for c in 0..rw_p {
+            let wv = full_w[(c0 + c).min(full_w.len().saturating_sub(1))];
+            frame_hw.push((hv, wv));
+        }
+    }
+    frame_hw
+}
+
 fn fill_audio_positions(
     position_ids: &mut [[f64; 3]],
     start: usize,
@@ -206,19 +183,13 @@ fn fill_audio_positions(
     }
 }
 
-/// Reference descriptor for layout packing (`build_ref2va_packed_sequence`).
-///
-/// Public references carry `is_public = true` (appear in Qwen3-VL prompt presentation; public
-/// videos are subject to `ClipRows::thin` and `ClipRows::release`). Private continuation carries
-/// and retake suffixes carry `is_public = false` (`ContextReferenceLayout`).
+/// Reference descriptor for layout packing (`Ref2VaPackedPlan::build`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefLayoutEntry {
     pub kind: RefKind,
     pub has_audio: bool,
     pub is_public: bool,
-    /// Visual latent geometry `(T_lat, H_lat, W_lat)` for `Image` / `Video` references.
     pub visual_shape: Option<[u32; 3]>,
-    /// Number of packed audio rows (`2 * N_aud`) for audio-bearing references.
     pub audio_rows: usize,
 }
 
@@ -258,7 +229,6 @@ impl RefLayoutEntry {
         }
     }
 
-    /// Private continuation carry or retake suffix entry (never seen by Qwen, never thinned/released).
     pub fn context(visual_shape: Option<[u32; 3]>, audio_rows: usize) -> Self {
         let kind = if visual_shape.is_some() {
             RefKind::Video
@@ -280,22 +250,14 @@ impl RefLayoutEntry {
 }
 
 /// Deduplicated sorted unique timesteps and per-row indices for one denoising step.
-///
-/// Up to 4 unique timesteps exist on a single step:
-/// - `t_video` (target video + text)
-/// - `t_audio` (target audio)
-/// - `t_cond_video = max(t_video, 0.999)` (all visual conditions: refs, guides, anchors, carry, suffix)
-/// - `t_cond_audio = 1.0` (all audio conditions: clean, never noised)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepTimestepPlan {
-    /// Strictly ascending deduplicated float32 timesteps (len `1..=4`).
     pub unique_timesteps: Vec<f32>,
-    /// Per packed-sequence row index into `unique_timesteps`.
     pub timestep_indices: Vec<usize>,
 }
 
 impl StepTimestepPlan {
-    /// Compute per-row 3-modality AdaLN index `timestep_idx * 3 + token_tag` (`0=video, 1=text, 2=audio`).
+    /// Compute per-row 3-modality AdaLN index `timestep_idx * 3 + token_tag`.
     pub fn adaln_indices(&self, token_tags: &[u8]) -> Result<Vec<usize>> {
         if self.timestep_indices.len() != token_tags.len() {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -312,7 +274,6 @@ impl StepTimestepPlan {
             .collect())
     }
 
-    /// Look up the exact slot index of `timestep` inside `unique_timesteps`.
     pub fn slot_for(&self, timestep: f32) -> Option<usize> {
         let bits = timestep.to_bits();
         self.unique_timesteps
@@ -321,8 +282,7 @@ impl StepTimestepPlan {
     }
 }
 
-/// Build the deduplicated sorted `(unique_timesteps, timestep_indices)` pair for one step,
-/// matching `before_denoise.py::MiniMaxH3SetTimestepsStep.build_row_timesteps` verbatim.
+/// Build the deduplicated sorted `(unique_timesteps, timestep_indices)` pair for one step.
 #[allow(clippy::too_many_arguments)]
 pub fn build_row_timesteps(
     video_indices: &[usize],
@@ -336,15 +296,12 @@ pub fn build_row_timesteps(
     condition_audio_timestep: f32,
 ) -> Result<StepTimestepPlan> {
     let seq_len = video_indices.len() + audio_indices.len() + num_text_tokens;
-    if num_condition_video_rows > video_indices.len() {
+    if num_condition_video_rows > video_indices.len()
+        || num_condition_audio_rows > audio_indices.len()
+    {
         return Err(MinimaxH3Error::Geometry(format!(
-            "num_condition_video_rows ({num_condition_video_rows}) > video_indices.len() ({})",
-            video_indices.len()
-        )));
-    }
-    if num_condition_audio_rows > audio_indices.len() {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "num_condition_audio_rows ({num_condition_audio_rows}) > audio_indices.len() ({})",
+            "condition rows ({num_condition_video_rows}/{num_condition_audio_rows}) exceed total ({}/{})",
+            video_indices.len(),
             audio_indices.len()
         )));
     }
@@ -360,11 +317,9 @@ pub fn build_row_timesteps(
         row_ts[idx] = condition_audio_timestep;
     }
 
-    // Deduplicate & sort ascending (matching `torch.unique(row_timesteps, sorted=True, return_inverse=True)`).
-    let mut unique: Vec<f32> = row_ts.clone();
+    let mut unique = row_ts.clone();
     unique.sort_by(f32::total_cmp);
     unique.dedup_by(|a, b| a.to_bits() == b.to_bits());
-
     let timestep_indices = row_ts
         .into_iter()
         .map(|t| {
@@ -373,11 +328,21 @@ pub fn build_row_timesteps(
                 .expect("every row timestep is present in unique")
         })
         .collect();
-
     Ok(StepTimestepPlan {
         unique_timesteps: unique,
         timestep_indices,
     })
+}
+
+fn filter_packed_rows(data: &[f32], kept: &[bool], row_width: usize, kept_count: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(kept_count * row_width);
+    for (row_idx, &k) in kept.iter().enumerate() {
+        if k {
+            let start = row_idx * row_width;
+            out.extend_from_slice(&data[start..start + row_width]);
+        }
+    }
+    out
 }
 
 /// Complete generalized packed sequence plan for `Ref2VA`, video-edit plates (`guide_rows`),
@@ -394,38 +359,21 @@ pub struct Ref2VaPackedPlan {
     pub patch_size: [u32; 3],
     pub video_patch_dim: usize,
     pub audio_in_channels: usize,
-    /// FP64 `(t, h, w)` rotary coordinate of every row in the packed sequence.
     pub position_ids: Vec<[f64; 3]>,
-    /// Per-row modality tag (`0 = video`, `1 = text`, `2 = audio`).
     pub token_tags: Vec<u8>,
-    /// Packed sequence indices of text/vision-presentation rows.
     pub text_indices: Vec<usize>,
-    /// Packed sequence indices of all video rows (**condition rows first**, then target rows).
     pub video_indices: Vec<usize>,
-    /// Packed sequence indices of all audio rows (**condition rows first**, then target rows).
     pub audio_indices: Vec<usize>,
-    /// Leading video rows that are hard-locked conditioning rows.
     pub num_condition_video_rows: usize,
-    /// Leading audio rows that are hard-locked clean conditioning rows.
     pub num_condition_audio_rows: usize,
-    /// Carried picture rows moved out of `protected_prefix` via `unprotect_carried`.
     pub carried_video_rows: usize,
-    /// Guide plate rows moved out of `protected_prefix` via `unprotect_guide`.
     pub guide_video_rows: usize,
-    /// Row-major packed video latents `[video_indices.len(), video_patch_dim]` (cond first, then target).
     pub video_latents: Vec<f32>,
-    /// Row-major packed audio latents `[audio_indices.len(), audio_in_channels]` (cond first, then target).
     pub audio_latents: Vec<f32>,
-    /// Per-step deduplicated 4-slot timestep plan (`build_timestep_plan`).
     pub row_timestep_plan: Vec<StepTimestepPlan>,
 }
 
 impl Ref2VaPackedPlan {
-    /// Build the exact `[text | reference blocks | target audio | target video]` Ref2VA packed
-    /// sequence layout matching `before_denoise.py::build_ref2va_packed_sequence`.
-    ///
-    /// Note: `video_latents` and `audio_latents` are initialized to zeros of the exact packed
-    /// shapes; call [`Self::set_latents`] or [`pack_ref2va_noised_latents`] to populate them.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         text_token_tags: &[u8],
@@ -465,8 +413,7 @@ impl Ref2VaPackedPlan {
         let num_target_audio_rows = num_audio_latents * audio_channels;
         let num_text_tokens = text_token_tags.len();
 
-        let mut num_ref_video_rows = 0usize;
-        let mut num_ref_audio_rows = 0usize;
+        let (mut num_ref_video_rows, mut num_ref_audio_rows) = (0usize, 0usize);
         for r in references {
             if !r.has_audio && r.audio_rows > 0 {
                 return Err(MinimaxH3Error::Geometry(format!(
@@ -475,25 +422,19 @@ impl Ref2VaPackedPlan {
                 )));
             }
             if r.kind == RefKind::Audio {
-                if r.visual_shape.is_some() {
+                if r.visual_shape.is_some() || !r.has_audio {
                     return Err(MinimaxH3Error::Geometry(
-                        "audio reference must not specify visual_shape".into(),
-                    ));
-                }
-                if !r.has_audio {
-                    return Err(MinimaxH3Error::Geometry(
-                        "audio reference must set has_audio=true".into(),
+                        "audio reference must omit visual_shape and set has_audio=true".into(),
                     ));
                 }
             } else if let Some([tf, lh, lw]) = r.visual_shape {
-                if lh == 0 || lw == 0 {
+                if lh == 0
+                    || lw == 0
+                    || !lh.is_multiple_of(patch_h)
+                    || !lw.is_multiple_of(patch_w)
+                {
                     return Err(MinimaxH3Error::Geometry(format!(
-                        "reference latent spatial dims ({lh}, {lw}) must be positive"
-                    )));
-                }
-                if !lh.is_multiple_of(patch_h) || !lw.is_multiple_of(patch_w) {
-                    return Err(MinimaxH3Error::Geometry(format!(
-                        "reference latent spatial dims ({lh}, {lw}) must be divisible by patch ({patch_h}, {patch_w})"
+                        "reference latent spatial dims ({lh}, {lw}) must be positive multiples of patch ({patch_h}, {patch_w})"
                     )));
                 }
                 num_ref_video_rows +=
@@ -520,7 +461,6 @@ impl Ref2VaPackedPlan {
             + num_ref_audio_rows
             + num_target_audio_rows
             + num_target_video_rows;
-
         let mut position_ids = vec![[0.0_f64; 3]; seq_len];
         for (i, pos) in position_ids.iter_mut().take(num_text_tokens).enumerate() {
             pos[0] = i as f64;
@@ -528,7 +468,6 @@ impl Ref2VaPackedPlan {
 
         let (target_frame_grid, target_width_grid) =
             frame_position_grid(latent_height, latent_width, patch_h, patch_w);
-
         let mut video_indices = Vec::with_capacity(num_ref_video_rows + num_target_video_rows);
         let mut audio_indices = Vec::with_capacity(num_ref_audio_rows + num_target_audio_rows);
         let mut cursor = num_text_tokens;
@@ -546,12 +485,10 @@ impl Ref2VaPackedPlan {
                     }
                     video_indices.extend(cursor..cursor + n_rows);
                     cursor += n_rows;
-                    // An image takes a single integer rotary slot, not 5/3.
                     rotary_time += 1.0;
                 }
                 RefKind::Audio => {
-                    let n_aud_rows = r.audio_rows;
-                    let ref_aud_latents = n_aud_rows / audio_channels;
+                    let ref_aud_latents = r.audio_rows / audio_channels;
                     fill_audio_positions(
                         &mut position_ids,
                         cursor,
@@ -560,8 +497,8 @@ impl Ref2VaPackedPlan {
                         &target_width_grid,
                         audio_channels,
                     );
-                    audio_indices.extend(cursor..cursor + n_aud_rows);
-                    cursor += n_aud_rows;
+                    audio_indices.extend(cursor..cursor + r.audio_rows);
+                    cursor += r.audio_rows;
                     rotary_time += ref_aud_latents as f64;
                 }
                 RefKind::Video => {
@@ -584,9 +521,7 @@ impl Ref2VaPackedPlan {
                         audio_indices.extend(cursor..cursor + n_aud_rows);
                         cursor += n_aud_rows;
                     }
-
-                    let frame_times = temporal_position_grid(tf, rotary_time);
-                    for (f_idx, &ft) in frame_times.iter().enumerate() {
+                    for (f_idx, ft) in temporal_position_grid(tf, rotary_time).into_iter().enumerate() {
                         let base = cursor + f_idx * per_frame;
                         for (p_idx, &(hv, wv)) in frame_grid.iter().enumerate() {
                             position_ids[base + p_idx] = [ft, hv, wv];
@@ -595,7 +530,6 @@ impl Ref2VaPackedPlan {
                     video_indices.extend(cursor..cursor + n_vid_rows);
                     cursor += n_vid_rows;
 
-                    // Sequential FP64 summation matching `before_denoise.py:682`.
                     let video_span: f64 = (0..(tf as usize))
                         .map(|idx| H3_ROPE_FRAME_RESCALE * H3_ROPE_FRAMES_PER_LATENT[idx % 5])
                         .sum();
@@ -604,7 +538,6 @@ impl Ref2VaPackedPlan {
             }
         }
 
-        // Target audio & target video share the rotary origin left behind by references.
         let audio_start = cursor;
         let video_start = audio_start + num_target_audio_rows;
         fill_audio_positions(
@@ -617,8 +550,10 @@ impl Ref2VaPackedPlan {
         );
         audio_indices.extend(audio_start..video_start);
 
-        let target_times = temporal_position_grid(num_latent_frames, rotary_time);
-        for (f_idx, &tv) in target_times.iter().enumerate() {
+        for (f_idx, tv) in temporal_position_grid(num_latent_frames, rotary_time)
+            .into_iter()
+            .enumerate()
+        {
             let base = video_start + f_idx * target_rows_per_frame;
             for (p_idx, &(hv, wv)) in target_frame_grid.iter().enumerate() {
                 position_ids[base + p_idx] = [tv, hv, wv];
@@ -638,9 +573,7 @@ impl Ref2VaPackedPlan {
             token_tags[idx] = H3_VIDEO_TAG;
         }
 
-        let total_vid = video_indices.len();
-        let total_aud = audio_indices.len();
-
+        let (total_vid, total_aud) = (video_indices.len(), audio_indices.len());
         Ok(Self {
             width,
             height,
@@ -667,13 +600,11 @@ impl Ref2VaPackedPlan {
         })
     }
 
-    /// Total rows currently in the packed sequence.
     #[inline]
     pub fn total_tokens(&self) -> usize {
         self.token_tags.len()
     }
 
-    /// Number of target (generated) video rows.
     #[inline]
     pub fn target_video_rows(&self) -> usize {
         self.video_indices
@@ -681,7 +612,6 @@ impl Ref2VaPackedPlan {
             .saturating_sub(self.num_condition_video_rows)
     }
 
-    /// Number of target (generated) audio rows.
     #[inline]
     pub fn target_audio_rows(&self) -> usize {
         self.audio_indices
@@ -689,50 +619,37 @@ impl Ref2VaPackedPlan {
             .saturating_sub(self.num_condition_audio_rows)
     }
 
-    /// Number of rows protected from sparse-attention routing (`official.py::_attention_layout`):
-    /// text + references + anchors + all audio, excluding unprotected carried/guide video rows.
     #[inline]
     pub fn protected_prefix(&self) -> usize {
-        self.text_indices.len()
-            + self.num_condition_video_rows
+        self.text_indices.len() + self.num_condition_video_rows
             - self.carried_video_rows
             - self.guide_video_rows
             + self.audio_indices.len()
     }
 
-    /// Slice of packed condition video rows `[0 .. num_condition_video_rows * video_patch_dim]`.
     pub fn condition_video_slice(&self) -> &[f32] {
         &self.video_latents[..self.num_condition_video_rows * self.video_patch_dim]
     }
 
-    /// Slice of packed target video rows `[num_condition_video_rows * video_patch_dim ..]`.
     pub fn target_video_slice(&self) -> &[f32] {
         &self.video_latents[self.num_condition_video_rows * self.video_patch_dim..]
     }
 
-    /// Slice of packed condition audio rows `[0 .. num_condition_audio_rows * audio_in_channels]`.
     pub fn condition_audio_slice(&self) -> &[f32] {
         &self.audio_latents[..self.num_condition_audio_rows * self.audio_in_channels]
     }
 
-    /// Slice of packed target audio rows `[num_condition_audio_rows * audio_in_channels ..]`.
     pub fn target_audio_slice(&self) -> &[f32] {
         &self.audio_latents[self.num_condition_audio_rows * self.audio_in_channels..]
     }
 
-    /// Replace packed `video_latents` and `audio_latents` after validating exact dimensions.
     pub fn set_latents(&mut self, video_latents: Vec<f32>, audio_latents: Vec<f32>) -> Result<()> {
         let want_v = self.video_indices.len() * self.video_patch_dim;
         let want_a = self.audio_indices.len() * self.audio_in_channels;
-        if video_latents.len() != want_v {
+        if video_latents.len() != want_v || audio_latents.len() != want_a {
             return Err(MinimaxH3Error::Geometry(format!(
-                "video_latents len ({}) != expected ({want_v})",
-                video_latents.len()
-            )));
-        }
-        if audio_latents.len() != want_a {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "audio_latents len ({}) != expected ({want_a})",
+                "packed latent len mismatch: video {} (want {want_v}), audio {} (want {want_a})",
+                video_latents.len(),
                 audio_latents.len()
             )));
         }
@@ -741,13 +658,49 @@ impl Ref2VaPackedPlan {
         Ok(())
     }
 
-    /// Pack a video-edit plate (`guide_rows.py::guide_rows`) immediately after text, at exact target
-    /// `(t, h, w)` rotary coordinates!
-    ///
-    /// - `guide_video_rows`: already noised (`t_aug = 0.999`) & patchified rows `[count_video * video_patch_dim]`.
-    /// - `guide_audio_rows`: optional clean channel-major rows `[2 * guide_audio_latents * audio_in_channels]`.
-    ///
-    /// Returns `count_video` (number of guide video rows inserted).
+    fn prepend_condition_rows(
+        &mut self,
+        new_pos: Vec<[f64; 3]>,
+        new_tags: Vec<u8>,
+        video_rows: &[f32],
+        count_video: usize,
+        audio_rows: Option<&[f32]>,
+        count_audio: usize,
+    ) {
+        let count = count_video + count_audio;
+        let text = self.text_indices.len();
+        self.position_ids.splice(text..text, new_pos);
+        self.token_tags.splice(text..text, new_tags);
+        for idx in self.video_indices.iter_mut().chain(self.audio_indices.iter_mut()) {
+            if *idx >= text {
+                *idx += count;
+            }
+        }
+        let mut new_v_idx: Vec<usize> = (text..text + count_video).collect();
+        new_v_idx.extend_from_slice(&self.video_indices);
+        self.video_indices = new_v_idx;
+        self.num_condition_video_rows += count_video;
+        let mut combined_v = Vec::with_capacity(video_rows.len() + self.video_latents.len());
+        combined_v.extend_from_slice(video_rows);
+        combined_v.extend_from_slice(&self.video_latents);
+        self.video_latents = combined_v;
+
+        if count_audio > 0
+            && let Some(ga) = audio_rows
+        {
+            let mut new_a_idx: Vec<usize> = (text + count_video..text + count).collect();
+            new_a_idx.extend_from_slice(&self.audio_indices);
+            self.audio_indices = new_a_idx;
+            self.num_condition_audio_rows += count_audio;
+            let mut combined_a = Vec::with_capacity(ga.len() + self.audio_latents.len());
+            combined_a.extend_from_slice(ga);
+            combined_a.extend_from_slice(&self.audio_latents);
+            self.audio_latents = combined_a;
+        }
+    }
+
+    /// Pack a video-edit plate (`guide_rows.py::guide_rows`) immediately after text at target
+    /// `(t, h, w)` rotary coordinates.
     pub fn apply_guide_rows(
         &mut self,
         guide_video_rows: &[f32],
@@ -773,12 +726,14 @@ impl Ref2VaPackedPlan {
         }
 
         let audio_channels = H3_AUDIO_CHANNELS as usize;
-        let mut new_pos = Vec::with_capacity(count_video);
-        let mut new_tags = Vec::with_capacity(count_video);
-        for &row in &target_video[..count_video] {
-            new_pos.push(self.position_ids[row]);
-            new_tags.push(self.token_tags[row]);
-        }
+        let mut new_pos: Vec<[f64; 3]> = target_video[..count_video]
+            .iter()
+            .map(|&row| self.position_ids[row])
+            .collect();
+        let mut new_tags: Vec<u8> = target_video[..count_video]
+            .iter()
+            .map(|&row| self.token_tags[row])
+            .collect();
 
         let mut count_audio = 0usize;
         if let Some(ga) = guide_audio_rows {
@@ -804,58 +759,19 @@ impl Ref2VaPackedPlan {
             }
         }
 
-        let count = count_video + count_audio;
-        let text = self.text_indices.len();
-
-        // Splice position_ids and token_tags right after text.
-        self.position_ids.splice(text..text, new_pos);
-        self.token_tags.splice(text..text, new_tags);
-
-        // Shift every existing video/audio index >= text by +count, then prepend guide indices.
-        for idx in &mut self.video_indices {
-            if *idx >= text {
-                *idx += count;
-            }
-        }
-        for idx in &mut self.audio_indices {
-            if *idx >= text {
-                *idx += count;
-            }
-        }
-        let mut new_v_idx: Vec<usize> = (text..text + count_video).collect();
-        new_v_idx.extend_from_slice(&self.video_indices);
-        self.video_indices = new_v_idx;
-
-        if count_audio > 0 {
-            let mut new_a_idx: Vec<usize> = (text + count_video..text + count).collect();
-            new_a_idx.extend_from_slice(&self.audio_indices);
-            self.audio_indices = new_a_idx;
-            self.num_condition_audio_rows += count_audio;
-
-            let ga = guide_audio_rows.expect("count_audio > 0");
-            let mut combined_audio = Vec::with_capacity(ga.len() + self.audio_latents.len());
-            combined_audio.extend_from_slice(ga);
-            combined_audio.extend_from_slice(&self.audio_latents);
-            self.audio_latents = combined_audio;
-        }
-
-        self.num_condition_video_rows += count_video;
-        let mut combined_video =
-            Vec::with_capacity(guide_video_rows.len() + self.video_latents.len());
-        combined_video.extend_from_slice(guide_video_rows);
-        combined_video.extend_from_slice(&self.video_latents);
-        self.video_latents = combined_video;
-
+        self.prepend_condition_rows(
+            new_pos,
+            new_tags,
+            guide_video_rows,
+            count_video,
+            guide_audio_rows,
+            count_audio,
+        );
         Ok(count_video)
     }
 
-    /// Pack one keyframe anchor (`guide_rows.py::anchor_rows`) immediately after text at the exact
-    /// FL2VA first or last rotary coordinate.
-    ///
-    /// - `anchor_video_rows`: one latent frame, noised (`t_aug = 0.999`) & patchified
-    ///   (`[rows_per_frame * video_patch_dim]`).
-    ///
-    /// Returns `count` (number of anchor video rows inserted).
+    /// Pack one keyframe anchor (`guide_rows.py::anchor_rows`) immediately after text at exact
+    /// FL2VA first or last rotary coordinates.
     pub fn apply_anchor_rows(
         &mut self,
         anchor_video_rows: &[f32],
@@ -878,7 +794,6 @@ impl Ref2VaPackedPlan {
                 "a keyframe's rows are not one of the render's latent frames".into(),
             ));
         }
-
         let mut grid: Vec<[f64; 3]> = target[..count]
             .iter()
             .map(|&row| self.position_ids[row])
@@ -887,7 +802,6 @@ impl Ref2VaPackedPlan {
             .iter()
             .map(|&row| self.token_tags[row])
             .collect();
-
         if anchor == KeyframeAnchor::Last {
             let num_frames_lat = target.len() / count;
             let spans: Vec<f64> = (0..num_frames_lat)
@@ -898,37 +812,10 @@ impl Ref2VaPackedPlan {
                 p[0] += delta;
             }
         }
-
-        let text = self.text_indices.len();
-        self.position_ids.splice(text..text, grid);
-        self.token_tags.splice(text..text, tags);
-
-        for idx in &mut self.video_indices {
-            if *idx >= text {
-                *idx += count;
-            }
-        }
-        for idx in &mut self.audio_indices {
-            if *idx >= text {
-                *idx += count;
-            }
-        }
-        let mut new_v_idx: Vec<usize> = (text..text + count).collect();
-        new_v_idx.extend_from_slice(&self.video_indices);
-        self.video_indices = new_v_idx;
-        self.num_condition_video_rows += count;
-
-        let mut combined_video =
-            Vec::with_capacity(anchor_video_rows.len() + self.video_latents.len());
-        combined_video.extend_from_slice(anchor_video_rows);
-        combined_video.extend_from_slice(&self.video_latents);
-        self.video_latents = combined_video;
-
+        self.prepend_condition_rows(grid, tags, anchor_video_rows, count, None, 0);
         Ok(count)
     }
 
-    /// Build the full per-step 4-slot deduplicated timestep plan for `schedule`
-    /// (`before_denoise.py::MiniMaxH3SetTimestepsStep`).
     pub fn build_timestep_plan(&mut self, schedule: &H3DualSchedule) -> Result<()> {
         let steps = schedule.num_evaluations();
         let mut plan = Vec::with_capacity(steps);
@@ -951,8 +838,6 @@ impl Ref2VaPackedPlan {
         Ok(())
     }
 
-    /// Keep only the packed rows marked `true` in `keep`, renumbering all indices in order while
-    /// preserving original `position_ids` (`reference_rows.py::select_rows`).
     pub fn select_rows(&mut self, keep: &[bool]) -> Result<()> {
         if keep.len() != self.token_tags.len() {
             return Err(MinimaxH3Error::Geometry(format!(
@@ -961,8 +846,6 @@ impl Ref2VaPackedPlan {
                 self.token_tags.len()
             )));
         }
-
-        // Map old packed row index -> new packed row index.
         let mut new_pos = vec![0usize; keep.len()];
         let mut cursor = 0usize;
         for (old_idx, &k) in keep.iter().enumerate() {
@@ -971,7 +854,6 @@ impl Ref2VaPackedPlan {
                 cursor += 1;
             }
         }
-
         let video_kept: Vec<bool> = self.video_indices.iter().map(|&i| keep[i]).collect();
         let audio_kept: Vec<bool> = self.audio_indices.iter().map(|&i| keep[i]).collect();
         let text_kept: Vec<bool> = self.text_indices.iter().map(|&i| keep[i]).collect();
@@ -985,24 +867,16 @@ impl Ref2VaPackedPlan {
             .filter(|&&k| k)
             .count();
 
-        self.video_indices = self
-            .video_indices
-            .iter()
-            .zip(video_kept.iter())
-            .filter_map(|(&old, &k)| k.then_some(new_pos[old]))
-            .collect();
-        self.audio_indices = self
-            .audio_indices
-            .iter()
-            .zip(audio_kept.iter())
-            .filter_map(|(&old, &k)| k.then_some(new_pos[old]))
-            .collect();
-        self.text_indices = self
-            .text_indices
-            .iter()
-            .zip(text_kept.iter())
-            .filter_map(|(&old, &k)| k.then_some(new_pos[old]))
-            .collect();
+        let remap = |indices: &[usize], kept: &[bool]| -> Vec<usize> {
+            indices
+                .iter()
+                .zip(kept.iter())
+                .filter_map(|(&old, &k)| k.then_some(new_pos[old]))
+                .collect()
+        };
+        self.video_indices = remap(&self.video_indices, &video_kept);
+        self.audio_indices = remap(&self.audio_indices, &audio_kept);
+        self.text_indices = remap(&self.text_indices, &text_kept);
 
         self.position_ids = self
             .position_ids
@@ -1016,28 +890,18 @@ impl Ref2VaPackedPlan {
             .zip(keep.iter())
             .filter_map(|(&t, &k)| k.then_some(t))
             .collect();
-
-        // Filter packed video & audio latent rows identically.
-        let mut new_vid_lat = Vec::with_capacity(self.video_indices.len() * self.video_patch_dim);
-        for (row_idx, &k) in video_kept.iter().enumerate() {
-            if k {
-                let start = row_idx * self.video_patch_dim;
-                new_vid_lat
-                    .extend_from_slice(&self.video_latents[start..start + self.video_patch_dim]);
-            }
-        }
-        self.video_latents = new_vid_lat;
-
-        let mut new_aud_lat = Vec::with_capacity(self.audio_indices.len() * self.audio_in_channels);
-        for (row_idx, &k) in audio_kept.iter().enumerate() {
-            if k {
-                let start = row_idx * self.audio_in_channels;
-                new_aud_lat
-                    .extend_from_slice(&self.audio_latents[start..start + self.audio_in_channels]);
-            }
-        }
-        self.audio_latents = new_aud_lat;
-
+        self.video_latents = filter_packed_rows(
+            &self.video_latents,
+            &video_kept,
+            self.video_patch_dim,
+            self.video_indices.len(),
+        );
+        self.audio_latents = filter_packed_rows(
+            &self.audio_latents,
+            &audio_kept,
+            self.audio_in_channels,
+            self.audio_indices.len(),
+        );
         for step in &mut self.row_timestep_plan {
             step.timestep_indices = step
                 .timestep_indices
@@ -1046,12 +910,9 @@ impl Ref2VaPackedPlan {
                 .filter_map(|(&ti, &k)| k.then_some(ti))
                 .collect();
         }
-
         Ok(())
     }
 
-    /// Permute packed rows into `order` (`order[new] = old`), updating every per-row field
-    /// (`reference_rows.py::permute_rows`).
     pub fn permute_rows(&mut self, order: &[usize]) -> Result<()> {
         let n = self.token_tags.len();
         if order.len() != n {
@@ -1069,17 +930,14 @@ impl Ref2VaPackedPlan {
             }
             moved[old_idx] = new_idx;
         }
-
-        for idx in &mut self.video_indices {
+        for idx in self
+            .video_indices
+            .iter_mut()
+            .chain(self.audio_indices.iter_mut())
+            .chain(self.text_indices.iter_mut())
+        {
             *idx = moved[*idx];
         }
-        for idx in &mut self.audio_indices {
-            *idx = moved[*idx];
-        }
-        for idx in &mut self.text_indices {
-            *idx = moved[*idx];
-        }
-
         self.position_ids = order.iter().map(|&old| self.position_ids[old]).collect();
         self.token_tags = order.iter().map(|&old| self.token_tags[old]).collect();
         for step in &mut self.row_timestep_plan {
@@ -1088,11 +946,6 @@ impl Ref2VaPackedPlan {
         Ok(())
     }
 
-    /// Move contiguous condition video rows `first..first + count` right before the first target
-    /// video row (`reference_rows.py::_unprotect`) so sparse attention routes them after dense
-    /// steps while keeping `protected_prefix` one contiguous prefix.
-    ///
-    /// Returns the number of rows moved (`0` when the slice isn't a contiguous run before target).
     pub(crate) fn unprotect_video_run(&mut self, first: usize, count: usize) -> Result<usize> {
         let conditions = self.num_condition_video_rows;
         let rows = self.token_tags.len();
@@ -1105,14 +958,9 @@ impl Ref2VaPackedPlan {
         let block = &self.video_indices[first..first + count];
         let start = block[0];
         let target = self.video_indices[conditions];
-        let contiguous = block
-            .iter()
-            .enumerate()
-            .all(|(i, &idx)| idx == start + i);
-        if !contiguous || target < start + count {
+        if !block.iter().enumerate().all(|(i, &idx)| idx == start + i) || target < start + count {
             return Ok(0);
         }
-
         let mut order = Vec::with_capacity(rows);
         order.extend(0..start);
         order.extend(start + count..target);
@@ -1122,9 +970,6 @@ impl Ref2VaPackedPlan {
         Ok(count)
     }
 
-    /// Move a video-edit plate's `guide_rows` out of `protected_prefix` right before target video
-    /// (`reference_rows.py::unprotect_guide`). `first` is the first condition video row of the
-    /// guide (anchors pack in front of it); `count` is the guide's video row count.
     pub fn unprotect_guide(&mut self, first: usize, count: usize) -> Result<usize> {
         let moved = self.unprotect_video_run(first, count)?;
         self.guide_video_rows += moved;
@@ -1136,18 +981,12 @@ impl Ref2VaPackedPlan {
 // Cozy 3-Cut Video-Ref Compression (`ClipRows`: thin & release)
 // ============================================================================
 
-/// Tracks each packed video row's latent frame index within its public video reference (`-1` for
-/// anchors, guides, image refs, carried/suffix video, and target video) across `thin` and `release`
-/// (`reference_rows.py::ClipRows`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipRows {
-    /// Length == `plan.video_indices.len()`. `>= 0` for public video ref rows, `-1` otherwise.
     pub frame: Vec<i64>,
 }
 
 impl ClipRows {
-    /// Construct `ClipRows` after `guide_rows` and `anchor_rows` have been packed in front of the
-    /// reference rows (`start = anchor_rows_count + guide_rows_count`).
     pub fn new(
         plan: &Ref2VaPackedPlan,
         references: &[RefLayoutEntry],
@@ -1172,10 +1011,7 @@ impl ClipRows {
             }
             if r.is_public_video() {
                 for f in 0..(tf as usize) {
-                    let span_start = offset + f * per_frame;
-                    for slot in &mut frame[span_start..span_start + per_frame] {
-                        *slot = f as i64;
-                    }
+                    frame[offset + f * per_frame..offset + (f + 1) * per_frame].fill(f as i64);
                 }
             }
             offset += total_rows;
@@ -1189,31 +1025,19 @@ impl ClipRows {
         Ok(Self { frame })
     }
 
-    /// Cut 2 (`reference_rows.py::ClipRows.thin`): before step 0, drop odd latent frames
-    /// (`frame % 2 != 0`) of every public video reference while preserving original `position_ids`.
-    /// Returns number of rows dropped.
     pub fn thin(&mut self, plan: &mut Ref2VaPackedPlan) -> Result<usize> {
-        self.drop_matching(plan, |f| {
-            !(f as usize).is_multiple_of(H3_MOTION_FRAME_STRIDE)
-        })
+        self.drop_matching(plan, |f| !(f as usize).is_multiple_of(H3_MOTION_FRAME_STRIDE))
     }
 
-    /// Returns `true` if any public video-reference rows remain to be released before sparse steps.
     pub fn releases(&self) -> bool {
         self.frame.iter().any(|&f| f >= 0)
     }
 
-    /// Cut 3 (`reference_rows.py::ClipRows.release`): before the first sparse step
-    /// (`step == sol_dense_steps`), drop all remaining public video-reference rows cleanly.
-    /// Returns number of rows dropped.
     pub fn release(&mut self, plan: &mut Ref2VaPackedPlan) -> Result<usize> {
         self.drop_matching(plan, |_| true)
     }
 
-    fn drop_matching<F>(&mut self, plan: &mut Ref2VaPackedPlan, pred: F) -> Result<usize>
-    where
-        F: Fn(i64) -> bool,
-    {
+    fn drop_matching(&mut self, plan: &mut Ref2VaPackedPlan, pred: impl Fn(i64) -> bool) -> Result<usize> {
         if self.frame.len() != plan.video_indices.len() {
             return Err(MinimaxH3Error::Geometry(format!(
                 "ClipRows len ({}) != video_indices len ({})",
@@ -1232,11 +1056,10 @@ impl ClipRows {
                 kept_frames.push(f);
             }
         }
-        if dropped_count == 0 {
-            return Ok(0);
+        if dropped_count > 0 {
+            plan.select_rows(&keep_packed)?;
+            self.frame = kept_frames;
         }
-        plan.select_rows(&keep_packed)?;
-        self.frame = kept_frames;
         Ok(dropped_count)
     }
 }
@@ -1245,13 +1068,10 @@ impl ClipRows {
 // Exact 5-Stage RNG Draw Order
 // ============================================================================
 
-/// Source of standard normal `N(0, 1)` FP32 draws for deterministic MiniMax-H3 latent initialization.
 pub trait GaussianRng {
-    /// Draw `count` i.i.d. `N(0, 1)` FP32 samples for the named logical stage & tensor shape.
     fn draw_normal(&mut self, label: &str, shape: &[usize]) -> Vec<f32>;
 }
 
-/// Deterministic Box-Muller standard-normal generator (SplitMix64-seeded) with optional draw trace.
 #[derive(Debug, Clone)]
 pub struct DeterministicNormalRng {
     inner: strassen_components::fixture::DeterministicNormalRng,
@@ -1270,46 +1090,54 @@ impl DeterministicNormalRng {
 impl GaussianRng for DeterministicNormalRng {
     fn draw_normal(&mut self, label: &str, shape: &[usize]) -> Vec<f32> {
         self.trace.push((label.to_owned(), shape.to_vec()));
-        let count: usize = shape.iter().copied().product();
-        self.inner.next_gaussian_vec(count)
+        self.inner.next_gaussian_vec(shape.iter().copied().product())
     }
 }
 
-/// Visual condition latent tensor `[1, C, T, H, W]` in normalized VAE space.
 #[derive(Debug, Clone)]
 pub struct VisualConditionLatent<'a> {
     pub shape: [usize; 5],
     pub data: &'a [f32],
 }
 
-/// Optional video-edit plate guide input (normalized video latent + optional clean audio rows).
 #[derive(Debug, Clone)]
 pub struct GuideLatentInput<'a> {
     pub video: VisualConditionLatent<'a>,
-    /// Clean stereo audio condition rows `[2 * guide_audio_latents * audio_in_channels]` (never noised!).
     pub audio_rows: Option<&'a [f32]>,
 }
 
-/// Keyframe anchor input (normalized single-frame latent `[1, C, 1, H, W]` + end).
 #[derive(Debug, Clone)]
 pub struct AnchorLatentInput<'a> {
     pub video: VisualConditionLatent<'a>,
     pub anchor: KeyframeAnchor,
 }
 
-/// Populate a [`Ref2VaPackedPlan`] using the **exact 5-stage Python RNG draw order**:
-/// 1. Visual condition noises in packed order (`0.999 * cond + 0.001 * noise`, then patchified)
-/// 2. Target video noise (`[1, C_v, F_lat, H_lat, W_lat]`, then patchified)
-/// 3. Target audio noise (`[2 * N_aud, C_a]`)
-/// 4. `guide_rows` video noise (`0.999 * guide + 0.001 * noise`, then patchified; guide audio stays clean!)
-/// 5. `anchor_rows` video noises in anchor order (`0.999 * anchor + 0.001 * noise`, then patchified)
-///
-/// Audio condition rows (`audio_condition_latents`, `guide.audio_rows`) are **never noised**
-/// (clean at `t = 1.0`, hard-locked).
-///
-/// Returns `(guide_video_row_count, anchor_video_row_count)` so the caller can construct
-/// `ClipRows::new(plan, references, guide_rows + anchor_rows)` and call
-/// `plan.unprotect_guide(anchor_rows, guide_rows)`.
+fn noise_and_patchify_condition<R: GaussianRng>(
+    rng: &mut R,
+    label: &str,
+    cond: &VisualConditionLatent<'_>,
+    video_latent_channels: usize,
+    require_single_frame: bool,
+) -> Result<Vec<f32>> {
+    let [b, c, f, h, w] = cond.shape;
+    if b != 1 || c != video_latent_channels || (require_single_frame && f != 1) {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "{label} shape {:?} expected [1, {video_latent_channels}, {}, H, W]",
+            cond.shape,
+            if require_single_frame { "1" } else { "T" }
+        )));
+    }
+    let noise = rng.draw_normal(label, &cond.shape);
+    let noised = MinimaxH3Scheduler::scale_noise(cond.data, &noise, H3_KEYFRAME_NOISE_AUG)?;
+    patchify_video_latents(&noised, c, f, h, w)
+}
+
+/// Populate a [`Ref2VaPackedPlan`] using the exact 5-stage Python RNG draw order:
+/// 1. `cond_video.{idx}` (`t_aug = 0.999`)
+/// 2. `target_video`
+/// 3. `target_audio`
+/// 4. `guide_video` (`t_aug = 0.999`; guide audio stays clean)
+/// 5. `anchor_video.{idx}` (`t_aug = 0.999`)
 #[allow(clippy::too_many_arguments)]
 pub fn pack_ref2va_noised_latents<R: GaussianRng>(
     plan: &mut Ref2VaPackedPlan,
@@ -1320,19 +1148,16 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
     anchors: &[AnchorLatentInput<'_>],
     video_latent_channels: usize,
 ) -> Result<(usize, usize)> {
-    // Stage 1: visual condition noises in packed order (`t_aug = 0.999`).
+    // Stage 1: visual condition noises in packed order.
     let mut cond_video_rows = Vec::new();
     for (idx, cond) in visual_conditions.iter().enumerate() {
-        let [b, c, f, h, w] = cond.shape;
-        if b != 1 || c != video_latent_channels {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "visual condition {idx} shape {:?} expected [1, {video_latent_channels}, ..]",
-                cond.shape
-            )));
-        }
-        let noise = rng.draw_normal(&format!("cond_video.{idx}"), &cond.shape);
-        let noised = MinimaxH3Scheduler::scale_noise(cond.data, &noise, H3_KEYFRAME_NOISE_AUG)?;
-        let packed = patchify_video_latents(&noised, c, f, h, w)?;
+        let packed = noise_and_patchify_condition(
+            rng,
+            &format!("cond_video.{idx}"),
+            cond,
+            video_latent_channels,
+            false,
+        )?;
         cond_video_rows.extend_from_slice(&packed);
     }
     let expected_cond_video = plan.num_condition_video_rows * plan.video_patch_dim;
@@ -1343,7 +1168,7 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
         )));
     }
 
-    // Stage 2: target video noise `[1, C_v, F_lat, H_lat, W_lat]`.
+    // Stage 2: target video noise.
     let target_v_shape = [
         1,
         video_latent_channels,
@@ -1360,11 +1185,10 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
         target_v_shape[4],
     )?;
 
-    // Stage 3: target audio noise `[2 * N_aud, C_a]`.
-    let target_a_shape = [plan.target_audio_rows(), plan.audio_in_channels];
-    let target_a_rows = rng.draw_normal("target_audio", &target_a_shape);
+    // Stage 3: target audio noise.
+    let target_a_rows =
+        rng.draw_normal("target_audio", &[plan.target_audio_rows(), plan.audio_in_channels]);
 
-    // Assemble clean audio conditions (NEVER noised!) + target audio, and noised visual conditions + target video.
     let mut all_video = Vec::with_capacity(cond_video_rows.len() + target_v_rows.len());
     all_video.extend_from_slice(&cond_video_rows);
     all_video.extend_from_slice(&target_v_rows);
@@ -1383,39 +1207,27 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
     all_audio.extend_from_slice(&target_a_rows);
     plan.set_latents(all_video, all_audio)?;
 
-    // Stage 4: guide_rows video noise (`t_aug = 0.999`); guide audio stays clean!
+    // Stage 4: guide_rows video noise (guide audio stays clean).
     let guide_count = if let Some(g) = guide {
-        let [b, c, f, h, w] = g.video.shape;
-        if b != 1 || c != video_latent_channels {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "guide video shape {:?} expected [1, {video_latent_channels}, ..]",
-                g.video.shape
-            )));
-        }
-        let noise = rng.draw_normal("guide_video", &g.video.shape);
-        let noised = MinimaxH3Scheduler::scale_noise(g.video.data, &noise, H3_KEYFRAME_NOISE_AUG)?;
-        let packed = patchify_video_latents(&noised, c, f, h, w)?;
+        let packed =
+            noise_and_patchify_condition(rng, "guide_video", &g.video, video_latent_channels, false)?;
         plan.apply_guide_rows(&packed, g.audio_rows)?
     } else {
         0
     };
 
-    // Stage 5: anchor_rows video noises in anchor order (`t_aug = 0.999`).
+    // Stage 5: anchor_rows video noises in anchor order.
     let mut anchor_count = 0usize;
     for (idx, a) in anchors.iter().enumerate() {
-        let [b, c, f, h, w] = a.video.shape;
-        if b != 1 || c != video_latent_channels || f != 1 {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "anchor {idx} shape {:?} expected [1, {video_latent_channels}, 1, H, W]",
-                a.video.shape
-            )));
-        }
-        let noise = rng.draw_normal(&format!("anchor_video.{idx}"), &a.video.shape);
-        let noised = MinimaxH3Scheduler::scale_noise(a.video.data, &noise, H3_KEYFRAME_NOISE_AUG)?;
-        let packed = patchify_video_latents(&noised, c, f, h, w)?;
+        let packed = noise_and_patchify_condition(
+            rng,
+            &format!("anchor_video.{idx}"),
+            &a.video,
+            video_latent_channels,
+            true,
+        )?;
         anchor_count += plan.apply_anchor_rows(&packed, a.anchor)?;
     }
-
     Ok((guide_count, anchor_count))
 }
 
@@ -1423,34 +1235,23 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
 // Qwen3-VL Multimodal Prompt Ordering Helper
 // ============================================================================
 
-/// Descriptor of one public reference for building the Qwen3-VL presentation string and modality tags.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QwenRefSpec {
     pub kind: RefKind,
     pub has_audio: bool,
-    /// Number of merged `<|image_pad|>` tokens for an image ref (ignored for audio/video).
     pub image_vision_tokens: usize,
-    /// Number of merged `<|video_pad|>` tokens per merged temporal block for a video ref.
     pub video_block_vision_tokens: usize,
-    /// Source frame count at 24 fps for a video ref (used to compute 2 fps merged timestamps).
     pub video_num_frames: usize,
 }
 
-/// One ordered segment of a Qwen3-VL Ref2VA prompt presentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QwenPresentationSegment {
-    /// Verbatim text chunk (`token_tag = H3_TEXT_TAG = 1`).
     Text(String),
-    /// Image vision block: `<|vision_start|>` + `num_pad_tokens × <|image_pad|>` + `<|vision_end|>`
-    /// (every token tagged `H3_VIDEO_TAG = 0`).
     ImageVision { num_pad_tokens: usize },
-    /// Video vision block: `<|vision_start|>` + `num_pad_tokens × <|video_pad|>` + `<|vision_end|>`
-    /// (every token tagged `H3_VIDEO_TAG = 0`).
     VideoVision { num_pad_tokens: usize },
 }
 
 impl QwenPresentationSegment {
-    /// MiniMax-H3 modality tag (`1 = text`, `0 = video`) carried by every token of this segment.
     #[inline]
     pub fn modality_tag(&self) -> u8 {
         match self {
@@ -1459,43 +1260,27 @@ impl QwenPresentationSegment {
         }
     }
 
-    /// Render the segment to Qwen3-VL's literal string form (for tokenizers or inspection).
     pub fn render(&self) -> String {
         match self {
             Self::Text(s) => s.clone(),
             Self::ImageVision { num_pad_tokens } => {
-                let mut out = String::from("<|vision_start|>");
-                for _ in 0..*num_pad_tokens {
-                    out.push_str("<|image_pad|>");
-                }
-                out.push_str("<|vision_end|>");
-                out
+                format!("<|vision_start|>{}<|vision_end|>", "<|image_pad|>".repeat(*num_pad_tokens))
             }
             Self::VideoVision { num_pad_tokens } => {
-                let mut out = String::from("<|vision_start|>");
-                for _ in 0..*num_pad_tokens {
-                    out.push_str("<|video_pad|>");
-                }
-                out.push_str("<|vision_end|>");
-                out
+                format!("<|vision_start|>{}<|vision_end|>", "<|video_pad|>".repeat(*num_pad_tokens))
             }
         }
     }
 }
 
-/// Built Qwen3-VL Ref2VA prompt presentation (`encoders.py::_build_presentation`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QwenPresentation {
     pub segments: Vec<QwenPresentationSegment>,
-    /// Complete rendered prompt string (no chat template, no special BOS/EOS tokens).
     pub prompt_string: String,
-    /// Per-segment modality tags (`1 = text`, `0 = video`).
     pub segment_tags: Vec<u8>,
 }
 
 impl QwenPresentation {
-    /// Expand segment modality tags to per-token modality tags given a tokenizer length function
-    /// for text segments (vision blocks always emit `num_pad_tokens + 2` tokens with tag `0`).
     pub fn build_token_tags<F>(&self, mut count_text_tokens: F) -> Vec<u8>
     where
         F: FnMut(&str) -> usize,
@@ -1504,12 +1289,10 @@ impl QwenPresentation {
         for seg in &self.segments {
             match seg {
                 QwenPresentationSegment::Text(s) => {
-                    let n = count_text_tokens(s);
-                    tags.extend(std::iter::repeat_n(H3_TEXT_TAG, n));
+                    tags.extend(std::iter::repeat_n(H3_TEXT_TAG, count_text_tokens(s)));
                 }
                 QwenPresentationSegment::ImageVision { num_pad_tokens }
                 | QwenPresentationSegment::VideoVision { num_pad_tokens } => {
-                    // `<|vision_start|>` + pad tokens + `<|vision_end|>`
                     tags.extend(std::iter::repeat_n(H3_VIDEO_TAG, num_pad_tokens + 2));
                 }
             }
@@ -1518,66 +1301,21 @@ impl QwenPresentation {
     }
 }
 
-/// Sample 24 fps video frames at `sample_fps` (default 2.0 fps) and compute merged-pair block
-/// timestamps matching `encoders.py::_sample_video_condition_frames` verbatim.
 pub fn sample_video_condition_frames(
     num_frames: usize,
     fps: f64,
     sample_fps: f64,
     temporal_patch: usize,
 ) -> Result<(Vec<usize>, Vec<f64>)> {
-    if fps <= 0.0 || sample_fps <= 0.0 || temporal_patch == 0 {
-        return Err(MinimaxH3Error::InvalidRequest(
-            "fps, sample_fps, and temporal_patch must be positive".into(),
-        ));
-    }
-    let stride = fps / sample_fps;
-    let mut indices: Vec<usize> = Vec::new();
-    let mut cursor = 0.0_f64;
-    while (cursor.round_ties_even() as usize) < num_frames {
-        let idx = cursor.round_ties_even() as usize;
-        if indices.last().copied() != Some(idx) {
-            indices.push(idx);
-        }
-        cursor += stride;
-    }
-    if indices.len() < temporal_patch {
-        let minimum = (((temporal_patch - 1) as f64) * stride).round_ties_even() as usize + 1;
-        return Err(MinimaxH3Error::InvalidRequest(format!(
-            "a reference video must run at least {minimum} frames at {fps} fps for {sample_fps} fps sampling with temporal_patch={temporal_patch}, got {num_frames}"
-        )));
-    }
-
-    let mut timestamps: Vec<f64> = (0..indices.len())
-        .map(|i| (i as f64) / sample_fps)
-        .collect();
-    let rem = timestamps.len() % temporal_patch;
-    if rem != 0 {
-        let last = *timestamps.last().unwrap();
-        for _ in 0..(temporal_patch - rem) {
-            timestamps.push(last);
-        }
-    }
-    let block_timestamps: Vec<f64> = timestamps
-        .chunks_exact(temporal_patch)
-        .map(|chunk| (chunk[0] + chunk[temporal_patch - 1]) / 2.0)
-        .collect();
-    Ok((indices, block_timestamps))
+    sample_uniform_video_frames(num_frames, fps, sample_fps, temporal_patch)
+        .map_err(|e| MinimaxH3Error::InvalidRequest(e.to_string()))
 }
 
-/// Format a Qwen3-VL video block timestamp tag `<{ts:.1f} seconds>` using Python's
-/// round-half-to-even (`0.25 -> "<0.2 seconds>"`, `0.75 -> "<0.8 seconds>"`).
 pub fn format_video_timestamp_tag(ts: f64) -> String {
     let tenths = (ts * 10.0).round_ties_even();
     format!("<{:.1} seconds>", tenths / 10.0)
 }
 
-/// Build the exact request-order Qwen3-VL presentation string and modality tag map for `Ref2VA`
-/// (`encoders.py::MiniMaxH3Ref2VATextEncoderStep._build_presentation`):
-/// - `<Audio j>: ` (text-only; emitted BEFORE `<Video k>: ` when a video carries sound)
-/// - `<Picture i>: ` + vision image slot (`tag = 0`)
-/// - `<Video k>: ` + 2 fps frame pairs `<{ts:.1f} seconds>` + vision video slot (`tag = 0`)
-/// - `prompt` verbatim (`tag = 1`).
 pub fn build_ref2va_qwen_presentation(
     prompt: &str,
     references: &[QwenRefSpec],
@@ -1586,9 +1324,7 @@ pub fn build_ref2va_qwen_presentation(
     temporal_patch: usize,
 ) -> Result<QwenPresentation> {
     let mut segments = Vec::new();
-    let mut img_idx = 0usize;
-    let mut vid_idx = 0usize;
-    let mut aud_idx = 0usize;
+    let (mut img_idx, mut vid_idx, mut aud_idx) = (0usize, 0usize, 0usize);
 
     for r in references {
         if r.has_audio {
@@ -1598,28 +1334,18 @@ pub fn build_ref2va_qwen_presentation(
         match r.kind {
             RefKind::Image => {
                 img_idx += 1;
-                segments.push(QwenPresentationSegment::Text(format!(
-                    "<Picture {img_idx}>: "
-                )));
+                segments.push(QwenPresentationSegment::Text(format!("<Picture {img_idx}>: ")));
                 segments.push(QwenPresentationSegment::ImageVision {
                     num_pad_tokens: r.image_vision_tokens,
                 });
             }
             RefKind::Video => {
                 vid_idx += 1;
-                segments.push(QwenPresentationSegment::Text(format!(
-                    "<Video {vid_idx}>: "
-                )));
-                let (_, block_timestamps) = sample_video_condition_frames(
-                    r.video_num_frames,
-                    fps,
-                    sample_fps,
-                    temporal_patch,
-                )?;
+                segments.push(QwenPresentationSegment::Text(format!("<Video {vid_idx}>: ")));
+                let (_, block_timestamps) =
+                    sample_video_condition_frames(r.video_num_frames, fps, sample_fps, temporal_patch)?;
                 for ts in block_timestamps {
-                    segments.push(QwenPresentationSegment::Text(format_video_timestamp_tag(
-                        ts,
-                    )));
+                    segments.push(QwenPresentationSegment::Text(format_video_timestamp_tag(ts)));
                     segments.push(QwenPresentationSegment::VideoVision {
                         num_pad_tokens: r.video_block_vision_tokens,
                     });
@@ -1628,7 +1354,6 @@ pub fn build_ref2va_qwen_presentation(
             RefKind::Audio => {}
         }
     }
-
     segments.push(QwenPresentationSegment::Text(prompt.to_owned()));
 
     let mut prompt_string = String::new();
@@ -1637,14 +1362,9 @@ pub fn build_ref2va_qwen_presentation(
         prompt_string.push_str(&seg.render());
         segment_tags.push(seg.modality_tag());
     }
-
     Ok(QwenPresentation {
         segments,
         prompt_string,
         segment_tags,
     })
 }
-
-/// Convert packed FP32 rows into little-endian BF16 bytes for `MinimaxH3Pipeline::denoise_ref2va`.
-pub use strassen_components::fixture::f32_to_bf16_bytes as f32_slice_to_bf16_bytes;
-

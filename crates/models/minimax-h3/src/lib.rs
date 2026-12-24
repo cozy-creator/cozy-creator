@@ -56,10 +56,12 @@ pub use plugin::{
     TAP_VIDEO_FRAMES, video_package,
 };
 pub use plugin_image::{
-    MinimaxH3ImageInputs, NormalizedMinimaxH3ImageRequest, image_package,
+    H3_IMAGE_OUTPAINT_BLEND, H3_IMAGE_OUTPAINT_STRATEGY, MinimaxH3ImageInputs,
+    NormalizedMinimaxH3ImageRequest, image_package,
 };
 pub use plugin_p_h3::{
-    NormalizedPH3ImageRequest, PH3ImageGenerateInputs, p_h3_image_package,
+    NormalizedPH3ImageRequest, PH3_IMAGE_OUTPAINT_BLEND, PH3_IMAGE_OUTPAINT_STRATEGY,
+    PH3ImageGenerateInputs, p_h3_image_encode, p_h3_image_package, p_h3_image_taps,
 };
 pub use plugin_video_exec::MinimaxH3Checkpoints;
 pub use plugin_video_req::{
@@ -74,12 +76,14 @@ pub use continuation::{
 };
 pub use image_h3::{
     H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_DEFAULT_REF, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
-    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImageRngDraws,
-    MinimaxH3ImageConfig, MinimaxH3ImageModel, bound_short_edge, build_h3_image_packed_layout,
+    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImagePeAssets,
+    H3ImagePePromptLoader, H3ImageRngDraws, MinimaxH3ImageConfig, MinimaxH3ImageModel,
+    bound_short_edge, build_h3_image_packed_layout, build_h3_image_packed_layout_with_offsets,
     draw_h3_image_rng, forward_h3_image_dit_step, h3_image_adaln_table_layout,
-    h3_image_dit_weight_manifest, h3_image_sigmas_f32, h3_image_step_timesteps,
-    h3_image_timesteps, looks_like_minimax_h3_image_component, pack_h3_image_latents,
-    reference_latent_grid, unpatchify_h3_image_rows,
+    h3_image_dit_weight_manifest, h3_image_sigmas_f32, h3_image_step_timesteps, h3_image_timesteps,
+    load_checkpoint_h3_image_pe_assets, looks_like_minimax_h3_image_component,
+    pack_h3_image_latents, reference_latent_grid, register_global_llm_prompt_loaders,
+    register_llm_prompt_loaders, unpatchify_h3_image_rows,
 };
 pub use orbit::{
     ORBIT_DURATION_S, ORBIT_GENERATED_FRAMES, ORBIT_KEYFRAME_INTERVAL, ORBIT_LOOP_FRAMES,
@@ -98,7 +102,7 @@ pub use p_h3_image::{
     PH3_UPSAMPLER_IMAGE_PIXELS, PH3_UPSAMPLER_MEDIA_MARKER, PH3_UPSAMPLER_STOP_TOKENS,
     PH3_UPSAMPLER_T2I_MAX_TOKENS, PH3_UPSAMPLER_TEMPERATURE, PH3_UPSAMPLER_TOP_P, PH3ImageConfig,
     PH3ImageModel, PH3ImagePackedLayout, PH3ImageRngDraws, TextConnector, TextConnectorConfig,
-    build_ph3_image_packed_layout, draw_ph3_image_rng, finalize_ph3_image_latents,
+    build_ph3_image_packed_layout, build_ph3_image_packed_layout_with_offsets, draw_ph3_image_rng, finalize_ph3_image_latents,
     format_ph3_upsampler_prompt, is_ph3_edit_prompt, looks_like_ph3_text_connector_component,
     pack_ph3_image_latents, parse_ph3_upsampler_answer, ph3_image_adaln_table_layout,
     ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps,
@@ -140,7 +144,6 @@ pub use story::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::WeightManifest;
 use tensorfs::format::Component;
@@ -483,9 +486,9 @@ impl MinimaxH3Config {
             Self::fl2va()
         };
 
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
 
         let get_u64 = |key: &str| json.get(key).and_then(serde_json::Value::as_u64);
         let get_f64 = |key: &str| json.get(key).and_then(serde_json::Value::as_f64);
@@ -1487,39 +1490,6 @@ pub fn is_h3_quantizable_linear(key: &str) -> bool {
         || key.ends_with(".attn.to_out.0.weight")
         || key.ends_with(".ff.net.0.proj.weight")
         || key.ends_with(".ff.net.2.weight")
-}
-
-/// Exact MiniMax-H3 quantization lane policy matching
-/// `packages/minimax-h3/minimax_h3/preparation/lanes.py`:
-/// - Non-plan tensors (norms, biases, patch embedders/heads, `time_embedder`, `adaln_proj`,
-///   `norm_out`) always remain `Bf16` (with `_keep_in_fp32_modules` evaluated in fp32).
-/// - `fp8.rowwise` and `int8.convrot` encode all 313 plan linears.
-/// - `nvfp4` keeps `context_embedder.weight` and both `token_refiner` blocks' 12 linears in `bf16`
-///   (`NVFP4_DIT_KEEP`), encodes `transformer_blocks.{0,1,2}.ff.net.2.weight` in `int8.convrot`
-///   (`NVFP4_DIT_INT8` — protecting audio rows from subnormal E4M3 scales), and encodes the
-///   remaining 297 transformer block linears in `nvfp4`.
-pub fn minimax_h3_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    if !is_h3_quantizable_linear(key) {
-        return QuantLane::Bf16;
-    }
-    match checkpoint_lane {
-        QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => {
-            if key == "context_embedder.weight" || key.starts_with("token_refiner.refiner_blocks.")
-            {
-                QuantLane::Bf16
-            } else if matches!(
-                key,
-                "transformer_blocks.0.ff.net.2.weight"
-                    | "transformer_blocks.1.ff.net.2.weight"
-                    | "transformer_blocks.2.ff.net.2.weight"
-            ) {
-                QuantLane::Int8ConvRot
-            } else {
-                checkpoint_lane
-            }
-        }
-        other => other,
-    }
 }
 
 /// Returns `true` if transformer block `block_index` must execute exact 16-bit attention under

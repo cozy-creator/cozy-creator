@@ -6,7 +6,6 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::WeightManifest;
 use strassen_components::manifest::ComponentInspector;
@@ -315,19 +314,9 @@ pub fn looks_like_moss_image_component(component: &Component) -> bool {
         && has("layers.0.proj.ffn_up_gate.weight")
 }
 
-/// Exact MOSS-Image quantization policy (`packages/moss-image/moss_image/quantize.py`):
-/// only the 42 DiT blocks' `layers.*.proj.*.weight` projections (`q`, `k`, `v`, `o`,
-/// `ffn_up_gate`, `ffn_down`) are quantized; `text_embedder`, `video_embedder`, `time_embedding`,
-/// modulations, norms, and `final_linear_video` stay BF16.
-pub fn moss_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    let is_block_linear = key.starts_with("layers.")
-        && key.contains(".proj.")
-        && key.ends_with(".weight");
-    if is_block_linear {
-        checkpoint_lane
-    } else {
-        QuantLane::Bf16
-    }
+/// Whether a MOSS-Image tensor key is a quantizable DiT block linear weight (`layers.*.proj.*.weight`).
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    key.starts_with("layers.") && key.contains(".proj.") && key.ends_with(".weight")
 }
 
 /// Result of verifying an exact 1-to-1 bijection between a [`MossImageModel`]'s declared

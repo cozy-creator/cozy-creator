@@ -1,7 +1,7 @@
 //! cozy updates itself (cl-978). Paul, 11-13: "if they install a package requiring v0.25, do we automatically upgrade their
 //! installation, on their local machine, and on a rented remote machine? I feel like we should"; and "patch + minor updates are
-//! fine. We probably won't do major updates." A run or install whose package release needs a Runtime only a newer cozy's line
-//! runs (`api::release::Chosen::Cozy`) first moves this computer's cozy to the Latest release, by `cozy update`'s own path
+//! fine. We probably won't do major updates." A run or install whose package release needs a newer
+//! cozy first moves this computer's cozy to the Latest release, by `cozy update`'s own path
 //! (`api::update`; Homebrew's by `brew upgrade`): Calcifer's own run (`cozy/update`), which the asking client follows, then asks
 //! again. Once nothing else is going, Calcifer restarts on the new binary (`Api::restart_updated`): the page reconnects, `local`
 //! (the same binary) moves to it, and rentals follow the new Calcifer's minor as ever.

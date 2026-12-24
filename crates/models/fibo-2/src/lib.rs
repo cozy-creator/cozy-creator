@@ -51,7 +51,7 @@ pub use config::{
     Fibo2HiFlowConfig, Fibo2HiresPass2Plan, Fibo2Model, Fibo2TextBundles, Fibo2Variant,
     bucket_fibo2_text_len, fibo2_cfg_euler_step_f32, fibo2_hires_base_size,
     fibo2_hires_pass2_plan, fibo2_resolution_mu, fibo2_sigmas, fibo2_sigmas_with_terminal,
-    fibo2_tensor_lane, looks_like_fibo2_component, verify_manifest_bijection,
+    looks_like_fibo2_component, verify_manifest_bijection,
 };
 pub use model::{
     FIBO2_ROPE_NTK_ALPHA, FIBO2_ROPE_NTK_BETA, FIBO2_TEXT_PAD_LOGIT_BIAS, Fibo2StepSpec,

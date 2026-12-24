@@ -431,7 +431,6 @@ pub struct StepInput {
     pub sigma_next: f64,
     pub dt: f64,
     pub is_uncond_pass: bool,
-    pub prefix_kv_version: u64,
 }
 
 /// Configuration for [`run_diffusion_loop`].
@@ -449,11 +448,6 @@ pub struct DiffusionRunConfig {
     pub schedule: DenoiseSchedule,
     /// Optional CFG mode.
     pub cfg: CfgMode,
-    /// Enable explicit prefix-KV cache reuse across steps (step 0 populates prefix state v1,
-    /// steps 1..N read v1 with zero prefix recomputation).
-    pub use_prefix_kv_reuse: bool,
-    /// Optional LoRA / PDD adapter slot mappings (`logical_target -> weight_slot`).
-    pub adapter_slots: BTreeMap<String, String>,
     /// Default checkpoint weight slot name (`"model"` by default).
     pub weight_slot: String,
     /// Hardware VRAM / cap / bandwidth hints for `compile_plan_ladder`.
@@ -476,8 +470,6 @@ impl DiffusionRunConfig {
             initial_latent: None,
             schedule: DenoiseSchedule::flow_match_euler(steps),
             cfg: CfgMode::Disabled,
-            use_prefix_kv_reuse: false,
-            adapter_slots: BTreeMap::new(),
             weight_slot: WeightSlot::DEFAULT.to_owned(),
             hw_budget,
         }
@@ -498,16 +490,6 @@ impl DiffusionRunConfig {
         self
     }
 
-    pub fn with_prefix_kv_reuse(mut self, enabled: bool) -> Self {
-        self.use_prefix_kv_reuse = enabled;
-        self
-    }
-
-    pub fn with_adapter_slot(mut self, target: impl Into<String>, slot: impl Into<String>) -> Self {
-        self.adapter_slots.insert(target.into(), slot.into());
-        self
-    }
-
     pub fn with_weight_slot(mut self, slot: impl Into<String>) -> Self {
         self.weight_slot = slot.into();
         self
@@ -524,7 +506,6 @@ pub struct DiffusionOutcome {
     pub residency_modes: Vec<ResidencyMode>,
     pub step_downs_total: usize,
     pub total_allocations_during_run: u64,
-    pub prefix_kv_version: u64,
 }
 
 /// Generic platform diffusion / flow-matching denoising loop replacing per-model `runner.rs`.
@@ -532,7 +513,7 @@ pub struct DiffusionOutcome {
 /// Records `forward` ONCE into an immutable [`OpGraph`], compiles its [`PlanLadder`] under
 /// `config.hw_budget`, initializes deterministic `TorchCpuRng` noise (or `initial_latent`), and
 /// executes every step through [`OomStepDownRunner`] with cancellation, progress callbacks,
-/// optional sequential CFG, Euler/Heun stepping, and prefix-KV reuse versioning.
+/// optional sequential CFG, and Euler/Heun stepping.
 #[allow(clippy::too_many_arguments)]
 pub fn run_diffusion_loop<B, F, I>(
     extra_input_descs: &[(&str, TensorDesc)],
@@ -606,7 +587,6 @@ where
     let mut residency_modes = Vec::with_capacity(total_steps);
     let mut step_downs_total = 0usize;
     let mut total_allocs = 0u64;
-    let mut prefix_kv_version = 0u64;
 
     // Both Heun slopes evaluate the same guided vector field, at different latents.
     let mut velocity_at = |step: StepInput, latent: &[f32]| -> AuthorResult<Vec<f32>> {
@@ -670,7 +650,6 @@ where
             sigma_next,
             dt,
             is_uncond_pass: false,
-            prefix_kv_version,
         };
 
         let velocity = velocity_at(cond_step, &latent_f32)?;
@@ -712,9 +691,6 @@ where
             }
         }
 
-        if config.use_prefix_kv_reuse && prefix_kv_version == 0 {
-            prefix_kv_version = 1;
-        }
         callbacks.on_progress(step_idx + 1, total_steps, sigma);
     }
 
@@ -727,7 +703,6 @@ where
         residency_modes,
         step_downs_total,
         total_allocations_during_run: total_allocs,
-        prefix_kv_version,
     })
 }
 

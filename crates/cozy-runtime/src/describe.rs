@@ -4,6 +4,7 @@
 //! Starts no device and reads no weights, environment, or network.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use cozy_plugin_spec::{ModelSpec, OutputKind};
 use serde_json::{Value, json};
@@ -11,7 +12,7 @@ use strassen::author::{OperationDescriptor, OperationOutputKind, OperationRegist
 
 use crate::plugin_host::PluginRegistry;
 
-pub(crate) const FORMAT: &str = "cozy.describe/1";
+pub(crate) const FORMAT: &str = api::registry::DESCRIBE_FORMAT;
 
 fn is_structured_text_output(desc: &OperationDescriptor) -> bool {
     if desc.output_kind != OperationOutputKind::Structured {
@@ -174,10 +175,10 @@ pub(crate) fn verify_spec_matches_operations(
     Ok(verified)
 }
 
-/// A package's `cozy.package/1` interface verified against its registered `#[entrypoint]`
-/// descriptors, stamping the single verified `schema_hash` shared by description, caller
+/// Build a package's `cozy.package/1` interface verified against its registered `#[entrypoint]`
+/// descriptors, stamping the single verified 16-hex `schema_hash` shared by description, caller
 /// `Operation` constants, and runtime dispatch.
-fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
+pub(crate) fn interface(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
     let verified = verify_spec_matches_operations(spec, operations)
         .unwrap_or_else(|e| panic!("fatal package descriptor divergence: {e}"));
     let mut interface = spec.to_package_manifest_json();
@@ -200,12 +201,46 @@ fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
             }
         }
     }
+    interface
+}
+
+fn entry(spec: &ModelSpec, operations: &OperationRegistry) -> Value {
+    let interface = interface(spec, operations);
     json!({
         "aliases": spec.aliases,
         "application": spec.application,
         "interface": interface,
         "revision": spec.revision,
         "updated_at": spec.updated_at,
+    })
+}
+
+/// Look up a registered built-in package's verified `schema_hash`-stamped `cozy.package/1`
+/// interface by `module:attribute` application string (`flux_3_klein:app`, `h3:app`, etc.).
+pub(crate) fn interface_for_application(
+    registry: &PluginRegistry,
+    application: &str,
+) -> Option<Value> {
+    let trimmed = application.trim();
+    if !trimmed.contains(':') {
+        return None;
+    }
+    let spec = registry
+        .packages()
+        .into_iter()
+        .find(|spec| spec.application.eq_ignore_ascii_case(trimmed))?;
+    Some(interface(spec, registry.operations()))
+}
+
+/// Cached [`api::registry::Registry`] built once from [`PluginRegistry::default_builtin`]
+/// with every registered `#[entrypoint]`'s verified 16-hex `schema_hash` intact.
+pub(crate) fn default_registry() -> &'static api::registry::Registry {
+    static REGISTRY: OnceLock<api::registry::Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let builtin = PluginRegistry::default_builtin();
+        let doc = document(&builtin);
+        api::registry::Registry::from_describe(&doc, "in-process")
+            .expect("built-in describe document must parse cleanly into api::registry::Registry")
     })
 }
 
@@ -333,6 +368,7 @@ mod tests {
 
         for (pkg_id, ops) in [
             ("_/birefnet", &["remove_background"][..]),
+            ("_/upscale-models", &["upscale_image"][..]),
             ("_/qwen-image-2", &["generate", "generate_turbo", "image", "upscale"][..]),
             ("_/qwen3.5", &["ask", "caption", "write"][..]),
             ("_/qwen3", &["ask", "caption", "write"][..]),
@@ -405,6 +441,47 @@ mod tests {
             );
             assert!(!builtin.tools().is_empty(), "{pkg_id} must declare tools");
         }
+
+        // Verify the single `api::registry::Registry::from_describe` parser against all 11
+        // migrated built-in packages registered in `PluginRegistry::default_builtin()` (cr-426).
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let reg_a = api::registry::Registry::from_describe(&described, &digest)
+            .expect("built-in describe document must parse cleanly into api::registry::Registry");
+        let described_again = document(&registry);
+        assert_eq!(described, described_again, "describe output must be byte-stable");
+        let reg_b = api::registry::Registry::from_describe(&described_again, &digest).unwrap();
+        assert_eq!(
+            serde_json::to_string(&reg_a).unwrap(),
+            serde_json::to_string(&reg_b).unwrap(),
+            "parsed api::registry::Registry JSON must be byte-stable"
+        );
+        let reg_ids: Vec<&str> = reg_a.packages.iter().map(|e| e.package.as_str()).collect();
+        let expected_ids: Vec<&str> = registry.packages().into_iter().map(|s| s.id).collect();
+        assert_eq!(reg_ids, expected_ids);
+        assert_eq!(reg_ids.len(), 11);
+        for entry in &reg_a.packages {
+            assert_eq!(entry.source, api::registry::Source::Builtin { digest: digest.clone() });
+            for (pkg_id, op, hash) in entry.schema_hashes() {
+                let op_reg = registry
+                    .operations()
+                    .get(&pkg_id, &op)
+                    .unwrap_or_else(|| panic!("missing op {pkg_id}/{op} in OperationRegistry"));
+                assert_eq!(hash, format!("{:016x}", op_reg.schema_hash()));
+            }
+        }
+        assert_eq!(
+            reg_a.find("flux-3-klein").map(|e| e.package.as_str()),
+            Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            reg_a.find("upscale-dat2").map(|e| e.package.as_str()),
+            Some("_/upscale-models")
+        );
+        assert_eq!(
+            reg_a.find_by_application("h3:app").map(|e| e.package.as_str()),
+            Some("_/minimax-h3")
+        );
+        assert!(reg_a.find_by_application("qwen4:app").unwrap().is_llm());
     }
 
     #[derive(ModelInputs)]

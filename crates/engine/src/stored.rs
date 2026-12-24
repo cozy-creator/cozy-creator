@@ -34,9 +34,21 @@ pub(crate) struct DownloadAdapterRef {
     pub lane: String,
     pub manifest: String,
     pub source_component: String,
-    pub scale: String,
+    pub strength: String,
+    /// The weight's retired spelling (xs-282), only in a run kept from before the rename: refused, never run at another weight.
+    #[serde(rename = "scale", skip_serializing_if = "Option::is_none")]
+    pub retired_scale: Option<String>,
     pub source: String,
     pub profiles: Vec<String>,
+}
+
+impl DownloadAdapterRef {
+    /// A run kept from before the weight was named `strength` is refused, never run at another weight.
+    pub(crate) fn refuse_retired_scale(&self) -> Result<(), (&'static str, String)> {
+        let Some(scale) = &self.retired_scale else { return Ok(()) };
+        let model = if self.source.is_empty() { &self.model } else { &self.source };
+        Err(("option_retired", format!("{model}: this run was asked with a LoRA `scale` ({scale}), now its `strength`. Ask it again.")))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -161,5 +173,17 @@ mod model_name_tests {
         let stored: serde_json::Value = serde_json::from_slice(&encode(&choice)).unwrap();
         assert_eq!(stored["repository"], "author/model");
         assert!(stored.get("model").is_none());
+    }
+
+    #[test]
+    fn a_lora_weight_kept_as_scale_is_refused_never_run_at_another() {
+        let historic = br#"{"parameter":"model","repository":"a/base","adapters":[{"model":"a/look","scale":"0.8"}]}"#;
+        let choice: ModelChoice = decode(historic).unwrap();
+        assert_eq!(choice.adapters[0].strength, "");
+        assert_eq!(choice.adapters[0].refuse_retired_scale().unwrap_err().0, "option_retired");
+        let now = DownloadAdapterRef { model: "a/look".into(), strength: "0.8".into(), ..Default::default() };
+        assert!(now.refuse_retired_scale().is_ok());
+        let stored: serde_json::Value = serde_json::from_slice(&encode(&now)).unwrap();
+        assert_eq!((&stored["strength"], stored.get("scale")), (&serde_json::json!("0.8"), None));
     }
 }

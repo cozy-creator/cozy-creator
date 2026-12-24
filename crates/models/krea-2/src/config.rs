@@ -635,13 +635,9 @@ pub fn looks_like_krea2_component(component: &Component) -> bool {
         && has("final_layer.scale_shift_table")
 }
 
-/// Resolve the active quantization lane for a Krea 2 transformer tensor key.
-///
-/// Matches `packages/krea-2/krea_2/quantize.py`: every linear inside the 28 DiT blocks
-/// (`attn.to_*`, `ff.*`) is quantizable; `text_fusion`, embedders, modulation, norms,
-/// and `final_layer` stay BF16/unquantized.
-pub fn krea2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    let is_block_linear = key.starts_with("transformer_blocks.")
+/// Whether a Krea 2 transformer tensor key is a quantizable DiT block linear weight.
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    key.starts_with("transformer_blocks.")
         && (key.ends_with(".attn.to_q.weight")
             || key.ends_with(".attn.to_k.weight")
             || key.ends_with(".attn.to_v.weight")
@@ -649,12 +645,7 @@ pub fn krea2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
             || key.ends_with(".attn.to_out.0.weight")
             || key.ends_with(".ff.gate.weight")
             || key.ends_with(".ff.up.weight")
-            || key.ends_with(".ff.down.weight"));
-    if is_block_linear {
-        checkpoint_lane
-    } else {
-        QuantLane::Bf16
-    }
+            || key.ends_with(".ff.down.weight"))
 }
 
 /// Verify an exact 1-to-1 bijection (keys AND shapes) between a [`DitArchitecture::expected_tensors`]

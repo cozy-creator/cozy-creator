@@ -18,11 +18,10 @@ use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embeddin
 use strassen::exec::{
     AttentionMask, AttentionParams, LiveExecBackend, OpGraph, OpKind, TensorDesc, WeightEncoding,
 };
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use strassen::{Error, Result};
 
-use crate::config::{Krea2BuiltinAdapter, Krea2Config, krea2_tensor_lane};
+use crate::config::{Krea2BuiltinAdapter, Krea2Config, is_quantizable_block_linear};
 
 // ============================================================================
 // Domain Conditioning Types, 2x2 Latent Patching, 3D RoPE & Timestep Sinusoid
@@ -1303,7 +1302,7 @@ pub fn derive_manifest_from_author_forward(
         .into_iter()
         .map(|key| ExpectedTensor {
             shape: shapes.remove(&key).expect("shape recorded"),
-            quantizable: krea2_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            quantizable: is_quantizable_block_linear(&key),
             optional: false,
             key,
         })

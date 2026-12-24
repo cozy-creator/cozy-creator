@@ -3,10 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{cbor, invalid, Config, Dtype, Error, Result, Value, ALIGN};
+use super::{
+    cbor, invalid, Config, Dtype, Error, Result, Value, ALIGN, GROUP_PINNED_SHARED,
+    GROUP_STAGE_ONLY_BASE, HEADER_FORMAT, HEADER_FORMAT_V2, SLAB_ALIGN,
+};
 
 /// Free-form metadata, and a scheme's params.
 pub type Metadata = BTreeMap<String, Value>;
@@ -75,11 +79,75 @@ impl ObjectRef {
     }
 }
 
-/// `cozytensors/1`: one variant of a model, self-contained: its pipeline, its components (class,
-/// config, tensors, assets), the chunk objects the tensors live in, and loading metadata.
-/// Components, each component's tensors and each tensor's parts are in construction order (the
-/// order a model builds and fills them), which the header's bytes and digest carry. Lookup by
-/// name goes through an index built by [`Header::new`].
+/// Major version of a [`Header`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HeaderVersion {
+    /// Legacy `cozytensors/1` header (4 KiB per-part alignment, optional `group_id`).
+    #[default]
+    V1,
+    /// Execution-ready canonical `cozytensors/2` header (mandatory open namespaced `arch`,
+    /// mandatory `group_id` + `GroupMeta`, canonical `ExecLayout`, pre-widened `F32` scales,
+    /// 256B intra-slab alignment and 4 KiB group/chunk boundaries).
+    V2,
+}
+
+/// Execution residency class for a pack-time logical tensor group in `cozytensors/2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupKind {
+    /// Always-resident shared weights (embeddings, input/output projections, global norms).
+    /// Canonical `group_id == 0` ([`GROUP_PINNED_SHARED`]).
+    PinnedShared,
+    /// One numbered execution block streamed as a contiguous slab (`group_id == index + 1`).
+    StreamedBlock { index: u32 },
+    /// Selectively-skippable or stage-only group (`group_id >= GROUP_STAGE_ONLY_BASE`).
+    StageOnly,
+}
+
+impl GroupKind {
+    /// Returns `true` when `group_id` obeys the canonical `cozytensors/2` namespace for this kind:
+    /// - `PinnedShared` => `group_id == 0`
+    /// - `StreamedBlock { index }` => `group_id == index + 1` (`< GROUP_STAGE_ONLY_BASE`)
+    /// - `StageOnly` => `group_id >= GROUP_STAGE_ONLY_BASE`
+    pub const fn matches_group_id(self, group_id: u32) -> bool {
+        match self {
+            Self::PinnedShared => group_id == GROUP_PINNED_SHARED,
+            Self::StreamedBlock { index } => match index.checked_add(1) {
+                Some(expected) => expected < GROUP_STAGE_ONLY_BASE && group_id == expected,
+                None => false,
+            },
+            Self::StageOnly => group_id >= GROUP_STAGE_ONLY_BASE,
+        }
+    }
+}
+
+/// Pack-time metadata for one logical tensor group in a `cozytensors/2` component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupMeta {
+    pub kind: GroupKind,
+    /// Exact contiguous slab byte length across this group's chunk(s), aligned to [`SLAB_ALIGN`]
+    /// (256 bytes) and including any pre-zeroed 512-element GGML row tails.
+    pub aligned_bytes: u64,
+}
+
+/// One `cozytensors/2` component declaration passed to [`Header::new_v2`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentV2 {
+    pub component: Component,
+    /// Mandatory open, namespaced architecture tag (e.g. `"cozy.minimax_h3.dit/1"` or third-party
+    /// `"alice/my_dit/1"` / `"org.example.my_dit/1"`).
+    pub arch: String,
+    /// Mandatory pack-time logical group metadata table keyed by `group_id`.
+    pub groups: BTreeMap<u32, GroupMeta>,
+    /// Mandatory per-tensor `group_id` aligned 1-to-1 with `component.tensors`.
+    pub tensor_groups: Vec<u32>,
+}
+
+/// `cozytensors/1` or `cozytensors/2`: one variant of a model, self-contained: its pipeline, its
+/// components (class, config, tensors, assets, plus `arch` & `groups` in v2), the chunk objects
+/// the tensors live in, and loading metadata. Components, each component's tensors and each
+/// tensor's parts are in construction order (the order a model builds and fills them), which the
+/// header's bytes and digest carry. Lookup by name goes through an index built by [`Header::new`]
+/// or [`Header::new_v2`].
 #[derive(Debug, Clone, Default)]
 pub struct Header {
     pub chunks: Vec<ObjectRef>,
@@ -90,8 +158,14 @@ pub struct Header {
     /// Component name → (its index, tensor key → tensor index).
     index: HashMap<String, (usize, HashMap<String, usize>)>,
     /// Pack-time logical group assignment per `(component_idx, tensor_idx)` (`tfs-315` / `tfs-316`).
-    /// Strictly independent of `<= 64 MiB` physical chunk / transfer-window boundaries.
+    /// Optional in `cozytensors/1`, mandatory on every tensor in `cozytensors/2`.
     tensor_groups: HashMap<(usize, usize), u32>,
+    /// Header format major version (`V1` = `"cozytensors/1"`, `V2` = `"cozytensors/2"`).
+    version: HeaderVersion,
+    /// Open namespaced component architecture tag per component index (mandatory in `cozytensors/2`).
+    component_arches: HashMap<usize, String>,
+    /// Pack-time logical group table per component index (mandatory in `cozytensors/2`).
+    component_groups: HashMap<usize, BTreeMap<u32, GroupMeta>>,
 }
 
 /// Pack-time logical tensor group descriptor (`tfs-315` / `tfs-316`).
@@ -133,12 +207,18 @@ impl PartialEq for Header {
             &self.components,
             &self.metadata,
             &self.tensor_groups,
+            self.version,
+            &self.component_arches,
+            &self.component_groups,
         ) == (
             &other.chunks,
             &other.pipeline,
             &other.components,
             &other.metadata,
             &other.tensor_groups,
+            other.version,
+            &other.component_arches,
+            &other.component_groups,
         )
     }
 }
@@ -199,6 +279,64 @@ impl Component {
     /// The config's file name: [`Component::config_file`] or `config.json`.
     pub fn config_name(&self) -> &str {
         self.config_file.as_deref().unwrap_or(CONFIG_FILE)
+    }
+
+    /// Deserialize the component's stored config directly into `T`, without round-tripping
+    /// through JSON text.
+    pub fn config_as<T: DeserializeOwned>(&self) -> Result<T> {
+        T::deserialize(ConfigDeserializer(&self.config))
+            .map_err(|e| Error::Invalid(format!("component {:?}: config: {e}", self.name)))
+    }
+}
+
+/// Borrowing deserializer over a component's [`Config`] map with full JSON-object semantics
+/// (`Option<T>` and newtype wrappers work the same as deserializing from `Value::Object`).
+struct ConfigDeserializer<'de>(&'de Config);
+
+impl<'de> serde::Deserializer<'de> for ConfigDeserializer<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.0.deserialize_enum(name, variants, visitor)
+    }
+
+    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.0.deserialize_ignored_any(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier
     }
 }
 
@@ -449,14 +587,78 @@ pub struct Span {
 }
 
 impl Header {
-    /// A header with `components` in the given (construction) order. Refuses repeated names,
-    /// keys or roles, locations outside `chunks`, asset names that are not paths, and a
-    /// `config_file` of `config.json` or that names an asset.
+    /// A `cozytensors/1` header with `components` in the given (construction) order. Refuses
+    /// repeated names, keys or roles, locations outside `chunks`, asset names that are not paths,
+    /// and a `config_file` of `config.json` or that names an asset.
     pub fn new(
         chunks: Vec<ObjectRef>,
         pipeline: Option<Pipeline>,
         components: Vec<Component>,
         metadata: Metadata,
+    ) -> Result<Header> {
+        Self::build(chunks, pipeline, components, metadata, HeaderVersion::V1, ALIGN)
+    }
+
+    /// Construct and strictly validate a `cozytensors/2` execution-ready header (spec §12).
+    ///
+    /// Enforces:
+    /// - Valid open, namespaced `arch` on every component (`is_valid_arch`)
+    /// - Mandatory `group_id` on every tensor matching an entry in `groups`
+    /// - Canonical `ExecLayout::validate_canonical_v2` on every tensor (including `F32` scales)
+    /// - 256B intra-slab part alignment, 4 KiB group boundary alignment, zero cross-group chunk
+    ///   sharing, contiguous group chunk ranges, exact `aligned_bytes`, and GGML 512-elem zeroed
+    ///   row tail room
+    /// - Prohibition of legacy `metadata["native_quantization"]`
+    pub fn new_v2(
+        chunks: Vec<ObjectRef>,
+        pipeline: Option<Pipeline>,
+        components_v2: Vec<ComponentV2>,
+        metadata: Metadata,
+    ) -> Result<Header> {
+        let mut plain_components = Vec::with_capacity(components_v2.len());
+        let mut component_arches = HashMap::with_capacity(components_v2.len());
+        let mut component_groups = HashMap::with_capacity(components_v2.len());
+        let mut tensor_groups = HashMap::new();
+
+        for (ci, c2) in components_v2.into_iter().enumerate() {
+            if c2.tensor_groups.len() != c2.component.tensors.len() {
+                return invalid(format!(
+                    "component {:?}: {} tensor group_ids for {} tensors",
+                    c2.component.name,
+                    c2.tensor_groups.len(),
+                    c2.component.tensors.len()
+                ));
+            }
+            for (ti, gid) in c2.tensor_groups.into_iter().enumerate() {
+                tensor_groups.insert((ci, ti), gid);
+            }
+            component_arches.insert(ci, c2.arch);
+            component_groups.insert(ci, c2.groups);
+            plain_components.push(c2.component);
+        }
+
+        let mut header = Self::build(
+            chunks,
+            pipeline,
+            plain_components,
+            metadata,
+            HeaderVersion::V2,
+            SLAB_ALIGN,
+        )?;
+        header.tensor_groups = tensor_groups;
+        header.component_arches = component_arches;
+        header.component_groups = component_groups;
+        header.validate_v2()?;
+        Ok(header)
+    }
+
+    fn build(
+        chunks: Vec<ObjectRef>,
+        pipeline: Option<Pipeline>,
+        components: Vec<Component>,
+        metadata: Metadata,
+        version: HeaderVersion,
+        align: u64,
     ) -> Result<Header> {
         let mut header = Header {
             chunks,
@@ -465,6 +667,9 @@ impl Header {
             metadata,
             index: HashMap::new(),
             tensor_groups: HashMap::new(),
+            version,
+            component_arches: HashMap::new(),
+            component_groups: HashMap::new(),
         };
         // rooms[i]: the bytes of chunks[i..].
         let mut rooms: Vec<u128> = header.chunks.iter().rev()
@@ -506,9 +711,14 @@ impl Header {
                     ));
                 }
                 match &t.body {
-                    Body::Data(loc) => {
-                        header.check(&rooms, loc, &t.dtype, &t.shape, || format!("{name}/{key}"))?
-                    }
+                    Body::Data(loc) => header.check(
+                        &rooms,
+                        loc,
+                        &t.dtype,
+                        &t.shape,
+                        align,
+                        || format!("{name}/{key}"),
+                    )?,
                     Body::Encoded { encoding, parts } => {
                         // The logical size is a format constraint, even for an unknown scheme.
                         if t.dtype.bits().is_some() && t.dtype.byte_len(&t.shape).is_none() {
@@ -528,7 +738,7 @@ impl Header {
                                 ));
                             }
                             let what = || format!("{name}/{key} part {role}");
-                            header.check(&rooms, &p.at(), &p.dtype, &p.shape, what)?;
+                            header.check(&rooms, &p.at(), &p.dtype, &p.shape, align, what)?;
                         }
                     }
                 }
@@ -539,6 +749,257 @@ impl Header {
         }
         header.components = components;
         Ok(header)
+    }
+
+    /// Strict `cozytensors/2` structural & execution-layout validation (spec §12).
+    fn validate_v2(&self) -> Result<()> {
+        if self.metadata.contains_key("native_quantization") {
+            return invalid(
+                "cozytensors/2 forbids legacy metadata[\"native_quantization\"]; use metadata[\"provenance\"]",
+            );
+        }
+
+        let mut rooms: Vec<u128> = self
+            .chunks
+            .iter()
+            .rev()
+            .scan(0u128, |sum, c| {
+                *sum += c.length as u128;
+                Some(*sum)
+            })
+            .collect();
+        rooms.reverse();
+
+        // chunk_idx -> (component_idx, group_id): distinct groups never share a chunk.
+        let mut chunk_owner: HashMap<usize, (usize, u32)> = HashMap::new();
+
+        for (ci, component) in self.components.iter().enumerate() {
+            let name = &component.name;
+            let Some(arch) = self.component_arches.get(&ci) else {
+                return invalid(format!("component {name:?}: cozytensors/2 requires arch"));
+            };
+            if !is_valid_arch(arch) {
+                return invalid(format!(
+                    "component {name:?}: invalid cozytensors/2 arch {arch:?} (expected open namespaced <ns>/<major>, e.g. \"cozy.minimax_h3.dit/1\" or \"alice/my_dit/1\")"
+                ));
+            }
+            let Some(groups) = self.component_groups.get(&ci) else {
+                return invalid(format!(
+                    "component {name:?}: cozytensors/2 requires groups metadata"
+                ));
+            };
+            for (&gid, meta) in groups {
+                if !meta.kind.matches_group_id(gid) {
+                    return invalid(format!(
+                        "component {name:?}: group {gid} has mismatched kind {:?}",
+                        meta.kind
+                    ));
+                }
+                if !meta.aligned_bytes.is_multiple_of(SLAB_ALIGN) {
+                    return invalid(format!(
+                        "component {name:?}: group {gid} aligned_bytes {} is not {SLAB_ALIGN}-byte aligned",
+                        meta.aligned_bytes
+                    ));
+                }
+            }
+
+            struct GroupTrack {
+                chunks: Vec<usize>,
+                first_non_empty: bool,
+                last_pos: Option<(usize, u64)>,
+            }
+            let mut tracks: BTreeMap<u32, GroupTrack> = BTreeMap::new();
+
+            for (ti, tensor) in component.tensors.iter().enumerate() {
+                let Some(&gid) = self.tensor_groups.get(&(ci, ti)) else {
+                    return invalid(format!(
+                        "{name}/{}: cozytensors/2 requires explicit group_id on every tensor",
+                        tensor.key
+                    ));
+                };
+                if !groups.contains_key(&gid) {
+                    return invalid(format!(
+                        "{name}/{}: group_id {gid} is not declared in component groups",
+                        tensor.key
+                    ));
+                }
+
+                let layout = crate::exec_layout::ExecLayout::validate_canonical_v2(tensor)?;
+                let ggml_tail = if matches!(layout, crate::exec_layout::ExecLayout::Ggml(_)) {
+                    crate::exec_layout::ExecLayout::ggml_placement(tensor)?.zeroed_tail_bytes
+                } else {
+                    0
+                };
+
+                let track = tracks.entry(gid).or_insert_with(|| GroupTrack {
+                    chunks: Vec::new(),
+                    first_non_empty: true,
+                    last_pos: None,
+                });
+
+                for (role, loc) in tensor.locations() {
+                    let tail = if role == "blocks" { ggml_tail } else { 0 };
+                    if loc.length == 0 {
+                        continue;
+                    }
+                    if !loc.offset.is_multiple_of(SLAB_ALIGN) {
+                        return invalid(format!(
+                            "{name}/{}: offset {} is not {SLAB_ALIGN}-byte aligned",
+                            tensor.key, loc.offset
+                        ));
+                    }
+                    if track.first_non_empty {
+                        if !loc.offset.is_multiple_of(ALIGN) {
+                            return invalid(format!(
+                                "{name}/{}: first location of group {gid} at offset {} is not 4 KiB aligned",
+                                tensor.key, loc.offset
+                            ));
+                        }
+                        track.first_non_empty = false;
+                    }
+                    let start_chunk = loc.chunk as usize;
+                    if let Some((last_chunk, last_off)) = track.last_pos {
+                        if (start_chunk, loc.offset) < (last_chunk, last_off) {
+                            return invalid(format!(
+                                "{name}/{}: non-monotonic or overlapping offset ({start_chunk}, {}) inside group {gid} (previous ended at ({last_chunk}, {last_off}))",
+                                tensor.key, loc.offset
+                            ));
+                        }
+                    }
+                    let total_reserved = loc.length.checked_add(tail).ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "{name}/{}: length + ggml row tail overflows u64",
+                            tensor.key
+                        ))
+                    })?;
+                    let room = rooms[start_chunk];
+                    if loc.offset as u128 + total_reserved as u128 > room {
+                        return invalid(format!(
+                            "{name}/{}: bytes {}+{}+{tail} (including ggml 512-elem row tail) run past chunks",
+                            tensor.key, loc.offset, loc.length
+                        ));
+                    }
+
+                    let mut c = start_chunk;
+                    let mut off = loc.offset;
+                    let mut left = total_reserved;
+                    while left > 0 {
+                        let clen = self.chunks[c].length;
+                        if clen <= off {
+                            return invalid(format!(
+                                "{name}/{}: zero-length or exhausted chunk {c} inside spanning range",
+                                tensor.key
+                            ));
+                        }
+                        if let Some(&prev) = chunk_owner.get(&c) {
+                            if prev != (ci, gid) {
+                                return invalid(format!(
+                                    "{name}/{}: chunk {c} is shared between groups ({}, {}) and ({ci}, {gid})",
+                                    tensor.key, prev.0, prev.1
+                                ));
+                            }
+                        } else {
+                            chunk_owner.insert(c, (ci, gid));
+                        }
+                        if track.chunks.last().copied() != Some(c) {
+                            if track.chunks.contains(&c) {
+                                return invalid(format!(
+                                    "{name}/{}: chunk {c} revisited out of order in group {gid}",
+                                    tensor.key
+                                ));
+                            }
+                            track.chunks.push(c);
+                        }
+                        let take = left.min(clen - off);
+                        left -= take;
+                        off += take;
+                        if left > 0 {
+                            c += 1;
+                            off = 0;
+                        }
+                    }
+                    let end_pos = if off == self.chunks[c].length {
+                        (c + 1, 0)
+                    } else {
+                        (c, off)
+                    };
+                    track.last_pos = Some(end_pos);
+                }
+            }
+
+            for (&gid, meta) in groups {
+                let Some(track) = tracks.get(&gid) else {
+                    return invalid(format!(
+                        "component {name:?}: declared group {gid} has no tensors"
+                    ));
+                };
+                for pair in track.chunks.windows(2) {
+                    if pair[1] != pair[0] + 1 {
+                        return invalid(format!(
+                            "component {name:?}: group {gid} chunks {:?} are not contiguous",
+                            track.chunks
+                        ));
+                    }
+                }
+                let owned_bytes: u64 = track
+                    .chunks
+                    .iter()
+                    .try_fold(0u64, |acc, &c| acc.checked_add(self.chunks[c].length))
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "component {name:?}: group {gid} chunk byte sum overflows"
+                        ))
+                    })?;
+                if meta.aligned_bytes != owned_bytes {
+                    return invalid(format!(
+                        "component {name:?}: group {gid} aligned_bytes {} != owned chunk bytes {owned_bytes}",
+                        meta.aligned_bytes
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Format major version of this header (`V1` or `V2`).
+    pub fn version(&self) -> HeaderVersion {
+        self.version
+    }
+
+    /// True when this header uses the `cozytensors/2` execution-ready contract.
+    pub fn is_v2(&self) -> bool {
+        self.version == HeaderVersion::V2
+    }
+
+    /// Canonical format tag written to CBOR (`"cozytensors/1"` or `"cozytensors/2"`).
+    pub fn format_tag(&self) -> &'static str {
+        match self.version {
+            HeaderVersion::V1 => HEADER_FORMAT,
+            HeaderVersion::V2 => HEADER_FORMAT_V2,
+        }
+    }
+
+    /// Open, namespaced `cozytensors/2` architecture tag for `component`, if present.
+    pub fn component_arch(&self, component: &str) -> Option<&str> {
+        let (ci, _) = self.index.get(component)?;
+        self.component_arches.get(ci).map(String::as_str)
+    }
+
+    pub(super) fn component_arch_at(&self, component_idx: usize) -> Option<&str> {
+        self.component_arches.get(&component_idx).map(String::as_str)
+    }
+
+    /// Pack-time logical group metadata table for `component` (`cozytensors/2`), if present.
+    pub fn component_groups(&self, component: &str) -> Option<&BTreeMap<u32, GroupMeta>> {
+        let (ci, _) = self.index.get(component)?;
+        self.component_groups.get(ci)
+    }
+
+    pub(super) fn component_groups_at(
+        &self,
+        component_idx: usize,
+    ) -> Option<&BTreeMap<u32, GroupMeta>> {
+        self.component_groups.get(&component_idx)
     }
 
     /// A header from its bytes (spec §9), read strictly.
@@ -621,6 +1082,9 @@ impl Header {
         key: &str,
         group_id: Option<u32>,
     ) -> Result<()> {
+        if self.is_v2() && group_id.is_none() {
+            return invalid("cozytensors/2 tensors require a group_id");
+        }
         let pos = self.position(component, key).ok_or_else(|| {
             Error::Invalid(format!("tensor {component}/{key} does not exist in header"))
         })?;
@@ -718,6 +1182,7 @@ impl Header {
         at: &Location,
         dtype: &Dtype,
         shape: &[u64],
+        align: u64,
         what: impl Fn() -> String,
     ) -> Result<()> {
         match (dtype.bits(), dtype.byte_len(shape)) {
@@ -748,8 +1213,9 @@ impl Header {
                 self.chunks.len()
             ));
         };
-        if !at.offset.is_multiple_of(ALIGN) {
-            return invalid(format!("{}: offset {} is not 4 KiB aligned", what(), at.offset));
+        if !at.offset.is_multiple_of(align) {
+            let label = if align == ALIGN { "4 KiB" } else { "256-byte" };
+            return invalid(format!("{}: offset {} is not {label} aligned", what(), at.offset));
         }
         let room = rooms[at.chunk as usize];
         if at.offset >= first.length || at.offset as u128 + at.length as u128 > room {
@@ -762,6 +1228,52 @@ impl Header {
         }
         Ok(())
     }
+}
+
+/// Validate an open, namespaced `cozytensors/2` component architecture tag (`<namespace>/<major>`).
+///
+/// Built-in Cozy architectures use the `cozy.` namespace (e.g. `"cozy.minimax_h3.dit/1"`,
+/// `"cozy.flux_3_klein.dit/1"`, `"cozy.qwen4.lm/1"`, `"cozy.lora/1"`). Third-party `.wasm`
+/// packages may use any custom namespace with at least two lowercase `[a-z0-9_-]` segments
+/// separated by `.` or `/` (e.g. `"alice/my_dit/1"` or `"org.example.my_dit/1"`).
+pub fn is_valid_arch(arch: &str) -> bool {
+    if arch.is_empty() || arch.len() > 128 {
+        return false;
+    }
+    let Some((namespace, ver)) = arch.rsplit_once('/') else {
+        return false;
+    };
+    if ver.is_empty()
+        || ver.starts_with('0')
+        || !ver.bytes().all(|b| b.is_ascii_digit())
+        || ver.parse::<u32>().is_err()
+    {
+        return false;
+    }
+    if namespace.is_empty()
+        || namespace.starts_with(['.', '/'])
+        || namespace.ends_with(['.', '/'])
+    {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in namespace.split(['.', '/']) {
+        if seg.is_empty() {
+            return false;
+        }
+        let bytes = seg.as_bytes();
+        if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
 }
 
 /// 64 lowercase hex digits: a sha256 as objects are named.
@@ -777,4 +1289,307 @@ pub fn segment(s: &str) -> bool {
 /// One or more segments joined by `/`.
 pub(super) fn path(s: &str) -> bool {
     s.split('/').all(segment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diffusers_component() -> Component {
+        let raw = serde_json::json!({
+            "in_channels": 16,
+            "patch_size": 2,
+            "norm_eps": 1e-06,
+            "scaling_factor": 1.0,
+            "shift": -3,
+            "use_bias": true,
+            "optional_null": null,
+            "axes_dims_rope": [16, 56, 56],
+            "nested": { "mode": "exact", "ratio": 0.5 },
+        });
+        let config = raw.as_object().cloned().unwrap();
+        let header = Header::new(
+            Vec::new(),
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.35.1", "DiTModel"),
+                config,
+                ..Default::default()
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let roundtripped = Header::from_cbor(&header.to_cbor().unwrap()).unwrap();
+        roundtripped.component("transformer").unwrap().clone()
+    }
+
+    #[test]
+    fn config_as_matches_json_roundtrip_and_decodes_typed_structs() {
+        let comp = diffusers_component();
+
+        // Direct Value deserialization matches a JSON text round trip.
+        let direct: serde_json::Value = comp.config_as().unwrap();
+        let legacy: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&comp.config).unwrap()).unwrap();
+        assert_eq!(direct, legacy);
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Nested {
+            mode: String,
+            ratio: f64,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct TypedCfg {
+            in_channels: u64,
+            norm_eps: f64,
+            scaling_factor: f64,
+            shift: i64,
+            use_bias: bool,
+            optional_null: Option<String>,
+            axes_dims_rope: Vec<u64>,
+            nested: Nested,
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct NewtypeCfg(TypedCfg);
+
+        let typed: TypedCfg = comp.config_as().unwrap();
+        assert_eq!(typed.in_channels, 16);
+        assert_eq!(typed.norm_eps.to_bits(), 1e-06_f64.to_bits());
+        assert_eq!(typed.scaling_factor.to_bits(), 1.0_f64.to_bits());
+        assert_eq!(typed.shift, -3);
+        assert!(typed.use_bias);
+        assert_eq!(typed.optional_null, None);
+        assert_eq!(typed.axes_dims_rope, vec![16, 56, 56]);
+        assert_eq!(typed.nested.mode, "exact");
+        assert_eq!(typed.nested.ratio.to_bits(), 0.5_f64.to_bits());
+
+        let wrapped: NewtypeCfg = comp.config_as().unwrap();
+        assert_eq!(wrapped.0, typed);
+        let optional: Option<TypedCfg> = comp.config_as().unwrap();
+        assert_eq!(optional, Some(typed));
+    }
+
+    #[test]
+    fn config_as_error_names_component() {
+        let comp = diffusers_component();
+
+        #[derive(Debug, Deserialize)]
+        struct MissingField {
+            #[allow(dead_code)]
+            required_absent: u64,
+        }
+        let err = comp.config_as::<MissingField>().unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+        assert!(msg.contains("transformer"), "error should name component: {msg}");
+        assert!(msg.contains("required_absent"), "error should name missing field: {msg}");
+
+        #[derive(Debug, Deserialize)]
+        struct WrongType {
+            #[allow(dead_code)]
+            in_channels: String,
+        }
+        let err = comp.config_as::<WrongType>().unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+        assert!(msg.contains("transformer"), "error should name component: {msg}");
+    }
+
+    #[test]
+    fn open_namespaced_arch_validator_accepts_cozy_and_third_party_tags() {
+        for ok in [
+            "cozy.qwen_image_2.dit/1",
+            "cozy.flux_3_klein.dit/1",
+            "cozy.minimax_h3.dit/1",
+            "cozy.birefnet/1",
+            "cozy.qwen3_vl.lm/1",
+            "cozy.qwen4.lm/1",
+            "cozy.lora/1",
+            "alice/my_dit/1",
+            "org.example.my-dit/2",
+            "acme/vision.v2/10",
+        ] {
+            assert!(is_valid_arch(ok), "expected valid open arch {ok:?}");
+        }
+        for bad in [
+            "",
+            "dit/1",
+            "cozy.dit",
+            "cozy.dit/0",
+            "cozy.dit/01",
+            "cozy.dit/abc",
+            "Cozy.dit/1",
+            "cozy..dit/1",
+            ".cozy.dit/1",
+            "alice//my_dit/1",
+            "../escape/1",
+            "_bad.dit/1",
+        ] {
+            assert!(!is_valid_arch(bad), "expected invalid arch {bad:?}");
+        }
+    }
+
+    #[test]
+    fn header_v2_strictly_rejects_contract_violations() {
+        let chunk_256 = ObjectRef { sha256: "a".repeat(64), length: 256 };
+        let chunk_4k = ObjectRef { sha256: "b".repeat(64), length: 4096 };
+        let plain_tensor = |key: &str, chunk: u64, offset: u64, elems: u64| Tensor {
+            key: key.into(),
+            dtype: Dtype::BF16,
+            shape: vec![elems],
+            body: Body::Data(Location { chunk, offset, length: elems * 2 }),
+        };
+
+        // 1. Missing/invalid arch rejected.
+        let bad_arch = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![plain_tensor("w", 0, 0, 64)],
+                ..Default::default()
+            },
+            arch: "dit/1".into(),
+            groups: BTreeMap::from([(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 256 })]),
+            tensor_groups: vec![0],
+        };
+        assert!(Header::new_v2(vec![chunk_256.clone()], None, vec![bad_arch], Metadata::new()).is_err());
+
+        // 2. Non-F32 floating-point scale (BF16) rejected in v2.
+        let bad_scale = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![Tensor {
+                    key: "blocks.0.q.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![64, 64],
+                    body: Body::Encoded {
+                        encoding: Encoding::fp8_rowwise(),
+                        parts: vec![
+                            Part {
+                                role: "weight".into(),
+                                dtype: Dtype::F8_E4M3,
+                                shape: vec![64, 64],
+                                chunk: 0,
+                                offset: 0,
+                                length: 4096,
+                            },
+                            Part {
+                                role: "scale".into(),
+                                dtype: Dtype::BF16,
+                                shape: vec![64],
+                                chunk: 0,
+                                offset: 4096,
+                                length: 128,
+                            },
+                        ],
+                    },
+                }],
+                ..Default::default()
+            },
+            arch: "cozy.qwen_image_2.dit/1".into(),
+            groups: BTreeMap::from([(1, GroupMeta { kind: GroupKind::StreamedBlock { index: 0 }, aligned_bytes: 4352 })]),
+            tensor_groups: vec![1],
+        };
+        let chunk_4352 = ObjectRef { sha256: "c".repeat(64), length: 4352 };
+        let err = Header::new_v2(vec![chunk_4352], None, vec![bad_scale], Metadata::new()).unwrap_err();
+        assert!(err.to_string().contains("F32 scale"), "got: {err}");
+
+        // 3. Unaligned first group offset (256 instead of 4 KiB multiple) rejected.
+        let bad_group_align = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![plain_tensor("w", 0, 256, 64)],
+                ..Default::default()
+            },
+            arch: "cozy.birefnet/1".into(),
+            groups: BTreeMap::from([(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })]),
+            tensor_groups: vec![0],
+        };
+        let err = Header::new_v2(vec![chunk_4k.clone()], None, vec![bad_group_align], Metadata::new()).unwrap_err();
+        assert!(err.to_string().contains("4 KiB"), "got: {err}");
+
+        // 4. Unaligned intra-slab offset (128 instead of 256) rejected.
+        let bad_slab_align = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![plain_tensor("a", 0, 0, 64), plain_tensor("b", 0, 128, 64)],
+                ..Default::default()
+            },
+            arch: "cozy.birefnet/1".into(),
+            groups: BTreeMap::from([(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 256 })]),
+            tensor_groups: vec![0, 0],
+        };
+        assert!(Header::new_v2(vec![chunk_256.clone()], None, vec![bad_slab_align], Metadata::new()).is_err());
+
+        // 5. Cross-group chunk sharing rejected (even when both group starts are 4 KiB aligned).
+        let chunk_8k = ObjectRef { sha256: "f".repeat(64), length: 8192 };
+        let shared_chunk = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![plain_tensor("a", 0, 0, 64), plain_tensor("b", 0, 4096, 64)],
+                ..Default::default()
+            },
+            arch: "cozy.birefnet/1".into(),
+            groups: BTreeMap::from([
+                (0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 8192 }),
+                (1, GroupMeta { kind: GroupKind::StreamedBlock { index: 0 }, aligned_bytes: 8192 }),
+            ]),
+            tensor_groups: vec![0, 1],
+        };
+        let err = Header::new_v2(vec![chunk_8k], None, vec![shared_chunk], Metadata::new()).unwrap_err();
+        assert!(err.to_string().contains("shared between groups"), "got: {err}");
+
+        // 6. Legacy metadata["native_quantization"] rejected.
+        let ok_comp = ComponentV2 {
+            component: Component {
+                name: "dit".into(),
+                tensors: vec![plain_tensor("w", 0, 0, 64)],
+                ..Default::default()
+            },
+            arch: "cozy.birefnet/1".into(),
+            groups: BTreeMap::from([(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 256 })]),
+            tensor_groups: vec![0],
+        };
+        let mut legacy_meta = Metadata::new();
+        legacy_meta.insert("native_quantization".into(), Value::Bool(true));
+        let err = Header::new_v2(vec![chunk_256.clone()], None, vec![ok_comp.clone()], legacy_meta).unwrap_err();
+        assert!(err.to_string().contains("native_quantization"), "got: {err}");
+
+        // 7. GGML tensor missing 512-element row tail room rejected; passes when tail reserved.
+        // Q8_0 shape [2, 256]: row_bytes = 8 * 34 = 272, data_bytes = 544, zeroed_tail_bytes = 8 * 34 = 272 -> need >= 816 B (padded to 1024 B).
+        let ggml_tensor = Tensor {
+            key: "blk.0.attn_q.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![2, 256],
+            body: Body::Encoded {
+                encoding: Encoding::ggml(crate::exec_layout::GgmlQuant::Q8_0),
+                parts: vec![Part {
+                    role: "blocks".into(),
+                    dtype: Dtype::U8,
+                    shape: vec![2, 8, 34],
+                    chunk: 0,
+                    offset: 0,
+                    length: 544,
+                }],
+            },
+        };
+        let ggml_no_tail = ComponentV2 {
+            component: Component { name: "lm".into(), tensors: vec![ggml_tensor.clone()], ..Default::default() },
+            arch: "cozy.qwen4.lm/1".into(),
+            groups: BTreeMap::from([(1, GroupMeta { kind: GroupKind::StreamedBlock { index: 0 }, aligned_bytes: 768 })]),
+            tensor_groups: vec![1],
+        };
+        let chunk_768 = ObjectRef { sha256: "d".repeat(64), length: 768 };
+        let err = Header::new_v2(vec![chunk_768], None, vec![ggml_no_tail], Metadata::new()).unwrap_err();
+        assert!(err.to_string().contains("row tail"), "got: {err}");
+
+        let ggml_with_tail = ComponentV2 {
+            component: Component { name: "lm".into(), tensors: vec![ggml_tensor], ..Default::default() },
+            arch: "cozy.qwen4.lm/1".into(),
+            groups: BTreeMap::from([(1, GroupMeta { kind: GroupKind::StreamedBlock { index: 0 }, aligned_bytes: 1024 })]),
+            tensor_groups: vec![1],
+        };
+        let chunk_1024 = ObjectRef { sha256: "e".repeat(64), length: 1024 };
+        assert!(Header::new_v2(vec![chunk_1024], None, vec![ggml_with_tail], Metadata::new()).is_ok());
+    }
 }

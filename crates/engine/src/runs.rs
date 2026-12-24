@@ -538,20 +538,13 @@ fn predicted_choices(
     Ok(own)
 }
 
-/// The functions that construct a model and that `entrypoint` of `installation` calls (`needs::callees`): its
-/// own, and those of the other packages of its environment it calls (`callees`, cl-1123); none that its rules say the request doesn't
-/// call (`uncalled`, cl-1103).
-fn internal_models(installation: &Installation, callees: &[crate::catalog::Callee], entrypoint: &str, uncalled: &BTreeSet<String>)
+/// The functions that construct a model and that `entrypoint` of `installation` calls
+/// (`needs::callees`); none that its rules say the request doesn't call (`uncalled`, cl-1103).
+fn internal_models(installation: &Installation, entrypoint: &str, uncalled: &BTreeSet<String>)
     -> Result<Vec<String>, Refused> {
     let interface: Value = serde_json::from_slice(&installation.interface)
         .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
-    Ok(needs::callees(&interface, &others(callees), entrypoint, uncalled))
-}
-
-/// The other packages a walk of a call goes into (`needs::Other`, cl-1123): each App its environment holds besides its own, by its
-/// distribution. A static reading, before its environment is built, holds none.
-fn others(callees: &[crate::catalog::Callee]) -> Vec<needs::Other<'_>> {
-    callees.iter().map(|callee| (callee.distribution.as_str(), &callee.interface)).collect()
+    Ok(needs::callees(&interface, &[], entrypoint, uncalled))
 }
 
 /// What the rules of `entrypoint` in `admitted` say of the request `input` (`needs::Admitted::answers`, cl-1103/cl-1364): each model slot or
@@ -574,11 +567,10 @@ fn asked(spec: &Spec) -> &Value {
 }
 
 /// What run `spec` wants of `interface`'s models, by slot (`needs::wants`, cl-1103): what its function's rules say of its request
-/// (`ruled`), a predicted request's as a sent one's (cl-1123), walked over the functions it calls, its own package's and those of
-/// the others its environment holds (`callees`).
-fn wants_of(interface: &Value, callees: &[crate::catalog::Callee], spec: &Spec) -> needs::Wants {
+/// (`ruled`), a predicted request's as a sent one's (cl-1123), walked over the functions it calls.
+fn wants_of(interface: &Value, spec: &Spec) -> needs::Wants {
     let admitted = needs::Admitted::of(interface);
-    needs::wants(interface, &others(callees), &spec.entrypoint, &ruled(&admitted, &spec.entrypoint, asked(spec)))
+    needs::wants(interface, &[], &spec.entrypoint, &ruled(&admitted, &spec.entrypoint, asked(spec)))
 }
 
 /// Whether `installation` declares a public entrypoint `name` for a warm set.
@@ -759,22 +751,16 @@ impl Runs {
     /// run's refusal. `own`: its own function's plan, when its preparation made one (cl-1281: one with slots that calls others).
     #[allow(clippy::too_many_arguments)]
     fn needs(
-        &self, id: &str, installation: &Installation, callees: &[crate::catalog::Callee], hub: Option<hub::Source>, asker: &Asker,
+        &self, id: &str, installation: &Installation, hub: Option<hub::Source>, asker: &Asker,
         entrypoint: &str, wants: &needs::Wants, (models, lane): (&[stored::ModelChoice], &str), own: Option<&Plan>, observe: Option<&Report>,
         stop: Option<&Stop>,
     ) -> Result<crate::access::Needs, Refused> {
         let predicted = |named: &str| -> Result<Option<Plan>, Refused> {
-            let (held, function, own, lane) = match named.split_once('/') {
-                None => (installation.clone(), named, predicted_choices(installation, entrypoint, named, models)?, lane),
-                Some((distribution, function)) => {
-                    let callee = callees.iter().find(|callee| callee.distribution == distribution)
-                        .ok_or_else(|| refused("child_undeclared", format!("this environment holds no package {distribution}")))?;
-                    let held = self.callee_view(installation.clone(), &callee.application)?;
-                    let own = child_choices(models, &held.package, &callee.interface, function);
-                    (held, function, own, "")
-                }
-            };
-            let request = self.request(id, Some(held), None, hub.clone(), asker, function, &own, lane, &Value::Null);
+            if let Some((distribution, _)) = named.split_once('/') {
+                return Err(refused("child_undeclared", format!("this environment holds no package {distribution}")));
+            }
+            let own = predicted_choices(installation, entrypoint, named, models)?;
+            let request = self.request(id, Some(installation.clone()), None, hub.clone(), asker, named, &own, lane, &Value::Null);
             let report = observe.cloned().map(|report| Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total)) as crate::published::Observer);
             self.publisher.predicted(&self.service, &request, report, stop).map_err(|(code, message)| refused(code, message))
         };
@@ -1688,7 +1674,7 @@ impl Runs {
                 }
             }
         }
-        let wants = needs::wants(&interface, &others(&generation.record.callees), &spec.entrypoint, &ruled);
+        let wants = needs::wants(&interface, &[], &spec.entrypoint, &ruled);
         // A list item's plan, said: which of its request's fields its rules read, and what they made of them (cl-1123).
         if crate::ahead::hidden(&caller) {
             let fields: Vec<&String> = spec.input.as_object().map(|input| input.keys().collect()).unwrap_or_default();
@@ -1749,18 +1735,16 @@ impl Runs {
                 fetch.hold_pins(prepared_holds);
                 fetch
             });
-            // The weights of the functions a root calls come while it starts and imports (cl-905), if not already. Another package's it
-            // calls (cl-1123) only its environment holds: what came before its install, its static reading's, is walked again with them.
-            let callees = &generation.record.callees;
+            // The weights of the functions a root calls come while it starts and imports (cl-905), if not already.
             let internal = match spec.parent.is_empty() {
-                true => internal_models(&installation, callees, &spec.entrypoint, &ruled.unneeded).unwrap_or_default(),
+                true => internal_models(&installation, &spec.entrypoint, &ruled.unneeded).unwrap_or_default(),
                 false => vec![],
             };
             if !internal.is_empty() {
                 let fetch = match early.take() {
                     Some(before) if !internal.iter().any(|function| function.contains('/')) => before,
                     before => {
-                        let fetch = self.fetch_internal(id, &installation, callees, hub.clone(), &spec, plan.as_ref());
+                        let fetch = self.fetch_internal(id, &installation, hub.clone(), &spec, plan.as_ref());
                         // It goes on until the call ends, unlisted: this fetch lists what the run waits on.
                         if let Some(before) = &before {
                             before.unlist();
@@ -1783,9 +1767,7 @@ impl Runs {
                 guesses.unlist();
             }
         }
-        let fallback = (!generation.record.sdk_fallback.is_empty())
-            .then(|| format!("{} {}: {}", installation.package, installation.release, generation.record.sdk_fallback));
-        for warning in fallback.into_iter().chain(precision) {
+        for warning in precision {
             if let Err(error) = self.service.engine.append_warning(id, &warning) {
                 crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
             }
@@ -1795,13 +1777,10 @@ impl Runs {
                 public_root(entry)?;
             }
         }
-        // A choice for another callable goes to the call that names it: one of this package's,
-        // or a slot a callee App of its environment declares. One naming neither is a warning.
+        // A choice for another callable goes to the call that names it: a slot this package
+        // declares. One naming none is a warning.
         for choice in spec.models.iter().filter(|c| !install_only && !own_choice(c, &spec.entrypoint)) {
-            let declared = addressed(&choice.parameter, &installation.package, &interface).is_some()
-                || generation.record.callees.iter().any(|callee| {
-                    addressed(&choice.parameter, &callee.package, &callee.interface).is_some()
-                });
+            let declared = addressed(&choice.parameter, &installation.package, &interface).is_some();
             if !declared {
                 let warning = format!(
                     "The model choice {:?} doesn't match a model slot of this function or the packages it calls, so Cozy ignored it.",
@@ -1828,7 +1807,7 @@ impl Runs {
                 own => {
                     let observer: Report = observe.clone();
                     let chosen = (spec.models.as_slice(), spec.lane.as_str());
-                    self.needs(id, &installation, &generation.record.callees, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
+                    self.needs(id, &installation, hub.clone(), &self.asker(id, &spec), &spec.entrypoint, &wants, chosen, own.as_ref(), Some(&observer), Some(&stoppable.stop))?
                 }
             };
             let mut moved = tensorfs::fetch::Landed::default();
@@ -2081,7 +2060,7 @@ impl Runs {
             let interface: Value = serde_json::from_slice(&installation.interface)
                 .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
             // Its static reading: other packages' functions come once its environment, which holds them, is built (`fetch_internal`).
-            let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&interface, &[], spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
+            let reads = self.needs(id, &installation, hub, &asker, &spec.entrypoint, &wants_of(&interface, spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
             self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
         })();
         match wanted {
@@ -2137,20 +2116,20 @@ impl Runs {
         fetch.hint(lined, listed.then_some(caller.as_str())).map_err(Refused::from)
     }
 
-    /// A root gets the weights of the functions it calls on the way while it starts and imports (cl-905), its own package's and
-    /// those of the others its environment holds (`callees`, cl-1123: Orbit's H3): what they all read at its place in the download
-    /// line, then each one's own as a guess, while it fits beside what comes first. Nothing waits on them; they end with its call,
-    /// or its cancel. `own`: its own plan, when it loads models too.
-    fn fetch_internal(self: &Arc<Self>, id: &str, installation: &Installation, callees: &[crate::catalog::Callee], hub: Option<hub::Source>,
+    /// A root gets the weights of the functions it calls on the way while it starts and imports (cl-905):
+    /// what they all read at its place in the download line, then each one's own as a guess, while it fits
+    /// beside what comes first. Nothing waits on them; they end with its call, or its cancel. `own`: its own
+    /// plan, when it loads models too.
+    fn fetch_internal(self: &Arc<Self>, id: &str, installation: &Installation, hub: Option<hub::Source>,
         spec: &Spec, own: Option<&Plan>) -> Arc<crate::access::Fetch> {
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), u64::MAX);
         let (runs, held, id, asker) = (self.clone(), fetch.clone(), id.to_string(), self.asker(id, spec));
         let (installation, models, lane, entrypoint) = (installation.clone(), spec.models.clone(), spec.lane.clone(), spec.entrypoint.clone());
         let interface: Value = serde_json::from_slice(&installation.interface).unwrap_or_default();
-        let (private, wants, callees, own) = (spec.local_private.clone(), wants_of(&interface, callees, spec), callees.to_vec(), own.cloned());
+        let (private, wants, own) = (spec.local_private.clone(), wants_of(&interface, spec), own.cloned());
         let vault_scope = crate::sealed_vault::current_scope();
         let started = std::thread::Builder::new().name("internal-prefetch".into()).spawn(move || crate::sealed_vault::within_optional_scope(vault_scope, || crate::private_io::within(private, || {
-            let wanted = runs.needs(&id, &installation, &callees, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
+            let wanted = runs.needs(&id, &installation, hub, &asker, &entrypoint, &wants, (&models, &lane), own.as_ref(), None, None)
                 .and_then(|reads| runs.want_reads(&id, false, &held, &reads, true));
             if let Err(refusal) = wanted {
                 crate::private_io::warning(&runs.service.engine, &id, format_args!("its functions' weights aren't fetched ahead: {}", refusal.message));
@@ -2283,7 +2262,7 @@ impl Runs {
             // internal functions it calls, each a member of its own.
             let mut plans = vec![plan];
             if item.level > Level::Installed && plans[0].is_none() {
-                for callee in internal_models(&installation, &[], &item.entrypoint, &BTreeSet::new())? {
+                for callee in internal_models(&installation, &item.entrypoint, &BTreeSet::new())? {
                     let own = predicted_choices(&installation, &item.entrypoint, &callee, &item.models)?;
                     let report = observe.clone();
                     let crate::published::Prepared { plan, held: more, holds: more_holds, .. } = self.resolve(
@@ -2539,8 +2518,7 @@ impl Runs {
         self.submit(&actor, request, spec)
     }
 
-    /// The installation as a callee's child runs see it: the callee's package, release and
-    /// interface (its weights and bindings are its own), in the caller's environment.
+    /// Validates that `application` (if non-empty) matches `installed`'s generation application.
     fn callee_view(&self, installed: Installation, application: &str) -> Result<Installation, Refused> {
         if application.is_empty() {
             return Ok(installed);
@@ -2549,15 +2527,10 @@ impl Runs {
         if application == held.record.application {
             return Ok(installed);
         }
-        let (package, release, interface) = held.record.app(application).ok_or_else(|| {
-            refused("child_undeclared", format!("This machine does not have the app '{application}' installed."))
-        })?;
-        Ok(Installation {
-            package: package.into(),
-            release: release.into(),
-            interface: serde_json::to_vec(interface).map_err(io::Error::other)?,
-            ..installed
-        })
+        Err(refused(
+            "child_undeclared",
+            format!("This machine does not have the app '{application}' installed."),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2671,14 +2644,14 @@ impl Runs {
             };
             for adapter in &choice.adapters {
                 let named = |held: &&mut stored::DownloadAdapterRef| {
-                    stored::DownloadAdapterRef { scale: adapter.scale.clone(), ..(*held).clone() } == *adapter
+                    stored::DownloadAdapterRef { strength: adapter.strength.clone(), ..(*held).clone() } == *adapter
                 };
                 match chosen.adapters.iter_mut().find(named) {
-                    Some(held) => held.scale = adapter.scale.clone(),
+                    Some(held) => held.strength = adapter.strength.clone(),
                     None => chosen.adapters.push(adapter.clone()),
                 }
             }
-            chosen.adapters.retain(|adapter| adapter.scale != "0");
+            chosen.adapters.retain(|adapter| adapter.strength != "0");
             spec.models.push(chosen);
         }
         Ok(spec)
@@ -3204,7 +3177,7 @@ mod model_need_tests {
             parameter: "base_model".into(), model: "custom/base".into(),
             ..Default::default()
         };
-        let lora = stored::DownloadAdapterRef { model: "custom/look".into(), scale: "0.6".into(), ..Default::default() };
+        let lora = stored::DownloadAdapterRef { model: "custom/look".into(), strength: "0.6".into(), ..Default::default() };
         let overlay = stored::ModelChoice {
             parameter: "ref2va_segment_base_model".into(), adapters: vec![lora.clone()], ..Default::default()
         };
@@ -3296,12 +3269,12 @@ mod model_need_tests {
         let source = "ref2va_segment.models.base_model";
         let parent_lora = stored::DownloadAdapterRef {
             model: "custom/parent-look".into(),
-            scale: "0.6".into(),
+            strength: "0.6".into(),
             ..Default::default()
         };
         let child_lora = stored::DownloadAdapterRef {
             model: "custom/child-look".into(),
-            scale: "0.8".into(),
+            strength: "0.8".into(),
             ..Default::default()
         };
 
@@ -3380,7 +3353,7 @@ mod model_need_tests {
             parameter: "ref2va_segment_base_model".into(),
             adapters: vec![stored::DownloadAdapterRef {
                 model: "custom/parent-look".into(),
-                scale: "0.5".into(),
+                strength: "0.5".into(),
                 ..Default::default()
             }],
             ..Default::default()

@@ -641,7 +641,7 @@ impl Calcifer {
             self.publish(&row.id, self.with_run_store(row.id.as_str(), |store| store.events_after(row.id.as_str(), 0))?);
             self.start_here(row.id.clone(), work);
         }
-        Ok(Submitted { run: self.record(&row)?, replay: !fresh, notes: vec![], preparing: false, lock: None })
+        Ok(Submitted { run: self.record(&row)?, replay: !fresh, notes: vec![], preparing: false })
     }
 
     /// Carries out Calcifer's own run `id` again, as an earlier Calcifer left it (`hub::jobs::resume`).
@@ -1283,9 +1283,8 @@ impl Calcifer {
             return Ok(store::RunStore::Project(store));
         }
         // No project: one of Calcifer's jobs (cl-1028), as a person's run is refused at the door (`runs::submit`). Asked inside a
-        // project, or of code no project's admission made the machine's (cl-990), it is that project's, which must be named.
-        let project_code = matches!(submit.spec.source.as_ref(), Some(v1::Source::Local(_)));
-        if private_io::current().is_some() || project_code {
+        // project, it is that project's, which must be named.
+        if private_io::current().is_some() {
             return Err(Error::Refused(::api::calcifer::project::unnamed()));
         }
         Ok(store::RunStore::Maintenance(self.maintenance_store()))
@@ -1427,7 +1426,6 @@ impl Calcifer {
             replay: !fresh,
             notes: vec![],
             preparing: false,
-            lock: None,
         };
         Ok((submitted, fresh.then(|| row.id.clone())))
     }
@@ -4142,13 +4140,6 @@ impl Calcifer {
     fn finish_spec(&self, run: &RunRow, spec: &mut v1::RunSpec, access: access::Access) {
         if access.providers.is_some() {
             spec.providers = access.providers;
-        }
-        // Local code's org-relative references name this computer's account at the run's Hub,
-        // unless the spec names one.
-        if let (Some(v1::Source::Local(_)), Some(owner)) = (&spec.source, access.owner)
-            && spec.owner.is_empty()
-        {
-            spec.owner = owner;
         }
         if access.hub.is_some() {
             spec.hub = access.hub;

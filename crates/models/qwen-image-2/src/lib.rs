@@ -1,5 +1,5 @@
 //! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT authored purely on
-//! `strassen::prelude::*` `#[entrypoint]` + `req.sample` + `Ops<'g>`, `strassen_llm::qwen3_vl`,
+//! `strassen::prelude::*` `#[entrypoint]` + `req.sample` + `Ops<'g>`, `qwen_lm::qwen3_vl`,
 //! and unified `strassen_components::vae::qwen_image_net` with ZERO `ModelPlugin` / `ModelSession`.
 
 #![forbid(unsafe_code)]
@@ -14,10 +14,13 @@ pub mod pdd;
 
 pub use entrypoints::{
     GENERATE, GENERATE_REGISTRATION, GENERATE_TURBO, GENERATE_TURBO_REGISTRATION, IMAGE,
-    IMAGE_REGISTRATION, QWEN2_MAX_REFERENCES, QWEN2_UPSCALE_MAX_EXTRA_REFERENCES,
-    Qwen2ResolvedLayout, Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION,
-    calculate_qwen2_reference_dimensions, default_steps, estimate_qwen2_text_tokens, package,
-    qwen_image_2_text_encode_request, qwen2_latent_noise_spec, resolve_qwen_image_2_size,
+    IMAGE_REGISTRATION, QWEN2_MAX_REFERENCES, QWEN2_OUTPAINT_BLEND, QWEN2_OUTPAINT_STRATEGY,
+    QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, QWEN_IMAGE_2_SYS_PREFIX, Qwen2ResolvedLayout,
+    Qwen2ResolvedRef, UPSCALE, UPSCALE_REGISTRATION, calculate_qwen2_reference_dimensions,
+    default_steps, estimate_qwen2_text_tokens, format_qwen_image_2_prompt, package,
+    qwen_image_2_encode, qwen_image_2_raw_encode, qwen_image_2_taps,
+    qwen_image_2_text_encode_request, qwen2_latent_noise_spec,
+    resolve_qwen_image_2_size,
 };
 pub use model::{forward_prefix, forward_step};
 pub use pdd::{
@@ -31,7 +34,6 @@ pub use strassen_model::{PddPlan, read_pdd_plan};
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::quantize_bf16;
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::prelude::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
 use strassen::weights::WeightManifest;
@@ -137,9 +139,9 @@ impl QwenImage2Config {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::base_21();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
         let (mut max_blk, mut img_h, mut img_c, mut out_c) = (None, None, None, None);
         let (mut txt_c, mut t_c, mut hd_norm, mut ratio_out) = (None, None, None, None);
@@ -278,20 +280,15 @@ pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
         && has("transformer_blocks.0.img_mlp.gate_layer.weight")
 }
 
-pub fn qwen2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    let is_block_linear = key.starts_with("transformer_blocks.")
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    key.starts_with("transformer_blocks.")
         && (key.ends_with(".attn.to_q.weight")
             || key.ends_with(".attn.to_k.weight")
             || key.ends_with(".attn.to_v.weight")
             || key.ends_with(".attn.to_out.0.weight")
             || key.ends_with(".img_mlp.gate_layer.weight")
             || key.ends_with(".img_mlp.proj.weight")
-            || key.ends_with(".img_mlp.out.weight"));
-    if is_block_linear {
-        checkpoint_lane
-    } else {
-        QuantLane::Bf16
-    }
+            || key.ends_with(".img_mlp.out.weight"))
 }
 
 /// Qwen-Image 2.1 DiT model topology derived directly from recording `model::{forward_prefix,
@@ -452,16 +449,19 @@ pub fn build_token_metadata(
     })
 }
 
-pub fn build_qwen2_rope_ids(
+/// Build 3-axis centered integer M-RoPE IDs with optional per-block `(h_offset, w_offset)`
+/// spatial shifts (used by [`OutpaintStrategy::UnpaddedShiftedRope`]).
+pub fn build_qwen2_rope_ids_with_offsets(
     img_shapes: &[(u32, u32, u32)],
     expanded_image_mask: &[bool],
+    spatial_offsets: &[(i32, i32)],
 ) -> Result<Vec<[i32; 3]>> {
     let total_len = expanded_image_mask.len();
     let mut frame_index = Vec::with_capacity(total_len);
     let (mut img_h, mut img_w) = (Vec::new(), Vec::new());
     let (mut cursor, mut position) = (0usize, 0i32);
 
-    for &(_f, h, w) in img_shapes {
+    for (block_idx, &(_f, h, w)) in img_shapes.iter().enumerate() {
         let block_start = expanded_image_mask[cursor..]
             .iter()
             .position(|&b| b)
@@ -486,11 +486,12 @@ pub fn build_qwen2_rope_ids(
         position += h.max(w) as i32;
         cursor = block_start + block_tokens;
 
+        let (h_off, w_off) = spatial_offsets.get(block_idx).copied().unwrap_or((0, 0));
         let (h_i, w_i) = (h as i32, w as i32);
         for r in -(h_i - h_i / 2)..(h_i / 2) {
             for c in -(w_i - w_i / 2)..(w_i / 2) {
-                img_h.push(r);
-                img_w.push(c);
+                img_h.push(r + h_off);
+                img_w.push(c + w_off);
             }
         }
     }
@@ -528,10 +529,33 @@ pub fn build_qwen2_rope_ids(
     Ok(coords)
 }
 
+pub fn build_qwen2_rope_ids(
+    img_shapes: &[(u32, u32, u32)],
+    expanded_image_mask: &[bool],
+) -> Result<Vec<[i32; 3]>> {
+    build_qwen2_rope_ids_with_offsets(img_shapes, expanded_image_mask, &[])
+}
+
 pub fn build_joint_layout(
     prompt_len: usize,
     target_grid: (u32, u32),
     reference_grids: &[(u32, u32)],
+    image_pad_mask: Option<&[bool]>,
+    has_padded_tokens: bool,
+    axes_dims: [usize; 3],
+) -> Result<Qwen2JointLayout> {
+    build_joint_layout_with_ref_offsets(
+        prompt_len, target_grid, reference_grids, &[], image_pad_mask, has_padded_tokens, axes_dims,
+    )
+}
+
+/// Build Qwen-Image 2.1 joint prefix+target layout with optional per-reference `(h_off, w_off)`
+/// sub-rectangle RoPE offsets relative to the target grid's centered origin.
+pub fn build_joint_layout_with_ref_offsets(
+    prompt_len: usize,
+    target_grid: (u32, u32),
+    reference_grids: &[(u32, u32)],
+    ref_spatial_offsets: &[(i32, i32)],
     image_pad_mask: Option<&[bool]>,
     has_padded_tokens: bool,
     axes_dims: [usize; 3],
@@ -665,10 +689,16 @@ pub fn build_joint_layout(
         }
     }
 
-    let coords_f32: Vec<[f32; 3]> = build_qwen2_rope_ids(&img_shapes, &expanded)?
-        .into_iter()
-        .map(|[f, h, w]| [f as f32, h as f32, w as f32])
-        .collect();
+    let mut block_offsets = Vec::with_capacity(img_shapes.len());
+    for i in 0..reference_grids.len() {
+        block_offsets.push(ref_spatial_offsets.get(i).copied().unwrap_or((0, 0)));
+    }
+    block_offsets.push((0, 0));
+    let coords_f32: Vec<[f32; 3]> =
+        build_qwen2_rope_ids_with_offsets(&img_shapes, &expanded, &block_offsets)?
+            .into_iter()
+            .map(|[f, h, w]| [f as f32, h as f32, w as f32])
+            .collect();
     let axes = [
         RopeAxisSpec::new(axes_dims[0], QWEN2_ROPE_THETA),
         RopeAxisSpec::new(axes_dims[1], QWEN2_ROPE_THETA),

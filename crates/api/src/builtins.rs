@@ -55,6 +55,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/upscale-models",
 ];
 
 /// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.
@@ -290,27 +291,14 @@ fn canonical_schema_package(raw: &str) -> String {
         .unwrap_or_else(|| normalize_package(raw))
 }
 
-fn normalize_schema_hash_hex(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let hex = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let lower = hex.to_ascii_lowercase();
-    (lower != "0000000000000000").then_some(lower)
-}
-
 fn runtime_schema_hashes() -> &'static RwLock<BTreeMap<(String, String), String>> {
     static HASHES: OnceLock<RwLock<BTreeMap<(String, String), String>>> = OnceLock::new();
     HASHES.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
 /// Register verified runtime `OperationDescriptor::schema_hash` values (`(package, entrypoint,
-/// 16-hex hash)`) published by `cozy-runtime` (`OperationRegistration`) or parsed from
-/// `cozy __cozy_runtime --describe` (`GEMINI-NEXT-11` §4 #6).
+/// 16-hex hash)`) published by `cozy-runtime` (`OperationRegistration`) or parsed via
+/// [`crate::registry::Registry::from_describe`] (`GEMINI-NEXT-11` §4 #6, `cr-426`).
 pub fn register_schema_hashes<I>(entries: I) -> usize
 where
     I: IntoIterator<Item = (String, String, String)>,
@@ -322,7 +310,7 @@ where
     for (pkg, ep, hash) in entries {
         let canonical = canonical_schema_package(&pkg);
         let ep_trimmed = ep.trim();
-        let Some(norm_hash) = normalize_schema_hash_hex(&hash) else {
+        let Some(norm_hash) = crate::registry::normalize_schema_hash(&hash) else {
             continue;
         };
         if canonical.is_empty() || ep_trimmed.is_empty() {
@@ -332,72 +320,6 @@ where
         inserted += 1;
     }
     inserted
-}
-
-/// Parse `(canonical_package, entrypoint_name, 16-hex schema_hash)` entries from a
-/// `cozy.describe/1` JSON document produced by `cozy __cozy_runtime --describe`.
-pub fn parse_describe_schema_hashes(raw: &str) -> Result<Vec<(String, String, String)>, String> {
-    let doc: Value = serde_json::from_str(raw.trim())
-        .map_err(|e| format!("invalid cozy.describe/1 JSON: {e}"))?;
-    let fmt = doc
-        .get("format")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if fmt != "cozy.describe/1" {
-        return Err(format!(
-            "unexpected describe document format {fmt:?} (expected \"cozy.describe/1\")"
-        ));
-    }
-    let packages = doc
-        .get("packages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "cozy.describe/1 document is missing `packages` array".to_owned())?;
-    let mut out = Vec::new();
-    for pkg in packages {
-        let Some(iface) = pkg.get("interface") else {
-            continue;
-        };
-        let Some(pkg_id) = iface
-            .get("package")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
-        let canonical = canonical_schema_package(pkg_id);
-        let funcs = iface
-            .get("functions")
-            .and_then(Value::as_array)
-            .or_else(|| iface.get("entrypoints").and_then(Value::as_array));
-        let Some(funcs) = funcs else {
-            continue;
-        };
-        for func in funcs {
-            let Some(name) = func
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                continue;
-            };
-            let Some(raw_hash) = func.get("schema_hash").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(norm_hash) = normalize_schema_hash_hex(raw_hash) else {
-                return Err(format!(
-                    "invalid schema_hash {raw_hash:?} for {canonical}.{name} in cozy.describe/1"
-                ));
-            };
-            out.push((canonical.clone(), name.to_owned(), norm_hash));
-        }
-    }
-    Ok(out)
-}
-
-/// Parse and register built-in entrypoint `schema_hash` values from a `cozy.describe/1` document.
-pub fn register_schema_hashes_from_describe_json(raw: &str) -> Result<usize, String> {
-    let entries = parse_describe_schema_hashes(raw)?;
-    Ok(register_schema_hashes(entries))
 }
 
 /// Number of built-in `(package, entrypoint)` schema hashes currently published in-process.
@@ -1671,11 +1593,14 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 10);
+        assert_eq!(actual_servable.len(), 11);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/upscale-models",
+            "upscale-dat2/upscale",
+            "upscale-models/upscale_image",
             "_/flux.3-klein",
             "flux.3-klein/image",
             "flux-3-klein/generate",
@@ -1711,7 +1636,6 @@ mod tests {
             ("flux-2/image", "_/flux-2"),
             ("_/ltx-2.5", "_/ltx-2.5"),
             ("ltx-2.5/generate", "_/ltx-2.5"),
-            ("upscale-dat2/upscale", "_/upscale-models"),
             ("rmbg3/remove_background", "_/rmbg-3"),
         ] {
             let err = servable(target).expect_err(&format!("expected `{target}` to refuse"));
@@ -1734,15 +1658,17 @@ mod tests {
 
     #[test]
     fn builtin_schema_hashes_parse_describe_and_stamp_interface_value() {
-        // GEMINI-NEXT-11 §4 #6: Built-in packages parse `cozy.describe/1` schema_hash entries
-        // (normalizing package aliases & 0x prefixes), reject malformed/zero hashes, and stamp
-        // `schema_hash` onto `cozy.package/1` functions while remaining publish-valid.
+        // GEMINI-NEXT-11 §4 #6 + cr-426: Built-in packages parse `cozy.describe/1` through the
+        // single `api::registry::Registry::from_describe` parser (normalizing 0x prefixes &
+        // resolving aliases), reject malformed/zero hashes, and stamp `schema_hash` onto
+        // `cozy.package/1` functions while remaining publish-valid.
         let describe_json = serde_json::json!({
             "format": "cozy.describe/1",
             "packages": [
                 {
+                    "aliases": ["_/flux-3-klein"],
                     "interface": {
-                        "package": "flux-3-klein",
+                        "package": "_/flux.3-klein",
                         "functions": [
                             { "name": "image", "schema_hash": "0123456789abcdef" },
                             { "name": "upscale", "schema_hash": "0xFEDCBA9876543210" }
@@ -1751,9 +1677,9 @@ mod tests {
                 },
                 {
                     "interface": {
-                        "package": "flux-2",
+                        "package": "_/qwen-image-2",
                         "functions": [
-                            { "name": "image", "schema_hash": "1122334455667788" }
+                            { "name": "generate", "schema_hash": "1122334455667788" }
                         ]
                     }
                 }
@@ -1761,25 +1687,22 @@ mod tests {
         })
         .to_string();
 
-        let entries = parse_describe_schema_hashes(&describe_json).expect("valid describe JSON");
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let registry =
+            crate::registry::Registry::from_describe(&describe_json, &digest).expect("valid describe JSON");
         assert_eq!(
-            entries,
+            registry.schema_hashes(),
             vec![
                 ("_/flux.3-klein".to_owned(), "image".to_owned(), "0123456789abcdef".to_owned()),
                 ("_/flux.3-klein".to_owned(), "upscale".to_owned(), "fedcba9876543210".to_owned()),
-                ("_/flux-2".to_owned(), "image".to_owned(), "1122334455667788".to_owned()),
+                ("_/qwen-image-2".to_owned(), "generate".to_owned(), "1122334455667788".to_owned()),
             ]
         );
-
-        let lookup_map: BTreeMap<(String, String), String> = entries
-            .into_iter()
-            .map(|(pkg, ep, hash)| ((pkg, ep), hash))
-            .collect();
 
         let klein = find("flux.3-klein").expect("flux.3-klein builtin");
         let mut manifest = klein.spec.to_package_manifest_json();
         stamp_interface_schema_hashes_with(&mut manifest, |pkg, ep| {
-            lookup_map.get(&(pkg.to_owned(), ep.to_owned())).cloned()
+            registry.schema_hash(pkg, ep).map(str::to_owned)
         });
         let funcs = manifest["functions"].as_array().expect("functions array");
         let image_fn = funcs.iter().find(|f| f["name"] == "image").expect("image fn");
@@ -1789,29 +1712,29 @@ mod tests {
         crate::package_manifest::PackageManifest::validate_for_publish(&manifest)
             .expect("stamped built-in manifest must remain strict cozy.package/1 publish-valid");
 
-        // Zero and non-hex hashes must be rejected loudly.
+        // Zero and non-hex hashes must be rejected loudly by the single describe parser.
         let bad_zero = serde_json::json!({
             "format": "cozy.describe/1",
             "packages": [{
                 "interface": {
-                    "package": "_/flux-2",
+                    "package": "_/flux.3-klein",
                     "functions": [{ "name": "image", "schema_hash": "0000000000000000" }]
                 }
             }]
         })
         .to_string();
-        assert!(parse_describe_schema_hashes(&bad_zero).is_err());
+        assert!(crate::registry::Registry::from_describe(&bad_zero, &digest).is_err());
 
         let bad_hex = serde_json::json!({
             "format": "cozy.describe/1",
             "packages": [{
                 "interface": {
-                    "package": "_/flux-2",
+                    "package": "_/flux.3-klein",
                     "functions": [{ "name": "image", "schema_hash": "not-a-hash" }]
                 }
             }]
         })
         .to_string();
-        assert!(parse_describe_schema_hashes(&bad_hex).is_err());
+        assert!(crate::registry::Registry::from_describe(&bad_hex, &digest).is_err());
     }
 }

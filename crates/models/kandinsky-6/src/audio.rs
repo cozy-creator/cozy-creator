@@ -205,9 +205,7 @@ impl MmaudioVaeConfig {
     }
 
     pub fn from_component(component: &Component, fallback_scaling: f64) -> Result<Self> {
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
         let scaling = json
             .get("scaling_factor")
             .and_then(serde_json::Value::as_f64)
@@ -1036,9 +1034,7 @@ impl MmaudioVocoderConfig {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::canonical_44k();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         if let Some(v) = get_usize("num_mels") {
             cfg.num_mels = v;

@@ -23,13 +23,13 @@ use strassen::exec::{
     StepDownAttempt, StepDownOutcome, StepDownReceipt, TensorDesc, ValId, WeightByteSource,
     WeightEncoding,
 };
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use strassen::{Error, Result};
+use tensorfs::ExecLayout;
 use tensorfs::format::{Body, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 
-use crate::config::{IDEOGRAM46_IMAGE_POSITION_OFFSET, Ideogram46Config, ideogram46_tensor_lane};
+use crate::config::{IDEOGRAM46_IMAGE_POSITION_OFFSET, Ideogram46Config, is_quantizable_block_linear};
 
 // ============================================================================
 // Timestep Sinusoid & FP64 Interleaved 3D MRoPE Position IDs / Tables
@@ -777,7 +777,7 @@ pub fn derive_manifest_from_author_forward(
         .into_iter()
         .map(|key| ExpectedTensor {
             shape: shapes.remove(&key).expect("shape recorded"),
-            quantizable: ideogram46_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            quantizable: is_quantizable_block_linear(&key),
             optional: false,
             key,
         })
@@ -816,6 +816,7 @@ enum Ideogram46BaseStore {
         checkpoint: Arc<Checkpoint>,
         component: String,
         key_map: BTreeMap<String, String>,
+        shapes: BTreeMap<String, Vec<usize>>,
     },
     Memory(BTreeMap<String, Vec<u8>>),
 }
@@ -843,19 +844,143 @@ impl Ideogram46WeightSource {
     }
 }
 
+fn pack_ideogram46_encoded_tensor_bytes(
+    checkpoint: &Checkpoint,
+    component: &str,
+    phys: &str,
+    encoding: WeightEncoding,
+    shape: &[usize],
+) -> std::result::Result<Vec<u8>, ExecError> {
+    let tensor = checkpoint.tensor(component, phys).map_err(|e| ExecError::Backend {
+        context: format!("checkpoint.tensor({component}/{phys})"),
+        detail: e.to_string(),
+    })?;
+    let layout = encoding.quant_layout(shape).ok_or_else(|| ExecError::Backend {
+        context: phys.to_owned(),
+        detail: format!("no canonical {encoding} device layout for shape {shape:?}"),
+    })?;
+    let total = usize::try_from(layout.bytes).map_err(|_| ExecError::Backend {
+        context: phys.to_owned(),
+        detail: format!("{encoding} layout length {} overflows usize", layout.bytes),
+    })?;
+    let mut out = vec![0u8; total];
+    for part_spec in layout.parts() {
+        let part = tensor.part(part_spec.role).ok_or_else(|| ExecError::Backend {
+            context: phys.to_owned(),
+            detail: format!("{encoding} missing encoded part {:?}", part_spec.role),
+        })?;
+        let off = usize::try_from(part_spec.offset).map_err(|_| ExecError::Backend {
+            context: phys.to_owned(),
+            detail: "quant part offset overflows usize".into(),
+        })?;
+        let dst_len = usize::try_from(part_spec.bytes).map_err(|_| ExecError::Backend {
+            context: phys.to_owned(),
+            detail: "quant part length overflows usize".into(),
+        })?;
+        let widen_to_f32 = matches!(
+            (encoding, part_spec.role),
+            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale")
+                | (WeightEncoding::NvFp4, "scale_2")
+        );
+        if widen_to_f32 {
+            let src_len = usize::try_from(part.length).map_err(|_| ExecError::Backend {
+                context: format!("{phys}:{}", part.role),
+                detail: format!("part length {} overflows usize", part.length),
+            })?;
+            let mut raw = vec![0u8; src_len];
+            checkpoint
+                .bytes_into(&part.at(), &mut raw)
+                .map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.bytes_into({component}/{phys}:{})", part.role),
+                    detail: e.to_string(),
+                })?;
+            let src_dt = match &part.dtype {
+                CozyDtype::F32 => DType::F32,
+                CozyDtype::BF16 => DType::Bf16,
+                CozyDtype::F16 => DType::Fp16,
+                other => {
+                    return Err(ExecError::Backend {
+                        context: format!("{phys}:{}", part.role),
+                        detail: format!("unsupported quantized scale dtype {other:?}"),
+                    });
+                }
+            };
+            let widened = if src_dt == DType::F32 {
+                raw
+            } else {
+                let vals = decode_f32_slice(&raw, src_dt).map_err(|e| ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: e.to_string(),
+                })?;
+                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: e.to_string(),
+                })?
+            };
+            if widened.len() != dst_len {
+                return Err(ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: format!(
+                        "widened scale length {} != expected {dst_len}",
+                        widened.len()
+                    ),
+                });
+            }
+            out[off..off + dst_len].copy_from_slice(&widened);
+        } else {
+            if part.length != part_spec.bytes {
+                return Err(ExecError::Backend {
+                    context: format!("{phys}:{}", part.role),
+                    detail: format!(
+                        "part length {} != expected {}",
+                        part.length, part_spec.bytes
+                    ),
+                });
+            }
+            checkpoint
+                .bytes_into(&part.at(), &mut out[off..off + dst_len])
+                .map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.bytes_into({component}/{phys}:{})", part.role),
+                    detail: e.to_string(),
+                })?;
+        }
+    }
+    Ok(out)
+}
+
 impl WeightByteSource for Ideogram46WeightSource {
+    fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
+        matches!(
+            encoding,
+            WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+        )
+    }
+
     fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
         let base_bytes = match &self.base {
             Ideogram46BaseStore::Checkpoint {
                 checkpoint,
                 component,
                 key_map,
+                shapes,
             } => {
                 let phys = key_map.get(key).map(String::as_str).unwrap_or(key);
-                checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
-                    context: format!("checkpoint.read({component}/{phys})"),
-                    detail: e.to_string(),
-                })?
+                let enc = self.encodings.get(key).copied().unwrap_or(WeightEncoding::Bf16);
+                if matches!(
+                    enc,
+                    WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                ) {
+                    let shape = shapes.get(key).ok_or_else(|| ExecError::MissingWeight {
+                        slot: slot.to_owned(),
+                        key: key.to_owned(),
+                    })?;
+                    pack_ideogram46_encoded_tensor_bytes(checkpoint, component, phys, enc, shape)?
+                } else {
+                    checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
+                        context: format!("checkpoint.read({component}/{phys})"),
+                        detail: e.to_string(),
+                    })?
+                }
             }
             Ideogram46BaseStore::Memory(map) => {
                 map.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
@@ -945,8 +1070,9 @@ fn apply_lora_deltas_bytes(
 }
 
 /// Build `(Ideogram46Config, MemoryWeightResolver, Arc<dyn WeightByteSource>)` directly from a
-/// TensorFS checkpoint component (`"transformer"`), supporting dense BF16/F16/F32 and encoded
-/// Int8/Fp8/NvFp4 tensors plus `.base_layer.weight` canonicalization.
+/// TensorFS checkpoint component (`"transformer"`), validating every tensor via
+/// [`ExecLayout::validate_canonical`] and preserving [`strassen::weights::canonical_component_tensor_key`]'s
+/// `model_adapters.json` `.base_layer.weight` guard (`tfs-323`).
 pub fn build_ideogram46_checkpoint_source(
     checkpoint: Arc<Checkpoint>,
     component: &str,
@@ -956,32 +1082,36 @@ pub fn build_ideogram46_checkpoint_source(
         .component(component)
         .map_err(|e| Error::Config(format!("checkpoint missing `{component}` component: {e}")))?;
     let cfg = Ideogram46Config::from_component(comp)?;
-    let (mut resolver, mut key_map, mut encodings) =
-        (MemoryWeightResolver::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut resolver, mut key_map, mut encodings, mut shapes) = (
+        MemoryWeightResolver::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+    );
     for t in &comp.tensors {
         let canon =
             strassen::weights::canonical_component_tensor_key(comp, &t.key).into_owned();
-        let (bytes, encoding) = match &t.body {
-            Body::Data(loc) => match t.dtype {
-                CozyDtype::F32 => (loc.length, WeightEncoding::F32),
-                CozyDtype::F16 => (loc.length, WeightEncoding::F16),
-                CozyDtype::BF16 => (loc.length, WeightEncoding::Bf16),
-                _ => continue,
-            },
-            Body::Encoded { encoding, parts } => {
-                let len = parts.iter().fold(0u64, |a, p| a.saturating_add(p.length));
-                let s = encoding.scheme.to_ascii_lowercase();
-                let enc = if s.contains("nvfp4") || s.contains("fp4") {
-                    WeightEncoding::NvFp4
-                } else if s.contains("fp8") {
-                    WeightEncoding::Fp8
-                } else if s.contains("int8") || s.contains("w4a8") {
-                    WeightEncoding::Int8
-                } else {
-                    WeightEncoding::Bf16
-                };
-                (len, enc)
+        let layout = ExecLayout::validate_canonical(t).map_err(|e| Error::Weights(e.to_string()))?;
+        let encoding = match layout {
+            ExecLayout::Plain(CozyDtype::F32) => WeightEncoding::F32,
+            ExecLayout::Plain(CozyDtype::F16) => WeightEncoding::F16,
+            ExecLayout::Plain(CozyDtype::BF16) => WeightEncoding::Bf16,
+            ExecLayout::Plain(_) => continue,
+            ExecLayout::Int8ConvRot => WeightEncoding::Int8,
+            ExecLayout::Fp8Rowwise => WeightEncoding::Fp8,
+            ExecLayout::Nvfp4 => WeightEncoding::NvFp4,
+            other => {
+                return Err(Error::Weights(format!(
+                    "Ideogram 4.6 tensor {:?}: canonical layout {other:?} has no native Strassen exec WeightEncoding",
+                    t.key
+                )));
             }
+        };
+        let bytes = match &t.body {
+            Body::Data(loc) => loc.length,
+            Body::Encoded { parts, .. } => parts
+                .iter()
+                .fold(0u64, |acc, p| acc.saturating_add(p.length)),
         };
         let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
         if resolver
@@ -992,25 +1122,14 @@ pub fn build_ideogram46_checkpoint_source(
         }
         key_map.insert(canon.clone(), t.key.clone());
         encodings.insert(canon.clone(), encoding);
-        if let Some(prefix) = canon.strip_suffix(".base_layer.weight") {
-            let bare = format!("{prefix}.weight");
-            if !resolver.contains(WeightSlot::DEFAULT, &bare) {
-                if resolver
-                    .insert_shaped(WeightSlot::DEFAULT, &bare, shape, encoding)
-                    .is_err()
-                {
-                    resolver.insert(WeightSlot::DEFAULT, &bare, bytes, encoding);
-                }
-                key_map.insert(bare.clone(), t.key.clone());
-                encodings.insert(bare, encoding);
-            }
-        }
+        shapes.insert(canon, shape);
     }
     let src: Arc<dyn WeightByteSource> = Arc::new(Ideogram46WeightSource {
         base: Ideogram46BaseStore::Checkpoint {
             checkpoint,
             component: component.to_owned(),
             key_map,
+            shapes,
         },
         encodings,
         loras,
@@ -1146,4 +1265,207 @@ pub(crate) fn execute_plan_with_stepdown(
         }
     }
     OomStepDownRunner::run(graph, ladder, backend, inputs)
+}
+
+#[cfg(test)]
+mod checkpoint_source_tests {
+    use super::*;
+    use tensorfs::format::{
+        CHUNKS_DIR, ClassRef, Component, Config, Encoding, HEADER_PATH, Header, Location, Metadata,
+        ObjectRef, Part, Tensor as CozyTensor,
+    };
+
+    fn write_folder_ckpt(
+        dir: &std::path::Path,
+        chunk: &[u8],
+        tensors: Vec<CozyTensor>,
+        assets: BTreeMap<String, ObjectRef>,
+    ) -> Arc<Checkpoint> {
+        std::fs::create_dir_all(dir.join(CHUNKS_DIR)).unwrap();
+        let chunk_ref = ObjectRef::of(chunk);
+        std::fs::write(dir.join(CHUNKS_DIR).join(&chunk_ref.sha256), chunk).unwrap();
+        let hdr = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0.35.0", "Ideogram46Transformer2DModel"),
+                config: Config::new(),
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(HEADER_PATH), hdr.to_cbor().unwrap()).unwrap();
+        Arc::new(Checkpoint::folder(dir, None).unwrap())
+    }
+
+    #[test]
+    fn ideogram46_checkpoint_source_validates_exec_layout_and_preserves_base_layer_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chunk = vec![0u8; 32 * 1024];
+        let i8_w: Vec<u8> = (0..(64 * 64)).map(|i| (i % 127) as u8).collect();
+        let i8_s: Vec<u8> = (0..64)
+            .flat_map(|i| ((i as f32 + 1.0) * 0.25).to_le_bytes())
+            .collect();
+        chunk[0..4096].copy_from_slice(&i8_w);
+        chunk[4096..4096 + 256].copy_from_slice(&i8_s);
+
+        let adapter_bytes = br#"{"adapters":[]}"#;
+        let adapter_ref = ObjectRef::of(adapter_bytes);
+        std::fs::create_dir_all(dir.path().join("composed").join(CHUNKS_DIR)).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("composed")
+                .join(CHUNKS_DIR)
+                .join(&adapter_ref.sha256),
+            adapter_bytes,
+        )
+        .unwrap();
+
+        let int8_tensor = CozyTensor {
+            key: "layers.0.attention.to_q.base_layer.weight".into(),
+            dtype: CozyDtype::BF16,
+            shape: vec![64, 64],
+            body: Body::Encoded {
+                encoding: Encoding::int8_convrot(16),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: CozyDtype::I8,
+                        shape: vec![64, 64],
+                        chunk: 0,
+                        offset: 0,
+                        length: 4096,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: CozyDtype::F32,
+                        shape: vec![64],
+                        chunk: 0,
+                        offset: 4096,
+                        length: 256,
+                    },
+                ],
+            },
+        };
+        let norm_tensor = CozyTensor {
+            key: "layers.0.attention_norm1.weight".into(),
+            dtype: CozyDtype::BF16,
+            shape: vec![64],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: 8192,
+                length: 128,
+            }),
+        };
+
+        // 1. Without `model_adapters.json`, `.base_layer.weight` MUST NOT be stripped.
+        let raw_ck = write_folder_ckpt(
+            &dir.path().join("raw"),
+            &chunk,
+            vec![int8_tensor.clone(), norm_tensor.clone()],
+            BTreeMap::new(),
+        );
+        let (_, raw_res, _) = build_ideogram46_checkpoint_source(
+            raw_ck,
+            "transformer",
+            Arc::new(RwLock::new(LoraSet::empty_arc())),
+        )
+        .unwrap();
+        assert!(!raw_res.contains(WeightSlot::DEFAULT, "layers.0.attention.to_q.weight"));
+        assert_eq!(
+            raw_res
+                .resolve(WeightSlot::DEFAULT, "layers.0.attention.to_q.base_layer.weight")
+                .unwrap()
+                .encoding,
+            WeightEncoding::Int8
+        );
+
+        // 2. With `model_adapters.json`, `.base_layer.weight` canonicalizes cleanly and loads packed bytes.
+        let mut composed_assets = BTreeMap::new();
+        composed_assets.insert(
+            strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            adapter_ref,
+        );
+        let composed_ck = write_folder_ckpt(
+            &dir.path().join("composed"),
+            &chunk,
+            vec![int8_tensor, norm_tensor.clone()],
+            composed_assets,
+        );
+        let (_, comp_res, comp_src) = build_ideogram46_checkpoint_source(
+            composed_ck,
+            "transformer",
+            Arc::new(RwLock::new(LoraSet::empty_arc())),
+        )
+        .unwrap();
+        assert_eq!(
+            comp_res
+                .resolve(WeightSlot::DEFAULT, "layers.0.attention.to_q.weight")
+                .unwrap()
+                .encoding,
+            WeightEncoding::Int8
+        );
+        assert!(comp_src.serves_packed_encoding(WeightEncoding::Int8));
+        let packed = comp_src
+            .load_weight_bytes(WeightSlot::DEFAULT, "layers.0.attention.to_q.weight")
+            .unwrap();
+        assert_eq!(&packed[..4096], &i8_w);
+
+        // 3. `w4a8.convrot` MUST be refused loudly rather than misclassified as `WeightEncoding::Int8`.
+        let w4a8_tensor = CozyTensor {
+            key: "layers.0.attention.to_q.weight".into(),
+            dtype: CozyDtype::BF16,
+            shape: vec![64, 256],
+            body: Body::Encoded {
+                encoding: Encoding::w4a8_convrot(256),
+                parts: vec![
+                    Part {
+                        role: "weight".into(),
+                        dtype: CozyDtype::I8,
+                        shape: vec![64, 128],
+                        chunk: 0,
+                        offset: 12288,
+                        length: 8192,
+                    },
+                    Part {
+                        role: "group_scale".into(),
+                        dtype: CozyDtype::F8_E4M3,
+                        shape: vec![64, 16],
+                        chunk: 0,
+                        offset: 20480,
+                        length: 1024,
+                    },
+                    Part {
+                        role: "scale".into(),
+                        dtype: CozyDtype::F32,
+                        shape: vec![64],
+                        chunk: 0,
+                        offset: 24576,
+                        length: 256,
+                    },
+                ],
+            },
+        };
+        let w4a8_ck = write_folder_ckpt(
+            &dir.path().join("w4a8"),
+            &chunk,
+            vec![w4a8_tensor, norm_tensor],
+            BTreeMap::new(),
+        );
+        let err = build_ideogram46_checkpoint_source(
+            w4a8_ck,
+            "transformer",
+            Arc::new(RwLock::new(LoraSet::empty_arc())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("W4a8ConvRot"),
+            "w4a8 must fail loudly instead of being misclassified as Int8, got: {err}"
+        );
+    }
 }

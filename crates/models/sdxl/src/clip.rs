@@ -408,9 +408,7 @@ impl ClipTextConfig {
     /// Infer exact [`ClipTextConfig`] from a `tensorfs::format::Component` (`text_encoder` or
     /// `text_encoder_2`).
     pub fn from_component(component: &Component) -> Result<Self> {
-        let json: Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| Value::Object(Default::default()));
+        let json = &component.config;
 
         let has_proj = component
             .tensors

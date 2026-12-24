@@ -128,7 +128,7 @@ struct Kron {
 struct AdapterRef {
     #[serde(rename = "ref")]
     reference: String,
-    scale: f64,
+    strength: f64,
     kind: &'static str,
     component: String,
     source_component: String,
@@ -361,7 +361,7 @@ fn plan(
         let trained_on = |name: &str| declared.get(name).and_then(|a| a.trained_on.as_ref()).map(|t| t.component.as_str());
         let mut said = vec![];
         if !selection.strength.is_finite() {
-            return Err(refuse("scale", "adapter strength must be finite"));
+            return Err(refuse("strength", "adapter strength must be finite"));
         }
         // What it adapts, (factor component, base component): the components the selection
         // names; else, with only a factor component named, the base component its layers fit;
@@ -576,7 +576,7 @@ fn plan(
                 }
                 graph.adapters.push(AdapterRef {
                     reference: selection.checkpoint.id(),
-                    scale: selection.strength,
+                    strength: selection.strength,
                     kind: "lora",
                     component: component.clone(),
                     source_component: source_component.clone(),
@@ -628,7 +628,7 @@ pub(crate) fn compose(store: &Store, base: &ObjectRef, selections: &[Selection])
         .collect();
     // Named by what it applies, the components as resolved.
     let rows: Vec<_> = (graph.adapters.iter())
-        .map(|a| serde_json::json!([&a.reference, a.component, a.source_component, a.scale.to_string()]))
+        .map(|a| serde_json::json!([&a.reference, a.component, a.source_component, a.strength.to_string()]))
         .collect();
     let identity = tensorfs::sha256::hex_digest(
         &serde_json_canonicalizer::to_vec(&serde_json::json!([FORMAT, base_ref.id(), rows])).map_err(io::Error::other)?,

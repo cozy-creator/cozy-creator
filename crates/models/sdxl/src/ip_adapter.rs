@@ -179,9 +179,7 @@ pub fn reject_unsupported_ip_adapter_keys<'a>(
 
 /// Reject FaceID / FaceID-PlusV2 / FaceLoRA keys on a `tensorfs::format::Component`.
 pub fn reject_unsupported_ip_adapter_component(component: &Component) -> Result<()> {
-    let json: Value = serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-        .unwrap_or_else(|_| Value::Object(Default::default()));
-    let cfg_class = json.get("_class_name").and_then(Value::as_str);
+    let cfg_class = component.config.get("_class_name").and_then(Value::as_str);
     reject_unsupported_ip_adapter_keys(
         component.tensors.iter().map(|t| t.key.as_str()),
         cfg_class.or(Some(component.class.name.as_str())),
@@ -340,8 +338,7 @@ impl ClipVisionConfig {
 
     /// Infer exact [`ClipVisionConfig`] from a `tensorfs::format::Component`.
     pub fn from_component(component: &Component) -> Result<Self> {
-        let json: Value = serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let json = tensorfs::format::config_value(&component.config);
         let has_proj = component
             .tensors
             .iter()
@@ -991,8 +988,7 @@ impl PerceiverResamplerConfig {
     /// explicitly refusing FaceID / FaceID-PlusV2 checkpoints.
     pub fn from_component(component: &Component) -> Result<Self> {
         reject_unsupported_ip_adapter_component(component)?;
-        let json: Value = serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let json = &component.config;
         let mut cfg = Self::from_tensor_shapes(
             component
                 .tensors

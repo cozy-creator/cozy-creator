@@ -654,7 +654,7 @@ pub struct Ref2vaSegmentInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "regenerate_shot", summary = "Regenerate-2K over a whole shot: its 768p latent upscaled, refined at `resolution` (in overlapping windows past `refine_math.WINDOW_ROWS`), and decoded with its soundtrack.")]
+#[cozy(entrypoint = "regenerate_shot", summary = "Regenerate-2K over a whole shot: its 768p latent upscaled, refined at `resolution` (in overlapping windows past `refine_math.WINDOW_ROWS`), and decoded with its soundtrack.", retired("strength" => "Use `denoise` instead of `strength`."))]
 pub struct RegenerateShotInput {
     #[cozy(staged_media(video))]
     pub video: StagedMedia,
@@ -664,7 +664,7 @@ pub struct RegenerateShotInput {
     #[cozy(choices("768p", "1080p", "1440p", "2160p"), default = "1440p")]
     pub resolution: String,
     #[cozy(default = 0.7)]
-    pub strength: f64,
+    pub denoise: f64,
     #[cozy(type_json = "\"int\"")]
     pub seed: u64,
     #[cozy(choices("draft", "standard", "full"), default = "standard")]
@@ -690,7 +690,7 @@ pub struct RetakeInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "upscale", summary = "A take at 1080p, 1440p or 2160p, its sound kept (UPSCALE.md): its 768p latents upscaled and refined by H3 under the Regenerate LoRA, else its frames, from `prompt`, else the text the latents carry, else its description. A video already that big comes back as it is.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "upscale", summary = "A take at 1080p, 1440p or 2160p, its sound kept (UPSCALE.md): its 768p latents upscaled and refined by H3 under the Regenerate LoRA, else its frames, from `prompt`, else the text the latents carry, else its description. A video already that big comes back as it is.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
 pub struct UpscaleInput {
     #[cozy(type_json = "{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}")]
     pub video: H3VideoTakeInput,
@@ -699,7 +699,7 @@ pub struct UpscaleInput {
     #[cozy(choices("1080p", "1440p", "2160p"), default = "1440p")]
     pub to: String,
     #[cozy(default = 0.7, range(0.7..=0.909), advanced)]
-    pub strength: f64,
+    pub denoise: f64,
 }
 
 const EDIT_SLOTS: &[SlotSpec] = &[
@@ -1537,7 +1537,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "bf16",
         lane: "bf16",
-        module: "minimax_h3.preparation.job",
         export: "BF16",
         fingerprint: "",
         calibrate: None,
@@ -1569,7 +1568,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "bf16_full",
         lane: "bf16-full",
-        module: "minimax_h3.preparation.job",
         export: "BF16_FULL",
         fingerprint: "",
         calibrate: None,
@@ -1601,7 +1599,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "fp8",
         lane: "fp8",
-        module: "minimax_h3.preparation.job",
         export: "FP8",
         fingerprint: "",
         calibrate: None,
@@ -1633,7 +1630,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "minimax_h3.preparation.job",
         export: "INT8",
         fingerprint: "",
         calibrate: None,
@@ -1665,7 +1661,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "nvfp4",
         lane: "nvfp4",
-        module: "minimax_h3.preparation.job",
         export: "NVFP4",
         fingerprint: "",
         calibrate: None,
@@ -1733,7 +1728,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     application: "h3:app",
     entrypoints: ENTRYPOINTS,
     slots: EDIT_SLOTS,
-    parallel_degrees: &[1, 2, 4],
+    parallel_degrees: &[1, 2, 4, 7, 8],
     canvas: None,
     prompting: PromptingSpec {
         dialect: "six_section",

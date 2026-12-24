@@ -1,30 +1,30 @@
 //! Unified MiniMax-H3 joint audio-video DiT forward pass, hoisted AdaLN precompute,
 //! Sol block-sparse INT8 attention, fused `#5260` `modulate_linear` INT8 FFN, shared-fingerprint
-//! dynamic PDD-8 heads + dynamic `dt` Euler updates, and runtime-owned Ulysses Sequence Parallelism
-//! on pure `#[entrypoint]` + `Request<'r>` + `Ops<'g>` (ZERO `HostAuthorSession`, ZERO `RunCtx`).
+//! dynamic PDD-8 heads + canonical `Request::sample_streams` multi-stream Euler updates, and
+//! runtime-owned Ulysses Sequence Parallelism on pure `#[entrypoint]` + `Request<'r>` + `Ops<'g>`
+//! (ZERO `HostAuthorSession`, ZERO `RunCtx`, ZERO manual `req.advance` loops).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::QuantLane;
-use strassen::adapter::{AttentionBackend, AttentionPolicy, QuantPolicy, has_outlier_key_gain};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, has_outlier_key_gain};
 use strassen::author::{
     BiasMode, CheckpointWeightStore, ProbeWeightResolver, derive_manifest_from_graphs,
 };
-use strassen::exec::ulysses::{SequenceSegment, UlyssesRankConfig, UlyssesShardPlan};
 use strassen::exec::WeightEncoding;
+use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::prelude::*;
 use strassen::weights::WeightManifest;
-
-pub use strassen_components::fixture::deterministic_bf16_vec;
+pub use strassen_model::canonical_f32_bits;
+use strassen_model::{UlyssesRowShardPlan, ulysses_broadcast_f32_slices};
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::ref2va::{ClipRows, Ref2VaPackedPlan};
 use crate::{
-    H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, H3SequenceGeometry, MinimaxH3Config,
-    MinimaxH3Error, MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
+    H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
+    MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
 };
 
 /// Sub-step DiT block progress metadata emitted for host liveness heartbeats.
@@ -34,26 +34,6 @@ pub struct H3BlockProgress {
     pub total_steps: usize,
     pub block_idx: usize,
     pub total_blocks: usize,
-}
-
-/// Parse `--lane auto|bf16|int8|fp8|nvfp4` into a standard [`QuantPolicy`].
-pub fn parse_quant_policy(raw: &str) -> Result<QuantPolicy> {
-    strassen_components::manifest::parse_quant_policy(raw)
-        .map_err(|e| MinimaxH3Error::Config(e.to_string()))
-}
-
-/// Human-readable canonical lane label for telemetry JSON.
-pub fn lane_report_name(lane: QuantLane) -> &'static str {
-    match lane {
-        QuantLane::Int8ConvRot => "int8.convrot",
-        QuantLane::Bf16 => "bf16",
-        QuantLane::Fp16 => "fp16",
-        QuantLane::Fp8Rowwise => "fp8.rowwise",
-        QuantLane::Fp8Tensorwise => "fp8.tensorwise",
-        QuantLane::Nvfp4 => "nvfp4",
-        QuantLane::SvdqNvfp4 => "svdq.nvfp4",
-        QuantLane::W4A8ConvRot => "w4a8.convrot",
-    }
 }
 
 /// Data-ward Euler step scale `(1 - sigma_next / sigma) * (1 - t)`, safely returning `0.0`
@@ -67,12 +47,6 @@ pub fn euler_dt(sigma: f32, sigma_next: f32, t: f32) -> f32 {
     }
 }
 
-/// Normalize `-0.0` to `+0.0` and return exact IEEE-754 binary32 bits for timestep lookup keys.
-#[inline]
-pub fn canonical_f32_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() }
-}
-
 /// One contiguous rank-local token segment carrying a uniform `(t_slot, modality_tag)` AdaLN row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct H3PackedSegment {
@@ -80,53 +54,6 @@ pub struct H3PackedSegment {
     pub len: usize,
     pub t_slot: usize,
     pub tag: u8,
-}
-
-/// Build the runtime-owned [`UlyssesShardPlan`] covering MiniMax-H3's 4 packed modalities
-/// (`text | cond_video | audio | target_video`).
-pub fn build_h3_ulysses_shard_plan(
-    rank: UlyssesRankConfig,
-    cfg: &MinimaxH3Config,
-    geom: &H3SequenceGeometry,
-) -> Result<(UlyssesShardPlan, Vec<SequenceSegment>)> {
-    let segs = SequenceSegment::packed(&[
-        ("text", geom.text_tokens),
-        ("cond_video", geom.condition_video_tokens),
-        ("audio", geom.audio_tokens),
-        ("target_video", geom.target_video_tokens),
-    ]);
-    let heads = cfg.num_attention_heads as usize;
-    let hd = cfg.attention_head_dim as usize;
-    let plan = UlyssesShardPlan::new(rank, geom.total_tokens, heads, heads, hd)
-        .map_err(|e| MinimaxH3Error::Geometry(format!("UlyssesShardPlan failed: {e}")))?;
-    Ok((plan, segs))
-}
-
-/// Extract rank-local non-empty [`H3PackedSegment`] spans from an H3 [`UlyssesShardPlan`] and
-/// its packed [`SequenceSegment`] list.
-pub fn local_h3_segments(
-    plan: &UlyssesShardPlan,
-    segs: &[SequenceSegment],
-) -> Vec<H3PackedSegment> {
-    let mut out = Vec::with_capacity(4);
-    for slice in plan.intersect_segments(segs) {
-        if slice.len == 0 {
-            continue;
-        }
-        let (t_slot, tag) = match slice.name.as_str() {
-            "text" => (0usize, H3_TEXT_TAG),
-            "cond_video" => (2usize, H3_VIDEO_TAG),
-            "audio" => (1usize, H3_AUDIO_TAG),
-            _ => (0usize, H3_VIDEO_TAG),
-        };
-        out.push(H3PackedSegment {
-            start: slice.local_offset,
-            len: slice.len,
-            t_slot,
-            tag,
-        });
-    }
-    out
 }
 
 /// Inspect `transformer_blocks.{i}.attn.norm_k.weight` via [`CheckpointWeightStore::read_f32`]
@@ -147,6 +74,15 @@ pub fn detect_outlier_key_blocks(
         .collect()
 }
 
+#[inline]
+fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
+    if ops.dtype(v)? != target {
+        ops.cast(v, target)
+    } else {
+        Ok(v)
+    }
+}
+
 /// Apply `ops.linear` / `ops.linear_bias` casting `x` to match the stored dense weight dtype
 /// when a checkpoint stores boundary projections (`proj_in`, `proj_out`, `audio_proj_*`,
 /// `pdd_proj_out.*`) in strict `F32` while internal blocks run in `BF16`.
@@ -164,7 +100,11 @@ pub fn linear_auto_cast<'g>(
         WeightEncoding::F16 => DType::Fp16,
         _ => x_dt,
     };
-    let x_in = if x_dt != w_dt { ops.cast(x, w_dt)? } else { x };
+    let x_in = if x_dt != w_dt {
+        ops.cast(x, w_dt)?
+    } else {
+        x
+    };
     match bias_mode {
         BiasMode::None => ops.linear(name, x_in, out_features),
         BiasMode::Required => ops.linear_bias(name, x_in, out_features),
@@ -181,11 +121,7 @@ pub fn dynamic_linear_f32<'g>(
     w_f32: Value<'g>,
     b_f32: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
-    let x_f32 = if ops.dtype(x)? != DType::F32 {
-        ops.cast(x, DType::F32)?
-    } else {
-        x
-    };
+    let x_f32 = cast_if_needed(ops, x, DType::F32)?;
     let mm = ops.bmm_nt(x_f32, w_f32)?;
     let sh = ops.shape(mm)?;
     let b_exp = ops.expand(b_f32, &sh)?;
@@ -199,8 +135,7 @@ pub fn forward_h3_token_refiner<'g>(
     cfg: &MinimaxH3Config,
     text_embeds: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
-    let sh = ops.shape(text_embeds)?;
-    let seq = sh[0];
+    let seq = ops.shape(text_embeds)?[0];
     let h = cfg.hidden_size as usize;
     let inner = cfg.attn_inner_dim() as usize;
     let heads = cfg.num_attention_heads as usize;
@@ -254,8 +189,7 @@ pub fn forward_h3_adaln_time_embed<'g>(
 ) -> AuthorResult<(Value<'g>, Value<'g>)> {
     let te = ops.sub("time_embedder");
     let h1 = ops.silu(te.linear_bias("linear_1", sinusoid, cfg.time_embed_hidden_dim as usize)?)?;
-    let temb_silu =
-        ops.silu(te.linear_bias("linear_2", h1, cfg.time_embed_dim as usize)?)?;
+    let temb_silu = ops.silu(te.linear_bias("linear_2", h1, cfg.time_embed_dim as usize)?)?;
     let norm_out_raw = ops
         .sub("norm_out")
         .linear_bias("linear", temb_silu, 2 * cfg.hidden_size as usize)?;
@@ -303,9 +237,12 @@ pub struct H3DitBlockSpec {
 
 impl H3DitBlockSpec {
     fn block_attention_approx(&self, blk_idx: usize) -> Approx {
-        let has_outlier = self.outlier_key_blocks.get(blk_idx).copied().unwrap_or(false);
-        let is_exact = crate::h3_block_is_exact_layer(blk_idx, has_outlier, &self.attn_policy);
-        if is_exact {
+        let has_outlier = self
+            .outlier_key_blocks
+            .get(blk_idx)
+            .copied()
+            .unwrap_or(false);
+        if crate::h3_block_is_exact_layer(blk_idx, has_outlier, &self.attn_policy) {
             return Approx::Exact;
         }
         let is_dense_layer = self.attn_policy.dense_layers.contains(&blk_idx)
@@ -320,17 +257,72 @@ impl H3DitBlockSpec {
 
         if use_sol {
             Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau)
-        } else if matches!(
-            self.attn_policy.backend,
-            AttentionBackend::Int8Mma
-        ) || matches!(
-            self.attn_policy.dense_step_backend,
-            AttentionBackend::Int8Mma
-        ) {
+        } else if matches!(self.attn_policy.backend, AttentionBackend::Int8Mma)
+            || matches!(
+                self.attn_policy.dense_step_backend,
+                AttentionBackend::Int8Mma
+            )
+        {
             Approx::Int8Dense
         } else {
             Approx::Exact
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_h3_block_attention<'g>(
+    blk: &Ops<'g>,
+    cfg: &MinimaxH3Config,
+    spec: &H3DitBlockSpec,
+    n1: Value<'g>,
+    s_r: usize,
+    rope_cos: Value<'g>,
+    rope_sin: Value<'g>,
+    approx: Approx,
+) -> AuthorResult<Value<'g>> {
+    let h = cfg.hidden_size as usize;
+    let inner = cfg.attn_inner_dim() as usize;
+    let heads = cfg.num_attention_heads as usize;
+    let hd = cfg.attention_head_dim as usize;
+
+    let attn = blk.sub("attn");
+    let q = blk.reshape(attn.linear("to_q", n1, inner)?, [1, s_r, heads, hd])?;
+    let k = blk.reshape(attn.linear("to_k", n1, inner)?, [1, s_r, heads, hd])?;
+    let v = blk.reshape(attn.linear("to_v", n1, inner)?, [1, s_r, heads, hd])?;
+    let (q, k) = blk.qk_norm_rope_named(
+        q,
+        k,
+        rope_cos,
+        rope_sin,
+        "attn.norm_q",
+        "attn.norm_k",
+        cfg.qk_norm_eps,
+        false,
+    )?;
+
+    let mut attn_spec = Attn::new(heads, heads, hd).with_approx(approx);
+    if spec.sequence_parallel {
+        attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
+    }
+    let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
+    attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)
+}
+
+fn forward_h3_swiglu_down<'g>(
+    blk: &Ops<'g>,
+    ff0: Value<'g>,
+    ff: usize,
+    h: usize,
+    channel_axis: usize,
+) -> AuthorResult<Value<'g>> {
+    if blk.dtype(ff0)? == DType::Bf16 {
+        blk.sub("ff.net")
+            .swiglu_linear("2", ff0, false, h, BiasMode::None)
+    } else {
+        let up = blk.slice(ff0, channel_axis, 0, ff)?;
+        let gate = blk.slice(ff0, channel_axis, ff, ff)?;
+        blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)
     }
 }
 
@@ -351,9 +343,6 @@ pub fn forward_h3_dit_blocks<'g>(
 ) -> AuthorResult<Value<'g>> {
     let s_r = ops.shape(packed_hidden)?[0];
     let h = cfg.hidden_size as usize;
-    let inner = cfg.attn_inner_dim() as usize;
-    let heads = cfg.num_attention_heads as usize;
-    let hd = cfg.attention_head_dim as usize;
     let ff = cfg.ffn_dim as usize;
     let num_segs = spec.segments.len();
 
@@ -382,103 +371,62 @@ pub fn forward_h3_dit_blocks<'g>(
                     let mut parts = Vec::with_capacity(num_segs);
                     for (seg_idx, seg) in spec.segments.iter().enumerate() {
                         let row = blk.reshape(blk.slice(adaln_blk, 0, seg_idx, 1)?, [6, h])?;
-                        let vec_1h = blk.slice(row, 0, col, 1)?;
-                        parts.push(blk.expand(vec_1h, &[seg.len, h])?);
+                        parts.push(blk.expand(blk.slice(row, 0, col, 1)?, &[seg.len, h])?);
                     }
                     Ok((blk.concat(&parts, 0)?, Rows::Full))
                 };
+                let modulate_folded =
+                    |x: Value<'g>, sh_col: usize, sc_col: usize| -> AuthorResult<Value<'g>> {
+                        let (sh, rows) = build_seg_param(sh_col)?;
+                        let (sc, _) = build_seg_param(sc_col)?;
+                        let x_in = if num_segs == 1 {
+                            blk.reshape(x, [1, s_r, h])?
+                        } else {
+                            x
+                        };
+                        let raw = blk.modulate(
+                            x_in,
+                            &Mod {
+                                shift: Some(sh),
+                                scale: sc,
+                                rows,
+                            },
+                            Norm::rms(NormWeight::None),
+                            cfg.norm_eps,
+                        )?;
+                        if num_segs == 1 {
+                            blk.reshape(raw, [s_r, h])
+                        } else {
+                            Ok(raw)
+                        }
+                    };
+                let gate_res_folded =
+                    |x: Value<'g>, branch: Value<'g>, g_col: usize| -> AuthorResult<Value<'g>> {
+                        let (g, rows) = build_seg_param(g_col)?;
+                        if num_segs == 1 {
+                            let out3 = blk.gate_residual(
+                                blk.reshape(x, [1, s_r, h])?,
+                                blk.reshape(branch, [1, s_r, h])?,
+                                g,
+                                rows,
+                                GateMode::Linear,
+                            )?;
+                            blk.reshape(out3, [s_r, h])
+                        } else {
+                            blk.gate_residual(x, branch, g, rows, GateMode::Linear)
+                        }
+                    };
 
-                let (sh1, rows1) = build_seg_param(0)?;
-                let (sc1, _) = build_seg_param(1)?;
-                let cur_in = if num_segs == 1 {
-                    blk.reshape(cur, [1, s_r, h])?
-                } else {
-                    cur
-                };
-                let n1_raw = blk.modulate(
-                    cur_in,
-                    &Mod {
-                        shift: Some(sh1),
-                        scale: sc1,
-                        rows: rows1,
-                    },
-                    Norm::rms(NormWeight::None),
-                    cfg.norm_eps,
+                let n1 = modulate_folded(cur, 0, 1)?;
+                let o = forward_h3_block_attention(
+                    blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx,
                 )?;
-                let n1 = if num_segs == 1 {
-                    blk.reshape(n1_raw, [s_r, h])?
-                } else {
-                    n1_raw
-                };
-
-                let attn = blk.sub("attn");
-                let q = blk.reshape(attn.linear("to_q", n1, inner)?, [1, s_r, heads, hd])?;
-                let k = blk.reshape(attn.linear("to_k", n1, inner)?, [1, s_r, heads, hd])?;
-                let v = blk.reshape(attn.linear("to_v", n1, inner)?, [1, s_r, heads, hd])?;
-                let (q, k) = blk.qk_norm_rope_named(
-                    q,
-                    k,
-                    rope_cos,
-                    rope_sin,
-                    "attn.norm_q",
-                    "attn.norm_k",
-                    cfg.qk_norm_eps,
-                    false,
-                )?;
-
-                let mut attn_spec = Attn::new(heads, heads, hd).with_approx(approx);
-                if spec.sequence_parallel {
-                    attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
-                }
-                let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
-                let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
-
-                let (g1, rows_g1) = build_seg_param(2)?;
-                let h_mid = if num_segs == 1 {
-                    let h3 = blk.gate_residual(
-                        blk.reshape(cur, [1, s_r, h])?,
-                        blk.reshape(o, [1, s_r, h])?,
-                        g1,
-                        rows_g1,
-                        GateMode::Linear,
-                    )?;
-                    blk.reshape(h3, [s_r, h])?
-                } else {
-                    blk.gate_residual(cur, o, g1, rows_g1, GateMode::Linear)?
-                };
+                let h_mid = gate_res_folded(cur, o, 2)?;
 
                 let ff_out = if spec.ff_stripes <= 1 || s_r < spec.ff_stripes * 64 {
-                    let (sh2, rows2) = build_seg_param(3)?;
-                    let (sc2, _) = build_seg_param(4)?;
-                    let h_in = if num_segs == 1 {
-                        blk.reshape(h_mid, [1, s_r, h])?
-                    } else {
-                        h_mid
-                    };
-                    let n2_raw = blk.modulate(
-                        h_in,
-                        &Mod {
-                            shift: Some(sh2),
-                            scale: sc2,
-                            rows: rows2,
-                        },
-                        Norm::rms(NormWeight::None),
-                        cfg.norm_eps,
-                    )?;
-                    let n2 = if num_segs == 1 {
-                        blk.reshape(n2_raw, [s_r, h])?
-                    } else {
-                        n2_raw
-                    };
+                    let n2 = modulate_folded(h_mid, 3, 4)?;
                     let ff0 = blk.sub("ff.net.0").linear("proj", n2, 2 * ff)?;
-                    if blk.dtype(ff0)? == DType::Bf16 {
-                        blk.sub("ff.net")
-                            .swiglu_linear("2", ff0, false, h, BiasMode::None)?
-                    } else {
-                        let up = blk.slice(ff0, 1, 0, ff)?;
-                        let gate = blk.slice(ff0, 1, ff, ff)?;
-                        blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
-                    }
+                    forward_h3_swiglu_down(blk, ff0, ff, h, 1)?
                 } else {
                     // Row-striped FFN slicing `h_mid` BEFORE `Modulate(norm2)` so EVERY stripe
                     // keeps Pass B `fused_mod_quant` (ZERO BF16 `n2` HBM traffic!) + `SwiGluLinear`
@@ -499,15 +447,12 @@ pub fn forward_h3_dit_blocks<'g>(
                             }
                         }
                         let n2_c = if ov_segs.len() == 1 {
-                            let seg_idx = ov_segs[0].0;
-                            let row = blk.reshape(blk.slice(adaln_blk, 0, seg_idx, 1)?, [6, h])?;
-                            let sh2_c = blk.slice(row, 0, 3, 1)?;
-                            let sc2_c = blk.slice(row, 0, 4, 1)?;
+                            let row = blk.reshape(blk.slice(adaln_blk, 0, ov_segs[0].0, 1)?, [6, h])?;
                             let m3 = blk.modulate(
                                 blk.reshape(h_c, [1, len, h])?,
                                 &Mod {
-                                    shift: Some(sh2_c),
-                                    scale: sc2_c,
+                                    shift: Some(blk.slice(row, 0, 3, 1)?),
+                                    scale: blk.slice(row, 0, 4, 1)?,
                                     rows: Rows::PerBatch,
                                 },
                                 Norm::rms(NormWeight::None),
@@ -523,13 +468,11 @@ pub fn forward_h3_dit_blocks<'g>(
                                 sh_parts.push(blk.expand(blk.slice(row, 0, 3, 1)?, &[ov_len, h])?);
                                 sc_parts.push(blk.expand(blk.slice(row, 0, 4, 1)?, &[ov_len, h])?);
                             }
-                            let sh2_c = blk.concat(&sh_parts, 0)?;
-                            let sc2_c = blk.concat(&sc_parts, 0)?;
                             blk.modulate(
                                 h_c,
                                 &Mod {
-                                    shift: Some(sh2_c),
-                                    scale: sc2_c,
+                                    shift: Some(blk.concat(&sh_parts, 0)?),
+                                    scale: blk.concat(&sc_parts, 0)?,
                                     rows: Rows::Full,
                                 },
                                 Norm::rms(NormWeight::None),
@@ -537,46 +480,23 @@ pub fn forward_h3_dit_blocks<'g>(
                             )?
                         };
                         let ff0_c = blk.sub("ff.net.0").linear("proj", n2_c, 2 * ff)?;
-                        let out_c = if blk.dtype(ff0_c)? == DType::Bf16 {
-                            blk.sub("ff.net")
-                                .swiglu_linear("2", ff0_c, false, h, BiasMode::None)?
-                        } else {
-                            let up = blk.slice(ff0_c, 1, 0, ff)?;
-                            let gate = blk.slice(ff0_c, 1, ff, ff)?;
-                            blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
-                        };
-                        chunks.push(out_c);
+                        chunks.push(forward_h3_swiglu_down(blk, ff0_c, ff, h, 1)?);
                         off += len;
                     }
                     blk.concat(&chunks, 0)?
                 };
-
-                let (g2, rows_g2) = build_seg_param(5)?;
-                return if num_segs == 1 {
-                    let out3 = blk.gate_residual(
-                        blk.reshape(h_mid, [1, s_r, h])?,
-                        blk.reshape(ff_out, [1, s_r, h])?,
-                        g2,
-                        rows_g2,
-                        GateMode::Linear,
-                    )?;
-                    blk.reshape(out3, [s_r, h])
-                } else {
-                    blk.gate_residual(h_mid, ff_out, g2, rows_g2, GateMode::Linear)
-                };
+                return gate_res_folded(h_mid, ff_out, 5);
             }
 
             let mut n1_parts = Vec::with_capacity(num_segs);
             for (seg_idx, seg) in spec.segments.iter().enumerate() {
                 let seg_x = blk.reshape(blk.slice(cur, 0, seg.start, seg.len)?, [1, seg.len, h])?;
                 let row = blk.reshape(blk.slice(adaln_blk, 0, seg_idx, 1)?, [6, h])?;
-                let sh1 = blk.slice(row, 0, 0, 1)?;
-                let sc1 = blk.slice(row, 0, 1, 1)?;
                 let n1_3d = blk.modulate(
                     seg_x,
                     &Mod {
-                        shift: Some(sh1),
-                        scale: sc1,
+                        shift: Some(blk.slice(row, 0, 0, 1)?),
+                        scale: blk.slice(row, 0, 1, 1)?,
                         rows: Rows::PerBatch,
                     },
                     Norm::rms(NormWeight::Plain("norm1")),
@@ -590,68 +510,42 @@ pub fn forward_h3_dit_blocks<'g>(
                 blk.concat(&n1_parts, 0)?
             };
 
-            let attn = blk.sub("attn");
-            let q = blk.reshape(attn.linear("to_q", n1, inner)?, [1, s_r, heads, hd])?;
-            let k = blk.reshape(attn.linear("to_k", n1, inner)?, [1, s_r, heads, hd])?;
-            let v = blk.reshape(attn.linear("to_v", n1, inner)?, [1, s_r, heads, hd])?;
-            let (q, k) = blk.qk_norm_rope_named(
-                q,
-                k,
-                rope_cos,
-                rope_sin,
-                "attn.norm_q",
-                "attn.norm_k",
-                cfg.qk_norm_eps,
-                false,
-            )?;
-
-            let mut attn_spec = Attn::new(heads, heads, hd).with_approx(approx);
-            if spec.sequence_parallel {
-                attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
-            }
-            let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
-            let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
+            let o =
+                forward_h3_block_attention(blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx)?;
 
             // Segment-wise gated attention residual + FFN:
             // - Single-segment (image modes): fused `#5260` `modulate_linear_no_bias` + packed SwiGLU.
             // - Multi-segment (video + audio + text): modulate per segment, concat once, and launch
-            //   `ff.net.0.proj` + `swiglu_packed` + `ff.net.2` ONCE across all tokens (avoiding 3×
-            //   redundant 222 MB weight HBM reads and eliminating split-slice copies).
+            //   `ff.net.0.proj` + `swiglu_packed` + `ff.net.2` ONCE across all tokens.
             if num_segs == 1 {
                 let seg = spec.segments[0];
                 let seg_x = blk.reshape(blk.slice(cur, 0, seg.start, seg.len)?, [1, seg.len, h])?;
                 let seg_o = blk.reshape(blk.slice(o, 0, seg.start, seg.len)?, [1, seg.len, h])?;
                 let row = blk.reshape(blk.slice(adaln_blk, 0, 0, 1)?, [6, h])?;
-                let g1 = blk.slice(row, 0, 2, 1)?;
-                let sh2 = blk.slice(row, 0, 3, 1)?;
-                let sc2 = blk.slice(row, 0, 4, 1)?;
-                let g2 = blk.slice(row, 0, 5, 1)?;
-
-                let h_seg = blk.gate_residual(seg_x, seg_o, g1, Rows::PerBatch, GateMode::Linear)?;
+                let h_seg = blk.gate_residual(
+                    seg_x,
+                    seg_o,
+                    blk.slice(row, 0, 2, 1)?,
+                    Rows::PerBatch,
+                    GateMode::Linear,
+                )?;
                 let ff0 = blk.modulate_linear_no_bias(
                     "ff.net.0.proj",
                     h_seg,
                     &Mod {
-                        shift: Some(sh2),
-                        scale: sc2,
+                        shift: Some(blk.slice(row, 0, 3, 1)?),
+                        scale: blk.slice(row, 0, 4, 1)?,
                         rows: Rows::PerBatch,
                     },
                     Norm::rms(NormWeight::Plain("norm2")),
                     cfg.norm_eps,
                     2 * ff,
                 )?;
-                let ff_out = if blk.dtype(ff0)? == DType::Bf16 {
-                    blk.sub("ff.net")
-                        .swiglu_linear("2", ff0, false, h, BiasMode::None)?
-                } else {
-                    let up = blk.slice(ff0, 2, 0, ff)?;
-                    let gate = blk.slice(ff0, 2, ff, ff)?;
-                    blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
-                };
+                let ff_out = forward_h3_swiglu_down(blk, ff0, ff, h, 2)?;
                 let out_3d = blk.gate_residual(
                     h_seg,
                     ff_out,
-                    g2,
+                    blk.slice(row, 0, 5, 1)?,
                     Rows::PerBatch,
                     GateMode::Linear,
                 )?;
@@ -666,18 +560,18 @@ pub fn forward_h3_dit_blocks<'g>(
                     let seg_o =
                         blk.reshape(blk.slice(o, 0, seg.start, seg.len)?, [1, seg.len, h])?;
                     let row = blk.reshape(blk.slice(adaln_blk, 0, seg_idx, 1)?, [6, h])?;
-                    let g1 = blk.slice(row, 0, 2, 1)?;
-                    let sh2 = blk.slice(row, 0, 3, 1)?;
-                    let sc2 = blk.slice(row, 0, 4, 1)?;
-                    let g2 = blk.slice(row, 0, 5, 1)?;
-
-                    let h_seg =
-                        blk.gate_residual(seg_x, seg_o, g1, Rows::PerBatch, GateMode::Linear)?;
+                    let h_seg = blk.gate_residual(
+                        seg_x,
+                        seg_o,
+                        blk.slice(row, 0, 2, 1)?,
+                        Rows::PerBatch,
+                        GateMode::Linear,
+                    )?;
                     let n2_3d = blk.modulate(
                         h_seg,
                         &Mod {
-                            shift: Some(sh2),
-                            scale: sc2,
+                            shift: Some(blk.slice(row, 0, 3, 1)?),
+                            scale: blk.slice(row, 0, 4, 1)?,
                             rows: Rows::PerBatch,
                         },
                         Norm::rms(NormWeight::Plain("norm2")),
@@ -685,36 +579,24 @@ pub fn forward_h3_dit_blocks<'g>(
                     )?;
                     h_segs.push(h_seg);
                     n2_parts.push(blk.reshape(n2_3d, [seg.len, h])?);
-                    g2_parts.push(g2);
+                    g2_parts.push(blk.slice(row, 0, 5, 1)?);
                 }
                 let n2 = blk.concat(&n2_parts, 0)?;
                 let ff_out = if spec.ff_stripes <= 1 || s_r < spec.ff_stripes * 64 {
                     let ff0 = blk.sub("ff.net.0").linear("proj", n2, 2 * ff)?;
-                    if blk.dtype(ff0)? == DType::Bf16 {
-                        blk.sub("ff.net")
-                            .swiglu_linear("2", ff0, false, h, BiasMode::None)?
-                    } else {
-                        let up = blk.slice(ff0, 1, 0, ff)?;
-                        let gate = blk.slice(ff0, 1, ff, ff)?;
-                        blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
-                    }
+                    forward_h3_swiglu_down(blk, ff0, ff, h, 1)?
                 } else {
                     let chunk = s_r.div_ceil(spec.ff_stripes);
                     let mut chunks = Vec::with_capacity(spec.ff_stripes);
                     let mut off = 0usize;
                     while off < s_r {
                         let len = (s_r - off).min(chunk);
-                        let n2_c = blk.slice(n2, 0, off, len)?;
-                        let ff0_c = blk.sub("ff.net.0").linear("proj", n2_c, 2 * ff)?;
-                        let out_c = if blk.dtype(ff0_c)? == DType::Bf16 {
-                            blk.sub("ff.net")
-                                .swiglu_linear("2", ff0_c, false, h, BiasMode::None)?
-                        } else {
-                            let up = blk.slice(ff0_c, 1, 0, ff)?;
-                            let gate = blk.slice(ff0_c, 1, ff, ff)?;
-                            blk.sub("ff.net").linear("2", blk.silu_mul(gate, up)?, h)?
-                        };
-                        chunks.push(out_c);
+                        let ff0_c = blk.sub("ff.net.0").linear(
+                            "proj",
+                            blk.slice(n2, 0, off, len)?,
+                            2 * ff,
+                        )?;
+                        chunks.push(forward_h3_swiglu_down(blk, ff0_c, ff, h, 1)?);
                         off += len;
                     }
                     blk.concat(&chunks, 0)?
@@ -739,6 +621,41 @@ pub fn forward_h3_dit_blocks<'g>(
         })?;
     }
     Ok(cur)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_h3_modality_velocity_f32<'g>(
+    ops: &Ops<'g>,
+    cfg: &MinimaxH3Config,
+    hidden_rows: Value<'g>,
+    num_rows: usize,
+    norm_out_step: Value<'g>,
+    norm_row_idx: usize,
+    proj_name: &str,
+    out_dim: usize,
+    pdd_head: Option<(Value<'g>, Value<'g>)>,
+) -> AuthorResult<Value<'g>> {
+    let h = cfg.hidden_size as usize;
+    let row = ops.reshape(ops.slice(norm_out_step, 0, norm_row_idx, 1)?, [2, h])?;
+    let norm_h = ops.reshape(
+        ops.modulate(
+            ops.reshape(hidden_rows, [1, num_rows, h])?,
+            &Mod {
+                shift: Some(ops.slice(row, 0, 0, 1)?),
+                scale: ops.slice(row, 0, 1, 1)?,
+                rows: Rows::PerBatch,
+            },
+            Norm::rms(NormWeight::Plain("norm_out.norm")),
+            cfg.final_norm_eps,
+        )?,
+        [num_rows, h],
+    )?;
+    if let Some((w, b)) = pdd_head {
+        dynamic_linear_f32(ops, norm_h, w, b)
+    } else {
+        let pred = linear_auto_cast(ops, proj_name, norm_h, out_dim, BiasMode::Required)?;
+        cast_if_needed(ops, pred, DType::F32)
+    }
 }
 
 /// Rank-local modality token counts for [`forward_h3_video_dit_step`].
@@ -781,42 +698,25 @@ pub fn forward_h3_video_dit_step<'g>(
     if let Some(txt) = refined_text
         && spec.text_len > 0
     {
-        let txt_cast = if ops.dtype(txt)? != act_dtype {
-            ops.cast(txt, act_dtype)?
-        } else {
-            txt
-        };
-        packed_parts.push(txt_cast);
+        packed_parts.push(cast_if_needed(ops, txt, act_dtype)?);
     }
     if let Some(cond) = cond_video_f32
         && spec.cond_video_len > 0
     {
         let c_h = linear_auto_cast(ops, "proj_in", cond, h, BiasMode::Required)?;
-        packed_parts.push(if ops.dtype(c_h)? != act_dtype {
-            ops.cast(c_h, act_dtype)?
-        } else {
-            c_h
-        });
+        packed_parts.push(cast_if_needed(ops, c_h, act_dtype)?);
     }
     let audio_offset = packed_parts
         .iter()
         .try_fold(0usize, |acc, &v| Ok::<_, AuthorError>(acc + ops.shape(v)?[0]))?;
     if spec.audio_len > 0 {
         let a_h = linear_auto_cast(ops, "audio_proj_in", audio_state_f32, h, BiasMode::Required)?;
-        packed_parts.push(if ops.dtype(a_h)? != act_dtype {
-            ops.cast(a_h, act_dtype)?
-        } else {
-            a_h
-        });
+        packed_parts.push(cast_if_needed(ops, a_h, act_dtype)?);
     }
     let video_offset = audio_offset + spec.audio_len;
     if spec.target_video_len > 0 {
         let v_h = linear_auto_cast(ops, "proj_in", video_state_f32, h, BiasMode::Required)?;
-        packed_parts.push(if ops.dtype(v_h)? != act_dtype {
-            ops.cast(v_h, act_dtype)?
-        } else {
-            v_h
-        });
+        packed_parts.push(cast_if_needed(ops, v_h, act_dtype)?);
     }
 
     let packed_in = if packed_parts.len() == 1 {
@@ -835,73 +735,36 @@ pub fn forward_h3_video_dit_step<'g>(
     )?;
 
     let next_video = if spec.target_video_len > 0 {
-        let v_row = ops.reshape(ops.slice(norm_out_step, 0, 0, 1)?, [2, h])?;
-        let v_sh = ops.slice(v_row, 0, 0, 1)?;
-        let v_sc = ops.slice(v_row, 0, 1, 1)?;
-        let v_h = ops.reshape(
-            ops.slice(hidden, 0, video_offset, spec.target_video_len)?,
-            [1, spec.target_video_len, h],
+        let v_rows = ops.slice(hidden, 0, video_offset, spec.target_video_len)?;
+        let v_pred_f32 = project_h3_modality_velocity_f32(
+            ops,
+            cfg,
+            v_rows,
+            spec.target_video_len,
+            norm_out_step,
+            0,
+            "proj_out",
+            v_dim,
+            pdd_heads.map(|(vw, vb, _, _)| (vw, vb)),
         )?;
-        let v_norm = ops.reshape(
-            ops.modulate(
-                v_h,
-                &Mod {
-                    shift: Some(v_sh),
-                    scale: v_sc,
-                    rows: Rows::PerBatch,
-                },
-                Norm::rms(NormWeight::Plain("norm_out.norm")),
-                cfg.final_norm_eps,
-            )?,
-            [spec.target_video_len, h],
-        )?;
-        let v_pred_f32 = if let Some((vw, vb, _, _)) = pdd_heads {
-            dynamic_linear_f32(ops, v_norm, vw, vb)?
-        } else {
-            let v_pred = linear_auto_cast(ops, "proj_out", v_norm, v_dim, BiasMode::Required)?;
-            if ops.dtype(v_pred)? != DType::F32 {
-                ops.cast(v_pred, DType::F32)?
-            } else {
-                v_pred
-            }
-        };
         ops.add(video_state_f32, ops.scale_by(v_pred_f32, dt_video)?)?
     } else {
         video_state_f32
     };
 
     let next_audio = if spec.audio_len > 0 {
-        let a_row = ops.reshape(ops.slice(norm_out_step, 0, 1, 1)?, [2, h])?;
-        let a_sh = ops.slice(a_row, 0, 0, 1)?;
-        let a_sc = ops.slice(a_row, 0, 1, 1)?;
-        let a_h = ops.reshape(
-            ops.slice(hidden, 0, audio_offset, spec.audio_len)?,
-            [1, spec.audio_len, h],
+        let a_rows = ops.slice(hidden, 0, audio_offset, spec.audio_len)?;
+        let a_pred_f32 = project_h3_modality_velocity_f32(
+            ops,
+            cfg,
+            a_rows,
+            spec.audio_len,
+            norm_out_step,
+            1,
+            "audio_proj_out",
+            a_dim,
+            pdd_heads.map(|(_, _, aw, ab)| (aw, ab)),
         )?;
-        let a_norm = ops.reshape(
-            ops.modulate(
-                a_h,
-                &Mod {
-                    shift: Some(a_sh),
-                    scale: a_sc,
-                    rows: Rows::PerBatch,
-                },
-                Norm::rms(NormWeight::Plain("norm_out.norm")),
-                cfg.final_norm_eps,
-            )?,
-            [spec.audio_len, h],
-        )?;
-        let a_pred_f32 = if let Some((_, _, aw, ab)) = pdd_heads {
-            dynamic_linear_f32(ops, a_norm, aw, ab)?
-        } else {
-            let a_pred =
-                linear_auto_cast(ops, "audio_proj_out", a_norm, a_dim, BiasMode::Required)?;
-            if ops.dtype(a_pred)? != DType::F32 {
-                ops.cast(a_pred, DType::F32)?
-            } else {
-                a_pred
-            }
-        };
         ops.add(audio_state_f32, ops.scale_by(a_pred_f32, dt_audio)?)?
     } else {
         audio_state_f32
@@ -932,24 +795,27 @@ pub fn forward_h3_project_static_rows<'g>(
 ) -> AuthorResult<Value<'g>> {
     let h = cfg.hidden_size as usize;
     let refined_text = match text_embeds {
-        Some(t) => {
-            let r = forward_h3_token_refiner(ops, cfg, t)?;
-            Some(if ops.dtype(r)? != act_dtype { ops.cast(r, act_dtype)? } else { r })
-        }
+        Some(t) => Some(cast_if_needed(
+            ops,
+            forward_h3_token_refiner(ops, cfg, t)?,
+            act_dtype,
+        )?),
         None => None,
     };
     let cond_v_h = match cond_video_f32 {
-        Some(cv) => {
-            let p = linear_auto_cast(ops, "proj_in", cv, h, BiasMode::Required)?;
-            Some(if ops.dtype(p)? != act_dtype { ops.cast(p, act_dtype)? } else { p })
-        }
+        Some(cv) => Some(cast_if_needed(
+            ops,
+            linear_auto_cast(ops, "proj_in", cv, h, BiasMode::Required)?,
+            act_dtype,
+        )?),
         None => None,
     };
     let cond_a_h = match cond_audio_f32 {
-        Some(ca) => {
-            let p = linear_auto_cast(ops, "audio_proj_in", ca, h, BiasMode::Required)?;
-            Some(if ops.dtype(p)? != act_dtype { ops.cast(p, act_dtype)? } else { p })
-        }
+        Some(ca) => Some(cast_if_needed(
+            ops,
+            linear_auto_cast(ops, "audio_proj_in", ca, h, BiasMode::Required)?,
+            act_dtype,
+        )?),
         None => None,
     };
 
@@ -995,7 +861,7 @@ pub fn forward_h3_project_static_rows<'g>(
     }
 }
 
-/// One contiguous source run assembling rank-local `packed_hidden` in [`forward_h3_ref2va_dit_step`].
+/// One contiguous source run assembling rank-local `packed_hidden` in [`forward_h3_ref2va_dit_velocities`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H3PackRun {
     Static { offset: usize, len: usize },
@@ -1004,7 +870,7 @@ pub enum H3PackRun {
     Pad { len: usize },
 }
 
-/// Generalized per-step spec for [`forward_h3_ref2va_dit_step`] supporting arbitrary Ref2VA /
+/// Generalized per-step spec for [`forward_h3_ref2va_dit_velocities`] supporting arbitrary Ref2VA /
 /// FL2VA / edit-plate / continuation / retake / Ulysses sequence layouts.
 #[derive(Debug, Clone)]
 pub struct H3Ref2VaStepSpec {
@@ -1016,11 +882,42 @@ pub struct H3Ref2VaStepSpec {
     pub update_audio: bool,
 }
 
-/// Generalized on-device MiniMax-H3 Ref2VA/FL2VA denoising step (`Ops<'g>`) over arbitrary
-/// interleaved condition + target + Ulysses-sharded packed layouts with dynamic `dt` scalars and
-/// optional dynamic PDD-8 heads (shared `GraphFingerprint` across all steps in a regime!).
+fn concat_hidden_spans<'g>(
+    ops: &Ops<'g>,
+    hidden: Value<'g>,
+    spans: &[(usize, usize)],
+) -> AuthorResult<Value<'g>> {
+    let mut slices = Vec::with_capacity(spans.len());
+    for &(start, len) in spans {
+        slices.push(ops.slice(hidden, 0, start, len)?);
+    }
+    if slices.len() == 1 {
+        Ok(slices[0])
+    } else {
+        ops.concat(&slices, 0)
+    }
+}
+
+#[inline]
+fn slice_rows_if_needed<'g>(
+    ops: &Ops<'g>,
+    src: Value<'g>,
+    offset: usize,
+    len: usize,
+) -> AuthorResult<Value<'g>> {
+    let total = ops.shape(src)?[0];
+    if offset == 0 && len == total {
+        Ok(src)
+    } else {
+        ops.slice(src, 0, offset, len)
+    }
+}
+
+/// Generalized on-device MiniMax-H3 Ref2VA/FL2VA velocity predictor (`Ops<'g>`) over arbitrary
+/// interleaved condition + target + Ulysses-sharded packed layouts, returning optional FP32
+/// `(video_velocity, audio_velocity)` directly consumed by [`Request::sample_streams`].
 #[allow(clippy::too_many_arguments)]
-pub fn forward_h3_ref2va_dit_step<'g>(
+pub fn forward_h3_ref2va_dit_velocities<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     spec: &H3Ref2VaStepSpec,
@@ -1032,10 +929,9 @@ pub fn forward_h3_ref2va_dit_step<'g>(
     norm_out_step: Value<'g>,
     rope_cos: Value<'g>,
     rope_sin: Value<'g>,
-    dt_video: Value<'g>,
-    dt_audio: Value<'g>,
-    pdd_heads: Option<(Value<'g>, Value<'g>, Value<'g>, Value<'g>)>,
-) -> AuthorResult<(Value<'g>, Value<'g>)> {
+    pdd_video_head: Option<(Value<'g>, Value<'g>)>,
+    pdd_audio_head: Option<(Value<'g>, Value<'g>)>,
+) -> AuthorResult<(Option<Value<'g>>, Option<Value<'g>>)> {
     let act_dtype = ops.dtype(adaln_step)?;
     let h = cfg.hidden_size as usize;
     let v_dim = cfg.video_patch_dim() as usize;
@@ -1043,75 +939,57 @@ pub fn forward_h3_ref2va_dit_step<'g>(
 
     let tv_h = if spec.target_video_len > 0 {
         let p = linear_auto_cast(ops, "proj_in", video_state_f32, h, BiasMode::Required)?;
-        Some(if ops.dtype(p)? != act_dtype { ops.cast(p, act_dtype)? } else { p })
+        Some(cast_if_needed(ops, p, act_dtype)?)
     } else {
         None
     };
     let ta_h = if spec.target_audio_len > 0 {
         let p = linear_auto_cast(ops, "audio_proj_in", audio_state_f32, h, BiasMode::Required)?;
-        Some(if ops.dtype(p)? != act_dtype { ops.cast(p, act_dtype)? } else { p })
+        Some(cast_if_needed(ops, p, act_dtype)?)
     } else {
         None
     };
 
+    let missing = |msg: &str| AuthorError::InvalidOp {
+        op: "h3_ref2va_step".into(),
+        detail: msg.into(),
+    };
     let mut packed_parts = Vec::with_capacity(spec.pack_runs.len());
     let mut cursor = 0usize;
     let mut tv_out_spans: Vec<(usize, usize)> = Vec::new();
     let mut ta_out_spans: Vec<(usize, usize)> = Vec::new();
 
     for &run in &spec.pack_runs {
-        match run {
-            H3PackRun::Static { offset, len } => {
-                let s = static_packed.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_ref2va_step".into(),
-                    detail: "H3PackRun::Static requires static_packed".into(),
-                })?;
-                let total = ops.shape(s)?[0];
-                packed_parts.push(if offset == 0 && len == total {
-                    s
-                } else {
-                    ops.slice(s, 0, offset, len)?
-                });
-                cursor += len;
-            }
+        let (src, offset, len) = match run {
+            H3PackRun::Static { offset, len } => (
+                static_packed.ok_or_else(|| missing("H3PackRun::Static requires static_packed"))?,
+                offset,
+                len,
+            ),
             H3PackRun::TargetAudio { offset, len } => {
-                let a = ta_h.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_ref2va_step".into(),
-                    detail: "H3PackRun::TargetAudio with target_audio_len == 0".into(),
-                })?;
-                let total = ops.shape(a)?[0];
-                packed_parts.push(if offset == 0 && len == total {
-                    a
-                } else {
-                    ops.slice(a, 0, offset, len)?
-                });
                 ta_out_spans.push((cursor, len));
-                cursor += len;
+                (
+                    ta_h.ok_or_else(|| missing("H3PackRun::TargetAudio with target_audio_len == 0"))?,
+                    offset,
+                    len,
+                )
             }
             H3PackRun::TargetVideo { offset, len } => {
-                let v = tv_h.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_ref2va_step".into(),
-                    detail: "H3PackRun::TargetVideo with target_video_len == 0".into(),
-                })?;
-                let total = ops.shape(v)?[0];
-                packed_parts.push(if offset == 0 && len == total {
-                    v
-                } else {
-                    ops.slice(v, 0, offset, len)?
-                });
                 tv_out_spans.push((cursor, len));
-                cursor += len;
+                (
+                    tv_h.ok_or_else(|| missing("H3PackRun::TargetVideo with target_video_len == 0"))?,
+                    offset,
+                    len,
+                )
             }
-            H3PackRun::Pad { len } => {
-                let z = pad_zeros.ok_or_else(|| AuthorError::InvalidOp {
-                    op: "h3_ref2va_step".into(),
-                    detail: "H3PackRun::Pad requires pad_zeros".into(),
-                })?;
-                let total = ops.shape(z)?[0];
-                packed_parts.push(if len == total { z } else { ops.slice(z, 0, 0, len)? });
-                cursor += len;
-            }
-        }
+            H3PackRun::Pad { len } => (
+                pad_zeros.ok_or_else(|| missing("H3PackRun::Pad requires pad_zeros"))?,
+                0,
+                len,
+            ),
+        };
+        packed_parts.push(slice_rows_if_needed(ops, src, offset, len)?);
+        cursor += len;
     }
 
     let packed_in = if packed_parts.len() == 1 {
@@ -1129,96 +1007,45 @@ pub fn forward_h3_ref2va_dit_step<'g>(
         rope_sin,
     )?;
 
-    let next_video = if spec.target_video_len > 0 && spec.update_video {
-        let mut v_slices = Vec::with_capacity(tv_out_spans.len());
-        for &(start, len) in &tv_out_spans {
-            v_slices.push(ops.slice(hidden, 0, start, len)?);
-        }
-        let v_h = if v_slices.len() == 1 {
-            v_slices[0]
-        } else {
-            ops.concat(&v_slices, 0)?
-        };
-        let v_h_3d = ops.reshape(v_h, [1, spec.target_video_len, h])?;
-        let v_row = ops.reshape(ops.slice(norm_out_step, 0, 0, 1)?, [2, h])?;
-        let v_sh = ops.slice(v_row, 0, 0, 1)?;
-        let v_sc = ops.slice(v_row, 0, 1, 1)?;
-        let v_norm = ops.reshape(
-            ops.modulate(
-                v_h_3d,
-                &Mod {
-                    shift: Some(v_sh),
-                    scale: v_sc,
-                    rows: Rows::PerBatch,
-                },
-                Norm::rms(NormWeight::Plain("norm_out.norm")),
-                cfg.final_norm_eps,
-            )?,
-            [spec.target_video_len, h],
-        )?;
-        let v_pred_f32 = if let Some((vw, vb, _, _)) = pdd_heads {
-            dynamic_linear_f32(ops, v_norm, vw, vb)?
-        } else {
-            let v_pred = linear_auto_cast(ops, "proj_out", v_norm, v_dim, BiasMode::Required)?;
-            if ops.dtype(v_pred)? != DType::F32 {
-                ops.cast(v_pred, DType::F32)?
-            } else {
-                v_pred
-            }
-        };
-        ops.add(video_state_f32, ops.scale_by(v_pred_f32, dt_video)?)?
+    let v_pred = if spec.target_video_len > 0 && spec.update_video {
+        let v_h = concat_hidden_spans(ops, hidden, &tv_out_spans)?;
+        Some(project_h3_modality_velocity_f32(
+            ops,
+            cfg,
+            v_h,
+            spec.target_video_len,
+            norm_out_step,
+            0,
+            "proj_out",
+            v_dim,
+            pdd_video_head,
+        )?)
     } else {
-        video_state_f32
+        None
     };
 
-    let next_audio = if spec.target_audio_len > 0 && spec.update_audio {
-        let mut a_slices = Vec::with_capacity(ta_out_spans.len());
-        for &(start, len) in &ta_out_spans {
-            a_slices.push(ops.slice(hidden, 0, start, len)?);
-        }
-        let a_h = if a_slices.len() == 1 {
-            a_slices[0]
-        } else {
-            ops.concat(&a_slices, 0)?
-        };
-        let a_h_3d = ops.reshape(a_h, [1, spec.target_audio_len, h])?;
-        let a_row = ops.reshape(ops.slice(norm_out_step, 0, 1, 1)?, [2, h])?;
-        let a_sh = ops.slice(a_row, 0, 0, 1)?;
-        let a_sc = ops.slice(a_row, 0, 1, 1)?;
-        let a_norm = ops.reshape(
-            ops.modulate(
-                a_h_3d,
-                &Mod {
-                    shift: Some(a_sh),
-                    scale: a_sc,
-                    rows: Rows::PerBatch,
-                },
-                Norm::rms(NormWeight::Plain("norm_out.norm")),
-                cfg.final_norm_eps,
-            )?,
-            [spec.target_audio_len, h],
-        )?;
-        let a_pred_f32 = if let Some((_, _, aw, ab)) = pdd_heads {
-            dynamic_linear_f32(ops, a_norm, aw, ab)?
-        } else {
-            let a_pred =
-                linear_auto_cast(ops, "audio_proj_out", a_norm, a_dim, BiasMode::Required)?;
-            if ops.dtype(a_pred)? != DType::F32 {
-                ops.cast(a_pred, DType::F32)?
-            } else {
-                a_pred
-            }
-        };
-        ops.add(audio_state_f32, ops.scale_by(a_pred_f32, dt_audio)?)?
+    let a_pred = if spec.target_audio_len > 0 && spec.update_audio {
+        let a_h = concat_hidden_spans(ops, hidden, &ta_out_spans)?;
+        Some(project_h3_modality_velocity_f32(
+            ops,
+            cfg,
+            a_h,
+            spec.target_audio_len,
+            norm_out_step,
+            1,
+            "audio_proj_out",
+            a_dim,
+            pdd_audio_head,
+        )?)
     } else {
-        audio_state_f32
+        None
     };
 
-    Ok((next_video, next_audio))
+    Ok((v_pred, a_pred))
 }
 
 // ============================================================================
-// Unified Ref2VA / FL2VA / Ulysses Denoising Driver on `HostAuthorSession`
+// Unified Ref2VA / FL2VA / Ulysses Denoising Driver via `Request::sample_streams`
 // ============================================================================
 
 #[derive(Clone)]
@@ -1227,48 +1054,51 @@ struct LocalRef2VaStage {
     global_seq: usize,
     static_runs: Vec<H3StaticRun>,
     pack_runs: Vec<H3PackRun>,
-    local_target_v_runs: Vec<(usize, usize)>,
-    local_target_a_runs: Vec<(usize, usize)>,
-    target_v_len: usize,
-    target_a_len: usize,
+    video_shard: UlyssesRowShardPlan,
+    audio_shard: UlyssesRowShardPlan,
     pad_len: usize,
     local_packed_range: (usize, usize),
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
-    /// Per-rank target video & audio row counts (for ragged NCCL gather).
-    rank_v_counts: Vec<usize>,
-    rank_a_counts: Vec<usize>,
-    /// Per-rank `(start_in_target_slice, len)` runs across ALL ranks (for gather reassembly).
-    all_rank_v_runs: Vec<Vec<(usize, usize)>>,
-    all_rank_a_runs: Vec<Vec<(usize, usize)>>,
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 enum PackedKind {
-    Text(usize),
-    CondVideo(usize),
-    CondAudio(usize),
-    TargetAudio(usize),
-    TargetVideo(usize),
+    Static(H3StaticRun),
+    TargetAudio,
+    TargetVideo,
 }
 
-fn build_local_target_runs(indices: &[usize], lo: usize, hi: usize) -> (Vec<(usize, usize)>, usize) {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut total = 0usize;
-    for (local_i, &packed_idx) in indices.iter().enumerate() {
-        if packed_idx >= lo && packed_idx < hi {
-            if let Some(last) = runs.last_mut()
-                && last.0 + last.1 == local_i
-            {
-                last.1 += 1;
+fn push_static_run(
+    static_runs: &mut Vec<H3StaticRun>,
+    pack_runs: &mut Vec<H3PackRun>,
+    static_cursor: &mut usize,
+    run: H3StaticRun,
+) {
+    let extended = match (static_runs.last_mut(), run) {
+        (Some(H3StaticRun::Text { offset, len }), H3StaticRun::Text { offset: idx, .. })
+        | (Some(H3StaticRun::CondVideo { offset, len }), H3StaticRun::CondVideo { offset: idx, .. })
+        | (Some(H3StaticRun::CondAudio { offset, len }), H3StaticRun::CondAudio { offset: idx, .. })
+            if *offset + *len == idx =>
+        {
+            if let Some(H3PackRun::Static { len: plen, .. }) = pack_runs.last_mut() {
+                *len += 1;
+                *plen += 1;
+                true
             } else {
-                runs.push((local_i, 1));
+                false
             }
-            total += 1;
         }
+        _ => false,
+    };
+    if !extended {
+        static_runs.push(run);
+        pack_runs.push(H3PackRun::Static {
+            offset: *static_cursor,
+            len: 1,
+        });
     }
-    (runs, total)
+    *static_cursor += 1;
 }
 
 fn build_local_ref2va_stage(
@@ -1277,93 +1107,46 @@ fn build_local_ref2va_stage(
     rank_cfg: UlyssesRankConfig,
 ) -> Result<LocalRef2VaStage> {
     let global_seq = plan.total_tokens();
-    let ws = rank_cfg.world_size.max(1);
-    let rank = rank_cfg.rank;
-    let s_r = global_seq.div_ceil(ws);
-    let r_start = (rank * s_r).min(global_seq);
-    let r_end = ((rank + 1) * s_r).min(global_seq);
-    let valid_local = r_end.saturating_sub(r_start);
-    let pad_len = s_r.saturating_sub(valid_local);
+    let tv_indices = &plan.video_indices[plan.num_condition_video_rows..];
+    let ta_indices = &plan.audio_indices[plan.num_condition_audio_rows..];
+    let video_shard = UlyssesRowShardPlan::build(global_seq, rank_cfg, tv_indices);
+    let audio_shard = UlyssesRowShardPlan::build(global_seq, rank_cfg, ta_indices);
+    let s_r = video_shard.s_r;
+    let (r_start, r_end) = video_shard.local_range;
+    let pad_len = video_shard.pad_len;
 
     let mut row_kind: Vec<Option<PackedKind>> = vec![None; global_seq];
     for (i, &p) in plan.text_indices.iter().enumerate() {
-        row_kind[p] = Some(PackedKind::Text(i));
+        row_kind[p] = Some(PackedKind::Static(H3StaticRun::Text { offset: i, len: 1 }));
     }
     for (i, &p) in plan.video_indices.iter().enumerate() {
         row_kind[p] = Some(if i < plan.num_condition_video_rows {
-            PackedKind::CondVideo(i)
+            PackedKind::Static(H3StaticRun::CondVideo { offset: i, len: 1 })
         } else {
-            PackedKind::TargetVideo(i - plan.num_condition_video_rows)
+            PackedKind::TargetVideo
         });
     }
     for (i, &p) in plan.audio_indices.iter().enumerate() {
         row_kind[p] = Some(if i < plan.num_condition_audio_rows {
-            PackedKind::CondAudio(i)
+            PackedKind::Static(H3StaticRun::CondAudio { offset: i, len: 1 })
         } else {
-            PackedKind::TargetAudio(i - plan.num_condition_audio_rows)
+            PackedKind::TargetAudio
         });
     }
 
     let mut static_runs: Vec<H3StaticRun> = Vec::new();
     let mut pack_runs: Vec<H3PackRun> = Vec::new();
-    let mut static_cursor = 0usize;
-    let mut tv_cursor = 0usize;
-    let mut ta_cursor = 0usize;
+    let (mut static_cursor, mut tv_cursor, mut ta_cursor) = (0usize, 0usize, 0usize);
 
     for pos in r_start..r_end {
         let kind = row_kind[pos].ok_or_else(|| {
             MinimaxH3Error::Geometry(format!("Ref2VaPackedPlan unassigned packed row {pos}"))
         })?;
         match kind {
-            PackedKind::Text(idx) => {
-                if let Some(H3StaticRun::Text { offset, len }) = static_runs.last_mut()
-                    && *offset + *len == idx
-                    && let Some(H3PackRun::Static { len: plen, .. }) = pack_runs.last_mut()
-                {
-                    *len += 1;
-                    *plen += 1;
-                } else {
-                    static_runs.push(H3StaticRun::Text { offset: idx, len: 1 });
-                    pack_runs.push(H3PackRun::Static {
-                        offset: static_cursor,
-                        len: 1,
-                    });
-                }
-                static_cursor += 1;
+            PackedKind::Static(srun) => {
+                push_static_run(&mut static_runs, &mut pack_runs, &mut static_cursor, srun);
             }
-            PackedKind::CondVideo(idx) => {
-                if let Some(H3StaticRun::CondVideo { offset, len }) = static_runs.last_mut()
-                    && *offset + *len == idx
-                    && let Some(H3PackRun::Static { len: plen, .. }) = pack_runs.last_mut()
-                {
-                    *len += 1;
-                    *plen += 1;
-                } else {
-                    static_runs.push(H3StaticRun::CondVideo { offset: idx, len: 1 });
-                    pack_runs.push(H3PackRun::Static {
-                        offset: static_cursor,
-                        len: 1,
-                    });
-                }
-                static_cursor += 1;
-            }
-            PackedKind::CondAudio(idx) => {
-                if let Some(H3StaticRun::CondAudio { offset, len }) = static_runs.last_mut()
-                    && *offset + *len == idx
-                    && let Some(H3PackRun::Static { len: plen, .. }) = pack_runs.last_mut()
-                {
-                    *len += 1;
-                    *plen += 1;
-                } else {
-                    static_runs.push(H3StaticRun::CondAudio { offset: idx, len: 1 });
-                    pack_runs.push(H3PackRun::Static {
-                        offset: static_cursor,
-                        len: 1,
-                    });
-                }
-                static_cursor += 1;
-            }
-            PackedKind::TargetAudio(_) => {
+            PackedKind::TargetAudio => {
                 if let Some(H3PackRun::TargetAudio { len, .. }) = pack_runs.last_mut() {
                     *len += 1;
                 } else {
@@ -1374,7 +1157,7 @@ fn build_local_ref2va_stage(
                 }
                 ta_cursor += 1;
             }
-            PackedKind::TargetVideo(_) => {
+            PackedKind::TargetVideo => {
                 if let Some(H3PackRun::TargetVideo { len, .. }) = pack_runs.last_mut() {
                     *len += 1;
                 } else {
@@ -1391,23 +1174,6 @@ fn build_local_ref2va_stage(
         pack_runs.push(H3PackRun::Pad { len: pad_len });
     }
 
-    let tv_indices = &plan.video_indices[plan.num_condition_video_rows..];
-    let ta_indices = &plan.audio_indices[plan.num_condition_audio_rows..];
-    let mut all_rank_v_runs = Vec::with_capacity(ws);
-    let mut all_rank_a_runs = Vec::with_capacity(ws);
-    let mut rank_v_counts = Vec::with_capacity(ws);
-    let mut rank_a_counts = Vec::with_capacity(ws);
-    for r in 0..ws {
-        let lo = (r * s_r).min(global_seq);
-        let hi = ((r + 1) * s_r).min(global_seq);
-        let (vr, vl) = build_local_target_runs(tv_indices, lo, hi);
-        let (ar, al) = build_local_target_runs(ta_indices, lo, hi);
-        all_rank_v_runs.push(vr);
-        rank_v_counts.push(vl);
-        all_rank_a_runs.push(ar);
-        rank_a_counts.push(al);
-    }
-
     // Build rank-local partial RoPE tables `[s_r, rotary_dim / 2]` (identity on pad rows).
     let mut local_pos = Vec::with_capacity(s_r);
     local_pos.extend_from_slice(&plan.position_ids[r_start..r_end]);
@@ -1419,52 +1185,85 @@ fn build_local_ref2va_stage(
         global_seq,
         static_runs,
         pack_runs,
-        local_target_v_runs: all_rank_v_runs[rank].clone(),
-        local_target_a_runs: all_rank_a_runs[rank].clone(),
-        target_v_len: tv_cursor,
-        target_a_len: ta_cursor,
+        video_shard,
+        audio_shard,
         pad_len,
         local_packed_range: (r_start, r_end),
         rope_cos,
         rope_sin,
-        rank_v_counts,
-        rank_a_counts,
-        all_rank_v_runs,
-        all_rank_a_runs,
     })
 }
 
-fn gather_runs_f32(src: &[f32], runs: &[(usize, usize)], cols: usize) -> Vec<f32> {
-    let total_rows: usize = runs.iter().map(|&(_, l)| l).sum();
-    let mut out = Vec::with_capacity(total_rows * cols);
-    for &(start, len) in runs {
-        out.extend_from_slice(&src[start * cols..(start + len) * cols]);
-    }
-    out
-}
+/// Build contiguous rank-local [`H3PackedSegment`] spans across `[step_lo..step_hi)` so every step
+/// in a phase shares identical segment geometry (`adaln_step` shape `[num_layers, num_segs, 6, H]`)
+/// while preserving exact per-step `(t_slot, tag)` AdaLN lookup for every token.
+fn build_phase_local_segments(
+    plan: &Ref2VaPackedPlan,
+    step_lo: usize,
+    step_hi: usize,
+    r_start: usize,
+    r_end: usize,
+    pad_len: usize,
+) -> Result<(Vec<H3PackedSegment>, Vec<Vec<H3PackedSegment>>)> {
+    let valid_local = r_end.saturating_sub(r_start);
+    let step_plans: Vec<&crate::ref2va::StepTimestepPlan> = (step_lo..step_hi)
+        .map(|s_idx| {
+            plan.row_timestep_plan.get(s_idx).ok_or_else(|| {
+                MinimaxH3Error::Schedule(format!("missing row_timestep_plan for step {s_idx}"))
+            })
+        })
+        .collect::<Result<_>>()?;
 
-fn scatter_rank_shards_f32(
-    gathered_bytes: &[u8],
-    all_runs: &[Vec<(usize, usize)>],
-    total_rows: usize,
-    cols: usize,
-) -> Vec<f32> {
-    let mut out = vec![0.0_f32; total_rows * cols];
-    let mut cursor = 0usize;
-    let chunks = gathered_bytes.as_chunks::<4>().0;
-    for runs in all_runs {
-        for &(start, len) in runs {
-            let n = len * cols;
-            let dst = &mut out[start * cols..(start + len) * cols];
-            for (d, &b) in dst.iter_mut().zip(&chunks[cursor..cursor + n]) {
-                *d = f32::from_le_bytes(b);
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(8);
+    if valid_local > 0 {
+        let mut span_start = 0usize;
+        for local_pos in 1..valid_local {
+            let g_prev = r_start + local_pos - 1;
+            let g_cur = r_start + local_pos;
+            let tag_diff = plan.token_tags[g_cur] != plan.token_tags[g_prev];
+            let t_diff = !tag_diff
+                && step_plans
+                    .iter()
+                    .any(|p| p.timestep_indices[g_cur] != p.timestep_indices[g_prev]);
+            if tag_diff || t_diff {
+                spans.push((span_start, local_pos - span_start));
+                span_start = local_pos;
             }
-            cursor += n;
         }
+        spans.push((span_start, valid_local - span_start));
+        if pad_len > 0
+            && let Some(last) = spans.last_mut()
+        {
+            last.1 += pad_len;
+        }
+    } else if pad_len > 0 {
+        spans.push((0, pad_len));
     }
-    out
+
+    let mut per_step = Vec::with_capacity(step_plans.len());
+    for ts_plan in &step_plans {
+        let mut segs = Vec::with_capacity(spans.len());
+        for &(start, len) in &spans {
+            let (t_slot, tag) = if valid_local > 0 {
+                let g = r_start + start;
+                (ts_plan.timestep_indices[g], plan.token_tags[g])
+            } else {
+                (0, H3_VIDEO_TAG)
+            };
+            segs.push(H3PackedSegment {
+                start,
+                len,
+                t_slot,
+                tag,
+            });
+        }
+        per_step.push(segs);
+    }
+    let phase_segs = per_step.first().cloned().unwrap_or_default();
+    Ok((phase_segs, per_step))
 }
 
+#[cfg(test)]
 fn build_local_segments_for_step(
     plan: &Ref2VaPackedPlan,
     step_idx: usize,
@@ -1472,42 +1271,7 @@ fn build_local_segments_for_step(
     r_end: usize,
     pad_len: usize,
 ) -> Result<Vec<H3PackedSegment>> {
-    let ts_plan = plan.row_timestep_plan.get(step_idx).ok_or_else(|| {
-        MinimaxH3Error::Schedule(format!("missing row_timestep_plan for step {step_idx}"))
-    })?;
-    let mut segs: Vec<H3PackedSegment> = Vec::with_capacity(8);
-    for (local_pos, global_pos) in (r_start..r_end).enumerate() {
-        let t_slot = ts_plan.timestep_indices[global_pos];
-        let tag = plan.token_tags[global_pos];
-        if let Some(last) = segs.last_mut()
-            && last.t_slot == t_slot
-            && last.tag == tag
-            && last.start + last.len == local_pos
-        {
-            last.len += 1;
-        } else {
-            segs.push(H3PackedSegment {
-                start: local_pos,
-                len: 1,
-                t_slot,
-                tag,
-            });
-        }
-    }
-    if pad_len > 0 {
-        let pad_start = r_end.saturating_sub(r_start);
-        if let Some(last) = segs.last_mut() {
-            last.len += pad_len;
-        } else {
-            segs.push(H3PackedSegment {
-                start: pad_start,
-                len: pad_len,
-                t_slot: 0,
-                tag: H3_VIDEO_TAG,
-            });
-        }
-    }
-    Ok(segs)
+    Ok(build_phase_local_segments(plan, step_idx, step_idx + 1, r_start, r_end, pad_len)?.0)
 }
 
 /// Source of Qwen3-VL text conditioning hidden states for [`denoise_h3_ref2va_on_request`]:
@@ -1552,9 +1316,11 @@ pub fn load_h3_block_norm_weights_on_request(
 }
 
 /// Execute complete MiniMax-H3 audio+video denoising (`FL2VA`, `Ref2VA`, `PDD-8 Turbo`,
-/// `Regenerate-2K`, `Orbit`, multi-GPU Ulysses SP, and mid-loop `ClipRows::release`) cleanly on
-/// ONE unified [`Request<'r>`] — keeping `token_refiner`, static condition projections, and
-/// coupled `(video, audio)` `State<'r>` steps 100% on-device with ZERO D2H/H2D round-trips!
+/// `Regenerate-2K`, `Orbit`, multi-GPU Ulysses SP, and mid-loop `ClipRows::release`) strictly
+/// through canonical [`Request::sample_streams`] + [`MultiStreamSampler`] — keeping
+/// `token_refiner`, static condition projections, and coupled `(video, audio)` steps 100%
+/// on-device with ZERO D2H/H2D round-trips, 2-regime CUDA Graphlet caching, and bit-exact dual
+/// schedules!
 #[allow(clippy::too_many_arguments)]
 pub async fn denoise_h3_ref2va_on_request<'r>(
     req: &mut Request<'r>,
@@ -1574,44 +1340,12 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     let v_dim = cfg.video_patch_dim() as usize;
     let a_dim = cfg.audio_in_channels as usize;
     let t_dim = cfg.text_dim as usize;
-    let half = cfg.rotary_dim() as usize / 2;
+    let half = cfg.rotary_dim() / 2;
     let rank_cfg = req.ulysses_rank();
     let is_sp = rank_cfg.is_distributed();
 
-    // Prepare PDD-8 per-step dynamic head device tensors once (`16 MiB` total for 8 steps).
-    let pdd_devs: Option<Vec<(Tensor<'r>, Tensor<'r>, Tensor<'r>, Tensor<'r>)>> =
-        if let Some(heads) = pdd8_heads {
-            let mut vec = Vec::with_capacity(num_steps);
-            for s in 0..num_steps {
-                let (vw, vb) = heads
-                    .video
-                    .head_params(s)
-                    .map_err(|e| AuthorError::InvalidOp {
-                        op: "h3_pdd_heads".into(),
-                        detail: e.to_string(),
-                    })?;
-                let (aw, ab) = heads
-                    .audio
-                    .head_params(s)
-                    .map_err(|e| AuthorError::InvalidOp {
-                        op: "h3_pdd_heads".into(),
-                        detail: e.to_string(),
-                    })?;
-                vec.push((
-                    req.import(HostTensor::from_f32(vw, vec![v_dim, h])?).await?,
-                    req.import(HostTensor::from_f32(vb, vec![v_dim])?).await?,
-                    req.import(HostTensor::from_f32(aw, vec![a_dim, h])?).await?,
-                    req.import(HostTensor::from_f32(ab, vec![a_dim])?).await?,
-                ));
-            }
-            Some(vec)
-        } else {
-            None
-        };
-
     // Split step loop cleanly into 1 phase (or 2 if `ClipRows::release` shrinks the sequence at
-    // `schedule.sol_dense_steps`). Each phase holds coupled on-device `(video, audio)` `State<'r>`
-    // with ZERO host copies between steps!
+    // `schedule.sol_dense_steps`). Each phase runs through `Request::sample_streams(...)`!
     let split_step = if clips.as_ref().is_some_and(|c| c.releases())
         && schedule.sol_dense_steps > 0
         && schedule.sol_dense_steps < num_steps
@@ -1635,10 +1369,10 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         match text_cond {
             H3TextCondInput::Device(t) => {
                 if t.shape().len() == 3 && t.shape()[0] == 1 {
-                    let shaped = req
-                        .compute(t, |ops, x| ops.reshape(x, &[text_rows, t_dim]))
-                        .await?;
-                    Some(shaped)
+                    Some(
+                        req.compute(t, |ops, x| ops.reshape(x, &[text_rows, t_dim]))
+                            .await?,
+                    )
                 } else {
                     Some(t.clone())
                 }
@@ -1709,44 +1443,54 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                 None
             };
             let static_runs = stage.static_runs.clone();
-            let out_dev = req
-                .compute(
-                    &(text_dev_opt.as_ref(), cond_v_dev.as_ref(), cond_a_dev.as_ref()),
+            Some(
+                req.compute(
+                    &(
+                        text_dev_opt.as_ref(),
+                        cond_v_dev.as_ref(),
+                        cond_a_dev.as_ref(),
+                    ),
                     |ops, (td, cvd, cad)| {
-                        forward_h3_project_static_rows(ops, cfg, &static_runs, DType::Bf16, td, cvd, cad)
+                        forward_h3_project_static_rows(
+                            ops,
+                            cfg,
+                            &static_runs,
+                            DType::Bf16,
+                            td,
+                            cvd,
+                            cad,
+                        )
                     },
                 )
-                .await?;
-            Some(out_dev)
+                .await?,
+            )
         } else {
             None
         };
 
-        // 2. Pack rank-local initial `(video, audio)` state slices and per-step AdaLN tensors,
-        //    consulting the planner's `HardwareBudget` for FFN row striping.
+        // 2. Pack rank-local initial `(video, audio)` state slices, RoPE, and phase-invariant
+        //    AdaLN + optional PDD-8 head tensor tables onto `MultiStreamSampler`.
         let ff_stripes = req.recommend_ffn_row_stripes(stage.s_r, cfg.ffn_dim as usize);
         let effective_vram = req.vram_budget_bytes();
+        let target_v_len = stage.video_shard.local_row_count;
+        let target_a_len = stage.audio_shard.local_row_count;
 
-        let local_v_init = if stage.target_v_len > 0 {
-            gather_runs_f32(&cur_target_video, &stage.local_target_v_runs, v_dim)
-        } else {
-            vec![0.0_f32; v_dim]
-        };
-        let local_a_init = if stage.target_a_len > 0 {
-            gather_runs_f32(&cur_target_audio, &stage.local_target_a_runs, a_dim)
-        } else {
-            vec![0.0_f32; a_dim]
-        };
+        let local_v_init = stage
+            .video_shard
+            .gather_local_rows_f32(&cur_target_video, v_dim);
+        let local_a_init = stage
+            .audio_shard
+            .gather_local_rows_f32(&cur_target_audio, a_dim);
         let init_v = req
             .import(HostTensor::from_f32(
                 &local_v_init,
-                vec![stage.target_v_len.max(1), v_dim],
+                vec![target_v_len.max(1), v_dim],
             )?)
             .await?;
         let init_a = req
             .import(HostTensor::from_f32(
                 &local_a_init,
-                vec![stage.target_a_len.max(1), a_dim],
+                vec![target_a_len.max(1), a_dim],
             )?)
             .await?;
         let pad_dev = if stage.pad_len > 0 {
@@ -1768,31 +1512,29 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
             .await?;
 
         let (r_start, r_end) = stage.local_packed_range;
-        let mut step_meta = Vec::with_capacity(step_hi - step_lo);
-        for s_idx in step_lo..step_hi {
-            let segs = build_local_segments_for_step(plan, s_idx, r_start, r_end, stage.pad_len)
+        let (phase_segments, per_step_segments) =
+            build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
                 .map_err(|e| AuthorError::InvalidOp {
-                    op: "build_local_segments_for_step".into(),
+                    op: "build_phase_local_segments".into(),
                     detail: e.to_string(),
                 })?;
+
+        let phase_steps = step_hi - step_lo;
+        let mut adaln_rows = Vec::with_capacity(phase_steps);
+        let mut norm_rows = Vec::with_capacity(phase_steps);
+        let mut regimes = Vec::with_capacity(phase_steps);
+        let mut regime_rep_step = [step_lo, step_lo];
+        let mut seen_regime = [false, false];
+
+        for (rel, s_idx) in (step_lo..step_hi).enumerate() {
             let slot_ts = &plan.row_timestep_plan[s_idx].unique_timesteps;
             let tv = schedule.video.timesteps[s_idx];
             let ta = schedule.audio.timesteps[s_idx];
-            let dt_v = euler_dt(
-                schedule.video.sigmas[s_idx],
-                schedule.video.sigmas[s_idx + 1],
-                tv,
-            );
-            let dt_a = euler_dt(
-                schedule.audio.sigmas[s_idx],
-                schedule.audio.sigmas[s_idx + 1],
-                ta,
-            );
             let (adaln_h, norm_h) = adaln_source
                 .pack_step_tensors_with_norms(
                     cfg.num_layers,
                     h,
-                    &segs,
+                    &per_step_segments[rel],
                     slot_ts,
                     &[tv, ta],
                     DType::Bf16,
@@ -1802,12 +1544,73 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                     op: "pack_step_tensors_with_norms".into(),
                     detail: e.to_string(),
                 })?;
-            step_meta.push((s_idx, segs, adaln_h, norm_h, dt_v, dt_a));
+            adaln_rows.push(adaln_h);
+            norm_rows.push(norm_h);
+
+            let in_sparse = attn_policy.backend.is_sparse()
+                && s_idx >= attn_policy.dense_first_steps
+                && s_idx + attn_policy.dense_last_steps < num_steps;
+            let regime = usize::from(in_sparse);
+            if !seen_regime[regime] {
+                seen_regime[regime] = true;
+                regime_rep_step[regime] = s_idx;
+            }
+            regimes.push(regime as u32);
         }
 
-        // 3. Execute on-device denoising steps on ONE unified Request with shared GraphFingerprint!
+        let video_sched = StreamUpdateSchedule::from_dataward_euler(
+            &schedule.video.sigmas[step_lo..=step_hi],
+            &schedule.video.timesteps[step_lo..step_hi],
+        )?;
+        let audio_sched = StreamUpdateSchedule::from_dataward_euler(
+            &schedule.audio.sigmas[step_lo..=step_hi],
+            &schedule.audio.timesteps[step_lo..step_hi],
+        )?;
+        let mut sampler = MultiStreamSampler::new(vec![video_sched, audio_sched])?
+            .with_step_regimes(regimes)?
+            .with_step_window(step_lo, num_steps)?
+            .with_progress_stage(report_steps.then_some("denoising"))
+            .with_tensor_table("adaln", adaln_rows)?
+            .with_tensor_table("norm_out", norm_rows)?;
+
+        let has_pdd_heads = pdd8_heads.is_some();
+        if let Some(heads) = pdd8_heads {
+            let (mut vws, mut vbs, mut aws, mut abs) = (
+                Vec::with_capacity(phase_steps),
+                Vec::with_capacity(phase_steps),
+                Vec::with_capacity(phase_steps),
+                Vec::with_capacity(phase_steps),
+            );
+            for s_idx in step_lo..step_hi {
+                let (vw, vb) = heads
+                    .video
+                    .head_params(s_idx)
+                    .map_err(|e| AuthorError::InvalidOp {
+                        op: "h3_pdd_heads".into(),
+                        detail: e.to_string(),
+                    })?;
+                let (aw, ab) = heads
+                    .audio
+                    .head_params(s_idx)
+                    .map_err(|e| AuthorError::InvalidOp {
+                        op: "h3_pdd_heads".into(),
+                        detail: e.to_string(),
+                    })?;
+                vws.push(HostTensor::from_f32(vw, vec![v_dim, h])?);
+                vbs.push(HostTensor::from_f32(vb, vec![v_dim])?);
+                aws.push(HostTensor::from_f32(aw, vec![a_dim, h])?);
+                abs.push(HostTensor::from_f32(ab, vec![a_dim])?);
+            }
+            sampler = sampler
+                .with_tensor_table("pdd_vw", vws)?
+                .with_tensor_table("pdd_vb", vbs)?
+                .with_tensor_table("pdd_aw", aws)?
+                .with_tensor_table("pdd_ab", abs)?;
+        }
+
+        // 3. Execute on-device denoising phase strictly via `Request::sample_streams`
+        //    (at most 2 recorded graphs per phase -> 51/51 distributed CUDA Graphlets!).
         let protected_prefix = plan.protected_prefix();
-        let phase_steps = step_hi - step_lo;
         tracing::info!(
             phase = phase_idx,
             seq_len = stage.s_r,
@@ -1818,91 +1621,70 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         );
 
         let t_phase = Instant::now();
-        let mut state = req.state((init_v, init_a)).await?;
-
-        // Pre-import per-step AdaLN/norm conditioning (~7.4 MiB/step, ~59 MiB for 8-step turbo)
-        // ahead of the step loop when VRAM headroom is comfortable (>10 GiB), eliminating
-        // per-step `DeviceBuf::alloc_on_stream` + `upload_sync` host-GPU sync bubbles between steps.
-        let preimport_step_cond = effective_vram > 10 * 1024 * 1024 * 1024;
-        let mut prepared_steps = Vec::with_capacity(step_meta.len());
-        for (s_idx, segs, adaln_h, norm_h, dt_v, dt_a) in step_meta {
-            if preimport_step_cond {
-                let adaln_dev = req.import(adaln_h).await?;
-                let norm_dev = req.import(norm_h).await?;
-                prepared_steps.push((s_idx, segs, None, Some((adaln_dev, norm_dev)), dt_v, dt_a));
-            } else {
-                prepared_steps.push((s_idx, segs, Some((adaln_h, norm_h)), None, dt_v, dt_a));
-            }
-        }
-
-        for (s_idx, segs, host_cond, dev_cond, dt_v, dt_a) in prepared_steps {
-            req.check_cancelled()?;
-            let t_step = Instant::now();
-            let (adaln_dev, norm_dev) = match dev_cond {
-                Some(pair) => pair,
-                None => {
-                    let (adaln_h, norm_h) = host_cond.expect("host conditioning present");
-                    (req.import(adaln_h).await?, req.import(norm_h).await?)
-                }
-            };
-            let spec = H3Ref2VaStepSpec {
-                blocks: H3DitBlockSpec {
-                    segments: segs,
-                    step_idx: s_idx,
-                    total_steps: num_steps,
-                    global_seq_len: stage.global_seq,
-                    protected_prefix,
-                    attn_policy: attn_policy.clone(),
-                    outlier_key_blocks: outlier_key_blocks.to_vec(),
-                    sequence_parallel: is_sp,
-                    ff_stripes,
-                    fold_norm_weights,
-                },
-                pack_runs: stage.pack_runs.clone(),
-                target_video_len: stage.target_v_len,
-                target_audio_len: stage.target_a_len,
-                update_video: dt_v != 0.0,
-                update_audio: dt_a != 0.0,
-            };
-            let pdd_ref = pdd_devs
-                .as_ref()
-                .map(|d| (&d[s_idx].0, &d[s_idx].1, &d[s_idx].2, &d[s_idx].3));
-            let step_inputs = (
-                (static_dev.as_ref(), pad_dev.as_ref(), &adaln_dev, &norm_dev),
-                (&cos_dev, &sin_dev, dt_v, dt_a),
-                pdd_ref,
-            );
-            req.advance(
-                &mut state,
-                &step_inputs,
-                |ops, (v_x, a_x), ((st, pz, ad, nm), (c, s, dtv, dta), heads)| {
-                    forward_h3_ref2va_dit_step(
-                        ops, cfg, &spec, v_x, a_x, st, pz, ad, nm, c, s, dtv, dta, heads,
-                    )
+        let cond = (static_dev.as_ref(), pad_dev.as_ref(), &cos_dev, &sin_dev);
+        let finals = req
+            .sample_streams(
+                vec![init_v, init_a],
+                &sampler,
+                &cond,
+                |ops, xs, st, (st_v, pz, c, s)| {
+                    let regime = (st.regime() as usize).min(1);
+                    let update_video = st.stream_active(0);
+                    let update_audio = st.stream_active(1);
+                    let adaln_step = st.tensor("adaln")?;
+                    let norm_out_step = st.tensor("norm_out")?;
+                    let pdd_v = (has_pdd_heads && target_v_len > 0 && update_video)
+                        .then(|| Ok::<_, AuthorError>((st.tensor("pdd_vw")?, st.tensor("pdd_vb")?)))
+                        .transpose()?;
+                    let pdd_a = (has_pdd_heads && target_a_len > 0 && update_audio)
+                        .then(|| Ok::<_, AuthorError>((st.tensor("pdd_aw")?, st.tensor("pdd_ab")?)))
+                        .transpose()?;
+                    let spec = H3Ref2VaStepSpec {
+                        blocks: H3DitBlockSpec {
+                            segments: phase_segments.clone(),
+                            step_idx: regime_rep_step[regime],
+                            total_steps: num_steps,
+                            global_seq_len: stage.global_seq,
+                            protected_prefix,
+                            attn_policy: attn_policy.clone(),
+                            outlier_key_blocks: outlier_key_blocks.to_vec(),
+                            sequence_parallel: is_sp,
+                            ff_stripes,
+                            fold_norm_weights,
+                        },
+                        pack_runs: stage.pack_runs.clone(),
+                        target_video_len: target_v_len,
+                        target_audio_len: target_a_len,
+                        update_video,
+                        update_audio,
+                    };
+                    let (v_pred, a_pred) = forward_h3_ref2va_dit_velocities(
+                        ops,
+                        cfg,
+                        &spec,
+                        xs[0],
+                        xs[1],
+                        st_v,
+                        pz,
+                        adaln_step,
+                        norm_out_step,
+                        c,
+                        s,
+                        pdd_v,
+                        pdd_a,
+                    )?;
+                    Ok(vec![v_pred, a_pred])
                 },
             )
             .await?;
-            tracing::info!(
-                step = s_idx + 1,
-                total_steps = num_steps,
-                step_ms = format_args!("{:.1}", t_step.elapsed().as_secs_f64() * 1000.0),
-                seq_len = stage.global_seq,
-                "MiniMax-H3 DiT step complete"
-            );
-            if report_steps {
-                req.progress(s_idx + 1, num_steps, "denoising");
-            }
-            req.maybe_yield(s_idx, num_steps)?;
-        }
 
-        let (final_v, final_a) = state.finish();
-        let local_v_out = if stage.target_v_len > 0 {
-            req.readback(&final_v).await?.to_f32()?
+        let local_v_out = if target_v_len > 0 {
+            req.readback(&finals[0]).await?.to_f32()?
         } else {
             Vec::new()
         };
-        let local_a_out = if stage.target_a_len > 0 {
-            req.readback(&final_a).await?.to_f32()?
+        let local_a_out = if target_a_len > 0 {
+            req.readback(&finals[1]).await?.to_f32()?
         } else {
             Vec::new()
         };
@@ -1911,64 +1693,37 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
             phase = phase_idx,
             steps = phase_steps,
             phase_ms = format_args!("{:.1}", t_phase.elapsed().as_secs_f64() * 1000.0),
-            "MiniMax-H3 pure #[entrypoint] denoise phase complete"
+            "MiniMax-H3 pure #[entrypoint] sample_streams phase complete"
         );
 
-        // Gather target outputs across ranks if Ulysses distributed (or copy directly on 1 GPU).
-        if is_sp {
-            let v_bytes: Vec<u8> = local_v_out.iter().flat_map(|f| f.to_le_bytes()).collect();
-            let a_bytes: Vec<u8> = local_a_out.iter().flat_map(|f| f.to_le_bytes()).collect();
-            let v_counts_b: Vec<usize> =
-                stage.rank_v_counts.iter().map(|&c| c * v_dim * 4).collect();
-            let a_counts_b: Vec<usize> =
-                stage.rank_a_counts.iter().map(|&c| c * a_dim * 4).collect();
-            let gathered_v = req.ulysses_gather_bytes_ragged(&v_bytes, &v_counts_b)?;
-            let gathered_a = req.ulysses_gather_bytes_ragged(&a_bytes, &a_counts_b)?;
-            if rank_cfg.rank == 0 {
-                cur_target_video = scatter_rank_shards_f32(
-                    gathered_v.as_deref().unwrap_or(&[]),
-                    &stage.all_rank_v_runs,
-                    total_v_rows,
-                    v_dim,
-                );
-                cur_target_audio = scatter_rank_shards_f32(
-                    gathered_a.as_deref().unwrap_or(&[]),
-                    &stage.all_rank_a_runs,
-                    total_a_rows,
-                    a_dim,
-                );
-            }
-            // If another phase follows (mid-loop ClipRows release), broadcast updated targets to all ranks!
-            if phase_idx == 0 && split_step.is_some() {
-                let mut pkt = Vec::new();
-                if rank_cfg.rank == 0 {
-                    pkt.reserve((cur_target_video.len() + cur_target_audio.len()) * 4);
-                    for &f in &cur_target_video {
-                        pkt.extend_from_slice(&f.to_le_bytes());
-                    }
-                    for &f in &cur_target_audio {
-                        pkt.extend_from_slice(&f.to_le_bytes());
-                    }
-                }
-                let raw = req
-                    .ulysses_broadcast_bytes((rank_cfg.rank == 0).then_some(pkt.as_slice()))?;
-                let v_b_len = total_v_rows * v_dim * 4;
-                cur_target_video = raw[..v_b_len]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| f32::from_le_bytes(b))
-                    .collect();
-                cur_target_audio = raw[v_b_len..]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| f32::from_le_bytes(b))
-                    .collect();
-            }
-        } else {
-            cur_target_video = local_v_out;
-            cur_target_audio = local_a_out;
+        // Gather target outputs across Ulysses ranks (or take directly on 1 GPU).
+        if let Some(gathered_v) =
+            stage
+                .video_shard
+                .gather_all_f32(req, &local_v_out, total_v_rows, v_dim)?
+        {
+            cur_target_video = gathered_v;
+        }
+        if let Some(gathered_a) =
+            stage
+                .audio_shard
+                .gather_all_f32(req, &local_a_out, total_a_rows, a_dim)?
+        {
+            cur_target_audio = gathered_a;
+        }
+
+        // If another phase follows (mid-loop ClipRows release), broadcast updated targets to all ranks!
+        if is_sp && phase_idx == 0 && split_step.is_some() {
+            let v_len = total_v_rows * v_dim;
+            let a_len = total_a_rows * a_dim;
+            let rank0_pair = [cur_target_video.as_slice(), cur_target_audio.as_slice()];
+            let mut synced = ulysses_broadcast_f32_slices(
+                req,
+                (rank_cfg.rank == 0).then_some(rank0_pair.as_slice()),
+                &[v_len, a_len],
+            )?;
+            cur_target_audio = synced.pop().expect("audio slice");
+            cur_target_video = synced.pop().expect("video slice");
         }
     }
 
@@ -2052,8 +1807,13 @@ impl PrecomputedAdalnTables {
         for &tv in &unique_t {
             sin_f32.extend_from_slice(&timestep_sinusoidal_f32(tv, f_dim));
         }
-        let sin_host = HostTensor::from_f32_as(&sin_f32, vec![num_t, f_dim], act_dtype)?;
-        let sin_dev = req.import(sin_host).await?;
+        let sin_dev = req
+            .import(HostTensor::from_f32_as(
+                &sin_f32,
+                vec![num_t, f_dim],
+                act_dtype,
+            )?)
+            .await?;
         let slot_name = slot.to_owned();
         let outs = req
             .reusable()
@@ -2266,31 +2026,6 @@ impl H3AdalnSource {
     }
 }
 
-/// Read static per-block `(norm1.weight, norm2.weight)` vectors `[H]` from `store` for
-/// pre-folding into `adaln_step` (0.3 ms from in-memory 1D entries; returns `None` if any layer
-/// is absent or has mismatched length).
-pub fn load_h3_block_norm_weights(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    num_layers: usize,
-    hidden_size: usize,
-) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
-    let mut out = Vec::with_capacity(num_layers);
-    for i in 0..num_layers {
-        let w1 = store
-            .read_f32(slot, &format!("transformer_blocks.{i}.norm1.weight"))
-            .ok()?;
-        let w2 = store
-            .read_f32(slot, &format!("transformer_blocks.{i}.norm2.weight"))
-            .ok()?;
-        if w1.len() != hidden_size || w2.len() != hidden_size {
-            return None;
-        }
-        out.push((w1, w2));
-    }
-    Some(out)
-}
-
 /// Derive the exact single-source-of-truth [`WeightManifest`] for `MiniMaxH3Transformer3DModel`
 /// purely from `Ops::record` (638 canonical tensors, 313 quantizable linears; zero `WeightLoader`).
 pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManifest> {
@@ -2299,7 +2034,7 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
     let t_dim = cfg.text_dim as usize;
     let v_dim = cfg.video_patch_dim() as usize;
     let a_dim = cfg.audio_in_channels as usize;
-    let half = cfg.rotary_dim() as usize / 2;
+    let half = cfg.rotary_dim() / 2;
 
     let refiner_g = Ops::record(
         &[("text", TensorDesc::contiguous(vec![2, t_dim], DType::Bf16))],
@@ -2311,9 +2046,24 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
     let spec = H3VideoDitStepSpec {
         blocks: H3DitBlockSpec {
             segments: vec![
-                H3PackedSegment { start: 0, len: 2, t_slot: 0, tag: H3_TEXT_TAG },
-                H3PackedSegment { start: 2, len: 2, t_slot: 1, tag: H3_AUDIO_TAG },
-                H3PackedSegment { start: 4, len: 2, t_slot: 0, tag: H3_VIDEO_TAG },
+                H3PackedSegment {
+                    start: 0,
+                    len: 2,
+                    t_slot: 0,
+                    tag: H3_TEXT_TAG,
+                },
+                H3PackedSegment {
+                    start: 2,
+                    len: 2,
+                    t_slot: 1,
+                    tag: H3_AUDIO_TAG,
+                },
+                H3PackedSegment {
+                    start: 4,
+                    len: 2,
+                    t_slot: 0,
+                    tag: H3_VIDEO_TAG,
+                },
             ],
             step_idx: 0,
             total_steps: 1,
@@ -2335,7 +2085,10 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
             ("video", TensorDesc::contiguous(vec![2, v_dim], DType::F32)),
             ("audio", TensorDesc::contiguous(vec![2, a_dim], DType::F32)),
             ("text", TensorDesc::contiguous(vec![2, h], DType::Bf16)),
-            ("adaln", TensorDesc::contiguous(vec![cfg.num_layers, 3, 6, h], DType::Bf16)),
+            (
+                "adaln",
+                TensorDesc::contiguous(vec![cfg.num_layers, 3, 6, h], DType::Bf16),
+            ),
             ("norm_out", TensorDesc::contiguous(vec![2, 2, h], DType::Bf16)),
             ("cos", TensorDesc::contiguous(vec![6, half], DType::F32)),
             ("sin", TensorDesc::contiguous(vec![6, half], DType::F32)),
@@ -2368,7 +2121,10 @@ pub fn derive_h3_video_dit_manifest(cfg: &MinimaxH3Config) -> Result<WeightManif
     let mut graphs = vec![refiner_g, step_g];
     if cfg.modulation == MinimaxH3Modulation::Full {
         let adaln_g = Ops::record_multi(
-            &[("sin", TensorDesc::contiguous(vec![1, cfg.freq_dim as usize], DType::Bf16))],
+            &[(
+                "sin",
+                TensorDesc::contiguous(vec![1, cfg.freq_dim as usize], DType::Bf16),
+            )],
             &probe,
             |ops, xs| {
                 let (temb, norm_out) = forward_h3_adaln_time_embed(ops, cfg, xs[0])?;
@@ -2403,7 +2159,9 @@ mod tests {
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::author::{CheckpointWeightStore, HostTensor};
     use strassen::{Engine, SmArch};
-    use strassen_model::{HostAuthorSession, LocalRunHarness};
+    use strassen_model::{
+        HostAuthorSession, LocalRunHarness, gather_row_runs_f32, scatter_rank_shards_f32,
+    };
 
     use super::*;
 
@@ -2471,8 +2229,8 @@ mod tests {
         let text_in = Some(
             HostTensor::from_f32_as(
                 &[
-                    1.0, -0.5, 0.25, 2.0, -1.0, 0.5, 0.75, -0.25,
-                    0.5, 1.5, -0.75, 0.25, 1.0, -0.5, 0.125, 0.5,
+                    1.0, -0.5, 0.25, 2.0, -1.0, 0.5, 0.75, -0.25, 0.5, 1.5, -0.75, 0.25, 1.0, -0.5,
+                    0.125, 0.5,
                 ],
                 vec![2, 8],
                 DType::Bf16,
@@ -2486,7 +2244,10 @@ mod tests {
         let mut cold_host_b = build_tiny_test_host(3.0);
         assert_eq!(cold_host_a.store().revision(), 3);
         assert_eq!(cold_host_b.store().revision(), 3);
-        assert_eq!(cold_host_a.store().lora_epoch(), cold_host_b.store().lora_epoch());
+        assert_eq!(
+            cold_host_a.store().lora_epoch(),
+            cold_host_b.store().lora_epoch()
+        );
         let cold_a = {
             let mut ctx = harness.ctx().unwrap();
             run_static_proj_for_test(&mut cold_host_a, &mut ctx, &cfg, &runs, &text_in)
@@ -2501,14 +2262,23 @@ mod tests {
                 .to_f32()
                 .unwrap()
         };
-        assert_ne!(cold_a, cold_b, "distinct checkpoints must produce distinct projections");
+        assert_ne!(
+            cold_a, cold_b,
+            "distinct checkpoints must produce distinct projections"
+        );
 
         // Alternating warm A -> B -> A with identical text and matching local counters (0, 0)
         // must match each checkpoint's own cold control.
         let mut warm_host_a = build_tiny_test_host(1.0);
         let mut warm_host_b = build_tiny_test_host(3.0);
-        assert_eq!(warm_host_a.store().revision(), warm_host_b.store().revision());
-        assert_eq!(warm_host_a.store().lora_epoch(), warm_host_b.store().lora_epoch());
+        assert_eq!(
+            warm_host_a.store().revision(),
+            warm_host_b.store().revision()
+        );
+        assert_eq!(
+            warm_host_a.store().lora_epoch(),
+            warm_host_b.store().lora_epoch()
+        );
 
         let warm_a1 = {
             let mut ctx = harness.ctx().unwrap();
@@ -2533,8 +2303,14 @@ mod tests {
         };
 
         assert_eq!(warm_a1, cold_a, "warm A (1) must match cold A");
-        assert_eq!(warm_b, cold_b, "warm B must match cold B without colliding with A");
-        assert_eq!(warm_a2, cold_a, "warm A (2) must match cold A without colliding with B");
+        assert_eq!(
+            warm_b, cold_b,
+            "warm B must match cold B without colliding with A"
+        );
+        assert_eq!(
+            warm_a2, cold_a,
+            "warm A (2) must match cold A without colliding with B"
+        );
     }
 
     #[test]
@@ -2544,42 +2320,45 @@ mod tests {
             "h3_lora_a",
             LoraFormat::StandardLora,
             1.0,
-            vec![LoraLayerDelta::new(
-                "context_embedder.weight",
-                8,
-                8,
-                1,
-                1.0,
-                vec![1.0_f32; 8],
-                vec![1.0_f32; 8],
-                None,
-                LoraFormat::StandardLora,
-            )
-            .unwrap()],
+            vec![
+                LoraLayerDelta::new(
+                    "context_embedder.weight",
+                    8,
+                    8,
+                    1,
+                    1.0,
+                    vec![1.0_f32; 8],
+                    vec![1.0_f32; 8],
+                    None,
+                    LoraFormat::StandardLora,
+                )
+                .unwrap(),
+            ],
         )));
         let bad_lora_b = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
             "h3_lora_bad",
             LoraFormat::StandardLora,
             1.0,
-            vec![LoraLayerDelta::new(
-                "context_embedder.weight",
-                5,
-                5, // intentional shape mismatch vs [8, 8]
-                1,
-                1.0,
-                vec![1.0_f32; 5],
-                vec![1.0_f32; 5],
-                None,
-                LoraFormat::StandardLora,
-            )
-            .unwrap()],
+            vec![
+                LoraLayerDelta::new(
+                    "context_embedder.weight",
+                    5,
+                    5, // intentional shape mismatch vs [8, 8]
+                    1,
+                    1.0,
+                    vec![1.0_f32; 5],
+                    vec![1.0_f32; 5],
+                    None,
+                    LoraFormat::StandardLora,
+                )
+                .unwrap(),
+            ],
         )));
 
         let cfg = tiny_refiner_cfg();
         let runs = vec![H3StaticRun::Text { offset: 0, len: 1 }];
-        let text_in = Some(
-            HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap(),
-        );
+        let text_in =
+            Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
         let out_a1 = {
             let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(&lora_a));
@@ -2600,7 +2379,10 @@ mod tests {
                 .to_f32()
                 .unwrap()
         };
-        assert_eq!(out_a1, out_a2, "failed LoRA switch must not corrupt subsequent LoRA A render");
+        assert_eq!(
+            out_a1, out_a2,
+            "failed LoRA switch must not corrupt subsequent LoRA A render"
+        );
     }
 
     #[test]
@@ -2643,10 +2425,10 @@ mod tests {
                 world_size: 2,
             };
             let stage = build_local_ref2va_stage(&cfg, &plan, rc).unwrap();
-            let shard_v = gather_runs_f32(&orig_v, &stage.local_target_v_runs, v_dim);
-            let shard_a = gather_runs_f32(&orig_a, &stage.local_target_a_runs, a_dim);
+            let shard_v = gather_row_runs_f32(&orig_v, &stage.video_shard.local_runs, v_dim);
+            let shard_a = gather_row_runs_f32(&orig_a, &stage.audio_shard.local_runs, a_dim);
             let mut v_cur = 0usize;
-            for &(start, len) in &stage.local_target_v_runs {
+            for &(start, len) in &stage.video_shard.local_runs {
                 for r in 0..len {
                     v_covered[start + r] += 1;
                     reassembled_v[(start + r) * v_dim..(start + r + 1) * v_dim]
@@ -2655,7 +2437,7 @@ mod tests {
                 v_cur += len;
             }
             let mut a_cur = 0usize;
-            for &(start, len) in &stage.local_target_a_runs {
+            for &(start, len) in &stage.audio_shard.local_runs {
                 for r in 0..len {
                     a_covered[start + r] += 1;
                     reassembled_a[(start + r) * a_dim..(start + r + 1) * a_dim]
@@ -2664,10 +2446,189 @@ mod tests {
                 a_cur += len;
             }
         }
-        assert!(v_covered.iter().all(|&c| c == 1), "every video row covered exactly once across 2 ranks");
-        assert!(a_covered.iter().all(|&c| c == 1), "every audio row covered exactly once across 2 ranks");
+        assert!(
+            v_covered.iter().all(|&c| c == 1),
+            "every video row covered exactly once across 2 ranks"
+        );
+        assert!(
+            a_covered.iter().all(|&c| c == 1),
+            "every audio row covered exactly once across 2 ranks"
+        );
         assert_eq!(reassembled_v, orig_v);
         assert_eq!(reassembled_a, orig_a);
+    }
+
+    #[test]
+    fn ulysses_all_h3_degrees_1_2_4_7_8_ragged_ref2va_and_pipeline_plans() {
+        use strassen::dist::UlyssesPlan;
+
+        let cfg = MinimaxH3Config::ref2va();
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let patch = [
+            cfg.patch_size[0] as u32,
+            cfg.patch_size[1] as u32,
+            cfg.patch_size[2] as u32,
+        ];
+        // Build a ragged Ref2VA sequence (17 text tokens + 256x256 22f target -> non-multiple of 4/7/8).
+        let text_tags = vec![H3_TEXT_TAG; 17];
+        let mut plan =
+            Ref2VaPackedPlan::build(&text_tags, &[], 256, 256, 22, patch, v_dim, a_dim).unwrap();
+        let sched = H3DualSchedule::pdd8_turbo().unwrap();
+        plan.build_timestep_plan(&sched).unwrap();
+        let global_seq = plan.total_tokens();
+        let n_v_rows = plan.target_video_rows();
+        let n_a_rows = plan.target_audio_rows();
+        let orig_v: Vec<f32> = (0..n_v_rows * v_dim)
+            .map(|i| (i as f32) * 0.01 + 1.0)
+            .collect();
+        let orig_a: Vec<f32> = (0..n_a_rows * a_dim)
+            .map(|i| -((i as f32) * 0.02 + 0.5))
+            .collect();
+
+        for ws in [1usize, 2, 4, 7, 8] {
+            let mut gathered_v_bytes: Vec<u8> = Vec::new();
+            let mut gathered_a_bytes: Vec<u8> = Vec::new();
+            let mut all_v_runs = Vec::with_capacity(ws);
+            let mut all_a_runs = Vec::with_capacity(ws);
+            let mut total_valid = 0usize;
+
+            for rank in 0..ws {
+                let rc = UlyssesRankConfig::new(rank, ws).unwrap();
+                let stage = build_local_ref2va_stage(&cfg, &plan, rc).unwrap();
+                assert_eq!(stage.global_seq, global_seq);
+                assert_eq!(stage.s_r, global_seq.div_ceil(ws));
+                let (r_start, r_end) = stage.local_packed_range;
+                let valid = r_end.saturating_sub(r_start);
+                assert_eq!(valid + stage.pad_len, stage.s_r);
+                total_valid += valid;
+
+                // Every step's local segments must tile `[0..s_r)` contiguously with zero gaps/overlaps.
+                for step_idx in 0..sched.num_evaluations() {
+                    let segs = build_local_segments_for_step(
+                        &plan,
+                        step_idx,
+                        r_start,
+                        r_end,
+                        stage.pad_len,
+                    )
+                    .unwrap();
+                    let mut cursor = 0usize;
+                    for s in &segs {
+                        assert_eq!(s.start, cursor, "ws={ws} rank={rank} step={step_idx}");
+                        assert!(s.len > 0);
+                        cursor += s.len;
+                    }
+                    assert_eq!(cursor, stage.s_r, "ws={ws} rank={rank} step={step_idx}");
+                }
+
+                // Phase-invariant segments must also tile `[0..s_r)` identically across all steps.
+                let (phase_segs, per_step) = build_phase_local_segments(
+                    &plan,
+                    0,
+                    sched.num_evaluations(),
+                    r_start,
+                    r_end,
+                    stage.pad_len,
+                )
+                .unwrap();
+                assert_eq!(per_step.len(), sched.num_evaluations());
+                assert_eq!(
+                    phase_segs.iter().map(|s| s.len).sum::<usize>(),
+                    stage.s_r,
+                    "ws={ws} rank={rank} phase_segs sum"
+                );
+
+                // Pack runs must also sum to `s_r`.
+                let pack_sum: usize = stage
+                    .pack_runs
+                    .iter()
+                    .map(|r| match *r {
+                        H3PackRun::Static { len, .. }
+                        | H3PackRun::TargetAudio { len, .. }
+                        | H3PackRun::TargetVideo { len, .. }
+                        | H3PackRun::Pad { len } => len,
+                    })
+                    .sum();
+                assert_eq!(pack_sum, stage.s_r, "ws={ws} rank={rank} pack_runs sum");
+
+                // RoPE tables cover exact `s_r` rows (padded tail gets identity cos/sin).
+                let half = cfg.rotary_dim() / 2;
+                assert_eq!(stage.rope_cos.len(), stage.s_r * half);
+                assert_eq!(stage.rope_sin.len(), stage.s_r * half);
+
+                let shard_v = gather_row_runs_f32(&orig_v, &stage.video_shard.local_runs, v_dim);
+                let shard_a = gather_row_runs_f32(&orig_a, &stage.audio_shard.local_runs, a_dim);
+                assert_eq!(shard_v.len(), stage.video_shard.rank_row_counts[rank] * v_dim);
+                assert_eq!(shard_a.len(), stage.audio_shard.rank_row_counts[rank] * a_dim);
+                gathered_v_bytes.extend(shard_v.iter().flat_map(|f| f.to_le_bytes()));
+                gathered_a_bytes.extend(shard_a.iter().flat_map(|f| f.to_le_bytes()));
+                if rank == 0 {
+                    all_v_runs = stage.video_shard.all_rank_runs.clone();
+                    all_a_runs = stage.audio_shard.all_rank_runs.clone();
+                }
+            }
+            assert_eq!(
+                total_valid, global_seq,
+                "ws={ws}: valid tokens must sum to global_seq"
+            );
+            let re_v = scatter_rank_shards_f32(&gathered_v_bytes, &all_v_runs, n_v_rows, v_dim);
+            let re_a = scatter_rank_shards_f32(&gathered_a_bytes, &all_a_runs, n_a_rows, a_dim);
+            assert_eq!(re_v, orig_v, "ws={ws}: ragged video gather/scatter mismatch");
+            assert_eq!(re_a, orig_a, "ws={ws}: ragged audio gather/scatter mismatch");
+
+            // Verify UlyssesPlan covers all 56 heads cleanly across `1, 2, 4, 7, 8`.
+            let padded = global_seq.next_multiple_of(ws);
+            let uplan = UlyssesPlan::new(
+                ws,
+                padded,
+                cfg.num_attention_heads as usize,
+                cfg.attention_head_dim as usize,
+            )
+            .unwrap();
+            for r in 0..ws {
+                assert_eq!(uplan.head_count(r), (cfg.num_attention_heads as usize) / ws);
+                assert_eq!(uplan.seq_count(r), padded / ws);
+            }
+        }
+    }
+
+    #[test]
+    fn h3_dual_schedule_matches_stream_update_schedule_bit_for_bit() {
+        let sched = H3DualSchedule::pdd8_turbo().unwrap();
+        let n = sched.num_evaluations();
+        let v_stream = StreamUpdateSchedule::from_dataward_euler(
+            &sched.video.sigmas,
+            &sched.video.timesteps,
+        )
+        .unwrap();
+        let a_stream = StreamUpdateSchedule::from_dataward_euler(
+            &sched.audio.sigmas,
+            &sched.audio.timesteps,
+        )
+        .unwrap();
+        assert_eq!(v_stream.num_steps(), n);
+        assert_eq!(a_stream.num_steps(), n);
+        for s in 0..n {
+            let exp_v = euler_dt(
+                sched.video.sigmas[s],
+                sched.video.sigmas[s + 1],
+                sched.video.timesteps[s],
+            );
+            let exp_a = euler_dt(
+                sched.audio.sigmas[s],
+                sched.audio.sigmas[s + 1],
+                sched.audio.timesteps[s],
+            );
+            assert_eq!(v_stream.dt_at(s).unwrap().to_bits(), exp_v.to_bits());
+            assert_eq!(a_stream.dt_at(s).unwrap().to_bits(), exp_a.to_bits());
+            if s > 0 && s + 1 < n {
+                assert_ne!(
+                    exp_v, exp_a,
+                    "video (shift=12) and audio (shift=3) schedules must stay distinct"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2681,23 +2642,26 @@ mod tests {
             "img_lora",
             LoraFormat::StandardLora,
             1.0,
-            vec![LoraLayerDelta::new(
-                "context_embedder.weight",
-                8,
-                8,
-                1,
-                1.0,
-                vec![2.0_f32; 8],
-                vec![1.0_f32; 8],
-                None,
-                LoraFormat::StandardLora,
-            )
-            .unwrap()],
+            vec![
+                LoraLayerDelta::new(
+                    "context_embedder.weight",
+                    8,
+                    8,
+                    1,
+                    1.0,
+                    vec![2.0_f32; 8],
+                    vec![1.0_f32; 8],
+                    None,
+                    LoraFormat::StandardLora,
+                )
+                .unwrap(),
+            ],
         )));
 
         let cfg = tiny_refiner_cfg();
         let runs = vec![H3StaticRun::Text { offset: 0, len: 1 }];
-        let text_in = Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
+        let text_in =
+            Some(HostTensor::from_f32_as(&[1.0; 8], vec![1, 8], DType::Bf16).unwrap());
         let mut harness = LocalRunHarness::new();
 
         // Warm session first calls `sync_loras`, then runs `run_request_with` with `ctx.loras() == lora`.

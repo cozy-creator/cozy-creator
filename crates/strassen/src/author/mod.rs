@@ -23,6 +23,7 @@ pub mod gguf;
 pub mod host_tensor;
 pub mod llm;
 pub mod media;
+pub mod multi_stream;
 pub mod needs;
 pub mod net;
 pub mod noise;
@@ -70,6 +71,7 @@ pub use media::{
     SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader,
     VideoSpec, VideoWriter,
 };
+pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};
 pub use needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
@@ -109,7 +111,7 @@ pub use text::{
     Encoded, EncodedHostOutput, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template,
     TextEncode, TextEncoderRole, TextMeta, TokenKind,
 };
-pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
+pub use tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis};
 pub use tiling::{
     TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
     extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
@@ -119,7 +121,7 @@ pub use weights::{
     AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
     ProbeWeightResolver, SafetensorsMountOptions, WeightKeyFilterFn, WeightKeyMapFn,
     apply_adapter_overlay_bytes, derive_manifest_from_graph, derive_manifest_from_graphs,
-    hf_llm_to_gguf_key, is_lm_head_key,
+    hf_llm_key_parts, hf_llm_to_gguf_key, is_lm_head_key,
 };
 
 #[cfg(test)]
@@ -686,8 +688,7 @@ mod tests {
             steps: 4,
             block_compute_ms_hint: 5.0,
         };
-        let cfg_5 = DiffusionRunConfig::new([batch, seq, dim], DType::F32, 42, 4, budget_partial)
-            .with_prefix_kv_reuse(true);
+        let cfg_5 = DiffusionRunConfig::new([batch, seq, dim], DType::F32, 42, 4, budget_partial);
 
         // Cold 4-step run: step 0 uploads pinned prefix blocks once; steps 1..3 reuse them with 0 B!
         let mut cb1 = ProgressCounter::new();
@@ -709,7 +710,6 @@ mod tests {
 
         assert_eq!(run1.steps_completed, 4);
         assert_eq!(run1.total_allocations_during_run, 0);
-        assert_eq!(run1.prefix_kv_version, 1);
         assert_eq!(cb1.calls.len(), 4);
         for &mode in &run1.residency_modes {
             assert_eq!(

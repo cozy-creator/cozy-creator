@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Keep the local Cozy on this checkout's RC branch (cl-1029): follow the branch's head, build, install the CLI, restart Calcifer
 # once it is idle, and say when local's engine (which Calcifer moves to the installed cozy once this computer is at rest) runs
-# it too. Local edits to the checkout build the same way. Requires watchexec, pnpm, Python 3, and the pinned Rust toolchain.
+# it too. Local edits to the checkout build the same way. Requires watchexec, pnpm, jq, curl, and the pinned Rust toolchain.
 # When Calcifer serves the page from the checkout's Vite (`dev = true` and `[calcifer] development_web`), an edit under web/ is on
 # screen at once, builds nothing and restarts nothing.
 # Run with --once for one build, --follow for the follower alone. The default follows and watches until stopped.
@@ -20,18 +20,66 @@ say() { printf '%s %s\n' "$(date -Is)" "$*"; }
 # True when Calcifer serves the page from Vite: it reads these two keys of ~/.cozy/config.toml at its start, as this does at its own
 # (crates/calcifer/src/serve.rs). After changing them, restart Calcifer and this.
 vite() {
-python3 - "$HOME/.cozy/config.toml" <<'PYTHON'
-import sys
-import tomllib
-
-try:
-    with open(sys.argv[1], "rb") as file:
-        config = tomllib.load(file)
-except (OSError, tomllib.TOMLDecodeError):
-    sys.exit(1)
-calcifer = config.get("calcifer")
-sys.exit(0 if config.get("dev") is True and isinstance(calcifer, dict) and calcifer.get("development_web") else 1)
-PYTHON
+    local cfg="${1:-$HOME/.cozy/config.toml}"
+    [[ -r "$cfg" ]] || return 1
+    awk '
+      function trim(s) {
+        sub(/^[ \t]+/, "", s)
+        sub(/[ \t]+$/, "", s)
+        return s
+      }
+      function strip_comment(s,    i, ch, in_dq, in_sq, esc) {
+        in_dq = 0; in_sq = 0; esc = 0
+        for (i = 1; i <= length(s); i++) {
+          ch = substr(s, i, 1)
+          if (in_dq) {
+            if (esc) { esc = 0 }
+            else if (ch == "\\") { esc = 1 }
+            else if (ch == "\"") { in_dq = 0 }
+          } else if (in_sq) {
+            if (ch == "\047") { in_sq = 0 }
+          } else {
+            if (ch == "\"") { in_dq = 1 }
+            else if (ch == "\047") { in_sq = 1 }
+            else if (ch == "#") { return substr(s, 1, i - 1) }
+          }
+        }
+        return s
+      }
+      function non_empty_string_val(v) {
+        if (v ~ /^"([^"\\]|\\.)*"$/) {
+          return length(v) > 2
+        }
+        if (v ~ /^\047[^\047]*\047$/) {
+          return length(v) > 2
+        }
+        return 0
+      }
+      BEGIN { section = ""; dev = 0; dev_web = 0 }
+      {
+        sub(/\r$/, "")
+        line = trim(strip_comment($0))
+        if (line == "") next
+        if (line ~ /^\[\[.*\]\]$/) {
+          section = "__array__"
+          next
+        }
+        if (line ~ /^\[[^\[\]]+\]$/) {
+          section = trim(substr(line, 2, length(line) - 2))
+          next
+        }
+        eq = index(line, "=")
+        if (eq == 0) next
+        key = trim(substr(line, 1, eq - 1))
+        val = trim(substr(line, eq + 1))
+        if (section == "" && key == "dev") {
+          dev = (val == "true") ? 1 : 0
+        } else if ((section == "calcifer" && key == "development_web") || (section == "" && key == "calcifer.development_web")) {
+          dev_web = non_empty_string_val(val)
+        }
+      }
+      END { exit (dev && dev_web) ? 0 : 1 }
+    ' "$cfg"
 }
 
 # One look at the branch's head (git can't tell us it moved: one fetch a minute): true when the checkout fast-forwarded to it.
@@ -118,7 +166,7 @@ if [[ ${1:-} != --once ]]; then
     vite || page=(--watch web)
     exec watchexec --debounce 500ms --on-busy-update queue --shell none \
         --watch crates "${page[@]}" --watch scripts/dev-local.sh \
-        --watch scripts/prepare-securefs.py --watch scripts/restart-calcifer-when-idle.py \
+        --watch scripts/prepare-securefs.sh --watch scripts/restart-calcifer-when-idle.sh \
         --watch Cargo.toml --watch Cargo.lock --watch rust-toolchain.toml \
         --ignore '**/target/**' --ignore '**/node_modules/**' --ignore '**/dist/**' \
         --ignore '**/__pycache__/**' --ignore '**/*.pyc' \
@@ -134,7 +182,7 @@ printf '\n%s building local Cozy from %s\n' "$(date -Is)" "$root"
 # preparation script reuses the verified archive on subsequent incremental builds.
 host_target=$(rustc -vV | sed -n 's/^host: //p')
 export COZY_SECUREFS_ARCHIVE
-COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
     --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
 export COZY_SECUREFS_REQUIRED=1
 
@@ -193,129 +241,205 @@ exec 8>&-
 install_lock="${COZY_DEV_INSTALL_LOCK:-$HOME/.cozy/dev-local-install.lock}"
 exec 9>"$install_lock"
 flock 9
-ready() {
-python3 - "$installed" <<'PYTHON'
-import json
-import os
-import subprocess
-import sys
-import time
-import urllib.error
-import urllib.request
-from urllib.parse import urlsplit
-from pathlib import Path
+calcifer_holder_path() {
+    local candidates=()
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        candidates+=("$XDG_RUNTIME_DIR/cozy/calcifer.lock.holder")
+    fi
+    candidates+=(
+        "$HOME/.cozy/run/calcifer.lock.holder"
+        "$HOME/.cozy/calcifer/calcifer.lock.holder"
+    )
+    local p
+    for p in "${candidates[@]}"; do
+        if [[ -e "$p" ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf '%s\n' "${candidates[0]}"
+}
 
-binary = Path(sys.argv[1])
-deadline = time.monotonic() + 30
-def holder_path():
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    candidates = ([Path(xdg) / "cozy/calcifer.lock.holder"] if xdg else []) + [
-        Path.home() / ".cozy/run/calcifer.lock.holder",
-        Path.home() / ".cozy/calcifer/calcifer.lock.holder",
-    ]
-    for path in candidates:
-        if path.exists():
-            return path
-    return candidates[0]
-while time.monotonic() < deadline:
-    try:
-        holder = json.loads(holder_path().read_text())
-        running = Path(f"/proc/{holder['pid']}/exe")
-        address = urlsplit(f"http://{holder['address']}")
-        if address.hostname not in ("127.0.0.1", "::1"):
-            raise SystemExit("Calcifer's record does not name a loopback address")
-        if running.samefile(binary):
-            request = urllib.request.Request(
-                f"http://{holder['address']}/v1/status",
-                headers={"Authorization": f"Bearer {holder['token']}"},
+file_dev_inode() {
+    stat -L -c '%d:%i' "$1" 2>/dev/null || stat -L -f '%d:%i' "$1" 2>/dev/null
+}
+
+ready() {
+    local deadline=$((SECONDS + 30))
+    local holder_file parsed pid address token binary_id running_id curl_cfg status_json service
+    while ((SECONDS < deadline)); do
+        holder_file=$(calcifer_holder_path)
+        if [[ -r "$holder_file" ]] && parsed=$(jq -er '
+            select(
+                type == "object"
+                and (.pid | type == "number")
+                and (.address | type == "string") and (.address | test("[\r\n]") | not)
             )
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=2) as response:
-                json.load(response)
-            break
-    except (OSError, KeyError, ValueError, urllib.error.URLError):
-        pass
-    service = subprocess.check_output(
-        ["systemctl", "--user", "show", "cozy-calcifer.service", "-p", "ActiveState", "--value"],
-        text=True,
-    ).strip()
-    if service in ("inactive", "failed"):
-        raise SystemExit(f"Calcifer service is {service}; see journalctl --user -u cozy-calcifer")
-    time.sleep(0.25)
-else:
-    raise SystemExit("Calcifer readiness is unconfirmed after 30s; further source edits can retry")
-PYTHON
+            | (.pid | tostring),
+              .address,
+              (if (.token | type == "string") and (.token | test("[\r\n]") | not) then .token else "" end),
+              "END"
+        ' "$holder_file" 2>/dev/null); then
+            {
+                IFS= read -r pid
+                IFS= read -r address
+                IFS= read -r token
+            } <<< "$parsed"
+            if [[ ! "$address" =~ ^(127\.0\.0\.1|\[::1\])(:[0-9]+)?$ ]]; then
+                printf '%s\n' "Calcifer's record does not name a loopback address" >&2
+                return 1
+            fi
+            binary_id=$(file_dev_inode "$installed" || true)
+            running_id=$(file_dev_inode "/proc/$pid/exe" || true)
+            if [[ -n "$binary_id" && "$running_id" == "$binary_id" ]]; then
+                curl_cfg=$(jq -rn --arg t "$token" '"header = " + (("Authorization: Bearer " + $t) | @json)')
+                if status_json=$(curl -gsf --noproxy '*' --max-time 2 -K - "http://${address}/v1/status" <<< "$curl_cfg" 2>/dev/null) \
+                    && jq -e . >/dev/null 2>&1 <<< "$status_json"; then
+                    return 0
+                fi
+            fi
+        fi
+        service=$(systemctl --user show cozy-calcifer.service -p ActiveState --value) || return 1
+        if [[ "$service" == inactive || "$service" == failed ]]; then
+            printf 'Calcifer service is %s; see journalctl --user -u cozy-calcifer\n' "$service" >&2
+            return 1
+        fi
+        sleep 0.25
+    done
+    printf '%s\n' "Calcifer readiness is unconfirmed after 30s; further source edits can retry" >&2
+    return 1
 }
 
 # Calcifer restarts only once it serves nothing: an upload, a publish or a page's write in flight is never cut (cl-1029).
-restart() { python3 "$root/scripts/restart-calcifer-when-idle.py" --wait "${COZY_DEV_RESTART_WAIT_S:-inf}"; }
+restart() { bash "$root/scripts/restart-calcifer-when-idle.sh" --wait "${COZY_DEV_RESTART_WAIT_S:-inf}"; }
 
 # What runs now, in one line: the checkout's commit, the CLI, Calcifer, and local's engine. Calcifer moves local's engine to the
 # installed cozy once this computer has been at rest (crates/calcifer/src/rc.rs); this waits for its machine.updated at most
 # COZY_DEV_ENGINE_WAIT_S, then says what it waits on instead.
 versions() {
-exec 9>&-
-python3 - "$installed" "${COZY_DEV_ENGINE_WAIT_S:-300}" "$(git rev-parse --short HEAD)" "$1" <<'PYTHON'
-import json
-import os
-import subprocess
-import sys
-import time
-import urllib.request
-from datetime import datetime
-from pathlib import Path
+    exec 9>&-
+    local what="$1"
+    local wait_s="${COZY_DEV_ENGINE_WAIT_S:-300}"
+    local commit cli holder_file parsed holder_address holder_token holder_version machine said
 
-installed, wait, commit, what = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
-cli = subprocess.check_output([installed, "--version"], text=True).strip().removeprefix("cozy ")
-xdg = os.environ.get("XDG_RUNTIME_DIR")
-holder_candidates = ([Path(xdg) / "cozy/calcifer.lock.holder"] if xdg else []) + [
-    Path.home() / ".cozy/run/calcifer.lock.holder",
-    Path.home() / ".cozy/calcifer/calcifer.lock.holder",
-]
-holder_file = next((p for p in holder_candidates if p.exists()), holder_candidates[0])
-holder = json.loads(holder_file.read_text())
+    commit=$(git rev-parse --short HEAD)
+    cli=$("$installed" --version | tr -d '\r')
+    cli="${cli#cozy }"
 
+    holder_file=$(calcifer_holder_path)
+    parsed=$(jq -er '
+        select(
+            type == "object"
+            and (.address | type == "string") and (.address | test("[\r\n]") | not)
+        )
+        | .address,
+          (if (.token | type == "string") and (.token | test("[\r\n]") | not) then .token else "" end),
+          (if (.version == null) then "?" else (.version | tostring) end),
+          "END"
+    ' "$holder_file")
+    {
+        IFS= read -r holder_address
+        IFS= read -r holder_token
+        IFS= read -r holder_version
+    } <<< "$parsed"
 
-def local() -> dict:
-    shown = subprocess.run([installed, "--json", "machine", "show", "local"], capture_output=True, text=True, timeout=60)
-    return json.loads(shown.stdout) if shown.returncode == 0 else {}
+    local_machine() {
+        local shown
+        if command -v timeout >/dev/null 2>&1; then
+            shown=$(timeout 60 "$installed" --json machine show local 2>/dev/null) || { printf '{}\n'; return 0; }
+        else
+            shown=$("$installed" --json machine show local 2>/dev/null) || { printf '{}\n'; return 0; }
+        fi
+        jq -sc 'if length > 0 and (.[-1] | type == "object") then .[-1] else {} end' <<< "$shown" 2>/dev/null || printf '{}\n'
+    }
 
+    machine=$(local_machine)
+    if [[ "$holder_address" =~ ^(127\.0\.0\.1|\[::1\])(:[0-9]+)?$ ]] \
+        && jq -e --arg cli "$cli" '
+            def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
+            (.status.version // "not running") as $eng
+            | ($eng != $cli) and ($eng != "not running")
+              and ((.held | truthy) | not)
+              and (.rc | truthy)
+        ' >/dev/null 2>&1 <<< "$machine" \
+        && LC_NUMERIC=C awk -v w="$wait_s" 'BEGIN { exit !((w + 0) > 0) }'; then
+        machine=$(
+            sse_dir=$(mktemp -d "${TMPDIR:-/tmp}/cozy-sse.XXXXXX")
+            curl_pid=""
+            trap '[[ -n "${curl_pid:-}" ]] && kill "$curl_pid" 2>/dev/null || true; rm -rf "$sse_dir"' EXIT
+            mkfifo "$sse_dir/events"
+            curl_cfg=$(jq -rn --arg t "$holder_token" '"header = " + (("Authorization: Bearer " + $t) | @json)')
+            curl -gsfSN --no-buffer --noproxy '*' --max-time "$wait_s" -K - \
+                "http://${holder_address}/v1/events" <<< "$curl_cfg" > "$sse_dir/events" 2>/dev/null &
+            curl_pid=$!
 
-def engine(machine: dict) -> str:
-    return (machine.get("status") or {}).get("version") or "not running"
-
-
-machine = local()
-waits = engine(machine) not in (cli, "not running") and not machine.get("held") and machine.get("rc")
-if waits and wait > 0:
-    deadline = time.monotonic() + wait
-    request = urllib.request.Request(
-        f"http://{holder['address']}/v1/events",
-        headers={"Authorization": f"Bearer {holder['token']}"},
-    )
-    try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30) as stream:
-            for raw in stream:
-                if time.monotonic() > deadline:
+            exec 6<"$sse_dir/events"
+            cur="$machine"
+            sse_ok=1
+            done_wait=0
+            read_rc=0
+            while :; do
+                read_rc=0
+                IFS= read -r -t 30 raw <&6 || read_rc=$?
+                ((read_rc == 0)) || break
+                line="${raw%$'\r'}"
+                line="${line#"${line%%[![:space:]]*}"}"
+                line="${line%"${line##*[![:space:]]}"}"
+                [[ "$line" == "data: "* ]] || continue
+                payload="${line#data: }"
+                if ! jq -e . >/dev/null 2>&1 <<< "$payload"; then
+                    sse_ok=0
                     break
-                line = raw.decode(errors="replace").strip()
-                if not line.startswith("data: "):
-                    continue
-                event = json.loads(line[6:])
-                if event.get("type") == "machine.updated" and event.get("machine", {}).get("name") == "local":
-                    machine = event["machine"]
-                    if engine(machine) == cli or machine.get("held"):
+                fi
+                if jq -e '(.type == "machine.updated") and (.machine.name == "local")' >/dev/null 2>&1 <<< "$payload"; then
+                    cur=$(jq -c '.machine' <<< "$payload")
+                    if jq -e --arg cli "$cli" '
+                        def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
+                        ((.status.version // "not running") == $cli) or (.held | truthy)
+                    ' >/dev/null 2>&1 <<< "$cur"; then
+                        done_wait=1
                         break
-    except (OSError, ValueError):
-        machine = local() or machine
-running = engine(machine)
-said = f"local engine {running}"
-if machine.get("held"):
-    said += f" (held by hand on {machine['held']}: `cozy machine update local` lets it follow again)"
-elif running not in (cli, "not running"):
-    said += f" ({(machine.get('rc') or {}).get('detail') or 'it moves to the installed cozy at its next update'})"
-stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-print(f"{stamp} local Cozy {what} at {commit}: CLI {cli} · Calcifer {holder.get('version', '?')} · {said}", flush=True)
-PYTHON
+                    fi
+                fi
+            done
+            exec 6<&-
+            if ((done_wait || !sse_ok || read_rc > 128)); then
+                if ((read_rc > 128)); then
+                    sse_ok=0
+                fi
+                kill "$curl_pid" 2>/dev/null || true
+                wait "$curl_pid" 2>/dev/null || true
+            else
+                curl_rc=0
+                wait "$curl_pid" 2>/dev/null || curl_rc=$?
+                # curl exit 28 is expected when --max-time expires cleanly.
+                if ((curl_rc != 0 && curl_rc != 28)); then
+                    sse_ok=0
+                fi
+            fi
+            curl_pid=""
+            if ((!sse_ok)); then
+                refreshed=$(local_machine)
+                if [[ "$refreshed" != "{}" ]]; then
+                    cur="$refreshed"
+                fi
+            fi
+            printf '%s\n' "$cur"
+        )
+    fi
+
+    said=$(jq -r --arg cli "$cli" '
+        def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
+        (.status.version // "not running") as $running |
+        if (.held | truthy) then
+            "local engine \($running) (held by hand on \(.held): `cozy machine update local` lets it follow again)"
+        elif ($running != $cli and $running != "not running") then
+            "local engine \($running) (\((.rc.detail | if truthy then . else "it moves to the installed cozy at its next update" end)))"
+        else
+            "local engine \($running)"
+        end
+    ' <<< "$machine")
+    say "local Cozy $what at $commit: CLI $cli · Calcifer $holder_version · $said"
 }
 
 if cmp --silent "$staged" "$installed"; then

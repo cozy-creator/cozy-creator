@@ -197,6 +197,8 @@ pub enum ExecLayout {
     Plain(Dtype),
     /// Canonical `int8.convrot` (`rotation="kron_regular_h4"`, power-of-four `rotation_size`).
     Int8ConvRot,
+    /// FP8 codes with a single scale for the entire tensor.
+    Fp8Tensorwise,
     /// Canonical parameter-free `fp8.rowwise`.
     Fp8Rowwise,
     /// Canonical Cozy `nvfp4`: `block_size=16`, `nibble_order="low_first"`,
@@ -215,14 +217,46 @@ pub enum ExecLayout {
 impl ExecLayout {
     /// Validate that every tensor in `header` conforms strictly to a canonical [`ExecLayout`].
     ///
-    /// Called at both publish and read-only open boundaries so non-canonical wire encodings
-    /// (such as ComfyUI NVFP4 `high_first` / `cublas_128x4` or reciprocal `divide`) are
-    /// loudly refused before reuse across models (`tfs-315`, `tfs-316`).
+    /// For `cozytensors/2` headers, enforces [`ExecLayout::validate_canonical_v2`] (including
+    /// pre-widened `F32` floating-point scale parts). Called at both publish and read-only open
+    /// boundaries so non-canonical wire encodings (such as ComfyUI NVFP4 `high_first` /
+    /// `cublas_128x4` or reciprocal `divide`) are loudly refused before reuse across models
+    /// (`tfs-315`, `tfs-316`, `tfs-325`).
     pub fn validate_header(header: &Header) -> Result<()> {
-        for (_, tensor) in header.tensors() {
-            Self::validate_canonical(tensor)?;
+        if header.is_v2() {
+            for (_, tensor) in header.tensors() {
+                Self::validate_canonical_v2(tensor)?;
+            }
+        } else {
+            for (_, tensor) in header.tensors() {
+                Self::validate_canonical(tensor)?;
+            }
         }
         Ok(())
+    }
+
+    /// Validate that `tensor` conforms strictly to a `cozytensors/2` execution-ready layout:
+    /// passes [`ExecLayout::validate_canonical`] AND requires pre-widened `F32` floating-point
+    /// `scale` parts on `int8.convrot`, `fp8.rowwise`, `fp8.tensorwise`, and `w4a8.convrot`
+    /// (eliminating load-time scale widening).
+    pub fn validate_canonical_v2(tensor: &Tensor) -> Result<Self> {
+        let layout = Self::validate_canonical(tensor)?;
+        if matches!(
+            layout,
+            Self::Int8ConvRot | Self::Fp8Rowwise | Self::Fp8Tensorwise | Self::W4a8ConvRot
+        ) {
+            if let Some(scale) = tensor.part("scale")
+                && scale.dtype != Dtype::F32
+            {
+                return Err(Error::Decode(format!(
+                    "tensor {:?}: cozytensors/2 requires F32 scale part for {}, found {}",
+                    tensor.key,
+                    layout.scheme_name().unwrap_or("encoded"),
+                    scale.dtype
+                )));
+            }
+        }
+        Ok(layout)
     }
 
     /// Validate that `tensor` conforms strictly to one of the closed canonical execution layouts.
@@ -249,7 +283,12 @@ impl ExecLayout {
             }
             Body::Encoded { encoding, parts } => {
                 let layout = Self::validate_encoding(&tensor.key, encoding)?;
-                layout.validate_parts(tensor, encoding, parts)?;
+                // The native allowlist can be stricter than the portable codec.
+                // Validate placement-specific invariants first for precise diagnostics.
+                if let Self::Ggml(quant) = layout {
+                    validate_canonical_ggml_parts(tensor, quant, parts)?;
+                }
+                crate::format::decode::check_tensor_metadata(tensor)?;
                 Ok(layout)
             }
         }
@@ -262,14 +301,14 @@ impl ExecLayout {
                 validate_convrot_params(tensor_key, "int8.convrot", &encoding.params, false)?;
                 Ok(Self::Int8ConvRot)
             }
-            "fp8.rowwise" => {
+            scheme @ ("fp8.rowwise" | "fp8.tensorwise") => {
                 if !encoding.params.is_empty() {
                     return Err(Error::Decode(format!(
-                        "tensor {tensor_key:?}: canonical fp8.rowwise forbids params, found {:?}",
+                        "tensor {tensor_key:?}: canonical {scheme} forbids params, found {:?}",
                         encoding.params
                     )));
                 }
-                Ok(Self::Fp8Rowwise)
+                Ok(if scheme == "fp8.rowwise" { Self::Fp8Rowwise } else { Self::Fp8Tensorwise })
             }
             "nvfp4" => {
                 validate_canonical_nvfp4_params(tensor_key, "nvfp4", &encoding.params)?;
@@ -325,6 +364,7 @@ impl ExecLayout {
         match self {
             Self::Plain(_) => None,
             Self::Int8ConvRot => Some("int8.convrot"),
+            Self::Fp8Tensorwise => Some("fp8.tensorwise"),
             Self::Fp8Rowwise => Some("fp8.rowwise"),
             Self::Nvfp4 => Some("nvfp4"),
             Self::SvdqNvfp4 => Some("svdq.nvfp4"),
@@ -337,7 +377,7 @@ impl ExecLayout {
     pub const fn required_part_roles(&self) -> &'static [&'static str] {
         match self {
             Self::Plain(_) => &[],
-            Self::Int8ConvRot | Self::Fp8Rowwise => &["weight", "scale"],
+            Self::Int8ConvRot | Self::Fp8Rowwise | Self::Fp8Tensorwise => &["weight", "scale"],
             Self::Nvfp4 => &["weight", "scale", "scale_2"],
             Self::SvdqNvfp4 => &[
                 "weight",
@@ -351,53 +391,6 @@ impl ExecLayout {
             Self::Ggml(_) => &["blocks"],
         }
     }
-
-    fn validate_parts(&self, tensor: &Tensor, encoding: &Encoding, parts: &[Part]) -> Result<()> {
-        let tensor_key = tensor.key.as_str();
-        for &role in self.required_part_roles() {
-            let Some(part) = parts.iter().find(|p| p.role == role) else {
-                return Err(Error::Decode(format!(
-                    "tensor {tensor_key:?}: encoding {} missing required part role {role:?}",
-                    encoding.scheme
-                )));
-            };
-            validate_part_dtype(tensor_key, encoding.scheme.as_str(), part)?;
-        }
-        if let Self::Ggml(quant) = self {
-            let _ = validate_canonical_ggml_parts(tensor, *quant, parts)?;
-        }
-        Ok(())
-    }
-}
-
-fn validate_part_dtype(tensor_key: &str, scheme: &str, part: &Part) -> Result<()> {
-    let ok = match (scheme, part.role.as_str()) {
-        ("int8.convrot", "weight") => part.dtype == Dtype::I8,
-        ("int8.convrot", "scale") => matches!(part.dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16),
-        ("fp8.rowwise", "weight") => matches!(part.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2),
-        ("fp8.rowwise", "scale") => matches!(part.dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16),
-        ("nvfp4" | "svdq.nvfp4", "weight") => part.dtype == Dtype::F4,
-        ("nvfp4" | "svdq.nvfp4", "scale") => part.dtype == Dtype::F8_E4M3,
-        ("nvfp4" | "svdq.nvfp4", "scale_2") => part.dtype == Dtype::F32,
-        ("svdq.nvfp4", "pre_quant_scale" | "lowrank_down" | "lowrank_up") => {
-            matches!(part.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32)
-        }
-        ("w4a8.convrot", "weight") => matches!(part.dtype, Dtype::I8 | Dtype::U8),
-        ("w4a8.convrot", "group_scale") => part.dtype == Dtype::F8_E4M3,
-        ("w4a8.convrot", "scale") => part.dtype == Dtype::F32,
-        (
-            "ggml.q8_0" | "ggml.q5_0" | "ggml.q5_1" | "ggml.q4_k" | "ggml.q5_k" | "ggml.q6_k",
-            "blocks",
-        ) => part.dtype == Dtype::U8,
-        _ => true,
-    };
-    if !ok {
-        return Err(Error::Decode(format!(
-            "tensor {tensor_key:?}: {scheme} part {:?} has non-canonical dtype {}",
-            part.role, part.dtype
-        )));
-    }
-    Ok(())
 }
 
 /// Strictly enforce Cozy's canonical GGML parameters:
@@ -1284,4 +1277,87 @@ mod tests {
         };
         assert!(ExecLayout::validate_canonical(&bad_extra).is_err());
     }
+
+    #[test]
+    fn validate_canonical_v2_enforces_f32_scales_for_fp_scale_schemes() {
+        // fp8.rowwise with BF16 scale passes v1 validate_canonical, MUST fail v2!
+        let fp8_bf16_scale = make_encoded(
+            "fp8.rowwise",
+            Metadata::new(),
+            vec![
+                Part {
+                    role: "weight".into(),
+                    dtype: Dtype::F8_E4M3,
+                    shape: vec![64, 64],
+                    chunk: 0,
+                    offset: 0,
+                    length: 4096,
+                },
+                Part {
+                    role: "scale".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![64],
+                    chunk: 0,
+                    offset: 4096,
+                    length: 128,
+                },
+            ],
+        );
+        assert_eq!(
+            ExecLayout::validate_canonical(&fp8_bf16_scale).unwrap(),
+            ExecLayout::Fp8Rowwise
+        );
+        let err = ExecLayout::validate_canonical_v2(&fp8_bf16_scale).unwrap_err();
+        assert!(err.to_string().contains("F32 scale"), "got: {err}");
+
+        // fp8.rowwise with F32 scale passes v2!
+        let fp8_f32_scale = make_encoded(
+            "fp8.rowwise",
+            Metadata::new(),
+            vec![
+                Part {
+                    role: "weight".into(),
+                    dtype: Dtype::F8_E4M3,
+                    shape: vec![64, 64],
+                    chunk: 0,
+                    offset: 0,
+                    length: 4096,
+                },
+                Part {
+                    role: "scale".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![64],
+                    chunk: 0,
+                    offset: 4096,
+                    length: 256,
+                },
+            ],
+        );
+        assert_eq!(
+            ExecLayout::validate_canonical_v2(&fp8_f32_scale).unwrap(),
+            ExecLayout::Fp8Rowwise
+        );
+
+        // Canonical nvfp4 keeps F8_E4M3 block scale + F32 scale_2 -> passes v2!
+        let nvfp4 = Tensor {
+            key: "blocks.0.attn.to_q.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![64, 64],
+            body: Body::Encoded {
+                encoding: Encoding::nvfp4(
+                    GlobalScale::Multiply,
+                    NibbleOrder::LowFirst,
+                    ScaleLayout::RowMajor,
+                ),
+                parts: nvfp4_parts(),
+            },
+        };
+        assert_eq!(
+            ExecLayout::validate_canonical_v2(&nvfp4).unwrap(),
+            ExecLayout::Nvfp4
+        );
+    }
 }
+
+#[cfg(test)]
+mod codec_tests;

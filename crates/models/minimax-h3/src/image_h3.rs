@@ -326,9 +326,9 @@ impl MinimaxH3ImageConfig {
         let mut cfg = Self::canonical();
         let mut dit = MinimaxH3Config::from_component(component)?;
         dit.audio_in_channels = 0;
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         if let Some(n) = json.get("num_pdd_heads").and_then(serde_json::Value::as_u64) {
             cfg.num_pdd_heads = n as usize;
         }
@@ -465,13 +465,26 @@ pub fn build_h3_image_packed_layout(
     target_latent_h: u32,
     target_latent_w: u32,
 ) -> Result<H3ImagePackedLayout> {
+    let specs: Vec<(u32, u32, Option<(u32, u32)>)> =
+        ref_latent_grids.iter().map(|&(h, w)| (h, w, None)).collect();
+    build_h3_image_packed_layout_with_offsets(text_tags, &specs, target_latent_h, target_latent_w)
+}
+
+/// Build MiniMax-H3-Image packed layout with optional per-reference `(patch_row_off, patch_col_off)`
+/// sub-rectangle RoPE offsets inside the target canvas coordinate frame.
+pub fn build_h3_image_packed_layout_with_offsets(
+    text_tags: &[u8],
+    ref_specs: &[(u32, u32, Option<(u32, u32)>)],
+    target_latent_h: u32,
+    target_latent_w: u32,
+) -> Result<H3ImagePackedLayout> {
     if text_tags.is_empty() || text_tags.iter().any(|&t| t > H3_IMAGE_TEXT_TAG) {
         return Err(MinimaxH3Error::InvalidRequest("invalid minimax-h3-image text_tags".into()));
     }
-    if ref_latent_grids.len() > H3_IMAGE_MAX_PICTURES {
+    if ref_specs.len() > H3_IMAGE_MAX_PICTURES {
         return Err(MinimaxH3Error::InvalidRequest(format!(
             "minimax-h3-image supports at most {H3_IMAGE_MAX_PICTURES} references, got {}",
-            ref_latent_grids.len()
+            ref_specs.len()
         )));
     }
     let (ph, pw) = (H3_IMAGE_PATCH_SIZE[1], H3_IMAGE_PATCH_SIZE[2]);
@@ -483,7 +496,7 @@ pub fn build_h3_image_packed_layout(
         )));
     }
     let mut reference_rows = 0usize;
-    for &(rh, rw) in ref_latent_grids {
+    for &(rh, rw, _) in ref_specs {
         if rh == 0 || rw == 0 || !rh.is_multiple_of(ph) || !rw.is_multiple_of(pw) {
             return Err(MinimaxH3Error::Geometry(format!(
                 "reference latent grid ({rh}x{rw}) must be positive even multiples"
@@ -497,8 +510,13 @@ pub fn build_h3_image_packed_layout(
     let mut position_ids = vec![[0.0f64; 3]; total_tokens];
     for (i, slot) in position_ids.iter_mut().enumerate().take(texts) { slot[0] = i as f64; }
     let (mut cursor, mut time) = (texts, texts as f64);
-    for &(rh, rw) in ref_latent_grids {
-        let (grid, _) = frame_position_grid(rh, rw, ph, pw);
+    for &(rh, rw, offset) in ref_specs {
+        let grid = match offset {
+            Some((ro, co)) => crate::ref2va::subrect_frame_position_grid(
+                rh, rw, ro, co, target_latent_h, target_latent_w, ph, pw,
+            ),
+            None => frame_position_grid(rh, rw, ph, pw).0,
+        };
         for &(hv, wv) in &grid { position_ids[cursor] = [time, hv, wv]; cursor += 1; }
         time += 1.0;
     }
@@ -908,5 +926,294 @@ impl DitArchitecture for MinimaxH3ImageModel {
     }
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.manifest().map(|m| m.to_block_group_specs()).unwrap_or_default()
+    }
+}
+
+// ============================================================================
+// Checkpoint-Bundled MiniMax-H3-Image-PE Prompt Assets & LLM Prompt Loader
+// ============================================================================
+
+const H3_IMAGE_PE_ASPECT_PREFIX: &str = "User Aspect Ratio Selection: ";
+
+/// Verbatim prompt assets loaded from a `minimaxai/minimax-h3-image-pe` checkpoint
+/// (`prompt/t2i/system_prompt.txt`, `prompt/t2i/task_prompt.txt`, `prompt/edit/task_prompt.txt`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct H3ImagePeAssets {
+    pub t2i_system: String,
+    pub t2i_task: String,
+    pub edit_task: String,
+}
+
+impl H3ImagePeAssets {
+    /// Format one MiniMax-H3-Image-PE turn into `(system_prompt, user_prompt)` matching the
+    /// authors' verbatim `expander.py` / [`format_h3_image_pe_prompt`] T2I and Edit layouts.
+    pub fn format_turn(&self, text: &str, media_sizes: &[(u32, u32)]) -> (String, String) {
+        let preamble = H3_IMAGE_PE_XHIGH_PREAMBLE.trim();
+        let rules_tpl = H3_IMAGE_PE_CONTENT_RULES_TEMPLATE.trim();
+        if media_sizes.is_empty() {
+            let sys = format!(
+                "{preamble}\n\n{}\n\n{}",
+                self.t2i_system.trim(),
+                rules_tpl.replace("{}", "input_text")
+            );
+            return (sys, format_python_single_placeholder(&self.t2i_task, text));
+        }
+        let sys = format!(
+            "{preamble}\n\n{}",
+            rules_tpl.replace("{}", "the User Editing Instruction")
+        );
+        let (ratio_sel, raw_instr) = text
+            .strip_prefix(H3_IMAGE_PE_ASPECT_PREFIX)
+            .and_then(|r| r.split_once("\n\n"))
+            .map(|(r, b)| {
+                (
+                    if r.trim().is_empty() { "adaptive" } else { r.trim() },
+                    b,
+                )
+            })
+            .unwrap_or(("adaptive", text));
+        let count = media_sizes.len();
+        let mut user = format!(
+            "{}Reference Image Count:\n{count} input image(s), labeled <Picture 1> through <Picture {count}>.",
+            self.edit_task
+        );
+        for (i, &(w, h)) in media_sizes.iter().enumerate() {
+            user.push_str(&format!(
+                "Reference Media:\n- <Picture {}> [aspect_ratio {}]{H3_IMAGE_PE_MEDIA_MARKER}",
+                i + 1,
+                reduced_aspect_ratio(w, h)
+            ));
+        }
+        let json_req =
+            serde_json::to_string(raw_instr).unwrap_or_else(|_| format!("{raw_instr:?}"));
+        user.push_str(&format!(
+            "\nUser Editing Instruction (JSON string):\n{json_req}\n\n\
+             User Aspect Ratio Selection:\n{ratio_sel}\n\n\
+             Apply the instructions above to the supplied inputs and reference images. \
+             Output only the required two-field JSON object."
+        ));
+        (sys, user)
+    }
+}
+
+impl strassen_model::CheckpointTurnFormatter for H3ImagePeAssets {
+    fn format_turn(&self, text: &str, media_sizes: &[(u32, u32)]) -> (String, String) {
+        H3ImagePeAssets::format_turn(self, text, media_sizes)
+    }
+}
+
+fn load_h3_image_pe_assets_from_components(
+    ckpt: &tensorfs::store::Checkpoint,
+    search_components: &[&Component],
+) -> Option<H3ImagePeAssets> {
+    let required = [
+        H3_IMAGE_PE_T2I_SYSTEM_ASSET,
+        H3_IMAGE_PE_T2I_TASK_ASSET,
+        H3_IMAGE_PE_EDIT_TASK_ASSET,
+    ];
+    let comp = search_components
+        .iter()
+        .copied()
+        .find(|c| required.iter().all(|asset| c.assets.contains_key(*asset)))?;
+    let read = |asset: &str| {
+        ckpt.asset(&comp.name, asset)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.trim().is_empty())
+    };
+    Some(H3ImagePeAssets {
+        t2i_system: read(H3_IMAGE_PE_T2I_SYSTEM_ASSET)?.trim().to_owned(),
+        t2i_task: read(H3_IMAGE_PE_T2I_TASK_ASSET)?,
+        edit_task: read(H3_IMAGE_PE_EDIT_TASK_ASSET)?,
+    })
+}
+
+/// Optional checkpoint-bundled MiniMax-H3-Image-PE prompt assets (`prompt/t2i/system_prompt.txt`,
+/// `prompt/t2i/task_prompt.txt`, `prompt/edit/task_prompt.txt`) read verbatim from checkpoint
+/// assets (zero weight I/O).
+pub fn load_checkpoint_h3_image_pe_assets(
+    ckpt: &tensorfs::store::Checkpoint,
+    component: Option<&str>,
+) -> Option<H3ImagePeAssets> {
+    let comps = strassen_model::native_llm::prompt_asset_search_components(ckpt, component);
+    load_h3_image_pe_assets_from_components(ckpt, &comps)
+}
+
+/// [`strassen_model::CheckpointPromptAssetLoader`] wiring `minimaxai/minimax-h3-image-pe`
+/// checkpoints transparently into the generic Strassen LLM runtime (`cr-470`).
+pub struct H3ImagePePromptLoader;
+
+impl strassen_model::CheckpointPromptAssetLoader for H3ImagePePromptLoader {
+    fn id(&self) -> &'static str {
+        "minimax_h3_image_pe"
+    }
+
+    fn load(
+        &self,
+        ckpt: &tensorfs::store::Checkpoint,
+        search_components: &[&Component],
+    ) -> Option<std::sync::Arc<dyn strassen_model::CheckpointTurnFormatter>> {
+        load_h3_image_pe_assets_from_components(ckpt, search_components)
+            .map(|assets| std::sync::Arc::new(assets) as std::sync::Arc<dyn strassen_model::CheckpointTurnFormatter>)
+    }
+}
+
+/// Register MiniMax-H3's [`H3ImagePePromptLoader`] onto `registry` (idempotent).
+pub fn register_llm_prompt_loaders(registry: &mut strassen_model::LlmArchRegistry) {
+    registry.register_prompt_loader(std::sync::Arc::new(H3ImagePePromptLoader));
+}
+
+/// Register MiniMax-H3's [`H3ImagePePromptLoader`] onto the process-wide default
+/// [`strassen_model::LlmArchRegistry`] (idempotent).
+pub fn register_global_llm_prompt_loaders() {
+    strassen_model::register_global_prompt_asset_loader(std::sync::Arc::new(H3ImagePePromptLoader));
+}
+
+#[cfg(test)]
+mod pe_asset_tests {
+    use std::collections::BTreeMap;
+
+    use strassen_model::native_llm::{
+        LlmArchRegistry, load_checkpoint_prompt_formatter_with_registry,
+        load_checkpoint_system_prompt,
+    };
+    use tensorfs::format::{Body, ClassRef, Config, Dtype, Header, Location, Metadata, Tensor};
+    use tensorfs::store::Store;
+
+    use super::*;
+
+    fn dummy_tensor(key: &str, slot: u64) -> Tensor {
+        Tensor {
+            key: key.to_owned(),
+            dtype: Dtype::BF16,
+            shape: vec![4, 4],
+            body: Body::Data(Location {
+                chunk: 0,
+                offset: slot * tensorfs::format::ALIGN,
+                length: 32,
+            }),
+        }
+    }
+
+    #[test]
+    fn h3_image_pe_assets_load_verbatim_and_format_t2i_and_edit_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_ref = store
+            .put_bytes(&vec![0u8; (4 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+
+        let mut h3_assets = BTreeMap::new();
+        h3_assets.insert(
+            H3_IMAGE_PE_T2I_SYSTEM_ASSET.into(),
+            store.put_bytes(b"  Verbatim T2I system rules.  \n").unwrap(),
+        );
+        h3_assets.insert(
+            H3_IMAGE_PE_T2I_TASK_ASSET.into(),
+            store
+                .put_bytes(b"JSON schema: {{\"expanded_caption\": \"...\"}}\nInput: {}")
+                .unwrap(),
+        );
+        h3_assets.insert(
+            H3_IMAGE_PE_EDIT_TASK_ASSET.into(),
+            store.put_bytes(b"Verbatim Edit task header.\n").unwrap(),
+        );
+        let hdr_h3 = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "Qwen3_5ForConditionalGeneration"),
+                config: Config::new(),
+                tensors: vec![
+                    dummy_tensor("model.language_model.embed_tokens.weight", 0),
+                    dummy_tensor("lm_head.weight", 1),
+                ],
+                assets: h3_assets,
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr_h3.to_cbor().unwrap()).unwrap();
+        let ck_h3 = store.checkpoint(&href).unwrap();
+
+        assert_eq!(load_checkpoint_system_prompt(&ck_h3, Some("model")), None);
+        let pe = load_checkpoint_h3_image_pe_assets(&ck_h3, Some("model"))
+            .expect("must load MiniMax-H3-Image-PE assets from model component");
+        assert_eq!(pe.t2i_system, "Verbatim T2I system rules.");
+
+        // Also verify round-trip through generic LlmArchRegistry prompt loader!
+        let mut reg = LlmArchRegistry::new();
+        register_llm_prompt_loaders(&mut reg);
+        let fmt = load_checkpoint_prompt_formatter_with_registry(&reg, &ck_h3, Some("model"))
+            .expect("registry prompt loader must match H3-Image-PE checkpoint");
+
+        let (t2i_sys, t2i_usr) = fmt.format_turn("a glass fox at dusk", &[]);
+        assert!(t2i_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        assert!(t2i_sys.contains("Verbatim T2I system rules."));
+        assert!(t2i_sys.contains("Depict exactly what input_text asks for"));
+        assert_eq!(
+            t2i_usr,
+            "JSON schema: {\"expanded_caption\": \"...\"}\nInput: a glass fox at dusk"
+        );
+
+        let (edit_sys, edit_usr) = fmt.format_turn(
+            "User Aspect Ratio Selection: 16:9\n\nreplace the mug with a brass lantern",
+            &[(1024, 576), (800, 800)],
+        );
+        assert!(edit_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        assert!(edit_sys.contains("Depict exactly what the User Editing Instruction asks for"));
+        assert!(edit_usr.starts_with(
+            "Verbatim Edit task header.\nReference Image Count:\n2 input image(s), labeled <Picture 1> through <Picture 2>."
+        ));
+        assert!(edit_usr.contains("- <Picture 1> [aspect_ratio 16:9]<__media__>"));
+        assert!(edit_usr.contains("- <Picture 2> [aspect_ratio 1:1]<__media__>"));
+        assert!(edit_usr.contains("\"replace the mug with a brass lantern\""));
+        assert!(edit_usr.contains("User Aspect Ratio Selection:\n16:9"));
+
+        // Verify end-to-end `opened()` placement of attached images into H3-Image-PE edit turns.
+        let edit_conv = strassen_model::user_message(vec![
+            strassen_model::PlanPart::Image {
+                artifact_id: "llm:images.0".into(),
+            },
+            strassen_model::PlanPart::Image {
+                artifact_id: "llm:images.1".into(),
+            },
+            strassen_model::PlanPart::Text {
+                text: "User Aspect Ratio Selection: 16:9\n\nchange sky to sunset".into(),
+            },
+        ]);
+        let (opened_sys, opened_conv) = strassen_model::opened(
+            "",
+            None,
+            Some(fmt.as_ref()),
+            &edit_conv,
+            |part| {
+                Ok(match part {
+                    strassen_model::PlanPart::Image { artifact_id }
+                        if artifact_id.ends_with(".0") =>
+                    {
+                        (1024, 576)
+                    }
+                    _ => (800, 800),
+                })
+            },
+        )
+        .unwrap();
+        assert!(opened_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        let rendered: String = opened_conv[0]
+            .parts
+            .iter()
+            .map(|p| match p {
+                strassen_model::PlanPart::Text { text } => text.clone(),
+                strassen_model::PlanPart::Image { artifact_id }
+                | strassen_model::PlanPart::Video { artifact_id, .. } => {
+                    format!("[{}]", artifact_id.rsplit('.').next().unwrap())
+                }
+            })
+            .collect();
+        assert!(rendered.contains("- <Picture 1> [aspect_ratio 16:9][0]"), "{rendered}");
+        assert!(rendered.contains("- <Picture 2> [aspect_ratio 1:1][1]"), "{rendered}");
     }
 }

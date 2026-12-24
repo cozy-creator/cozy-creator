@@ -272,7 +272,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "ideogram_4_6_int8",
         lane: "int8",
-        module: "ideogram_4_6.quantize",
         export: "IDEOGRAM_4_6_INT8",
         fingerprint: "sha256:6b8e0d8c7f3b5a4e9a1f2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f",
         calibrate: None,
@@ -296,7 +295,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "ideogram_4_6_fp8",
         lane: "fp8",
-        module: "ideogram_4_6.quantize",
         export: "IDEOGRAM_4_6_FP8",
         fingerprint: "sha256:9c7f1e2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d",
         calibrate: None,

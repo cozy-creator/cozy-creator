@@ -28,12 +28,11 @@ use strassen::diffusion::{
 use strassen::exec::{
     AttentionMask, AttentionParams, CudaExecBackend, OpGraph, OpKind, TensorDesc, WeightEncoding,
 };
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use strassen::{DType, Error, Result};
 use strassen_components::hires::ntk_by_parts_scaled_omega;
 
-use crate::config::{FIBO2_ADALN_EMBED_DIM, FIBO2_FINAL_NORM_EPS, Fibo2Config, fibo2_tensor_lane};
+use crate::config::{FIBO2_ADALN_EMBED_DIM, FIBO2_FINAL_NORM_EPS, Fibo2Config, is_quantizable_block_linear};
 
 /// NTK-by-parts low-frequency ramp lower bound (`alpha`) for Fibo 2.0 2D spatial RoPE scaling.
 pub const FIBO2_ROPE_NTK_ALPHA: f64 = 1.0;
@@ -1462,7 +1461,7 @@ pub fn derive_manifest_from_author_forward(
         .into_iter()
         .map(|key| ExpectedTensor {
             shape: shapes.remove(&key).expect("shape recorded"),
-            quantizable: fibo2_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            quantizable: is_quantizable_block_linear(&key),
             optional: false,
             key,
         })

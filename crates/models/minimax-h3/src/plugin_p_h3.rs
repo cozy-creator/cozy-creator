@@ -18,7 +18,8 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
+    aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame_with_options,
     resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
@@ -65,6 +66,16 @@ use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, MinimaxH3Config, MinimaxH3M
 
 const PH3_META_RESOURCE_KEY: &str = "p_h3_image:session_meta";
 const PH3_IMAGE_I2I_NOISE_DOMAIN: &str = "p-h3-image.i2i-noise-stream/1:";
+
+/// Empirically proven P-H3-Image outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
+/// `EdgeSmear` avoids the literal white/gray bars that `White` (`seam=43.5`) and `NeutralGray`
+/// (`seam=7.5`) echo, while `PixelPaste`'s alignment guard preserves `G1`/`G2`/`G4`
+/// (`SSIM=0.90–0.99`) and safely refuses to paste on 4-sided zoom-out drift (preventing the
+/// double-head picture-in-picture artifact triggered by blind `LatentEarly` clamping).
+pub const PH3_IMAGE_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
+    fill: OutpaintFill::EdgeSmear,
+};
+pub const PH3_IMAGE_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 
 pub const TAP_PH3_TEXT_HIDDEN: &str = "text.hidden";
 pub const TAP_PH3_LATENT_FINAL: &str = "latent.final";
@@ -277,11 +288,19 @@ pub fn apply_explicit_ph3_image_edit_frame(
     let Some(frame) = req.edit_frame else {
         return Ok(None);
     };
+    let fill = match PH3_IMAGE_OUTPAINT_STRATEGY {
+        OutpaintStrategy::PaddedCanvas { fill } => fill,
+        _ => OutpaintFill::EdgeSmear,
+    };
     let mut mask = None;
     if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
         && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
     {
-        let p = prepare_edit_frame(rgb0, *w0, *h0, &frame, target_width, target_height).map_err(Error::Config)?;
+        let p = prepare_edit_frame_with_options(
+            rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX,
+            fill,
+        )
+        .map_err(Error::Config)?;
         mask = p.mask_gray;
         (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
     }
@@ -429,18 +448,8 @@ async fn run_ph3_entrypoint<'r>(
     }
     let formatted_prompt =
         format_ph3_preformatted_prompt(&norm.prompt, media_items.len(), norm.has_edit_target || norm.upscale);
-    let taps = Taps::new(
-        vec![
-            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[0] as u32),
-            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[1] as u32),
-            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[2] as u32),
-            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[3] as u32),
-            Tap::FinalNorm,
-        ],
-        LayerPack::Concat,
-    );
     let (hidden, seq_len, text_tags) = encode_qwen3_vl_prompt(
-        req, &formatted_prompt, &media_items, taps, meta.connector.config.input_dim(), "p_h3_image::encode_text",
+        req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
     )
     .await?;
     let raw_host = req.readback(&hidden).await?;
@@ -560,6 +569,7 @@ async fn run_ph3_entrypoint<'r>(
                 audio_rows: PH3_IMAGE_DUMMY_AUDIO_ROWS,
                 audio_dim: PH3_IMAGE_AUDIO_DIM,
             },
+            latent_outpaint: None,
         },
     )
     .await?;
@@ -741,6 +751,30 @@ fn ph3_mount_plan(
     ))
 }
 
+/// Canonical P-H3-Image Qwen3-VL-4B mixed tap selection: intermediate `l_out` layers
+/// `[12, 18, 24, 30]` PLUS post-`FinalNorm`, concatenated in exact order.
+pub fn p_h3_image_taps() -> Taps {
+    Taps::new(
+        vec![
+            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[0] as u32),
+            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[1] as u32),
+            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[2] as u32),
+            Tap::BlockOut(PH3_IMAGE_TEXT_LAYERS[3] as u32),
+            Tap::FinalNorm,
+        ],
+        LayerPack::Concat,
+    )
+}
+
+/// Build a canonical P-H3-Image [`TextEncode`] specification with mixed intermediate + `FinalNorm`
+/// taps and ordered multimodal references (images and/or short video clips).
+pub fn p_h3_image_encode<'a>(prompt: &'a str, media: &'a [Media]) -> TextEncode<'a> {
+    TextEncode::raw(&qwen_lm::qwen3_vl::MODEL, prompt)
+        .with_media(media)
+        .with_taps(p_h3_image_taps())
+        .with_special(false, true)
+}
+
 /// Declarative pure typed `#[entrypoint]` package for **P-H3-Image** (`_/p-h3-image`).
 pub fn p_h3_image_package() -> TypedEntrypointPackage {
     TypedEntrypointPackage::new(&PH3_IMAGE_SPEC)
@@ -750,4 +784,25 @@ pub fn p_h3_image_package() -> TypedEntrypointPackage {
         .with_wire_policy(BoundaryWirePolicy::strict())
         .with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
         .with_mount_plan(ph3_mount_plan)
+}
+
+#[cfg(test)]
+mod ph3_tap_tests {
+    use super::*;
+
+    #[test]
+    fn p_h3_image_taps_match_mixed_block_and_final_norm_order() {
+        let ph3 = p_h3_image_taps();
+        assert_eq!(ph3.pack, LayerPack::Concat);
+        assert_eq!(
+            ph3.ordered,
+            vec![
+                Tap::BlockOut(12),
+                Tap::BlockOut(18),
+                Tap::BlockOut(24),
+                Tap::BlockOut(30),
+                Tap::FinalNorm,
+            ]
+        );
+    }
 }

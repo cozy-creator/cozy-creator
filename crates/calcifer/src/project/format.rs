@@ -540,7 +540,7 @@ pub(crate) enum Tool {
 
 /// The project as Calcifer reads it: its boxes, what each reads, and in what order they can be made.
 pub(crate) struct Doc {
-    pub(super) current_vocab: bool,
+    pub(super) vocab: u64,
     pub assets: Vec<Asset>,
     /// What each reads.
     pub upstream: Vec<Vec<usize>>,
@@ -662,7 +662,7 @@ impl Doc {
                 return Err(one_name_twice(&first, name));
             }
         }
-        let mut doc = Self { current_vocab: written.current_vocab(), assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
+        let mut doc = Self { vocab: written.vocab(), assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
         for name in &listed {
             let Some(written) = declared.get(name) else { continue };
             let shown = read_as(name);
@@ -1505,8 +1505,9 @@ impl Doc {
         );
         let mut order = vec![];
         self.numbered(i, &mut inputs, &mut order);
-        if self.current_vocab && inputs.as_object().is_some_and(|v| super::migrate::request_vocab::changed_meaning(&asset.target, v)) {
-            own.insert("request_vocab".into(), json!(1));
+        let step = inputs.as_object().and_then(|v| super::migrate::request_vocab::meaning_step(&asset.target, v));
+        if let Some(step) = step.filter(|step| *step <= self.vocab) {
+            own.insert("request_vocab".into(), json!(step));
         }
         own.insert("inputs".into(), inputs);
         if override_pos {

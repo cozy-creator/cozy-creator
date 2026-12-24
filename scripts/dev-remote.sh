@@ -84,35 +84,31 @@ run_remote_ssh() {
 # - skip unstaged deletions (paths absent from the worktree so `tar` never aborts), and
 # - exclude sensitive local credential filenames so secrets never leave the workstation over SSH.
 filter_sync_files() {
-    python3 -c '
-import os
-import sys
-
-def is_sensitive(path: str) -> bool:
-    for part in path.replace("\\", "/").split("/"):
-        low = part.lower()
-        if low in (".ssh", ".aws", ".env") or low.endswith(".env") or low.startswith(".env."):
-            return True
-        if low.endswith((".pem", ".key")):
-            return True
-        if low.startswith(("credentials", "secrets", "id_rsa", "id_ed25519")):
-            return True
-    return False
-
-raw = sys.stdin.buffer.read()
-out = bytearray()
-for entry in raw.split(b"\0"):
-    if not entry:
-        continue
-    if not os.path.lexists(entry):
-        continue
-    text = entry.decode("utf-8", errors="surrogateescape")
-    if is_sensitive(text):
-        continue
-    out.extend(entry)
-    out.append(0)
-sys.stdout.buffer.write(out)
-'
+    local had_nocasematch=0
+    if shopt -q nocasematch; then
+        had_nocasematch=1
+    fi
+    shopt -s nocasematch
+    local entry rest part sensitive
+    while IFS= read -r -d '' entry; do
+        [[ -n "$entry" ]] || continue
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        rest="${entry//\\//}"
+        sensitive=0
+        while :; do
+            part="${rest%%/*}"
+            case "$part" in
+                .ssh|.aws|.env|*.env|.env.*|*.pem|*.key|credentials*|secrets*|id_rsa*|id_ed25519*)
+                    sensitive=1
+                    break
+                    ;;
+            esac
+            [[ "$rest" == */* ]] || break
+            rest="${rest#*/}"
+        done
+        ((sensitive)) || printf '%s\0' "$entry"
+    done
+    ((had_nocasematch)) || shopt -u nocasematch
 }
 
 # Sync tracked + non-ignored untracked workspace sources to `$remote_src` while preserving mtimes
@@ -123,81 +119,90 @@ sync_remote_source() {
     local commit
     commit=$(resolve_local_commit)
     say "syncing checkout to $target:$remote_src over SSH"
+
+    local use_rsync=0
+    if command -v rsync >/dev/null 2>&1; then
+        local prep_cmd prep_out
+        prep_cmd=$(printf 'bash -c %q _ %q %q %q' \
+            'set -euo pipefail
+src="$1"; target="$2"; stage="$3"
+mkdir -p "$src" "$target" "$stage"
+rm -rf "$stage" && mkdir -p "$stage"
+if command -v rsync >/dev/null 2>&1; then
+    printf "COZY_HAS_RSYNC=1\n"
+else
+    printf "COZY_HAS_RSYNC=0\n"
+fi' \
+            "$remote_src" "$remote_target" "$remote_stage")
+        prep_out=$(run_remote_ssh "$target" "$prep_cmd")
+        if [[ "$prep_out" == *COZY_HAS_RSYNC=1* ]]; then
+            use_rsync=1
+        fi
+    fi
+
+    if ((use_rsync)); then
+        local sync_ssh_host=""
+        if [[ -n ${COZY_SSH_HOST:-} ]]; then
+            sync_ssh_host="$COZY_SSH_HOST"
+        elif is_ssh_host "$target"; then
+            sync_ssh_host="$target"
+        fi
+        (
+            sync_tmp="${TMPDIR:-/tmp}"
+            [[ "$sync_tmp" == *[[:space:]]* ]] && sync_tmp="/tmp"
+            sync_stage=$(mktemp -d "$sync_tmp/cozy-sync-local.XXXXXX")
+            trap 'chmod -R u+w "$sync_stage" 2>/dev/null || true; rm -rf "$sync_stage"' EXIT
+            mkdir -p "$sync_stage/tree"
+            git ls-files -z --cached --others --exclude-standard \
+                | filter_sync_files \
+                | tar --null -T - -cf - \
+                | tar -xf - -C "$sync_stage/tree"
+            if [[ -n "$commit" ]]; then
+                printf '%s' "$commit" > "$sync_stage/tree/COZY_COMMIT"
+                chmod 0644 "$sync_stage/tree/COZY_COMMIT"
+            fi
+            cat > "$sync_stage/rsh.sh" <<'RSH_WRAPPER'
+#!/usr/bin/env bash
+shift
+if [[ -n "${COZY_SYNC_SSH_HOST:-}" ]]; then
+    exec ssh -o BatchMode=yes "$COZY_SYNC_SSH_HOST" "$@"
+else
+    exec "$COZY_SYNC_BIN" machine ssh "$COZY_SYNC_TARGET" -- "$@"
+fi
+RSH_WRAPPER
+            chmod 0700 "$sync_stage/rsh.sh"
+            # -rlpz is -a without --times/--owner/--group/--devices so unchanged remote files keep
+            # their existing mtimes for incremental Cargo builds, while --checksum catches edits.
+            COZY_SYNC_SSH_HOST="$sync_ssh_host" \
+            COZY_SYNC_BIN="$cozy_bin" \
+            COZY_SYNC_TARGET="$target" \
+            rsync -rlpz --checksum --delete --stats \
+                --exclude='target/' --exclude='node_modules/' --exclude='dist/' --exclude='.git/' \
+                -e "$sync_stage/rsh.sh" \
+                "$sync_stage/tree/" "remote:${remote_src}/" \
+                | awk '
+                    /^Number of (regular )?files transferred:/ {
+                        sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]].*$/, ""); gsub(/,/, ""); tx = $0
+                    }
+                    /^Number of deleted files:/ {
+                        sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]].*$/, ""); gsub(/,/, ""); del = $0
+                    }
+                    END { printf "synced source: %s updated, %s removed\n", (tx == "" ? "0" : tx), (del == "" ? "0" : del) }
+                '
+        )
+        return 0
+    fi
+
     local sync_cmd
     sync_cmd=$(printf 'bash -c %q _ %q %q %q %q' \
         'set -euo pipefail
 src="$1"; target="$2"; stage="$3"; commit="$4"
 mkdir -p "$src" "$target" "$stage"
 rm -rf "$stage" && mkdir -p "$stage"
-if command -v python3 >/dev/null 2>&1; then
-    incoming=$(mktemp -d "${TMPDIR:-/tmp}/cozy-sync.XXXXXX")
-    trap '\''rm -rf "$incoming"'\'' EXIT
-    tar -xf - -C "$incoming"
-    python3 - "$incoming" "$src" "$commit" <<'\''PY'\''
-import os, shutil, sys
-from pathlib import Path
-inc, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3].strip()
-seen = set()
-written = 0
-for dirpath, _, filenames in os.walk(inc):
-    rel_dir = Path(dirpath).relative_to(inc)
-    for name in filenames:
-        rel = rel_dir / name
-        rel_s = rel.as_posix()
-        seen.add(rel_s)
-        s = inc / rel
-        d = dst / rel
-        d.parent.mkdir(parents=True, exist_ok=True)
-        if s.is_symlink():
-            target_link = os.readlink(s)
-            if not (d.is_symlink() and os.readlink(d) == target_link):
-                if d.exists() or d.is_symlink():
-                    d.unlink()
-                os.symlink(target_link, d)
-                written += 1
-            continue
-        data = s.read_bytes()
-        mode = s.stat().st_mode & 0o777
-        if d.is_file() and not d.is_symlink():
-            st = d.stat()
-            if st.st_size == len(data) and (st.st_mode & 0o777) == mode and d.read_bytes() == data:
-                continue
-        if d.is_symlink() or d.exists():
-            d.unlink()
-        d.write_bytes(data)
-        os.chmod(d, mode)
-        written += 1
-if commit:
-    stamp = dst / "COZY_COMMIT"
-    stamp_bytes = commit.encode("utf-8")
-    if not (stamp.is_file() and not stamp.is_symlink() and stamp.read_bytes() == stamp_bytes):
-        if stamp.is_symlink() or stamp.exists():
-            stamp.unlink()
-        stamp.write_bytes(stamp_bytes)
-        os.chmod(stamp, 0o644)
-        written += 1
-removed = 0
-for tree in ("crates", "scripts", "e2e", "web"):
-    base = dst / tree
-    if not base.is_dir():
-        continue
-    for dirpath, dirnames, filenames in os.walk(base, topdown=False):
-        rel_dir = Path(dirpath).relative_to(dst)
-        if any(part in ("target", "node_modules", "dist", ".git") for part in rel_dir.parts):
-            continue
-        for name in filenames:
-            rel = rel_dir / name
-            if rel.as_posix() not in seen:
-                (dst / rel).unlink()
-                removed += 1
-print(f"synced source: {written} updated, {removed} removed", flush=True)
-PY
-else
-    rm -rf "$src/crates"
-    tar -xf - -C "$src"
-    if [ -n "$commit" ]; then
-        printf "%s" "$commit" > "$src/COZY_COMMIT"
-    fi
+rm -rf "$src/crates"
+tar -xf - -C "$src"
+if [ -n "$commit" ]; then
+    printf "%s" "$commit" > "$src/COZY_COMMIT"
 fi' \
         "$remote_src" "$remote_target" "$remote_stage" "$commit")
     git ls-files -z --cached --others --exclude-standard \
@@ -465,23 +470,22 @@ run_keyless_source_update() {
 rental_supports_source() {
     local out
     out=$("$cozy_bin" --json machine show "$machine" 2>/dev/null) || return 1
-    python3 -c '
-import json, sys
-lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
-if not lines:
-    sys.exit(1)
-doc = json.loads(lines[-1])
-status = doc.get("status") or {}
-ok = (
-    doc.get("kind") == "rental"
-    and doc.get("state") == "ready"
-    and not doc.get("unreachable")
-    and bool(status.get("dev"))
-    and ("remote_build" in (status.get("capabilities") or []) or bool(status.get("remote_build")))
-    and status.get("phase") == "ready"
-)
-sys.exit(0 if ok else 1)
-' <<<"$out"
+    jq -se '
+        def truthy: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
+        length > 0 and (
+            .[-1] |
+            type == "object" and
+            .kind == "rental" and
+            .state == "ready" and
+            ((.unreachable | truthy) | not) and
+            ((.status // {}) |
+                type == "object" and
+                (.dev | truthy) and
+                (((.capabilities // []) | (type == "array" and any(. == "remote_build"))) or (.remote_build | truthy)) and
+                .phase == "ready"
+            )
+        )
+    ' >/dev/null 2>&1 <<<"$out" || return 1
 }
 
 if [[ $transport == source ]]; then
@@ -530,9 +534,9 @@ build_local() {
     say "building unified cozy binary with embedded runtime ($profile) locally from $root"
     local host_target
     host_target=$(rustc -vV | sed -n 's/^host: //p')
-    if [[ -f scripts/prepare-securefs.py ]]; then
+    if [[ -f scripts/prepare-securefs.sh ]]; then
         export COZY_SECUREFS_ARCHIVE
-        COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+        COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
             --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
         export COZY_SECUREFS_REQUIRED=1
     fi
@@ -592,9 +596,9 @@ command -v cargo >/dev/null 2>&1 || {
 cd "$src"
 jobs="$(nproc 2>/dev/null || echo 4)"
 
-if [ -f scripts/prepare-securefs.py ] && command -v python3 >/dev/null 2>&1; then
+if [ -f scripts/prepare-securefs.sh ]; then
     host_target=$(rustc -vV | sed -n 's/^host: //p')
-    COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+    COZY_SECUREFS_ARCHIVE=$(bash scripts/prepare-securefs.sh \
         --target "$host_target" --out-dir "$target/vault-helper")
     export COZY_SECUREFS_ARCHIVE COZY_SECUREFS_REQUIRED=1
 fi

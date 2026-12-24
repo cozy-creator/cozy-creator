@@ -746,7 +746,8 @@ pub fn preserve_unchanged_rgb8_masked(
 }
 
 /// Apply [`preserve_unchanged_rgb8_masked`] to interleaved RGBA8 pixels while preserving exact
-/// 8-bit alpha values verbatim.
+/// 8-bit alpha values verbatim (and bypassing cleanly when the decoded output itself carries
+/// transparency, matching [`keep_unchanged_with_config`]).
 pub fn preserve_unchanged_rgba8_masked(
     picture: &SourceImage,
     outpaint_mask: Option<&[u8]>,
@@ -755,11 +756,40 @@ pub fn preserve_unchanged_rgba8_masked(
     height: usize,
     cfg: &KeepUnchangedConfig,
 ) -> Result<(Vec<u8>, Kept)> {
-    if !output_rgba.len().is_multiple_of(4) {
+    validate_source_image(picture)?;
+    if height == 0 || width == 0 {
         return Err(MediaError::Config(format!(
-            "preserve_unchanged_rgba8_masked expected RGBA8 buffer divisible by 4, got {}",
+            "preserve_unchanged_rgba8_masked expects non-zero canvas, got {width}x{height}"
+        )));
+    }
+    let hw = width
+        .checked_mul(height)
+        .ok_or_else(|| MediaError::Config("preserve_unchanged_rgba8_masked size overflow".into()))?;
+    let expected = hw
+        .checked_mul(4)
+        .ok_or_else(|| MediaError::Config("preserve_unchanged_rgba8_masked RGBA8 overflow".into()))?;
+    if output_rgba.len() != expected {
+        return Err(MediaError::Config(format!(
+            "preserve_unchanged_rgba8_masked output len {} != {width}x{height}x4 ({expected})",
             output_rgba.len()
         )));
+    }
+    let alpha_under = output_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| (f32::from(px[3]) / 255.0) < 0.5)
+        .count();
+    if (alpha_under as f64 / hw as f64) > cfg.transparent_threshold {
+        return Ok((
+            output_rgba,
+            Kept {
+                fraction: 0.0,
+                scale: 1.0,
+                shift: (0.0, 0.0),
+                skipped: Some("the edit made the picture transparent".into()),
+            },
+        ));
     }
     let rgb = crate::image::rgba8_to_rgb8(&output_rgba);
     let (processed, kept) =
@@ -2286,6 +2316,28 @@ mod tests {
         assert_eq!(
             kept_a.skipped.as_deref(),
             Some("the picture has transparency")
+        );
+
+        // 7. `preserve_unchanged_rgba8_masked` preserves exact alpha on transparent source AND
+        //    bypasses cleanly when the decoded output introduces transparency.
+        let mut trans_out = vec![120u8; 64 * 64 * 4];
+        for px in trans_out.as_chunks_mut::<4>().0.iter_mut().take(64) {
+            *px = [10, 20, 30, 0];
+        }
+        let opaque_pic = SourceImage::from_rgba8(64, 64, vec![200u8; 64 * 64 * 4]).unwrap();
+        let (kept_trans_out, kept_info) = preserve_unchanged_rgba8_masked(
+            &opaque_pic,
+            None,
+            trans_out.clone(),
+            64,
+            64,
+            &fast_test_cfg(),
+        )
+        .unwrap();
+        assert_eq!(kept_trans_out, trans_out);
+        assert_eq!(
+            kept_info.skipped.as_deref(),
+            Some("the edit made the picture transparent")
         );
     }
 }

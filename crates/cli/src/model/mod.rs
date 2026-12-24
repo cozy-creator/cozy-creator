@@ -306,11 +306,18 @@ pub(crate) struct Quantize {
     /// Quantization lane declared by the package.
     #[arg(long, value_parser = api::model_ref::lane)]
     lane: String,
+    /// Require this exact package recipe for the lane. Omit to select automatically.
+    #[arg(long, value_name = "NAME", value_parser = recipe_name)]
+    recipe: Option<String>,
     /// Package with the quantization recipe, [org/]name[@release] or ./dir.
     #[arg(long)]
     package: String,
     #[command(flatten)]
     placement: crate::run::Placement,
+}
+
+fn recipe_name(value: &str) -> Result<String, String> {
+    api::model_ref::label("--recipe", value).map_err(|e| e.into_inner().message)
 }
 
 #[derive(clap::Args, Debug)]
@@ -398,6 +405,19 @@ mod tests {
     struct ModelCommand { #[command(flatten)] args: Args }
     #[derive(Parser, Debug)]
     struct LoraCommand { #[command(flatten)] args: LoraArgs }
+
+    #[test]
+    fn quantize_recipe_accepts_an_explicit_pin_and_keeps_lane_only_calls() {
+        let args = ["model", "quantize", "org/model", "--package", "org/package", "--lane", "int8"];
+        let Verb::Quantize(auto) = ModelCommand::try_parse_from(args).unwrap().args.verb else { panic!() };
+        assert_eq!(auto.recipe, None);
+        let parsed = ModelCommand::try_parse_from(args.into_iter().chain(["--recipe", "klein_int8"])).unwrap();
+        let Verb::Quantize(pinned) = parsed.args.verb else { panic!() };
+        assert_eq!(pinned.recipe.as_deref(), Some("klein_int8"));
+        for invalid in ["", " ", "bad=name", "model.slot=foo"] {
+            assert!(ModelCommand::try_parse_from(args.into_iter().chain(["--recipe", invalid])).is_err());
+        }
+    }
 
     #[test]
     fn catalog_paging_and_filters_parse_together() {

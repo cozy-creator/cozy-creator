@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "guidance_scale" => "Use `guidance` instead of `guidance_scale`."))]
@@ -184,7 +184,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "fp8",
         lane: "fp8",
-        module: "kandinsky_6.quantize",
         export: "FP8",
         fingerprint: "sha256:046492f9f7795d687a57e22cc42ed89e2962d984a017452f93d6a33b84f95e66",
         calibrate: None,
@@ -202,7 +201,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "fp8.rowwise",
             components: &["transformer", "text_encoder"],
             include: &["transformer.visual_transformer_blocks.*.video_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.video_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.video_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.out_layer.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.out_layer.weight", "text_encoder.model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],
@@ -213,7 +212,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "int8",
         lane: "int8",
-        module: "kandinsky_6.quantize",
         export: "INT8",
         fingerprint: "sha256:52cb910e0da120e0745a59fd470673ee9d43f52e46c4847c1834d3f3a355a711",
         calibrate: None,
@@ -231,7 +229,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.visual_transformer_blocks.*.video_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.video_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.video_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.out_layer.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.out_layer.weight", "text_encoder.model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],

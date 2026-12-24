@@ -166,9 +166,8 @@ pub struct Memory {
     pub store: Moved,
     pub derived: Moved,
     pub stall_ms: f64,
-    /// The most it held: pages and torch's bytes.
+    /// The most it held on the device.
     pub peak: Option<u64>,
-    pub torch_peak: Option<u64>,
     pub compute: Option<u64>,
     /// What make_room took, by class.
     pub evicted: Vec<Taken>,

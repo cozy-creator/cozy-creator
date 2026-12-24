@@ -1,25 +1,26 @@
 # Architecture
 
 Engine (`cozy machine serve` on a pod, or in-process inside Calcifer locally) owns the API, execution journal,
-node scheduling and executor supervision. Package code runs in Python executors (cozy-runtime)
-inside each package environment. TensorFS is a library embedded in Engine and used inside
-Runtime; it is not a separate daemon. Engine has no CUDA context: executors own device
-contexts, allocations and operations. Runtime manages weight residency through process-local native Varena regions; Torch retains
-its ordinary caching allocator for activations. Engine reads GPU availability and ends an idle executor when a core's ask for memory went
-unanswered; it owns no GPU chunks, lease listener, page-revocation policy or shared derived-weight cache.
+node scheduling (`Engine::NodeScheduler`) and executor supervision. Built-in Strassen and native LLM models
+plus sandboxed `.wasm` plugins (`cozy-wasm-host`) run in native Rust `cozy-runtime` executors
+(`cozy __cozy_runtime`). TensorFS is a library embedded in Engine (`StoreWriter`, sole local store writer)
+and opened read-only inside Runtime; it is not a separate daemon. Engine has no CUDA context: executors own
+device contexts, digest-pinned Strassen kernel sidecars, and single-authority `varena::GpuMemoryManager`
+allocators (weights, fixed-VA scratch arenas, persistent pools, and graph pools). Engine reads GPU availability
+and ends an idle executor when a core's ask for memory went unanswered; it owns no GPU chunks, lease listener,
+page-revocation policy or shared derived-weight cache.
 
-Model loading spans storage, shared CPU buffers and executor GPU memory:
+Model loading spans storage, host memory budgets and executor GPU memory:
 
 | Representation | Engine's responsibility | Runtime's responsibility |
 | --- | --- | --- |
-| Stored weight bytes and metadata | Use TensorFS to acquire/retain manifests, headers, assets and tensor objects; bind available data to the selected model components | Request the selected header/assets, inspect tensor layouts, and construct Python/PyTorch models |
-| Shared CPU weight buffers | Fill and retain sealed layouts or streaming windows through TensorFS; coordinate host budgets and release unused buffers | Adopt granted layouts and descriptors through its TensorFS weight plane; read ready regions and manage its pinned staging within the host budget |
-| GPU-resident tensor storage | Schedule with existing GPU permits; offload whole idle executors; retain measurements and observe exact process exit | Allocate Torch tensors, fill through TensorFS, stream local model parts and retire graphs before offload |
+| Stored weight bytes and metadata | Use TensorFS `StoreWriter` to acquire/retain manifests, headers, assets and tensor objects; register durable read-only worker leases; bind available data to the selected model components | Open verified `.cozytensors` checkpoints read-only, inspect canonical `ExecLayout` headers, and construct native Rust Strassen / `qwen-lm` model sessions |
+| Shared host memory & staging | Coordinate node-wide `HostMemoryBudget` across downloads, decompression, and worker pinned host staging | Read verified checkpoint chunks through TensorFS and manage pinned host staging within `PinnedHostBudget` |
+| GPU-resident tensor storage | Schedule with `Engine::NodeScheduler` and GPU permits; offload whole idle executors; retain measurements and observe exact process exit | Allocate all GPU memory through `varena::GpuMemoryManager` (zero raw `cudaMalloc`), stream/dedup weight slabs via `ChunkSlabPool`, manage CUDA graphs, and trim via 4-rung `reclaim()` |
 
-Separate package executors never share GPU weight allocations. Final Invoke figures update per-GPU
+Separate executors never share raw GPU weight allocations across processes. Final Invoke figures update per-GPU
 measurement books; they guide placement and host growth, not a second admission queue. A model source carries access to selected weight
-bytes, metadata and assets, not just a repository name. A host-buffer fill does not construct a
-PyTorch model.
+bytes, metadata and assets, not just a repository name.
 
 TensorFS `Store::ensure_owned` retains the store claim through live handles and read leases,
 coordinates GC pins and excludes outside collectors. Cooperating ordinary processes can
@@ -42,8 +43,8 @@ Calcifer ──HTTPS (Cozy-Cap)──> api::http ─> runs::Runs
                                            │ journal + supervision: execution::Engine / journal::Journal
                                            │
                           gpu_service::Pool ─> device_executor::DeviceExecutor
-                            (retained executors per plan: deviceless, one GPU or a group,
-                             via the Runtime trampoline)
+                            (retained native `cozy __cozy_runtime` executors per plan:
+                             deviceless, one GPU or a multi-GPU Option B gang)
                             memory::Gpu: observed figures + host-pressure events
                             answers model-source, read-grant and deposit requests
                           calls::Calls: child calls and each attempt's weights grant
@@ -80,7 +81,7 @@ code is still not sandboxed.
 | `stored.rs` | What the journal stores as JSON: model choices, products, a finished run's log | `ModelChoice`, `RunProduct`, `LogPage` | APIM |
 | `api/machine_runs.rs` | A run's log as a stream, and what an output-limited grant sees of it | `follow` | G |
 | `api/machine_status.rs` | Status: identity and receipt to anyone, the whole machine to a machine cap as it changes | `frame`, `watch` | D2 |
-| `api/machine_update.rs` | Runs of `kind: update`: a software cohort from versions or held wheel objects; its log is the update's state history | `submit`, `events`, `owns` | D2 |
+| `api/machine_update.rs` | Runs of `kind: update`: native `cozy` binary (`engine`), Strassen kernel sidecars (`strassen`), dev source builds (`source`), or settings (`gpu_memory_limit`, `mode`); its log is the update's state history | `submit`, `events`, `owns` | D2 |
 | `api/capability.rs` | `Cozy-Cap` grants (the Go agent's token) for run outputs and maintenance | `Grant`, `verify`, `mint` | G |
 | `runs/sent.rs`, `runs/read.rs` | A run as sent made the machine's own and admitted; a run as its client reads it: state, log, outputs, and what the machine holds for a caller | `Runs::accept`, `Runs::read`, `Log` | D1 |
 | `products.rs` | Run output log: `Outputs.publish` custody and `product` events (SET/APPEND, composite parts) | `publish`, `retain`, `document` | G |
@@ -93,9 +94,10 @@ code is still not sandboxed.
 | `adapter.rs` | Caller LoRA adapters as a zero-copy TensorFS component-writer composition | `compose` | D1 |
 | `runs.rs` | Run sources and preparation inside a run: accepted at once, install/download as its progress, its capability kept as the signer's newest (`hub::Capability`). A warm run with no entrypoint installs and fetches its choices; one with no code makes provider sources and uploads to its weights destination | `Runs`, `Spec`, `Source` | D1 |
 | `objects.rs` | Run objects in the TensorFS store: uploads through `Store::partial`, per signer; what the store must not evict (unfinished runs' objects, held outputs) | `Objects`, `Upload` | D1 |
-| `local_source.rs` | A run's local source, by content: each manifest its own tree, an editable environment per what it is built from (lock, pyproject, path dependencies) that each generation points at its tree; a manifest naming a host path is refused | `LocalSources`, `Manifest` | D1 |
-| `published/environment.rs` | One package-environment build for releases and local code: uv's steps, the machine's pair and its floor rule, the description, the record | `Project`, `Built` | D1 |
-| `machine/` | Launch grant, lifetime identity, readiness receipt, idle lifecycle (a rental's release, this computer's exit), supervision, SSH, runtime update, the direct player endpoint (`player.rs`), the machine's uv: where it is, its one environment, cache and Pythons (`uv.rs`) | `Grant`, `Readiness`, `Lifecycle` | D2 |
+| `native_executor.rs` | Native Rust executor discovery and dispatch (`cozy __cozy_runtime` for Strassen/LLM models and `.wasm` plugins, isolated `cozy __cozy_wasm_gpu_worker` for custom GPU kernels) | `NativeExecutor`, `ResolvedRuntime` | E |
+| `registry.rs` | Runtime self-description registry (`cozy __cozy_runtime --describe` -> `GET /v1/packages`) | `Builtins` | D1 |
+| `machine/` | Launch grant, lifetime identity, readiness receipt, idle lifecycle (a rental's release, this computer's exit), supervision, SSH, runtime/sidecar updates (`update.rs`, `local_sidecars.rs`), RC auto-update, peer pairing (`pair.rs`), and the direct player endpoint (`player.rs`) | `Grant`, `Readiness`, `Lifecycle` | D2 |
+| `scheduler/` | Zero-CUDA deterministic Option B multi-GPU scheduler (`Core::apply`), WAL event log (`cozy machine replay`), elastic gang placement, preemption, and host budget | `Core`, `Event`, `Command` | D2 |
 | `catalog.rs` | Immutable package environment generations and their holds | `Catalog`, `Generation`, `HeldGeneration` | D1 |
 | `service.rs` | Sole dispatch policy (CPU parallelism, one GPU slot, startup GPU fences) | `Service` | B2 |
 | `calls.rs` | Child calls (the seam broker): each call a run, canceled with its parent; each attempt's weights grant | `Calls`, `Caller` | G |
@@ -107,7 +109,7 @@ code is still not sandboxed.
 | `memory.rs` | Per-GPU measurement books and persisted maxima, inventory/driver observations, every rank's host-growth accounting | `Gpu`, `Figures`, `Peaks`, `Host` | xs-098 |
 | `deposits.rs` | Sealed host layouts executors deposit, granted to the next executor of the same weights | `Deposits` | xs-046 B4 |
 | `device_executor.rs` | Control seam to the Runtime device executor (its wire types are `executor_api`), per-request output encoding | `DeviceExecutor`, `ExecutorConfig`, `Services` | E |
-| `launch_identity.rs` | Runtime trampoline command, the executor environment seal, the one credential-name rule | `Seal`, `trampoline`, `credential_name` | E |
+| `launch_identity.rs` | Native executor command setup, the executor environment seal, the one credential-name rule | `Seal`, `native_command`, `credential_name` | E |
 | `process.rs` | Exact process births, kill (scope and group), reaping (`reap_group`); no progress-based termination | `Exact`, `Reaped` | E, I |
 | `scope.rs` | Each executor's own scope (cgroup-v2, else an inherited token): kill, count, end; sweep of unclaimed and earlier runs' scopes | `Scope` | E |
 | `reclaim.rs` | Self-managing caches: TTL and storage pressure for spools, logs, collected results, generations | `Disk`, `Swept`, `sweep` | E |
@@ -140,8 +142,6 @@ the checkpoint reference Runtime reports; failed uploads leave Runtime's local c
 - [Durable execution](DURABLE-EXECUTION.md): journal states, acceptance, cancellation, custody.
 - [Recovery](RECOVERY.md): executor and daemon lifetimes, update publication and rollback.
 - [Front door](FRONT-DOOR.md): the listener, TLS identity, install.
-- [Package bridge](PACKAGE-BRIDGE.md): generation description and install.
-- [Device executor](DEVICE-EXECUTOR.md): executor launch and control seam.
 - [GPU service](GPU-SERVICE.md): GPU pool, config, launch.
 
 ## Build

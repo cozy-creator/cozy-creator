@@ -70,9 +70,12 @@ pub use aspect::{
     picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
 pub use edit_frame::{
-    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, PreparedEditFrame, aspect_ratio_mismatches,
-    outpaint_paste_allowed, prepare_edit_frame, prepare_edit_frame_rgba8,
-    prepare_edit_frame_with_feather, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy,
+    PreparedEditFrame, PreparedUnpaddedOutpaint, aspect_ratio_mismatches,
+    build_latent_keep_weights_f32, outpaint_paste_allowed, prepare_edit_frame,
+    prepare_edit_frame_rgba8, prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_feather,
+    prepare_edit_frame_with_options, prepare_unpadded_outpaint_rgb,
+    prepare_unpadded_outpaint_rgba8, resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 pub use edit_preserve::{
     KEEP_ALIGNED_GAIN, KEEP_BLUR_SIGMA, KEEP_CHANGED_DELTA_E, KEEP_GLOBAL_FRACTION,
@@ -82,7 +85,10 @@ pub use edit_preserve::{
     keep_unchanged_with_config, preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked,
     preserve_unchanged_rgba8_masked,
 };
-pub use fit::{SizeRule, VideoCanvasRule, cover, video_canvas};
+pub use fit::{
+    DeliveredFrameSlicer, FrameGrid, SizeRule, VideoCanvasRule, clamp_aspect_dims, cover,
+    resample_frame_count_at_fps, sample_uniform_video_frames, scaled_grid_size, video_canvas,
+};
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
     PixelIntegrityStats, PixelLayout, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION, WebpHeader,
@@ -131,8 +137,9 @@ pub use mux::{
 pub use rational::Rational;
 pub use resize::{
     CropRegion, PadMode, RoundingMode, bilinear_interpolate_planes_f32, center_crop_rgb_u8,
-    cover_crop_region, crop_rgb_u8, downsample_rgb8_max_pixels, pad_rgb8, replicate_pad_nchw_f32,
-    resize_area_chw_f32, resize_bicubic_interleaved_f32, resize_bilinear_rgb8,
+    center_crop_rgba_u8, cover_crop_region, crop_rgb_u8, downsample_rgb8_max_pixels,
+    fit_resize_rgba8_lanczos, pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
+    resize_bicubic_interleaved_f32, resize_bilinear_rgb8,
     resize_cover_crop_bicubic_interleaved_f32, resize_cover_crop_lanczos3_chw_f32,
     resize_cover_crop_plane_u8, resize_cover_crop_rgb8, resize_cover_crop_rgba8,
     resize_lanczos3_chw_f32, resize_lanczos3_plane_u8, resize_lanczos3_rgb8,

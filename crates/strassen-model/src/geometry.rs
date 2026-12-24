@@ -4,9 +4,10 @@ use strassen_media::aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair,
 };
 use strassen_media::edit_frame::{
-    EditFrame, PreparedEditFrame, aspect_ratio_mismatches, outpaint_paste_allowed,
-    prepare_edit_frame, prepare_edit_frame_rgba8, resolve_effective_edit_frame,
-    resolve_inherited_canvas_aspect,
+    DEFAULT_EDIT_FRAME_FEATHER_PX, EditFrame, OutpaintFill, PreparedEditFrame,
+    aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
+    prepare_edit_frame_rgba8_with_fill, prepare_edit_frame_with_options,
+    resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
@@ -284,6 +285,7 @@ pub fn active_primary_edit_frame(
 pub struct ConditionedEditFrameRgb {
     pub cond_rgb: Vec<u8>,
     pub outpaint_mask: Option<Vec<u8>>,
+    pub overlap_rect: (u32, u32, u32, u32),
     pub edit_source: Option<SourceImage>,
 }
 
@@ -292,6 +294,7 @@ pub struct ConditionedEditFrameRgba {
     pub vlm_rgb: Vec<u8>,
     pub vae_rgba: Vec<u8>,
     pub outpaint_mask: Option<Vec<u8>>,
+    pub overlap_rect: (u32, u32, u32, u32),
     pub edit_source: Option<SourceImage>,
 }
 
@@ -309,10 +312,32 @@ pub fn prepare_conditioned_edit_frame_rgb(
     allow_edit_source: bool,
     op_prefix: &str,
 ) -> strassen::prelude::Result<ConditionedEditFrameRgb> {
+    prepare_conditioned_edit_frame_rgb_with_fill(
+        rgb, src_dims, canvas_dims, cond_dims, frame, allow_edit_source, OutpaintFill::EdgeSmear,
+        op_prefix,
+    )
+}
+
+/// Prepare a primary RGB8 edit reference with configurable [`OutpaintFill`].
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_conditioned_edit_frame_rgb_with_fill(
+    rgb: &[u8],
+    src_dims: (u32, u32),
+    canvas_dims: (u32, u32),
+    cond_dims: (u32, u32),
+    frame: &EditFrame,
+    allow_edit_source: bool,
+    fill: OutpaintFill,
+    op_prefix: &str,
+) -> strassen::prelude::Result<ConditionedEditFrameRgb> {
     let ((sw, sh), (cw, ch)) = (src_dims, canvas_dims);
     let ef_err = |d: String| author_op_err(format!("{op_prefix}::edit_frame"), d);
-    let full = prepare_edit_frame(rgb, sw, sh, frame, cw, ch).map_err(ef_err)?;
+    let full = prepare_edit_frame_with_options(
+        rgb, sw, sh, frame, cw, ch, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
+    )
+    .map_err(ef_err)?;
     let outpaint_mask = full.mask_gray;
+    let overlap_rect = full.overlap_rect;
     let edit_source = if allow_edit_source && outpaint_paste_allowed(outpaint_mask.as_deref(), frame, sw, sh, cw, ch) {
         Some(SourceImage::rgb8(cw as usize, ch as usize, full.rgb.clone())
             .map_err(|e| author_op_err(format!("{op_prefix}::edit_source"), e))?)
@@ -322,9 +347,13 @@ pub fn prepare_conditioned_edit_frame_rgb(
     let cond_rgb = if cond_dims == canvas_dims {
         full.rgb
     } else {
-        prepare_edit_frame(rgb, sw, sh, frame, cond_dims.0, cond_dims.1).map_err(ef_err)?.rgb
+        prepare_edit_frame_with_options(
+            rgb, sw, sh, frame, cond_dims.0, cond_dims.1, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
+        )
+        .map_err(ef_err)?
+        .rgb
     };
-    Ok(ConditionedEditFrameRgb { cond_rgb, outpaint_mask, edit_source })
+    Ok(ConditionedEditFrameRgb { cond_rgb, outpaint_mask, overlap_rect, edit_source })
 }
 
 /// Prepare a primary RGBA8 edit reference for dual VLM (`RGB8` over white) + RGBA VAE conditioning.
@@ -337,12 +366,34 @@ pub fn prepare_conditioned_edit_frame_rgba(
     allow_edit_source: bool,
     op_prefix: &str,
 ) -> strassen::prelude::Result<ConditionedEditFrameRgba> {
+    prepare_conditioned_edit_frame_rgba_with_fill(
+        rgba, src_dims, canvas_dims, cond_dims, frame, allow_edit_source, OutpaintFill::EdgeSmear,
+        op_prefix,
+    )
+}
+
+/// Prepare a primary RGBA8 edit reference for dual VLM + RGBA VAE conditioning with configurable [`OutpaintFill`].
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_conditioned_edit_frame_rgba_with_fill(
+    rgba: &[u8],
+    src_dims: (u32, u32),
+    canvas_dims: (u32, u32),
+    cond_dims: (u32, u32),
+    frame: &EditFrame,
+    allow_edit_source: bool,
+    fill: OutpaintFill,
+    op_prefix: &str,
+) -> strassen::prelude::Result<ConditionedEditFrameRgba> {
     let ((sw, sh), (cw, ch)) = (src_dims, canvas_dims);
     let ef_err = |d: String| author_op_err(format!("{op_prefix}::edit_frame"), d);
     let rgb_white = composite_rgba8_over_white(rgba);
-    let full_rgb = prepare_edit_frame(&rgb_white, sw, sh, frame, cw, ch).map_err(ef_err)?;
+    let full_rgb = prepare_edit_frame_with_options(
+        &rgb_white, sw, sh, frame, cw, ch, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
+    )
+    .map_err(ef_err)?;
     let outpaint_mask = full_rgb.mask_gray;
-    let full_rgba = prepare_edit_frame_rgba8(rgba, sw, sh, frame, cw, ch).map_err(ef_err)?;
+    let overlap_rect = full_rgb.overlap_rect;
+    let full_rgba = prepare_edit_frame_rgba8_with_fill(rgba, sw, sh, frame, cw, ch, fill).map_err(ef_err)?;
     let edit_source = if allow_edit_source && outpaint_paste_allowed(outpaint_mask.as_deref(), frame, sw, sh, cw, ch) {
         Some(SourceImage::rgba8(cw as usize, ch as usize, full_rgba.clone())
             .map_err(|e| author_op_err(format!("{op_prefix}::edit_source"), e))?)
@@ -353,11 +404,16 @@ pub fn prepare_conditioned_edit_frame_rgba(
         (full_rgb.rgb, full_rgba)
     } else {
         (
-            prepare_edit_frame(&rgb_white, sw, sh, frame, cond_dims.0, cond_dims.1).map_err(ef_err)?.rgb,
-            prepare_edit_frame_rgba8(rgba, sw, sh, frame, cond_dims.0, cond_dims.1).map_err(ef_err)?,
+            prepare_edit_frame_with_options(
+                &rgb_white, sw, sh, frame, cond_dims.0, cond_dims.1, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
+            )
+            .map_err(ef_err)?
+            .rgb,
+            prepare_edit_frame_rgba8_with_fill(rgba, sw, sh, frame, cond_dims.0, cond_dims.1, fill)
+                .map_err(ef_err)?,
         )
     };
-    Ok(ConditionedEditFrameRgba { vlm_rgb, vae_rgba, outpaint_mask, edit_source })
+    Ok(ConditionedEditFrameRgba { vlm_rgb, vae_rgba, outpaint_mask, overlap_rect, edit_source })
 }
 
 /// Apply masked outpaint source preservation to a decoded RGBA8 canvas using RGB8 source pixels.

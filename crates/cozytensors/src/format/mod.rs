@@ -14,12 +14,11 @@ mod value;
 
 pub use decode::{check, decode, PartBytes, SCHEMES};
 pub use doc::{
-    is_digest, segment, Body, ClassRef, Component, Encoding, GlobalScale, GroupDescriptor, Header,
-    Location, Metadata, NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span,
-    Tensor, CONFIG_FILE,
+    is_digest, is_valid_arch, segment, Body, ClassRef, Component, ComponentV2, Encoding,
+    GlobalScale, GroupDescriptor, GroupKind, GroupMeta, Header, HeaderVersion, Location, Metadata,
+    NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span, Tensor, CONFIG_FILE,
 };
 pub use dtype::Dtype;
-pub use json::config_json;
 pub use model::{
     check_file, label, model_name, newest_by, newest_first, Model, Release, ReleaseVisibility,
     Tree, CHUNKS_DIR, ROOT_ORG,
@@ -27,12 +26,24 @@ pub use model::{
 pub use tables::{
     tensor_key_matches_pattern, TableEntry, TableIndex, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
-pub use value::{Config, ConfigValue, Value};
+pub use value::{config_value, deserialize_config, Config, ConfigValue, Value};
 
-/// Every packed part starts at a multiple of 4 KiB (`cozytensors/1` spec).
+/// Every packed part starts at a multiple of 4 KiB (`cozytensors/1` spec), and every group/chunk
+/// boundary in `cozytensors/2` starts at a multiple of 4 KiB.
 pub const ALIGN: u64 = 4096;
 
+/// Intra-slab part alignment inside a contiguous `cozytensors/2` group slab (256 bytes, matching
+/// CUDA TMA / vectorized load alignment and `varena` pack alignment).
+pub const SLAB_ALIGN: u64 = 256;
+
+/// Canonical `group_id` for always-resident pinned shared weights (`GroupKind::PinnedShared`).
+pub const GROUP_PINNED_SHARED: u32 = 0;
+
+/// Starting `group_id` namespace for stage-only / transient groups (`GroupKind::StageOnly`).
+pub const GROUP_STAGE_ONLY_BASE: u32 = 0x8000_0000;
+
 pub const HEADER_FORMAT: &str = "cozytensors/1";
+pub const HEADER_FORMAT_V2: &str = "cozytensors/2";
 pub const MODEL_FORMAT: &str = "cozytensors.model/1";
 pub const LEGACY_MODEL_FORMAT: &str = "cozytensors.repo/1";
 /// The path a writer gives a commit's header.

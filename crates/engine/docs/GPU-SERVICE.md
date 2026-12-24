@@ -1,10 +1,11 @@
 # GPU service
 
 `gpu_service.rs` (`Pool`) coordinates published, cached GPU callables through retained
-Runtime executors. Engine supplies model references and schedules GPU call permits. Each
-executor owns its GPU allocations, process-local Varena residency and ordinary Torch cache.
-Engine records measurements and observes exact process exits; it decides no GPU bytes and has no
-Varena manager, GPU allocation custody or memory-admission queue. It ends an idle executor for GPU
+native Rust `cozy-runtime` executors (`cozy __cozy_runtime`). Engine supplies model references
+and schedules GPU call permits. Each executor owns its CUDA/Metal context, digest-pinned Strassen
+kernel sidecars, and single-authority `varena::GpuMemoryManager` (weights, scratch arenas,
+persistent pools, and graph pools). Engine records measurements and observes exact process exits;
+it decides no GPU bytes and has no Varena manager, GPU allocation custody or memory-admission queue. It ends an idle executor for GPU
 memory only when a core's ask went unanswered. Nothing ends an executor for a stall.
 Acceptance, journal, progress and output custody stay in `Engine`; scheduling stays in `service.rs`.
 
@@ -95,9 +96,9 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
 - Memory observations, ended executors and placements are lines of the store's
   `logs/memory.log` (rotated once past 4 MiB), machine log `memory`
   (`cozy machine logs <name> memory`; `local` names this computer's). Each call's own memory is
-  the run's `memory` measurements (`cozy run watch`): torch's peaks and the executor's `stats`
+  the run's `memory` measurements (`cozy run watch`): the executor's Varena memory peaks and `stats`
   (bytes paged in per model per step, evictions with rung and reason, activation peaks per
-  shape, leftover), which the merge gate reads as `measurements.memory.stats`.
+  shape, leftover), which verification reads as `measurements.memory.stats`.
 - Ending idle executors for room runs under that GPU's call slot; host pressure ends idle
   executors only on GPUs no call holds.
 - Startup: every journaled birth still alive from a previous machine run (GPU births including
@@ -186,5 +187,5 @@ thread.
 - A GPU that drives a display keeps free at the driver what its display's programs use now plus
   256 MiB (384 MiB at least), read at Start and each Invoke (`display_limit`, its total less that),
   which the Runtime passes to varena's `set_limit`.
-- Seal: `OMP_NUM_THREADS` 4 (torch's allocator is set in Runtime code); `<root>/home`, `<root>/kernels` (per UID) and
+- Seal: `OMP_NUM_THREADS=4`; `<root>/home`, `<root>/kernels` (per UID) and
   `<root>/jit/<run>/<generation>`. Earlier runs' JIT scopes, and executor roots (logs) older than a day, are removed at pool start.

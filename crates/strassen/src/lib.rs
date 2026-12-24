@@ -44,14 +44,14 @@ pub use author::{
     Interval, Kv, KvRows, KvView, LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
     MediaPiece, MediaPositions, MediaRows, MediaSpan, MediaTransform, MemoryWeightResolver, Mod,
-    Moe, MoeKeys, NdRope, NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind,
-    NormWeight, NtkByParts, Operation, Ops, Part, PatchGrid, Patches, Penalties, PendingChild,
-    PermitReleaseGuard, Pos, Prediction, PredictionKind, Preds, Reasoning, Request, RequestSpec,
-    Rng, RopeAxisSpec, RopeLayout, Router, RouterScore, Rows, SafetensorsMountOptions, Sampler,
-    SamplerKind, Sampling, SegKind, Seq, SeqLayout, SeqSegSpec, Session, SharedChildWaitPermit,
-    SigmaSpace, SlotFacts, SourceRange, Step, StepInfo, StopReason, Stream, Tap, Taps, TargetInfo,
-    TextDelta, Tiled2dConfig, TimeEmbed, TimeEmbedOrder, Tokens, Toks, Truncation, Turn, Usage,
-    UserPart, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightKeyFilterFn,
+    Moe, MoeKeys, MultiStreamSampler, NdRope, NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream,
+    Norm, NormKind, NormWeight, NtkByParts, Operation, Ops, Part, PatchGrid, Patches, Penalties,
+    PendingChild, PermitReleaseGuard, Pos, Prediction, PredictionKind, Preds, Reasoning, Request,
+    RequestSpec, Rng, RopeAxisSpec, RopeLayout, Router, RouterScore, Rows,
+    SafetensorsMountOptions, Sampler, SamplerKind, Sampling, SegKind, Seq, SeqLayout, SeqSegSpec,
+    Session, SharedChildWaitPermit, SigmaSpace, SlotFacts, SourceRange, Step, StepInfo,
+    StopReason, Stream, StreamUpdateSchedule, Tap, Taps, TargetInfo, TextDelta, Tiled2dConfig,
+    TimeEmbed, TimeEmbedOrder, Tokens, Toks, Truncation, Turn, Usage, UserPart, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightKeyFilterFn,
     WeightKeyMapFn, WeightMeta, WeightResolver, WeightSlot, check_header_fit, check_lora_fit,
     checked_max_abs_diff_f32, checked_max_abs_diff_tensors, default_quantizable,
     derive_weight_contract_from_graphs, hf_llm_to_gguf_key, is_lm_head_key, run_diffusion_loop,
@@ -179,6 +179,21 @@ use tensorfs::format::Header;
 use crate::kernels::KernelRegistry;
 use crate::raw_graph::recommended_varena_lookahead_depth;
 use crate::raw_weights::CheckpointResolver;
+
+/// Number of available CUDA devices detected via the CUDA driver (`0` when built without
+/// `--features cuda` or when no CUDA driver/device is present).
+pub fn cuda_device_count() -> usize {
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(drv) = crate::cuda_ffi::CudaDriver::load()
+            && let Ok(n) = drv.device_count()
+            && n > 0
+        {
+            return n as usize;
+        }
+    }
+    0
+}
 
 /// Crate-wide result alias for `strassen`.
 pub type Result<T> = std::result::Result<T, Error>;

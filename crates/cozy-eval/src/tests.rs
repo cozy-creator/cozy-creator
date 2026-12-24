@@ -558,11 +558,11 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // Img2img edit models (`anima`) send img2img `image` + `strength` without prompt `references` (cr-356)
+    // Img2img edit models (`anima`) send img2img `image` + `denoise` without prompt `references` (cr-356)
     let anima = catalog.iter().find(|m| m.name == "anima").unwrap();
     let edit_payload = build_request_payload(anima, edit_item, dir.path(), 99, None).unwrap();
     assert!(edit_payload.get("image").is_some());
-    assert_eq!(edit_payload["strength"], json!(0.75));
+    assert_eq!(edit_payload["denoise"], json!(0.75));
     assert!(edit_payload.get("references").is_none());
 
     // Base SDXL does not support instruction-based ImageEdit, while still supporting T2I and Ref
@@ -6647,4 +6647,69 @@ fn required_identity_multi_ref_penalizes_incomplete_group_per_view() {
     // Group view has one of two people and the other view has one of one.
     assert_eq!(result.similarity, Some(0.75));
     assert_eq!(result.status, FaceIdStatus::MissingFaceInOutput);
+}
+
+#[test]
+fn video_identity_detector_failure_is_not_a_confirmed_miss() {
+    struct FailSecondFrame;
+    impl FaceDetector for FailSecondFrame {
+        fn detect(&self, image: &RgbImage) -> face_detailer::Result<Vec<DetectedFace>> {
+            if image.data[0] == 42 {
+                return Err(face_detailer::FaceDetailerError::Config("detector offline".into()));
+            }
+            Ok(vec![make_face(60.0, 64.0, 44.0, 52.0, 0.98)])
+        }
+    }
+    let frames = [solid_image(128, 128, [1; 3]), solid_image(128, 128, [42; 3])];
+    let report = crate::metrics::video::compute_video_face_id_report_multi_ref(
+        &frames,
+        &frames[..1],
+        &FaceIdScorer::new(FailSecondFrame, ConstantFaceEmbedding),
+    );
+    assert_eq!(report.coverage_weighted_similarity, None);
+    assert_eq!(report.missed_face_frames, 0);
+    assert!(report.error.as_deref().is_some_and(|e| e.contains("detector offline")));
+}
+
+#[test]
+fn video_identity_target_denominator_includes_late_misses_and_embeddings() {
+    // Solid colors survive canonical face alignment. Blue represents an orthogonal identity.
+    struct ColorEmbedding;
+    impl face_detailer::FaceEmbedder for ColorEmbedding {
+        fn embed(&self, crop: &RgbImage, _: &DetectedFace) -> face_detailer::Result<Vec<f32>> {
+            let middle = (crop.width * (crop.height / 2) + crop.width / 2) * 3;
+            Ok(vec![crop.data[middle] as f32, crop.data[middle + 2] as f32])
+        }
+    }
+    let face = make_face(60.0, 64.0, 44.0, 52.0, 0.98);
+    let frames = [
+        solid_image(128, 128, [255, 0, 0]),
+        solid_image(128, 128, [0, 0, 255]),
+        solid_image(128, 128, [0, 0, 255]),
+    ];
+    let detector = ScriptedDetector::new(vec![vec![face.clone()]; 6]);
+    let scorer = FaceIdScorer::new(detector, ColorEmbedding);
+    let report = crate::metrics::video::compute_video_face_id_report_multi_ref(&frames, &frames[..1], &scorer);
+    assert_eq!(report.per_frame_similarities, [Some(1.0), Some(0.0), Some(0.0)]);
+    let target = report.target.unwrap();
+    assert_eq!(target.similarity, Some(0.3333));
+    assert_eq!(target.status, FaceIdStatus::Scored);
+    let mut row = make_scored_item("model", EvalTrack::VideoGeneration, "drift", 10., 10., Some(1.), false);
+    row.face_id = Some(target);
+    row.compute_failure_flags(&GateThresholds::default());
+    assert!(row.failure_flags.contains(&FailureFlag::LowIdentity));
+    let temporal = crate::metrics::video::compute_video_face_id_report_multi_ref(&frames, &[], &scorer);
+    assert_eq!(temporal.coverage_weighted_similarity, Some(0.0));
+    assert!(temporal.target.is_none());
+
+    let detector = ScriptedDetector::new(vec![vec![face.clone()], vec![face.clone()], vec![face], vec![]]);
+    let scorer = FaceIdScorer::new(detector, ConstantFaceEmbedding);
+    let report = crate::metrics::video::compute_video_face_id_report_multi_ref(&frames[..2], &frames[..1], &scorer);
+    assert!(report.error.is_none());
+    assert_eq!(report.face_detection_coverage, 0.5);
+    assert_eq!(report.missed_face_frames, 1);
+    let target = report.target.unwrap();
+    assert_eq!(target.status, FaceIdStatus::MissingFaceInOutput);
+    assert_eq!(target.similarity, Some(0.5));
+    assert_eq!((target.ref_faces_detected, target.out_faces_detected), (2, 1));
 }

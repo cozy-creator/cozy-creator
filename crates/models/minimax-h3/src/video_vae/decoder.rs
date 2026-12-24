@@ -201,9 +201,9 @@ impl H3ViTDecoderConfig {
             H3DecoderMode::Image2d => Self::image_2d(),
             H3DecoderMode::PH3Image3d => Self::ph3_image_3d(),
         };
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = comp
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_u = |ks: &[&str]| {
             ks.iter().find_map(|k| json.get(*k).and_then(serde_json::Value::as_u64)).map(|v| v as usize)
         };
@@ -362,6 +362,10 @@ pub struct Rgb8FrameChunk {
     pub data: Vec<u8>,
 }
 
+/// Maximum tile batch size permitted on high-VRAM datacenter GPUs (allows 1080p 60-tile grids
+/// to execute in a single CUDA Graph capture/launch on 80 GB H100 instead of splitting `[32, 28]`).
+pub const H3_VAE_MAX_TILE_BATCH_SIZE: usize = 64;
+
 pub fn resolve_h3_vae_tile_batch_size(
     cfg: &H3ViTDecoderConfig,
     seq_len: usize,
@@ -379,11 +383,17 @@ pub fn resolve_h3_vae_tile_batch_size(
             .saturating_mul(2)
             .max(1);
         let scratch_budget = free_vram_bytes.saturating_sub(1536 * MIB) / 2;
-        ((scratch_budget / per_tile_bytes) as usize).clamp(min_batch, 32)
+        ((scratch_budget / per_tile_bytes) as usize).clamp(min_batch, H3_VAE_MAX_TILE_BATCH_SIZE)
     } else {
         min_batch
     };
-    raw_batch.max(1).min(tiles.max(1))
+    let tiles = tiles.max(1);
+    let max_batch = raw_batch.max(1).min(tiles);
+    // Balance multi-chunk splits evenly (e.g. `28` tiles with `max_batch = 16` -> `[14, 14]`
+    // instead of `[16, 12]`) so every chunk shares ONE graph shape, ONE `CompiledPlan`, and ONE
+    // captured CUDA Graph without increasing launch count or exceeding `max_batch`.
+    let chunks = tiles.div_ceil(max_batch);
+    tiles.div_ceil(chunks).min(max_batch).max(1)
 }
 
 pub fn estimate_h3_video_decode_working_set_bytes(
@@ -586,7 +596,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     let suffix_tiled = if tiles == 1 {
         suffix_1
     } else {
-        dec.concat(&vec![suffix_1; tiles], 0)?
+        dec.expand(suffix_1, &[tiles, cfg.num_suffix_tokens(), dim])?
     };
     let mut h = dec.concat(&[patch_hidden, suffix_tiled], 1)?;
 
@@ -659,24 +669,40 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     }
 }
 
+/// Reusable per-window constant device inputs (3D RoPE `cos`/`sin` tables + `zero_cls` token)
+/// cached across all temporal windows of identical `(frames, height, width, act_dtype)` so
+/// 5s–15s streaming video decode builds & uploads them once instead of 7–21× (`cr-469` Phase 2).
+struct CachedVaeWindowConst<'r> {
+    key: (usize, usize, usize, DType),
+    cos_dev: Tensor<'r>,
+    sin_dev: Tensor<'r>,
+    zero_cls_dev: Tensor<'r>,
+}
+
 #[derive(Default)]
 struct H3DecodePhaseAcc {
-    gpu_ms: f64,
-    readback_ms: f64,
+    /// CPU graph-record / cache-lookup / async GPU kernel enqueue time (`req.compute`).
+    gpu_submit_ms: f64,
+    /// Blocking GPU stream completion + D2H readback wait (`req.readback`, dominated on CUDA by
+    /// the asynchronous 36-layer ViT GPU compute kernels enqueued by `req.compute`).
+    gpu_exec_and_readback_ms: f64,
     stitch_ms: f64,
     rgb8_ms: f64,
     windows: usize,
     eff_batch: usize,
+    const_cache_hits: usize,
 }
 
-async fn run_decoder_tiles_batch_host(
-    req: &mut Request<'_>,
+#[allow(clippy::too_many_arguments)]
+async fn run_decoder_tiles_batch_host<'r>(
+    req: &mut Request<'r>,
     slot: &str,
     cfg: &H3ViTDecoderConfig,
     tiles_f32: &[f32],
     tile_shape: &[usize],
     act_dtype: DType,
     free_vram_bytes: u64,
+    const_cache: &mut Option<CachedVaeWindowConst<'r>>,
     acc: &mut H3DecodePhaseAcc,
 ) -> Result<HostTensor> {
     let (tiles, frames, height, width) = match cfg.mode {
@@ -688,37 +714,54 @@ async fn run_decoder_tiles_batch_host(
     let seq_len = frames * height * width + cfg.num_suffix_tokens();
     let eff_batch = resolve_h3_vae_tile_batch_size(cfg, seq_len, tiles, free_vram_bytes);
     acc.eff_batch = eff_batch;
-    let (cos_f32, sin_f32, half) = build_h3_vit_decoder_rope_tables(cfg, frames, height, width);
-    let cos_dev = req
-        .import(HostTensor::from_f32(&cos_f32, vec![seq_len, half])?)
-        .await?;
-    let sin_dev = req
-        .import(HostTensor::from_f32(&sin_f32, vec![seq_len, half])?)
-        .await?;
-    let zero_cls_dev = req
-        .import(HostTensor::from_f32_as(
-            &vec![0.0f32; cfg.dim()],
-            vec![1, 1, cfg.dim()],
-            act_dtype,
-        )?)
-        .await?;
+
+    let const_key = (frames, height, width, act_dtype);
+    let hit = const_cache.as_ref().is_some_and(|c| c.key == const_key);
+    if hit {
+        acc.const_cache_hits += 1;
+    } else {
+        let (cos_f32, sin_f32, half) = build_h3_vit_decoder_rope_tables(cfg, frames, height, width);
+        let cos_dev = req
+            .import(HostTensor::from_f32(&cos_f32, vec![seq_len, half])?)
+            .await?;
+        let sin_dev = req
+            .import(HostTensor::from_f32(&sin_f32, vec![seq_len, half])?)
+            .await?;
+        let zero_cls_dev = req
+            .import(HostTensor::from_f32_as(
+                &vec![0.0f32; cfg.dim()],
+                vec![1, 1, cfg.dim()],
+                act_dtype,
+            )?)
+            .await?;
+        *const_cache = Some(CachedVaeWindowConst {
+            key: const_key,
+            cos_dev,
+            sin_dev,
+            zero_cls_dev,
+        });
+    }
+    let cached = const_cache.as_ref().expect("populated above");
+    let cos_dev = &cached.cos_dev;
+    let sin_dev = &cached.sin_dev;
+    let zero_cls_dev = &cached.zero_cls_dev;
 
     let slot_owned = slot.to_owned();
     if tiles <= eff_batch {
         let in_dev = req
             .import(HostTensor::from_f32_as(tiles_f32, tile_shape.to_vec(), act_dtype)?)
             .await?;
-        let t_gpu = Instant::now();
+        let t_submit = Instant::now();
         let out_dev = req
-            .compute(&(&in_dev, &cos_dev, &sin_dev, &zero_cls_dev), |ops, (x, c, s, cls)| {
+            .compute(&(&in_dev, cos_dev, sin_dev, zero_cls_dev), |ops, (x, c, s, cls)| {
                 let scoped = ops.slot(&slot_owned)?;
                 forward_h3_vit_decoder_tiles(&scoped, cfg, x, c, s, cls)
             })
             .await?;
-        acc.gpu_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
+        acc.gpu_submit_ms += t_submit.elapsed().as_secs_f64() * 1000.0;
         let t_rb = Instant::now();
         let host = req.readback(&out_dev).await?;
-        acc.readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        acc.gpu_exec_and_readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
         return Ok(host);
     }
 
@@ -734,17 +777,17 @@ async fn run_decoder_tiles_batch_host(
         let in_dev = req
             .import(HostTensor::from_f32_as(&sub_buf, sub_sh, act_dtype)?)
             .await?;
-        let t_gpu = Instant::now();
+        let t_submit = Instant::now();
         let out_dev = req
-            .compute(&(&in_dev, &cos_dev, &sin_dev, &zero_cls_dev), |ops, (x, c, s, cls)| {
+            .compute(&(&in_dev, cos_dev, sin_dev, zero_cls_dev), |ops, (x, c, s, cls)| {
                 let scoped = ops.slot(&slot_owned)?;
                 forward_h3_vit_decoder_tiles(&scoped, cfg, x, c, s, cls)
             })
             .await?;
-        acc.gpu_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
+        acc.gpu_submit_ms += t_submit.elapsed().as_secs_f64() * 1000.0;
         let t_rb = Instant::now();
         let host = req.readback(&out_dev).await?;
-        acc.readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
+        acc.gpu_exec_and_readback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
         let hdt = host.dtype();
         let matches_16bit = matches!(hdt, DType::Bf16 | DType::Fp16)
             && raw16_dtype.is_none_or(|prev| prev == hdt);
@@ -773,8 +816,8 @@ async fn run_decoder_tiles_batch_host(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn decode_clip_f32(
-    req: &mut Request<'_>,
+async fn decode_clip_f32<'r>(
+    req: &mut Request<'r>,
     slot: &str,
     cfg: &H3ViTDecoderConfig,
     z_denorm: &[f32],
@@ -782,11 +825,23 @@ async fn decode_clip_f32(
     act_dtype: DType,
     plan: H3SpatialDecodePlan,
     free_vram_bytes: u64,
+    const_cache: &mut Option<CachedVaeWindowConst<'r>>,
     acc: &mut H3DecodePhaseAcc,
 ) -> Result<(Vec<f32>, Vec<usize>)> {
     let (tile_size, min_overlap) = match plan {
         H3SpatialDecodePlan::Untiled => {
-            let h = run_decoder_tiles_batch_host(req, slot, cfg, z_denorm, shape, act_dtype, free_vram_bytes, acc).await?;
+            let h = run_decoder_tiles_batch_host(
+                req,
+                slot,
+                cfg,
+                z_denorm,
+                shape,
+                act_dtype,
+                free_vram_bytes,
+                const_cache,
+                acc,
+            )
+            .await?;
             return Ok((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
         }
         H3SpatialDecodePlan::Tiled { tile_size, min_overlap } => (tile_size, min_overlap),
@@ -797,7 +852,18 @@ async fn decode_clip_f32(
     let pix_w = shape[shape.len() - 1] * ratio;
     let grid = TileGridPlan::build(pix_h, pix_w, tile_size, min_overlap, ratio)?;
     if grid.num_tiles() == 1 {
-        let h = run_decoder_tiles_batch_host(req, slot, cfg, z_denorm, shape, act_dtype, free_vram_bytes, acc).await?;
+        let h = run_decoder_tiles_batch_host(
+            req,
+            slot,
+            cfg,
+            z_denorm,
+            shape,
+            act_dtype,
+            free_vram_bytes,
+            const_cache,
+            acc,
+        )
+        .await?;
         return Ok((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
     }
 
@@ -812,7 +878,18 @@ async fn decode_clip_f32(
     if grid.all_tiles_same_size() {
         let refs: Vec<(&[f32], &[usize])> = flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
         let (batched, bsh) = concat_axis_f32(&refs, 0)?;
-        let out_h = run_decoder_tiles_batch_host(req, slot, cfg, &batched, &bsh, act_dtype, free_vram_bytes, acc).await?;
+        let out_h = run_decoder_tiles_batch_host(
+            req,
+            slot,
+            cfg,
+            &batched,
+            &bsh,
+            act_dtype,
+            free_vram_bytes,
+            const_cache,
+            acc,
+        )
+        .await?;
         let t_stitch = Instant::now();
         let stitched = if batch == 1 && matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
             stitch_batched_tiles_16bit_to_ncthw_f32(
@@ -844,7 +921,18 @@ async fn decode_clip_f32(
 
     let mut decoded_tiles = Vec::with_capacity(flat_tiles.len());
     for (td, ts) in &flat_tiles {
-        let h = run_decoder_tiles_batch_host(req, slot, cfg, td, ts, act_dtype, free_vram_bytes, acc).await?;
+        let h = run_decoder_tiles_batch_host(
+            req,
+            slot,
+            cfg,
+            td,
+            ts,
+            act_dtype,
+            free_vram_bytes,
+            const_cache,
+            acc,
+        )
+        .await?;
         decoded_tiles.push((h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?, h.shape().to_vec()));
     }
     let t_stitch = Instant::now();
@@ -898,6 +986,7 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
     let mut emitted_frames = 0usize;
     let num_sub = usize::from(plan.token_drop > 0) + 1;
     let mut acc = H3DecodePhaseAcc::default();
+    let mut window_const_cache = None;
 
     // Fast pipelined path for uniform canonical tiled 3D decode: run GPU decode + D2H readback on
     // the main thread while a dedicated background CPU worker runs Rayon 16-bit spatial stitch +
@@ -1099,6 +1188,7 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
                 &bsh,
                 act_dtype,
                 free_vram_bytes,
+                &mut window_const_cache,
                 &mut acc,
             )
             .await
@@ -1150,8 +1240,9 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
             total_frames = emitted_frames,
             windows = acc.windows,
             eff_batch = acc.eff_batch,
-            gpu_ms = format_args!("{:.2}", acc.gpu_ms),
-            readback_ms = format_args!("{:.2}", acc.readback_ms),
+            const_cache_hits = acc.const_cache_hits,
+            gpu_submit_ms = format_args!("{:.2}", acc.gpu_submit_ms),
+            gpu_exec_and_readback_ms = format_args!("{:.2}", acc.gpu_exec_and_readback_ms),
             stitch_ms = format_args!("{:.2}", acc.stitch_ms),
             rgb8_ms = format_args!("{:.2}", acc.rgb8_ms),
             total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
@@ -1165,8 +1256,19 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
     for win in &plan.windows {
         acc.windows += 1;
         let (z_win, z_win_sh) = slice_axis_f32(&z_padded, &z_pad_sh, 2, win.latent_start, win.latent_len())?;
-        let (clip, clip_sh) =
-            decode_clip_f32(req, slot, cfg, &z_win, &z_win_sh, act_dtype, spatial_plan, free_vram_bytes, &mut acc).await?;
+        let (clip, clip_sh) = decode_clip_f32(
+            req,
+            slot,
+            cfg,
+            &z_win,
+            &z_win_sh,
+            act_dtype,
+            spatial_plan,
+            free_vram_bytes,
+            &mut window_const_cache,
+            &mut acc,
+        )
+        .await?;
         let clip_t = clip_sh[2];
         for j in 0..num_sub {
             let f_start = j * plan.chunk_num_frames;
@@ -1216,8 +1318,9 @@ pub async fn decode_h3_vit_video_streaming_rgb8(
         total_frames = emitted_frames,
         windows = acc.windows,
         eff_batch = acc.eff_batch,
-        gpu_ms = format_args!("{:.2}", acc.gpu_ms),
-        readback_ms = format_args!("{:.2}", acc.readback_ms),
+        const_cache_hits = acc.const_cache_hits,
+        gpu_submit_ms = format_args!("{:.2}", acc.gpu_submit_ms),
+        gpu_exec_and_readback_ms = format_args!("{:.2}", acc.gpu_exec_and_readback_ms),
         stitch_ms = format_args!("{:.2}", acc.stitch_ms),
         rgb8_ms = format_args!("{:.2}", acc.rgb8_ms),
         total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
@@ -1250,8 +1353,20 @@ pub async fn decode_h3_vit_image_rgb8(
         H3SpatialDecodePlan::Untiled
     };
     let mut acc = H3DecodePhaseAcc::default();
+    let mut const_cache = None;
     if matches!(plan, H3SpatialDecodePlan::Untiled) {
-        let host = run_decoder_tiles_batch_host(req, slot, cfg, &z_denorm, shape, act_dtype, free_vram_bytes, &mut acc).await?;
+        let host = run_decoder_tiles_batch_host(
+            req,
+            slot,
+            cfg,
+            &z_denorm,
+            shape,
+            act_dtype,
+            free_vram_bytes,
+            &mut const_cache,
+            &mut acc,
+        )
+        .await?;
         let sh = host.shape();
         let (h, w) = (sh[sh.len() - 2], sh[sh.len() - 1]);
         let rgb8 = if host.dtype() == DType::Bf16 {
@@ -1262,8 +1377,1296 @@ pub async fn decode_h3_vit_image_rgb8(
         };
         return Ok(Rgb8FrameChunk { num_frames: 1, height: h, width: w, data: rgb8 });
     }
-    let (pix, pix_sh) = decode_clip_f32(req, slot, cfg, &z_denorm, shape, act_dtype, plan, free_vram_bytes, &mut acc).await?;
+    let (pix, pix_sh) = decode_clip_f32(
+        req,
+        slot,
+        cfg,
+        &z_denorm,
+        shape,
+        act_dtype,
+        plan,
+        free_vram_bytes,
+        &mut const_cache,
+        &mut acc,
+    )
+    .await?;
     let (h, w) = (pix_sh[pix_sh.len() - 2], pix_sh[pix_sh.len() - 1]);
     let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w)?;
     Ok(Rgb8FrameChunk { num_frames: 1, height: h, width: w, data: rgb8 })
+}
+
+// ============================================================================
+// Multi-GPU Embarrassingly-Parallel Temporal-Window Video VAE Decode (`cr-469` Phase 2B)
+// ============================================================================
+
+/// Upper bound on per-transfer host/device staging bytes during multi-GPU temporal Video VAE
+/// gather (`64 MiB`), keeping rank-0 GPU `recv_buf` and host RAM tightly bounded even at 1080p–4K.
+pub const H3_VAE_GATHER_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Contiguous slice of temporal decode windows `[window_start, window_end)` owned by `rank`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3TemporalWindowSlice {
+    pub rank: usize,
+    pub window_start: usize,
+    pub window_end: usize,
+}
+
+impl H3TemporalWindowSlice {
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.window_end.saturating_sub(self.window_start)
+    }
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.window_start >= self.window_end
+    }
+}
+
+/// Deterministic contiguous partition of `0..num_windows` across `world_size` GPUs.
+///
+/// Interior temporal overlap cross-fades run locally in parallel on each rank so only
+/// `min(num_windows, world_size) - 1` seams cross NCCL. When `num_windows > world_size` with a
+/// remainder, rank 0 receives `base` windows and ranks `1..=rem` receive `base + 1` so rank 0
+/// finishes first and is ready to gather and stream straight to MP4. When `num_windows < world_size`
+/// (e.g. 7 windows on 8 GPUs), idle ranks `num_windows..world_size` receive empty slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H3TemporalWindowPlan {
+    pub num_windows: usize,
+    pub world_size: usize,
+    pub slices: Vec<H3TemporalWindowSlice>,
+}
+
+impl H3TemporalWindowPlan {
+    pub fn build(num_windows: usize, world_size: usize) -> Self {
+        let w = world_size.max(1);
+        let (base, rem) = (num_windows / w, num_windows % w);
+        let mut slices = Vec::with_capacity(w);
+        let mut cursor = 0usize;
+        for rank in 0..w {
+            let count = if base == 0 {
+                usize::from(rank < rem)
+            } else if rem > 0 && rank >= 1 && rank <= rem {
+                base + 1
+            } else {
+                base
+            };
+            slices.push(H3TemporalWindowSlice { rank, window_start: cursor, window_end: cursor + count });
+            cursor += count;
+        }
+        debug_assert_eq!(cursor, num_windows);
+        Self { num_windows, world_size: w, slices }
+    }
+
+    #[inline]
+    pub fn active_ranks(&self) -> usize {
+        self.num_windows.min(self.world_size)
+    }
+
+    #[inline]
+    pub fn slice_for_rank(&self, rank: usize) -> H3TemporalWindowSlice {
+        self.slices.get(rank).copied().unwrap_or(H3TemporalWindowSlice {
+            rank,
+            window_start: self.num_windows,
+            window_end: self.num_windows,
+        })
+    }
+}
+
+/// Exact deterministic frame and byte layout produced by one rank's [`H3TemporalWindowSlice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3RankSliceFrameLayout {
+    pub trimmed0_len: usize,
+    pub has_overlap_sub: bool,
+    pub trimmed1_len: usize,
+    pub head_f32_frames: usize,
+    pub head_emit_frames: usize,
+    pub rgb8_frames: usize,
+    pub tail_f32_frames: usize,
+    pub head_f32_bytes: usize,
+    pub rgb8_bytes: usize,
+    pub tail_f32_bytes: usize,
+}
+
+#[inline]
+fn temporal_plan_window_frame_geometry(plan: &TemporalDecodePlan) -> (usize, usize, bool) {
+    let win_lat = plan.windows.first().map_or(0, |w| w.latent_len());
+    let clip_t = win_lat.saturating_mul(plan.temporal_ratio);
+    let trimmed0_len = plan.chunk_num_frames.min(clip_t).saturating_sub(plan.frame_pre_padding);
+    let trimmed1_len = if plan.token_drop > 0 {
+        let f_start = plan.chunk_num_frames;
+        let f_end = f_start.saturating_add(plan.chunk_num_frames).min(clip_t);
+        f_end.saturating_sub(f_start).saturating_sub(plan.frame_pre_padding)
+    } else {
+        0
+    };
+    (trimmed0_len, trimmed1_len, plan.token_drop > 0 && trimmed1_len > 0)
+}
+
+impl H3RankSliceFrameLayout {
+    pub fn compute(
+        plan: &TemporalDecodePlan,
+        pix_h: usize,
+        pix_w: usize,
+        out_channels: usize,
+        slice: &H3TemporalWindowSlice,
+    ) -> Result<Self> {
+        let (trimmed0_len, trimmed1_len, has_overlap_sub) = temporal_plan_window_frame_geometry(plan);
+        let f32_frame_bytes = out_channels
+            .checked_mul(pix_h)
+            .and_then(|v| v.checked_mul(pix_w))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| MinimaxH3Error::Geometry("f32 frame byte size overflow".into()))?;
+        let rgb8_frame_bytes = pix_h
+            .checked_mul(pix_w)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| MinimaxH3Error::Geometry("rgb8 frame byte size overflow".into()))?;
+
+        let (mut head_f32_frames, mut head_emit_frames, mut rgb8_frames, mut tail_f32_frames) = (0, 0, 0, 0);
+        if !slice.is_empty() && trimmed0_len > 0 {
+            for w in slice.window_start..slice.window_end {
+                let rem = plan.output_frames.saturating_sub(w.saturating_mul(trimmed0_len));
+                let keep0 = trimmed0_len.min(rem);
+                if slice.rank > 0 && w == slice.window_start && has_overlap_sub && plan.frame_overlap > 0 {
+                    if rem > 0 {
+                        head_f32_frames = plan.frame_overlap.min(trimmed0_len);
+                        head_emit_frames = head_f32_frames.min(keep0);
+                        rgb8_frames += keep0.saturating_sub(head_f32_frames);
+                    }
+                } else {
+                    rgb8_frames += keep0;
+                }
+            }
+            if has_overlap_sub {
+                if slice.window_end == plan.windows.len() {
+                    let tail_rem = plan.output_frames.saturating_sub(plan.windows.len().saturating_mul(trimmed0_len));
+                    rgb8_frames += trimmed1_len.min(tail_rem);
+                } else if plan.frame_overlap > 0
+                    && plan.output_frames > slice.window_end.saturating_mul(trimmed0_len)
+                {
+                    tail_f32_frames = trimmed1_len;
+                }
+            }
+        }
+        let head_f32_bytes = head_f32_frames
+            .checked_mul(f32_frame_bytes)
+            .ok_or_else(|| MinimaxH3Error::Geometry("head_f32 byte size overflow".into()))?;
+        let rgb8_bytes = rgb8_frames
+            .checked_mul(rgb8_frame_bytes)
+            .ok_or_else(|| MinimaxH3Error::Geometry("rgb8 byte size overflow".into()))?;
+        let tail_f32_bytes = tail_f32_frames
+            .checked_mul(f32_frame_bytes)
+            .ok_or_else(|| MinimaxH3Error::Geometry("tail_f32 byte size overflow".into()))?;
+
+        Ok(Self {
+            trimmed0_len,
+            has_overlap_sub,
+            trimmed1_len,
+            head_f32_frames,
+            head_emit_frames,
+            rgb8_frames,
+            tail_f32_frames,
+            head_f32_bytes,
+            rgb8_bytes,
+            tail_f32_bytes,
+        })
+    }
+}
+
+/// Decoded payload produced by one follower rank (`rank > 0`) for its contiguous temporal slice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3DecodedWindowSlice {
+    pub head_f32: Vec<f32>,
+    pub head_shape: [usize; 5],
+    pub rgb8: Vec<u8>,
+    pub rgb8_frames: usize,
+    pub tail_f32: Vec<f32>,
+    pub tail_shape: [usize; 5],
+}
+
+/// Build the canonical [`TemporalDecodePlan`] for `cfg` and `num_latents`.
+pub fn decode_h3_video_temporal_plan(cfg: &H3ViTDecoderConfig, num_latents: usize) -> Result<TemporalDecodePlan> {
+    TemporalDecodePlan::with_params(num_latents, cfg.clip_length, cfg.patch_size_t, cfg.token_drop)
+}
+
+/// Denormalize a normalized `[1, C, T, H, W]` MiniMax-H3 video latent slice once in `f32`.
+pub fn denormalize_h3_video_latents_f32(cfg: &H3ViTDecoderConfig, z_normalized: &[f32]) -> Result<Vec<f32>> {
+    let mut z_denorm = z_normalized.to_vec();
+    cfg.latent_stats()?.denormalize_slice_in_place(&mut z_denorm, 1)?;
+    Ok(z_denorm)
+}
+
+type TensorF32WithShape = (Vec<f32>, Vec<usize>);
+
+struct H3SliceFinish {
+    head_f32: Option<TensorF32WithShape>,
+    tail_chunks: Vec<Rgb8FrameChunk>,
+    tail_f32: Option<TensorF32WithShape>,
+}
+
+fn emit_trimmed_f32_to_rgb8(piece: TensorF32WithShape, rem: usize) -> Result<Option<Rgb8FrameChunk>> {
+    if rem == 0 {
+        return Ok(None);
+    }
+    let pt = piece.1[2];
+    let take = pt.min(rem);
+    let ready = if take == pt { piece } else { slice_axis_f32(&piece.0, &piece.1, 2, 0, take)? };
+    let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
+    let data = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w)?;
+    Ok(Some(Rgb8FrameChunk { num_frames: t, height: h, width: w, data }))
+}
+
+struct H3WindowSliceAssembler {
+    plan: TemporalDecodePlan,
+    slice: H3TemporalWindowSlice,
+    next_window_idx: usize,
+    trimmed0_len: usize,
+    has_overlap_sub: bool,
+    prev_overlap: Option<TensorF32WithShape>,
+    head_f32: Option<TensorF32WithShape>,
+}
+
+impl H3WindowSliceAssembler {
+    fn new(plan: TemporalDecodePlan, slice: H3TemporalWindowSlice) -> Self {
+        let (trimmed0_len, _, has_overlap_sub) = temporal_plan_window_frame_geometry(&plan);
+        Self {
+            plan,
+            slice,
+            next_window_idx: slice.window_start,
+            trimmed0_len,
+            has_overlap_sub,
+            prev_overlap: None,
+            head_f32: None,
+        }
+    }
+
+    fn push_clip(&mut self, clip: Vec<f32>, clip_sh: Vec<usize>) -> Result<Vec<Rgb8FrameChunk>> {
+        if self.next_window_idx >= self.slice.window_end {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "H3WindowSliceAssembler rank {} received extra clip past window_end {}",
+                self.slice.rank, self.slice.window_end
+            )));
+        }
+        let w = self.next_window_idx;
+        self.next_window_idx += 1;
+        let num_sub = usize::from(self.plan.token_drop > 0) + 1;
+        let clip_t = clip_sh[2];
+        let mut chunks = Vec::new();
+        for j in 0..num_sub {
+            let f_start = j * self.plan.chunk_num_frames;
+            let raw_len = (f_start + self.plan.chunk_num_frames).min(clip_t).saturating_sub(f_start);
+            if raw_len <= self.plan.frame_pre_padding {
+                continue;
+            }
+            let trimmed = slice_axis_f32(
+                &clip,
+                &clip_sh,
+                2,
+                f_start + self.plan.frame_pre_padding,
+                raw_len - self.plan.frame_pre_padding,
+            )?;
+            if j == 0 {
+                let rem = self.plan.output_frames.saturating_sub(w.saturating_mul(self.trimmed0_len));
+                let is_follower_first = self.slice.rank > 0 && w == self.slice.window_start;
+                if is_follower_first && self.has_overlap_sub && self.plan.frame_overlap > 0 {
+                    if rem > 0 {
+                        // Preserve full untruncated `frame_overlap` frames in `f32` so rank 0's
+                        // `blend_f32` uses identical `linear_blend_weights(extent)` to `W = 1`.
+                        let head_len = self.plan.frame_overlap.min(trimmed.1[2]);
+                        let head = if head_len == trimmed.1[2] {
+                            trimmed.clone()
+                        } else {
+                            slice_axis_f32(&trimmed.0, &trimmed.1, 2, 0, head_len)?
+                        };
+                        self.head_f32 = Some(head);
+                        let mid_len = trimmed.1[2].min(rem).saturating_sub(head_len);
+                        if mid_len > 0 {
+                            let mid = slice_axis_f32(&trimmed.0, &trimmed.1, 2, head_len, mid_len)?;
+                            if let Some(ch) = emit_trimmed_f32_to_rgb8(mid, mid_len)? {
+                                chunks.push(ch);
+                            }
+                        }
+                    }
+                } else {
+                    let piece = match self.prev_overlap.take() {
+                        Some((ov_buf, ov_sh)) => {
+                            blend_f32(&ov_buf, &ov_sh, &trimmed.0, &trimmed.1, self.plan.frame_overlap, -3)?
+                        }
+                        None => trimmed,
+                    };
+                    if let Some(ch) = emit_trimmed_f32_to_rgb8(piece, rem)? {
+                        chunks.push(ch);
+                    }
+                }
+            } else {
+                self.prev_overlap = Some(trimmed);
+            }
+        }
+        Ok(chunks)
+    }
+
+    fn finish(mut self) -> Result<H3SliceFinish> {
+        if self.next_window_idx != self.slice.window_end {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "H3WindowSliceAssembler rank {} finished at window {} != expected {}",
+                self.slice.rank, self.next_window_idx, self.slice.window_end
+            )));
+        }
+        let mut tail_chunks = Vec::new();
+        let mut tail_f32 = None;
+        if let Some(ov) = self.prev_overlap.take() {
+            if self.slice.window_end == self.plan.windows.len() {
+                let rem = self.plan.output_frames.saturating_sub(self.plan.windows.len().saturating_mul(self.trimmed0_len));
+                if let Some(ch) = emit_trimmed_f32_to_rgb8(ov, rem)? {
+                    tail_chunks.push(ch);
+                }
+            } else if self.has_overlap_sub
+                && self.plan.frame_overlap > 0
+                && self.plan.output_frames > self.slice.window_end.saturating_mul(self.trimmed0_len)
+            {
+                tail_f32 = Some(ov);
+            }
+        }
+        Ok(H3SliceFinish { head_f32: self.head_f32.take(), tail_chunks, tail_f32 })
+    }
+}
+
+fn stitch_host_tiles(
+    out_h: &HostTensor,
+    num_rows: usize,
+    num_cols: usize,
+    y_overlaps: &[usize],
+    x_overlaps: &[usize],
+) -> Result<TensorF32WithShape> {
+    if matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
+        return Ok(stitch_batched_tiles_16bit_to_ncthw_f32(
+            out_h.bytes(),
+            out_h.dtype() == DType::Fp16,
+            out_h.shape(),
+            num_rows,
+            num_cols,
+            y_overlaps,
+            x_overlaps,
+        )?);
+    }
+    let out_f32 = out_h.to_f32().map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
+    let out_sh = out_h.shape().to_vec();
+    let mut rows = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        let mut row = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            row.push(slice_axis_f32(&out_f32, &out_sh, 0, r * num_cols + c, 1)?);
+        }
+        rows.push(row);
+    }
+    Ok(stitch_tiles_f32(&rows, y_overlaps, x_overlaps)?)
+}
+
+struct H3DecodedSliceOutput {
+    emitted_rgb8_frames: usize,
+    head_f32: Option<TensorF32WithShape>,
+    tail_f32: Option<TensorF32WithShape>,
+    acc: H3DecodePhaseAcc,
+}
+
+enum SliceWorkerOut {
+    Window { chunks: Vec<Rgb8FrameChunk>, stitch_ms: f64, rgb8_ms: f64 },
+    Finished { finish: H3SliceFinish, rgb8_ms: f64 },
+}
+
+fn apply_slice_worker_item(
+    item: Result<SliceWorkerOut>,
+    acc: &mut H3DecodePhaseAcc,
+    emitted_rgb8_frames: &mut usize,
+    head_f32: &mut Option<TensorF32WithShape>,
+    tail_f32: &mut Option<TensorF32WithShape>,
+    on_frames: &mut impl FnMut(Rgb8FrameChunk) -> Result<()>,
+) -> Result<()> {
+    match item? {
+        SliceWorkerOut::Window { chunks, stitch_ms, rgb8_ms } => {
+            acc.stitch_ms += stitch_ms;
+            acc.rgb8_ms += rgb8_ms;
+            for ch in chunks {
+                *emitted_rgb8_frames += ch.num_frames;
+                on_frames(ch)?;
+            }
+        }
+        SliceWorkerOut::Finished { finish, rgb8_ms } => {
+            acc.rgb8_ms += rgb8_ms;
+            *head_f32 = finish.head_f32;
+            *tail_f32 = finish.tail_f32;
+            for ch in finish.tail_chunks {
+                *emitted_rgb8_frames += ch.num_frames;
+                on_frames(ch)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decode_h3_vit_video_slice_internal(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3ViTDecoderConfig,
+    z_denorm: &[f32],
+    shape: [usize; 5],
+    plan: &TemporalDecodePlan,
+    slice: H3TemporalWindowSlice,
+    act_dtype: DType,
+    spatial_plan: H3SpatialDecodePlan,
+    free_vram_bytes: u64,
+    mut on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
+) -> Result<H3DecodedSliceOutput> {
+    if cfg.mode != H3DecoderMode::Video3d || shape[0] != 1 {
+        return Err(MinimaxH3Error::Config(
+            "multi-GPU H3ViTDecoder slice decode requires Video3d mode and batch == 1".into(),
+        ));
+    }
+    if slice.is_empty() {
+        return Ok(H3DecodedSliceOutput {
+            emitted_rgb8_frames: 0,
+            head_f32: None,
+            tail_f32: None,
+            acc: H3DecodePhaseAcc::default(),
+        });
+    }
+    if slice.window_end > plan.windows.len() {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "H3TemporalWindowSlice [{}..{}) exceeds plan window count {}",
+            slice.window_start, slice.window_end, plan.windows.len()
+        )));
+    }
+
+    let num_latents = shape[2];
+    let needed_pad = plan.windows[slice.window_end - 1].latent_end.saturating_sub(num_latents);
+    let z_pad_owned = if needed_pad > 0 {
+        let (last, last_sh) = slice_axis_f32(z_denorm, &shape, 2, num_latents - 1, 1)?;
+        let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + needed_pad);
+        parts.push((z_denorm, &shape));
+        for _ in 0..needed_pad {
+            parts.push((&last, &last_sh));
+        }
+        Some(concat_axis_f32(&parts, 2)?)
+    } else {
+        None
+    };
+    let (z_padded, z_pad_sh): (&[f32], &[usize]) = match z_pad_owned.as_ref() {
+        Some((buf, sh)) => (buf.as_slice(), sh.as_slice()),
+        None => (z_denorm, &shape),
+    };
+
+    let mut emitted_rgb8_frames = 0usize;
+    let mut acc = H3DecodePhaseAcc::default();
+    let mut window_const_cache = None;
+
+    let pipelined_grid = match spatial_plan {
+        H3SpatialDecodePlan::Tiled { tile_size, min_overlap } => {
+            let ratio = cfg.patch_size_s;
+            TileGridPlan::build(z_pad_sh[3] * ratio, z_pad_sh[4] * ratio, tile_size, min_overlap, ratio)
+                .ok()
+                .filter(|g| g.num_tiles() > 1 && g.all_tiles_same_size())
+        }
+        H3SpatialDecodePlan::Untiled => None,
+    };
+
+    if let Some(grid) = pipelined_grid {
+        let (ratio, num_rows, num_cols) = (cfg.patch_size_s, grid.num_rows(), grid.num_cols());
+        let (y_overlaps, x_overlaps, plan_worker) = (grid.y.overlaps.clone(), grid.x.overlaps.clone(), plan.clone());
+        let (tx_in, rx_in) = std::sync::mpsc::sync_channel::<HostTensor>(1);
+        let (tx_out, rx_out) = std::sync::mpsc::sync_channel::<Result<SliceWorkerOut>>(2);
+
+        let worker = std::thread::spawn(move || {
+            let mut assembler = H3WindowSliceAssembler::new(plan_worker, slice);
+            while let Ok(out_h) = rx_in.recv() {
+                let res = (|| -> Result<SliceWorkerOut> {
+                    let t_st = Instant::now();
+                    let (clip, clip_sh) = stitch_host_tiles(&out_h, num_rows, num_cols, &y_overlaps, &x_overlaps)?;
+                    let stitch_ms = t_st.elapsed().as_secs_f64() * 1000.0;
+                    let t_rgb = Instant::now();
+                    let chunks = assembler.push_clip(clip, clip_sh)?;
+                    Ok(SliceWorkerOut::Window { chunks, stitch_ms, rgb8_ms: t_rgb.elapsed().as_secs_f64() * 1000.0 })
+                })();
+                let failed = res.is_err();
+                if tx_out.send(res).is_err() || failed {
+                    return;
+                }
+            }
+            let fin_res = (|| -> Result<SliceWorkerOut> {
+                let t_rgb = Instant::now();
+                let finish = assembler.finish()?;
+                Ok(SliceWorkerOut::Finished { finish, rgb8_ms: t_rgb.elapsed().as_secs_f64() * 1000.0 })
+            })();
+            let _ = tx_out.send(fin_res);
+        });
+
+        let (mut first_err, mut head_f32, mut tail_f32) = (None, None, None);
+        for win in &plan.windows[slice.window_start..slice.window_end] {
+            if let Err(e) = req.check_cancelled() {
+                first_err = Some(e.into());
+                break;
+            }
+            while let Ok(item) = rx_out.try_recv() {
+                if let Err(e) = apply_slice_worker_item(
+                    item, &mut acc, &mut emitted_rgb8_frames, &mut head_f32, &mut tail_f32, &mut on_frames,
+                ) {
+                    first_err = Some(e);
+                    break;
+                }
+            }
+            if first_err.is_some() {
+                break;
+            }
+            acc.windows += 1;
+            let (z_win, z_win_sh) = slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
+            let mut flat_tiles = Vec::with_capacity(grid.num_tiles());
+            for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
+                for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
+                    let (yt, ysh) = slice_axis_f32(&z_win, &z_win_sh, -2, ys / ratio, yl / ratio)?;
+                    flat_tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
+                }
+            }
+            let refs: Vec<(&[f32], &[usize])> = flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
+            let (batched, bsh) = concat_axis_f32(&refs, 0)?;
+            match run_decoder_tiles_batch_host(
+                req, slot, cfg, &batched, &bsh, act_dtype, free_vram_bytes, &mut window_const_cache, &mut acc,
+            )
+            .await
+            {
+                Ok(out_h) => {
+                    if tx_in.send(out_h).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(tx_in);
+        if let Some(err) = first_err {
+            drop(rx_out);
+            let _ = worker.join();
+            return Err(err);
+        }
+        for item in rx_out {
+            if first_err.is_some() {
+                continue;
+            }
+            if let Err(e) = apply_slice_worker_item(
+                item, &mut acc, &mut emitted_rgb8_frames, &mut head_f32, &mut tail_f32, &mut on_frames,
+            ) {
+                first_err = Some(e);
+            }
+        }
+        let join_res = worker.join();
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if join_res.is_err() {
+            return Err(MinimaxH3Error::Runtime("H3ViTDecoder slice stitch worker panicked".into()));
+        }
+        return Ok(H3DecodedSliceOutput { emitted_rgb8_frames, head_f32, tail_f32, acc });
+    }
+
+    let mut assembler = H3WindowSliceAssembler::new(plan.clone(), slice);
+    for win in &plan.windows[slice.window_start..slice.window_end] {
+        req.check_cancelled()?;
+        acc.windows += 1;
+        let (z_win, z_win_sh) = slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
+        let (clip, clip_sh) = decode_clip_f32(
+            req, slot, cfg, &z_win, &z_win_sh, act_dtype, spatial_plan, free_vram_bytes,
+            &mut window_const_cache, &mut acc,
+        )
+        .await?;
+        let t_rgb = Instant::now();
+        let chunks = assembler.push_clip(clip, clip_sh)?;
+        acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
+        for ch in chunks {
+            emitted_rgb8_frames += ch.num_frames;
+            on_frames(ch)?;
+        }
+    }
+    let t_rgb = Instant::now();
+    let finish = assembler.finish()?;
+    acc.rgb8_ms += t_rgb.elapsed().as_secs_f64() * 1000.0;
+    for ch in finish.tail_chunks {
+        emitted_rgb8_frames += ch.num_frames;
+        on_frames(ch)?;
+    }
+    Ok(H3DecodedSliceOutput {
+        emitted_rgb8_frames,
+        head_f32: finish.head_f32,
+        tail_f32: finish.tail_f32,
+        acc,
+    })
+}
+
+/// Decode rank 0's contiguous temporal slice `[0..slice.window_end)` on multi-GPU Video VAE,
+/// streaming RGB8 chunks directly into `on_frames` and returning `(emitted_frames, tail_overlap)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_h3_vit_video_slice_streaming_rgb8(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3ViTDecoderConfig,
+    z_denorm: &[f32],
+    shape: [usize; 5],
+    plan: &TemporalDecodePlan,
+    slice: H3TemporalWindowSlice,
+    act_dtype: DType,
+    spatial_plan: H3SpatialDecodePlan,
+    free_vram_bytes: u64,
+    on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
+) -> Result<(usize, Option<(Vec<f32>, Vec<usize>)>)> {
+    let t_start = Instant::now();
+    let out = decode_h3_vit_video_slice_internal(
+        req, slot, cfg, z_denorm, shape, plan, slice, act_dtype, spatial_plan, free_vram_bytes, on_frames,
+    )
+    .await?;
+    tracing::info!(
+        rank = slice.rank,
+        windows = out.acc.windows,
+        emitted_frames = out.emitted_rgb8_frames,
+        eff_batch = out.acc.eff_batch,
+        gpu_exec_and_readback_ms = format_args!("{:.2}", out.acc.gpu_exec_and_readback_ms),
+        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
+        "H3ViTDecoder multi-GPU rank-0 local temporal slice complete"
+    );
+    Ok((out.emitted_rgb8_frames, out.tail_f32))
+}
+
+/// Decode one follower rank's contiguous temporal slice into compact `(head_f32, rgb8, tail_f32)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_h3_vit_video_follower_slice(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3ViTDecoderConfig,
+    z_denorm: &[f32],
+    shape: [usize; 5],
+    plan: &TemporalDecodePlan,
+    slice: H3TemporalWindowSlice,
+    act_dtype: DType,
+    spatial_plan: H3SpatialDecodePlan,
+    free_vram_bytes: u64,
+) -> Result<H3DecodedWindowSlice> {
+    if slice.is_empty() {
+        return Ok(H3DecodedWindowSlice {
+            head_f32: Vec::new(),
+            head_shape: [0; 5],
+            rgb8: Vec::new(),
+            rgb8_frames: 0,
+            tail_f32: Vec::new(),
+            tail_shape: [0; 5],
+        });
+    }
+    let pix_h = shape[3].saturating_mul(cfg.patch_size_s.max(1));
+    let pix_w = shape[4].saturating_mul(cfg.patch_size_s.max(1));
+    let layout = H3RankSliceFrameLayout::compute(plan, pix_h, pix_w, cfg.out_channels, &slice)?;
+    let t_start = Instant::now();
+    let mut rgb8 = Vec::with_capacity(layout.rgb8_bytes);
+    let mut rgb8_frames = 0usize;
+    let out = decode_h3_vit_video_slice_internal(
+        req, slot, cfg, z_denorm, shape, plan, slice, act_dtype, spatial_plan, free_vram_bytes,
+        |ch| {
+            rgb8_frames += ch.num_frames;
+            rgb8.extend_from_slice(&ch.data);
+            Ok(())
+        },
+    )
+    .await?;
+
+    let to_5d = |opt: Option<TensorF32WithShape>, name: &str| -> Result<(Vec<f32>, [usize; 5])> {
+        match opt {
+            Some((buf, sh)) => {
+                let arr: [usize; 5] = sh.try_into().map_err(|_| {
+                    MinimaxH3Error::Geometry(format!("follower {name} tensor was not 5D"))
+                })?;
+                Ok((buf, arr))
+            }
+            None => Ok((Vec::new(), [0; 5])),
+        }
+    };
+    let (head_f32, head_shape) = to_5d(out.head_f32, "head_f32")?;
+    let (tail_f32, tail_shape) = to_5d(out.tail_f32, "tail_f32")?;
+
+    if head_f32.len().saturating_mul(4) != layout.head_f32_bytes
+        || rgb8_frames != layout.rgb8_frames
+        || rgb8.len() != layout.rgb8_bytes
+        || tail_f32.len().saturating_mul(4) != layout.tail_f32_bytes
+    {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "H3ViTDecoder follower rank {} slice layout mismatch: got ({}B, {}f/{}B, {}B), expected ({}B, {}f/{}B, {}B)",
+            slice.rank,
+            head_f32.len() * 4, rgb8_frames, rgb8.len(), tail_f32.len() * 4,
+            layout.head_f32_bytes, layout.rgb8_frames, layout.rgb8_bytes, layout.tail_f32_bytes,
+        )));
+    }
+    tracing::info!(
+        rank = slice.rank,
+        windows = out.acc.windows,
+        rgb8_frames = layout.rgb8_frames,
+        eff_batch = out.acc.eff_batch,
+        gpu_exec_and_readback_ms = format_args!("{:.2}", out.acc.gpu_exec_and_readback_ms),
+        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
+        "H3ViTDecoder multi-GPU follower temporal slice complete"
+    );
+    Ok(H3DecodedWindowSlice { head_f32, head_shape, rgb8, rgb8_frames, tail_f32, tail_shape })
+}
+
+fn f32_slice_to_le_bytes_into(vals: &[f32], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(vals.len().saturating_mul(4));
+    for &v in vals {
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn extend_f32_from_le_bytes(raw: &[u8], dst: &mut Vec<f32>) -> Result<()> {
+    if !raw.len().is_multiple_of(4) {
+        return Err(MinimaxH3Error::Runtime(format!(
+            "multi-GPU H3 Video VAE f32 gather chunk length {} not divisible by 4",
+            raw.len()
+        )));
+    }
+    dst.reserve(raw.len() / 4);
+    for chunk in raw.chunks_exact(4) {
+        dst.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_and_emit_seam_head(
+    plan: &TemporalDecodePlan,
+    prev_overlap: TensorF32WithShape,
+    head_f32: &[f32],
+    head_sh: &[usize],
+    emitted_frames: &mut usize,
+    on_frames: &mut impl FnMut(Rgb8FrameChunk) -> Result<()>,
+) -> Result<()> {
+    let blended = blend_f32(&prev_overlap.0, &prev_overlap.1, head_f32, head_sh, plan.frame_overlap, -3)?;
+    let rem = plan.output_frames.saturating_sub(*emitted_frames);
+    if let Some(ch) = emit_trimmed_f32_to_rgb8(blended, rem)? {
+        *emitted_frames += ch.num_frames;
+        on_frames(ch)?;
+    }
+    Ok(())
+}
+
+fn gather_chunk_from_peer(
+    req: &mut Request<'_>,
+    world_size: usize,
+    peer: usize,
+    local_bytes: &[u8],
+    chunk_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    req.check_cancelled()?;
+    let mut counts = vec![0usize; world_size];
+    counts[peer] = chunk_bytes;
+    Ok(req.ulysses_gather_bytes_ragged(local_bytes, &counts)?)
+}
+
+fn send_f32_chunks(
+    req: &mut Request<'_>,
+    world_size: usize,
+    rank: usize,
+    vals: &[f32],
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
+    let elems_per_chunk = (H3_VAE_GATHER_CHUNK_BYTES / 4).max(1);
+    let mut sent = 0usize;
+    while sent < vals.len() {
+        let take = (vals.len() - sent).min(elems_per_chunk);
+        f32_slice_to_le_bytes_into(&vals[sent..sent + take], scratch);
+        let _ = gather_chunk_from_peer(req, world_size, rank, scratch, scratch.len())?;
+        sent += take;
+    }
+    Ok(())
+}
+
+fn recv_f32_chunks(
+    req: &mut Request<'_>,
+    world_size: usize,
+    peer: usize,
+    total_elems: usize,
+    label: &str,
+) -> Result<Vec<f32>> {
+    let elems_per_chunk = (H3_VAE_GATHER_CHUNK_BYTES / 4).max(1);
+    let mut out = Vec::with_capacity(total_elems);
+    let mut recvd = 0usize;
+    while recvd < total_elems {
+        let take = (total_elems - recvd).min(elems_per_chunk);
+        let chunk_bytes = take * 4;
+        let raw = gather_chunk_from_peer(req, world_size, peer, &[], chunk_bytes)?.ok_or_else(|| {
+            MinimaxH3Error::Runtime(format!("rank 0 missing {label} gather payload from peer {peer}"))
+        })?;
+        if raw.len() != chunk_bytes {
+            return Err(MinimaxH3Error::Runtime(format!(
+                "rank 0 received {} {label} bytes from peer {peer}, expected {chunk_bytes}",
+                raw.len()
+            )));
+        }
+        extend_f32_from_le_bytes(&raw, &mut out)?;
+        recvd += take;
+    }
+    Ok(out)
+}
+
+/// Send one follower rank's decoded temporal slice to rank 0 in bounded `<= 64 MiB` P2P chunks
+/// via `Request::ulysses_gather_bytes_ragged`. Idle ranks (`slice.is_empty()`) return immediately.
+pub fn send_h3_video_follower_slice(
+    req: &mut Request<'_>,
+    cfg: &H3ViTDecoderConfig,
+    plan: &TemporalDecodePlan,
+    win_plan: &H3TemporalWindowPlan,
+    pix_h: usize,
+    pix_w: usize,
+    payload: &H3DecodedWindowSlice,
+) -> Result<()> {
+    let rank_cfg = req.ulysses_rank();
+    if !rank_cfg.is_distributed() || rank_cfg.rank == 0 {
+        return Ok(());
+    }
+    if win_plan.world_size != rank_cfg.world_size {
+        return Err(MinimaxH3Error::Config(format!(
+            "H3TemporalWindowPlan world_size {} != active Ulysses world_size {}",
+            win_plan.world_size, rank_cfg.world_size
+        )));
+    }
+    let slice = win_plan.slice_for_rank(rank_cfg.rank);
+    if slice.is_empty() {
+        return Ok(());
+    }
+    let layout = H3RankSliceFrameLayout::compute(plan, pix_h, pix_w, cfg.out_channels, &slice)?;
+    if payload.head_f32.len().saturating_mul(4) != layout.head_f32_bytes
+        || payload.rgb8_frames != layout.rgb8_frames
+        || payload.rgb8.len() != layout.rgb8_bytes
+        || payload.tail_f32.len().saturating_mul(4) != layout.tail_f32_bytes
+    {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "send_h3_video_follower_slice rank {} payload mismatch with deterministic layout",
+            rank_cfg.rank
+        )));
+    }
+    let mut scratch = Vec::new();
+    send_f32_chunks(req, rank_cfg.world_size, rank_cfg.rank, &payload.head_f32, &mut scratch)?;
+    let frame_bytes = pix_h.saturating_mul(pix_w).saturating_mul(3).max(1);
+    let frames_per_chunk = (H3_VAE_GATHER_CHUNK_BYTES / frame_bytes).max(1);
+    let mut sent_frames = 0usize;
+    while sent_frames < layout.rgb8_frames {
+        let take_frames = (layout.rgb8_frames - sent_frames).min(frames_per_chunk);
+        let lo = sent_frames * frame_bytes;
+        let hi = lo + take_frames * frame_bytes;
+        let _ = gather_chunk_from_peer(req, rank_cfg.world_size, rank_cfg.rank, &payload.rgb8[lo..hi], hi - lo)?;
+        sent_frames += take_frames;
+    }
+    send_f32_chunks(req, rank_cfg.world_size, rank_cfg.rank, &payload.tail_f32, &mut scratch)
+}
+
+/// Gather decoded follower temporal slices onto rank 0 in strict chronological order
+/// (`1..win_plan.active_ranks()`), cross-fade inter-rank seams in exact `f32`, and stream every
+/// compact RGB8 chunk straight into `on_frames` with `<= 64 MiB` peak GPU/host gather staging.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_and_emit_h3_video_follower_slices(
+    req: &mut Request<'_>,
+    cfg: &H3ViTDecoderConfig,
+    plan: &TemporalDecodePlan,
+    win_plan: &H3TemporalWindowPlan,
+    pix_h: usize,
+    pix_w: usize,
+    emitted_so_far: usize,
+    mut prev_overlap: Option<(Vec<f32>, Vec<usize>)>,
+    mut on_frames: impl FnMut(Rgb8FrameChunk) -> Result<()>,
+) -> Result<usize> {
+    let rank_cfg = req.ulysses_rank();
+    if !rank_cfg.is_distributed() || rank_cfg.rank != 0 {
+        return Err(MinimaxH3Error::Config(
+            "gather_and_emit_h3_video_follower_slices must be called on distributed rank 0".into(),
+        ));
+    }
+    if win_plan.world_size != rank_cfg.world_size {
+        return Err(MinimaxH3Error::Config(format!(
+            "H3TemporalWindowPlan world_size {} != active Ulysses world_size {}",
+            win_plan.world_size, rank_cfg.world_size
+        )));
+    }
+
+    let t_start = Instant::now();
+    let (mut emitted_frames, mut gather_ms, mut blend_ms) = (emitted_so_far, 0.0_f64, 0.0_f64);
+    let frame_bytes = pix_h.saturating_mul(pix_w).saturating_mul(3).max(1);
+    let frames_per_chunk = (H3_VAE_GATHER_CHUNK_BYTES / frame_bytes).max(1);
+
+    for peer in 1..win_plan.active_ranks() {
+        let layout = H3RankSliceFrameLayout::compute(
+            plan, pix_h, pix_w, cfg.out_channels, &win_plan.slice_for_rank(peer),
+        )?;
+        if layout.head_f32_frames > 0 {
+            let t_g = Instant::now();
+            let head_f32 = recv_f32_chunks(req, rank_cfg.world_size, peer, layout.head_f32_bytes / 4, "head_f32")?;
+            gather_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+            let t_b = Instant::now();
+            let prev = prev_overlap.take().ok_or_else(|| {
+                MinimaxH3Error::Geometry(format!("rank 0 missing preceding temporal overlap before peer {peer}"))
+            })?;
+            let head_sh = [1, cfg.out_channels, layout.head_f32_frames, pix_h, pix_w];
+            blend_and_emit_seam_head(plan, prev, &head_f32, &head_sh, &mut emitted_frames, &mut on_frames)?;
+            blend_ms += t_b.elapsed().as_secs_f64() * 1000.0;
+        }
+        let mut recvd_frames = 0usize;
+        while recvd_frames < layout.rgb8_frames {
+            let take_frames = (layout.rgb8_frames - recvd_frames).min(frames_per_chunk);
+            let chunk_bytes = take_frames * frame_bytes;
+            let t_g = Instant::now();
+            let raw = gather_chunk_from_peer(req, rank_cfg.world_size, peer, &[], chunk_bytes)?.ok_or_else(|| {
+                MinimaxH3Error::Runtime(format!("rank 0 missing RGB8 gather payload from peer {peer}"))
+            })?;
+            gather_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+            if raw.len() != chunk_bytes {
+                return Err(MinimaxH3Error::Runtime(format!(
+                    "rank 0 received {} RGB8 bytes from peer {peer}, expected {chunk_bytes}",
+                    raw.len()
+                )));
+            }
+            emitted_frames += take_frames;
+            on_frames(Rgb8FrameChunk { num_frames: take_frames, height: pix_h, width: pix_w, data: raw })?;
+            recvd_frames += take_frames;
+        }
+        if layout.tail_f32_frames > 0 {
+            let t_g = Instant::now();
+            let tail_f32 = recv_f32_chunks(req, rank_cfg.world_size, peer, layout.tail_f32_bytes / 4, "tail_f32")?;
+            gather_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+            prev_overlap = Some((tail_f32, vec![1, cfg.out_channels, layout.tail_f32_frames, pix_h, pix_w]));
+        }
+    }
+
+    if let Some(ov) = prev_overlap.take() {
+        let rem = plan.output_frames.saturating_sub(emitted_frames);
+        if let Some(ch) = emit_trimmed_f32_to_rgb8(ov, rem)? {
+            emitted_frames += ch.num_frames;
+            on_frames(ch)?;
+        }
+    }
+    tracing::info!(
+        world_size = win_plan.world_size,
+        active_ranks = win_plan.active_ranks(),
+        windows = plan.windows.len(),
+        rank0_windows = win_plan.slice_for_rank(0).len(),
+        total_frames = emitted_frames,
+        gather_ms = format_args!("{:.2}", gather_ms),
+        blend_ms = format_args!("{:.2}", blend_ms),
+        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
+        "H3ViTDecoder multi-GPU temporal gather & reassembly complete"
+    );
+    Ok(emitted_frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use strassen::author::ProbeWeightResolver;
+    use strassen::exec::OpKind;
+
+    use super::*;
+
+    #[test]
+    fn tile_batch_size_balances_splits_and_saturates_80g_datacenter_grids() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = H3ViTDecoderConfig::video_3d();
+        let seq_len = 7 * 16 * 16 + cfg.num_suffix_tokens(); // 1797
+
+        // 80 GB H100 (~55 GiB free with DiT resident): 720p (28 tiles) and 1080p (60 tiles) both
+        // execute in ONE single batch / ONE CUDA Graph per window.
+        assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 28, 55 * GIB), 28);
+        assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 60, 55 * GIB), 60);
+
+        // Mid-VRAM GPUs (24-32 GB): multi-chunk grids split into equal chunk sizes so ONE
+        // `CompiledPlan` and ONE CUDA Graph handle every chunk (`[14, 14]` instead of `[15, 13]`,
+        // `[30, 30]` instead of `[32, 28]`).
+        assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 28, 5 * GIB), 14);
+        assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 60, 10 * GIB), 30);
+
+        // 6 GiB VRAM cap / tight-memory fallback stays strictly at `min_batch = 4`.
+        assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 28, 2 * GIB), 4);
+        assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 28, 0), 4);
+    }
+
+    #[test]
+    fn forward_h3_vit_decoder_tiles_uses_expand_for_multi_tile_suffix() {
+        let mut cfg = H3ViTDecoderConfig::video_3d();
+        cfg.num_layers = 1;
+        let tiles = 4usize;
+        let frames = 2usize;
+        let h = 2usize;
+        let w = 2usize;
+        let seq = frames * h * w + cfg.num_suffix_tokens();
+        let half = cfg.rotary_dim() / 2;
+
+        let probe = ProbeWeightResolver;
+        let graph = Ops::record(
+            &[
+                (
+                    "z",
+                    TensorDesc::contiguous(
+                        vec![tiles, cfg.latent_channels, frames, h, w],
+                        DType::Bf16,
+                    ),
+                ),
+                ("cos", TensorDesc::contiguous(vec![seq, half], DType::F32)),
+                ("sin", TensorDesc::contiguous(vec![seq, half], DType::F32)),
+                (
+                    "cls",
+                    TensorDesc::contiguous(vec![1, 1, cfg.dim()], DType::Bf16),
+                ),
+            ],
+            &probe,
+            |ops, xs| forward_h3_vit_decoder_tiles(ops, &cfg, xs[0], xs[1], xs[2], xs[3]),
+        )
+        .unwrap();
+
+        let expected_expand = vec![tiles, cfg.num_suffix_tokens(), cfg.dim()];
+        assert!(
+            graph.nodes.iter().any(|n| matches!(
+                &n.op,
+                OpKind::Expand { target_shape } if target_shape == &expected_expand
+            )),
+            "multi-tile suffix must broadcast via single OpKind::Expand instead of N-way concat"
+        );
+        let out_desc = graph.value_desc(graph.outputs[0]).unwrap();
+        assert_eq!(
+            out_desc.shape,
+            vec![
+                tiles,
+                cfg.out_channels,
+                frames * cfg.patch_size_t,
+                h * cfg.patch_size_s,
+                w * cfg.patch_size_s,
+            ]
+        );
+    }
+
+    #[test]
+    fn temporal_window_plan_covers_all_degrees_and_ragged_tails_without_drop_or_dup() {
+        for &num_windows in &[1usize, 2, 7, 14, 21] {
+            for &w in &[1usize, 2, 4, 7, 8] {
+                let plan = H3TemporalWindowPlan::build(num_windows, w);
+                assert_eq!((plan.num_windows, plan.world_size, plan.slices.len()), (num_windows, w, w));
+                let active = plan.active_ranks();
+                assert_eq!(active, num_windows.min(w));
+
+                let mut seen = Vec::with_capacity(num_windows);
+                let mut active_lens = Vec::new();
+                for (r, sl) in plan.slices.iter().enumerate() {
+                    assert_eq!(sl.rank, r);
+                    assert!(sl.window_start <= sl.window_end);
+                    if r < active {
+                        assert!(!sl.is_empty(), "active rank {r} empty for N={num_windows}, W={w}");
+                        active_lens.push(sl.len());
+                    } else {
+                        assert!(sl.is_empty(), "idle rank {r} non-empty for N={num_windows}, W={w}");
+                    }
+                    seen.extend(sl.window_start..sl.window_end);
+                }
+                assert_eq!(seen, (0..num_windows).collect::<Vec<_>>());
+                let max_len = active_lens.iter().copied().max().unwrap_or(0);
+                let min_len = active_lens.iter().copied().min().unwrap_or(0);
+                assert_eq!(max_len, num_windows.div_ceil(w));
+                assert!(max_len - min_len <= 1);
+                if num_windows > w && !num_windows.is_multiple_of(w) {
+                    assert_eq!(plan.slices[0].len(), num_windows / w);
+                }
+            }
+        }
+        let lens = |n, w| H3TemporalWindowPlan::build(n, w).slices.into_iter().map(|s| s.len()).collect::<Vec<_>>();
+        assert_eq!(lens(7, 4), vec![1, 2, 2, 2]);
+        assert_eq!(lens(7, 8), vec![1, 1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(lens(14, 4), vec![3, 4, 4, 3]);
+        assert_eq!(lens(21, 4), vec![5, 6, 5, 5]);
+        assert_eq!(lens(21, 7), vec![3, 3, 3, 3, 3, 3, 3]);
+        assert_eq!(lens(21, 8), vec![2, 3, 3, 3, 3, 3, 2, 2]);
+    }
+
+    fn make_synthetic_window_clips(plan: &TemporalDecodePlan, pix_h: usize, pix_w: usize) -> Vec<(Vec<f32>, Vec<usize>)> {
+        plan.windows
+            .iter()
+            .enumerate()
+            .map(|(w_idx, win)| {
+                let clip_t = win.latent_len() * plan.temporal_ratio;
+                let mut data = Vec::with_capacity(3 * clip_t * pix_h * pix_w);
+                for c in 0..3 {
+                    for t in 0..clip_t {
+                        for y in 0..pix_h {
+                            for x in 0..pix_w {
+                                let phase = (w_idx * 97 + c * 31 + t * 17 + y * 7 + x * 3) as f32;
+                                data.push((phase * 0.137).sin() * 2.2);
+                            }
+                        }
+                    }
+                }
+                (data, vec![1, 3, clip_t, pix_h, pix_w])
+            })
+            .collect()
+    }
+
+    fn reference_single_gpu_assemble_clips(plan: &TemporalDecodePlan, clips: &[(Vec<f32>, Vec<usize>)]) -> (usize, Vec<u8>) {
+        let num_sub = usize::from(plan.token_drop > 0) + 1;
+        let mut prev_overlap: Option<(Vec<f32>, Vec<usize>)> = None;
+        let (mut emitted, mut out_rgb8) = (0usize, Vec::new());
+        for (clip, clip_sh) in clips {
+            let clip_t = clip_sh[2];
+            for j in 0..num_sub {
+                let f_start = j * plan.chunk_num_frames;
+                let raw_len = (f_start + plan.chunk_num_frames).min(clip_t).saturating_sub(f_start);
+                if raw_len <= plan.frame_pre_padding {
+                    continue;
+                }
+                let trimmed = slice_axis_f32(
+                    clip, clip_sh, 2, f_start + plan.frame_pre_padding, raw_len - plan.frame_pre_padding,
+                )
+                .unwrap();
+                if j == 0 {
+                    let piece = match prev_overlap.take() {
+                        Some((ov_buf, ov_sh)) => {
+                            blend_f32(&ov_buf, &ov_sh, &trimmed.0, &trimmed.1, plan.frame_overlap, -3).unwrap()
+                        }
+                        None => trimmed,
+                    };
+                    if let Some(ch) = emit_trimmed_f32_to_rgb8(piece, plan.output_frames.saturating_sub(emitted)).unwrap() {
+                        emitted += ch.num_frames;
+                        out_rgb8.extend_from_slice(&ch.data);
+                    }
+                } else {
+                    prev_overlap = Some(trimmed);
+                }
+            }
+        }
+        if let Some(ov) = prev_overlap.take()
+            && let Some(ch) = emit_trimmed_f32_to_rgb8(ov, plan.output_frames.saturating_sub(emitted)).unwrap()
+        {
+            emitted += ch.num_frames;
+            out_rgb8.extend_from_slice(&ch.data);
+        }
+        (emitted, out_rgb8)
+    }
+
+    fn simulated_multi_gpu_assemble_clips(
+        plan: &TemporalDecodePlan,
+        clips: &[(Vec<f32>, Vec<usize>)],
+        world_size: usize,
+        pix_h: usize,
+        pix_w: usize,
+        chunk_bytes_cap: usize,
+    ) -> (usize, Vec<u8>) {
+        let win_plan = H3TemporalWindowPlan::build(plan.windows.len(), world_size);
+        let (mut out_rgb8, mut emitted) = (Vec::new(), 0usize);
+
+        let r0 = win_plan.slice_for_rank(0);
+        let mut r0_asm = H3WindowSliceAssembler::new(plan.clone(), r0);
+        for (clip, sh) in &clips[r0.window_start..r0.window_end] {
+            for ch in r0_asm.push_clip(clip.clone(), sh.clone()).unwrap() {
+                emitted += ch.num_frames;
+                out_rgb8.extend_from_slice(&ch.data);
+            }
+        }
+        let r0_fin = r0_asm.finish().unwrap();
+        assert!(r0_fin.head_f32.is_none());
+        for ch in r0_fin.tail_chunks {
+            emitted += ch.num_frames;
+            out_rgb8.extend_from_slice(&ch.data);
+        }
+        let mut prev_overlap = r0_fin.tail_f32;
+
+        let f32_elems_per_chunk = (chunk_bytes_cap / 4).max(1);
+        let frame_bytes = pix_h * pix_w * 3;
+        let frames_per_chunk = (chunk_bytes_cap / frame_bytes.max(1)).max(1);
+        let mut scratch = Vec::new();
+        for peer in 1..world_size {
+            let sl = win_plan.slice_for_rank(peer);
+            let layout = H3RankSliceFrameLayout::compute(plan, pix_h, pix_w, 3, &sl).unwrap();
+            if sl.is_empty() {
+                assert_eq!((layout.head_f32_bytes, layout.rgb8_bytes, layout.tail_f32_bytes), (0, 0, 0));
+                continue;
+            }
+            let mut asm = H3WindowSliceAssembler::new(plan.clone(), sl);
+            let (mut peer_rgb8, mut peer_rgb8_frames) = (Vec::with_capacity(layout.rgb8_bytes), 0usize);
+            for (clip, sh) in &clips[sl.window_start..sl.window_end] {
+                for ch in asm.push_clip(clip.clone(), sh.clone()).unwrap() {
+                    peer_rgb8_frames += ch.num_frames;
+                    peer_rgb8.extend_from_slice(&ch.data);
+                }
+            }
+            let fin = asm.finish().unwrap();
+            for ch in fin.tail_chunks {
+                peer_rgb8_frames += ch.num_frames;
+                peer_rgb8.extend_from_slice(&ch.data);
+            }
+            let head_f32 = fin.head_f32.map_or_else(Vec::new, |(b, _)| b);
+            let tail_f32 = fin.tail_f32.map_or_else(Vec::new, |(b, _)| b);
+            assert_eq!(
+                (head_f32.len() * 4, peer_rgb8_frames, peer_rgb8.len(), tail_f32.len() * 4),
+                (layout.head_f32_bytes, layout.rgb8_frames, layout.rgb8_bytes, layout.tail_f32_bytes),
+            );
+            if layout.head_f32_frames > 0 {
+                let mut recvd = Vec::with_capacity(head_f32.len());
+                let mut pos = 0usize;
+                while pos < head_f32.len() {
+                    let take = (head_f32.len() - pos).min(f32_elems_per_chunk);
+                    f32_slice_to_le_bytes_into(&head_f32[pos..pos + take], &mut scratch);
+                    extend_f32_from_le_bytes(&scratch, &mut recvd).unwrap();
+                    pos += take;
+                }
+                let head_sh = [1, 3, layout.head_f32_frames, pix_h, pix_w];
+                let prev = prev_overlap.take().expect("preceding overlap present");
+                blend_and_emit_seam_head(plan, prev, &recvd, &head_sh, &mut emitted, &mut |ch| {
+                    out_rgb8.extend_from_slice(&ch.data);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let mut sent_f = 0usize;
+            while sent_f < layout.rgb8_frames {
+                let take_f = (layout.rgb8_frames - sent_f).min(frames_per_chunk);
+                emitted += take_f;
+                out_rgb8.extend_from_slice(&peer_rgb8[sent_f * frame_bytes..(sent_f + take_f) * frame_bytes]);
+                sent_f += take_f;
+            }
+            if layout.tail_f32_frames > 0 {
+                let mut recvd = Vec::with_capacity(tail_f32.len());
+                let mut pos = 0usize;
+                while pos < tail_f32.len() {
+                    let take = (tail_f32.len() - pos).min(f32_elems_per_chunk);
+                    f32_slice_to_le_bytes_into(&tail_f32[pos..pos + take], &mut scratch);
+                    extend_f32_from_le_bytes(&scratch, &mut recvd).unwrap();
+                    pos += take;
+                }
+                prev_overlap = Some((recvd, vec![1, 3, layout.tail_f32_frames, pix_h, pix_w]));
+            }
+        }
+        assert!(prev_overlap.is_none());
+        (emitted, out_rgb8)
+    }
+
+    #[test]
+    fn multi_gpu_temporal_slice_reassembly_is_bit_exact_vs_single_gpu() {
+        let (pix_h, pix_w) = (4usize, 6usize);
+        let mut plans: Vec<TemporalDecodePlan> = [2usize, 7, 8, 33, 37, 72, 107]
+            .into_iter()
+            .map(|n| TemporalDecodePlan::canonical(n).unwrap())
+            .collect();
+        assert_eq!(plans.iter().map(|p| p.windows.len()).collect::<Vec<_>>(), vec![1, 1, 2, 7, 7, 14, 21]);
+        // Non-overlap plan (`token_drop = 0`, 7 windows) + extreme `rem < frame_overlap` truncation.
+        plans.push(TemporalDecodePlan::with_params(35, 17, 4, 0).unwrap());
+        let mut tight = TemporalDecodePlan::canonical(7).unwrap();
+        tight.0.output_frames = 20;
+        plans.push(tight);
+
+        for plan in &plans {
+            let clips = make_synthetic_window_clips(plan, pix_h, pix_w);
+            let (ref_frames, ref_rgb8) = reference_single_gpu_assemble_clips(plan, &clips);
+            assert_eq!((ref_frames, ref_rgb8.len()), (plan.output_frames, plan.output_frames * pix_h * pix_w * 3));
+            for &w in &[1usize, 2, 4, 7, 8] {
+                let (got_frames, got_rgb8) = simulated_multi_gpu_assemble_clips(plan, &clips, w, pix_h, pix_w, 144);
+                assert_eq!(got_frames, ref_frames, "windows={}, out={}, W={w}", plan.windows.len(), plan.output_frames);
+                assert_eq!(got_rgb8, ref_rgb8, "RGB8 bit-exactness failed for windows={}, W={w}", plan.windows.len());
+            }
+        }
+    }
 }

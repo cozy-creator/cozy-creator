@@ -708,7 +708,7 @@ mod tests {
                 json!({
                     "video": { "file": "clip_id", "latents": "lat_id", "own": true },
                     "to": "1440p",
-                    "strength": 0.7
+                    "denoise": 0.7
                 }),
                 &meta,
                 Some(&up_staged),
@@ -745,7 +745,7 @@ mod tests {
                     "video": "clip_id",
                     "prompt": "crisp daylight",
                     "resolution": "1440p",
-                    "strength": 0.7,
+                    "denoise": 0.7,
                     "seed": 19
                 }),
                 &meta,

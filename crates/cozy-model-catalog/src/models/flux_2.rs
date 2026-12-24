@@ -2,7 +2,7 @@
 
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
-use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -57,7 +57,7 @@ pub struct UpscaleInput {
     pub image: StagedMedia,
     #[cozy(choices(2, 4), default = 4)]
     pub megapixels: i64,
-    #[cozy(default = 0.6, gt = 0.0, le = 1.0, advanced, alias = "strength")]
+    #[cozy(default = 0.6, gt = 0.0, le = 1.0, advanced)]
     pub denoise: f64,
     pub seed: Option<u64>,
 }
@@ -294,7 +294,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "dev_fp8",
         lane: "fp8",
-        module: "flux_2.quantize",
         export: "DEV_FP8",
         fingerprint: "sha256:1b212842ce7a1431bed5a326777e4f036de6fc2daa64791563223077384ba0c6",
         calibrate: None,
@@ -310,7 +309,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "fp8.rowwise",
             components: &["transformer", "text_encoder"],
             include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],
@@ -321,7 +320,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "dev_int8",
         lane: "int8",
-        module: "flux_2.quantize",
         export: "DEV_INT8",
         fingerprint: "sha256:69654e832f45aab29e417ca89db9b88dda78fbbc3b71d399e187941e17a0d137",
         calibrate: None,
@@ -337,7 +335,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],
@@ -348,7 +346,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "dev_nvfp4",
         lane: "nvfp4",
-        module: "flux_2.quantize",
         export: "DEV_NVFP4",
         fingerprint: "sha256:1e45f49457db329512c843c0388b1a738ac01ce8c1aa35400136a710008e386f",
         calibrate: None,
@@ -364,7 +361,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
                 ("transformer.transformer_blocks.*.attn.add_*_proj.weight", "int8.convrot"),
@@ -378,7 +375,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "klein_fp8",
         lane: "fp8",
-        module: "flux_2.quantize",
         export: "KLEIN_FP8",
         fingerprint: "sha256:3f3dd12b21e5e68e2b611ddd9b4cc1b2da9f6d94e79fb6e022f345176190bb72",
         calibrate: None,
@@ -394,7 +390,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "fp8.rowwise",
             components: &["transformer", "text_encoder"],
             include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],
@@ -405,7 +401,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "klein_int8",
         lane: "int8",
-        module: "flux_2.quantize",
         export: "KLEIN_INT8",
         fingerprint: "sha256:d62afb07d7277fc4c6af69b3b354700578f44a63baa91fd2b3a1976471f8f03f",
         calibrate: None,
@@ -421,7 +416,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
             ],
@@ -432,7 +427,6 @@ const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "klein_nvfp4",
         lane: "nvfp4",
-        module: "flux_2.quantize",
         export: "KLEIN_NVFP4",
         fingerprint: "sha256:6dae0e34c33882951e97fcb7197dfbde8c19ebb203a918fd118dbb8f3fd2dd58",
         calibrate: None,
@@ -448,7 +442,7 @@ const RECIPES: &[RecipeSpec] = &[
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
             include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
+            exclude: GGML_DEFAULT_EXCLUDES,
             encodings: &[
                 ("text_encoder.*", "ggml.q8_0"),
                 ("transformer.transformer_blocks.*.attn.add_*_proj.weight", "int8.convrot"),

@@ -688,4 +688,100 @@ mod tests {
             }
         }
     }
+
+    /// Re-noising an existing picture or latent is `denoise`; `strength` is a LoRA's weight (xs-282). Where `strength` was the
+    /// field, it is retired, so an old request is refused, never dropped.
+    #[test]
+    fn renoise_is_denoise_never_strength() {
+        for spec in CATALOG {
+            for ep in spec.entrypoints {
+                for field in ep.fields {
+                    assert!(!field.aliases.iter().any(|alias| matches!(*alias, "strength" | "denoise")), "{}/{}.{}", spec.id, ep.name, field.name);
+                }
+            }
+        }
+        let renamed = [
+            (&models::anima::SPEC, "generate"),
+            (&models::anima::SPEC, "image"),
+            (&models::minimax_h3::SPEC, "regenerate_shot"),
+            (&models::minimax_h3::SPEC, "upscale"),
+            (&models::moss_image::SPEC, "image_to_image"),
+            (&models::sdxl::SPEC, "generate"),
+            (&models::sdxl::SPEC, "image"),
+        ];
+        for (spec, function) in renamed {
+            let fields = spec.entrypoint(function).expect("entrypoint").fields;
+            assert!(fields.iter().any(|f| f.name == "denoise") && fields.iter().all(|f| f.name != "strength"), "{}/{function}", spec.id);
+            assert!(matches!(spec.check_retired_field(Some(function), "strength"), Err(SchemaError::RetiredField { .. })), "{}/{function}", spec.id);
+        }
+    }
+
+    #[test]
+    fn family_slugs_align_with_tensorfs_families_and_recipes_omit_python_modules() {
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        // Every built-in recipe must omit dead Python `module` strings in `cozy.package/1` JSON.
+        let mut total_recipes = 0usize;
+        for spec in CATALOG {
+            total_recipes += spec.recipes.len();
+            let doc = spec.to_package_manifest_json();
+            if let Some(recipes) = doc.get("recipes").and_then(|v| v.as_array()) {
+                for recipe in recipes {
+                    assert!(
+                        recipe.get("module").is_none(),
+                        "{} recipe {} must not emit dead Python `module` field",
+                        spec.id,
+                        recipe["name"]
+                    );
+                }
+            }
+        }
+        assert!(total_recipes >= 60, "expected full catalog recipe coverage, got {total_recipes}");
+
+        // Shared GGML exclude lists stay consistent.
+        assert_eq!(shared::GGML_DEFAULT_EXCLUDES.len(), 10);
+        assert_eq!(shared::GGML_SSM_DEFAULT_EXCLUDES.len(), 12);
+        assert!(shared::GGML_SSM_DEFAULT_EXCLUDES.starts_with(shared::GGML_DEFAULT_EXCLUDES));
+
+        // Bidirectional check on all 5 historical spelling pairs.
+        for &(catalog_slug, tfs_slug) in shared::FAMILY_SLUG_ALIASES {
+            assert_eq!(shared::canonical_tensorfs_family(catalog_slug), tfs_slug);
+            assert_eq!(shared::canonical_catalog_family(tfs_slug), catalog_slug);
+            assert!(shared::same_family_slug(catalog_slug, tfs_slug));
+            assert!(shared::same_family_slug(tfs_slug, catalog_slug));
+        }
+
+        // Cross-check every `crates/tensorfs-tools/families/*.json` file against CATALOG families.
+        let catalog_families: BTreeSet<&str> = CATALOG.iter().map(|spec| spec.family).collect();
+        let families_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tensorfs-tools/families");
+        let mut checked_tfs_families = 0usize;
+        for entry in std::fs::read_dir(&families_dir).expect("read tensorfs-tools/families") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read family json"))
+                    .expect("parse family json");
+            let tfs_name = doc["name"].as_str().expect("family name string");
+            checked_tfs_families += 1;
+            // Standalone video upscaler component family has no top-level catalog package.
+            if tfs_name == "steppe-h3-video" {
+                continue;
+            }
+            let mapped = shared::canonical_catalog_family(tfs_name);
+            assert!(
+                catalog_families.contains(mapped),
+                "tensorfs family {tfs_name:?} (mapped to {mapped:?}) has no matching catalog ModelSpec.family"
+            );
+            assert_eq!(
+                shared::canonical_tensorfs_family(mapped),
+                tfs_name,
+                "family slug mapping must round-trip for {tfs_name:?}"
+            );
+        }
+        assert_eq!(checked_tfs_families, 16);
+    }
 }

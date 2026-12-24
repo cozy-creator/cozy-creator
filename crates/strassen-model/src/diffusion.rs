@@ -633,6 +633,7 @@ pub fn planar_bf16_neg1_pos1_to_rgba8(
     let r_plane = &raw_bf16[..plane_bytes];
     let g_plane = &raw_bf16[plane_bytes..2 * plane_bytes];
     let b_plane = &raw_bf16[2 * plane_bytes..3 * plane_bytes];
+    let a_plane = (channels >= 4).then(|| &raw_bf16[3 * plane_bytes..4 * plane_bytes]);
     let mut non_finite = 0usize;
     let mut rgba = vec![255u8; plane * 4];
     for i in 0..plane {
@@ -640,13 +641,21 @@ pub fn planar_bf16_neg1_pos1_to_rgba8(
         let rb = u16::from_le_bytes([r_plane[off], r_plane[off + 1]]);
         let gb = u16::from_le_bytes([g_plane[off], g_plane[off + 1]]);
         let bb = u16::from_le_bytes([b_plane[off], b_plane[off + 1]]);
-        if (rb & 0x7f80) == 0x7f80 || (gb & 0x7f80) == 0x7f80 || (bb & 0x7f80) == 0x7f80 {
+        let ab = a_plane.map(|p| u16::from_le_bytes([p[off], p[off + 1]]));
+        if (rb & 0x7f80) == 0x7f80
+            || (gb & 0x7f80) == 0x7f80
+            || (bb & 0x7f80) == 0x7f80
+            || ab.is_some_and(|v| (v & 0x7f80) == 0x7f80)
+        {
             non_finite += 1;
         }
         let dst = i * 4;
         rgba[dst] = lut[rb as usize];
         rgba[dst + 1] = lut[gb as usize];
         rgba[dst + 2] = lut[bb as usize];
+        if let Some(v) = ab {
+            rgba[dst + 3] = lut[v as usize];
+        }
     }
     if non_finite > 0 {
         return Err(ModelError::Execution(format!(
@@ -845,14 +854,13 @@ pub fn decoded_host_tensor_to_rgba8(
     })
 }
 
-/// Optionally crop RGBA8 pixels to `(left, top, crop_w, crop_h)` and encode as WebP / RGBA WebP.
+/// Optionally crop RGBA8 pixels to `(left, top, crop_w, crop_h)` and encode as RGBA WebP.
 pub async fn finish_rgba8_webp_output(
     req: &mut strassen::prelude::Request<'_>,
     rgba_full: Vec<u8>,
     width: u32,
     height: u32,
     crop_box: Option<(u32, u32, u32, u32)>,
-    transparent: bool,
 ) -> strassen::prelude::Result<strassen::prelude::Image> {
     let (rgba, out_w, out_h) = match crop_box {
         Some((l, t, cw, ch)) if cw > 0 && ch > 0 && l + cw <= width && t + ch <= height => {
@@ -867,13 +875,91 @@ pub async fn finish_rgba8_webp_output(
         }
         _ => (rgba_full, width, height),
     };
-    let enc = if transparent {
-        strassen::prelude::ImageEncode::rgba_webp()
-    } else {
-        strassen::prelude::ImageEncode::webp()
-    };
     let host_image = strassen::prelude::HostImage::from_rgba8(out_w, out_h, rgba)?;
-    req.image_from_host(host_image, &enc).await
+    req.image_from_host(host_image, &strassen::prelude::ImageEncode::webp())
+        .await
+}
+
+// ---- 6. Rectified-Flow Early-Step Latent Outpaint Compositing (`cl-1463`) ----
+
+/// Default fraction of denoising steps during which [`blend_flow_outpaint_velocity`] softly
+/// anchors the known original overlap region before handing final seam refinement to the DiT.
+pub const OUTPAINT_LATENT_CLAMP_FRACTION: f32 = 0.40;
+
+/// Number of initial Euler steps (`1..=num_steps`) that receive latent outpaint clamping.
+pub fn outpaint_early_clamp_steps(num_steps: usize) -> usize {
+    if num_steps <= 1 {
+        return 0;
+    }
+    ((num_steps as f32 * OUTPAINT_LATENT_CLAMP_FRACTION).round() as usize)
+        .clamp(1, num_steps - 1)
+}
+
+/// Attach per-step scalar tables (`op_w_z0`, `op_w_eps0`, `op_inv_dt`, `op_str`) to `sampler`
+/// for [`blend_flow_outpaint_velocity`] (`0 B` H2D per step).
+///
+/// Supports both rectified-flow Euler conventions:
+/// - `data_ward == false` (decreasing `sigma: 1 -> 0`, e.g. FLUX.3 Klein):
+///   `z_known = (1 - sigma_next) * z0 + sigma_next * eps0`, `dt = sigma_next - sigma < 0`.
+/// - `data_ward == true` (increasing `t = 1 - sigma: 0 -> 1`, e.g. MiniMax-H3-Image):
+///   `z_known = t_next * z0 + (1 - t_next) * eps0`, `dt = t_next - t > 0`.
+pub fn attach_flow_outpaint_tables(
+    sampler: strassen::prelude::Sampler,
+    steps: &[strassen::prelude::StepInfo],
+    data_ward: bool,
+) -> strassen::prelude::Result<strassen::prelude::Sampler> {
+    let clamp_steps = outpaint_early_clamp_steps(steps.len());
+    let mut w_z0_ts = Vec::with_capacity(steps.len());
+    let mut w_eps0_ts = Vec::with_capacity(steps.len());
+    let mut inv_dt_ts = Vec::with_capacity(steps.len());
+    let mut str_ts = Vec::with_capacity(steps.len());
+    for (idx, st) in steps.iter().enumerate() {
+        let s = st.sigma();
+        let sn = st.sigma_next();
+        let dt = sn - s;
+        let (w_z0, w_eps0) = if data_ward { (sn, 1.0 - sn) } else { (1.0 - sn, sn) };
+        let inv_dt = if dt.abs() > 1e-6 { 1.0 / dt } else { 0.0 };
+        let strength = if idx < clamp_steps && dt.abs() > 1e-6 { 1.0 } else { 0.0 };
+        w_z0_ts.push(strassen::prelude::HostTensor::from_f32(&[w_z0], vec![1, 1])?);
+        w_eps0_ts.push(strassen::prelude::HostTensor::from_f32(&[w_eps0], vec![1, 1])?);
+        inv_dt_ts.push(strassen::prelude::HostTensor::from_f32(&[inv_dt], vec![1, 1])?);
+        str_ts.push(strassen::prelude::HostTensor::from_f32(&[strength], vec![1, 1])?);
+    }
+    sampler
+        .with_tensor_table("op_w_z0", w_z0_ts)?
+        .with_tensor_table("op_w_eps0", w_eps0_ts)?
+        .with_tensor_table("op_inv_dt", inv_dt_ts)?
+        .with_tensor_table("op_str", str_ts)
+}
+
+/// Velocity-space equivalent of rectified-flow latent outpaint compositing for `Request::sample`:
+/// returns `v_out = v + w * ((z_known - x) / dt - v)` so the Euler update `x + dt * v_out` equals
+/// `(1 - w) * (x + dt * v) + w * (w_z0 * z0 + w_eps0 * eps0)` identically in both `sigma`-ward
+/// and `t`-ward conventions and commutes linearly with CFG.
+#[allow(clippy::too_many_arguments)]
+pub fn blend_flow_outpaint_velocity<'g>(
+    ops: &strassen::prelude::Ops<'g>,
+    v: strassen::prelude::Value<'g>,
+    x_f32: strassen::prelude::Value<'g>,
+    z_orig_f32: strassen::prelude::Value<'g>,
+    noise_f32: strassen::prelude::Value<'g>,
+    keep_weights_f32: strassen::prelude::Value<'g>,
+    w_z0_t: strassen::prelude::Value<'g>,
+    w_eps0_t: strassen::prelude::Value<'g>,
+    inv_dt_t: strassen::prelude::Value<'g>,
+    strength_t: strassen::prelude::Value<'g>,
+) -> strassen::prelude::Result<strassen::prelude::Value<'g>> {
+    let v_f32 = if ops.dtype(v)? == DType::F32 { v } else { ops.cast(v, DType::F32)? };
+    let shape = ops.shape(x_f32)?;
+    let rows = shape.first().copied().unwrap_or(1);
+    let w_z0_full = ops.expand(w_z0_t, &shape)?;
+    let w_eps0_full = ops.expand(w_eps0_t, &shape)?;
+    let inv_dt_full = ops.expand(inv_dt_t, &shape)?;
+    let str_col = ops.expand(strength_t, &[rows, 1])?;
+    let eff_w_full = ops.expand(ops.mul(keep_weights_f32, str_col)?, &shape)?;
+    let z_known = ops.add(ops.mul(z_orig_f32, w_z0_full)?, ops.mul(noise_f32, w_eps0_full)?)?;
+    let v_known = ops.mul(ops.add(z_known, ops.scale(x_f32, -1.0)?)?, inv_dt_full)?;
+    ops.add(v_f32, ops.mul(eff_w_full, ops.add(v_known, ops.scale(v_f32, -1.0)?)?)?)
 }
 
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----
@@ -959,6 +1045,10 @@ mod tests {
                     .collect();
             assert_eq!(direct, expected);
         }
+        // 4-channel BF16 decode preserves exact alpha channel (`A = 0, 128, 255`).
+        let bf16_4ch = rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(&rgba, 4, 4, 3, 1).unwrap();
+        let dec_4ch = planar_bf16_neg1_pos1_to_rgba8(&bf16_4ch, 4, 3, 1).unwrap();
+        assert_eq!([dec_4ch[3], dec_4ch[7], dec_4ch[11]], [0, 128, 255]);
         // Planar BF16 and F32 RGBA8 decoders reject non-finite values.
         let mut with_nan = vec![0.0f32; 3 * 2 * 2];
         with_nan[7] = f32::NAN;
@@ -1068,5 +1158,57 @@ mod tests {
             "bad shape".into()
         )));
         assert!(!is_vram_oom_error(&strassen::Error::Cancelled));
+    }
+
+    #[test]
+    fn flow_outpaint_early_clamp_steps_and_tables_cover_both_conventions() {
+        assert_eq!(outpaint_early_clamp_steps(0), 0);
+        assert_eq!(outpaint_early_clamp_steps(1), 0);
+        assert_eq!(outpaint_early_clamp_steps(4), 2);
+        assert_eq!(outpaint_early_clamp_steps(6), 2);
+        assert_eq!(outpaint_early_clamp_steps(40), 16);
+
+        let s_dec = strassen::prelude::Sampler::new(
+            strassen::prelude::SamplerKind::Euler,
+            strassen::prelude::Grid::flow_match_shifted(4, 3.0).unwrap(),
+            strassen::prelude::PredictionKind::Velocity,
+        )
+        .unwrap();
+        let steps_dec: Vec<_> = s_dec.steps().collect();
+        let _ = attach_flow_outpaint_tables(s_dec, &steps_dec, false).unwrap();
+
+        let s_inc = strassen::prelude::Sampler::new(
+            strassen::prelude::SamplerKind::Euler,
+            strassen::prelude::Grid::Times { t: vec![0.0, 0.25, 0.5, 0.75, 1.0], increasing: true },
+            strassen::prelude::PredictionKind::Velocity,
+        )
+        .unwrap();
+        let steps_inc: Vec<_> = s_inc.steps().collect();
+        let _ = attach_flow_outpaint_tables(s_inc, &steps_inc, true).unwrap();
+
+        // Verify `blend_flow_outpaint_velocity` passes strict `cr-402` elementwise shape checks
+        // with explicit `ops.expand` from `[1, 1]` scalar tables & `[N, 1]` keep weights to `[N, C]`.
+        let descs = [
+            ("v", strassen::prelude::TensorDesc::contiguous(vec![64, 128], DType::Bf16)),
+            ("x", strassen::prelude::TensorDesc::contiguous(vec![64, 128], DType::F32)),
+            ("z0", strassen::prelude::TensorDesc::contiguous(vec![64, 128], DType::F32)),
+            ("eps0", strassen::prelude::TensorDesc::contiguous(vec![64, 128], DType::F32)),
+            ("kw", strassen::prelude::TensorDesc::contiguous(vec![64, 1], DType::F32)),
+            ("w_z0", strassen::prelude::TensorDesc::contiguous(vec![1, 1], DType::F32)),
+            ("w_eps0", strassen::prelude::TensorDesc::contiguous(vec![1, 1], DType::F32)),
+            ("inv_dt", strassen::prelude::TensorDesc::contiguous(vec![1, 1], DType::F32)),
+            ("strength", strassen::prelude::TensorDesc::contiguous(vec![1, 1], DType::F32)),
+        ];
+        let g = strassen::prelude::Ops::record(
+            &descs,
+            &strassen::author::ProbeWeightResolver,
+            |ops, ins| {
+                blend_flow_outpaint_velocity(
+                    ops, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], ins[6], ins[7], ins[8],
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(g.outputs.len(), 1);
     }
 }

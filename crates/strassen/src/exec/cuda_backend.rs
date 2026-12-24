@@ -2363,12 +2363,14 @@ impl LiveExecBackend {
             )
         });
         if !self.engine.is_cuda()
-            || has_distributed_ulysses
             || matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. })
             || has_tile_io
         {
             return execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered);
         }
+
+        #[cfg(not(feature = "cuda"))]
+        let _ = (allow_graph_capture, has_distributed_ulysses);
 
         #[cfg(feature = "cuda")]
         {
@@ -2377,6 +2379,24 @@ impl LiveExecBackend {
                 .iter()
                 .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
             let all_capture_safe = plan.arena.kernel_choices.iter().all(|c| c.capture_safe);
+
+            // Distributed Ulysses SP (`world_size > 1`): route through per-segment CUDA graphlets
+            // partitioned at NCCL collective boundaries (`graphlets::partition_schedule_into_segments`)
+            // so EVERY inter-attention ComputeRun gets full planner-verified `ScheduleOptPlan`
+            // fusions (Pass B fused Modulate+INT8 quant, Pass E segmented broadcast / gate_residual,
+            // SwiGLU fusion), `verified_plans` caching, and CUDA Graphlet replay (`cr-469`), while
+            // NCCL All-to-All executes cleanly between graphlets on `comm_stream`.
+            if has_distributed_ulysses {
+                let capture_enabled = allow_graph_capture && self.config.enable_cuda_graphs;
+                return self.execute_cuda_streaming_graphlets_with_bindings(
+                    graph,
+                    plan,
+                    inputs,
+                    output_bindings,
+                    build_ordered,
+                    capture_enabled,
+                );
+            }
 
             // Unified CUDA FullResident execution: route FullResident CUDA plans through the
             // exact same fused compute schedule whether CUDA graph capture is enabled or disabled
@@ -2411,6 +2431,7 @@ impl LiveExecBackend {
                     inputs,
                     output_bindings,
                     build_ordered,
+                    true,
                 );
             }
         }
@@ -3279,6 +3300,7 @@ impl LiveExecBackend {
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         build_ordered: bool,
+        capture_enabled: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         let t_total = Instant::now();
         let t_verify = Instant::now();
@@ -3318,6 +3340,7 @@ impl LiveExecBackend {
         let cap_before = self.stats.cuda_graphlet_captures;
         let rep_before = self.stats.cuda_graphlet_replays;
         let mut h2d_ms = 0.0_f64;
+        let mut comm_ms = 0.0_f64;
         let mut compute_ms = 0.0_f64;
 
         // Sample Ready baseline BEFORE any input copy so the witness covers inputs -> export (`review-5400-exec` S4).
@@ -3402,7 +3425,9 @@ impl LiveExecBackend {
                         saw_terminal_join = true;
                     }
                     ScheduleOp::ComputeNode { .. } => {
-                        self.run_schedule_compute_range(graph, plan, op_idx, op_idx + 1)?
+                        let t_comm = Instant::now();
+                        self.run_schedule_compute_range(graph, plan, op_idx, op_idx + 1)?;
+                        comm_ms += t_comm.elapsed().as_secs_f64() * 1000.0;
                     }
                     ScheduleOp::TileInputRead { .. } | ScheduleOp::TileOutputWrite { .. } => {
                         return Err(ExecError::Backend {
@@ -3421,7 +3446,15 @@ impl LiveExecBackend {
                 } => {
                     self.cost_tracker.mark_compute_start();
                     let t_cmp = Instant::now();
-                    if !capture_safe || (end_op - start_op) < 2 {
+                    let has_direct_inputs = self
+                        .cuda_state
+                        .as_ref()
+                        .is_some_and(|s| !s.direct_device_input_ptrs.is_empty());
+                    if !capture_enabled
+                        || !capture_safe
+                        || (end_op - start_op) < 2
+                        || has_direct_inputs
+                    {
                         self.run_schedule_compute_range(graph, plan, start_op, end_op)?;
                     } else {
                         self.run_or_capture_graphlet(
@@ -3455,6 +3488,7 @@ impl LiveExecBackend {
             .map_or(0, |(used, total)| total.saturating_sub(used) >> 20);
         tracing::info!(
             mode = ?plan.residency_mode,
+            world_size = self.prepared_ulysses_rank.world_size,
             arena_mib = plan.arena.vmm_window_bytes >> 20,
             peak_mib = plan.peak_total_vram_bytes >> 20,
             free_vram_mib,
@@ -3462,6 +3496,7 @@ impl LiveExecBackend {
             verify_ms = format_args!("{verify_ms:.1}"),
             prepare_ms = format_args!("{prepare_ms:.1}"),
             h2d_ms = format_args!("{h2d_ms:.1}"),
+            comm_ms = format_args!("{comm_ms:.1}"),
             compute_ms = format_args!("{compute_ms:.1}"),
             cap_delta = self.stats.cuda_graphlet_captures.saturating_sub(cap_before),
             rep_delta = self.stats.cuda_graphlet_replays.saturating_sub(rep_before),
@@ -8362,20 +8397,26 @@ fn resolve_cpu_weight_slice<'a>(
 ) -> Result<&'a [u8], ExecError> {
     let key = weight.scoped_cache_key();
     if let Some(slot_ref) = weight_slot {
-        if let Some(slot) = staged.get(&slot_ref.slot) {
-            if slot.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, slot.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, len)) = slot.offsets.get(&key) {
-                return Ok(&slot.storage[off..off + len]);
-            }
+        let slot = staged
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!("bound weight_slot {slot_ref} was never staged"),
+            })?;
+        if slot.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, slot.generation, slot_ref.generation
+                ),
+            });
         }
+        if let Some(&(off, len)) = slot.offsets.get(&key) {
+            return Ok(&slot.storage[off..off + len]);
+        }
+        // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
+        // `pinned`; explicitly staged weights are never double-registered as pinned (`#5342`).
     }
     pinned
         .get(&key)
@@ -8394,23 +8435,30 @@ fn resolve_cuda_weight_ptr(
 ) -> Result<CuDevicePtr, ExecError> {
     let key = weight.scoped_cache_key();
     if let Some(slot_ref) = weight_slot {
-        if let Some(slot) = state.staged.get(&slot_ref.slot) {
-            if slot.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("cuda staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, slot.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, _len)) = slot.offsets.get(&key) {
-                return slot
-                    .buf
-                    .ptr_at(off)
-                    .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
-            }
+        let slot = state
+            .staged
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("cuda staged weight '{}'", weight.key),
+                detail: format!("bound weight_slot {slot_ref} was never staged"),
+            })?;
+        if slot.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("cuda staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, slot.generation, slot_ref.generation
+                ),
+            });
         }
+        if let Some(&(off, _len)) = slot.offsets.get(&key) {
+            return slot
+                .buf
+                .ptr_at(off)
+                .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
+        }
+        // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
+        // `state.pinned`; explicitly staged weights are never double-registered as pinned (`#5342`).
     }
     state
         .pinned
@@ -11427,6 +11475,29 @@ impl LiveExecBackend {
             state.last_residency_mode = Some(plan.residency_mode);
             exec_layout_changed = true;
         }
+        // 0. Free stale or unneeded `state.staged` ring buffers BEFORE cross-plan retention checks,
+        //    arena resize, and pinned weight uploads so freed ring VRAM is immediately available
+        //    across model/plan switches (e.g. StreamedRing -> FullResident or smaller ring).
+        let stale_ring_slots = state
+            .staged
+            .iter()
+            .any(|(sid, s)| slot_bytes.get(sid) != Some(&s.capacity_bytes));
+        if stale_ring_slots {
+            cuda.sync_compute_stream()
+                .map_err(|e| map_strassen_err("prepare_cuda_ring_drop_compute_sync", 0, e))?;
+            driver
+                .synchronize_stream(copy_stream)
+                .map_err(|e| map_strassen_err("prepare_cuda_ring_drop_copy_sync", 0, e))?;
+            retire_graphs(&self.engine, state, false);
+            state
+                .staged
+                .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
+            exec_layout_changed = true;
+            state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
+        }
+        let ring_slots_bytes: u64 = slot_bytes
+            .values()
+            .fold(0u64, |sum, &b| sum.saturating_add(b as u64));
         // The packed norm is optional. Spend only slack in the existing pinned
         // reservation, never activation or KV headroom. Count a tail per GGML tensor
         // conservatively until the final slab groups are known.
@@ -11512,6 +11583,7 @@ impl LiveExecBackend {
             && usable_budget_bytes > 0
             && pinned_plus_missing
                 .saturating_add(retained_arena_bytes)
+                .saturating_add(ring_slots_bytes)
                 .saturating_add(cur_scratch_bytes)
                 .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
                 <= usable_budget_bytes;
@@ -11520,6 +11592,7 @@ impl LiveExecBackend {
                 && usable_budget_bytes > 0
                 && pinned_plus_missing
                     .saturating_add(required_arena_bytes as u64)
+                    .saturating_add(ring_slots_bytes)
                     .saturating_add(cur_scratch_bytes)
                     .saturating_add(CROSS_PLAN_HEADROOM_BYTES)
                     <= usable_budget_bytes);
@@ -11687,6 +11760,7 @@ impl LiveExecBackend {
                     .total_bytes()
                     .saturating_add(missing_bytes)
                     .saturating_add(post_arena_bytes)
+                    .saturating_add(ring_slots_bytes)
                     .saturating_add(planned_quant_scratch as u64),
             )
         } else {
@@ -12519,22 +12593,16 @@ impl LiveExecBackend {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
 
-        // 4. Back each RingSlot reservation at its reserved size.
-        let ring_changed = state.staged.len() != slot_bytes.len()
-            || state
-                .staged
-                .iter()
-                .any(|(sid, s)| slot_bytes.get(sid) != Some(&s.capacity_bytes));
-        if ring_changed {
+        // 4. Back each missing RingSlot reservation at its reserved size and reset retained
+        //    slots' generation/offsets (stale/mismatched slots were already dropped in step 0).
+        let ring_adding_slots = state.staged.len() != slot_bytes.len();
+        if ring_adding_slots {
             retire_graphs(&self.engine, state, false);
             exec_layout_changed = true;
         }
         if exec_layout_changed {
             state.prepared_exec_generation = state.prepared_exec_generation.wrapping_add(1).max(1);
         }
-        state
-            .staged
-            .retain(|sid, s| slot_bytes.get(sid) == Some(&s.capacity_bytes));
         for (&slot_id, &alloc_len) in &slot_bytes {
             if !state.staged.contains_key(&slot_id) {
                 let buf =

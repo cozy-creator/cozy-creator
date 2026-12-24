@@ -451,6 +451,11 @@ impl Publisher {
         observe: Option<Observer>,
         stop: Option<&Stop>,
     ) -> Result<Prepared, Failure> {
+        for choice in &request.choices {
+            for adapter in &choice.adapters {
+                adapter.refuse_retired_scale()?;
+            }
+        }
         if let Ok(Some(prepared)) = self.held(service, actor, request) {
             return Ok(prepared);
         }
@@ -1222,7 +1227,7 @@ impl Publisher {
                         .map(|m| (sha256::hex(&m.digest), m.length)),
                     c.source,
                     c.profiles,
-                    // Adapter order and scale are part of what the slot runs.
+                    // Adapter order and strength are part of what the slot runs.
                     c.adapters
                         .iter()
                         .map(|a| [
@@ -1232,7 +1237,7 @@ impl Publisher {
                             &a.manifest,
                             &a.component,
                             &a.source_component,
-                            &a.scale,
+                            &a.strength,
                             &a.source
                         ])
                         .collect::<Vec<_>>()
@@ -1261,6 +1266,14 @@ impl Publisher {
         actor: &str,
         request: &Request,
     ) -> io::Result<Option<Prepared>> {
+        if request
+            .choices
+            .iter()
+            .flat_map(|choice| choice.adapters.iter())
+            .any(|adapter| adapter.retired_scale.is_some())
+        {
+            return Ok(None);
+        }
         let held = match &request.installed {
             Some(installed) => Some(installed.clone()),
             None => match self.held_by_alias(service, actor, request) {
@@ -1642,20 +1655,14 @@ impl Publisher {
                 "package": request.package,
                 "version": release,
                 "application": application,
-                "python": "",
                 "native_executor": native,
                 "dependencies": [
                     {"name": native.kind_str(), "version": env!("CARGO_PKG_VERSION")},
                     {"name": "tensorfs", "version": tensorfs::VERSION},
                 ],
                 "interface": card.interface,
-                "sdk": "wasm",
-                "sdk_fallback": "",
-                "runtime_build": "",
                 "environment": identity,
                 "source_digest": source_digest,
-                "callees": [],
-                "closures": {},
             });
             publish_generation(&gen_dir, &record)?;
         }
@@ -3080,20 +3087,14 @@ pub(crate) fn publish_native_generation(
         "package": package,
         "version": release,
         "application": application,
-        "python": "",
         "native_executor": native,
         "dependencies": [
             {"name": native.kind_str(), "version": env!("CARGO_PKG_VERSION")},
             {"name": "tensorfs", "version": tensorfs::VERSION},
         ],
         "interface": effective_interface,
-        "sdk": "native",
-        "sdk_fallback": "",
-        "runtime_build": "",
         "environment": identity,
         "source_digest": source_digest,
-        "callees": [],
-        "closures": {},
     });
     publish_generation(&dir, &record)
 }
@@ -3122,6 +3123,7 @@ fn apply_adapters(
     };
     let (mut selections, mut names, mut unread) = (vec![], vec![], vec![]);
     for adapter in &choice.adapters {
+        adapter.refuse_retired_scale()?;
         let mut name = if adapter.source.is_empty() { adapter.model.clone() } else { adapter.source.clone() };
         // The Hub model whose card says its recommended strength: a named one's, or a held one's as it was pulled.
         let mut carded = (adapter.source.is_empty() && !adapter.model.starts_with("local/")).then(|| adapter.model.clone());
@@ -3169,7 +3171,7 @@ fn apply_adapters(
             made.header.id()
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
-        let strength = if adapter.scale.is_empty() {
+        let strength = if adapter.strength.is_empty() {
             match carded.zip(source).map(|(model, source)| release_strength(source, &model)) {
                 Some(Ok(strength)) => strength.unwrap_or(1.0),
                 Some(Err(why)) => {
@@ -3179,10 +3181,10 @@ fn apply_adapters(
                 None => 1.0,
             }
         } else {
-            adapter.scale.parse::<f64>().map_err(|_| {
+            adapter.strength.parse::<f64>().map_err(|_| {
                 (
                     "model_override_invalid",
-                    format!("adapter scale {:?} is not a decimal", adapter.scale),
+                    format!("adapter strength {:?} is not a decimal", adapter.strength),
                 )
             })?
         };

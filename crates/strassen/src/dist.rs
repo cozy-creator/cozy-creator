@@ -11,10 +11,12 @@
 //!     `world_size > seq_len` (0-token ranks) cleanly with zero padding waste.
 //!
 //! On GPU (`--features cuda`), the `[S_src, H, D] -> [S, H_dst, D]` forward All-to-All packs
-//! head slices via async `cuMemcpy2DAsync_v2` and lands received slabs **directly** into the
-//! contiguous `[S, H_dst, D]` layout expected by `strassen_flash_sdpa_bf16` (zero receive unpack!).
+//! head slices via batched vectorized `copy_strided` runs (falling back to async
+//! `cuMemcpy2DAsync_v2` only when `copy_strided` is unavailable) and lands received slabs
+//! **directly** into the contiguous `[S, H_dst, D]` layout expected by SDPA (zero receive unpack!).
 //! Conversely, the inverse `[S, H_src, D] -> [S_dst, H, D]` All-to-All sends **directly** out of
-//! `o_heads` (zero send pack!) and unpacks into `[S_dst, H, D]` via `cuMemcpy2DAsync_v2`.
+//! `o_heads` (zero send pack!) and unpacks into `[S_dst, H, D]` via a single unified 3D/4D
+//! `copy_strided` transpose for uniform-stage schedules (or `cuMemcpy2DAsync_v2` fallback).
 //!
 //! Zero `unsafe` code lives in this module; all CUDA and NCCL FFI is isolated in `cuda_ffi` and
 //! `nccl_ffi`.
@@ -361,12 +363,17 @@ impl UlyssesCrossPlan {
 }
 
 /// Minimum number of pipelined head-group stages required to enable multi-stage Ulysses overlap
-/// (1-head warmup + at least 2 middle stages + 1-head tail; mirrors `cozy-runtime` `_ROUNDS = 4`).
-pub const ULYSSES_PIPELINE_MIN_GROUPS: usize = 4;
+/// (2 balanced stages overlap `QKV[1]` with `SDPA[0]` and `O[0]` with `SDPA[1]` while avoiding
+/// `h = 1` single-head launch starvation on high-SM NVLink GPUs).
+pub const ULYSSES_PIPELINE_MIN_GROUPS: usize = 2;
 
-/// Minimum Q/K/V bytes exchanged per peer in a middle head-group stage before auto-enabling
-/// pipelining (8 MiB — activates on 2×4090 / 4×H100 video diffusion while leaving small
-/// latency-bound shapes on the single-launch path).
+/// Minimum local heads per stage allowed when auto-enabling balanced pipelining (`>= 2` so
+/// [`UlyssesPipelinePlan::auto`] never emits an `h = 1` single-head stub launch).
+pub const ULYSSES_PIPELINE_MIN_STAGE_HEADS: usize = 2;
+
+/// Minimum Q/K/V bytes exchanged per peer in stage 0 before auto-enabling pipelining (8 MiB —
+/// activates on 2×/4×/7×/8× video diffusion while leaving small latency-bound shapes on the
+/// single-launch path).
 pub const ULYSSES_PIPELINE_MIN_ROUND_BYTES: usize = 8 << 20;
 
 /// One synchronized pipeline stage across all ranks, assigning each rank `r` a contiguous subset
@@ -404,9 +411,10 @@ impl UlyssesHeadStage {
 /// Synchronized head-group pipeline schedule for overlapping Ulysses QKV/O All-to-All transport
 /// with local SDPA compute on a separate CUDA stream (zero padding, exact uneven-head support).
 ///
-/// When pipelined (`num_stages() >= 4`), stage `0` carries 1 head per rank (warmup) and the final
-/// stage carries 1 head per rank (tail), matching `cozy-runtime/internal/parallel/ulysses.py` so
-/// attention starts immediately after a 1-head crossing and the final exposed return is 1 head.
+/// [`Self::auto`] selects a balanced 2-stage schedule (`14 -> [7, 7]`, `8 -> [4, 4]`,
+/// `7 -> [3, 4]`, `28 -> [14, 14]`) so every attention launch saturates SMs with zero `h = 1`
+/// stub stages, while [`Self::with_max_group_heads`] remains available for explicit `>= 4`-stage
+/// schedules with 1-head warmup and tail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UlyssesPipelinePlan {
     stages: Vec<UlyssesHeadStage>,
@@ -425,10 +433,63 @@ impl UlyssesPipelinePlan {
         }
     }
 
-    /// Construct a pipelined head-group schedule with 1-head warmup, balanced middle groups of at
-    /// most `max_mid_heads_per_rank` heads per rank (using the minimum rank's head count to ensure
-    /// `>= 4` stages), and 1-head tail. Falls back to [`Self::single_stage`] when `world_size <= 1`
-    /// or any rank owns fewer than [`ULYSSES_PIPELINE_MIN_GROUPS`] heads.
+    /// Construct a balanced `num_stages`-stage schedule partitioning every rank's local heads
+    /// without `h = 1` warmup/tail stubs. When `h_r` is not divisible by `num_stages`, smaller
+    /// chunks are placed in earlier stages (e.g. `7 -> [3, 4]`) so the exposed stage-0 QKV
+    /// warmup (`3×` larger than stage-last O return) is minimized. Falls back to
+    /// [`Self::single_stage`] when `world_size <= 1`, `num_stages == 1`, or any rank owns fewer
+    /// than `num_stages` heads.
+    pub fn balanced_stages(plan: &UlyssesCrossPlan, num_stages: usize) -> Result<Self> {
+        if num_stages == 0 {
+            return Err(Error::Config(
+                "UlyssesPipelinePlan requires num_stages >= 1".to_owned(),
+            ));
+        }
+        let p = plan.world_size();
+        let min_h = plan.head_counts().iter().copied().min().unwrap_or(0);
+        if p <= 1 || num_stages == 1 || min_h < num_stages {
+            return Ok(Self::single_stage(plan));
+        }
+
+        let mut per_rank_counts: Vec<Vec<usize>> = Vec::with_capacity(p);
+        for r in 0..p {
+            let h_r = plan.head_count(r);
+            let base = h_r / num_stages;
+            let rem = h_r % num_stages;
+            let mut counts = Vec::with_capacity(num_stages);
+            for s in 0..num_stages {
+                counts.push(base + usize::from(s >= num_stages - rem));
+            }
+            per_rank_counts.push(counts);
+        }
+
+        let mut cursors = vec![0usize; p];
+        let mut stages = Vec::with_capacity(num_stages);
+        for s in 0..num_stages {
+            let mut head_counts = Vec::with_capacity(p);
+            let mut local_head_offsets = Vec::with_capacity(p);
+            let mut global_head_offsets = Vec::with_capacity(p);
+            for r in 0..p {
+                let c = per_rank_counts[r][s];
+                let local_off = cursors[r];
+                head_counts.push(c);
+                local_head_offsets.push(local_off);
+                global_head_offsets.push(plan.head_offset(r) + local_off);
+                cursors[r] += c;
+            }
+            stages.push(UlyssesHeadStage {
+                head_counts,
+                local_head_offsets,
+                global_head_offsets,
+            });
+        }
+        Ok(Self { stages })
+    }
+
+    /// Construct an explicit `>= 4`-stage pipelined head-group schedule with 1-head warmup,
+    /// balanced middle groups of at most `max_mid_heads_per_rank` heads per rank, and 1-head tail.
+    /// Falls back to [`Self::single_stage`] when `world_size <= 1` or any rank owns fewer than `4`
+    /// heads.
     pub fn with_max_group_heads(
         plan: &UlyssesCrossPlan,
         max_mid_heads_per_rank: usize,
@@ -440,7 +501,7 @@ impl UlyssesPipelinePlan {
         }
         let p = plan.world_size();
         let min_h = plan.head_counts().iter().copied().min().unwrap_or(0);
-        if p <= 1 || min_h < ULYSSES_PIPELINE_MIN_GROUPS {
+        if p <= 1 || min_h < 4 {
             return Ok(Self::single_stage(plan));
         }
         let rem_min = min_h - 2;
@@ -481,15 +542,16 @@ impl UlyssesPipelinePlan {
         Ok(Self { stages })
     }
 
-    /// Automatically choose a pipelined (`>= 4` stages) or single-stage schedule for `(plan, elem_bytes)`.
+    /// Automatically choose a balanced 2-stage pipelined schedule or single-stage schedule for
+    /// `(plan, elem_bytes)`.
     ///
-    /// Pipelining activates when `world_size > 1`, every rank owns at least
-    /// [`ULYSSES_PIPELINE_MIN_GROUPS`] heads, and the coarsest `>= 4`-stage middle group moves at
-    /// least [`ULYSSES_PIPELINE_MIN_ROUND_BYTES`] of Q/K/V payload per peer.
+    /// Balanced 2-stage pipelining activates when `world_size > 1`, every rank owns at least
+    /// `2 * ULYSSES_PIPELINE_MIN_STAGE_HEADS` (`4`) heads (preventing any `h = 1` stub launch),
+    /// and stage 0 moves at least [`ULYSSES_PIPELINE_MIN_ROUND_BYTES`] of Q/K/V payload per peer.
     pub fn auto(plan: &UlyssesCrossPlan, elem_bytes: usize) -> Self {
         let p = plan.world_size();
         let min_h = plan.head_counts().iter().copied().min().unwrap_or(0);
-        if p <= 1 || min_h < ULYSSES_PIPELINE_MIN_GROUPS || elem_bytes == 0 {
+        if p <= 1 || min_h < 2 * ULYSSES_PIPELINE_MIN_STAGE_HEADS || elem_bytes == 0 {
             return Self::single_stage(plan);
         }
         let max_sq = plan.q_plan().seq_counts().iter().copied().max().unwrap_or(0);
@@ -498,14 +560,13 @@ impl UlyssesPipelinePlan {
             .saturating_add(max_skv.saturating_mul(2))
             .saturating_mul(plan.head_dim())
             .saturating_mul(elem_bytes);
-        let coarsest_mid = (min_h - 2) / 2;
-        if coarsest_mid == 0
-            || coarsest_mid.saturating_mul(bytes_per_head) < ULYSSES_PIPELINE_MIN_ROUND_BYTES
+        let stage0_heads = min_h / 2;
+        if stage0_heads < ULYSSES_PIPELINE_MIN_STAGE_HEADS
+            || stage0_heads.saturating_mul(bytes_per_head) < ULYSSES_PIPELINE_MIN_ROUND_BYTES
         {
             return Self::single_stage(plan);
         }
-        Self::with_max_group_heads(plan, coarsest_mid)
-            .unwrap_or_else(|_| Self::single_stage(plan))
+        Self::balanced_stages(plan, 2).unwrap_or_else(|_| Self::single_stage(plan))
     }
 
     #[inline]
@@ -522,6 +583,123 @@ impl UlyssesPipelinePlan {
     pub fn is_pipelined(&self) -> bool {
         self.stages.len() >= ULYSSES_PIPELINE_MIN_GROUPS
     }
+}
+
+/// Maximal contiguous run of remote peers in one [`UlyssesHeadStage`] sharing an identical
+/// per-peer head count and uniform global head stride so one `copy_strided` kernel packs the
+/// entire run into contiguous send staging memory.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StridedPackRun {
+    pub(crate) peer_start: usize,
+    pub(crate) peer_count: usize,
+    pub(crate) head_count: usize,
+    pub(crate) src_head_offset: usize,
+    pub(crate) peer_head_stride: usize,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn collect_uniform_pack_runs(
+    stage: &UlyssesHeadStage,
+    range: std::ops::Range<usize>,
+    out: &mut Vec<StridedPackRun>,
+) {
+    let mut iter = range.peekable();
+    while let Some(start) = iter.next() {
+        let h = stage.head_count(start);
+        if h == 0 {
+            continue;
+        }
+        let base_off = stage.global_head_offset(start);
+        let mut prev_off = base_off;
+        let mut count = 1usize;
+        let mut stride = 0usize;
+        while let Some(&next) = iter.peek() {
+            if stage.head_count(next) != h {
+                break;
+            }
+            let next_off = stage.global_head_offset(next);
+            let Some(step) = next_off.checked_sub(prev_off) else {
+                break;
+            };
+            if count == 1 {
+                stride = step;
+            } else if step != stride {
+                break;
+            }
+            prev_off = next_off;
+            count += 1;
+            iter.next();
+        }
+        out.push(StridedPackRun {
+            peer_start: start,
+            peer_count: count,
+            head_count: h,
+            src_head_offset: base_off,
+            peer_head_stride: stride,
+        });
+    }
+}
+
+/// Partition remote peers (`peer != rank`) of `stage` into maximal uniform-stride runs for
+/// batched `copy_strided` packing. For equal head partitions (`W ∈ {2, 4, 7, 8}` on `H = 56`),
+/// this yields at most 1 run on ranks `0` and `P-1` and 2 runs on interior ranks.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn plan_remote_pack_runs(stage: &UlyssesHeadStage, rank: usize) -> Vec<StridedPackRun> {
+    let p = stage.head_counts().len();
+    let mut runs = Vec::with_capacity(2);
+    collect_uniform_pack_runs(stage, 0..rank.min(p), &mut runs);
+    if rank + 1 < p {
+        collect_uniform_pack_runs(stage, (rank + 1)..p, &mut runs);
+    }
+    runs
+}
+
+/// Returns `Some(h_stage)` when `pipeline` can stage all received `O` slabs across `num_stages <= 2`
+/// stages into `[P, num_stages, S_q_r, h_stage, D]` and unpack the entire `[S_q_r, H_total, D]`
+/// output in one single 3D/4D `copy_strided` kernel launch (zero `cuMemcpy2DAsync_v2` calls).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn uniform_batched_unpack_heads(
+    plan: &UlyssesPlan,
+    pipeline: &UlyssesPipelinePlan,
+) -> Option<usize> {
+    let p = plan.world_size();
+    let num_stages = pipeline.num_stages();
+    if p < 2 || num_stages == 0 || num_stages > 2 {
+        return None;
+    }
+    let h_stage = pipeline.stages()[0].head_count(0);
+    if h_stage == 0 || p.checked_mul(num_stages)?.checked_mul(h_stage)? != plan.num_heads() {
+        return None;
+    }
+    for (stage_idx, stage) in pipeline.stages().iter().enumerate() {
+        for peer in 0..p {
+            if stage.head_count(peer) != h_stage {
+                return None;
+            }
+            let expected_off = (peer * num_stages + stage_idx) * h_stage;
+            if stage.global_head_offset(peer) != expected_off {
+                return None;
+            }
+        }
+    }
+    Some(h_stage)
+}
+
+/// Largest `copy_strided` vector element width (`8, 4, 2, 1` bytes) dividing `unit_bytes` and
+/// satisfying alignment for both `src_ptr` and `dst_ptr`.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[inline]
+pub(crate) fn widest_copy_elem_bytes(unit_bytes: usize, src_ptr: u64, dst_ptr: u64) -> i32 {
+    for eb in [8usize, 4, 2] {
+        if unit_bytes.is_multiple_of(eb)
+            && (src_ptr & (eb as u64 - 1)) == 0
+            && (dst_ptr & (eb as u64 - 1)) == 0
+        {
+            return eb as i32;
+        }
+    }
+    1
 }
 
 /// Partition `total` across `parts` ranks with remainder distributed to the first `total % parts`
@@ -1211,7 +1389,10 @@ impl ParityStats {
 pub mod gpu {
     use std::sync::OnceLock;
 
-    use super::{UlyssesCrossPlan, UlyssesHeadStage, UlyssesPipelinePlan, UlyssesPlan};
+    use super::{
+        UlyssesCrossPlan, UlyssesHeadStage, UlyssesPipelinePlan, UlyssesPlan,
+        plan_remote_pack_runs, uniform_batched_unpack_heads, widest_copy_elem_bytes,
+    };
     use crate::cuda_ffi::{
         CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, OwnedStream, StrassenKernelOps,
         StreamHandle, SyncEvent,
@@ -1575,14 +1756,19 @@ pub mod gpu {
             &self.o_heads
         }
 
-        /// Pack one `[S_r, H, D]` tensor (described by `seq_plan`) into `send_base` (for `peer != rank`)
-        /// and directly into `out_heads` (for `peer == rank`) using async `cuMemcpy2DAsync_v2` on `stream`.
+        /// Pack one `[S_r, H, D]` tensor's `stage` slices (described by `seq_plan`) into
+        /// `send_base` (for `peer != rank`) and directly into `out_heads` (for `peer == rank`)
+        /// on `stream`. When `kernels` exports `copy_strided`, remote peers with uniform head
+        /// counts/strides are packed in O(1) vectorized `copy_strided` launches (1–2 launches for
+        /// all remote peers + 1 for self) instead of `P` separate `cuMemcpy2DAsync_v2` calls.
         #[allow(clippy::too_many_arguments)]
-        fn pack_seq_to_heads_tensor_on_stream(
+        fn pack_stage_tensor_on_stream(
             &self,
             runtime: &CudaBlockGraphRuntime,
+            kernels: Option<&StrassenKernelOps>,
             stream: StreamHandle,
             seq_plan: &UlyssesPlan,
+            stage: &UlyssesHeadStage,
             send_slabs: &[usize],
             in_seq: CuDevicePtr,
             send_base: CuDevicePtr,
@@ -1594,15 +1780,74 @@ pub mod gpu {
             }
             let h_total = seq_plan.num_heads();
             let d = seq_plan.head_dim();
-            let src_pitch = h_total * d * self.elem_bytes;
+            let unit_bytes = d * self.elem_bytes;
 
+            if let Some(k) = kernels.filter(|k| k.has_copy_strided()) {
+                for run in plan_remote_pack_runs(stage, self.rank) {
+                    let src_ptr = in_seq + (run.src_head_offset * unit_bytes) as u64;
+                    let dst_ptr = send_base + send_slabs[run.peer_start] as u64;
+                    let copy_eb = widest_copy_elem_bytes(unit_bytes, src_ptr, dst_ptr);
+                    let vec_d = unit_bytes / (copy_eb as usize);
+                    let row_elems = (run.head_count * vec_d) as i64;
+                    let seq_stride = (h_total * vec_d) as i64;
+                    if run.peer_count == 1 {
+                        k.copy_strided(
+                            src_ptr,
+                            dst_ptr,
+                            &[s_r as i64, row_elems],
+                            &[seq_stride, 1],
+                            copy_eb,
+                            stream,
+                        )?;
+                    } else {
+                        let peer_stride = (run.peer_head_stride * vec_d) as i64;
+                        k.copy_strided(
+                            src_ptr,
+                            dst_ptr,
+                            &[run.peer_count as i64, s_r as i64, row_elems],
+                            &[peer_stride, seq_stride, 1],
+                            copy_eb,
+                            stream,
+                        )?;
+                    }
+                }
+                let h_self = stage.head_count(self.rank);
+                if h_self > 0 {
+                    let src_ptr =
+                        in_seq + (stage.global_head_offset(self.rank) * unit_bytes) as u64;
+                    let dst_ptr = out_heads
+                        + (seq_plan.seq_offset(self.rank) * h_self * unit_bytes) as u64;
+                    if h_self == h_total {
+                        runtime.driver().dtod_on_stream(
+                            dst_ptr,
+                            src_ptr,
+                            s_r * h_self * unit_bytes,
+                            stream,
+                        )?;
+                    } else {
+                        let copy_eb = widest_copy_elem_bytes(unit_bytes, src_ptr, dst_ptr);
+                        let vec_d = unit_bytes / (copy_eb as usize);
+                        k.copy_strided(
+                            src_ptr,
+                            dst_ptr,
+                            &[s_r as i64, (h_self * vec_d) as i64],
+                            &[(h_total * vec_d) as i64, 1],
+                            copy_eb,
+                            stream,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+
+            let src_pitch = h_total * unit_bytes;
             for dst in 0..seq_plan.world_size() {
-                let h_dst = seq_plan.head_count(dst);
+                let h_dst = stage.head_count(dst);
                 if h_dst == 0 {
                     continue;
                 }
-                let width_bytes = h_dst * d * self.elem_bytes;
-                let src_x_bytes = seq_plan.head_offset(dst) * d * self.elem_bytes;
+                let width_bytes = h_dst * unit_bytes;
+                let src_x_bytes = stage.global_head_offset(dst) * unit_bytes;
                 let dst_ptr = if dst == self.rank {
                     let self_off = seq_plan.seq_offset(self.rank) * width_bytes;
                     out_heads + self_off as u64
@@ -1622,6 +1867,39 @@ pub mod gpu {
                 )?;
             }
             Ok(())
+        }
+
+        /// Pack one `[S_r, H, D]` tensor (full single-stage heads) into `send_base` (for
+        /// `peer != rank`) and directly into `out_heads` (for `peer == rank`) on `stream`.
+        #[allow(clippy::too_many_arguments)]
+        fn pack_seq_to_heads_tensor_on_stream(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            kernels: Option<&StrassenKernelOps>,
+            stream: StreamHandle,
+            seq_plan: &UlyssesPlan,
+            send_slabs: &[usize],
+            in_seq: CuDevicePtr,
+            send_base: CuDevicePtr,
+            out_heads: CuDevicePtr,
+        ) -> Result<()> {
+            let p = seq_plan.world_size();
+            let full_stage = UlyssesHeadStage {
+                head_counts: seq_plan.head_counts().to_vec(),
+                local_head_offsets: vec![0; p],
+                global_head_offsets: seq_plan.head_offsets().to_vec(),
+            };
+            self.pack_stage_tensor_on_stream(
+                runtime,
+                kernels,
+                stream,
+                seq_plan,
+                &full_stage,
+                send_slabs,
+                in_seq,
+                send_base,
+                out_heads,
+            )
         }
 
         /// Forward variable-size All-to-All for a single tensor matching `self.plan()` (`q_plan`):
@@ -1651,6 +1929,7 @@ pub mod gpu {
             let send_base = self.send_qkv_buf.ptr();
             self.pack_seq_to_heads_tensor_on_stream(
                 runtime,
+                None,
                 stream,
                 q_plan,
                 &self.send_q_slab_offsets,
@@ -1708,6 +1987,7 @@ pub mod gpu {
             self.all_to_all_qkv_seq_to_heads_on_stream(
                 runtime,
                 comm,
+                None,
                 runtime.compute_stream_handle(),
                 q_seq,
                 k_seq,
@@ -1720,6 +2000,7 @@ pub mod gpu {
             &self,
             runtime: &CudaBlockGraphRuntime,
             comm: Option<&NcclRankComm<'_>>,
+            kernels: Option<&StrassenKernelOps>,
             stream: StreamHandle,
             q_seq: CuDevicePtr,
             k_seq: CuDevicePtr,
@@ -1760,6 +2041,7 @@ pub mod gpu {
             for idx in 0..3 {
                 self.pack_seq_to_heads_tensor_on_stream(
                     runtime,
+                    kernels,
                     stream,
                     plans[idx],
                     slabs[idx],
@@ -1819,19 +2101,24 @@ pub mod gpu {
             self.all_to_all_heads_to_seq_on_stream(
                 runtime,
                 comm,
+                None,
                 runtime.compute_stream_handle(),
                 in_heads,
                 out_seq,
+                false,
             )
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn all_to_all_heads_to_seq_on_stream(
             &self,
             runtime: &CudaBlockGraphRuntime,
             comm: Option<&NcclRankComm<'_>>,
+            kernels: Option<&StrassenKernelOps>,
             stream: StreamHandle,
             in_heads: CuDevicePtr,
             out_seq: CuDevicePtr,
+            reuse_send_qkv_buf: bool,
         ) -> Result<()> {
             let q_plan = self.cross_plan.q_plan();
             if q_plan.world_size() == 1 {
@@ -1848,12 +2135,82 @@ pub mod gpu {
                 )
             })?;
 
+            let p = q_plan.world_size();
             let h_r = q_plan.head_count(self.rank);
             let d = q_plan.head_dim();
+            let s_r = q_plan.seq_count(self.rank);
+            let unit_bytes = d * self.elem_bytes;
+
+            // When `send_qkv_buf` is dead on `stream` and heads are uniform across all `P` ranks,
+            // stage `[P, S_r, H_r, D]` inside `send_qkv_buf` (0 extra VRAM) and unpack the entire
+            // `[S_r, H, D]` output in ONE single 3D `copy_strided` kernel launch.
+            let single_batched_h = if reuse_send_qkv_buf && s_r > 0 {
+                kernels.filter(|k| k.has_copy_strided()).and_then(|_| {
+                    let single = UlyssesPipelinePlan::single_stage(&self.cross_plan);
+                    uniform_batched_unpack_heads(q_plan, &single).filter(|&hs| {
+                        p.saturating_mul(s_r)
+                            .saturating_mul(hs)
+                            .saturating_mul(unit_bytes)
+                            <= self.send_qkv_buf.bytes()
+                    })
+                })
+            } else {
+                None
+            };
+
+            if let (Some(k), Some(h_stage)) = (kernels, single_batched_h) {
+                let o_stage_buf = self.send_qkv_buf.ptr();
+                let slot_bytes = s_r * h_stage * unit_bytes;
+                comm.group(|c| {
+                    for peer in 0..p {
+                        if peer == self.rank {
+                            continue;
+                        }
+                        let send_bytes = q_plan.seq_count(peer) * h_stage * unit_bytes;
+                        if send_bytes > 0 {
+                            let src_off = q_plan.seq_offset(peer) * h_stage * unit_bytes;
+                            c.send(
+                                in_heads + src_off as u64,
+                                send_bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                stream,
+                            )?;
+                        }
+                        c.recv(
+                            o_stage_buf + (peer * slot_bytes) as u64,
+                            slot_bytes,
+                            NcclDataType::Uint8,
+                            peer,
+                            stream,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                let self_src =
+                    in_heads + (q_plan.seq_offset(self.rank) * h_stage * unit_bytes) as u64;
+                runtime.driver().dtod_on_stream(
+                    o_stage_buf + (self.rank * slot_bytes) as u64,
+                    self_src,
+                    slot_bytes,
+                    stream,
+                )?;
+                let copy_eb = widest_copy_elem_bytes(unit_bytes, o_stage_buf, out_seq);
+                let vec_hd = (h_stage * unit_bytes) / (copy_eb as usize);
+                return k.copy_strided(
+                    o_stage_buf,
+                    out_seq,
+                    &[s_r as i64, p as i64, vec_hd as i64],
+                    &[vec_hd as i64, (s_r * vec_hd) as i64, 1],
+                    copy_eb,
+                    stream,
+                );
+            }
+
             let recv_base = self.recv_o_buf.ptr();
 
             comm.group(|c| {
-                for peer in 0..q_plan.world_size() {
+                for peer in 0..p {
                     if peer == self.rank {
                         continue;
                     }
@@ -1882,18 +2239,17 @@ pub mod gpu {
                 Ok(())
             })?;
 
-            let s_r = q_plan.seq_count(self.rank);
             if s_r == 0 {
                 return Ok(());
             }
-            let dst_pitch = q_plan.num_heads() * d * self.elem_bytes;
-            for src in 0..q_plan.world_size() {
+            let dst_pitch = q_plan.num_heads() * unit_bytes;
+            for src in 0..p {
                 let h_src = q_plan.head_count(src);
                 if h_src == 0 {
                     continue;
                 }
-                let width_bytes = h_src * d * self.elem_bytes;
-                let dst_x_bytes = q_plan.head_offset(src) * d * self.elem_bytes;
+                let width_bytes = h_src * unit_bytes;
+                let dst_x_bytes = q_plan.head_offset(src) * unit_bytes;
                 let src_ptr = if src == self.rank {
                     let self_off = q_plan.seq_offset(self.rank) * width_bytes;
                     in_heads + self_off as u64
@@ -1922,6 +2278,7 @@ pub mod gpu {
             &self,
             runtime: &CudaBlockGraphRuntime,
             comm: &NcclRankComm<'_>,
+            kernels: Option<&StrassenKernelOps>,
             stream: StreamHandle,
             stage_idx: usize,
             q_seq: CuDevicePtr,
@@ -1931,9 +2288,7 @@ pub mod gpu {
             let stage: &UlyssesHeadStage = &self.pipeline.stages()[stage_idx];
             let offs = &self.stage_offsets[stage_idx];
             let p = self.cross_plan.world_size();
-            let h_total = self.cross_plan.num_heads();
             let d = self.cross_plan.head_dim();
-            let src_pitch = h_total * d * self.elem_bytes;
             let send_base = self.send_qkv_buf.ptr();
             let q_out = self.q_heads.ptr() + offs.q_head_byte_off as u64;
             let k_out = self.k_heads.ptr() + offs.kv_head_byte_off as u64;
@@ -1941,46 +2296,39 @@ pub mod gpu {
             let q_plan = self.cross_plan.q_plan();
             let kv_plan = self.cross_plan.kv_plan();
 
-            let pack_one = |seq_plan: &UlyssesPlan,
-                            slabs: &[usize],
-                            in_seq: CuDevicePtr,
-                            out_heads: CuDevicePtr|
-             -> Result<()> {
-                let s_r = seq_plan.seq_count(self.rank);
-                if s_r == 0 {
-                    return Ok(());
-                }
-                for dst in 0..p {
-                    let h_dst = stage.head_count(dst);
-                    if h_dst == 0 {
-                        continue;
-                    }
-                    let width_bytes = h_dst * d * self.elem_bytes;
-                    let src_x_bytes = stage.global_head_offset(dst) * d * self.elem_bytes;
-                    let dst_ptr = if dst == self.rank {
-                        let self_off = seq_plan.seq_offset(self.rank) * width_bytes;
-                        out_heads + self_off as u64
-                    } else {
-                        send_base + slabs[dst] as u64
-                    };
-                    runtime.memcpy_2d_dtod_on_stream(
-                        stream,
-                        dst_ptr,
-                        width_bytes,
-                        0,
-                        in_seq,
-                        src_pitch,
-                        src_x_bytes,
-                        width_bytes,
-                        s_r,
-                    )?;
-                }
-                Ok(())
-            };
-
-            pack_one(q_plan, &offs.q_send_slabs, q_seq, q_out)?;
-            pack_one(kv_plan, &offs.k_send_slabs, k_seq, k_out)?;
-            pack_one(kv_plan, &offs.v_send_slabs, v_seq, v_out)?;
+            self.pack_stage_tensor_on_stream(
+                runtime,
+                kernels,
+                stream,
+                q_plan,
+                stage,
+                &offs.q_send_slabs,
+                q_seq,
+                send_base,
+                q_out,
+            )?;
+            self.pack_stage_tensor_on_stream(
+                runtime,
+                kernels,
+                stream,
+                kv_plan,
+                stage,
+                &offs.k_send_slabs,
+                k_seq,
+                send_base,
+                k_out,
+            )?;
+            self.pack_stage_tensor_on_stream(
+                runtime,
+                kernels,
+                stream,
+                kv_plan,
+                stage,
+                &offs.v_send_slabs,
+                v_seq,
+                send_base,
+                v_out,
+            )?;
 
             let h_r = stage.head_count(self.rank);
             let sq_r = q_plan.seq_count(self.rank);
@@ -2025,23 +2373,103 @@ pub mod gpu {
 
         /// Transmit one pipelined head-group stage's attended output `O` and unpack into its
         /// disjoint global head columns in `o_seq` on `comm_stream`.
+        ///
+        /// When `batched_unpack_h` is `Some(h_stage)` (uniform `num_stages <= 2` schedule with
+        /// `send_qkv_buf` dead in FIFO order on `comm_stream`), all stages land in
+        /// `send_qkv_buf[peer, stage_idx, 0..S_r, 0..h_stage, 0..D]` (zero extra VRAM) and the
+        /// final stage unpacks all `P × num_stages` head slabs into `o_seq` in ONE single 4D
+        /// `copy_strided` kernel launch (eliminating all `cuMemcpy2DAsync_v2` calls).
         #[allow(clippy::too_many_arguments)]
         fn enqueue_stage_o_return_on_stream(
             &self,
             runtime: &CudaBlockGraphRuntime,
             comm: &NcclRankComm<'_>,
+            kernels: Option<&StrassenKernelOps>,
             stream: StreamHandle,
             stage_idx: usize,
             o_seq: CuDevicePtr,
+            batched_unpack_h: Option<usize>,
         ) -> Result<()> {
             let stage: &UlyssesHeadStage = &self.pipeline.stages()[stage_idx];
             let offs = &self.stage_offsets[stage_idx];
             let p = self.cross_plan.world_size();
             let q_plan = self.cross_plan.q_plan();
             let d = self.cross_plan.head_dim();
+            let unit_bytes = d * self.elem_bytes;
             let h_r = stage.head_count(self.rank);
             let sq_r = q_plan.seq_count(self.rank);
             let o_in = self.o_heads.ptr() + offs.q_head_byte_off as u64;
+
+            if let (Some(k), Some(h_stage)) = (kernels, batched_unpack_h) {
+                let num_stages = self.pipeline.num_stages();
+                let o_stage_buf = self.send_qkv_buf.ptr();
+                let slot_bytes = sq_r * h_stage * unit_bytes;
+                comm.group(|c| {
+                    for peer in 0..p {
+                        if peer == self.rank {
+                            continue;
+                        }
+                        let send_bytes = q_plan.seq_count(peer) * h_stage * unit_bytes;
+                        if send_bytes > 0 {
+                            let src_off = q_plan.seq_offset(peer) * h_stage * unit_bytes;
+                            c.send(
+                                o_in + src_off as u64,
+                                send_bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                stream,
+                            )?;
+                        }
+                        let recv_off = (peer * num_stages + stage_idx) * slot_bytes;
+                        c.recv(
+                            o_stage_buf + recv_off as u64,
+                            slot_bytes,
+                            NcclDataType::Uint8,
+                            peer,
+                            stream,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                let self_src =
+                    o_in + (q_plan.seq_offset(self.rank) * h_stage * unit_bytes) as u64;
+                let self_dst =
+                    o_stage_buf + ((self.rank * num_stages + stage_idx) * slot_bytes) as u64;
+                runtime
+                    .driver()
+                    .dtod_on_stream(self_dst, self_src, slot_bytes, stream)?;
+
+                if stage_idx + 1 == num_stages {
+                    let copy_eb = widest_copy_elem_bytes(unit_bytes, o_stage_buf, o_seq);
+                    let vec_hd = (h_stage * unit_bytes) / (copy_eb as usize);
+                    if num_stages == 1 {
+                        k.copy_strided(
+                            o_stage_buf,
+                            o_seq,
+                            &[sq_r as i64, p as i64, vec_hd as i64],
+                            &[vec_hd as i64, (sq_r * vec_hd) as i64, 1],
+                            copy_eb,
+                            stream,
+                        )?;
+                    } else {
+                        k.copy_strided(
+                            o_stage_buf,
+                            o_seq,
+                            &[sq_r as i64, p as i64, num_stages as i64, vec_hd as i64],
+                            &[
+                                vec_hd as i64,
+                                (num_stages * sq_r * vec_hd) as i64,
+                                (sq_r * vec_hd) as i64,
+                                1,
+                            ],
+                            copy_eb,
+                            stream,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+
             let recv_base = self.recv_o_buf.ptr();
 
             comm.group(|c| {
@@ -2049,9 +2477,9 @@ pub mod gpu {
                     if peer == self.rank {
                         continue;
                     }
-                    let send_bytes = q_plan.seq_count(peer) * h_r * d * self.elem_bytes;
+                    let send_bytes = q_plan.seq_count(peer) * h_r * unit_bytes;
                     if send_bytes > 0 {
-                        let src_off = q_plan.seq_offset(peer) * h_r * d * self.elem_bytes;
+                        let src_off = q_plan.seq_offset(peer) * h_r * unit_bytes;
                         c.send(
                             o_in + src_off as u64,
                             send_bytes,
@@ -2060,7 +2488,7 @@ pub mod gpu {
                             stream,
                         )?;
                     }
-                    let recv_bytes = sq_r * stage.head_count(peer) * d * self.elem_bytes;
+                    let recv_bytes = sq_r * stage.head_count(peer) * unit_bytes;
                     if recv_bytes > 0 {
                         c.recv(
                             recv_base + offs.o_recv_slabs[peer] as u64,
@@ -2077,14 +2505,14 @@ pub mod gpu {
             if sq_r == 0 {
                 return Ok(());
             }
-            let dst_pitch = q_plan.num_heads() * d * self.elem_bytes;
+            let dst_pitch = q_plan.num_heads() * unit_bytes;
             for src in 0..p {
                 let h_src = stage.head_count(src);
                 if h_src == 0 {
                     continue;
                 }
-                let width_bytes = h_src * d * self.elem_bytes;
-                let dst_x_bytes = stage.global_head_offset(src) * d * self.elem_bytes;
+                let width_bytes = h_src * unit_bytes;
+                let dst_x_bytes = stage.global_head_offset(src) * unit_bytes;
                 let src_ptr = if src == self.rank {
                     let self_off = q_plan.seq_offset(self.rank) * width_bytes;
                     o_in + self_off as u64
@@ -2235,6 +2663,30 @@ pub mod gpu {
             k_seq: CuDevicePtr,
             v_seq: CuDevicePtr,
             o_seq: CuDevicePtr,
+            local_sdpa: F,
+        ) -> Result<()>
+        where
+            F: FnMut(CuDevicePtr, CuDevicePtr, CuDevicePtr, CuDevicePtr, usize) -> Result<()>,
+        {
+            self.ulysses_execute_with_local_sdpa_with_ops(
+                runtime, comm, None, q_seq, k_seq, v_seq, o_seq, local_sdpa,
+            )
+        }
+
+        /// Variant of [`Self::ulysses_execute_with_local_sdpa`] accepting optional
+        /// [`StrassenKernelOps`] so forward QKV packing and uniform-stage inverse `O` unpacking
+        /// run via batched vectorized `copy_strided` GPU kernels instead of per-peer
+        /// `cuMemcpy2DAsync_v2` loops.
+        #[allow(clippy::too_many_arguments)]
+        pub fn ulysses_execute_with_local_sdpa_with_ops<F>(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            comm: Option<&NcclRankComm<'_>>,
+            kernels: Option<&StrassenKernelOps>,
+            q_seq: CuDevicePtr,
+            k_seq: CuDevicePtr,
+            v_seq: CuDevicePtr,
+            o_seq: CuDevicePtr,
             mut local_sdpa: F,
         ) -> Result<()>
         where
@@ -2254,6 +2706,23 @@ pub mod gpu {
             {
                 let compute_stream = runtime.compute_stream_handle();
                 let num_stages = self.pipeline.num_stages();
+                let q_plan = self.cross_plan.q_plan();
+                let sq_r = q_plan.seq_count(self.rank);
+                let unit_bytes = self.cross_plan.head_dim() * self.elem_bytes;
+                let batched_unpack_h = kernels
+                    .filter(|k| k.has_copy_strided())
+                    .and_then(|_| uniform_batched_unpack_heads(q_plan, &self.pipeline))
+                    .filter(|&hs| {
+                        sq_r > 0
+                            && self
+                                .cross_plan
+                                .world_size()
+                                .saturating_mul(num_stages)
+                                .saturating_mul(sq_r)
+                                .saturating_mul(hs)
+                                .saturating_mul(unit_bytes)
+                                <= self.send_qkv_buf.bytes()
+                    });
 
                 // Ensure Q/K/V produced on `compute_stream` are visible before `comm_stream` packs.
                 inputs_ready.record(compute_stream)?;
@@ -2284,19 +2753,20 @@ pub mod gpu {
                     disarmed: false,
                 };
 
-                // Stage 0 warmup (1 head per rank): smallest crossing before first SDPA launches.
+                // Stage 0 QKV crossing (balanced first half on NVLink, e.g. `7` on W=4, `4` on W=7).
                 self.enqueue_stage_qkv_on_stream(
-                    runtime, comm, comm_stream, 0, q_seq, k_seq, v_seq,
+                    runtime, comm, kernels, comm_stream, 0, q_seq, k_seq, v_seq,
                 )?;
                 self.qkv_ready[0].record(comm_stream)?;
 
                 // Strictly acyclic pipelined loop — every rank submits the exact same NCCL order
-                // on `comm_stream` (`QKV[0], QKV[1], QKV[2], O[0], ..., QKV[G-1], O[G-2], O[G-1]`).
+                // on `comm_stream` (`QKV[0], QKV[1], O[0], O[1]` for 2-stage; generalizes to any G).
                 for g in 0..num_stages {
                     if g + 1 < num_stages {
                         self.enqueue_stage_qkv_on_stream(
                             runtime,
                             comm,
+                            kernels,
                             comm_stream,
                             g + 1,
                             q_seq,
@@ -2310,9 +2780,11 @@ pub mod gpu {
                         self.enqueue_stage_o_return_on_stream(
                             runtime,
                             comm,
+                            kernels,
                             comm_stream,
                             g - 1,
                             o_seq,
+                            batched_unpack_h,
                         )?;
                     }
 
@@ -2331,10 +2803,18 @@ pub mod gpu {
                     self.attn_done[g].record(compute_stream)?;
                 }
 
-                // Final stage tail (1 head per rank) return + order `compute_stream` behind it.
+                // Final stage return + order `compute_stream` behind it.
                 let last = num_stages - 1;
                 self.attn_done[last].wait_on(comm_stream)?;
-                self.enqueue_stage_o_return_on_stream(runtime, comm, comm_stream, last, o_seq)?;
+                self.enqueue_stage_o_return_on_stream(
+                    runtime,
+                    comm,
+                    kernels,
+                    comm_stream,
+                    last,
+                    o_seq,
+                    batched_unpack_h,
+                )?;
                 all_done.record(comm_stream)?;
                 all_done.wait_on(compute_stream)?;
                 fence_guard.disarmed = true;
@@ -2358,6 +2838,7 @@ pub mod gpu {
                 let qkv_res = self.all_to_all_qkv_seq_to_heads_on_stream(
                     runtime,
                     comm,
+                    kernels,
                     comm_stream,
                     q_seq,
                     k_seq,
@@ -2383,9 +2864,11 @@ pub mod gpu {
                 let o_res = self.all_to_all_heads_to_seq_on_stream(
                     runtime,
                     comm,
+                    kernels,
                     comm_stream,
                     self.o_heads.ptr(),
                     o_seq,
+                    true,
                 );
                 let rec_res = all_done.record(comm_stream);
                 let wait_res = all_done.wait_on(compute_stream);
@@ -2401,7 +2884,16 @@ pub mod gpu {
                 return Ok(());
             }
 
-            self.all_to_all_qkv_seq_to_heads(runtime, comm, q_seq, k_seq, v_seq)?;
+            let compute_stream = runtime.compute_stream_handle();
+            self.all_to_all_qkv_seq_to_heads_on_stream(
+                runtime,
+                comm,
+                kernels,
+                compute_stream,
+                q_seq,
+                k_seq,
+                v_seq,
+            )?;
             let h_r = self.cross_plan.head_count(self.rank);
             if h_r > 0 {
                 local_sdpa(
@@ -2412,13 +2904,21 @@ pub mod gpu {
                     h_r,
                 )?;
             }
-            self.all_to_all_heads_to_seq(runtime, comm, self.o_heads.ptr(), o_seq)
+            self.all_to_all_heads_to_seq_on_stream(
+                runtime,
+                comm,
+                kernels,
+                compute_stream,
+                self.o_heads.ptr(),
+                o_seq,
+                true,
+            )
         }
 
         /// Full Ulysses BF16 Flash Attention step on this rank (supporting both `seq_q == seq_kv`
-        /// and unequal-length `seq_q != seq_kv`). When `self.pipeline.is_pipelined()` (`>= 4`
-        /// stages with 1-head warmup and 1-head tail), overlaps QKV/O All-to-All on `comm_stream`
-        /// with local Flash SDPA on `compute_stream` via a strictly acyclic event DAG.
+        /// and unequal-length `seq_q != seq_kv`). When `self.pipeline.is_pipelined()` (`>= 2`
+        /// balanced stages), overlaps QKV/O All-to-All on `comm_stream` with local Flash SDPA on
+        /// `compute_stream` via a strictly acyclic event DAG.
         #[allow(clippy::too_many_arguments)]
         pub fn ulysses_flash_sdpa_bf16(
             &self,
@@ -2431,9 +2931,10 @@ pub mod gpu {
             o_seq: CuDevicePtr,
             scale: f32,
         ) -> Result<()> {
-            self.ulysses_execute_with_local_sdpa(
+            self.ulysses_execute_with_local_sdpa_with_ops(
                 runtime,
                 comm,
+                Some(kernels),
                 q_seq,
                 k_seq,
                 v_seq,
@@ -2755,33 +3256,34 @@ mod tests {
 
     #[test]
     fn pipelined_head_group_schedule_invariants_and_bit_exact_equivalence() {
-        // 1. Auto-pipelining activates (>= 4 stages, 1-head warmup & 1-head tail) on flagship
-        //    bandwidth-bound multi-GPU video geometries (MiniMax-H3 2x4090 and 4xH100).
-        let h3_2x = UlyssesCrossPlan::new(2, 40_960, 40_960, 24, 128).unwrap();
-        let pipe_2x = UlyssesPipelinePlan::auto(&h3_2x, 2);
+        // 1. Auto-pipelining selects balanced 2-stage schedules (zero `h = 1` stub launches!) on
+        //    flagship bandwidth-bound multi-GPU video geometries.
+        let h24_2x = UlyssesCrossPlan::new(2, 40_960, 40_960, 24, 128).unwrap();
+        let pipe_2x = UlyssesPipelinePlan::auto(&h24_2x, 2);
         assert!(pipe_2x.is_pipelined());
-        assert!(pipe_2x.num_stages() >= ULYSSES_PIPELINE_MIN_GROUPS);
-        assert_eq!(pipe_2x.stages().first().unwrap().head_counts(), &[1, 1]);
-        assert_eq!(pipe_2x.stages().last().unwrap().head_counts(), &[1, 1]);
+        assert_eq!(pipe_2x.num_stages(), 2);
+        assert_eq!(pipe_2x.stages()[0].head_counts(), &[6, 6]);
+        assert_eq!(pipe_2x.stages()[1].head_counts(), &[6, 6]);
 
-        let h3_4x = UlyssesCrossPlan::new(4, 40_960, 40_960, 24, 128).unwrap();
-        let pipe_4x = UlyssesPipelinePlan::auto(&h3_4x, 2);
+        let h24_4x = UlyssesCrossPlan::new(4, 40_960, 40_960, 24, 128).unwrap();
+        let pipe_4x = UlyssesPipelinePlan::auto(&h24_4x, 2);
         assert!(pipe_4x.is_pipelined());
-        assert_eq!(pipe_4x.num_stages(), 4);
-        assert_eq!(pipe_4x.stages().first().unwrap().head_counts(), &[1, 1, 1, 1]);
-        assert_eq!(pipe_4x.stages().last().unwrap().head_counts(), &[1, 1, 1, 1]);
+        assert_eq!(pipe_4x.num_stages(), 2);
+        assert_eq!(pipe_4x.stages()[0].head_counts(), &[3, 3, 3, 3]);
+        assert_eq!(pipe_4x.stages()[1].head_counts(), &[3, 3, 3, 3]);
 
-        // Small latency-bound shapes and ranks with < 4 heads stay single-stage.
+        // Small latency-bound shapes and ranks with < 4 heads (which would create h=1 stubs)
+        // stay single-stage.
         let tiny = UlyssesCrossPlan::new(2, 256, 256, 24, 128).unwrap();
         assert!(!UlyssesPipelinePlan::auto(&tiny, 2).is_pipelined());
         assert_eq!(UlyssesPipelinePlan::auto(&tiny, 2).num_stages(), 1);
 
         let few_heads = UlyssesCrossPlan::new(7, 40_960, 40_960, 24, 128).unwrap();
-        // head_counts = [4, 4, 4, 3, 3, 3, 3], min = 3 < 4 -> single-stage.
+        // head_counts = [4, 4, 4, 3, 3, 3, 3], min = 3 < 4 -> single-stage (no h=1 stub).
         assert!(!UlyssesPipelinePlan::auto(&few_heads, 2).is_pipelined());
 
-        // 2. Partition coverage + bit-exact pipelined CPU SDPA on both even and uneven head counts
-        //    (including unequal-length seq_q != seq_kv!).
+        // 2. Explicit 4-stage `with_max_group_heads` preserves 1-head warmup/tail and bit-exact
+        //    pipelined CPU SDPA on both even and uneven head counts (including seq_q != seq_kv).
         let cases = [
             (2usize, 37usize, 37usize, 24usize, 4usize),
             (4, 37, 19, 24, 2),
@@ -2794,7 +3296,7 @@ mod tests {
             let cross = UlyssesCrossPlan::new(p, sq, skv, h, head_dim).unwrap();
             let pipe = UlyssesPipelinePlan::with_max_group_heads(&cross, max_mid).unwrap();
             assert!(pipe.is_pipelined(), "expected >= 4 stages for P={p} H={h}");
-            assert!(pipe.num_stages() >= ULYSSES_PIPELINE_MIN_GROUPS);
+            assert!(pipe.num_stages() >= 4);
 
             // Verify exact contiguous disjoint head partition per rank and 1-head warmup/tail.
             for r in 0..p {
@@ -2838,6 +3340,315 @@ mod tests {
                     b.to_bits(),
                     "pipelined f32 bit mismatch at P={p} Sq={sq} Skv={skv} H={h} idx={idx}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn minimax_h3_56_heads_pipelined_attention_bit_exact_for_1_2_4_7_8_ranks() {
+        // 1. Verify `UlyssesPipelinePlan::auto` eliminates `h = 1` stub launches on realistic
+        //    MiniMax-H3 5s 720p (`37,771` tokens, 56 heads, D=128, BF16) across W ∈ {1, 2, 4, 7, 8}.
+        let expected_auto: [(usize, Vec<usize>); 5] = [
+            (1, vec![56]),
+            (2, vec![14, 14]),
+            (4, vec![7, 7]),
+            (7, vec![4, 4]),
+            (8, vec![3, 4]),
+        ];
+        for (ws, expected_stages) in &expected_auto {
+            let cross = UlyssesCrossPlan::new(*ws, 37_771, 37_771, 56, 128).unwrap();
+            let pipe = UlyssesPipelinePlan::auto(&cross, 2);
+            assert_eq!(pipe.is_pipelined(), *ws > 1, "ws={ws}");
+            assert_eq!(pipe.num_stages(), expected_stages.len(), "ws={ws}");
+            for (st_idx, &want_h) in expected_stages.iter().enumerate() {
+                for r in 0..*ws {
+                    assert_eq!(
+                        pipe.stages()[st_idx].head_count(r),
+                        want_h,
+                        "ws={ws} stage={st_idx} rank={r}"
+                    );
+                    assert!(
+                        want_h >= 2,
+                        "ws={ws} stage={st_idx} must never emit h=1 stub launch"
+                    );
+                }
+            }
+            // Verify uniform batched O unpack eligibility (true for W=2,4,7; false for W=8 [3,4]).
+            let batched = uniform_batched_unpack_heads(cross.q_plan(), &pipe);
+            match *ws {
+                2 => assert_eq!(batched, Some(14)),
+                4 => assert_eq!(batched, Some(7)),
+                7 => assert_eq!(batched, Some(4)),
+                1 | 8 => assert_eq!(batched, None),
+                _ => unreachable!(),
+            }
+        }
+
+        // 2. Verify bit-for-bit numerical equivalence for BOTH balanced 2-stage plans AND explicit
+        //    4-stage `with_max_group_heads` plans on W ∈ {1, 2, 4, 7, 8} with a prime sequence
+        //    length (not divisible by 2, 4, 7, or 8).
+        let heads = 56usize;
+        let head_dim = 8usize;
+        let seq = 53usize;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut rng = SplitMix64(0x4833_5656_0007_0008);
+        let q: Vec<f32> = (0..(seq * heads * head_dim))
+            .map(|_| rng.next_f32_sym() * 0.5)
+            .collect();
+        let k: Vec<f32> = (0..(seq * heads * head_dim))
+            .map(|_| rng.next_f32_sym() * 0.5)
+            .collect();
+        let v: Vec<f32> = (0..(seq * heads * head_dim))
+            .map(|_| rng.next_f32_sym() * 0.5)
+            .collect();
+        let ref_out = reference_sdpa_f32(&q, &k, &v, seq, heads, head_dim, scale).unwrap();
+
+        for ws in [1usize, 2, 4, 7, 8] {
+            let cross = UlyssesCrossPlan::new(ws, seq, seq, heads, head_dim).unwrap();
+            for r in 0..ws {
+                assert_eq!(cross.head_count(r), heads / ws);
+            }
+            let q_shards = shard_sequence(cross.q_plan(), &q).unwrap();
+            let k_shards = shard_sequence(cross.kv_plan(), &k).unwrap();
+            let v_shards = shard_sequence(cross.kv_plan(), &v).unwrap();
+
+            let balanced = UlyssesPipelinePlan::balanced_stages(&cross, 2).unwrap();
+            assert_eq!(balanced.is_pipelined(), ws > 1);
+            assert_eq!(balanced.num_stages(), if ws > 1 { 2 } else { 1 });
+
+            let max_mid = ((heads / ws).saturating_sub(2) / 2).max(1);
+            let four_stage = UlyssesPipelinePlan::with_max_group_heads(&cross, max_mid).unwrap();
+            assert_eq!(four_stage.is_pipelined(), ws > 1);
+
+            for (label, pipe) in [("balanced_2stage", balanced), ("explicit_4stage", four_stage)] {
+                let out_shards = ulysses_cross_attention_pipelined_cpu_f32(
+                    &cross, &pipe, &q_shards, &k_shards, &v_shards, scale,
+                )
+                .unwrap();
+                let gathered = gather_sequence(cross.q_plan(), &out_shards).unwrap();
+                for (idx, (&a, &b)) in gathered.iter().zip(ref_out.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "H3 56-head {label} bit mismatch ws={ws} idx={idx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strided_pack_runs_and_batched_o_unpack_match_reference_bit_exact() {
+        /// Exact CPU model of `copy_strided_kernel` from `layout.cu`.
+        fn sim_copy_strided(
+            src: &[u8],
+            src_byte_off: usize,
+            dst: &mut [u8],
+            dst_byte_off: usize,
+            shape: &[usize],
+            strides: &[usize],
+            elem_bytes: usize,
+        ) {
+            let total: usize = shape.iter().product();
+            for idx in 0..total {
+                let mut rem = idx;
+                let mut src_off = 0usize;
+                for d in (0..shape.len()).rev() {
+                    let coord = rem % shape[d];
+                    rem /= shape[d];
+                    src_off += coord * strides[d];
+                }
+                let s_b = src_byte_off + src_off * elem_bytes;
+                let d_b = dst_byte_off + idx * elem_bytes;
+                dst[d_b..d_b + elem_bytes].copy_from_slice(&src[s_b..s_b + elem_bytes]);
+            }
+        }
+
+        // Cover all H3 degrees (W=2,4,7,8 with H=56) + uneven heads (W=7 with H=24).
+        let configs = [
+            (2usize, 56usize, 37usize, 16usize, 2usize),
+            (4, 56, 37, 16, 2),
+            (7, 56, 53, 16, 2),
+            (8, 56, 53, 16, 2),
+            (8, 56, 53, 16, 1),
+            (7, 24, 29, 16, 1),
+        ];
+        let eb = 2usize; // BF16
+
+        for (ws, heads, seq, head_dim, req_stages) in configs {
+            let cross = UlyssesCrossPlan::new(ws, seq, seq, heads, head_dim).unwrap();
+            let pipe = UlyssesPipelinePlan::balanced_stages(&cross, req_stages).unwrap();
+            let plan = cross.q_plan();
+            let unit_bytes = head_dim * eb;
+
+            // Deterministic unique byte payload for `[S, H, D]`.
+            let full: Vec<u16> = (0..(seq * heads * head_dim))
+                .map(|i| ((i as u32).wrapping_mul(2654435761) >> 16) as u16)
+                .collect();
+            let full_shards = shard_sequence(plan, &full).unwrap();
+            let ref_head_shards = all_to_all_seq_to_heads(plan, &full_shards).unwrap();
+            let ref_roundtrip = all_to_all_heads_to_seq(plan, &ref_head_shards).unwrap();
+
+            // Simulate forward QKV strided pack per rank & stage and verify exact match with
+            // `ref_head_shards`.
+            let mut per_rank_head_bytes: Vec<Vec<u8>> = (0..ws)
+                .map(|r| vec![0u8; plan.head_shard_elems(r) * eb])
+                .collect();
+            let mut stage_byte_offs = vec![0usize; ws];
+            for stage in pipe.stages() {
+                for src_r in 0..ws {
+                    let s_r = plan.seq_count(src_r);
+                    let src_bytes: Vec<u8> =
+                        full_shards[src_r].iter().flat_map(|u| u.to_le_bytes()).collect();
+                    let mut slabs = Vec::with_capacity(ws);
+                    let mut cursor = 0usize;
+                    for peer in 0..ws {
+                        slabs.push(cursor);
+                        if peer != src_r {
+                            cursor += s_r * stage.head_count(peer) * unit_bytes;
+                        }
+                    }
+                    let mut send_buf = vec![0u8; cursor];
+                    let runs = plan_remote_pack_runs(stage, src_r);
+                    if heads.is_multiple_of(ws) {
+                        assert!(
+                            runs.len() <= if src_r == 0 || src_r + 1 == ws { 1 } else { 2 },
+                            "equal-head stage must pack all remote peers in <= 2 runs (ws={ws} r={src_r} runs={})",
+                            runs.len()
+                        );
+                    }
+                    for run in runs {
+                        let copy_eb = widest_copy_elem_bytes(unit_bytes, 0, 0) as usize;
+                        assert_eq!(copy_eb, 8);
+                        let vec_d = unit_bytes / copy_eb;
+                        let src_off = run.src_head_offset * unit_bytes;
+                        let dst_off = slabs[run.peer_start];
+                        if run.peer_count == 1 {
+                            sim_copy_strided(
+                                &src_bytes,
+                                src_off,
+                                &mut send_buf,
+                                dst_off,
+                                &[s_r, run.head_count * vec_d],
+                                &[heads * vec_d, 1],
+                                copy_eb,
+                            );
+                        } else {
+                            sim_copy_strided(
+                                &src_bytes,
+                                src_off,
+                                &mut send_buf,
+                                dst_off,
+                                &[run.peer_count, s_r, run.head_count * vec_d],
+                                &[run.peer_head_stride * vec_d, heads * vec_d, 1],
+                                copy_eb,
+                            );
+                        }
+                    }
+                    // Deliver remote slabs + self slice to destination head buffers.
+                    for dst_r in 0..ws {
+                        let h_dst = stage.head_count(dst_r);
+                        let slab_bytes = s_r * h_dst * unit_bytes;
+                        let dst_off = stage_byte_offs[dst_r]
+                            + plan.seq_offset(src_r) * h_dst * unit_bytes;
+                        if dst_r == src_r {
+                            let copy_eb = widest_copy_elem_bytes(unit_bytes, 0, 0) as usize;
+                            let vec_d = unit_bytes / copy_eb;
+                            sim_copy_strided(
+                                &src_bytes,
+                                stage.global_head_offset(src_r) * unit_bytes,
+                                &mut per_rank_head_bytes[dst_r],
+                                dst_off,
+                                &[s_r, h_dst * vec_d],
+                                &[heads * vec_d, 1],
+                                copy_eb,
+                            );
+                        } else {
+                            let sb = slabs[dst_r];
+                            per_rank_head_bytes[dst_r][dst_off..dst_off + slab_bytes]
+                                .copy_from_slice(&send_buf[sb..sb + slab_bytes]);
+                        }
+                    }
+                }
+                for r in 0..ws {
+                    stage_byte_offs[r] += seq * stage.head_count(r) * unit_bytes;
+                }
+            }
+
+            // Verify forward head shards match reference bit-for-bit.
+            for r in 0..ws {
+                // Note: multi-stage stores `[stage0: [S, h0, D], stage1: [S, h1, D]]` per rank;
+                // verify each stage slice matches the reference's corresponding head columns!
+                let mut st_off = 0usize;
+                for stage in pipe.stages() {
+                    let h_s = stage.head_count(r);
+                    let loc_off = stage.local_head_offset(r);
+                    let h_r = plan.head_count(r);
+                    for tok in 0..seq {
+                        let got_off = st_off + tok * h_s * unit_bytes;
+                        let ref_off = (tok * h_r + loc_off) * head_dim;
+                        let ref_bytes: Vec<u8> = ref_head_shards[r][ref_off..ref_off + h_s * head_dim]
+                            .iter()
+                            .flat_map(|u| u.to_le_bytes())
+                            .collect();
+                        assert_eq!(
+                            &per_rank_head_bytes[r][got_off..got_off + h_s * unit_bytes],
+                            ref_bytes.as_slice(),
+                            "forward strided pack mismatch ws={ws} r={r} tok={tok}"
+                        );
+                    }
+                    st_off += seq * h_s * unit_bytes;
+                }
+            }
+
+            // Simulate unified single-launch batched inverse O unpack when eligible!
+            if let Some(h_stage) = uniform_batched_unpack_heads(plan, &pipe) {
+                let ns = pipe.num_stages();
+                for dst_r in 0..ws {
+                    let s_r = plan.seq_count(dst_r);
+                    let slot_bytes = s_r * h_stage * unit_bytes;
+                    let mut o_stage_buf = vec![0u8; ws * ns * slot_bytes];
+                    for (st_idx, _stage) in pipe.stages().iter().enumerate() {
+                        let st_head_off = st_idx * seq * h_stage * unit_bytes;
+                        for src_r in 0..ws {
+                            let src_off = st_head_off + plan.seq_offset(dst_r) * h_stage * unit_bytes;
+                            let dst_off = (src_r * ns + st_idx) * slot_bytes;
+                            o_stage_buf[dst_off..dst_off + slot_bytes].copy_from_slice(
+                                &per_rank_head_bytes[src_r][src_off..src_off + slot_bytes],
+                            );
+                        }
+                    }
+                    let mut out_seq = vec![0u8; s_r * heads * unit_bytes];
+                    let copy_eb = widest_copy_elem_bytes(unit_bytes, 0, 0) as usize;
+                    let vec_hd = (h_stage * unit_bytes) / copy_eb;
+                    if ns == 1 {
+                        sim_copy_strided(
+                            &o_stage_buf,
+                            0,
+                            &mut out_seq,
+                            0,
+                            &[s_r, ws, vec_hd],
+                            &[vec_hd, s_r * vec_hd, 1],
+                            copy_eb,
+                        );
+                    } else {
+                        sim_copy_strided(
+                            &o_stage_buf,
+                            0,
+                            &mut out_seq,
+                            0,
+                            &[s_r, ws, ns, vec_hd],
+                            &[vec_hd, ns * s_r * vec_hd, s_r * vec_hd, 1],
+                            copy_eb,
+                        );
+                    }
+                    let ref_bytes: Vec<u8> =
+                        ref_roundtrip[dst_r].iter().flat_map(|u| u.to_le_bytes()).collect();
+                    assert_eq!(
+                        out_seq, ref_bytes,
+                        "batched O unpack mismatch ws={ws} ns={ns} r={dst_r}"
+                    );
+                }
             }
         }
     }

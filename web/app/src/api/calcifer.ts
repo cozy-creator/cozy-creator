@@ -3017,9 +3017,9 @@ scope: string,
  */
 kept: Moved, leased: Moved, store: Moved, derived: Moved, stall_ms: number,
 /**
- * The most it held: pages and torch's bytes.
+ * The most it held on the device.
  */
-peak: number | null, torch_peak: number | null, compute: number | null,
+peak: number | null, compute: number | null,
 /**
  * What make_room took, by class.
  */
@@ -3617,12 +3617,7 @@ notes?: Array<Note>,
  * `run` makes the target ready (local code's install): follow it, then send the same request
  * under the same key again for the call.
  */
-preparing?: boolean,
-/**
- * The uv.lock Calcifer made for the request's local code when the tree it sent held none or one out of date (cl-871): its
- * client writes it into the package's folder, as `cargo run` writes Cargo.lock.
- */
-lock?: string | null, };
+preparing?: boolean, };
 
 /**
  * A take of an asset that hasn't landed, by its id, from the render that asked it to its version (`VersionPrefix::id`): queued

@@ -719,6 +719,22 @@ paths:
           description: A credential this machine does not admit
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
       security: [{}, {cozy_cap: []}]
+  /v1/packages:
+    get:
+      summary: >-
+        Every package served by this machine's runtime registry (`api::registry::Registry`, `cr-426`),
+        each stamped with its runtime binary or `.wasm` module SHA-256 digest and verified `schema_hash`es.
+      operationId: packages
+      responses:
+        '200':
+          description: The installed package registry sorted by canonical package id
+          content: {application/json: {schema: {type: object}}}
+        '401':
+          description: A credential this machine does not admit
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+        '503':
+          description: '`packages_unavailable`: the runtime binary could not be described'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vaults:
     get:
       summary: List encrypted project vaults held by this machine and its ciphertext storage quota (`VaultPeer` only).
@@ -1040,12 +1056,12 @@ components:
         model: {type: string}
         profiles: {type: array, items: {type: string}}
         release: {type: string}
-        scale: {type: string, description: Canonical decimal; empty means 1.}
         source:
           type: string
           description: >-
             A provider source (`civitai://<version>`, `hf://…`) made here and normalized at ingest, under
             these reviewed `profiles` (none: the one its headers select); never with `model`.
+        strength: {type: string, description: Canonical decimal; empty means its recommended strength, else 1.}
     Adjustment:
       type: object
       description: One request field served other than as sent.
@@ -1106,10 +1122,11 @@ components:
       type: object
       description: >-
         The filesystem holding the machine's store. What fills it, as the machine's last sweep measured (0 before
-        one): its store, its package environments with what they added to uv's cache, its Runtime (pair, kernels,
-        toolchain); the rest is other. `reserve_bytes`, what no download writes into, and `reclaimable_bytes`, the
-        models no process holds that the store could free: a call's weights fit when they are within free past the
-        reserve plus reclaimable (cl-1175).
+        one): its TensorFS model store (`models_bytes`), held package generations (`environments_bytes`), legacy
+        runtime bucket (`runtime_bytes`, always 0 on unified Strassen builds), and run files/outputs
+        (`runs_bytes`); the rest is other. `reserve_bytes` is what no download writes into, and `reclaimable_bytes`
+        is the models no process holds that the store could free: a call's weights fit when they are within free
+        past the reserve plus reclaimable (cl-1175).
       properties:
         environments_bytes: {type: integer, format: int64, minimum: 0}
         free_bytes: {type: integer, format: int64, minimum: 0}
@@ -1340,16 +1357,11 @@ components:
       enum: [usage, validation, not_found, credential, forbidden, conflict, capacity, unavailable, internal]
     LocalSource:
       type: object
+      deprecated: true
       description: >-
-        Local code: `manifest` names a JSON object written with `PUT /v1/objects`: `{package: "local/<dist>",
-        release, python_requires, python_version, callees: {distribution: package}}` and its code, by content.
-        The project is installed editable from `files: [{name, digest, length, executable}]`: the project and
-        the path dependencies its lock names, each file under their common directory, with `project` the
-        project's directory there. The machine keeps a tree per manifest and an environment per signer,
-        package and what it is built from (lock, pyproject, path dependencies, wheels): an edit to the code
-        alone reuses it. `wheels: [{name, digest, length}]` are locked dependencies the caller carries because
-        the machine cannot fetch them. Members are objects the same signer wrote. No machine reads a host
-        path: a manifest naming `path` is refused, `local_source_path_refused`.
+        Retired legacy Python local-code source (`pyproject.toml`/`uv.lock`). Retained on the wire only so Engine
+        can deserialize older requests and refuse them explicitly with `legacy_python_local_code_retired`; use
+        published Strassen packages or installed `.wasm` packages instead.
       properties: {manifest: {type: string, description: '`sha256:<hex>` of the manifest object.'}}
     LogLine:
       type: object

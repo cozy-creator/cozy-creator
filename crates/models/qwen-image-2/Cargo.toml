@@ -1,6 +1,6 @@
 [package]
 name = "qwen-image-2"
-description = "Qwen-Image 2.1 4MP DiT pure #[entrypoint] + req.sample package (QwenImage21Transformer2DModel, native int8.convrot + Fun-Acc PDD LoRA, 3-axis interleaved NdRope, unified QwenImage21Vae, native strassen-llm Qwen3-VL)"
+description = "Qwen-Image 2.1 4MP DiT pure #[entrypoint] + req.sample package (QwenImage21Transformer2DModel, native int8.convrot + Fun-Acc PDD LoRA, 3-axis interleaved NdRope, unified QwenImage21Vae, native qwen-lm Qwen3-VL)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,7 @@ default = []
 cuda = [
     "strassen/cuda",
     "strassen-components/cuda",
-    "strassen-llm/cuda",
+    "qwen-lm/cuda",
     "strassen-model/cuda",
 ]
 
@@ -27,7 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
-strassen-llm = { path = "../../strassen-llm" }
+qwen-lm = { path = "../qwen-lm" }
 strassen-media.workspace = true
 strassen-model = { path = "../../strassen-model" }
 tensorfs = { workspace = true, default-features = false }

@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, parse_lora_key};
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen_components::fixture::{convert_bytes_to_f32, f32_to_bf16_bytes};
 use tensorfs::format::Component;
@@ -320,9 +319,7 @@ impl Flux2Config {
     /// Infer exact `Flux2Config` from a `tensorfs::format::Component`.
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::dev();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json = &component.config;
         let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
         let get_bool = |k: &str| json.get(k).and_then(serde_json::Value::as_bool);
 
@@ -433,26 +430,6 @@ pub fn looks_like_flux2_component(component: &Component) -> bool {
     has("double_stream_modulation_img.linear.weight")
         && has("single_stream_modulation.linear.weight")
         && has("single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight")
-}
-
-/// Exact FLUX.2 quantization policy: embedders/modulations/norms stay BF16 when quantizing fresh
-/// checkpoints; NVFP4 keeps double-block text attention (`add_*_proj`, `to_add_out`) in `int8.convrot`.
-pub fn flux2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    let is_block_linear = (key.starts_with("transformer_blocks.")
-        || key.starts_with("single_transformer_blocks."))
-        && !key.contains(".norm_");
-    if !is_block_linear {
-        return QuantLane::Bf16;
-    }
-    match checkpoint_lane {
-        QuantLane::Nvfp4 | QuantLane::SvdqNvfp4
-            if key.starts_with("transformer_blocks.")
-                && (key.contains(".attn.add_") || key.ends_with(".attn.to_add_out.weight")) =>
-        {
-            QuantLane::Int8ConvRot
-        }
-        other => other,
-    }
 }
 
 /// Whether a FLUX.2 tensor key accepts quantized checkpoint encodings (e.g. `flux-2-dev@0.1.0`
@@ -647,10 +624,8 @@ pub fn load_flux2_turbo_lora_from_checkpoint(
             "Turbo LoRA missing 'transformer' or 'model' component".into(),
         ));
     };
-    let cfg_json: serde_json::Value =
-        serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
-    let config_alpha = cfg_json
+    let config_alpha = comp
+        .config
         .get("lora_alpha")
         .and_then(serde_json::Value::as_f64)
         .map(|v| v as f32);

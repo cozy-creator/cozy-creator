@@ -3429,6 +3429,113 @@ fn prefix_pin_50_block_cyclic_scan_eliminates_belady_thrash_and_reuses_warm() {
 }
 
 #[test]
+fn loop_plan_lookahead_streams_tail_without_rung3_or_prefix_eviction() {
+    // Production path: `LoopPlan::activate` sizes the prefix, the lookahead worker fills block
+    // `i + 1` while block `i` is pinned, and each pin is released behind a pending consumer fence.
+    struct AheadSource {
+        fills: AtomicUsize,
+    }
+    #[allow(unsafe_code)]
+    impl Source for AheadSource {
+        fn fill(&self, fill: Fill, consumer: Option<u64>) -> Result<Option<Pin>> {
+            self.fills.fetch_add(1, Ordering::Relaxed);
+            let pin = unsafe { fill.commit_completed() }?;
+            Ok(consumer.map(|_| pin))
+        }
+        fn ahead(&self) -> bool {
+            true
+        }
+    }
+
+    let block = 2 * MIB;
+    let backend = Arc::new(MockBackend::new(0, 35 * block, 0));
+    backend.set_events_start_pending(true);
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    let warm_calls = Arc::new(AtomicUsize::new(0));
+    let wc = Arc::clone(&warm_calls);
+    let _warm = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "graph_cache_probe",
+        HookPriority::WarmCache,
+        move |_| {
+            wc.fetch_add(1, Ordering::Relaxed);
+            0
+        },
+    )));
+
+    let sources: Vec<Arc<AheadSource>> = (0..50)
+        .map(|_| {
+            Arc::new(AheadSource {
+                fills: AtomicUsize::new(0),
+            })
+        })
+        .collect();
+    let regions: Vec<_> = sources
+        .iter()
+        .map(|src| mgr.weight_region(block, src.clone(), None, None).unwrap())
+        .collect();
+    let plan =
+        LoopPlan::new_on_manager(Arc::clone(&mgr), vec![("denoise".into(), regions.clone())])
+            .unwrap();
+    plan.activate("denoise").unwrap();
+    let prefix = regions
+        .iter()
+        .take_while(|r| r.pin_class() == crate::regime::PinClass::LoopPrefix)
+        .count();
+    assert_eq!(
+        prefix, 33,
+        "35 blocks of VRAM keep 2 stream slots: pinned + prefetch"
+    );
+
+    let total_fills = || -> usize {
+        sources
+            .iter()
+            .map(|s| s.fills.load(Ordering::Relaxed))
+            .sum()
+    };
+    let run_step = || {
+        for reg in &regions {
+            #[allow(unsafe_code)]
+            let pin = unsafe { reg.use_on(1) }.unwrap();
+            mgr.ahead_worker().wait_settled();
+            #[allow(unsafe_code)]
+            let _ = unsafe { pin.into_fenced_region(&[1]) };
+        }
+    };
+    for step in 0..4 {
+        let before = total_fills();
+        run_step();
+        // A prefetch deeper than the free slots would evict a block needed sooner (> 17).
+        let expected = if step == 0 { 50 } else { 17 };
+        assert_eq!(total_fills() - before, expected, "step {step} fills");
+    }
+    assert_eq!(
+        warm_calls.load(Ordering::Relaxed),
+        0,
+        "prefetch reached Rung 3"
+    );
+    for (idx, reg) in regions[..prefix].iter().enumerate() {
+        assert_eq!(
+            backend.unmap_count(reg.ptr()),
+            0,
+            "prefix block {idx} evicted"
+        );
+    }
+
+    // Activation growth after `activate` leaves one stream slot: prefetch must then shrink the
+    // prefix back-to-front inside Rung 2 rather than escalate to Rung 3.
+    let growth = mgr.alloc_persistent(block, 1).unwrap();
+    run_step();
+    run_step();
+    assert_eq!(
+        warm_calls.load(Ordering::Relaxed),
+        0,
+        "prefetch reached Rung 3"
+    );
+    assert!(regions[..prefix - 1].iter().all(|r| r.holds_contents()));
+    mgr.free_persistent(growth, 1).unwrap();
+}
+
+#[test]
 fn full_resident_32_blocks_zero_evictions_cold_and_warm_even_after_external_vram_frees() {
     // Reproduces the 32 GB RTX 5090 Qwen-Image-2 bug (`drv_peak = 12.71 GiB`, >19 GiB free, yet
     // 64 evictions!): a temporary external VRAM consumer (e.g. another process) latches

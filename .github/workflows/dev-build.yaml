@@ -117,7 +117,7 @@ jobs:
           key: cozy-${{ inputs.profile }}
           save-if: ${{ contains(inputs.build, 'cozy') && inputs.profile != 'dev' }}
       # Node + pnpm for the page the dev cozy's Calcifer embeds; `web/build.sh` runs in parallel
-      # with `docker pull`, `cargo fetch`, and `prepare-securefs.py` inside `Build cozy` below (xs-259).
+      # with `docker pull`, `cargo fetch`, and `prepare-securefs.sh` inside `Build cozy` below (xs-259).
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: contains(inputs.build, 'cozy') && hashFiles('web/app/package.json') != ''
         with:
@@ -185,9 +185,9 @@ jobs:
           fi
           launch_prep docker-pull docker pull "$image"
           launch_prep cargo-fetch cargo fetch --locked
-          if [ -f scripts/prepare-securefs.py ]; then
+          if [ -f scripts/prepare-securefs.sh ]; then
             launch_prep prepare-securefs bash -c \
-              'python3 scripts/prepare-securefs.py --target "$1" --out-dir "$2" > "$3"' \
+              'bash scripts/prepare-securefs.sh --target "$1" --out-dir "$2" > "$3"' \
               _ "$arch-unknown-linux-gnu" "$target/vault-helper" "$prep_dir/securefs-archive.txt"
           fi
           prep_failed=0
@@ -265,9 +265,21 @@ jobs:
             echo "::error::the dev cozy says $said"
             exit 1
           fi
-          # It carries the pinned provider: the archive's bytes are in it.
-          [ -z "$archive" ] || python3 -c 'import sys; sys.exit(open(sys.argv[2], "rb").read() not in open(sys.argv[1], "rb").read())' "dist/cozy/cozy-linux-$arch" "$archive" \
-            || { echo "::error::the dev cozy embeds no securefs, so it refuses encrypted projects (vault_dependency_missing, cl-1091)"; exit 1; }
+          # It carries the pinned provider: the archive's exact bytes are in it.
+          if [ -n "$archive" ]; then
+            arch_size=$(wc -c < "$archive")
+            embedded_ok=0
+            if [ "$arch_size" -gt 0 ]; then
+              while IFS=: read -r off _; do
+                if cmp -s -n "$arch_size" "$archive" "dist/cozy/cozy-linux-$arch" 0 "$off"; then
+                  embedded_ok=1
+                  break
+                fi
+              done < <(LC_ALL=C grep -aobF $'PK\x03\x04' "dist/cozy/cozy-linux-$arch" || true)
+            fi
+            [ "$embedded_ok" -eq 1 ] \
+              || { echo "::error::the dev cozy embeds no securefs, so it refuses encrypted projects (vault_dependency_missing, cl-1091)"; exit 1; }
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cozy-${{ steps.sha.outputs.sha }}
@@ -293,9 +305,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
       - name: Check native memory and TensorFS compilation
         env:
           CARGO_BUILD_JOBS: '2'

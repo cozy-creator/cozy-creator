@@ -220,7 +220,7 @@ mod tests {
             "guidance": 7.5,
             "hidiffusion": true,
             "face_identity": "refine",
-            "strength": 0.9,
+            "denoise": 0.9,
             "mask_blur": 8.0,
             "padding_mask_crop": 32,
             "quant_lane": "fp8",

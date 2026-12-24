@@ -913,6 +913,28 @@ pub fn center_crop_rgb_u8(
     crop_rgb_u8(rgb, src_w as usize, src_h as usize, region)
 }
 
+/// Center-crop an interleaved RGBA8 buffer (`[src_h, src_w, 4]`) to `(dst_w, dst_h)`.
+pub fn center_crop_rgba_u8(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>> {
+    if dst_w > src_w || dst_h > src_h || dst_w == 0 || dst_h == 0 {
+        return Err(MediaError::Geometry(format!(
+            "invalid center crop {dst_w}x{dst_h} from {src_w}x{src_h}"
+        )));
+    }
+    let region = CropRegion {
+        x: ((src_w - dst_w) / 2) as usize,
+        y: ((src_h - dst_h) / 2) as usize,
+        width: dst_w as usize,
+        height: dst_h as usize,
+    };
+    crop_interleaved_slice(rgba, src_w as usize, src_h as usize, 4, region)
+}
+
 // ============================================================================
 // Zero-Stretch Cover-Crop Resampling (Uniform Scale + Centered Crop)
 // ============================================================================
@@ -1176,6 +1198,46 @@ pub fn resize_lanczos_rgba8_premultiplied(
     Ok(dst)
 }
 
+/// Aspect-preserving downscale of packed RGBA8 (`[h, w, 4]`) so its longest edge does not exceed
+/// `max_edge`, using premultiplied-alpha Lanczos-3 resampling ([`resize_lanczos_rgba8_premultiplied`])
+/// so transparent pixels never bleed dark/colored fringes into adjacent opaque edges.
+pub fn fit_resize_rgba8_lanczos(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    max_edge: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| MediaError::Geometry("fit_resize_rgba8_lanczos size overflow".into()))?;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "fit_resize_rgba8_lanczos invalid dims: {w}x{h} (len={})",
+            rgba.len()
+        )));
+    }
+    let longest = w.max(h);
+    if max_edge == 0 || longest <= max_edge {
+        return Ok((w, h, rgba));
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let dw = (f64::from(w) * scale).round().max(1.0) as u32;
+    let dh = (f64::from(h) * scale).round().max(1.0) as u32;
+    if (dw, dh) == (w, h) {
+        return Ok((w, h, rgba));
+    }
+    let resized = resize_lanczos_rgba8_premultiplied(
+        &rgba,
+        w as usize,
+        h as usize,
+        dw as usize,
+        dh as usize,
+        RoundingMode::TiesToEven,
+    )?;
+    Ok((dw, dh, resized))
+}
+
 /// Zero-stretch cover-crop premultiplied Lanczos-3 resize for packed RGBA8
 /// (`[src_h, src_w, 4]` -> `[dst_h, dst_w, 4]`).
 pub fn resize_cover_crop_rgba8(
@@ -1343,7 +1405,7 @@ pub fn replicate_pad_nchw_f32(
     Ok((out, out_h, out_w))
 }
 
-/// Padding mirror mode for [`pad_rgb8`] (matching NumPy `numpy.pad`).
+/// Padding mirror mode for [`pad_rgb8`] and [`pad_rgba8`] (matching NumPy `numpy.pad`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PadMode {
@@ -1384,6 +1446,46 @@ fn map_pad_coord(i: i64, n: i64, mode: PadMode) -> usize {
     idx as usize
 }
 
+fn pad_interleaved_u8(
+    src: &[u8],
+    channels: usize,
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    offset: (u32, u32),
+    mode: PadMode,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    let (left, top) = offset;
+    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
+    let expected_src = sw
+        .checked_mul(sh)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| MediaError::Geometry(format!("{label} src dimensions overflow")))?;
+    let dst_len = dw
+        .checked_mul(dh)
+        .and_then(|v| v.checked_mul(channels))
+        .ok_or_else(|| MediaError::Geometry(format!("{label} dst dimensions overflow")))?;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "{label} invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    let mut out = vec![0u8; dst_len];
+    for y in 0..dh {
+        let sy = map_pad_coord(y as i64 - i64::from(top), sh as i64, mode);
+        for x in 0..dw {
+            let sx = map_pad_coord(x as i64 - i64::from(left), sw as i64, mode);
+            let src_off = (sy * sw + sx) * channels;
+            let dst_off = (y * dw + x) * channels;
+            out[dst_off..dst_off + channels].copy_from_slice(&src[src_off..src_off + channels]);
+        }
+    }
+    Ok(out)
+}
+
 /// Reflect- or symmetric-pad an interleaved RGB8 image `[src_h, src_w, 3]` into `[dst_h, dst_w, 3]`
 /// with `(left, top)` offsets, matching `numpy.pad(..., mode="reflect" | "symmetric")`.
 pub fn pad_rgb8(
@@ -1393,35 +1495,19 @@ pub fn pad_rgb8(
     offset: (u32, u32),
     mode: PadMode,
 ) -> Result<Vec<u8>> {
-    let (src_w, src_h) = src_size;
-    let (dst_w, dst_h) = dst_size;
-    let (left, top) = offset;
-    let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
-    let expected_src = sw
-        .checked_mul(sh)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| MediaError::Geometry("pad_rgb8 src dimensions overflow".into()))?;
-    let dst_len = dw
-        .checked_mul(dh)
-        .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| MediaError::Geometry("pad_rgb8 dst dimensions overflow".into()))?;
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgb.len() != expected_src {
-        return Err(MediaError::Geometry(format!(
-            "pad_rgb8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
-            rgb.len()
-        )));
-    }
-    let mut out = vec![0u8; dst_len];
-    for y in 0..dh {
-        let sy = map_pad_coord(y as i64 - i64::from(top), sh as i64, mode);
-        for x in 0..dw {
-            let sx = map_pad_coord(x as i64 - i64::from(left), sw as i64, mode);
-            let src_off = (sy * sw + sx) * 3;
-            let dst_off = (y * dw + x) * 3;
-            out[dst_off..dst_off + 3].copy_from_slice(&rgb[src_off..src_off + 3]);
-        }
-    }
-    Ok(out)
+    pad_interleaved_u8(rgb, 3, src_size, dst_size, offset, mode, "pad_rgb8")
+}
+
+/// Reflect- or symmetric-pad an interleaved RGBA8 image `[src_h, src_w, 4]` into `[dst_h, dst_w, 4]`
+/// with `(left, top)` offsets, matching `numpy.pad(..., mode="reflect" | "symmetric")`.
+pub fn pad_rgba8(
+    rgba: &[u8],
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    offset: (u32, u32),
+    mode: PadMode,
+) -> Result<Vec<u8>> {
+    pad_interleaved_u8(rgba, 4, src_size, dst_size, offset, mode, "pad_rgba8")
 }
 
 #[cfg(test)]
@@ -1521,6 +1607,23 @@ mod tests {
         );
         assert!(pad_rgb8(&[], (0, 1), (4, 4), (0, 0), PadMode::Reflect).is_err());
         assert!(pad_rgb8(&px1, (1, 1), (0, 4), (0, 0), PadMode::Symmetric).is_err());
+
+        // Reflect vs Symmetric RGBA8 padding & center-crop preserve alpha verbatim.
+        let rgba_row = [10u8, 1, 2, 255, 20, 3, 4, 128, 30, 5, 6, 0];
+        let refl_a = pad_rgba8(&rgba_row, (3, 1), (5, 1), (1, 0), PadMode::Reflect).unwrap();
+        assert_eq!(
+            [refl_a[3], refl_a[7], refl_a[11], refl_a[15], refl_a[19]],
+            [128, 255, 128, 0, 128]
+        );
+        let symm_a = pad_rgba8(&rgba_row, (3, 1), (5, 1), (1, 0), PadMode::Symmetric).unwrap();
+        assert_eq!(
+            [symm_a[3], symm_a[7], symm_a[11], symm_a[15], symm_a[19]],
+            [255, 255, 128, 0, 0]
+        );
+        let cropped_a = center_crop_rgba_u8(&refl_a, 5, 1, 3, 1).unwrap();
+        assert_eq!(cropped_a, rgba_row);
+        assert!(pad_rgba8(&[], (0, 1), (4, 4), (0, 0), PadMode::Reflect).is_err());
+        assert!(center_crop_rgba_u8(&rgba_row, 3, 1, 4, 1).is_err());
     }
 
     #[test]
@@ -1621,5 +1724,61 @@ mod tests {
         assert!(out_chw[..16].iter().all(|&v| v < 1e-4));
         assert!(out_chw[16..32].iter().all(|&v| (v - 1.0).abs() < 1e-4));
         assert!(out_chw[32..].iter().all(|&v| v < 1e-4));
+    }
+
+    #[test]
+    fn fit_resize_rgba8_lanczos_preserves_alpha_without_dark_fringes() {
+        // 16x8 image: left half pure opaque red `(255, 0, 0, 255)`, top-right transparent black
+        // `(0, 0, 0, 0)`, bottom-right transparent garbage green `(0, 255, 0, 0)`.
+        let mut rgba = Vec::with_capacity(16 * 8 * 4);
+        for y in 0..8 {
+            for x in 0..16 {
+                let px = if x < 8 {
+                    [255u8, 0, 0, 255]
+                } else if y < 4 {
+                    [0u8, 0, 0, 0]
+                } else {
+                    [0u8, 255, 0, 0]
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+
+        // max_edge >= longest or 0 is a no-op returning identical dimensions & bytes.
+        assert_eq!(
+            fit_resize_rgba8_lanczos(rgba.clone(), 16, 8, 16).unwrap(),
+            (16, 8, rgba.clone())
+        );
+        assert_eq!(
+            fit_resize_rgba8_lanczos(rgba.clone(), 16, 8, 0).unwrap(),
+            (16, 8, rgba.clone())
+        );
+        assert!(fit_resize_rgba8_lanczos(vec![0u8; 4], 2, 2, 1).is_err());
+
+        // Downscaling to max_edge=8 produces 8x4 with ZERO dark or green fringe bleeding on
+        // opaque/edge pixels and exact `[0, 0, 0, 0]` on fully transparent pixels.
+        let (dw, dh, out) = fit_resize_rgba8_lanczos(rgba, 16, 8, 8).unwrap();
+        assert_eq!((dw, dh), (8, 4));
+        let mut saw_opaque = false;
+        let mut saw_transparent = false;
+        for px in out.chunks_exact(4) {
+            if px[3] > 0 {
+                saw_opaque = true;
+                assert!(
+                    px[0] >= 250 && px[1] == 0 && px[2] == 0,
+                    "alpha fringe leak in {px:?}"
+                );
+            } else {
+                saw_transparent = true;
+                assert_eq!(px, &[0u8, 0, 0, 0][..]);
+            }
+        }
+        assert!(saw_opaque && saw_transparent);
+
+        // Semi-transparent constant field preserves exact RGB and alpha across downscale.
+        let semi = [40u8, 120, 220, 128].repeat(12 * 8);
+        let (sw, sh, semi_out) = fit_resize_rgba8_lanczos(semi, 12, 8, 6).unwrap();
+        assert_eq!((sw, sh), (6, 4));
+        assert!(semi_out.chunks_exact(4).all(|px| px == [40, 120, 220, 128]));
     }
 }

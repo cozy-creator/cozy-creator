@@ -70,7 +70,7 @@ pub use connectors::{
     LTX25_CONNECTORS_TENSOR_COUNT, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR, Ltx25ConnectorAttn,
     Ltx25ConnectorBlock, Ltx25ConnectorOutput, Ltx25ConnectorsConfig, Ltx25ConnectorsPinned,
     Ltx25TextConnectors, build_connector_1d_rope_tables, is_quantizable_ltx25_connector_key,
-    looks_like_ltx25_connectors_component, ltx25_connector_tensor_lane,
+    looks_like_ltx25_connectors_component,
     replace_padded_with_learnable_registers, replace_padded_with_learnable_registers_into,
 };
 pub use edits::{
@@ -129,7 +129,6 @@ pub use plugin::{
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::rational_time_shift;
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
@@ -374,9 +373,9 @@ impl Ltx25Config {
 
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::ltx25_22b();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_u64 = |k: &str| json.get(k).and_then(serde_json::Value::as_u64);
         let get_f64 = |k: &str| json.get(k).and_then(serde_json::Value::as_f64);
         let get_bool = |k: &str| json.get(k).and_then(serde_json::Value::as_bool);
@@ -585,14 +584,6 @@ pub fn looks_like_ltx25_component(component: &Component) -> bool {
     has("audio_proj_in.weight")
         && has("transformer_blocks.0.audio_to_video_attn.to_q.weight")
         && has("transformer_blocks.0.video_to_audio_attn.to_q.weight")
-}
-
-pub fn ltx25_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    if is_quantizable_ltx25_key(key) {
-        checkpoint_lane
-    } else {
-        QuantLane::Bf16
-    }
 }
 
 pub fn is_quantizable_ltx25_key(key: &str) -> bool {
@@ -1206,8 +1197,7 @@ mod tests {
             "keyframes_abs_pos_embedding",
             "scale_shift_table",
         ] {
-            assert_eq!(ltx25_tensor_lane(QuantLane::Int8ConvRot, pinned), QuantLane::Bf16);
-            assert_eq!(ltx25_tensor_lane(QuantLane::Nvfp4, pinned), QuantLane::Bf16);
+            assert!(!is_quantizable_ltx25_key(pinned));
         }
         for keep_bf16 in [
             "transformer_blocks.0.attn1.to_gate_logits.weight",
@@ -1218,8 +1208,7 @@ mod tests {
             "transformer_blocks.0.video_a2v_cross_attn_scale_shift_table",
             "transformer_blocks.0.audio_ff.net.0.proj.bias",
         ] {
-            assert_eq!(ltx25_tensor_lane(QuantLane::Int8ConvRot, keep_bf16), QuantLane::Bf16);
-            assert_eq!(ltx25_tensor_lane(QuantLane::Fp8Rowwise, keep_bf16), QuantLane::Bf16);
+            assert!(!is_quantizable_ltx25_key(keep_bf16));
         }
         for quant in [
             "transformer_blocks.12.attn1.to_q.weight",
@@ -1233,9 +1222,7 @@ mod tests {
             "transformer_blocks.12.audio_ff.net.0.proj.weight",
             "transformer_blocks.12.audio_ff.net.2.weight",
         ] {
-            assert_eq!(ltx25_tensor_lane(QuantLane::Int8ConvRot, quant), QuantLane::Int8ConvRot);
-            assert_eq!(ltx25_tensor_lane(QuantLane::Fp8Rowwise, quant), QuantLane::Fp8Rowwise);
-            assert_eq!(ltx25_tensor_lane(QuantLane::Nvfp4, quant), QuantLane::Nvfp4);
+            assert!(is_quantizable_ltx25_key(quant));
         }
         let model = Ltx25Model::ltx25_22b();
         let q_count = model.expected_tensors().iter().filter(|t| is_quantizable_ltx25_key(&t.key)).count();

@@ -17,14 +17,263 @@
 //!   `standalone` items (such as `Source::Reuse` pre-existing grid objects) occupy dedicated
 //!   `GRID`-sized chunks.
 
-use super::Location;
+use std::collections::BTreeMap;
+
+use super::{GroupKind, Location, GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE};
 
 /// Standalone parts (e.g. `Source::Reuse`) split every `GRID` bytes from their first byte.
 pub(crate) const GRID: u64 = 64 << 20;
 /// A block-scoped or shared pack never grows past this chunk size.
 pub(crate) const PACK: u64 = 64 << 20;
-/// Every packed part starts at a multiple of this.
+/// Every packed part in `cozytensors/1` (and every group start in `cozytensors/2`) starts at a
+/// multiple of 4 KiB.
 pub const ALIGN: u64 = 4096;
+/// Intra-slab part alignment inside a contiguous `cozytensors/2` group slab (256 bytes).
+pub const SLAB_ALIGN: u64 = super::SLAB_ALIGN;
+
+/// Stage-only group_id slots (`>= GROUP_STAGE_ONLY_BASE`).
+pub const GROUP_STAGE_ADALN: u32 = GROUP_STAGE_ONLY_BASE;
+pub const GROUP_STAGE_LM_HEAD: u32 = GROUP_STAGE_ONLY_BASE + 1;
+pub const GROUP_STAGE_VISION: u32 = GROUP_STAGE_ONLY_BASE + 2;
+pub const GROUP_STAGE_MTP: u32 = GROUP_STAGE_ONLY_BASE + 3;
+pub const GROUP_STAGE_ENCODER: u32 = GROUP_STAGE_ONLY_BASE + 4;
+pub const GROUP_STAGE_DECODER: u32 = GROUP_STAGE_ONLY_BASE + 5;
+pub const GROUP_STAGE_AUDIO: u32 = GROUP_STAGE_ONLY_BASE + 6;
+pub const GROUP_STAGE_REFINER: u32 = GROUP_STAGE_ONLY_BASE + 7;
+
+/// Infer canonical [`GroupKind`] directly from a `cozytensors/2` `group_id`.
+pub const fn group_kind_for_id(group_id: u32) -> GroupKind {
+    if group_id == GROUP_PINNED_SHARED {
+        GroupKind::PinnedShared
+    } else if group_id >= GROUP_STAGE_ONLY_BASE {
+        GroupKind::StageOnly
+    } else {
+        GroupKind::StreamedBlock {
+            index: group_id - 1,
+        }
+    }
+}
+
+/// Assign a deterministic `cozytensors/2` `(group_id, GroupKind)` for a canonical tensor key.
+///
+/// - Stage-only / selectively-skippable tensors (`adaln`, `lm_head`, `vision`, `mtp`, `audio`,
+///   `refiner`, non-block `encoder.*` / `decoder.*`) -> `GROUP_STAGE_ONLY_BASE + slot`, `StageOnly`.
+/// - Numbered execution blocks (`blk.{i}.*`, `transformer_blocks.{i}.*`, `blocks.{i}.*`,
+///   `layers.{i}.*`, `mode_blocks.*.{i}.*`, `txt_mode_blocks.{i}.*`,
+///   `single_transformer_blocks.{i}.*`, `decoder.transformer_blocks.{i}.*`,
+///   `bb.layers.{s}.blocks.{b}.*`) -> `index + 1`, `StreamedBlock { index }`.
+/// - Everything else (embeddings, global projections, final norms) -> `0`, `PinnedShared`.
+pub fn default_group_for_key(key: &str) -> (u32, GroupKind) {
+    if key.starts_with("token_refiner.") {
+        return (GROUP_STAGE_REFINER, GroupKind::StageOnly);
+    }
+    if key.starts_with("mtp.") {
+        return (GROUP_STAGE_MTP, GroupKind::StageOnly);
+    }
+    if key == "output.weight"
+        || key == "output.bias"
+        || key.starts_with("output.")
+        || key.contains("lm_head")
+    {
+        return (GROUP_STAGE_LM_HEAD, GroupKind::StageOnly);
+    }
+    if key.starts_with("v.") || key.starts_with("mm.") {
+        return (GROUP_STAGE_VISION, GroupKind::StageOnly);
+    }
+    match isolation_group(key) {
+        Some("adaln") => return (GROUP_STAGE_ADALN, GroupKind::StageOnly),
+        Some("lm_head") => return (GROUP_STAGE_LM_HEAD, GroupKind::StageOnly),
+        Some("vision") => return (GROUP_STAGE_VISION, GroupKind::StageOnly),
+        Some("audio") => return (GROUP_STAGE_AUDIO, GroupKind::StageOnly),
+        _ => {}
+    }
+
+    // BiRefNet Swin stages: `bb.layers.{stage}.blocks.{blk}.*`
+    if let Some(rest) = key.strip_prefix("bb.layers.") {
+        if let Some((stage_s, after_stage)) = rest.split_once(".blocks.") {
+            if let Some((blk_s, _)) = after_stage.split_once('.') {
+                if let (Ok(stage), Ok(blk)) = (stage_s.parse::<u32>(), blk_s.parse::<u32>()) {
+                    let index = stage.saturating_mul(32).saturating_add(blk);
+                    if index < GROUP_STAGE_ONLY_BASE - 1 {
+                        return (index + 1, GroupKind::StreamedBlock { index });
+                    }
+                }
+            }
+        }
+    }
+
+    // H3 Video VAE ViT decoder blocks (`decoder.transformer_blocks.{i}.*`) stream per block.
+    if let Some(rest) = key.strip_prefix("decoder.transformer_blocks.") {
+        if let Some((idx_s, _)) = rest.split_once('.') {
+            if let Ok(index) = idx_s.parse::<u32>() {
+                if index < GROUP_STAGE_ONLY_BASE - 1 {
+                    return (index + 1, GroupKind::StreamedBlock { index });
+                }
+            }
+        }
+    }
+
+    // Monolithic encoder / non-block decoder tensors stay stage-only.
+    if let Some("encoder") = isolation_group(key) {
+        return (GROUP_STAGE_ENCODER, GroupKind::StageOnly);
+    }
+    if let Some("decoder") = isolation_group(key) {
+        return (GROUP_STAGE_DECODER, GroupKind::StageOnly);
+    }
+
+    // Generic outermost numbered block index (`blk.0.*`, `transformer_blocks.3.*`,
+    // `single_transformer_blocks.5.*`, `mode_blocks.image.2.*`, `layers.12.*`, `blocks.0.*`).
+    let prefix = block_of(key);
+    if !prefix.is_empty() {
+        if let Some(last_seg) = prefix.rsplit('.').next() {
+            if let Ok(index) = last_seg.parse::<u32>() {
+                if index < GROUP_STAGE_ONLY_BASE - 1 {
+                    return (index + 1, GroupKind::StreamedBlock { index });
+                }
+            }
+        }
+    }
+
+    (GROUP_PINNED_SHARED, GroupKind::PinnedShared)
+}
+
+/// One stored part planned under the `cozytensors/2` contiguous 256B-slab / 4KiB-group rule.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ItemV2<'a> {
+    pub component: &'a str,
+    pub group_id: u32,
+    pub length: u64,
+    /// Zero-filled trailing byte reservation immediately after this part (e.g. GGML 512-element
+    /// row tail so streaming loaders need zero runtime `ZeroPad` allocations).
+    pub zeroed_tail_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlanV2 {
+    /// Chunk lengths, in `Header::chunks` order.
+    pub chunks: Vec<u64>,
+    /// Where each input item lives, in input order. Empty items get `{0, 0, 0}`.
+    pub places: Vec<Location>,
+    /// Exact contiguous slab byte length per `(component, group_id)`, aligned to `SLAB_ALIGN`.
+    pub group_aligned_bytes: BTreeMap<(String, u32), u64>,
+}
+
+/// Lay out `items` under the `cozytensors/2` execution contract:
+/// - Components appear in first-seen order; within each component, groups are laid out in
+///   ascending `group_id` order (`0` PinnedShared, `1..=N` StreamedBlock, `0x8000_0000+` StageOnly).
+/// - Every group starts at offset `0` of a fresh 4 KiB-aligned chunk (zero cross-group sharing).
+/// - Within a group, parts pack contiguously in declaration order on `SLAB_ALIGN` (256-byte)
+///   boundaries, reserving `zeroed_tail_bytes` immediately after each GGML `blocks` part and
+///   spilling cleanly to offset `0` of consecutive `<= PACK` (`64 MiB`) chunks when larger than
+///   `64 MiB`.
+/// - Each group's final chunk length is rounded up to `SLAB_ALIGN` so `aligned_bytes` equals the
+///   exact sum of the group's contiguous chunk lengths.
+pub(crate) fn plan_v2(items: &[ItemV2]) -> PlanV2 {
+    let mut chunks: Vec<u64> = Vec::new();
+    let mut places = vec![Location::default(); items.len()];
+    let mut group_aligned_bytes: BTreeMap<(String, u32), u64> = BTreeMap::new();
+
+    let mut comp_order: Vec<&str> = Vec::new();
+    let mut by_comp: BTreeMap<&str, BTreeMap<u32, Vec<usize>>> = BTreeMap::new();
+    for (idx, it) in items.iter().enumerate() {
+        if !by_comp.contains_key(it.component) {
+            comp_order.push(it.component);
+        }
+        by_comp
+            .entry(it.component)
+            .or_default()
+            .entry(it.group_id)
+            .or_default()
+            .push(idx);
+    }
+
+    for comp in comp_order {
+        let Some(groups) = by_comp.get(comp) else {
+            continue;
+        };
+        for (&gid, indices) in groups {
+            let mut first_chunk: Option<usize> = None;
+            let mut cur_chunk: usize = 0;
+            let mut cur_offset: u64 = 0;
+
+            for &idx in indices {
+                let it = items[idx];
+                if it.length == 0 {
+                    continue;
+                }
+                if first_chunk.is_none() {
+                    let c = chunks.len();
+                    chunks.push(0);
+                    first_chunk = Some(c);
+                    cur_chunk = c;
+                    cur_offset = 0;
+                } else {
+                    let aligned = cur_offset.next_multiple_of(SLAB_ALIGN);
+                    if aligned >= PACK {
+                        chunks[cur_chunk] = PACK;
+                        let c = chunks.len();
+                        chunks.push(0);
+                        cur_chunk = c;
+                        cur_offset = 0;
+                    } else {
+                        cur_offset = aligned;
+                    }
+                }
+
+                places[idx] = Location {
+                    chunk: cur_chunk as u64,
+                    offset: cur_offset,
+                    length: it.length,
+                };
+
+                let mut left = it.length;
+                while left > 0 {
+                    let room = PACK - cur_offset;
+                    let take = left.min(room);
+                    cur_offset += take;
+                    chunks[cur_chunk] = cur_offset;
+                    left -= take;
+                    if left > 0 {
+                        let c = chunks.len();
+                        chunks.push(0);
+                        cur_chunk = c;
+                        cur_offset = 0;
+                    }
+                }
+
+                let mut tail_left = it.zeroed_tail_bytes;
+                while tail_left > 0 {
+                    if cur_offset == PACK {
+                        let c = chunks.len();
+                        chunks.push(0);
+                        cur_chunk = c;
+                        cur_offset = 0;
+                    }
+                    let room = PACK - cur_offset;
+                    let take = tail_left.min(room);
+                    cur_offset += take;
+                    chunks[cur_chunk] = cur_offset;
+                    tail_left -= take;
+                }
+            }
+
+            let aligned_bytes = match first_chunk {
+                Some(start_c) => {
+                    chunks[cur_chunk] = chunks[cur_chunk].next_multiple_of(SLAB_ALIGN);
+                    chunks[start_c..=cur_chunk].iter().copied().sum()
+                }
+                None => 0,
+            };
+            group_aligned_bytes.insert((comp.to_owned(), gid), aligned_bytes);
+        }
+    }
+
+    PlanV2 {
+        chunks,
+        places,
+        group_aligned_bytes,
+    }
+}
 
 /// One stored part: a plain tensor's data or one part of an encoded tensor.
 #[derive(Debug, Clone, Copy)]
@@ -78,8 +327,12 @@ pub(crate) fn plan(items: &[Item]) -> Plan {
             continue;
         }
 
-        let block = block_of(it.key);
-        let group = isolation_group(it.key);
+        // Only sources without placement metadata need name-based fallback.
+        let (block, group) = if it.group_id.is_some() {
+            ("", None)
+        } else {
+            (block_of(it.key), isolation_group(it.key))
+        };
         let start_in_open = pack.and_then(|(c, component, last_block, last_gid, last_group)| {
             if component != it.component || last_gid != it.group_id {
                 return None;

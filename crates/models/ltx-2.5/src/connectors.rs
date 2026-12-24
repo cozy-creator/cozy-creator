@@ -24,7 +24,6 @@
 //!   registers, attention gate logits, QK norms, and all biases remain BF16.
 
 use serde::{Deserialize, Serialize};
-use strassen::QuantLane;
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
@@ -228,9 +227,9 @@ impl Ltx25ConnectorsConfig {
     /// config first, and falling back to tensor key/shape inspection when config is empty).
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::ltx25();
-        let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         let get_usize = |k: &str| {
             json.get(k)
                 .and_then(serde_json::Value::as_u64)
@@ -254,19 +253,21 @@ impl Ltx25ConnectorsConfig {
         let mut saw_a_gate = false;
 
         for t in &component.tensors {
-            if let Some(rest) = t.key.strip_prefix("video_connector.transformer_blocks.")
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
+            let key = key.as_ref();
+            if let Some(rest) = key.strip_prefix("video_connector.transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
                 max_v_blk = Some(max_v_blk.map_or(idx, |m| m.max(idx)));
             }
-            if let Some(rest) = t.key.strip_prefix("audio_connector.transformer_blocks.")
+            if let Some(rest) = key.strip_prefix("audio_connector.transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
                 max_a_blk = Some(max_a_blk.map_or(idx, |m| m.max(idx)));
             }
-            match t.key.as_str() {
+            match key {
                 "video_text_proj_in.weight" if t.shape.len() == 2 => {
                     v_dim = usize::try_from(t.shape[0]).ok();
                     text_dim = usize::try_from(t.shape[1]).ok();
@@ -461,22 +462,22 @@ pub fn looks_like_ltx25_connectors_component(component: &Component) -> bool {
     if component.class.name == "LTX2TextConnectors" {
         return true;
     }
-    let has_v_proj = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "video_text_proj_in.weight");
-    let has_a_proj = component
-        .tensors
-        .iter()
-        .any(|t| t.key == "audio_text_proj_in.weight");
-    let has_v_blk = component
-        .tensors
-        .iter()
-        .any(|t| t.key.starts_with("video_connector.transformer_blocks.0."));
-    let has_a_blk = component
-        .tensors
-        .iter()
-        .any(|t| t.key.starts_with("audio_connector.transformer_blocks.0."));
+    let has_v_proj = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            == "video_text_proj_in.weight"
+    });
+    let has_a_proj = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            == "audio_text_proj_in.weight"
+    });
+    let has_v_blk = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            .starts_with("video_connector.transformer_blocks.0.")
+    });
+    let has_a_blk = component.tensors.iter().any(|t| {
+        strassen::weights::canonical_component_tensor_key(component, &t.key)
+            .starts_with("audio_connector.transformer_blocks.0.")
+    });
     has_v_proj && has_a_proj && has_v_blk && has_a_blk
 }
 
@@ -500,15 +501,6 @@ pub fn is_quantizable_ltx25_connector_key(key: &str) -> bool {
         || key.ends_with(".attn1.to_out.0.weight")
         || key.ends_with(".ff.net.0.proj.weight")
         || key.ends_with(".ff.net.2.weight")
-}
-
-/// Effective [`QuantLane`] for a `connectors` tensor key under `requested_lane`.
-pub fn ltx25_connector_tensor_lane(requested_lane: QuantLane, key: &str) -> QuantLane {
-    if is_quantizable_ltx25_connector_key(key) {
-        requested_lane
-    } else {
-        QuantLane::Bf16
-    }
 }
 
 // ============================================================================
@@ -1354,7 +1346,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use strassen::SmArch;
+    use strassen::{QuantLane, SmArch};
     use strassen::diffusion::f32_to_bf16_bits;
     use strassen::adapter::QuantPolicy;
     use strassen::ctx::align_up_256;
@@ -1514,9 +1506,14 @@ mod tests {
             let model = Ltx25TextConnectors::load(cfg.clone(), &loader).unwrap();
             let mut quant_resolved = 0usize;
             for w in &model.manifest().weights {
+                let want_lane = if is_quantizable_ltx25_connector_key(&w.key) {
+                    expected_lane
+                } else {
+                    QuantLane::Bf16
+                };
                 assert_eq!(
                     w.lane,
-                    ltx25_connector_tensor_lane(expected_lane, &w.key),
+                    want_lane,
                     "lane mismatch for key {}",
                     w.key
                 );

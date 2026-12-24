@@ -219,6 +219,7 @@ pub use crate::author::media::{
     Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps, SidecarArtifactSpec,
     TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
 };
+pub use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
 pub use crate::author::needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
@@ -241,7 +242,9 @@ pub use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, SpecialTokens, Tap, Taps, Template, TextEncode,
     TextMeta, TokenKind,
 };
-pub use crate::author::tile::{Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window};
+pub use crate::author::tile::{
+    Accum, Blend, Region, Tile, TilePlan, TilePolicy, Window, plan_tile_axis,
+};
 pub use crate::exec::graph::{
     DType, FfnAct, GateMode, Layout, Moe, MoeKeys, NormKind, PrecisionReq, Router, RouterScore,
     TensorDesc,

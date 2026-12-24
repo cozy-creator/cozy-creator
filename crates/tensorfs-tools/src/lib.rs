@@ -14,11 +14,15 @@ pub use tensorfs::{
 };
 
 pub mod conform;
+#[cfg(feature = "import")]
 pub mod export;
 pub mod family;
 pub mod format;
+#[cfg(feature = "import")]
 pub mod gguf_names;
+#[cfg(feature = "import")]
 pub mod import;
+pub mod migrate_v2;
 pub mod quantize;
 pub mod repack;
 pub mod session;
@@ -28,12 +32,16 @@ pub mod writer;
 pub use format::{
     tensor_key_matches_pattern, TableEntry, TableIndex, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
+#[cfg(feature = "import")]
 pub use session::{
-    convert_to_cozytensors, export_safetensors_selected, materialize_checkpoint, open_writer,
-    quantization_implementation, read_decoded, repack_checkpoint_session, ComponentWriter,
-    ConversionControl, Convert, ConvertProgress, FitDetails, Format, Normalization,
-    NormalizationResult, NormalizeBf16Tensor, PartData, Quantization, QuantizationResult,
-    QuantizeFit, QuantizeTensor, QuantizedTensor, Writer, WriterOptions,
+    convert_to_cozytensors, export_safetensors_selected, materialize_checkpoint, Convert,
+    ConvertProgress, Format,
+};
+pub use session::{
+    open_writer, quantization_implementation, read_decoded, repack_checkpoint_session,
+    ComponentWriter, ConversionControl, FitDetails, Normalization, NormalizationResult,
+    NormalizeBf16Tensor, PartData, Quantization, QuantizationResult, QuantizeFit, QuantizeTensor,
+    QuantizedTensor, Writer, WriterOptions,
 };
 
 /// Construct a low-level [`writer::Writer`] that re-verifies each family claim before commit.

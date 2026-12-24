@@ -10,12 +10,13 @@ use std::path::Path;
 use serde_json::json;
 use tensorfs::failure::fail;
 use tensorfs::format::{
-    check_file, config_json, label, tensor_key_matches_pattern, Config as ComponentConfig,
+    check_file, label, tensor_key_matches_pattern, Config as ComponentConfig,
     ObjectRef, TableEntry, TableIndex, Tree, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
 use tensorfs::store::StoreWriter;
 use tensorfs::{Client, Download, Failure, Kind, Ref, Result, Selection};
 use tensorfs_tools::export_safetensors_selected;
+use tensorfs_tools::format::config_json;
 use tensorfs_tools::tables::{
     attach_side_file_to_dir, format_bytes_human, inspect_savings_header, inspect_savings_repo_dir,
     inspect_side_file_bytes, repo_files_side_file_bytes, verify_repo_dir,

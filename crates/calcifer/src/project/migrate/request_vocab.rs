@@ -1,5 +1,7 @@
-//! Preserve the inputs that ran before xs-282. Kandinsky-6/generate declared `guidance_scale`.
-//! Other Diffusers words were ignored. The vocabulary stamp travels with the document and
+//! Preserve the inputs that ran before each renaming step (xs-282). Step 1 drops Diffusers' words:
+//! Kandinsky-6/generate declared `guidance_scale`; the others were ignored. Step 2 makes re-noising
+//! an existing picture or latent `denoise`, as `strength` is a LoRA's weight (Paul, 2026-12-21).
+//! The stamp counts the steps a document is written after. It travels with the document and
 //! frozen asks, unlike local SQLite metadata or the undo history (evicted after 200 edits).
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,10 +16,16 @@ use crate::project::{
 
 const TAG: &str = "migration:request_vocab_v1";
 const VOCAB: &str = "request_vocab";
+const CURRENT: u64 = 2;
 
 impl Written {
+    /// How many renaming steps its fields are written after: 0 before xs-282.
+    pub(in crate::project) fn vocab(&self) -> u64 {
+        self.head.iter().find(|(name, _)| name == VOCAB).map_or(0, |(_, step)| step.as_u64().unwrap_or(1))
+    }
+
     pub(in crate::project) fn current_vocab(&self) -> bool {
-        self.head.iter().any(|(name, _)| name == VOCAB)
+        self.vocab() >= CURRENT
     }
 
     // A failed migration can be retried on open. An unrelated edit must not mark it complete.
@@ -27,54 +35,72 @@ impl Written {
 
     /// A new take must keep its meaning even after undo, history eviction or sync.
     pub(in crate::project) fn stamp_vocab(&mut self) {
-        if !self.current_vocab() { self.head.push((VOCAB.to_owned(), Value::from(1))); }
+        match self.head.iter_mut().find(|(name, _)| name == VOCAB) {
+            Some((_, step)) => *step = Value::from(CURRENT),
+            None => self.head.push((VOCAB.to_owned(), Value::from(CURRENT))),
+        }
     }
 }
 
-static RENAMED: [(&str, &[&str]); 5] = [
-    ("num_inference_steps", &["steps"]),
-    ("guidance_scale", &["guidance"]),
-    ("init_image", &["image", "first_frame"]),
-    ("mask_image", &["mask"]),
-    ("inpaint_mask", &["mask"]),
+/// Each renamed word: the step that renamed it, and the fields it became (the first its function declares).
+static RENAMED: [(u64, &str, &[&str]); 6] = [
+    (1, "num_inference_steps", &["steps"]),
+    (1, "guidance_scale", &["guidance"]),
+    (1, "init_image", &["image", "first_frame"]),
+    (1, "mask_image", &["mask"]),
+    (1, "inpaint_mask", &["mask"]),
+    (2, "strength", &["denoise"]),
 ];
 
-static RAN: [(&str, &str, &str); 1] = [("_/kandinsky-6", "generate", "guidance_scale")];
+/// Where the old word was the declared field itself, so its value ran. Elsewhere it was an alias the binder never read.
+static RAN: [(&str, &str, &str); 8] = [
+    ("_/kandinsky-6", "generate", "guidance_scale"),
+    ("_/anima", "generate", "strength"),
+    ("_/anima", "image", "strength"),
+    ("_/minimax-h3", "regenerate_shot", "strength"),
+    ("_/minimax-h3", "upscale", "strength"),
+    ("_/moss-image", "image_to_image", "strength"),
+    ("_/sdxl", "generate", "strength"),
+    ("_/sdxl", "image", "strength"),
+];
 
 struct Word {
+    step: u64,
     old: &'static str,
     new: &'static str,
     ran: bool,
     output: &'static str,
 }
 
-/// The Diffusers words `tool`'s built-in function takes under a Cozy name: none for a custom package or a function without them.
-fn words(tool: &str) -> Vec<Word> {
+/// The words renamed after step `after` that `tool`'s built-in function takes under their new name: none for a custom package
+/// or a function without them.
+fn words(tool: &str, after: u64) -> Vec<Word> {
     let Ok(parsed) = api::target::Published::parse(api::calcifer::node::plain(tool.trim())) else { return Vec::new() };
     let Some(builtin) = api::builtins::find(&parsed.package) else { return Vec::new() };
     let Some(function) = parsed.function.as_deref().and_then(|name| builtin.spec.entrypoint(name)) else { return Vec::new() };
     let takes = |name: &str| function.fields.iter().any(|field| field.name == name);
     RENAMED
         .iter()
-        .filter(|&&(old, _)| !takes(old))
-        .filter_map(|&(old, news)| {
+        .filter(|&&(step, old, _)| step > after && !takes(old))
+        .filter_map(|&(step, old, news)| {
             let new = *news.iter().find(|name| takes(**name))?;
-            Some(Word { old, new, output: function.output.as_str(), ran: RAN.contains(&(builtin.package, function.name, old)) })
+            Some(Word { step, old, new, output: function.output.as_str(), ran: RAN.contains(&(builtin.package, function.name, old)) })
         })
         .collect()
 }
 
-/// Identical words can request different guidance after the field rename.
-/// Namespace only the built-in keys whose meaning could actually change.
-pub(in crate::project) fn changed_meaning(tool: &str, inputs: &Map<String, Value>) -> bool {
-    (inputs.contains_key("guidance") || inputs.contains_key("guidance_scale")) && words(tool).iter().any(|word| word.ran)
+/// The latest step whose declared word (or its new name) `inputs` hold on `tool`: identical words can ask for a different
+/// value across it. Namespace only the built-in keys whose meaning could actually change.
+pub(in crate::project) fn meaning_step(tool: &str, inputs: &Map<String, Value>) -> Option<u64> {
+    let held = |word: &&Word| word.ran && (inputs.contains_key(word.old) || inputs.contains_key(word.new));
+    words(tool, 0).iter().filter(held).map(|word| word.step).max()
 }
 
 /// Keep shared defaults available to other tools without recording an inherited, retired
 /// spelling on a new take. Leave the box's own fields and unrelated metadata intact.
 pub(in crate::project) fn omit_inherited_aliases(asset: &crate::project::format::Asset, fields: &mut Map<String, Value>) {
-    if RENAMED.iter().any(|(old, _)| fields.contains_key(*old)) {
-        for word in words(&asset.target).into_iter().filter(|word| !asset.own.contains(word.old)) {
+    if RENAMED.iter().any(|(_, old, _)| fields.contains_key(*old)) {
+        for word in words(&asset.target, 0).into_iter().filter(|word| !asset.own.contains(word.old)) {
             fields.remove(word.old);
         }
     }
@@ -94,12 +120,12 @@ struct Boxes {
 
 fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
     let defaults = written.head.iter().find(|(key, _)| key == "defaults").and_then(|(_, value)| value.as_object());
-    let mut after = written.clone();
+    let (mut after, step) = (written.clone(), written.vocab());
     let (mut names, mut warnings) = (Vec::new(), Vec::new());
     for held in &mut after.boxes {
         let tool = box_tool(held).to_owned();
         let mut needs_stamp = false;
-        for word in words(&tool) {
+        for word in words(&tool, step) {
             // A never-rendered box has no lock entry until its first package lookup.
             let kind = makes.get(plain(&tool)).map_or(word.output, String::as_str);
             let inherited = defaults.and_then(|d| d.get(kind)).and_then(Value::as_object);
@@ -151,11 +177,11 @@ fn migrate_box_word(held: &mut Boxed, tool: &str, word: &Word, inherited: Option
 
 /// Take fields were captured after defaults. A missing or null declared field means no value
 /// ran, even if an ignored spelling was also saved.
-fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str) {
+fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str, step: u64) {
     restamp(keys, name, &mut version.inputs);
     let tool = version.tool.as_deref().unwrap_or(box_tool);
     let Some(fields) = version.fields.as_mut() else { return };
-    for Word { old, new, ran, .. } in words(tool) {
+    for Word { old, new, ran, .. } in words(tool, step) {
         let value = fields.remove(old).filter(|value| !value.is_null());
         if !ran {
             if let Some(value) = value { version.warnings.push(format!("Its `{old}` ({value}) was not read.")); }
@@ -168,9 +194,9 @@ fn migrate_take(version: &mut Version, box_tool: &str, keys: &Keys, name: &str) 
     }
 }
 
-fn take_due(version: &Version, box_tool: &str) -> bool {
+fn take_due(version: &Version, box_tool: &str, step: u64) -> bool {
     let tool = version.tool.as_deref().unwrap_or(box_tool);
-    version.fields.as_ref().is_some_and(|fields| words(tool).iter().any(|word| {
+    version.fields.as_ref().is_some_and(|fields| words(tool, step).iter().any(|word| {
         fields.contains_key(word.old) || word.ran && fields.contains_key(word.new)
     }))
 }
@@ -240,18 +266,19 @@ fn migrate_asks(folder: &Folder, lock: &Lock, keys: &mut Keys) -> Result<(), Err
 }
 
 fn due(folder: &Folder) -> Result<bool, Error> {
-    if folder.reading_boxes(Written::current_vocab)? { return Ok(false); }
+    let step = folder.reading_boxes(Written::vocab)?;
+    if step >= CURRENT { return Ok(false); }
     let makes = folder.reading_lock(|lock| lock.makes.clone())?;
     if folder.reading_boxes(|written| !migrate_boxes(written, &makes).names.is_empty())? { return Ok(true); }
     let tools = folder.reading_boxes(box_tools)?;
     if folder.reading_lock(|lock| lock.assets.values().any(|held| {
         let tool = tool_of(&tools, &held.name);
-        held.versions.iter().chain(&held.discarded).any(|version| take_due(version, tool))
+        held.versions.iter().chain(&held.discarded).any(|version| take_due(version, tool, step))
     }))? {
         return Ok(true);
     }
     let walk = folder.walk_now()?;
-    if walk.pending.values().any(|pending| take_due(&pending.version, tool_of(&tools, &pending.asset))) {
+    if walk.pending.values().any(|pending| take_due(&pending.version, tool_of(&tools, &pending.asset), step)) {
         return Ok(true);
     }
     for ask in walk.walk.asks.iter().filter(|ask| !ask.digest.is_empty()) {
@@ -268,6 +295,7 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
     let (entries, warnings) = folder.act(|| {
         let before = folder.written()?;
         if before.current_vocab() { return Ok((None, Vec::new())); }
+        let step = before.vocab();
         let lock = folder.lock()?;
         let tools = box_tools(&before);
         let mut keys = Keys::new();
@@ -287,7 +315,7 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
             for held in lock.assets.values_mut() {
                 let tool = tool_of(&tools, &held.name);
                 for version in held.versions.iter_mut().chain(&mut held.discarded) {
-                    migrate_take(version, tool, &keys, &held.name);
+                    migrate_take(version, tool, &keys, &held.name, step);
                 }
                 if let Some(tried) = held.tried.as_mut() {
                     restamp(&keys, &held.name, &mut tried.inputs);
@@ -297,7 +325,7 @@ pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
                 }
             }
             for pending in lock.pending.values_mut() {
-                migrate_take(&mut pending.version, tool_of(&tools, &pending.asset), &keys, &pending.asset);
+                migrate_take(&mut pending.version, tool_of(&tools, &pending.asset), &keys, &pending.asset, step);
             }
         })?;
         Ok((entries, boxes.warnings))

@@ -45,6 +45,7 @@ use tensorfs::format::{
     Body, ClassRef, Component, Config, Dtype as TfDtype, Location, Tensor as TfTensor,
 };
 
+use crate::config::is_quantizable_block_linear;
 use crate::model::synthetic_tensor_values;
 use crate::{
     KREA2_EXPECTED_TRANSFORMER_TENSORS, KREA2_EXPECTED_VAE_TENSORS, KREA2_PIXEL_STRIDE,
@@ -52,7 +53,7 @@ use crate::{
     Krea2GenerateParams, Krea2Model, Krea2Plugin, Krea2RefSpec, Krea2Session, Krea2StepSpec,
     compute_krea2_rope_tables_f32, derive_manifest_from_author_forward,
     encode_krea2_rope_tables_f32, krea_cfg_combine, krea2_position_ids,
-    krea2_position_ids_with_specs, krea2_tensor_lane, krea2_vae_config,
+    krea2_position_ids_with_specs, krea2_vae_config,
     looks_like_krea2_component, pack_krea2_latents_f32, populate_synthetic_krea2_weights,
     record_krea2_full_graph, record_krea2_step_graph, record_krea2_text_fusion_graph,
     sinusoidal_timestep_bytes, sinusoidal_timestep_emb_f32, unpack_krea2_latents_f32,
@@ -122,11 +123,10 @@ fn manifest_exact_430_bijection_against_tensorfs_family_json() {
     let quantizable_count = expected.iter().filter(|w| w.quantizable).count();
     assert_eq!(quantizable_count, 28 * 8);
     for w in &expected {
-        let lane = krea2_tensor_lane(QuantLane::Int8ConvRot, &w.key);
         assert_eq!(
-            lane == QuantLane::Int8ConvRot,
+            is_quantizable_block_linear(&w.key),
             w.quantizable,
-            "krea2_tensor_lane disagreement on {}",
+            "is_quantizable_block_linear disagreement on {}",
             w.key
         );
     }

@@ -103,7 +103,7 @@ fn build_full_plugin_component() -> Vec<u8> {
     (data (i32.const 120) "reading input")
     (data (i32.const 150) "wasm plugin running")
     (data (i32.const 180) "prompt_file")
-    (data (i32.const 200) "sdxl/generate")
+    (data (i32.const 1180) "flux.3-klein/generate")
     (data (i32.const 220) "{\"prompt\":\"from-wasm\"}")
     (data (i32.const 260) "image")
     (data (i32.const 270) "image/png")
@@ -147,7 +147,7 @@ fn build_full_plugin_component() -> Vec<u8> {
         (then (return (call $fail)))
       )
 
-      (call $call_builtin (i32.const 200) (i32.const 13) (i32.const 220) (i32.const 22) (i32.const 2080))
+      (call $call_builtin (i32.const 1180) (i32.const 21) (i32.const 220) (i32.const 22) (i32.const 2080))
       (if (i32.ne (i32.load8_u (i32.const 2080)) (i32.const 0))
         (then (return (call $fail)))
       )
@@ -432,7 +432,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     assert_eq!(
         child_calls,
         vec![
-            ("sdxl".into(), "generate".into()),
+            ("flux_3_klein".into(), "generate".into()),
             ("qwen3_5".into(), "ask".into())
         ]
     );
@@ -595,29 +595,35 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
 #[test]
 fn resolve_builtin_target_enforces_strict_builtin_allowlist() {
     assert_eq!(
-        resolve_builtin_target("sdxl/generate").unwrap(),
-        ("sdxl".into(), "generate".into())
+        resolve_builtin_target("flux.3-klein/generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
     );
     assert_eq!(
-        resolve_builtin_target("_/sdxl/generate").unwrap(),
-        ("sdxl".into(), "generate".into())
+        resolve_builtin_target("_/flux.3-klein/generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
     );
     assert_eq!(
-        resolve_builtin_target("sdxl:generate").unwrap(),
-        ("sdxl".into(), "generate".into())
+        resolve_builtin_target("flux-3-klein/generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
+    );
+    assert_eq!(
+        resolve_builtin_target("flux_3_klein:generate").unwrap(),
+        ("flux_3_klein".into(), "generate".into())
     );
 
     for bad in [
         "",
         "   ",
         ":generate",
-        "sdxl:",
+        "flux_3_klein:",
+        "sdxl/generate",
+        "sdxl:generate",
         "evil:exec",
         "demo_wasm:run",
         "self:invoke",
         "acme/evil/run",
-        "sdxl/nonexistent_entrypoint",
-        "../sdxl/generate",
+        "flux.3-klein/nonexistent_entrypoint",
+        "../flux.3-klein/generate",
     ] {
         assert!(
             resolve_builtin_target(bad).is_err(),

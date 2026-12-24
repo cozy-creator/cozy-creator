@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2320,9 +2320,23 @@ impl LoraAdapter {
                 overall_format = LoraFormat::Dora;
             }
 
+            let dup_err = |role: &str| {
+                Error::Weights(format!(
+                    "adapter {name:?} layer {:?} has duplicate {role} tensor ({raw_key:?})",
+                    parsed.target_module
+                ))
+            };
             match parsed.role {
-                LoraTensorRole::Down => entry.down = Some((shape, values)),
-                LoraTensorRole::Up => entry.up = Some((shape, values)),
+                LoraTensorRole::Down => {
+                    if entry.down.replace((shape, values)).is_some() {
+                        return Err(dup_err("down"));
+                    }
+                }
+                LoraTensorRole::Up => {
+                    if entry.up.replace((shape, values)).is_some() {
+                        return Err(dup_err("up"));
+                    }
+                }
                 LoraTensorRole::Alpha => {
                     if values.len() != 1 {
                         return Err(Error::Weights(format!(
@@ -2336,9 +2350,15 @@ impl LoraAdapter {
                             "adapter {name:?} tensor {raw_key:?}: non-finite alpha {a}"
                         )));
                     }
-                    entry.alpha = Some(a);
+                    if entry.alpha.replace(a).is_some() {
+                        return Err(dup_err("alpha"));
+                    }
                 }
-                LoraTensorRole::DoraMagnitude => entry.dora = Some(values),
+                LoraTensorRole::DoraMagnitude => {
+                    if entry.dora.replace(values).is_some() {
+                        return Err(dup_err("DoRA magnitude"));
+                    }
+                }
                 LoraTensorRole::HadaW1A
                 | LoraTensorRole::HadaW1B
                 | LoraTensorRole::HadaW2A
@@ -2440,6 +2460,9 @@ pub struct LoraSet {
     baked_modules: BTreeSet<String>,
     /// Secondary underscore-flattened index for Kohya key lookup on `baked_modules`.
     baked_underscore_modules: BTreeSet<String>,
+    /// [`Self::epoch_digest`], which reads every factor byte. Weight streaming asks for it once
+    /// per weight, so it is kept until `adapters` changes.
+    epoch_digest: OnceLock<LoraEpochDigest>,
 }
 
 impl LoraSet {
@@ -2453,10 +2476,11 @@ impl LoraSet {
 
     pub fn push(&mut self, adapter: LoraAdapter) {
         self.adapters.push(adapter);
+        self.epoch_digest = OnceLock::new();
     }
 
     pub fn with_adapter(mut self, adapter: LoraAdapter) -> Self {
-        self.adapters.push(adapter);
+        self.push(adapter);
         self
     }
 
@@ -2579,6 +2603,10 @@ impl LoraSet {
     /// Deterministic 256-bit content digest of all active (non-zero strength) adapters in this
     /// [`LoraSet`], keyed over ordered adapter names, strengths, and layer factor/DoRA contents.
     pub fn epoch_digest(&self) -> LoraEpochDigest {
+        *self.epoch_digest.get_or_init(|| self.hash_adapters())
+    }
+
+    fn hash_adapters(&self) -> LoraEpochDigest {
         let active_count = self.adapters.iter().filter(|ad| ad.strength != 0.0).count();
         if active_count == 0 {
             return LoraEpochDigest::ZERO;
@@ -4197,6 +4225,32 @@ mod tests {
             ),
         ]);
         assert!(LoraAdapter::from_safetensors_bytes("conflict", &conflicting_slots, 1.0).is_err());
+
+        // Duplicate Down/Up/Alpha/DoraMagnitude tensors for the same canonical module must be rejected
+        let a_b = [
+            ("blocks.0.to_q.lora_A.weight", "F32", vec![2, 4], f32_bytes(8)),
+            ("blocks.0.to_q.lora_B.weight", "F32", vec![4, 2], f32_bytes(8)),
+        ];
+        for (case, extra) in [
+            ("dup_down", vec![("transformer.blocks.0.to_q.lora_down.weight", "F32", vec![2, 4], f32_bytes(8))]),
+            ("dup_up", vec![("blocks.0.to_q.lora_up.weight", "F32", vec![4, 2], f32_bytes(8))]),
+            ("dup_alpha", vec![
+                ("blocks.0.to_q.alpha", "F32", vec![1], 4.0f32.to_le_bytes().to_vec()),
+                ("blocks.0.to_q.lora_alpha", "F32", vec![1], 8.0f32.to_le_bytes().to_vec()),
+            ]),
+            ("dup_dora", vec![
+                ("blocks.0.to_q.lora_magnitude_vector", "F32", vec![4], f32_bytes(4)),
+                ("blocks.0.to_q.dora_scale", "F32", vec![4], f32_bytes(4)),
+            ]),
+        ] {
+            let mut specs = a_b.to_vec();
+            specs.extend(extra);
+            let buf = build_safetensors(&specs);
+            assert!(
+                matches!(LoraAdapter::from_safetensors_bytes(case, &buf, 1.0), Err(Error::Weights(_))),
+                "{case} must fail with Error::Weights"
+            );
+        }
     }
 
     #[test]
@@ -5671,6 +5725,22 @@ mod tests {
         assert!(baked.unbaked_deltas_for("blk.0.qkv").is_empty());
         // Full `deltas_for` remains available for tracker/unbake accounting.
         assert_eq!(baked.deltas_for("blk.0.qkv").len(), 1);
+    }
+
+    #[test]
+    fn epoch_digest_is_kept_until_an_adapter_is_added() {
+        let style = make_test_lora_set("style", &["blk.0.qkv"], 1.0, false);
+        let detail = make_test_lora_set("detail", &["blk.1.qkv"], 0.5, false);
+        let mut grown = (*style).clone();
+        assert_eq!(grown.epoch_digest(), style.epoch_digest());
+        assert!(grown.epoch_digest.get().is_some());
+
+        grown.push(detail.adapters()[0].clone());
+        let fresh = LoraSet::empty()
+            .with_adapter(style.adapters()[0].clone())
+            .with_adapter(detail.adapters()[0].clone());
+        assert_eq!(grown.epoch_digest(), fresh.epoch_digest());
+        assert_ne!(grown.epoch_digest(), style.epoch_digest());
     }
 
     #[test]

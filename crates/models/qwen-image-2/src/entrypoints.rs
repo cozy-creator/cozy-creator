@@ -17,11 +17,10 @@ use strassen_components::vae::{
     QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
     qwen_image_vae_decode_packed_on_request, qwen_image_vae_encode_packed_on_request,
 };
-use strassen_llm::qwen3_vl::{
-    QWEN_IMAGE_2_SYS_PREFIX, format_qwen_image_2_prompt, qwen_image_2_encode,
-    qwen_image_2_raw_encode,
+use qwen_lm::qwen3_vl;
+use strassen_media::edit_frame::{
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
 };
-use strassen_media::edit_frame::{EditFrame, aspect_ratio_mismatches};
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
     STAGE_DECODING, STAGE_DENOISING, bytes_to_vae_bf16_nchw, compute_aspect_snapped_size,
@@ -39,7 +38,7 @@ use strassen_model::{
     ImageDitResolvedLayout, ImageDitVaeKind, ModelError, PddPlan, ResolvedImageRef,
     TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, image_dit_package, plan_image_dit_geometry,
-    prepare_conditioned_edit_frame_rgba, preserve_outpaint_rgba8, resolve_prepared_or,
+    prepare_conditioned_edit_frame_rgba_with_fill, preserve_outpaint_rgba8, resolve_prepared_or,
 };
 
 use crate::model::{forward_prefix, forward_step};
@@ -61,6 +60,13 @@ const QWEN2_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const QWEN2_REFERENCE_TARGET_AREA: f64 = (1024 * 1024) as f64;
 const QWEN2_REFERENCE_ALIGN: u32 = 32;
 const QWEN2_I2I_NOISE_DOMAIN: &str = "qwen-image-2.i2i-noise-stream/1:";
+/// Empirically proven Qwen-Image 2.1 outpaint strategy (`cl-1463`, 2026-12-23 GPU A/B):
+/// opaque `White` padded canvas dominates all 4 geometries (`SSIM=0.86/0.88/0.61/0.86`, zero bars,
+/// zero poster-frame hallucination, zero smear blobs) paired with post-decode `PixelPaste`.
+pub const QWEN2_OUTPAINT_STRATEGY: OutpaintStrategy = OutpaintStrategy::PaddedCanvas {
+    fill: OutpaintFill::White,
+};
+pub const QWEN2_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
 const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
     aspect_grid: QWEN2_SIZE_MULTIPLE,
     override_grid: QWEN2_SIZE_MULTIPLE,
@@ -70,6 +76,88 @@ const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
     max_pixels: QWEN2_MAX_PIXELS,
     patch_px: QWEN2_VAE_SCALE_FACTOR,
 };
+
+/// Canonical Qwen-Image 2.1 ChatML system prefix dropped from conditioning hidden states.
+pub const QWEN_IMAGE_2_SYS_PREFIX: &str =
+    "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+
+/// Canonical Qwen-Image 2.1 tap selection: pre-final-norm (`l_out-35` on 36-layer 8B/4B).
+pub fn qwen_image_2_taps(num_layers: u32) -> Taps {
+    if num_layers == 0 {
+        Taps::pre_final_norm()
+    } else {
+        Taps::single(Tap::BlockOut(num_layers - 1))
+    }
+}
+
+/// Format a prompt + `num_images` ordered reference images into the exact Qwen-Image 2.1 ChatML
+/// template (`QWEN_IMAGE_2_SYS_PREFIX` + `<|im_start|>user\n<image1><__media__>...{body}<|im_end|>\n<|im_start|>assistant\n`).
+pub fn format_qwen_image_2_prompt(prompt: &str, num_images: usize) -> String {
+    let body = if prompt.is_empty() { " " } else { prompt };
+    if num_images == 0 {
+        if prompt.starts_with(QWEN_IMAGE_2_SYS_PREFIX) {
+            return prompt.to_owned();
+        }
+        return format!(
+            "{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n{body}<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+    let mut out = String::with_capacity(
+        QWEN_IMAGE_2_SYS_PREFIX.len() + num_images * 24 + body.len() + 48,
+    );
+    out.push_str(QWEN_IMAGE_2_SYS_PREFIX);
+    out.push_str("<|im_start|>user\n");
+    for pic_idx in 1..=num_images {
+        if pic_idx > 1 {
+            out.push(' ');
+        }
+        out.push_str(&format!("<image{pic_idx}><__media__>"));
+    }
+    out.push_str(body);
+    out.push_str("<|im_end|>\n<|im_start|>assistant\n");
+    out
+}
+
+/// Build an on-device raw Qwen-Image 2.1 [`TextEncode`] specification from a pre-formatted
+/// [`format_qwen_image_2_prompt`] string, preserving exact system-prefix drop, assistant suffix,
+/// ordered `<imageN><__media__>` framing, `image_pad_mask`, and `Tap::PreFinalNorm`.
+pub fn qwen_image_2_raw_encode<'a>(
+    formatted_prompt: &'a str,
+    media: &'a [Media],
+    drop_prefix: u32,
+    num_layers: u32,
+) -> TextEncode<'a> {
+    TextEncode::raw(&qwen3_vl::MODEL, formatted_prompt)
+        .with_media(media)
+        .with_taps(qwen_image_2_taps(num_layers))
+        .with_special(false, true)
+        .with_drop_prefix(drop_prefix)
+        .with_overflow(if media.is_empty() {
+            Overflow::Truncate
+        } else {
+            Overflow::Fail
+        })
+}
+
+/// Build a canonical Qwen-Image 2.1 [`TextEncode`] specification preserving ordered multi-reference
+/// media, system-prefix drop, and pre-final-norm tap.
+pub fn qwen_image_2_encode<'a>(
+    prompt: &'a str,
+    media: &'a [Media],
+    system_prompt: Option<&'a str>,
+    drop_prefix: u32,
+    num_layers: u32,
+) -> TextEncode<'a> {
+    let mut enc = TextEncode::chat(&qwen3_vl::MODEL, prompt)
+        .with_media(media)
+        .with_taps(qwen_image_2_taps(num_layers))
+        .with_special(false, true)
+        .with_drop_prefix(drop_prefix);
+    if let Some(sys) = system_prompt {
+        enc = enc.with_system(sys, true);
+    }
+    enc
+}
 
 // ============================================================================
 // Public Domain Helpers
@@ -237,8 +325,14 @@ async fn run_qwen2_entrypoint<'r>(
         let (vlm_rgb, vae_rgba) = if let Some(ef) = active_primary_edit_frame(
             idx, layout.upscale, layout.has_edit_target, edit_frame, (w, h), (eff_w, eff_h),
         ) {
-            let framed = prepare_conditioned_edit_frame_rgba(
-                &rgba, (w, h), (eff_w, eff_h), (tw, th), &ef, layout.has_edit_target, "qwen_image_2",
+            let fill = match QWEN2_OUTPAINT_STRATEGY {
+                OutpaintStrategy::PaddedCanvas { fill } => fill,
+                _ => OutpaintFill::White,
+            };
+            let framed = prepare_conditioned_edit_frame_rgba_with_fill(
+                &rgba, (w, h), (eff_w, eff_h), (tw, th), &ef,
+                layout.has_edit_target && QWEN2_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste,
+                fill, "qwen_image_2",
             )?;
             outpaint_mask = framed.outpaint_mask;
             if framed.edit_source.is_some() {
@@ -395,7 +489,7 @@ async fn run_qwen2_entrypoint<'r>(
         "Qwen-Image 2.1 pure #[entrypoint] stage timings"
     );
     req.set_output_meta("steps", serde_json::json!(actual_steps));
-    finish_rgba8_webp_output(req, rgba, out_w, out_h, None, false).await
+    finish_rgba8_webp_output(req, rgba, out_w, out_h, None).await
 }
 
 // ============================================================================

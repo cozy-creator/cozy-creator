@@ -5,7 +5,9 @@ mod convert;
 mod quantize;
 mod writer;
 
-pub use convert::{convert_to_cozytensors, ConversionControl, Convert, ConvertProgress};
+pub use convert::ConversionControl;
+#[cfg(feature = "import")]
+pub use convert::{convert_to_cozytensors, Convert, ConvertProgress};
 pub use quantize::{
     preview_quantization, quantization_implementation, FitDetails, MeasuredTensor, Normalization,
     NormalizationResult, NormalizeBf16Tensor, PlannedTensor, Preview, Quantization,
@@ -18,16 +20,24 @@ pub use tensorfs::session::{
     Endpoint, Fetched, HeaderMap, LoadOutcome, LoadPlan, LoadPolicy, LoadProgress, LoadTicket,
     Open, Progress, Read, ReadInto, Ready, Ref, Request, TokenProvider,
 };
-pub(crate) use tensorfs::session::{from_native, NativeProvider};
+pub(crate) use tensorfs::session::from_native;
+#[cfg(feature = "import")]
+pub(crate) use tensorfs::session::NativeProvider;
 pub(crate) use tensorfs::store::Selection;
 
+#[cfg(feature = "import")]
 use std::collections::BTreeMap;
+#[cfg(feature = "import")]
 use std::fs;
+#[cfg(feature = "import")]
 use std::path::{Path, PathBuf};
 
-use crate::failure::{fail, Kind, Result};
+#[cfg(feature = "import")]
+use crate::failure::{fail, Kind};
+use crate::failure::Result;
 
 /// Output format supported by [`materialize_checkpoint`].
+#[cfg(feature = "import")]
 #[derive(Clone, Copy, Debug)]
 pub enum Format {
     Safetensors,
@@ -59,6 +69,7 @@ pub async fn repack_checkpoint_session(
 }
 
 /// Download `checkpoint` and its repo files, then export to `dir` in `format`.
+#[cfg(feature = "import")]
 pub async fn materialize_checkpoint(
     checkpoint: &Checkpoint,
     dir: &Path,
@@ -123,6 +134,7 @@ pub async fn materialize_checkpoint(
 
 /// Export selected tensor `keys` from `component` into a single canonical `.safetensors` file
 /// at `dest`, verifying the written bytes with [`crate::tables::inspect_side_file_bytes`].
+#[cfg(feature = "import")]
 pub fn export_safetensors_selected(
     checkpoint: &Checkpoint,
     component: &str,

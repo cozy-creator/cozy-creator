@@ -1,0 +1,325 @@
+// Declarative canvas keyboard shortcut dispatch table and clipboard copy/paste handlers (#4650 §3.1).
+import { type RefObject, useEffect, useRef } from "react"
+import type { Client } from "../../api/client"
+import type { Board } from "../board/Board"
+import { type CanvasStore, placingOf } from "../CanvasStore"
+import { copyBoxes, ownCopy } from "../copy"
+import { isFocusedRenameShortcut } from "../focusedRename"
+import type { Placer } from "../place"
+import { shownOf, viewedFailedVersion } from "../shown"
+
+const typing = (target: EventTarget | null) =>
+  target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+
+/** A field with words in it, which keeps its own undo. */
+const words = (target: EventTarget | null) =>
+  target instanceof HTMLElement &&
+  (target.isContentEditable ||
+    target.tagName === "TEXTAREA" ||
+    (target instanceof HTMLInputElement &&
+      ["text", "search", "url", "email", "number", "password", "tel"].includes(target.type)))
+
+export interface UseCanvasShortcutsOptions {
+  active: boolean
+  comparing: boolean
+  store: CanvasStore
+  client: Client
+  flow: Board
+  placer: Placer
+  pointer: RefObject<{ x: number; y: number } | null>
+  visibleCentre: () => { x: number; y: number }
+  chosen: () => string[]
+  selectOnly: (names: string[]) => void
+  isHoming: () => boolean
+  leaveHere: () => void
+  zoomTo: (zoom: number) => void
+  zoomBy: (by: 1 | -1) => void
+  fit: () => void
+  fitSelected: () => void
+}
+
+interface ShortcutContext {
+  readonly event: KeyboardEvent
+  readonly command: boolean
+  readonly letter: string
+  readonly here: string | undefined
+  readonly typingTarget: boolean
+  readonly wordsTarget: boolean
+  readonly transitioning: boolean
+  readonly store: CanvasStore
+  readonly flow: Board
+  readonly chosen: () => string[]
+  readonly leaveHere: () => void
+  readonly zoomTo: (zoom: number) => void
+  readonly zoomBy: (by: 1 | -1) => void
+  readonly fit: () => void
+  readonly fitSelected: () => void
+  readonly stepTakes: (name: string, event: KeyboardEvent) => boolean
+}
+
+interface ShortcutEntry {
+  readonly id: string
+  /** Permitted while gliding into or back from Focus (e.g. Escape to cancel Focus entry). */
+  readonly allowWhileTransitioning?: boolean
+  /** Permitted when focus is inside a form control/input (entry applies its own narrower guard). */
+  readonly allowWhileTyping?: boolean
+  readonly match: (ctx: ShortcutContext) => boolean
+  /** Return `false` only if the event was not handled and dispatch should continue. */
+  readonly run: (ctx: ShortcutContext) => boolean | void
+}
+
+/** Single guard predicate applied to every declarative shortcut entry. */
+function shortcutContext(entry: ShortcutEntry, ctx: ShortcutContext): boolean {
+  if (ctx.event.defaultPrevented) return false
+  if (ctx.transitioning && !entry.allowWhileTransitioning) return false
+  if (ctx.typingTarget && !entry.allowWhileTyping) return false
+  return entry.match(ctx)
+}
+
+const SHORTCUTS: readonly ShortcutEntry[] = [
+  {
+    id: "escape-focus",
+    allowWhileTransitioning: true,
+    allowWhileTyping: true,
+    // Bubbling up to here: a name field or the names offered in a text has taken its own Esc, and a menu goes first.
+    match: (ctx) =>
+      ctx.event.key === "Escape" &&
+      Boolean(ctx.here) &&
+      !ctx.store.menu.get() &&
+      ctx.store.get(ctx.here!)?.ui.draftName === undefined,
+    run: (ctx) => {
+      ctx.leaveHere()
+    },
+  },
+  {
+    id: "undo-redo",
+    allowWhileTyping: true,
+    // Undo and redo are the project's, but in a field with words in it, which keeps its own.
+    match: (ctx) => ctx.command && !ctx.event.altKey && (ctx.letter === "z" || ctx.letter === "y") && !ctx.wordsTarget,
+    run: (ctx) => {
+      ctx.event.preventDefault()
+      if (ctx.letter === "y" || ctx.event.shiftKey) ctx.store.redo()
+      else ctx.store.undo()
+    },
+  },
+  {
+    id: "focused-rename",
+    match: (ctx) => Boolean(ctx.here) && isFocusedRenameShortcut(ctx.event),
+    run: (ctx) => {
+      ctx.event.preventDefault()
+      ctx.store.openName(ctx.here!)
+    },
+  },
+  {
+    id: "step-takes",
+    match: (ctx) => Boolean(ctx.here) && ["ArrowLeft", "ArrowRight", "Enter"].includes(ctx.event.key),
+    run: (ctx) => ctx.stepTakes(ctx.here!, ctx.event),
+  },
+  {
+    id: "escape-canvas",
+    match: (ctx) => ctx.event.key === "Escape",
+    run: (ctx) => {
+      ctx.store.menu.set(null)
+      for (const node of ctx.flow.getNodes()) {
+        const placing = placingOf(ctx.store.get(node.data.name))
+        if (node.selected && placing && placing.stage !== "adding") ctx.store.cancel(node.data.name)
+      }
+      ctx.flow.replaceNodes(ctx.flow.getNodes().map((node) => (node.selected ? { ...node, selected: false } : node)))
+    },
+  },
+  {
+    id: "delete-or-backspace",
+    // What's selected goes, with Undo; inside Focus require Delete or Cmd/Ctrl+Backspace so an accidental Backspace never deletes the box. A take goes by its own ✕ or menu.
+    match: (ctx) =>
+      ctx.event.key === "Delete" ||
+      (ctx.event.key === "Backspace" && (ctx.here ? ctx.command : !ctx.command)),
+    run: (ctx) => {
+      const names = ctx.here ? [ctx.here] : ctx.chosen()
+      if (!names.length) return
+      ctx.event.preventDefault()
+      if (ctx.here) ctx.leaveHere()
+      ctx.store.remove(names)
+    },
+  },
+  {
+    id: "duplicate",
+    // Duplicate, as in Figma, and never the browser's bookmark: what's selected, else the box worked on.
+    match: (ctx) => ctx.command && !ctx.event.altKey && !ctx.event.shiftKey && ctx.letter === "d",
+    run: (ctx) => {
+      ctx.event.preventDefault()
+      ctx.store.ports.duplicate(ctx.here ? [ctx.here] : ctx.chosen())
+    },
+  },
+  {
+    id: "select-all",
+    match: (ctx) => ctx.command && ctx.letter === "a",
+    run: (ctx) => {
+      ctx.event.preventDefault()
+      ctx.flow.replaceNodes(ctx.flow.getNodes().map((node) => ({ ...node, selected: true })))
+    },
+  },
+  {
+    id: "zoom-100",
+    match: (ctx) =>
+      (ctx.command && ctx.event.key === "0") || (!ctx.command && ctx.event.shiftKey && ctx.event.code === "Digit0"),
+    run: (ctx) => {
+      ctx.event.preventDefault()
+      ctx.zoomTo(1)
+    },
+  },
+  {
+    id: "zoom-in",
+    match: (ctx) => ctx.event.key === "=" || ctx.event.key === "+",
+    run: (ctx) => {
+      ctx.event.preventDefault()
+      ctx.zoomBy(1)
+    },
+  },
+  {
+    id: "zoom-out",
+    match: (ctx) => ctx.event.key === "-" || ctx.event.key === "_",
+    run: (ctx) => {
+      ctx.event.preventDefault()
+      ctx.zoomBy(-1)
+    },
+  },
+  {
+    id: "zoom-fit",
+    match: (ctx) =>
+      !ctx.command &&
+      ((ctx.event.key === "f" && !ctx.event.altKey && !ctx.event.shiftKey && !ctx.store.focusedName.get()) ||
+        (ctx.event.shiftKey && ctx.event.code === "Digit1")),
+    run: (ctx) => {
+      ctx.fit()
+    },
+  },
+  {
+    id: "zoom-fit-selected",
+    match: (ctx) => !ctx.command && ctx.event.shiftKey && ctx.event.code === "Digit2",
+    run: (ctx) => {
+      ctx.fitSelected()
+    },
+  },
+]
+
+export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
+  const { active, comparing } = options
+  const latest = useRef(options)
+  latest.current = options
+  const scrollRaf = useRef(0)
+
+  useEffect(() => {
+    if (!active || comparing) return
+
+    /** On a box's picture, the arrows walk its row one take at a time, and Enter approves the one showing, or unapproves it. */
+    const stepTakes = (name: string, event: KeyboardEvent): boolean => {
+      const { store } = latest.current
+      const view = store.get(name)
+      const asset = view?.asset
+      if (
+        !view ||
+        !asset ||
+        view.ui.hereWords ||
+        event.target instanceof HTMLSelectElement ||
+        !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)
+      ) {
+        return false
+      }
+      // Enter on a focused control presses it (Rename, Render, a menu's item): it never steps or edits a take (cl-1053).
+      if (
+        event.key === "Enter" &&
+        event.target instanceof Element &&
+        event.target.closest("button, a[href], [role=button], [role=menuitem], [role=option], [role=tab]")
+      ) {
+        return false
+      }
+      const row = asset.kind === "image" ? [...(asset.prefixes ?? [])] : [...(asset.prefixes ?? [])].reverse()
+      const currentNumber = shownOf(view)?.number ?? viewedFailedVersion(view)?.number
+      const at = row.findIndex((version) => version.number === currentNumber)
+      if (at < 0) return false
+      event.preventDefault()
+      if (event.key === "Enter") {
+        if (row[at].failure) return true
+        if (asset.kind === "image") store.beginImageEdit(name)
+        else store.toggleApproved(name, row[at].number)
+        return true
+      }
+      const next = row[at + (event.key === "ArrowLeft" ? -1 : 1)]
+      if (next) {
+        store.pickTake(name, next.number)
+        cancelAnimationFrame(scrollRaf.current)
+        scrollRaf.current = requestAnimationFrame(() => {
+          scrollRaf.current = 0
+          document.querySelector(".card.here .take.on")?.scrollIntoView({ block: "nearest", inline: "nearest" })
+        })
+      }
+      return true
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      const cur = latest.current
+      const ctx: ShortcutContext = {
+        event,
+        command: event.metaKey || event.ctrlKey,
+        letter: event.key.toLowerCase(),
+        here: cur.store.inPlace?.name,
+        typingTarget: typing(event.target),
+        wordsTarget: words(event.target),
+        transitioning: Boolean(cur.store.focusEntering.get() || cur.isHoming()),
+        store: cur.store,
+        flow: cur.flow,
+        chosen: cur.chosen,
+        leaveHere: cur.leaveHere,
+        zoomTo: cur.zoomTo,
+        zoomBy: cur.zoomBy,
+        fit: cur.fit,
+        fitSelected: cur.fitSelected,
+        stepTakes,
+      }
+      for (const entry of SHORTCUTS) {
+        if (!shortcutContext(entry, ctx)) continue
+        if (entry.run(ctx) !== false) return
+      }
+    }
+
+    // A text copies and pastes its own, and so does any selection of words on the page.
+    // A paste into review must never add a version to the underlying focused image (guarded by `comparing`).
+    const onCopy = (event: ClipboardEvent) => {
+      if (typing(event.target) || !event.clipboardData || !document.getSelection()?.isCollapsed) return
+      const { store, client, chosen } = latest.current
+      const here = store.inPlace?.name
+      if (copyBoxes(store, client, here ? [here] : chosen(), event.clipboardData)) event.preventDefault()
+    }
+
+    const onPaste = (event: ClipboardEvent) => {
+      const data = event.clipboardData
+      if (typing(event.target) || !data) return
+      const { store, flow, placer, pointer, visibleCentre, selectOnly } = latest.current
+      const own = ownCopy(store, data)
+      const files = [...data.files].filter((file) => file.type.startsWith("image/"))
+      if (!own && !files.length) return
+      event.preventDefault()
+      const here = store.inPlace?.name
+      // On a picture with no tool, a picture is its next version.
+      const joins = here && store.joins(here) && !store.get(here)?.ui.hereWords ? here : null
+      // At the pointer when it's on the canvas, else beside what was copied, as in Figma.
+      const point = pointer.current ? flow.screenToWorld(pointer.current) : null
+      const one = own?.length === 1 ? own[0] : null
+      if (joins && one && "file" in one && one.file.from !== joins) store.takePicture(joins, one.file)
+      else if (own) selectOnly(placer.paste(own, point))
+      else if (joins) placer.join(files, joins)
+      else placer.pasteFiles(files, point ?? visibleCentre())
+    }
+
+    window.addEventListener("keydown", onKeyDown)
+    window.addEventListener("copy", onCopy)
+    window.addEventListener("paste", onPaste)
+    return () => {
+      window.removeEventListener("keydown", onKeyDown)
+      window.removeEventListener("copy", onCopy)
+      window.removeEventListener("paste", onPaste)
+      cancelAnimationFrame(scrollRaf.current)
+      scrollRaf.current = 0
+    }
+  }, [active, comparing])
+}

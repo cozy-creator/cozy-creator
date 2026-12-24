@@ -21,7 +21,7 @@ use crate::exec::graph::{
 use crate::exec::planner::{ArenaSlice, ResidencyMode, ScheduleOp, SlotRef};
 use crate::v1::nn::ggml::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
 
-use super::{ScheduleOptPlan, ranges_overlap};
+use super::{ScheduleAnalysis, ScheduleOptPlan, ranges_overlap};
 
 /// Estimated `FullResident` optional decode scratch capacities derived purely from `(graph, schedule)`.
 ///
@@ -828,11 +828,40 @@ pub fn plan_decode_fusions(
     base: &ScheduleOptPlan,
     planned_quant_scratch_bytes: u64,
 ) -> DecodeFusionPlan {
-    let mut opt = DecodeFusionPlan::default();
     if start_op >= end_op || end_op > schedule.len() {
-        return opt;
+        return DecodeFusionPlan::default();
     }
+    plan_analyzed_fusions(
+        &ScheduleAnalysis::new(graph, schedule),
+        residency_mode,
+        start_op,
+        end_op,
+        base,
+        planned_quant_scratch_bytes,
+    )
+}
 
+#[allow(clippy::type_complexity)]
+pub(super) fn plan_analyzed_fusions(
+    analysis: &ScheduleAnalysis<'_>,
+    residency_mode: ResidencyMode,
+    start_op: usize,
+    end_op: usize,
+    base: &ScheduleOptPlan,
+    planned_quant_scratch_bytes: u64,
+) -> DecodeFusionPlan {
+    let graph = analysis.graph;
+    let schedule = analysis.schedule;
+    let ScheduleAnalysis {
+        graph_inputs,
+        graph_outputs,
+        producer,
+        consumers,
+        last_use,
+        silu_mul_inputs,
+        ..
+    } = analysis;
+    let mut opt = DecodeFusionPlan::default();
     let is_full_resident = residency_mode == ResidencyMode::FullResident;
     let scratch_plan = if is_full_resident {
         estimate_full_resident_decode_scratch(graph, schedule)
@@ -849,37 +878,6 @@ pub fn plan_decode_fusions(
     let mut f32_full_attn_by_val: BTreeMap<ValId, usize> = BTreeMap::new();
     let mut f32_full_attn_by_skip_op: BTreeMap<usize, usize> = BTreeMap::new();
 
-    let graph_inputs: BTreeSet<ValId> = graph.inputs.iter().copied().collect();
-    let graph_outputs: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
-
-    let mut producer: BTreeMap<ValId, usize> = BTreeMap::new();
-    let mut consumers: BTreeMap<ValId, Vec<usize>> = BTreeMap::new();
-    let mut last_use: BTreeMap<ValId, usize> = BTreeMap::new();
-    let mut silu_mul_inputs: BTreeSet<ValId> = BTreeSet::new();
-    for (idx, op) in schedule.iter().enumerate() {
-        if let ScheduleOp::ComputeNode { node_id, .. } = op
-            && let Some(node) = graph.node(*node_id)
-        {
-            if matches!(node.op, OpKind::SiluMul) {
-                for &v in &node.inputs {
-                    silu_mul_inputs.insert(v);
-                }
-            }
-            for &v in &node.inputs {
-                consumers.entry(v).or_default().push(idx);
-                last_use
-                    .entry(v)
-                    .and_modify(|e| *e = (*e).max(idx))
-                    .or_insert(idx);
-            }
-            for &v in &node.outputs {
-                producer.insert(v, idx);
-                if graph_outputs.contains(&v) {
-                    last_use.insert(v, schedule.len());
-                }
-            }
-        }
-    }
     let in_range = |op_i: usize| op_i >= start_op && op_i < end_op;
 
     #[allow(clippy::type_complexity)]
@@ -1433,9 +1431,9 @@ pub fn plan_decode_fusions(
                     base,
                     &all_skip_ops,
                     &reshape_aliases,
-                    &consumers,
-                    &last_use,
-                    &graph_outputs,
+                    consumers,
+                    last_use,
+                    graph_outputs,
                     out_val,
                     max_lu,
                 ) else {

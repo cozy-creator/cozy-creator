@@ -4,7 +4,6 @@
 //! verification, quantization lane helpers, and [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -573,18 +572,9 @@ pub fn looks_like_ideogram46_component(component: &Component) -> bool {
         && has("final_layer.adaln_modulation.weight")
 }
 
-/// Per-tensor quantization lane assignment for Ideogram 4.6 dev (`bf16`, `int8.convrot`, `fp8`).
-///
-/// Both `emb_dim = 4608` (`18 * 256`) and `intermediate_size = 12288` (`48 * 256`) are exact
-/// multiples of ConvRot group size `256`, so all 34 blocks' attention (`to_q`/`to_k`/`to_v`/
-/// `to_out.0` or `qkv`/`o`) and SwiGLU FFN (`w1`/`w2`/`w3`) weights quantize cleanly under
-/// `int8.convrot` and `fp8.rowwise`, while embedders, `adaln_modulation`, norms, and `final_layer`
-/// remain BF16.
-pub fn ideogram46_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
-    if !key.ends_with(".weight") {
-        return QuantLane::Bf16;
-    }
-    let is_block_linear = key.starts_with("layers.")
+/// Whether an Ideogram 4.6 transformer tensor key is a quantizable block linear weight.
+pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
+    key.starts_with("layers.")
         && (key.ends_with(".attention.to_q.weight")
             || key.ends_with(".attention.to_k.weight")
             || key.ends_with(".attention.to_v.weight")
@@ -593,12 +583,7 @@ pub fn ideogram46_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLan
             || key.ends_with(".attention.o.weight")
             || key.ends_with(".feed_forward.w1.weight")
             || key.ends_with(".feed_forward.w2.weight")
-            || key.ends_with(".feed_forward.w3.weight"));
-    match checkpoint_lane {
-        QuantLane::Bf16 | QuantLane::Fp16 => QuantLane::Bf16,
-        other if is_block_linear => other,
-        _ => QuantLane::Bf16,
-    }
+            || key.ends_with(".feed_forward.w3.weight"))
 }
 
 /// Verify bijective tensor-key + shape equality between `model.expected_tensors()` and the

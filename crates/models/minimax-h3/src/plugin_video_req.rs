@@ -22,10 +22,12 @@ use cozy_plugin_spec::{AspectRatio, MediaKind, PromptReference, StagedMedia};
 use steppe_h3_video::SteppeUpscaleOptions;
 use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
 use strassen::{DenoiseGeometry, Error, Result, SmArch};
+use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::Mp4Reader;
 use strassen_model::{
-    EntrypointPrepareHints, ModelError, Result as ModelResult, TextEncodeRefMedia,
-    TextEncodeRequest, TextEncodeVideoClip,
+    EntrypointPrepareHints, ModelError, Result as ModelResult, TextEncodeVideoClip,
+    parse_positive_canvas_pair, parse_quality_profile, resolve_attention_policy_with_override,
+    validate_time_range,
 };
 use tensorfs::sha256::hex_digest;
 
@@ -45,24 +47,23 @@ use crate::{
     audio_latent_num_frames, frames_for_duration, resolve_canvas_size, video_latent_num_frames,
 };
 
-/// Default video duration in seconds when omitted from the request payload.
 pub const H3_DEFAULT_DURATION_S: u32 = 5;
-/// Default full denoising steps for MiniMax-H3 (Owner decision 2026-12-13).
 pub const H3_DEFAULT_FULL_STEPS: usize = 30;
-/// Default PDD-8 Turbo denoising steps for MiniMax-H3.
 pub const H3_DEFAULT_TURBO_STEPS: usize = 8;
-/// Default reference image short edge for Ref2VA standard/draft profiles (`h3.py`).
 pub const H3_DEFAULT_REF_IMAGE_SHORT_EDGE: u32 = 1024;
-/// Default start noise strength for `minimax-h3/upscale`.
 pub const H3_UPSCALE_DEFAULT_STRENGTH: f64 = 0.7;
 
-/// Input media source carried in a prepared MiniMax-H3 request (already-resolved Engine staged
-/// path, or internal in-memory buffers for Orbit orchestration and tests).
+const H3_FRAME_GRID: FrameGrid = FrameGrid::new(
+    H3_FRAMES_PER_CHUNK,
+    H3_LATENTS_PER_CHUNK,
+    H3_MIN_FRAMES,
+    H3_MAX_FRAMES,
+);
+
+/// Input media source carried in a prepared MiniMax-H3 request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaSource {
-    /// Unresolved reference during `PrepareRequest` before `Invoke.inputs` arrives.
     Ref { field: String, value: String },
-    /// Staged path resolved once at the runtime boundary from `Invoke.inputs`.
     Staged(PathBuf),
     /// First visible RGB frame of this edit's aligned guide. Resolved once at decode time.
     PlateOpening,
@@ -74,7 +75,6 @@ pub enum MediaSource {
     InlineVideo {
         width: u32,
         height: u32,
-        /// Tightly-packed RGB8 frames (`num_frames * height * width * 3`).
         rgb_frames: Vec<u8>,
         num_frames: usize,
         fps: f64,
@@ -89,19 +89,16 @@ pub enum MediaSource {
 }
 
 impl MediaSource {
-    /// Construct from a boundary-decoded [`StagedMedia`] handle (resolved in-place on `Invoke`).
     pub fn from_staged_media(field: &str, media: &StagedMedia) -> Self {
-        if let Some(path) = media.resolved().and_then(|r| r.path()) {
-            Self::Staged(path.to_path_buf())
-        } else {
-            Self::Ref {
+        match media.resolved().and_then(|r| r.path()) {
+            Some(path) => Self::Staged(path.to_path_buf()),
+            None => Self::Ref {
                 field: field.to_owned(),
                 value: media.id().to_owned(),
-            }
+            },
         }
     }
 
-    /// Probe image `(width, height)` from inline RGB or a staged image file without full decode.
     pub fn probe_image_dimensions(&self) -> Option<(u32, u32)> {
         match self {
             Self::InlineRgb { width, height, .. } => {
@@ -113,7 +110,6 @@ impl MediaSource {
         }
     }
 
-    /// Probe video `(width, height)` from inline video or a staged MP4 file.
     pub fn probe_video_dimensions(&self) -> Option<(u32, u32)> {
         match self {
             Self::InlineVideo { width, height, .. } => {
@@ -126,57 +122,17 @@ impl MediaSource {
         }
     }
 
-    /// Probe video total frame count on H3's 24 fps presentation clock, returning
-    /// `(frames_at_24fps, is_exact_24fps_count)`.
+    /// Probe video total frame count on H3's 24 fps presentation clock.
     pub fn probe_video_24fps_frame_count(&self) -> Option<(usize, bool)> {
         match self {
             Self::InlineVideo {
                 num_frames, fps, ..
-            } => {
-                if *num_frames == 0 {
-                    return None;
-                }
-                if !fps.is_finite() || *fps <= 0.0 || (*fps - f64::from(H3_FPS)).abs() <= 0.05 {
-                    Some((*num_frames, true))
-                } else {
-                    let frames = (((*num_frames as f64) / *fps) * f64::from(H3_FPS))
-                        .round()
-                        .max(1.0) as usize;
-                    Some((frames, false))
-                }
-            }
-            Self::Staged(path) => {
-                let probe = Mp4Reader::probe(path).ok()?;
-                let fps = probe.fps();
-                if fps.is_finite()
-                    && (fps - f64::from(H3_FPS)).abs() <= 0.05
-                    && let Some(fc) = probe.frame_count
-                    && fc > 0
-                {
-                    return Some((fc as usize, true));
-                }
-                if let Some(dur) = probe.duration_secs
-                    && dur.is_finite()
-                    && dur > 0.0
-                {
-                    let frames = (dur * f64::from(H3_FPS)).round().max(1.0) as usize;
-                    return Some((frames, false));
-                }
-                if let Some(fc) = probe.frame_count
-                    && fc > 0
-                    && fps.is_finite()
-                    && fps > 0.0
-                {
-                    let frames = (((fc as f64) / fps) * f64::from(H3_FPS)).round().max(1.0) as usize;
-                    return Some((frames, false));
-                }
-                None
-            }
+            } => resample_frame_count_at_fps(*num_frames, *fps, H3_FPS),
+            Self::Staged(path) => Mp4Reader::probe(path).ok()?.frame_count_at_fps(H3_FPS),
             _ => None,
         }
     }
 
-    /// Probe whether a video source carries a non-empty audio track (`None` when unprobed).
     pub fn probe_video_has_audio(&self) -> Option<bool> {
         match self {
             Self::InlineVideo { audio_stereo, .. } => Some(
@@ -190,16 +146,13 @@ impl MediaSource {
     }
 }
 
-/// Ordered reference entry in a prepared [`MinimaxH3Request`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3ReferenceInput {
     pub kind: RefKind,
     pub source: MediaSource,
-    /// Optional explicit flag for whether a video reference carries audio (probed if `None`).
     pub has_audio: Option<bool>,
 }
 
-/// User or plate LoRA adapter descriptor from a MiniMax-H3 request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H3LoraRequest {
     pub name: String,
@@ -209,7 +162,6 @@ pub struct H3LoraRequest {
     pub kind: H3AdapterKind,
 }
 
-/// Continuation (`AVContext` v3) request parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContinuationRequest {
     pub source: MediaSource,
@@ -217,7 +169,6 @@ pub struct ContinuationRequest {
     pub carry_audio: bool,
 }
 
-/// Retake (`[start_s, end_s]`) request parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetakeRequest {
     pub start_s: f64,
@@ -226,7 +177,6 @@ pub struct RetakeRequest {
     pub suffix_context: Option<MediaSource>,
 }
 
-/// Validated `minimax-h3/generate` `pickup` continuation (`{ take: { file, latents, own }, out_frame }`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickupRequest {
     pub take_video: Option<MediaSource>,
@@ -240,15 +190,12 @@ pub struct PickupRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinimaxH3Request {
     pub prompt: String,
-    /// Prompt after exact-case plate trigger injection (identical to `prompt` if `plate` is `None`).
     pub effective_prompt: String,
     pub references: Vec<H3ReferenceInput>,
     pub first_frame: Option<MediaSource>,
     pub last_frame: Option<MediaSource>,
     pub plate: Option<PlateMode>,
     pub guide_video: Option<MediaSource>,
-    /// A video edit reference is moved into `guide_video` during binding. A
-    /// dedicated plate or source video uses the same slot without being a reference.
     pub has_ref_anchor: bool,
     pub continuation: Option<ContinuationRequest>,
     pub pickup: Option<PickupRequest>,
@@ -256,46 +203,30 @@ pub struct MinimaxH3Request {
     pub turbo: bool,
     pub duration_s: u32,
     pub num_frames: u32,
-    /// Whether the caller explicitly pinned `duration_s` / `duration` or `num_frames` / `frames`.
     pub explicit_duration: bool,
     pub width: u32,
     pub height: u32,
     pub aspect_ratio: Option<String>,
-    /// Whether the caller explicitly pinned `aspect_ratio`, `width`, or `height`.
     pub explicit_dimensions: bool,
     pub steps: usize,
     pub seed: u64,
-    /// Runtime LoRAs populated strictly from trusted internal bindings (e.g. Orbit's worker-extracted
-    /// `orb360` LoRA slot); never populated from raw filesystem paths in request JSON.
     pub loras: Vec<H3LoraRequest>,
     pub export_av_context: bool,
     pub successor_carry_frames: u32,
     pub successor_carry_audio: bool,
-    /// Optional Steppe-H3-Video latent 2× spatial / 2× temporal upscaling applied directly to
-    /// normalized `[1, 24, T, H, W]` video latents right before `H3ViTDecoder`.
     pub steppe_upscale: Option<SteppeUpscaleOptions>,
-    /// Quality-to-speed inference profile (`exact | quality | fast [default] | aggressive`).
-    /// Owner decision (2026-12-11): defaults to `Fast` (4+4 Sol on Turbo, 10+20 on Regular).
     pub profile: InferenceProfile,
-    /// Optional explicit attention backend override (populated by host envelope on Invoke).
     pub attention_backend: Option<AttentionBackend>,
-    /// Non-fatal prompt/reference normalization warnings emitted during request preparation.
     pub warnings: Vec<String>,
 }
 
-/// Resolve default `(duration_s, num_frames)` for a plate edit when `duration_s` is omitted:
-/// probe the plate's 24 fps frame count and clamp onto H3's `17n + 5` grid
-/// (`H3_MIN_FRAMES..=H3_MAX_FRAMES`), falling back to `(H3_MAX_DURATION_S, H3_MAX_FRAMES)` only
-/// when the plate is not yet staged or unreadable.
 pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) -> (u32, u32) {
     if let Some((probed_frames, _exact)) =
         guide_video.and_then(MediaSource::probe_video_24fps_frame_count)
         && let Ok(probed_u32) = u32::try_from(probed_frames)
         && probed_u32 > 0
     {
-        let aligned = align_num_frames(probed_u32)
-            .unwrap_or(H3_MAX_FRAMES)
-            .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
+        let aligned = H3_FRAME_GRID.align_clamped(probed_u32);
         let dur = (f64::from(probed_u32.min(H3_MAX_FRAMES)) / f64::from(H3_FPS))
             .round()
             .clamp(f64::from(H3_MIN_DURATION_S), f64::from(H3_MAX_DURATION_S))
@@ -323,16 +254,11 @@ impl H3GuideWindow {
         source_frames_24fps: Option<usize>,
         has_audio: bool,
     ) -> Self {
-        let cap = align_num_frames(requested_target_frames.max(H3_MIN_FRAMES))
-            .unwrap_or(H3_MAX_FRAMES)
-            .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
+        let cap = H3_FRAME_GRID.align_clamped(requested_target_frames.max(H3_MIN_FRAMES));
         let (target_frames, guide_frames) = match source_frames_24fps.filter(|&n| n > 0) {
             Some(src_f) => {
                 let src_u32 = u32::try_from(src_f).unwrap_or(u32::MAX);
-                let aligned = align_num_frames(src_u32)
-                    .unwrap_or(H3_MAX_FRAMES)
-                    .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
-                let target = aligned.min(cap);
+                let target = H3_FRAME_GRID.align_clamped(src_u32).min(cap);
                 (target, src_u32.min(target))
             }
             None => (cap, cap),
@@ -365,8 +291,6 @@ impl H3GuideWindow {
     }
 }
 
-/// Single-authority execution mode for a [`MinimaxH3Request`], shared across prompt formatting,
-/// Qwen3-VL encoder routing, and DiT trunk selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum H3ExecutionMode {
     T2va,
@@ -421,8 +345,6 @@ impl H3ExecutionMode {
     }
 }
 
-/// Resolve H3 video canvas dimensions `(width, height)` on the 32px grid from arbitrary source
-/// media dimensions (clamping aspect ratios past 4:1 via `within_ratio`).
 pub(crate) fn resolve_canvas_from_media_dims(raw_w: u32, raw_h: u32) -> Option<(u32, u32)> {
     if raw_w == 0 || raw_h == 0 {
         return None;
@@ -453,24 +375,34 @@ fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> St
     }
 }
 
-fn parse_quality_profile(quality: &str) -> ModelResult<InferenceProfile> {
-    match quality.trim().to_ascii_lowercase().as_str() {
-        "" | "standard" => Ok(InferenceProfile::Fast),
-        "full" => Ok(InferenceProfile::Quality),
-        "draft" => Ok(InferenceProfile::Aggressive),
-        other => Err(ModelError::InvalidInput(format!(
-            "minimax-h3 `quality` must be full|standard|draft, got {other:?}"
-        ))),
+fn classify_media_kind(
+    media_kind: MediaKind,
+    image_story_kind: StoryReferenceKind,
+    is_anchor_video: bool,
+) -> (RefKind, StoryReferenceKind, usize, &'static str, Option<bool>) {
+    match media_kind {
+        MediaKind::Image => (RefKind::Image, image_story_kind, 0, "Image", Some(false)),
+        MediaKind::Video => (
+            RefKind::Video,
+            if is_anchor_video {
+                StoryReferenceKind::AnchorVideo
+            } else {
+                StoryReferenceKind::Video
+            },
+            1,
+            "Video",
+            None,
+        ),
+        MediaKind::Audio => (RefKind::Audio, StoryReferenceKind::Audio, 2, "Audio", Some(true)),
     }
 }
 
-fn validate_retake_bounds(start_s: f64, end_s: f64) -> ModelResult<()> {
-    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s {
-        return Err(ModelError::InvalidInput(format!(
-            "`retake` bounds [{start_s}, {end_s}] must be finite with 0 <= start_s < end_s"
-        )));
-    }
-    Ok(())
+fn resolved_media_kind(media: &StagedMedia) -> MediaKind {
+    media
+        .resolved()
+        .map(|m| m.kind)
+        .or_else(|| media.kind())
+        .unwrap_or(MediaKind::Image)
 }
 
 fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef> {
@@ -478,48 +410,17 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
     let mut dedup: BTreeSet<(String, u8, String)> = BTreeSet::new();
     let mut anon_counts = [0usize; 3];
     for (idx, r) in refs.iter().enumerate() {
-        let media_kind = r
-            .media
-            .resolved()
-            .map(|m| m.kind)
-            .or_else(|| r.media.kind())
-            .unwrap_or(MediaKind::Image);
         let is_edit = r
             .role
             .as_deref()
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("edit"));
-        let asset_type = r.asset_type.as_deref().unwrap_or("");
-        let (ref_kind, story_kind, slot_idx, prefix, has_audio) = match media_kind {
-            MediaKind::Image => (
-                RefKind::Image,
-                if is_edit {
-                    StoryReferenceKind::EditImage
-                } else {
-                    StoryReferenceKind::from_image_asset_type(asset_type, false)
-                },
-                0usize,
-                "Image",
-                Some(false),
-            ),
-            MediaKind::Video => (
-                RefKind::Video,
-                if is_edit {
-                    StoryReferenceKind::AnchorVideo
-                } else {
-                    StoryReferenceKind::Video
-                },
-                1usize,
-                "Video",
-                None,
-            ),
-            MediaKind::Audio => (
-                RefKind::Audio,
-                StoryReferenceKind::Audio,
-                2usize,
-                "Audio",
-                Some(true),
-            ),
+        let image_story = if is_edit {
+            StoryReferenceKind::EditImage
+        } else {
+            StoryReferenceKind::from_image_asset_type(r.asset_type.as_deref().unwrap_or(""), false)
         };
+        let (ref_kind, story_kind, slot_idx, prefix, has_audio) =
+            classify_media_kind(resolved_media_kind(&r.media), image_story, is_edit);
         let trimmed_name = r.name.trim();
         let (name, always_include) = if !trimmed_name.is_empty() {
             (trimmed_name.to_owned(), false)
@@ -527,16 +428,10 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
             anon_counts[slot_idx] += 1;
             (format!("{prefix} {}", anon_counts[slot_idx]), true)
         };
-        let dedup_key = (
-            h3_story::name_key(&name),
-            slot_idx as u8,
-            r.media.id().to_owned(),
-        );
-        if !dedup.insert(dedup_key) {
+        if !dedup.insert((h3_story::name_key(&name), slot_idx as u8, r.media.id().to_owned())) {
             continue;
         }
-        let field_label = format!("prompt.references.{idx}.file");
-        let source = MediaSource::from_staged_media(&field_label, &r.media);
+        let source = MediaSource::from_staged_media(&format!("prompt.references.{idx}.file"), &r.media);
         let story = StoryReference::new(name, story_kind)
             .with_description(r.description.as_deref().unwrap_or("").trim().to_owned());
         out.push(ParsedStoryRef {
@@ -552,11 +447,15 @@ fn parse_typed_prompt_references(refs: &[PromptReference]) -> Vec<ParsedStoryRef
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_h3_dimensions(
+    model_tag: &str,
     aspect_ratio_opt: Option<&AspectRatio>,
+    fallback_wh: (u32, u32),
     canvas_wh: Option<(u32, u32)>,
     dim_overrides: (Option<u32>, Option<u32>),
-    warnings: &mut Vec<String>,
+    min_side: u32,
+    warnings: Option<&mut Vec<String>>,
 ) -> ModelResult<(u32, u32, Option<String>, bool)> {
     let aspect_ratio = aspect_ratio_opt
         .map(|ar| ar.as_str().trim().to_owned())
@@ -567,7 +466,7 @@ fn resolve_h3_dimensions(
                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
             (canvas.width, canvas.height)
         }
-        None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
+        None => fallback_wh,
     };
     let explicit_w = canvas_wh
         .map(|(w, _)| u64::from(w))
@@ -583,24 +482,38 @@ fn resolve_h3_dimensions(
     let explicit_dimensions =
         aspect_ratio.is_some() || explicit_w.is_some() || explicit_h.is_some();
     let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
-        let rule = strassen_media::fit::SizeRule::new(
-            H3_CANVAS_MULTIPLE,
-            H3_CANVAS_MULTIPLE,
-            4096,
-        );
+        let rule = SizeRule::new(H3_CANVAS_MULTIPLE, min_side, 4096);
         let (w, h, warn) = rule.snap_explicit_size(
             explicit_w.unwrap_or(u64::from(default_w)),
             explicit_h.unwrap_or(u64::from(default_h)),
         );
         if let Some(msg) = warn {
-            tracing::warn!(model = "minimax-h3", "{msg}");
-            warnings.push(msg);
+            tracing::warn!(model = model_tag, "{msg}");
+            if let Some(ws) = warnings {
+                ws.push(msg);
+            }
         }
         (w, h)
     } else {
         (default_w, default_h)
     };
     Ok((width, height, aspect_ratio, explicit_dimensions))
+}
+
+fn clamp_min_frames_with_warning(
+    aligned: u32,
+    request_desc: &str,
+    warnings: &mut Vec<String>,
+) -> u32 {
+    if aligned < H3_MIN_FRAMES {
+        warnings.push(format!(
+            "requested {request_desc} is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
+             minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
+        ));
+        H3_MIN_FRAMES
+    } else {
+        aligned
+    }
 }
 
 fn resolve_duration_and_frames(
@@ -626,17 +539,8 @@ fn resolve_duration_and_frames(
                  use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
             )));
         }
-        let bounded = if aligned < H3_MIN_FRAMES {
-            warnings.push(format!(
-                "requested {raw_f} frames is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
-                 minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
-            ));
-            H3_MIN_FRAMES
-        } else {
-            aligned
-        };
-        let dur = bounded.div_ceil(H3_FPS).max(1);
-        return Ok((dur, bounded, explicit_duration));
+        let bounded = clamp_min_frames_with_warning(aligned, &format!("{raw_f} frames"), warnings);
+        return Ok((bounded.div_ceil(H3_FPS).max(1), bounded, explicit_duration));
     }
     if let Some(raw_d) = explicit_duration_s {
         if !raw_d.is_finite() || raw_d <= 0.0 {
@@ -651,17 +555,8 @@ fn resolve_duration_and_frames(
                  (got {d}); use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
             )));
         }
-        let aligned =
-            frames_for_duration(d).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        let bounded = if aligned < H3_MIN_FRAMES {
-            warnings.push(format!(
-                "requested duration {d} s is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
-                 minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
-            ));
-            H3_MIN_FRAMES
-        } else {
-            aligned
-        };
+        let aligned = frames_for_duration(d).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let bounded = clamp_min_frames_with_warning(aligned, &format!("duration {d} s"), warnings);
         return Ok((d, bounded, explicit_duration));
     }
     if let Some(ret) = retake {
@@ -679,16 +574,15 @@ fn resolve_duration_and_frames(
             )));
         }
         let bounded = est.max(H3_MIN_FRAMES);
-        let dur = bounded.div_ceil(H3_FPS).max(1);
-        return Ok((dur, bounded, false));
+        return Ok((bounded.div_ceil(H3_FPS).max(1), bounded, false));
     }
     if is_plate_edit {
         let (dur, frames) = resolve_plate_default_frames(guide_video);
         return Ok((dur, frames, false));
     }
-    let dur = H3_DEFAULT_DURATION_S;
-    let aligned = frames_for_duration(dur).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    Ok((dur, aligned, false))
+    let aligned = frames_for_duration(H3_DEFAULT_DURATION_S)
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    Ok((H3_DEFAULT_DURATION_S, aligned, false))
 }
 
 struct StandardH3Plan {
@@ -714,6 +608,35 @@ struct StandardH3Plan {
     export_av_context: bool,
     successor_carry_frames: u32,
     successor_carry_audio: bool,
+}
+
+impl Default for StandardH3Plan {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            parsed_refs: Vec::new(),
+            bound_count: 0,
+            first_frame: None,
+            last_frame: None,
+            plate: None,
+            guide_video: None,
+            continuation: None,
+            pickup: None,
+            retake: None,
+            explicit_frames: None,
+            explicit_duration_s: None,
+            aspect_ratio: None,
+            canvas_wh: None,
+            dim_overrides: (None, None),
+            requested_turbo: true,
+            explicit_steps: None,
+            quality: String::new(),
+            seed: 42,
+            export_av_context: true,
+            successor_carry_frames: 22,
+            successor_carry_audio: true,
+        }
+    }
 }
 
 fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Request> {
@@ -777,13 +700,15 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                 forced.insert(sref.name.clone());
             }
         }
-
-        let opts = SegmentCallOptions {
-            forced,
-            keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
-            continues: plan.continuation.is_some() || plan.pickup.is_some(),
-        };
-        let call = h3_story::segment_call(&plan.prompt, &story_refs, &opts);
+        let call = h3_story::segment_call(
+            &plan.prompt,
+            &story_refs,
+            &SegmentCallOptions {
+                forced,
+                keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
+                continues: plan.continuation.is_some() || plan.pickup.is_some(),
+            },
+        );
         warnings.extend(call.warnings);
 
         for (idx, bound) in story_refs.iter().take(plan.bound_count).enumerate() {
@@ -798,16 +723,12 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                 )));
             }
         }
-
-        let mut final_refs = Vec::with_capacity(call.references.len());
-        for sref in &call.references {
-            if sref.kind == StoryReferenceKind::AnchorVideo {
-                continue;
-            }
-            if let Some(idx) = sref.source_index {
-                final_refs.push(plan.parsed_refs[idx].input.clone());
-            }
-        }
+        let final_refs: Vec<H3ReferenceInput> = call
+            .references
+            .iter()
+            .filter(|sref| sref.kind != StoryReferenceKind::AnchorVideo)
+            .filter_map(|sref| sref.source_index.map(|i| plan.parsed_refs[i].input.clone()))
+            .collect();
         if !final_refs.is_empty() {
             let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
             validate_reference_policy(&kinds)
@@ -848,10 +769,13 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     };
 
     let (width, height, aspect_ratio, explicit_dimensions) = resolve_h3_dimensions(
+        "minimax-h3",
         plan.aspect_ratio.as_ref(),
+        (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
         plan.canvas_wh,
         plan.dim_overrides,
-        &mut warnings,
+        H3_CANVAS_MULTIPLE,
+        Some(&mut warnings),
     )?;
 
     let turbo = plan.requested_turbo && plan.explicit_steps.is_none();
@@ -870,7 +794,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         Carry::new(plan.successor_carry_frames, plan.successor_carry_audio)
             .map_err(|e| ModelError::InvalidInput(format!("invalid carry config: {e}")))?;
     }
-    let profile = parse_quality_profile(&plan.quality)?;
+    let profile = parse_quality_profile("minimax-h3", &plan.quality)?;
 
     let mut req = MinimaxH3Request {
         prompt: plan.prompt,
@@ -908,18 +832,6 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     Ok(req)
 }
 
-fn parse_canvas_vec(canvas: &[i64]) -> ModelResult<Option<(u32, u32)>> {
-    if canvas.is_empty() {
-        return Ok(None);
-    }
-    if canvas.len() != 2 || canvas[0] <= 0 || canvas[1] <= 0 {
-        return Err(ModelError::InvalidInput(format!(
-            "`canvas` must be `[width, height]` with positive integers, got {canvas:?}"
-        )));
-    }
-    Ok(Some((canvas[0] as u32, canvas[1] as u32)))
-}
-
 /// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`GenerateInput`].
 pub fn prepare_generate_request(
     input: &GenerateInput,
@@ -928,10 +840,7 @@ pub fn prepare_generate_request(
     let parsed_refs = parse_typed_prompt_references(&input.prompt.references);
     let bound_count = parsed_refs.len();
     let carry_frames = u32::try_from(input.carried_frames).map_err(|_| {
-        ModelError::InvalidInput(format!(
-            "invalid `carried_frames`: {}",
-            input.carried_frames
-        ))
+        ModelError::InvalidInput(format!("invalid `carried_frames`: {}", input.carried_frames))
     })?;
     let mut continuation = None;
     let pickup = if let Some(ref p) = input.pickup {
@@ -977,23 +886,17 @@ pub fn prepare_generate_request(
             .last_frame
             .as_ref()
             .map(|m| MediaSource::from_staged_media("last_frame", m)),
-        plate: None,
-        guide_video: None,
         continuation,
         pickup,
-        retake: None,
-        explicit_frames: None,
         explicit_duration_s: Some(input.duration_s),
         aspect_ratio: input.aspect_ratio.clone(),
-        canvas_wh: None,
         dim_overrides,
         requested_turbo: input.turbo,
         explicit_steps: input.steps,
         quality: input.quality.clone(),
         seed: input.seed.unwrap_or(42),
-        export_av_context: true,
         successor_carry_frames: carry_frames,
-        successor_carry_audio: true,
+        ..Default::default()
     })?;
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
@@ -1007,7 +910,7 @@ pub fn prepare_edit_request(
         .map_err(|e| ModelError::InvalidInput(format!("invalid edit mode: {e}")))?;
     let mut parsed_refs = parse_typed_prompt_references(&input.prompt.references);
     // A plate supplies motion privately. Without a separate picture, make its
-    // opening visible to both encoders as a scene, never a fixed keyframe.
+    // opening visible to both encoders as a scene, never a fixed keyframe (#5492).
     if !parsed_refs.iter().any(|r| r.input.kind == RefKind::Image) {
         parsed_refs.push(ParsedStoryRef {
             input: H3ReferenceInput {
@@ -1024,25 +927,14 @@ pub fn prepare_edit_request(
         prompt: input.prompt.text.clone(),
         parsed_refs,
         bound_count,
-        first_frame: None,
-        last_frame: None,
         plate: Some(mode),
         guide_video: Some(MediaSource::from_staged_media("plate", &input.plate)),
-        continuation: None,
-        pickup: None,
-        retake: None,
-        explicit_frames: None,
         explicit_duration_s: input.duration_s,
-        aspect_ratio: None,
-        canvas_wh: None,
         dim_overrides,
         requested_turbo: input.turbo,
-        explicit_steps: None,
         quality: input.quality.clone(),
         seed: input.seed.unwrap_or(42),
-        export_av_context: true,
-        successor_carry_frames: 22,
-        successor_carry_audio: true,
+        ..Default::default()
     })?;
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
@@ -1052,7 +944,7 @@ pub fn prepare_retake_request(
     input: &RetakeInput,
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
-    validate_retake_bounds(input.start_s, input.end_s)?;
+    validate_time_range("retake", input.start_s, input.end_s)?;
     let source_video = input
         .video
         .video
@@ -1067,30 +959,17 @@ pub fn prepare_retake_request(
         prompt: input.prompt.text.clone(),
         parsed_refs,
         bound_count,
-        first_frame: None,
-        last_frame: None,
-        plate: None,
-        guide_video: None,
-        continuation: None,
-        pickup: None,
         retake: Some(RetakeRequest {
             start_s: input.start_s,
             end_s: input.end_s,
             source_video: Some(source_video),
             suffix_context: None,
         }),
-        explicit_frames: None,
-        explicit_duration_s: None,
-        aspect_ratio: None,
-        canvas_wh: None,
         dim_overrides,
         requested_turbo: input.turbo,
-        explicit_steps: None,
         quality: input.quality.clone(),
         seed: input.seed.unwrap_or(42),
-        export_av_context: true,
-        successor_carry_frames: 22,
-        successor_carry_audio: true,
+        ..Default::default()
     })?;
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
@@ -1100,17 +979,9 @@ pub fn prepare_fl2va_segment_request(
     input: &Fl2vaSegmentInput,
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
-    let canvas_wh = parse_canvas_vec(&input.canvas)?;
-    let export_av_context = input.next_context_frames > 0 || input.latents;
-    let successor_carry_frames = if input.next_context_frames > 0 {
-        input.next_context_frames as u32
-    } else {
-        22
-    };
+    let canvas_wh = parse_positive_canvas_pair(&input.canvas)?;
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.clone(),
-        parsed_refs: Vec::new(),
-        bound_count: 0,
         first_frame: input
             .first_frame
             .as_ref()
@@ -1119,23 +990,21 @@ pub fn prepare_fl2va_segment_request(
             .last_frame
             .as_ref()
             .map(|m| MediaSource::from_staged_media("last_frame", m)),
-        plate: None,
-        guide_video: None,
-        continuation: None,
-        pickup: None,
-        retake: None,
-        explicit_frames: None,
         explicit_duration_s: Some(input.duration_s as f64),
-        aspect_ratio: None,
         canvas_wh,
         dim_overrides,
         requested_turbo: input.turbo,
         explicit_steps: input.steps,
         quality: input.quality.clone(),
         seed: input.seed,
-        export_av_context,
-        successor_carry_frames,
+        export_av_context: input.next_context_frames > 0 || input.latents,
+        successor_carry_frames: if input.next_context_frames > 0 {
+            input.next_context_frames as u32
+        } else {
+            22
+        },
         successor_carry_audio: input.next_context_audio,
+        ..Default::default()
     })?;
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
@@ -1145,74 +1014,45 @@ pub fn prepare_ref2va_segment_request(
     input: &Ref2vaSegmentInput,
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
-    let canvas_wh = parse_canvas_vec(&input.canvas)?;
+    let canvas_wh = parse_positive_canvas_pair(&input.canvas)?;
     let mut parsed_refs = Vec::with_capacity(input.assets.len());
     let mut anon_counts = [0usize; 3];
     let mut video_meta_idx = 0usize;
     for (idx, item) in input.assets.iter().enumerate() {
-        let media_kind = item
-            .asset
-            .resolved()
-            .map(|m| m.kind)
-            .or_else(|| item.asset.kind())
-            .unwrap_or(MediaKind::Image);
-        let (ref_kind, story_kind, slot_idx, prefix, has_audio) = match media_kind {
-            MediaKind::Image => (
-                RefKind::Image,
-                StoryReferenceKind::Character,
-                0usize,
-                "Image",
-                Some(false),
-            ),
-            MediaKind::Video => {
-                let is_anchor = input
-                    .videos
-                    .get(video_meta_idx)
-                    .and_then(|v| v.anchor)
-                    .unwrap_or(false);
-                video_meta_idx += 1;
-                (
-                    RefKind::Video,
-                    if is_anchor {
-                        StoryReferenceKind::AnchorVideo
-                    } else {
-                        StoryReferenceKind::Video
-                    },
-                    1usize,
-                    "Video",
-                    None,
-                )
-            }
-            MediaKind::Audio => (
-                RefKind::Audio,
-                StoryReferenceKind::Audio,
-                2usize,
-                "Audio",
-                Some(true),
-            ),
+        let kind = resolved_media_kind(&item.asset);
+        let is_anchor = if kind == MediaKind::Video {
+            let anchor = input
+                .videos
+                .get(video_meta_idx)
+                .and_then(|v| v.anchor)
+                .unwrap_or(false);
+            video_meta_idx += 1;
+            anchor
+        } else {
+            false
         };
-        let explicit_label = item
+        let (ref_kind, story_kind, slot_idx, prefix, has_audio) =
+            classify_media_kind(kind, StoryReferenceKind::Character, is_anchor);
+        let name = match item
             .label
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (name, always_include) = match explicit_label {
-            Some(l) => (l.to_owned(), true),
+            .filter(|s| !s.is_empty())
+        {
+            Some(l) => l.to_owned(),
             None => {
                 anon_counts[slot_idx] += 1;
-                (format!("{prefix} {}", anon_counts[slot_idx]), true)
+                format!("{prefix} {}", anon_counts[slot_idx])
             }
         };
-        let field_label = format!("assets[{idx}].asset");
-        let source = MediaSource::from_staged_media(&field_label, &item.asset);
         parsed_refs.push(ParsedStoryRef {
             input: H3ReferenceInput {
                 kind: ref_kind,
-                source,
+                source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
             },
             story: StoryReference::new(name, story_kind),
-            always_include,
+            always_include: true,
         });
     }
 
@@ -1261,14 +1101,6 @@ pub fn prepare_ref2va_segment_request(
         None
     };
 
-    let explicit_frames = (input.frames > 0).then_some(input.frames as u32);
-    let explicit_duration_s = input.duration_s.map(|d| d as f64);
-    let export_av_context = input.next_context_frames > 0 || input.latents;
-    let successor_carry_frames = if input.next_context_frames > 0 {
-        input.next_context_frames as u32
-    } else {
-        22
-    };
     let bound_count = parsed_refs.len();
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.clone(),
@@ -1282,29 +1114,29 @@ pub fn prepare_ref2va_segment_request(
             .last_frame
             .as_ref()
             .map(|m| MediaSource::from_staged_media("last_frame", m)),
-        plate: None,
-        guide_video: None,
         continuation,
         pickup,
-        retake: None,
-        explicit_frames,
-        explicit_duration_s,
-        aspect_ratio: None,
+        explicit_frames: (input.frames > 0).then_some(input.frames as u32),
+        explicit_duration_s: input.duration_s.map(|d| d as f64),
         canvas_wh,
         dim_overrides,
         requested_turbo: input.turbo,
         explicit_steps: input.steps,
         quality: input.quality.clone(),
         seed: input.seed,
-        export_av_context,
-        successor_carry_frames,
+        export_av_context: input.next_context_frames > 0 || input.latents,
+        successor_carry_frames: if input.next_context_frames > 0 {
+            input.next_context_frames as u32
+        } else {
+            22
+        },
         successor_carry_audio: input.next_context_audio,
+        ..Default::default()
     })?;
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
 }
 
 impl MinimaxH3Request {
-    /// Construct a `MinimaxH3Request` internally for the `orbit` (`orb360`) orchestrator.
     #[allow(clippy::too_many_arguments)]
     pub fn for_orbit(
         caption: &str,
@@ -1333,14 +1165,16 @@ impl MinimaxH3Request {
         ];
         let mut forced = BTreeSet::new();
         forced.insert("Image 1".to_owned());
-        let opts = SegmentCallOptions {
-            forced,
-            keyframes: true,
-            continues: false,
-        };
-        let call = h3_story::segment_call(caption, &story_refs, &opts);
+        let call = h3_story::segment_call(
+            caption,
+            &story_refs,
+            &SegmentCallOptions {
+                forced,
+                keyframes: true,
+                continues: false,
+            },
+        );
         let effective_prompt = h3_story::encoder_prompt(false, &call.prompt);
-
         let first_frame = Some(MediaSource::InlineRgb {
             width,
             height,
@@ -1410,19 +1244,16 @@ impl MinimaxH3Request {
         } else {
             ModelWorkload::H3Regular
         };
-        let base = AttentionPolicy::from_table(workload, self.profile, arch);
-        match self.attention_backend {
-            Some(backend) => base.with_validated_backend(backend, arch),
-            None => Ok(base),
-        }
+        resolve_attention_policy_with_override(workload, self.profile, arch, self.attention_backend)
     }
 
     pub fn resolve_decoder_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let base = AttentionPolicy::from_table(ModelWorkload::VaeOrDecoder, self.profile, arch);
-        match self.attention_backend {
-            Some(backend) => base.with_validated_backend(backend, arch),
-            None => Ok(base),
-        }
+        resolve_attention_policy_with_override(
+            ModelWorkload::VaeOrDecoder,
+            self.profile,
+            arch,
+            self.attention_backend,
+        )
     }
 
     pub fn execution_mode(&self) -> H3ExecutionMode {
@@ -1483,9 +1314,6 @@ impl MinimaxH3Request {
         }
     }
 
-    /// Re-probe a plate edit's 24 fps frame count once staged media paths are resolved so
-    /// Stage-2 admission plans the actual plate length (clamped to `H3_MIN_FRAMES..=H3_MAX_FRAMES`)
-    /// instead of assuming the 15 s (362-frame) worst case.
     pub fn refresh_plate_frames_from_media(&mut self) {
         if !self.explicit_duration && self.retake.is_none() && self.guide_video.is_some() {
             let (dur, frames) = resolve_plate_default_frames(self.guide_video.as_ref());
@@ -1532,20 +1360,11 @@ impl MinimaxH3Request {
 // Open-H3-Regenerate-2K (`minimax-h3/upscale` & `regenerate_shot`) Request
 // ============================================================================
 
-/// Return `true` when `entrypoint` selects the `minimax-h3/upscale` (Open-H3-Regenerate-2K) path.
-pub fn is_minimax_h3_upscale_entrypoint(entrypoint: &str) -> bool {
-    matches!(
-        entrypoint.trim().to_ascii_lowercase().as_str(),
-        "upscale" | "regenerate" | "regenerate_shot" | "regenerate_2k"
-    )
-}
-
-/// Snap a requested Regenerate-2K strength onto the nearest served start sigma in
-/// [`H3_REGENERATE_STARTS`] (`[0.7, 0.8, 0.909375]`).
+/// Snap a requested Regenerate-2K strength onto the nearest served start sigma.
 pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<String>), String> {
     if !raw.is_finite() || raw <= 0.0 || raw >= 1.0 {
         return Err(format!(
-            "minimax-h3/upscale `strength` ({raw}) must be finite and in (0, 1) (supported: 0.7, 0.8, 0.909375)"
+            "minimax-h3/upscale `denoise` ({raw}) must be finite and in (0, 1) (supported: 0.7, 0.8, 0.909375)"
         ));
     }
     let nearest = H3_REGENERATE_STARTS
@@ -1553,13 +1372,8 @@ pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<St
         .copied()
         .min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs()))
         .unwrap_or(H3_UPSCALE_DEFAULT_STRENGTH);
-    let warn = if (raw * 1000.0).round() != (nearest * 1000.0).round() {
-        Some(format!(
-            "strength {raw} runs at {nearest}, the nearest served"
-        ))
-    } else {
-        None
-    };
+    let warn = ((raw * 1000.0).round() != (nearest * 1000.0).round())
+        .then(|| format!("denoise {raw} runs at {nearest}, the nearest served"));
     Ok((nearest, warn))
 }
 
@@ -1580,7 +1394,6 @@ fn regenerate_preset_str(preset: RegeneratePreset) -> &'static str {
     }
 }
 
-/// Validated `minimax-h3/upscale` (NVIDIA Open-H3-Regenerate-2K) request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinimaxH3UpscaleRequest {
     pub video: MediaSource,
@@ -1646,7 +1459,6 @@ fn build_upscale_request(
     )))
 }
 
-/// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`UpscaleInput`].
 pub fn prepare_upscale_request(input: &UpscaleInput) -> ModelResult<MinimaxH3PreparedRequest> {
     if !input.prompt.references.is_empty() {
         return Err(ModelError::InvalidInput(
@@ -1672,28 +1484,25 @@ pub fn prepare_upscale_request(input: &UpscaleInput) -> ModelResult<MinimaxH3Pre
         &input.prompt.text,
         input.video.description.as_deref(),
         &input.to,
-        input.strength,
+        input.denoise,
         "standard",
         None,
     )
 }
 
-/// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`RegenerateShotInput`].
 pub fn prepare_regenerate_shot_request(
     input: &RegenerateShotInput,
 ) -> ModelResult<MinimaxH3PreparedRequest> {
-    let video = MediaSource::from_staged_media("video", &input.video);
-    let latents = input
-        .latents
-        .as_ref()
-        .map(|l| MediaSource::from_staged_media("latents", &l.0));
     build_upscale_request(
-        video,
-        latents,
+        MediaSource::from_staged_media("video", &input.video),
+        input
+            .latents
+            .as_ref()
+            .map(|l| MediaSource::from_staged_media("latents", &l.0)),
         &input.prompt,
         None,
         &input.resolution,
-        input.strength,
+        input.denoise,
         &input.quality,
         Some(input.seed),
     )
@@ -1701,19 +1510,21 @@ pub fn prepare_regenerate_shot_request(
 
 impl MinimaxH3UpscaleRequest {
     pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let base = AttentionPolicy::from_table(ModelWorkload::H3Regenerate, self.profile, arch);
-        match self.attention_backend {
-            Some(backend) => base.with_validated_backend(backend, arch),
-            None => Ok(base),
-        }
+        resolve_attention_policy_with_override(
+            ModelWorkload::H3Regenerate,
+            self.profile,
+            arch,
+            self.attention_backend,
+        )
     }
 
     pub fn resolve_decoder_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let base = AttentionPolicy::from_table(ModelWorkload::VaeOrDecoder, self.profile, arch);
-        match self.attention_backend {
-            Some(backend) => base.with_validated_backend(backend, arch),
-            None => Ok(base),
-        }
+        resolve_attention_policy_with_override(
+            ModelWorkload::VaeOrDecoder,
+            self.profile,
+            arch,
+            self.attention_backend,
+        )
     }
 
     pub fn populate_hints_features(&self, hints: &mut EntrypointPrepareHints) {
@@ -1764,36 +1575,19 @@ impl MinimaxH3UpscaleRequest {
 // Orbit (`orb360`) 360-Degree Turntable Request
 // ============================================================================
 
-/// Detect whether an incoming request targets the `orbit` (`orb360`) turntable orchestrator.
-///
-/// Routes strictly by canonical catalog ID (`_/orbit`), built-in application ID (`orbit:app`),
-/// or exact entrypoint (`orbit`) — never by substring heuristics or payload flags.
 pub fn is_orbit_request(application: &str, entrypoint: &str) -> bool {
     let app = application.trim();
-    if app.eq_ignore_ascii_case(cozy_model_catalog::models::orbit::SPEC.id)
+    app.eq_ignore_ascii_case(cozy_model_catalog::models::orbit::SPEC.id)
         || app.eq_ignore_ascii_case(cozy_model_catalog::models::orbit::SPEC.application)
-    {
-        return true;
-    }
-    entrypoint.trim().eq_ignore_ascii_case("orbit")
+        || entrypoint.trim().eq_ignore_ascii_case("orbit")
 }
 
-/// Resolve default MiniMax-H3 canvas for an `orbit` turn from the subject image dimensions.
 pub fn resolve_orbit_subject_canvas(subject_w: u32, subject_h: u32) -> CanvasSize {
-    if subject_w == 0 || subject_h == 0 {
-        return CanvasSize {
-            width: H3_DEFAULT_WIDTH,
-            height: H3_DEFAULT_HEIGHT,
-        };
-    }
-    let (cw, ch) = within_ratio(subject_w, subject_h);
-    resolve_canvas_size(f64::from(cw), f64::from(ch)).unwrap_or(CanvasSize {
-        width: H3_DEFAULT_WIDTH,
-        height: H3_DEFAULT_HEIGHT,
-    })
+    let (width, height) = resolve_canvas_from_media_dims(subject_w, subject_h)
+        .unwrap_or((H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT));
+    CanvasSize { width, height }
 }
 
-/// Validated `orbit` turntable request prepared during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrbitRequest {
     pub subject: MediaSource,
@@ -1809,7 +1603,6 @@ pub struct OrbitRequest {
     pub aspect_ratio: Option<String>,
 }
 
-/// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`OrbitInput`].
 pub fn prepare_orbit_request(
     input: &OrbitInput,
     dim_overrides: (Option<u32>, Option<u32>),
@@ -1831,55 +1624,30 @@ pub fn prepare_orbit_request(
             )
         })?;
     let subject = MediaSource::from_staged_media("prompt.references.0.file", &first_ref.media);
-    let subject_mention = {
-        let trimmed = first_ref.name.trim();
-        if trimmed.is_empty() {
-            "subject".to_owned()
-        } else {
-            trimmed.to_owned()
-        }
+    let subject_mention = match first_ref.name.trim() {
+        "" => "subject".to_owned(),
+        trimmed => trimmed.to_owned(),
     };
-    let aspect_ratio = input
-        .aspect_ratio
-        .as_ref()
-        .map(|ar| ar.as_str().trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let (default_w, default_h) = match input.aspect_ratio.as_ref() {
-        Some(ar) => {
-            let canvas = resolve_canvas_size(ar.width_part(), ar.height_part())
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            (canvas.width, canvas.height)
-        }
-        None => match subject.probe_image_dimensions() {
-            Some((sw, sh)) => {
-                let canvas = resolve_orbit_subject_canvas(sw, sh);
-                (canvas.width, canvas.height)
-            }
-            None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
-        },
-    };
-    let explicit_w = dim_overrides.0.map(u64::from);
-    let explicit_h = dim_overrides.1.map(u64::from);
-    if explicit_w == Some(0) || explicit_h == Some(0) {
-        return Err(ModelError::InvalidInput(
-            "`width` and `height` must be positive integers".into(),
-        ));
-    }
-    let explicit_dimensions =
-        explicit_w.is_some() || explicit_h.is_some() || aspect_ratio.is_some();
-    let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
-        let rule = strassen_media::fit::SizeRule::new(H3_CANVAS_MULTIPLE, 64, 4096);
-        let (w, h, warn) = rule.snap_explicit_size(
-            explicit_w.unwrap_or(u64::from(default_w)),
-            explicit_h.unwrap_or(u64::from(default_h)),
-        );
-        if let Some(msg) = warn {
-            tracing::warn!(model = "orbit", "{msg}");
-        }
-        (w, h)
+    let fallback_wh = if input.aspect_ratio.is_none() {
+        subject
+            .probe_image_dimensions()
+            .map(|(sw, sh)| {
+                let c = resolve_orbit_subject_canvas(sw, sh);
+                (c.width, c.height)
+            })
+            .unwrap_or((H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT))
     } else {
-        (default_w, default_h)
+        (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT)
     };
+    let (width, height, aspect_ratio, explicit_dimensions) = resolve_h3_dimensions(
+        "orbit",
+        input.aspect_ratio.as_ref(),
+        fallback_wh,
+        None,
+        dim_overrides,
+        64,
+        None,
+    )?;
 
     Ok(MinimaxH3PreparedRequest::Orbit(Box::new(OrbitRequest {
         subject,
@@ -1920,10 +1688,8 @@ impl OrbitRequest {
     }
 }
 
-/// Decoded RGB8 subject image `(width, height, rgb_bytes)`.
 pub type DecodedRgb8 = (u32, u32, Vec<u8>);
 
-/// Decode subject image and produce the exact [`OrbitOrchestrationPlan`].
 pub fn prepare_orbit_plan(
     req: &OrbitRequest,
     decode_image: impl FnOnce(&MediaSource) -> Result<DecodedRgb8>,
@@ -1941,7 +1707,6 @@ pub fn prepare_orbit_plan(
     Ok(((sw, sh, srgb), plan))
 }
 
-/// Build the underlying [`MinimaxH3Request`] used to drive MiniMax-H3 for an `orbit` turn.
 pub fn build_orbit_h3_request(
     req: &OrbitRequest,
     plan: &OrbitOrchestrationPlan,
@@ -1974,11 +1739,9 @@ pub fn build_orbit_h3_request(
 }
 
 // ============================================================================
-// Unified Prepared Request Enum (Passed via `req.prepared::<MinimaxH3PreparedRequest>()`)
+// Unified Prepared Request Enum
 // ============================================================================
 
-/// Unified typed request enum prepared once in `TypedEntrypointPackage` and retrieved inside
-/// `#[entrypoint]` via `req.prepared::<MinimaxH3PreparedRequest>()` with zero JSON round-trip.
 #[derive(Debug, Clone)]
 pub enum MinimaxH3PreparedRequest {
     Standard(Box<MinimaxH3Request>),
@@ -2023,25 +1786,6 @@ impl MinimaxH3PreparedRequest {
             Self::Orbit(r) => r.populate_hints_features(hints),
         }
     }
-}
-
-/// Build a Qwen3-VL `l_out-49` [`TextEncodeRequest`] matching `LlmHiddenStateQuery::minimax_h3_qwen3_vl`.
-pub fn build_minimax_h3_qwen3vl_text_request(
-    prompt: impl Into<String>,
-    qwen3vl_mode: &str,
-    references: Vec<TextEncodeRefMedia>,
-    expected_hidden_dim: Option<usize>,
-) -> TextEncodeRequest {
-    let mut req = TextEncodeRequest::new(prompt, 0)
-        .with_layer_indices(vec![49])
-        .with_max_layer(50)
-        .with_chat_template_tokens(false, true)
-        .with_qwen3vl_mode(qwen3vl_mode)
-        .with_references(references);
-    if let Some(dim) = expected_hidden_dim {
-        req = req.with_expected_hidden_dim(dim);
-    }
-    req
 }
 
 /// Helper for constructing `TextEncodeVideoClip` values for Ref2VA video references.

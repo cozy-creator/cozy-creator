@@ -99,16 +99,40 @@ jobs:
           fi
           sums=$(gh release download "rc-${VER}" -R "$REPO" -p SHA256SUMS -O - 2>/dev/null || true)
           closure() {
-            cargo metadata --no-deps --format-version 1 | python3 -c '
-          import json, os, sys
-          packages = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
-          seen, todo = set(), [sys.argv[1]]
-          while todo:
-              name = todo.pop()
-              if name not in seen:
-                  seen.add(name)
-                  todo += [d["name"] for d in packages[name]["dependencies"] if d.get("path") and d["name"] in packages]
-          print(" ".join(sorted(os.path.relpath(os.path.dirname(packages[n]["manifest_path"])) for n in seen)))' "$1"
+            cargo metadata --no-deps --format-version 1 | jq -r --arg root "$1" --arg cwd "$PWD" '
+              ((.workspace_root // $cwd) | sub("/+$"; "")) as $base
+              | (.packages | map({(.name): .}) | add // {}) as $pkgs
+              | if ($pkgs | has($root) | not) then
+                  error("workspace package not found: \($root)")
+                else
+                  { seen: {}, todo: [$root] }
+                  | until((.todo | length) == 0;
+                      .todo[0] as $name
+                      | .todo |= .[1:]
+                      | if .seen[$name] then .
+                        else
+                          .seen[$name] = true
+                          | .todo += [
+                              ($pkgs[$name].dependencies // [])[]
+                              | select((.path // "") != "")
+                              | .name as $dep
+                              | select($pkgs | has($dep))
+                              | $dep
+                            ]
+                        end
+                    )
+                  | [
+                      .seen | keys[]
+                      | ($pkgs[.].manifest_path | sub("/[^/]+$"; "")) as $dir
+                      | if $dir == $base then "."
+                        elif ($dir | startswith($base + "/")) then ($dir | ltrimstr($base + "/"))
+                        else $dir
+                        end
+                    ]
+                  | sort
+                  | join(" ")
+                end
+            '
           }
           built() { sed -n "s/^[0-9a-f]\{64\} [ *]*$1-[^ ]*+\(dev\.\)\?g\([0-9a-f]\{8\}\)-.*/\2/p" <<< "$sums" | head -1; }
           moved() {  # moved <kind> <paths...>
