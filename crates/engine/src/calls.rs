@@ -748,7 +748,11 @@ impl Calls {
         with_files(&mut input, files.as_deref(), &call.module, &call.export)?;
         // Every call is a serving call: its request, and the models it passes by value to the
         // callee's slots (null leaves a slot to the choice its parent carries for it).
-        let (request_input, choices) = serving_call(&input, entrypoint)?;
+        let (mut request_input, choices) = serving_call(&input, entrypoint)?;
+        if call.typed {
+            normalize_typed_media(application, entrypoint, &mut request_input, &parent.inputs)
+                .map_err(|why| ("child_call_refused", why))?;
+        }
         let mut calls = parent.calls.lock().unwrap();
         let inputs = child_inputs(&request_input, parent, &calls.received);
         let request = format!("{}/{}", parent.request, call.call_index);
@@ -1607,6 +1611,90 @@ fn model_choices(
         choices.push(choice);
     }
     crate::runs::choices(choices).map_err(|error| refuse(error.into_message()))
+}
+
+/// ModelInputs serializes StagedMedia as {id, kind?} and PromptReference as
+/// {name, media, ...}. Lower these only in declared media fields, before
+/// deriving input paths. An ID is a reference, never permission to read it:
+/// child_inputs and the normal staged-input validator still require a grant.
+fn normalize_typed_media(
+    application: &str, entrypoint: &str, input: &mut Value, grants: &[InputFile],
+) -> Result<(), String> {
+    use api::interface::{Struct, Type};
+
+    fn handle(media: &Value, grants: &[InputFile]) -> Result<(String, Option<String>), String> {
+        let id = media["id"].as_str().filter(|s| !s.is_empty())
+            .ok_or("expected a staged media ID")?;
+        if !media.as_object().is_some_and(|m| m.keys().all(|k| k == "id" || k == "kind")) {
+            return Err("unexpected key on a staged media ID".into());
+        }
+        let kind = match media.get("kind") {
+            None => None,
+            Some(Value::String(k)) if matches!(k.as_str(), "image" | "video" | "audio") => Some(k.clone()),
+            _ => return Err("invalid staged media kind".into()),
+        };
+        let digest = if id.starts_with("sha256:") {
+            id.to_owned()
+        } else {
+            grants.iter().find(|g| g.input_id == id).map(|g| g.digest.clone())
+                .ok_or("no parent grant for the staged media ID")?
+        };
+        Ok((digest, kind))
+    }
+
+    fn fields(schema: &Struct, value: &mut Value, grants: &[InputFile]) -> Result<(), String> {
+        for field in &schema.fields {
+            if let Some(v) = value.get_mut(&field.name) {
+                lower(field.ty.plain(), v, grants)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower(ty: &Type, v: &mut Value, grants: &[InputFile]) -> Result<(), String> {
+        match ty {
+            Type::Asset(expected) | Type::Media { kind: expected, .. } if v.get("id").is_some() => {
+                let (digest, kind) = handle(v, grants)?;
+                if expected != "file" && kind.as_ref().is_some_and(|k| k != expected) {
+                    return Err("staged media kind conflicts with the child's request".into());
+                }
+                *v = Value::String(digest);
+            }
+            Type::Prompt(_) => {
+                for item in v.get_mut("references").and_then(Value::as_array_mut).into_iter().flatten() {
+                    let Some(reference) = item.as_object_mut() else { continue };
+                    let Some(media) = reference.get("media").filter(|m| m.is_object()) else { continue };
+                    let (digest, kind) = handle(media, grants)?;
+                    if ["key", "file", "image", "asset", "ref", "id", "kind", "type"].iter().any(|k| reference.contains_key(*k)) {
+                        return Err("ambiguous typed prompt reference".into());
+                    }
+                    let name = reference.remove("name").ok_or("missing typed prompt reference name")?;
+                    reference.remove("media");
+                    reference.insert("key".into(), name);
+                    reference.insert("file".into(), Value::String(digest));
+                    if let Some(kind) = kind {
+                        reference.insert("type".into(), Value::String(kind));
+                    }
+                }
+            }
+            Type::List(item) => {
+                for v in v.as_array_mut().into_iter().flatten() {
+                    lower(item.plain(), v, grants)?;
+                }
+            }
+            Type::Struct(schema) | Type::Pickup(schema) => fields(schema, v, grants)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    if let Some(package) = api::builtins::find_by_application(application) {
+        let interface = package.interface();
+        if let Some(op) = interface.callables.iter().find(|op| op.name == entrypoint) {
+            fields(&op.request, input, grants)?;
+        }
+    }
+    Ok(())
 }
 
 /// The child's file inputs: every string of its request naming a file the parent holds (its
