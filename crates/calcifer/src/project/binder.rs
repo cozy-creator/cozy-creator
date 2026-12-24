@@ -1455,10 +1455,19 @@ impl<'a> Binder<'a> {
     /// `inner` as a mention: a box written with a dotted name, whole, else by the grammar.
     fn mention_of<'m>(&self, inner: &'m str) -> Option<graph::Mention<'m>> {
         let (role, stripped) = graph::strip_role(inner);
-        match self.call.doc.dotted_box(stripped) {
-            Some(_) => Some(graph::Mention { role, name: stripped, version: None, part: None, span: None }),
-            None => graph::mention(inner),
+        let mut mention = match self.call.doc.dotted_box(stripped) {
+            Some(_) => graph::Mention { role, name: stripped, version: None, part: None, span: None },
+            None => graph::mention(inner)?,
+        };
+        // A required source video is the edit target. Resolve it before the edit scan so the
+        // clip goes through normal slot validation and is never added as a prompt reference too.
+        if mention.is_edit()
+            && self.declared_slot("plate").is_some_and(|s| s.field.wire == Wire::Required && !s.many && s.kind == "video")
+            && self.kind_of(&mention).as_deref() == Some("video")
+        {
+            mention.role = MentionRole::Slot("plate");
         }
+        Some(mention)
     }
 
     /// Whether `mention` is a Text box's: its words are in already (`Doc::inline`), and one left in by a cycle stays as written.
