@@ -52,8 +52,11 @@ for plain in (False, True):
     if not plain: check("5 move: it locks", p.lock().code == 0)
     elsewhere = T / "elsewhere"; elsewhere.mkdir(exist_ok=True); shutil.move(str(p.dir), elsewhere / p.dir.name); p.dir = elsewhere / p.dir.name
     if not plain: u = p.unlock(); check("5 move: it unlocks where it is now", u.code == 0, u)
-    say("after the move", p.cozy("status", "--json"), p.cozy("run", "ls", "--json")); say("again", p.cozy("run", "ls", "--json"))
-    whole(p, s, f"5 move by hand ({kind})"); s = snapped(p, "5 copy")
+    if plain:
+        say("a plain project moved by hand:", p.cozy("run", "ls", "--json").out[:300]); h.kill(signal.SIGTERM); h.start(); say("after Calcifer starts again:", p.cozy("run", "ls", "--json").out[:300])
+        back = T / "projects" / p.dir.name; shutil.move(str(p.dir), back); p.dir = back; whole(p, s, "5 moved by hand and back (plain)")
+    else: whole(p, s, f"5 move by hand ({kind})")
+    s = snapped(p, "5 copy")
     # Copied by hand. An encrypted copy is refused while the first is where it was ("move it away before restoring a copy"); a plain one opens as its own project.
     if not plain: p.lock()
     first, copy = p.dir, Path(str(p.dir) + "-copy"); subprocess.run(["cp", "-a", str(first), str(copy)], check=True)
