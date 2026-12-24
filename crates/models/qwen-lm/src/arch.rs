@@ -398,7 +398,8 @@ fn cozytensors_hf_cfg_bytes(raw_cfg: &Json, enrich_qwen4: bool) -> Result<Vec<u8
 
 /// A LoRA's rows for the delta net follow Hugging Face's order of the value heads; a GGUF has another.
 fn delta_net_refuses_lora(config: &Json, stem: &str) -> Option<&'static str> {
-    let part = stem.rsplit('.').next().unwrap_or(stem);
+    // Not `v.blk.<n>.attn_qkv`, the vision tower's.
+    let part = stem.strip_prefix("blk.")?.split_once('.')?.1;
     let by_value_head = matches!(part, "attn_qkv" | "attn_gate" | "attn_qkv_gate")
         || (part.starts_with("ssm_") && part != "ssm_norm");
     let reordered = config["gdn_repeat_interleave"] == false && config["delta_net_v_heads"] != config["delta_net_k_heads"];

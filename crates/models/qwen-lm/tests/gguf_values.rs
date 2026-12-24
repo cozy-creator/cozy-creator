@@ -503,15 +503,19 @@ fn a_lora_for_the_delta_net_is_refused_on_a_gguf() {
     write_hugging_face(&at("hf"), &tensors, &vocab);
     write_gguf(&at("gguf/model.gguf"), &llama_cpp(&tensors, false), &vocab);
     let (_writer, store) = open_store(&at("store"));
-    let refused = |source: &str, stem: &str| {
+    // Whether the model has the weight, and whether a LoRA for it is refused.
+    let lora = |source: &str, stem: &str| {
         let (weights, ck) = (CheckpointWeightStore::new(), import(&store, &at(source), &at("tmp")));
         let lm = mount_cozytensors_llm_into_store_with_registry(&registry(), &weights, "lm", &ck, None, false).unwrap();
-        assert!(weights.contains("lm", &format!("{stem}.weight")), "{source} has no {stem}");
-        lm.spec.refuses_lora(&lm.config_json, stem).is_some()
+        (weights.contains("lm", &format!("{stem}.weight")), lm.spec.refuses_lora(&lm.config_json, stem).is_some())
     };
     for part in ["attn_qkv", "attn_gate", "ssm_alpha", "ssm_out"] {
         let stem = format!("blk.0.{part}");
-        assert!(refused("gguf", &stem) && !refused("hf", &stem), "{stem}");
+        assert_eq!((lora("gguf", &stem), lora("hf", &stem)), ((true, true), (true, false)), "{stem}");
     }
-    assert!(!refused("gguf", "blk.0.ffn_up") && !refused("gguf", "blk.1.attn_q"));
+    for stem in ["blk.0.ffn_up", "blk.1.attn_q"] {
+        assert_eq!(lora("gguf", stem), (true, false), "{stem}");
+    }
+    // The vision tower's, which this model lacks: it has no such order.
+    assert_eq!(lora("gguf", "v.blk.0.attn_qkv"), (false, false));
 }
