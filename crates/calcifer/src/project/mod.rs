@@ -3575,6 +3575,8 @@ async fn put_question(api: &Arc<Api>, folder: &Folder, names: &[String], questio
     Ok(prompt.to_owned())
 }
 
+const PLAN_CHANGED: &str = "render_plan_changed";
+
 /// `plan` added to its project's walk, which takes it from here.
 fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> {
     let receipt = how.receipt;
@@ -3621,7 +3623,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
     };
     (project.folder.act(|| {
         if project.folder.reading_boxes(renamed)? || receipt && project.folder.written()?.snapshot().0 != stood {
-            return Err(Error::new(Kind::Conflict, "render_plan_changed", "The project changed during planning. Review it and retry.").next("cozy get"));
+            return Err(Error::new(Kind::Conflict, PLAN_CHANGED, "The project changed during planning. Review it and retry.").next("cozy get"));
         }
         how.with.map(|with| with(&ask)).transpose()?;
         // A chat asked on from an answer does no more of what that one called for.

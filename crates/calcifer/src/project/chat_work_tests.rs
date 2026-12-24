@@ -723,6 +723,33 @@ fn an_answer_canceled_by_its_run_is_stopped() {
     });
 }
 
+/// Its box is renamed once what to ask its model next is worked out, as that waits its turn: it's asked under the name the box has now.
+#[test]
+fn a_rename_as_it_goes_on_is_followed() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let project = chat.project.clone();
+        let answer = tokio::task::block_in_place(|| {
+            let walking = project.walking.lock().unwrap();
+            // Gone once it's worked out and waits for `walking`.
+            project.unsent.lock().unwrap().push(Error::internal("waits", "It's still being worked out."));
+            let answer = chat.answers("List them", &[("list_boxes", json!({}))]);
+            assert!((0..6000).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                project.unsent.lock().unwrap().is_empty()
+            }));
+            super::renamed_under(&project, &project.id, super::Rename { from: "chat".into(), to: "lead".into() }, *walking).map_err(|refused| refused.0).unwrap();
+            answer
+        });
+        chat.till(|chat| {
+            let walk = chat.project.folder.walk_now().unwrap();
+            let asked = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == "lead" && take.chat.as_ref().is_some_and(|next| next.after.as_ref() == Some(&answer)));
+            asked || walk.pending.values().any(|pending| pending.asset == "lead" && pending.version.turn.as_ref().is_some_and(|turn| turn.after.as_ref() == Some(&answer)))
+        }).await;
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// One that gets nowhere, or on and on, stops and says so, and goes on when its person says.
 #[test]
 fn it_stops_when_it_gets_nowhere() {

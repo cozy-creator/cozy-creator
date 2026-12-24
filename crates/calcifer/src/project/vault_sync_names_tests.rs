@@ -1,8 +1,8 @@
 //! Boxes two computers gave one name before they synced (cl-1477): whichever computer merges, what names a box goes on meaning the one it was
 //! for, be it a mention, a take on its way or in the queue, a take's saved settings, or an undo.
 use super::*;
-use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, chat_work::Work, plain_tests::{deep, rental}, folder::{Ask, Pending, Take, Target, Version}, written::Boxed};
-use serde_json::json;
+use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, chat_work::Work, functions::{self, At, By, Came, Known}, plain_tests::{deep, rental}, folder::{Ask, Pending, Take, Target, Version}, written::Boxed};
+use serde_json::{Value, json};
 
 /// Whose box it is, by its id's first digit: that of the lowest id keeps the name.
 const A: char = '0';
@@ -487,6 +487,53 @@ fn a_render_planned_before_a_merge_is_asked_again() {
             } else {
                 assert_eq!(begun.unwrap().added, 1);
             }
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// B's chat has read B's hero. What it had worked out to do to it as the merge came isn't done to A's, which holds the same, nor is what it
+/// asks after by the old name. It reads the box by its new one and goes on.
+#[test]
+fn a_chat_never_changes_the_other_box() {
+    deep(async {
+        for (function, more) in [("write_box", json!({"description": "changed"})), ("delete_box", json!({}))] {
+            let f = Fixture::new().await;
+            f.replicas().await;
+            add_hero(&f.a, A);
+            add_hero(&f.b, B);
+            let (api, project, b) = open(&f, &f.b);
+            let args = |name: &str| {
+                let mut args = more.clone();
+                args["name"] = json!(name);
+                args
+            };
+            let calls = async |known: &Known, function: &str, args: Value| functions::doing(&At { api: &api, project: &project, by: By::Chat("chat", known) }, function, &args).await;
+            let done = async |doing: functions::Doing| {
+                let did = std::sync::Mutex::new(None);
+                let came = |came: Came| {
+                    if let Came::Did(done) = came {
+                        *did.lock().unwrap() = Some(done);
+                    }
+                    Ok(())
+                };
+                doing.done(&api, &project, functions::Goes::default(), functions::Kept { wanted: &|| Ok(()), came: &came, asked: None }).await?;
+                Ok::<_, api::error::Error>(did.into_inner().unwrap().unwrap())
+            };
+            let reads = async |known: &mut Known, name: &str| known.learns(&done(calls(known, "read_box", json!({"name": name})).await.unwrap()).await.unwrap());
+            let mut known = Known::default();
+            reads(&mut known, "hero").await;
+            let before = calls(&known, function, args("hero")).await.unwrap();
+            f.sync(&f.a).await;
+            f.sync_open(&b, &project).await.unwrap();
+            assert!(done(before).await.is_err(), "{function}");
+            let refused = calls(&known, function, args("hero")).await.err().unwrap();
+            assert!(refused.message.starts_with("Read hero first"), "{function}: {}", refused.message);
+            assert_eq!(boxed(&b, &hero(A)), ("hero".into(), "a hero".into()));
+            reads(&mut known, "hero_2").await;
+            done(calls(&known, function, args("hero_2")).await.unwrap()).await.unwrap();
+            let changed: Vec<_> = opened(&b).written.boxes.iter().map(|held| (held.id.clone(), held.get("description").is_some())).filter(|(id, _)| [hero(A), hero(B)].contains(id)).collect();
+            assert_eq!(changed, if function == "write_box" { vec![(hero(A), false), (hero(B), true)] } else { vec![(hero(A), false)] });
             api.down().await.unwrap();
         }
     });

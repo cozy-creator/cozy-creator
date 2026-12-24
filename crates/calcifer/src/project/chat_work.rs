@@ -418,6 +418,8 @@ async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &No
     match on(api, project, answer, now, false).await {
         Ok(()) => Ok(false),
         Err(error) if passes(&error) => Err(error),
+        // Its box, or one it reads, was renamed as this was worked out.
+        Err(error) if error.code == super::PLAN_CHANGED => Ok(true),
         Err(_) if vault::admit_work(project).await.is_err() || self::now(project, answer)?.is_none() => Ok(false),
         Err(error) => ended(project, answer, "it couldn't go on", &error.message),
     }

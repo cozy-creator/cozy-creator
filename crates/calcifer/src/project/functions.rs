@@ -335,7 +335,7 @@ enum Then {
     /// change, the whole box is to be read again.
     Write { name: String, worked: Box<Worked>, unsure: Option<Vec<String>> },
     /// This box gone, while it's still what was read.
-    Delete { name: String, etag: String },
+    Delete { name: String, id: String, etag: String },
     /// New takes of `names`, `n` each: `takes` in all, and `said` of them.
     Render { names: Vec<String>, n: u32, takes: BTreeMap<String, u32>, said: Vec<String> },
 }
@@ -439,8 +439,8 @@ impl Doing {
                     let left = unsure.clone().unwrap_or_default();
                     did.saw = Some(Saw { name: name.clone(), id, etag: if unsure.is_some() { etag } else { String::new() }, rev: None, only: None, left });
                 }
-                Then::Delete { name, etag } => {
-                    let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.etag() == *etag))?;
+                Then::Delete { name, id, etag } => {
+                    let still = folder.reading_boxes(|written| written.get(name).is_some_and(|held| held.id == *id && held.etag() == *etag))?;
                     if !still {
                         return Err(changed(name));
                     }
@@ -1119,7 +1119,7 @@ fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         words if words.is_empty() => String::new(),
         words => format!(" It held: {words}"),
     };
-    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, etag } })
+    Ok(Doing { did: Did { output: format!("{said}. Undo brings it back.{held}"), said, ..Did::default() }, asks: None, then: Then::Delete { name, id, etag } })
 }
 
 async fn render(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
