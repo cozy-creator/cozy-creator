@@ -18659,8 +18659,8 @@ impl LiveExecBackend {
                         let p_cap = input_descs[1].shape[1];
                         let prefix_len = read_i64_scalar(3)?.min(p_cap);
                         let valid_sq = read_i64_scalar(4)?.min(seq_q);
-                        let k_ptr = ptr_of(&input_slices[1].1)?;
-                        let v_ptr = ptr_of(&input_slices[2].1)?;
+                        let k_ptr = in_ptr(1)?;
+                        let v_ptr = in_ptr(2)?;
                         let ws_v = match workspace_slice {
                             Some(ws) if ws.len > 0 => ArenaSliceMemView {
                                 ptr: ptr_of(ws)?,
@@ -28339,7 +28339,7 @@ mod compound_ops_tests {
 #[cfg(test)]
 mod cr444_runtime_safety_tests {
     use super::*;
-    use crate::exec::check::verify_schedule;
+    use crate::exec::check::{CheckError, verify_schedule};
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
     use crate::exec::graph::{GraphBuilder, PrecisionReq};
@@ -28767,6 +28767,15 @@ mod cr444_runtime_safety_tests {
         assert_eq!(plan(&copied).arena.total_arena_bytes, 2 * 4 * 4096);
         let plan = plan(&in_place);
         assert_eq!(plan.arena.total_arena_bytes, 4 * 4096);
+        // What a step writes can't lie outside.
+        let mut astray = plan.clone();
+        for op in &mut astray.schedule {
+            if let ScheduleOp::ComputeNode { output_slices, .. } = op {
+                output_slices[0].1.offset = 2 * plan.arena.value_slices[&x].offset;
+            }
+        }
+        let refused = verify_schedule(&in_place, &astray).unwrap_err();
+        assert!(matches!(refused, CheckError::BackingOutOfBounds { .. }), "{refused:?}");
 
         let mut be = LiveExecBackend::with_config(
             Engine::cpu(SmArch::Sm120),

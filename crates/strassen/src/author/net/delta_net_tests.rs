@@ -81,6 +81,9 @@ fn planned(copies: bool) -> (OpGraph, CompiledPlan) {
         Ok(vec![out, state])
     })
     .unwrap();
+    // Read and written where a language model keeps them.
+    let kept = [graph.inputs[1], graph.inputs[4]];
+    let graph = graph.with_in_place(kept.into_iter().collect());
     let budget = HardwareBudget {
         usable_vram_bytes: 512 * 1024 * 1024,
         vram_cap_bytes: None,

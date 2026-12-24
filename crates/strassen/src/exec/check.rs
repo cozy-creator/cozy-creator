@@ -281,7 +281,7 @@ fn check_slice_in_backing(
     context: &str,
 ) -> Result<(u64, u64), CheckError> {
     let (start, end) = slice_range(slice, context)?;
-    if slice.len > 0 && !slice.is_outside() && end > arena_backing_bytes {
+    if slice.len > 0 && end > arena_backing_bytes {
         return Err(CheckError::BackingOutOfBounds {
             context: context.to_owned(),
             required_bytes: end,
@@ -289,6 +289,19 @@ fn check_slice_in_backing(
         });
     }
     Ok((start, end))
+}
+
+/// As [`check_slice_in_backing`], for what a step reads: an `in_place` input lies outside, which
+/// `verify_schedule` has checked for each value.
+fn check_input_in_backing(
+    slice: &ArenaSlice,
+    arena_backing_bytes: u64,
+    context: &str,
+) -> Result<(u64, u64), CheckError> {
+    match slice.is_outside() {
+        true => slice_range(slice, context),
+        false => check_slice_in_backing(slice, arena_backing_bytes, context),
+    }
 }
 
 /// The labels are written out only for an error: every output is compared with every live value.
@@ -560,7 +573,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
             });
         }
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             slice,
             arena_backing_bytes,
             &format!("plan.arena.value_slices[{val_id}]"),
@@ -995,7 +1008,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     ),
                 });
             }
-            let (_, end) = check_slice_in_backing(
+            let (_, end) = check_input_in_backing(
                 &slice,
                 arena_backing_bytes,
                 &format!("graph input {inp_val}"),
@@ -1380,7 +1393,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             ),
                         });
                     }
-                    let _ = check_slice_in_backing(
+                    let _ = check_input_in_backing(
                         &slice,
                         arena_backing_bytes,
                         &format!("{ctx} input {expected_val}"),
@@ -2056,7 +2069,7 @@ fn verify_segment_opts(
                 &format!("{seg_ctx}.fused_act_prologues[{op_i}].out"),
             )?;
             for &(_, s) in &spec.input_vals {
-                let _ = check_slice_in_backing(
+                let _ = check_input_in_backing(
                     &s,
                     arena_backing_bytes,
                     &format!("{seg_ctx}.fused_act_prologues[{op_i}].in"),
@@ -2103,7 +2116,7 @@ fn verify_segment_opts(
         for (&val, segs) in &opt.segmented_broadcast {
             let total_rows: usize = segs.iter().map(|s| s.rows).sum();
             for s in segs {
-                let _ = check_slice_in_backing(
+                let _ = check_input_in_backing(
                     &s.src_slice,
                     arena_backing_bytes,
                     &format!("{seg_ctx}.segmented_broadcast[{val}]"),
@@ -2639,7 +2652,7 @@ fn verify_decode_fusions(
         {
             return Err(err(&sub, "x_val dtype or row count mismatch".to_owned()));
         }
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &sw.x_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.x"),
@@ -3218,7 +3231,7 @@ fn verify_decode_fusions(
                 return Err(err(&sub, "op_slice_next is not matching tail Slice".to_owned()));
             }
         }
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &cp.hist_in_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.hist_in"),
@@ -3236,7 +3249,8 @@ fn verify_decode_fusions(
             )?;
         }
         if let Some((_, sn)) = cp.snap_out {
-            let _ = check_slice_in_backing(
+            // The concat's third input, which it writes copies of the history to.
+            let _ = check_input_in_backing(
                 &sn,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.snap_out"),
@@ -3306,7 +3320,7 @@ fn verify_decode_fusions(
                 "anchor op kind does not match a_log_from_neg_ssm_a".to_owned(),
             ));
         }
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &dp.alpha_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.alpha"),
@@ -3317,7 +3331,7 @@ fn verify_decode_fusions(
             &format!("{seg_ctx}.decode_fusions.{sub}.gate_out"),
         )?;
         if let Some(bs) = dp.beta_in_slice {
-            let _ = check_slice_in_backing(
+            let _ = check_input_in_backing(
                 &bs,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.beta_in"),
@@ -3460,12 +3474,12 @@ fn verify_decode_fusions(
             }
             claim_anchor(g.op_mul, &sub)?;
             claim_skip(g.op_sig, &sub)?;
-            let _ = check_slice_in_backing(
+            let _ = check_input_in_backing(
                 &g.gate_plan.y_slice,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.gate_y"),
             )?;
-            let _ = check_slice_in_backing(
+            let _ = check_input_in_backing(
                 &g.gate_plan.gate_slice,
                 arena_backing_bytes,
                 &format!("{seg_ctx}.decode_fusions.{sub}.gate_in"),
@@ -3639,12 +3653,12 @@ fn verify_decode_fusions(
             return Err(err(&sub, "op_sig is not Sigmoid".to_owned()));
         }
         claim_skip(sg.op_sig, &sub)?;
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &sg.y_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.y"),
         )?;
-        let _ = check_slice_in_backing(
+        let _ = check_input_in_backing(
             &sg.gate_slice,
             arena_backing_bytes,
             &format!("{seg_ctx}.decode_fusions.{sub}.gate"),
