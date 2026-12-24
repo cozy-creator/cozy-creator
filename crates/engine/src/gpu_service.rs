@@ -5285,6 +5285,7 @@ impl Pool {
                 &device_executor::Outcome {
                     terminal: terminal.into(), origin: reply.origin.clone(),
                     code: reply.code.clone(), message: reply.detail.clone(), traceback: reply.traceback.clone(),
+                    paused_checkpoint: None,
                 },
                 &stderr_tail(), "",
             );
@@ -5987,6 +5988,7 @@ impl Pool {
                     code: prepared.code.clone(),
                     message: prepared.detail.clone(),
                     traceback: prepared.traceback.clone(),
+                    paused_checkpoint: None,
                 },
                 "",
             );

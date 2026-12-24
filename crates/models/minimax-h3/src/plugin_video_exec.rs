@@ -1094,7 +1094,7 @@ struct H3PostDenoiseMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retake_splice: Option<(u32, u32, u32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    retake_warnings: Vec<Value>,
+    retake_warnings: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -5051,7 +5051,7 @@ mod tests {
             carried_frames: 12,
             carried_audio: true,
             retake_splice: Some((24, 124, 240)),
-            retake_warnings: vec![json!({"kind": "retake_snap"})],
+            retake_warnings: vec!["retake_snap".into()],
         };
         let hs_bf16 = vec![0x3c_u8, 0x00, 0xbe, 0x80, 0x40, 0x00, 0xbf, 0x80];
         let raw = pack_h3_broadcast_packet_with_step(
