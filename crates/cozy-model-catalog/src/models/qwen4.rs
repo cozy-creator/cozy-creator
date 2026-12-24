@@ -16,7 +16,7 @@ const SLOTS: &[SlotSpec] = &[SlotSpec {
     name: "model",
     kind: SlotKind::VisionEncoder,
     required: true,
-    default_ref: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0"),
+    default_ref: Some("openuncensored/qwen4-35b-a3b-uncensored@0.3.0"),
     class: Some("VisionLM"),
     phase: Some("decode"),
     min_bits: Some(4),

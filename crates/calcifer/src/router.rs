@@ -2154,7 +2154,7 @@ mod tests {
 
         let plan = validate_and_finalize_plan(
             raw_json,
-            Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            Some("openuncensored/qwen4-35b-a3b-uncensored@0.3.0".into()),
             &input,
             &candidates,
             &catalog,

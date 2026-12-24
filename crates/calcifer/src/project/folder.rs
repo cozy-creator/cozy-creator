@@ -3941,7 +3941,7 @@ mod audit_tests {
         assert!(plain_json.get("routed").is_none());
 
         let routed = api::calcifer::project::AutoRouteProvenance {
-            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into()),
+            router_model: Some("openuncensored/qwen4-35b-a3b-uncensored@0.3.0".into()),
             tool: "sdxl/image".into(),
             checkpoint: Some("crody/nova-anime-xl".into()),
             loras: vec![api::calcifer::project::AutoRouteLora {

@@ -1011,7 +1011,7 @@ mod tests {
                 c,
                 mode,
                 mode.label().to_owned(),
-                "openuncensored/qwen4-35b-a3b-uncensored@0.2.0".into(),
+                "openuncensored/qwen4-35b-a3b-uncensored@0.3.0".into(),
                 false,
                 false,
                 || async move {
