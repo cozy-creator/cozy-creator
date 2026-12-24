@@ -19,7 +19,7 @@ use strassen::exec::{
 use strassen::prelude::{
     Accum, Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
-use strassen_media::tiling::TileGrid2d;
+use strassen_media::tiling::tile_spans_1d;
 use tensorfs::format::{Body, Component, Dtype as CozyDtype, Location, Tensor as CozyTensor};
 use tensorfs::store::Checkpoint;
 
@@ -1045,24 +1045,24 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
             continue;
         }
         let ov_lat = (tile_lat / 4).min(16);
-        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
-            |e| AuthorError::InvalidShape {
+        if h_lat == 0 || w_lat == 0 {
+            return Err(AuthorError::InvalidShape {
                 op: "encode_flux2_rgb_adaptive".into(),
-                detail: e.to_string(),
-            },
-        )?;
-        let tiles: Vec<Tile> = grid
-            .tiles()
-            .iter()
-            .map(|&r| {
-                let s = r.scale(scale);
-                Tile::new(
-                    Region::rect_2d(s.y, s.x, s.height, s.width),
-                    Region::rect_2d(r.y, r.x, r.height, r.width),
+                detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
+            });
+        }
+        let y_spans = tile_spans_1d(h_lat, tile_lat.min(h_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let x_spans = tile_spans_1d(w_lat, tile_lat.min(w_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
+        for &(y, th) in &y_spans {
+            for &(x, tw) in &x_spans {
+                tiles.push(Tile::new(
+                    Region::rect_2d(y * scale, x * scale, th * scale, tw * scale),
+                    Region::rect_2d(y, x, th, tw),
                     Window::Ramp,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         let plan = TilePlan::approximate("flux2_vae_encode", tiles, Accum::F32);
         match req
             .tile_map(&rgb_dev, &plan, |ops, x_tile| {
@@ -1124,24 +1124,24 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
             continue;
         }
         let ov_lat = (tile_lat / 4).min(16);
-        let grid = TileGrid2d::new(h_lat, w_lat, tile_lat, tile_lat, ov_lat, ov_lat).map_err(
-            |e| AuthorError::InvalidShape {
+        if h_lat == 0 || w_lat == 0 {
+            return Err(AuthorError::InvalidShape {
                 op: "decode_flux2_tokens_adaptive".into(),
-                detail: e.to_string(),
-            },
-        )?;
-        let tiles: Vec<Tile> = grid
-            .tiles()
-            .iter()
-            .map(|&r| {
-                let d = r.scale(scale);
-                Tile::new(
-                    Region::rect_2d(r.y, r.x, r.height, r.width),
-                    Region::rect_2d(d.y, d.x, d.height, d.width),
+                detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
+            });
+        }
+        let y_spans = tile_spans_1d(h_lat, tile_lat.min(h_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let x_spans = tile_spans_1d(w_lat, tile_lat.min(w_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
+        for &(y, th) in &y_spans {
+            for &(x, tw) in &x_spans {
+                tiles.push(Tile::new(
+                    Region::rect_2d(y, x, th, tw),
+                    Region::rect_2d(y * scale, x * scale, th * scale, tw * scale),
                     Window::Ramp,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         let plan = TilePlan::approximate("flux2_vae_decode", tiles, Accum::F32);
         match req
             .tile_map(&unpatched_dev, &plan, |ops, z_tile| {
