@@ -80,5 +80,10 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 tempfile.workspace = true
 
+[[test]]
+name = "full_disk"
+path = "tests/full_disk.rs"
+required-features = ["sqlite"]
+
 [lints]
 workspace = true

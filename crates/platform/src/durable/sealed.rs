@@ -3,8 +3,8 @@
 //! plain disk gives back a mix of old and new. SQLite's log is made for such a mix, which its checksums leave out, and not for a
 //! read that fails: it refuses the whole database, though all before that block is there.
 //!
-//! So a database opened here (`open`) says when its log couldn't be read or written (`failed`). Whoever owns it then closes it and
-//! `mend`s it, and it opens with all that was saved before that block.
+//! So a full disk leaves no such block (`open`), and a database that has one all the same is put right by whoever owns it: they
+//! close it once it says so (`failed`), and `mend` it.
 #![allow(unsafe_code)]
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::{
@@ -19,11 +19,13 @@ use std::{
 };
 
 const BLOCK: usize = 4096;
+/// How much room a log takes at a time.
+const STEP: i64 = 16 * BLOCK as i64;
 const LOG: &str = "-wal";
 const KEPT: &str = "-wal.damaged-";
 const MENDED: &str = "-wal.mended";
 
-/// Opens the database at `path` with SQLite's own file access, which notes here what of its log fails.
+/// Opens the database at `path` with SQLite's own file access but for its log, which takes the room it needs before it is written.
 pub fn open(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     LazyLock::force(&FILES);
     Connection::open_with_flags_and_vfs(path, flags, NAME)
@@ -86,6 +88,9 @@ struct Ours {
     own: *const ffi::sqlite3_io_methods,
     methods: ffi::sqlite3_io_methods,
     name: *const c_char,
+    /// Where the last write to a log ended, and how far the log reached then.
+    next: i64,
+    room: i64,
 }
 
 unsafe fn ours(file: *mut ffi::sqlite3_file) -> *mut Ours {
@@ -117,7 +122,13 @@ unsafe extern "C" fn open_file(
             } else if methods.xShmMap.is_some() {
                 methods.xShmMap = Some(index);
             }
-            ours(file).write(Ours { own, methods, name });
+            ours(file).write(Ours {
+                own,
+                methods,
+                name,
+                next: -1,
+                room: 0,
+            });
             (*file).pMethods = &raw const (*ours(file)).methods;
         }
         opened
@@ -164,19 +175,83 @@ unsafe extern "C" fn index(
     }
 }
 
+/// A write to a log. The room it needs is taken first: a write into room there is isn't cut short by a full disk.
 unsafe extern "C" fn write(
     file: *mut ffi::sqlite3_file,
     from: *const c_void,
     amount: c_int,
     at: i64,
 ) -> c_int {
-    // SAFETY: SQLite's own call, on its own method.
+    // SAFETY: SQLite's own call, on its own methods.
     unsafe {
-        let done = (*(*ours(file)).own).xWrite.expect("a file writes")(file, from, amount, at);
+        let log = ours(file);
+        // Not where the last one ended: the log has begun anew, and may have been cut short in between.
+        if at != (*log).next {
+            (*log).room = 0;
+        }
+        let end = at + i64::from(amount);
+        (*log).next = end;
+        if end > (*log).room {
+            let grown = grow(file, end);
+            if grown != ffi::SQLITE_OK {
+                return grown;
+            }
+        }
+        let done = (*(*log).own).xWrite.expect("a file writes")(file, from, amount, at);
         if done != ffi::SQLITE_OK {
             note(file);
         }
         done
+    }
+}
+
+/// Makes a log reach `end` by whole blocks of zeros, which no reader takes for a commit, or leaves it as it was.
+unsafe fn grow(file: *mut ffi::sqlite3_file, end: i64) -> c_int {
+    // SAFETY: SQLite's own methods, on its own file, with buffers as long as they are told.
+    unsafe {
+        let log = ours(file);
+        let own = &*(*log).own;
+        let (read, write) = (
+            own.xRead.expect("a file reads"),
+            own.xWrite.expect("a file writes"),
+        );
+        let mut size = 0;
+        let sized = own.xFileSize.expect("a file has a size")(file, &raw mut size);
+        if sized != ffi::SQLITE_OK {
+            return sized;
+        }
+        (*log).room = size;
+        if end <= size {
+            return ffi::SQLITE_OK;
+        }
+        // A log not grown here may end within a block, with the last commit's end in it.
+        let block = BLOCK as i64;
+        let held = size % block;
+        let begin = size - held;
+        let room = ((end + block - 1) / block * block).max(begin + STEP);
+        let mut blocks = vec![0u8; (room - begin) as usize];
+        let was = if held > 0 {
+            read(file, blocks.as_mut_ptr().cast(), held as c_int, begin)
+        } else {
+            ffi::SQLITE_OK
+        };
+        if was != ffi::SQLITE_OK {
+            note(file);
+            return was;
+        }
+        let grown = write(file, blocks.as_ptr().cast(), blocks.len() as c_int, begin);
+        if grown == ffi::SQLITE_OK {
+            (*log).room = room;
+            return grown;
+        }
+        let mut undone = own.xTruncate.expect("a file is cut")(file, begin);
+        if undone == ffi::SQLITE_OK && held > 0 {
+            undone = write(file, blocks.as_ptr().cast(), held as c_int, begin);
+        }
+        if undone != ffi::SQLITE_OK {
+            note(file);
+        }
+        grown
     }
 }
 
