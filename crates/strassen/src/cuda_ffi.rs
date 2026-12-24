@@ -41,6 +41,9 @@ use libloading::Library;
 
 use crate::{Error, Result};
 
+mod graph_nodes;
+pub(crate) use graph_nodes::GraphReader;
+
 /// CUDA device ordinal handle (`CUdevice`).
 pub type CuDevice = c_int;
 /// Opaque CUDA context handle (`CUcontext`).
@@ -383,6 +386,7 @@ pub struct CudaDriver {
     cu_graph_instantiate_with_params: Option<FnCuGraphInstantiateWithParams>,
     cu_graph_get_nodes: Option<FnCuGraphGetNodes>,
     cu_graph_node_get_type: Option<FnCuGraphNodeGetType>,
+    graph_nodes: Option<graph_nodes::GraphNodeFns>,
     cu_graph_launch: FnCuGraphLaunch,
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
     cu_graph_destroy: FnCuGraphDestroy,
@@ -591,6 +595,7 @@ impl CudaDriver {
             ),
             cu_graph_get_nodes: opt_sym!(b"cuGraphGetNodes\0", FnCuGraphGetNodes),
             cu_graph_node_get_type: opt_sym!(b"cuGraphNodeGetType\0", FnCuGraphNodeGetType),
+            graph_nodes: graph_nodes::GraphNodeFns::load(&lib),
             cu_graph_launch: sym!(b"cuGraphLaunch\0", FnCuGraphLaunch),
             cu_graph_exec_destroy: sym!(b"cuGraphExecDestroy\0", FnCuGraphExecDestroy),
             cu_graph_destroy: sym!(b"cuGraphDestroy\0", FnCuGraphDestroy),
@@ -2022,6 +2027,17 @@ impl DeviceBuf {
         bytes: usize,
         stream: u64,
     ) -> Result<Self> {
+        Self::alloc_to_grow(driver, device, bytes, bytes, stream)
+    }
+
+    /// `bytes` with addresses for `reserve_bytes`, for [`Self::grow`].
+    pub(crate) fn alloc_to_grow(
+        driver: Arc<CudaDriver>,
+        device: CuDevice,
+        bytes: usize,
+        reserve_bytes: usize,
+        stream: u64,
+    ) -> Result<Self> {
         if bytes == 0 {
             return Ok(Self {
                 driver,
@@ -2033,7 +2049,7 @@ impl DeviceBuf {
         }
         let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
         let ptr = mgr
-            .alloc_persistent(bytes, stream)
+            .alloc_persistent_to_grow(bytes, reserve_bytes, stream)
             .map_err(varena_bridge::map_varena_err)?;
         Ok(Self {
             driver,
@@ -2042,6 +2058,21 @@ impl DeviceBuf {
             ptr,
             bytes,
         })
+    }
+
+    /// Makes this hold `bytes` at the same address, and says whether it could. What was in it
+    /// stays, the rest is uninitialized.
+    pub(crate) fn grow(&mut self, bytes: usize) -> Result<bool> {
+        let mgr =
+            varena::GpuMemoryManager::open(self.device).map_err(varena_bridge::map_varena_err)?;
+        let grown = self.ptr != 0
+            && mgr
+                .grow_persistent(self.ptr, bytes, self.stream)
+                .map_err(varena_bridge::map_varena_err)?;
+        if grown {
+            self.bytes = self.bytes.max(bytes);
+        }
+        Ok(grown)
     }
 
     /// Raw 64-bit CUDA device virtual address (`CUdeviceptr`).
@@ -3628,12 +3659,15 @@ pub(crate) struct CapturedBlockGraph {
     graph: CuGraph,
 }
 
+// SAFETY: it owns `graph` alone, and CUDA graphs aren't tied to a thread.
+unsafe impl Send for CapturedBlockGraph {}
+
 impl CapturedBlockGraph {
     /// Instantiate this captured `CUgraph`, routing `CUDA_ERROR_OUT_OF_MEMORY` through
     /// `varena::acquire_with_reclaim` (trimming the CUDA graph mempool and evicting idle working
     /// slabs / stable-VA Belady weight blocks without touching cuDNN scratch) before retrying.
     pub(crate) fn instantiate_with_reclaim(
-        self,
+        &self,
     ) -> std::result::Result<CuGraphExec, (Error, bool)> {
         const GRAPH_INSTANTIATE_RECLAIM_HINT: usize = 64 * 1024 * 1024;
         // SAFETY: `self.graph` is a validated non-null captured `CUgraph` owned by `self`.

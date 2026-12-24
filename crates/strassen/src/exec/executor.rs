@@ -673,6 +673,10 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                 }
             }
             ExecInput::Device(handle) | ExecInput::DeviceDirect(handle) => {
+                let (mut desc, mut expected_u64) = (desc, expected_u64);
+                if let Some(rows) = graph.bound_desc(inp_val, handle.desc()).filter(|&d| d != desc) {
+                    (desc, expected_u64) = (rows, handle.byte_len());
+                }
                 if is_tiled {
                     return Err(ExecError::Unsupported {
                         context: format!("ActivationStriped input {inp_val}"),
@@ -732,7 +736,8 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                     backend.copy_device_input(slice, desc, handle)?;
                 }
                 ExecInput::DeviceDirect(handle) => {
-                    let desc = graph.value_desc(inp_val).ok_or_else(|| ExecError::Backend {
+                    let desc = graph.bound_desc(inp_val, handle.desc());
+                    let desc = desc.ok_or_else(|| ExecError::Backend {
                         context: format!("input {inp_val}"),
                         detail: "missing value descriptor".to_owned(),
                     })?;
@@ -744,6 +749,11 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
 
     // 5. Run the exact checked schedule with zero unplanned allocations permitted.
     let mut active_tile: Option<RowTile> = None;
+    let live = graph.live_descs(|val| match inputs.get(&val) {
+        Some(ExecInput::DeviceDirect(handle)) => Some(handle.desc()),
+        _ => None,
+    });
+    let live_desc = |val: ValId| live.get(&val).or_else(|| graph.value_desc(val));
 
     for op in &plan.schedule {
         match op {
@@ -851,7 +861,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                 } else {
                     let mut input_descs = Vec::with_capacity(node.inputs.len());
                     for &val_id in &node.inputs {
-                        let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
+                        let desc = live_desc(val_id).ok_or_else(|| ExecError::Backend {
                             context: format!("node {node_id} input {val_id}"),
                             detail: "value desc missing from graph".to_owned(),
                         })?;
@@ -859,7 +869,7 @@ pub(crate) fn execute_plan_inner<B: ExecBackend>(
                     }
                     let mut output_descs = Vec::with_capacity(node.outputs.len());
                     for &val_id in &node.outputs {
-                        let desc = graph.value_desc(val_id).ok_or_else(|| ExecError::Backend {
+                        let desc = live_desc(val_id).ok_or_else(|| ExecError::Backend {
                             context: format!("node {node_id} output {val_id}"),
                             detail: "value desc missing from graph".to_owned(),
                         })?;

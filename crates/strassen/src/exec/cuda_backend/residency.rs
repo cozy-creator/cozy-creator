@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(any(feature = "cuda", test))]
-use crate::exec::graph::GraphFingerprint;
+use crate::exec::graph::{GraphFingerprint, ValId};
 #[cfg(any(feature = "cuda", test))]
 use crate::engine::GraphSlotLease;
 
@@ -205,12 +205,20 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
     }
 }
 
+/// Where a run's in-place inputs are, and how many bytes they have there.
+#[cfg(any(feature = "cuda", test))]
+pub(super) type Places = BTreeMap<ValId, (u64, u64)>;
+
 #[cfg(any(feature = "cuda", test))]
 pub(super) struct CapturedComputeGraph {
     pub(super) fingerprint: GraphFingerprint,
     pub(super) plan_layout_digest: [u8; 32],
     pub(super) arena_va: u64,
     pub(super) pinned_vas: BTreeMap<WeightKey, u64>,
+    pub(super) places: Places,
+    /// What lets it follow them, if the driver can.
+    #[cfg(feature = "cuda")]
+    pub(super) sites: Option<super::follow::Sites>,
     pub(super) lease: GraphSlotLease,
     pub(super) last_touch: u64,
 }
@@ -250,6 +258,7 @@ impl CapturedGraphCache {
             .is_some_and(|e| lease_live(e.lease))
     }
 
+    /// The slot of the graph captured for this. Its [`Places`] may be others.
     pub(super) fn replayable_slot(
         &mut self,
         fingerprint: GraphFingerprint,
@@ -272,8 +281,11 @@ impl CapturedGraphCache {
         }
     }
 
-    pub(super) fn take_entry(&mut self, fingerprint: GraphFingerprint) -> Option<GraphSlotLease> {
-        self.entries.remove(&fingerprint).map(|e| e.lease)
+    pub(super) fn take_entry(
+        &mut self,
+        fingerprint: GraphFingerprint,
+    ) -> Option<CapturedComputeGraph> {
+        self.entries.remove(&fingerprint)
     }
 
     pub(super) fn insert(&mut self, mut entry: CapturedComputeGraph) -> Vec<GraphSlotLease> {
@@ -461,13 +473,13 @@ mod tests {
         let (lc, _) = table.resolve_with_evictions((0xEE01, 1, 0, 0, 3), &Arc::downgrade(&owner), &[], &[]).unwrap();
 
         let (da, db, dc) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
-        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_a, plan_layout_digest: da, arena_va: 0x1000, pinned_vas: va.clone(), lease: la, last_touch: 0 }).is_empty());
-        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_b, plan_layout_digest: db, arena_va: 0x1000, pinned_vas: vb.clone(), lease: lb, last_touch: 0 }).is_empty());
+        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_a, plan_layout_digest: da, arena_va: 0x1000, pinned_vas: va.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: la, last_touch: 0 }).is_empty());
+        assert!(cache.insert(CapturedComputeGraph { fingerprint: fp_b, plan_layout_digest: db, arena_va: 0x1000, pinned_vas: vb.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: lb, last_touch: 0 }).is_empty());
         assert_eq!(cache.replayable_slot(fp_a, da, 0x1000, &va, |l| table.is_lease_live(l)), Some(la.slot_idx));
         assert_eq!(cache.replayable_slot(fp_a, [0x99u8; 32], 0x1000, &va, |l| table.is_lease_live(l)), None);
         assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &vb, |l| table.is_lease_live(l)), Some(lb.slot_idx));
         assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &BTreeMap::from([(wkey("b"), 0xBEEF)]), |l| table.is_lease_live(l)), None);
-        assert_eq!(cache.insert(CapturedComputeGraph { fingerprint: fp_c, plan_layout_digest: dc, arena_va: 0x1000, pinned_vas: vc.clone(), lease: lc, last_touch: 0 }), vec![la]);
+        assert_eq!(cache.insert(CapturedComputeGraph { fingerprint: fp_c, plan_layout_digest: dc, arena_va: 0x1000, pinned_vas: vc.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: lc, last_touch: 0 }), vec![la]);
         assert_eq!(cache.retire_referencing_keys(&BTreeSet::from([wkey("b")])), vec![lb]);
         assert_eq!(cache.replayable_slot(fp_c, dc, 0x1000, &vc, |l| table.is_lease_live(l)), Some(lc.slot_idx));
 

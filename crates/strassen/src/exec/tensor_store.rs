@@ -867,6 +867,36 @@ impl DeviceTensorStore {
         }
     }
 
+    /// The GPU memory of a tensor that nobody but `handle` holds.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn sole_cuda_device(&mut self, handle: &DeviceTensorId) -> Option<&mut DeviceBuf> {
+        self.lookup_entry(handle, "sole_cuda_device").ok()?;
+        match self.entries.get_mut(&handle.id)? {
+            TensorEntry { refcount: 1, backing: TensorBacking::CudaDevice(buf), .. } => Some(buf),
+            _ => None,
+        }
+    }
+
+    /// `handle`'s tensor under another shape that its memory has room for. `handle` is gone then.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn reshape_cuda_device(
+        &mut self,
+        handle: &DeviceTensorId,
+        desc: TensorDesc,
+    ) -> Result<DeviceTensorId, ExecError> {
+        let room = self.sole_cuda_device(handle).map(|buf| buf.bytes() as u64);
+        let bytes = desc.byte_len().ok().filter(|&bytes| room.is_some_and(|room| bytes <= room));
+        let entry = bytes.and_then(|bytes| Some((bytes, self.entries.remove(&handle.id)?)));
+        let Some((bytes, entry)) = entry else {
+            return Err(ExecError::InvalidTensorBinding {
+                context: "reshape_cuda_device".to_owned(),
+                detail: format!("{desc:?} doesn't fit where {:?} is", handle.desc),
+            });
+        };
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
+        self.insert_resident(desc, bytes, entry.backing, "reshape_cuda_device")
+    }
+
     pub(crate) fn touch_handle(&mut self, handle: &DeviceTensorId) {
         let seq = self.next_touch();
         if let Some(entry) = self.entries.get_mut(&handle.id)

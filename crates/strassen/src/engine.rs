@@ -34,10 +34,12 @@ use crate::cuda_ffi::varena_bridge::{
 };
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
-    ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
-    CudaScratchSlab, DeviceBuf, OwnedStream, PinnedDtoHBatch, PinnedHostBuf,
-    StrassenConvVaeOps, StrassenKernelOps, StreamHandle, SyncEvent,
+    CapturedBlockGraph, ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime,
+    CudaDriver, CudaScratchSlab, DeviceBuf, GraphReader, OwnedStream, PinnedDtoHBatch,
+    PinnedHostBuf, StrassenConvVaeOps, StrassenKernelOps, StreamHandle, SyncEvent,
 };
+#[cfg(feature = "cuda")]
+use crate::graph_nodes::{Launch, Node};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
@@ -3576,6 +3578,14 @@ impl CudaEngineInner {
             self.sync_compute_stream()
                 .map_err(CaptureSegmentError::Fatal)?;
         }
+        self.begin_capture()
+    }
+
+    /// Captures what is launched from here on, until [`Self::end_and_launch_capture_segment`] or
+    /// [`Self::abort_capture_segment`]. What runs already isn't waited for.
+    pub(crate) fn begin_capture(
+        &self,
+    ) -> std::result::Result<Option<varena::CaptureGuard>, CaptureSegmentError> {
         // Ensure any VMM conv scratch or auto-pinned weight regions unmapped by
         // `release_ephemeral_buffers()` / `reclaim_own_vmm_weights()` / `release_all_idle_run_leases()`
         // between Warmup and Capture are remapped/re-pinned at their preserved VAs BEFORE entering
@@ -3611,12 +3621,12 @@ impl CudaEngineInner {
     /// instantiate the captured `CUgraph` (routing `CUDA_ERROR_OUT_OF_MEMORY` through
     /// `GpuMemoryManager::acquire_with_reclaim` so idle working slabs / stable-VA weight blocks are evicted
     /// instead of disabling CUDA graphs on tight VRAM cards), store its `CUgraphExec` in `slot`,
-    /// and immediately launch the segment under `enter_replay`.
+    /// and immediately launch the segment under `enter_replay`. Returns the captured graph.
     pub(crate) fn end_and_launch_capture_segment(
         &self,
         slot: usize,
         cap_guard: Option<varena::CaptureGuard>,
-    ) -> std::result::Result<(), CaptureSegmentError> {
+    ) -> std::result::Result<CapturedBlockGraph, CaptureSegmentError> {
         self.capturing.store(false, Ordering::Release);
         let graph_res = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -3660,7 +3670,22 @@ impl CudaEngineInner {
             .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?;
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.launch_block_graph(slot)
-            .map_err(CaptureSegmentError::Fatal)
+            .map_err(CaptureSegmentError::Fatal)?;
+        Ok(graph)
+    }
+
+    /// Reads the nodes of what is captured on this engine's streams, if the driver can say.
+    pub(crate) fn graph_reader(&self) -> Option<GraphReader> {
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).graph_reader()
+    }
+
+    /// Lets nodes of the graph in `slot` launch something else from the next replay on.
+    pub(crate) fn set_launches<'a>(
+        &self,
+        slot: usize,
+        nodes: impl Iterator<Item = (Node, &'a Launch)>,
+    ) -> Result<()> {
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).set_launches(slot, nodes)
     }
 
     /// Abort an actively open capture segment (called strictly when `segment_open == true`)

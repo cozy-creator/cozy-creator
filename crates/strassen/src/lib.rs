@@ -21,6 +21,8 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(any(feature = "cuda", test))]
+mod graph_nodes;
 mod tokenizer_regex;
 mod vocabulary;
 
