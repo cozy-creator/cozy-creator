@@ -1181,7 +1181,7 @@ fn hash_te_request_key(
     hash_bool(h, req.concat_layers);
     hash_bool(h, req.add_special_tokens);
     hash_bool(h, req.parse_special);
-    hash_opt_str(h, req.qwen3vl_mode.as_deref());
+    hash_opt_str(h, req.drop_prefix.as_deref());
 
     hash_u64(h, req.references.len() as u64);
     for r in &req.references {
@@ -1511,13 +1511,23 @@ mod tests {
         // 4. Different reference or inline image bytes.
         let img_a = TextEncodeRgbImage::new(2, 2, vec![10; 12], None);
         let img_b = TextEncodeRgbImage::new(2, 2, vec![11; 12], None);
-        let mut q_ref_a = TextEncodeRequest::new("edit sky", 1024).with_qwen3vl_mode("ref2va");
+        let mut q_ref_a = TextEncodeRequest::new("<Picture 1>: <__media__>edit sky", 1024);
         q_ref_a.references = vec![TextEncodeRefMedia::Image(img_a.clone())];
         let mut q_ref_b = q_ref_a.clone();
         q_ref_b.references = vec![TextEncodeRefMedia::Image(img_b.clone())];
         assert_ne!(
             key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_a),
             key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &q_ref_b)
+        );
+        // Different drop_prefix produces a distinct memo key.
+        assert_ne!(
+            base_key,
+            key(
+                STAGE_TE_HIDDEN_STATES_BF16,
+                N,
+                &base_te,
+                &base_q.clone().with_drop_prefix("system prefix")
+            )
         );
         let q_inline_a = TextEncodeRequest::new("portrait", 512).with_images(vec![img_a]).with_dtype("f32");
         let q_inline_b = TextEncodeRequest::new("portrait", 512).with_images(vec![img_b]).with_dtype("f32");

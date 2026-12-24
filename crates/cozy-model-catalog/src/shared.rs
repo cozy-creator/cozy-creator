@@ -1,8 +1,8 @@
 //! Shared typed input structs and constants reused across built-in model modules.
 
 use cozy_plugin_spec::{
-    EntrypointSpec, ModelInputs, OutputKind, RetiredFieldSpec, SlotKind, SlotSpec,
-    WeightsOutputSpec, entrypoint_spec,
+    ConcurrencyMode, EntrypointSpec, ModelInputs, OutputKind, RetiredFieldSpec, SlotKind,
+    SlotSpec, WeightsOutputSpec, entrypoint_spec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +104,8 @@ pub const fn quantize_entrypoint(
         .with_module("cozy_runtime.derive.recipes")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_concurrency(ConcurrencyMode::Exclusive)
+        .with_ephemeral_outputs(true)
         .with_result_json(MODEL_RESULT_JSON)
         .with_weights_outputs(weights_outputs)
 }

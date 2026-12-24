@@ -164,6 +164,8 @@ pub fn select_minimax_h3_checkpoints_from_weights(
         .map(Arc::clone);
     let base_pdd8 = weights
         .checkpoint("pdd8")
+        .or_else(|| weights.checkpoint("fl2va_turbo"))
+        .or_else(|| weights.checkpoint("ref2va_turbo"))
         .or_else(|| weights.checkpoint_by_leaf("turbo_lora"))
         .map(Arc::clone);
     let base_vae = weights.checkpoint("vae").map(Arc::clone);
@@ -217,6 +219,7 @@ pub fn select_minimax_h3_checkpoints_from_weights(
 
     let regenerate_lora = weights
         .checkpoint("regenerate_lora")
+        .or_else(|| weights.checkpoint("fl2va_regenerate"))
         .or_else(|| weights.checkpoint_by_leaf("regenerate_lora"))
         .map(Arc::clone);
     let latent_upscaler = weights

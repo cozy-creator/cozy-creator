@@ -62,7 +62,9 @@ async fn holds(link: &crate::link::Link, said: &str) -> bool {
 }
 
 /// A run of the project recorded for this computer's machine, not sent yet.
-fn asked(api: &Arc<Api>, root: &FsPath) -> crate::RunId {
+async fn asked(api: &Arc<Api>, root: &FsPath) -> crate::RunId {
+    // Recorded by itself a moment after Cozy starts, or by the first run named for it.
+    api.machines.reach("local").await.unwrap();
     asked_of(api, root, ::api::calcifer::Kind::Call)
 }
 
@@ -115,7 +117,7 @@ async fn another_computer_fixture() {
     let going = std::fs::read_to_string(at.join("going")).unwrap().try_into().unwrap();
     assert_eq!(stands(&api, &root, &going), (crate::store::State::Settled, Some("project_copied".into())));
     drop(api.projects.store(&api, &id).await.unwrap());
-    let mine = asked(&api, &root);
+    let mine = asked(&api, &root).await;
     assert_eq!(stands(&api, &root, &mine).0, crate::store::State::Queued);
     put(&link, "made on the other computer").await;
     assert!(holds(&link, "made on the other computer").await);
@@ -129,7 +131,7 @@ async fn a_copy_on_another_computer_opens_and_works() {
     let api = computer(&temp.path().join("one"));
     let (_, link) = working(&api, &root).await.unwrap();
     put(&link, "made before the copy").await;
-    let going = asked(&api, &root);
+    let going = asked(&api, &root).await;
     let other = temp.path().join("two");
     copy(&root, &other.join("film"));
     std::fs::write(other.join("going"), going.as_str()).unwrap();
@@ -171,7 +173,7 @@ async fn a_copy_beside_its_open_original_works_apart_from_it() {
     let (id, link) = working(&api, &root).await.unwrap();
     let _open = api.projects.open(&api, &root).unwrap();
     put(&link, "made before the copy").await;
-    let going = asked(&api, &root);
+    let going = asked(&api, &root).await;
 
     let beside = copy(&root, &temp.path().join("film copy"));
     let (own, theirs) = working(&api, &beside).await.unwrap();
@@ -214,7 +216,7 @@ async fn a_copy_resumes_its_own_render() {
     let root = project(&temp.path().join("film"), "resumed-copy");
     let api = computer(temp.path());
     api.projects.open(&api, &root).unwrap();
-    asked(&api, &root);
+    asked(&api, &root).await;
     let beside = copy(&root, &temp.path().join("film copy"));
     let id = {
         let project = api.projects.open(&api, &beside).unwrap();
@@ -354,7 +356,7 @@ async fn a_run_from_an_earlier_build_says_whose_it_is() {
     let temp = tempfile::tempdir().unwrap();
     let root = project(&temp.path().join("film"), "earlier-build");
     let api = computer(temp.path());
-    let going = asked(&api, &root);
+    let going = asked(&api, &root).await;
     let whose = |conn: &rusqlite::Connection| db::meta(conn, "runs_calcifer");
     let conn = db::open(&root.join(db::DB)).unwrap();
     let mine = whose(&conn).unwrap();

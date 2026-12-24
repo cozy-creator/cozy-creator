@@ -697,6 +697,13 @@ async fn sync_cmd(
             output::byte_progress(result.remote_bytes, result.remote_quota_bytes, " / "),
         )
         .print(ctx);
+    for held in &result.renamed {
+        let what = match held.ours {
+            true => format!("This computer's box {} is now called {}, because a box from another computer has that name.", held.from, held.to),
+            false => format!("A box from another computer is now called {}, because this project already has one called {}.", held.to, held.from),
+        };
+        output::warn(&format!("{what} If something that mentions one of them should use the other, change it there."));
+    }
     for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
     Ok(ExitCode::SUCCESS)
 }

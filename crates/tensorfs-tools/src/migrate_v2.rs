@@ -3107,8 +3107,10 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
                 .map(|s| s[0])
         })
         .unwrap_or(2048);
+    // `block_count` counts the MTP head's layers too.
+    let mtp_layers = gguf_u64("nextn_predict_layers");
     let num_hidden_layers = cfg_u64(text_cfg, &["num_hidden_layers"])
-        .or_else(|| gguf_u64("block_count"))
+        .or_else(|| gguf_u64("block_count").map(|all| all.saturating_sub(mtp_layers.unwrap_or(0))))
         .or_else(|| count_indexed(&shapes, "blk."))
         .unwrap_or(1);
     let head_dim = cfg_u64(text_cfg, &["head_dim"])
@@ -3252,6 +3254,9 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
         cfg_u64(text_cfg, &["hc_count"]).or_else(|| gguf_u64("hyper_connection.count"))
     {
         out.insert("hc_count".into(), json!(v));
+    }
+    if let Some(v) = mtp_layers {
+        out.insert("mtp_num_hidden_layers".into(), json!(v));
     }
     for passthrough in [
         "mtp_num_hidden_layers",
@@ -4380,7 +4385,8 @@ mod tests {
         // 6. GGUF KV config in v1 -> complete canonical cozy config in v2
         let mut cfg = Config::new();
         cfg.insert("general.architecture".into(), json!("qwen35"));
-        cfg.insert("qwen35.block_count".into(), json!(1));
+        cfg.insert("qwen35.block_count".into(), json!(2));
+        cfg.insert("qwen35.nextn_predict_layers".into(), json!(1));
         cfg.insert("qwen35.embedding_length".into(), json!(64));
         cfg.insert("qwen35.attention.head_count".into(), json!(2));
         cfg.insert("qwen35.attention.key_length".into(), json!(32));
@@ -4437,6 +4443,7 @@ mod tests {
         let out_cfg = &v2_ck.component("model").unwrap().config;
         assert_eq!(out_cfg.get("hidden_size"), Some(&json!(64)));
         assert_eq!(out_cfg.get("num_hidden_layers"), Some(&json!(1)));
+        assert_eq!(out_cfg.get("mtp_num_hidden_layers"), Some(&json!(1)));
         assert_eq!(out_cfg.get("linear_conv_kernel_dim"), Some(&json!(4)));
 
         let parity = report.parity.unwrap();

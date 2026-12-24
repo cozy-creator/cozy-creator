@@ -910,6 +910,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_tool_reserved("MiniMax H3 Edit", "edit", H3_RESERVED_TAGS)
         .with_result_json(H3_VIDEO_RESULT_JSON)
@@ -919,6 +920,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(true, &[])
         .with_internal(true)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_result_json(H3_SEGMENT_RESULT_JSON),
     entrypoint_spec::<GenerateInput>(OutputKind::Video)
@@ -926,6 +928,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
         .with_result_json(H3_VIDEO_RESULT_JSON)
@@ -937,6 +940,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(true, &[])
         .with_internal(true)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_result_json(H3_SEGMENT_RESULT_JSON)
         .with_assets_json("{\"kinds\":[{\"kind\":\"audio\",\"max_count\":3,\"max_decoded_bytes\":67108864,\"media_types\":[\"audio/wav\",\"audio/ogg\",\"audio/flac\",\"audio/mpeg\",\"audio/m4a\",\"audio/aac\",\"audio/opus\",\"audio/x-aiff\",\"audio/amr\",\"audio/x-ape\"],\"prepare\":{\"excess\":\"truncate\",\"max_seconds\":15,\"profile\":\"audio-trim/1\"}},{\"kind\":\"image\",\"max_count\":9,\"max_decoded_bytes\":67108864,\"media_types\":[\"image/png\",\"image/jpeg\",\"image/gif\",\"image/bmp\",\"image/tiff\",\"image/webp\",\"image/avif\",\"image/jp2\",\"image/vnd.adobe.photoshop\",\"image/vnd.microsoft.icon\"],\"prepare\":{\"max_edge\":8192,\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},{\"kind\":\"video\",\"max_count\":3,\"max_decoded_bytes\":17179869184,\"media_types\":[\"video/mp4\",\"video/webm\",\"video/quicktime\",\"video/x-matroska\",\"video/x-msvideo\",\"video/x-m4v\",\"video/mpeg\",\"video/x-flv\",\"video/x-ms-wmv\"]}],\"parameter\":\"assets\"}"),
@@ -952,6 +956,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("h3")
         .with_memoize(false, &[])
         .with_accelerator(false)
+        .with_step_yieldable(true)
         .with_prompting("video")
         .with_tool_reserved("Retake", "retake", H3_RESERVED_TAGS)
         .with_result_json(H3_VIDEO_RESULT_JSON)
@@ -1108,4 +1113,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: Some(include_str!("../../../models/minimax-h3/PROMPT_GUIDE.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

@@ -65,4 +65,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: &[],
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

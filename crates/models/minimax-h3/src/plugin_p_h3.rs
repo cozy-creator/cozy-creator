@@ -829,7 +829,6 @@ fn ph3_mount_plan(
         ],
         warm_key,
         TextEncodeRequest::new("", 0)
-            .with_qwen3vl_mode("preformatted")
             .with_layer_indices(layers)
             .with_hf_hidden_state_index(false)
             .with_include_final_norm(true)

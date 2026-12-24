@@ -474,8 +474,13 @@ pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
     let mut out = serde_json::Map::new();
     out.insert("cozy_gguf_canonical".into(), Json::Bool(true));
     out.insert("model_type".into(), Json::String(arch.to_owned()));
+    // `block_count` counts the MTP head's layers too.
+    let mtp_layers = get_u64("nextn_predict_layers").unwrap_or(0);
+    if mtp_layers > 0 {
+        out.insert("mtp_num_hidden_layers".into(), Json::from(mtp_layers));
+    }
     if let Some(v) = get_u64("block_count") {
-        out.insert("num_hidden_layers".into(), Json::from(v));
+        out.insert("num_hidden_layers".into(), Json::from(v.saturating_sub(mtp_layers)));
     }
     if let Some(v) = get_u64("embedding_length") {
         out.insert("hidden_size".into(), Json::from(v));
@@ -973,6 +978,36 @@ pub fn has_mtp_draft_weights(store: &CheckpointWeightStore, slot: &str, retained
     (store.contains(slot, &format!("blk.{retained}.nextn.enorm.weight"))
         && store.contains(slot, &format!("blk.{retained}.nextn.eh_proj.weight")))
         || (store.contains(slot, "mtp.enorm.weight") && store.contains(slot, "mtp.eh_proj.weight"))
+}
+
+/// Whether to draft with the MTP head that the config declares: `false` if its weights aren't there. An error if
+/// a GGUF counts the head's layer otherwise than `block_count` does, which includes it: a layer of the model would
+/// be lost, or the head would run as one.
+pub fn resolve_mtp_draft(
+    store: &CheckpointWeightStore,
+    slot: &str,
+    declares_head: bool,
+    declared: usize,
+    retained: usize,
+) -> Result<bool> {
+    let has = |n: usize, part: &str| store.contains(slot, &format!("blk.{n}.{part}.weight"));
+    let is_layer = |n| has(n, "attn_norm") || has(n, "hc_attn_norm");
+    let is_head = |n| has(n, "nextn.enorm") || has(n, "nextn.eh_proj");
+    if retained == declared {
+        if declares_head && is_layer(declared) && !is_head(declared) {
+            return Err(Error::Config(format!(
+                "this model file's header is wrong: it says that blk.{declared} is the MTP head, but that is a layer \
+                 of the model. `block_count` has to include the head's layers"
+            )));
+        }
+        if let Some(last) = declared.checked_sub(1).filter(|&n| is_head(n)) {
+            return Err(Error::Config(format!(
+                "this model file's header is wrong: it counts blk.{last} as a layer of the model, but that is an MTP \
+                 head. `nextn_predict_layers` has to say how many layers the head has"
+            )));
+        }
+    }
+    Ok(declares_head && has_mtp_draft_weights(store, slot, retained))
 }
 
 fn resolve_arch_spec_for_config(

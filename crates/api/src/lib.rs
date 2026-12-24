@@ -44,6 +44,10 @@ pub mod update;
 pub mod workflow;
 pub mod yaml;
 
+pub use cozy_plugin_spec::{
+    AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities, PriorityClass,
+};
+
 /// The commit this build is from (`build.rs`).
 pub const COMMIT: &str = env!("COZY_COMMIT");
 /// This cozy's version (`build.rs`): a release (`0.25.0`), the open RC's dev version with its commit

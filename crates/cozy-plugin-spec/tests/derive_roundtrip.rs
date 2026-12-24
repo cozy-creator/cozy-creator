@@ -182,6 +182,7 @@ const FLUX3_KLEIN_SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: FLUX3_KLEIN_RETIRED,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };
 
 fn sample_staged_inputs() -> StagedInputs {

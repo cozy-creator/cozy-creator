@@ -603,7 +603,12 @@ fn build_text_encode_request(
 
     req.add_special_tokens = spec.special.add_special;
     req.parse_special = spec.special.parse_special;
-    req.drop_idx = spec.drop_prefix as usize;
+    if spec.drop_prefix > 0 {
+        req.drop_idx = spec.drop_prefix as usize;
+        req.drop_prefix = None;
+    } else {
+        req.drop_idx = 0;
+    }
     if let Some(pad_to) = spec.pad_to {
         req.pad_multiple = Some(pad_to as usize);
     }
@@ -665,9 +670,7 @@ fn build_text_encode_request(
     // Resolve ordered reference handles through ArtifactStore preserving exact index order!
     if !spec.media.is_empty() {
         req.return_image_pad_mask = true;
-        let mut rgb_images = Vec::with_capacity(spec.media.len());
         let mut ref_media = Vec::with_capacity(spec.media.len());
-        let mut has_non_image_media = false;
         for media in spec.media {
             match media {
                 Media::Image(img) => {
@@ -680,15 +683,13 @@ fn build_text_encode_request(
                                 detail: e.to_string(),
                             })?;
                     rgb_entry.id = Some(img.artifact_id().to_owned());
-                    ref_media.push(TextEncodeRefMedia::Image(rgb_entry.clone()));
-                    rgb_images.push(rgb_entry);
+                    ref_media.push(TextEncodeRefMedia::Image(rgb_entry));
                 }
                 Media::Video {
                     video,
                     fps,
                     frame_times,
                 } => {
-                    has_non_image_media = true;
                     let (w, h, src_fps, frames_rgb, has_audio) =
                         artifacts.resolve_video_rgb8_frames(video)?;
                     let mut frames = Vec::with_capacity(frames_rgb.len());
@@ -710,24 +711,12 @@ fn build_text_encode_request(
                     }));
                 }
                 Media::Audio(_) => {
-                    has_non_image_media = true;
                     ref_media.push(TextEncodeRefMedia::Audio);
                 }
             }
         }
-        if matches!(spec.template, Template::Raw)
-            && (has_non_image_media || spec.text.contains("<__media__>"))
-            && req.qwen3vl_mode.is_none()
-        {
-            req.qwen3vl_mode = Some("preformatted".to_owned());
-        }
-        if req.qwen3vl_mode.is_some() || has_non_image_media {
-            req.images.clear();
-            req.references = ref_media;
-        } else {
-            req.images = rgb_images;
-            req.references.clear();
-        }
+        req.images.clear();
+        req.references = ref_media;
     }
 
     Ok(req)
@@ -2934,18 +2923,25 @@ mod tests {
         fn encode(&self, req: &TextEncodeRequest) -> Result<TextEncodeOutput> {
             // Encode prompt + ordered reference digests/widths deterministically so swapping
             // reference[0] and reference[1] changes both hidden states and image_pad_mask!
-            let ref_sig: f32 = req
-                .images
+            let images: Vec<_> = req
+                .references
+                .iter()
+                .map(|r| match r {
+                    TextEncodeRefMedia::Image(img) => img,
+                    other => panic!("unexpected reference {other:?}"),
+                })
+                .collect();
+            let ref_sig: f32 = images
                 .iter()
                 .enumerate()
                 .map(|(idx, img)| ((idx + 1) as f32) * (f32::from(img.rgb[0]) + 1.0))
                 .sum();
             let hidden = vec![1.0 + ref_sig, 2.0, 3.0, 4.0];
-            let image_pad_mask = if req.images.is_empty() {
+            let image_pad_mask = if images.is_empty() {
                 None
             } else {
                 let mut m = vec![false];
-                for _ in &req.images {
+                for _ in &images {
                     m.push(true);
                     m.push(true);
                     m.push(false);

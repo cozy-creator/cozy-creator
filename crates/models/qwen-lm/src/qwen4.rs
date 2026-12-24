@@ -1043,10 +1043,11 @@ pub fn draft_forward<'g>(
         }
     };
 
-    let res_hc = o.block(c.trunk_layers, "blk", |b| {
+    let (res_hc, own_head) = o.block(c.trunk_layers, "blk", |b| {
         let e_norm = rms_norm_qwen(b, "nextn.enorm", e, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
         let e_rep = b.expand(b.reshape(e_norm, [seq_len, 1, d])?, &[seq_len, hc, d])?;
         let h_hc = b.reshape(h_prev_3d, [seq_len, hc, d])?;
+        // llama.cpp and vLLM take one norm over the whole row; one a stream keeps more drafts on the only Qwen4 measured.
         let h_norm = grouped_rms_norm(b, "nextn.hnorm", h_hc, hc, &c)?;
         let eh = b.concat(&[e_rep, h_norm], 2)?; // [seq_len, hc, 2*d]
         let mut cur = b.linear("nextn.eh_proj", eh, d)?; // [seq_len, hc, d]
@@ -1057,15 +1058,18 @@ pub fn draft_forward<'g>(
 
         let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
         let ffn_out = moe_ffn(b, ffn_in, &c)?;
-        hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)
+        cur = hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)?;
+        let own_head = b
+            .has_weight("nextn.hc_head_norm.weight")
+            .then(|| hc_head_mix(b, "nextn.hc_head", cur, seq_len, hc, &c))
+            .transpose()?;
+        Ok((cur, own_head))
     })?;
 
-    let head_prefix = if o.has_weight("nextn.hc_head_norm.weight") {
-        "nextn.hc_head"
-    } else {
-        "output_hc"
+    let h_head = match own_head {
+        Some(h) => h,
+        None => hc_head_mix(o, "output_hc", res_hc, seq_len, hc, &c)?,
     };
-    let h_head = hc_head_mix(o, head_prefix, res_hc, seq_len, hc, &c)?;
     let carry = o.reshape(res_hc, [1, seq_len, hc_dim])?;
     project_qwen4_out(o, p, h_head, Some(carry), &c)
 }
