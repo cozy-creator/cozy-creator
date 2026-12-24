@@ -1748,6 +1748,13 @@ pub(crate) struct PreparedAutoRoute {
     pub(crate) input: RouteInput,
 }
 
+/// The tools routing may choose from: those listed that this build can run.
+async fn runnable_tools(api: &Arc<Api>, project_id: Option<&str>, hub: &str) -> Result<Vec<Tool>, Error> {
+    let mut tools = crate::toolbox::listed_for(api, project_id, Some(hub)).await?;
+    tools.retain(|tool| ::api::builtins::servable(&tool.package).is_ok());
+    Ok(tools)
+}
+
 /// Runs Stage-1 deterministic candidate filtering for a `model=auto` request without running
 /// any paid VLM inference or Hub routing calls (used by `POST /v1/run-quotes` scoped ceiling,
 /// cl-1368, Owner decision 2026-12-16).
@@ -1760,7 +1767,7 @@ pub(crate) async fn scoped_candidates_with_api(
     mentions: &[RouteMention],
 ) -> Result<Vec<CatalogTool>, Error> {
     let resolved_hub = crate::runs::hub(api, hub);
-    let full_tools = crate::toolbox::listed_for(api, project_id, Some(&resolved_hub)).await?;
+    let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
     let entries = api.model_tags.entries_for_hub(&resolved_hub);
     let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(node_kind));
     Ok(filter_candidate_tools(&catalog, node_kind, original_prompt, mentions))
@@ -1794,7 +1801,7 @@ pub(crate) async fn prepare_route_with_api(
         let _ = crate::hub::models::sync_expert_catalog(api, &origin, refresh_catalog).await;
     }
 
-    let full_tools = crate::toolbox::listed_for(api, project_id, Some(&resolved_hub)).await?;
+    let full_tools = runnable_tools(api, project_id, &resolved_hub).await?;
     let entries = api.model_tags.entries_for_hub(&resolved_hub);
     let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
 

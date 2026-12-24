@@ -219,7 +219,7 @@ impl InstalledWasm {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("run");
-                let doc = synthesize_local_wasm_interface(&pkg_name, fn_name);
+                let doc = synthesize_local_wasm_interface(&pkg_name, fn_name, &sha256, size_bytes);
                 let iface = validate_interface(&doc)?;
                 (doc, iface)
             }
@@ -239,12 +239,13 @@ impl InstalledWasm {
     }
 }
 
-fn synthesize_local_wasm_interface(pkg_name: &str, entrypoint: &str) -> Value {
+fn synthesize_local_wasm_interface(pkg_name: &str, entrypoint: &str, sha256: &str, length: u64) -> Value {
     let module = pkg_name.replace(['-', '.'], "_");
     serde_json::json!({
         "format": "cozy.package/1",
         "package": format!("local/{pkg_name}"),
         "release": "0.0.0",
+        "module": { "sha256": sha256, "length": length, "world": DEFAULT_WIT_VERSION },
         "functions": [{
             "name": entrypoint,
             "description": format!("Execute {entrypoint} in local .wasm package {pkg_name}"),

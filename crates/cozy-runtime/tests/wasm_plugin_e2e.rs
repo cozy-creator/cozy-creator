@@ -418,7 +418,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
     assert_eq!(invoke_reply.reply, "invoke");
     assert!(invoke_reply.ok);
     let outcome = invoke_reply.outcome.expect("outcome");
-    assert_eq!(outcome.terminal, "completed", "outcome={outcome:?}");
+    assert_eq!(outcome.terminal, "succeeded", "outcome={outcome:?}");
     assert_eq!(
         progress_stages,
         vec![("preprocess".into(), Some(0.25)), ("done".into(), Some(1.0))]
