@@ -755,11 +755,21 @@ pub fn ffmpeg_input_args(
     allow_pipe: bool,
     use_file_prefix: bool,
 ) -> Result<Vec<OsString>> {
+    ffmpeg_input_args_capped(path, allow_pipe, use_file_prefix, crate::image::MAX_IMAGE_PIXELS)
+}
+
+#[cfg(feature = "ffmpeg")]
+fn ffmpeg_input_args_capped(
+    path: &Path,
+    allow_pipe: bool,
+    use_file_prefix: bool,
+    max_pixels: u64,
+) -> Result<Vec<OsString>> {
     validate_local_path_no_nul(path)?;
     let whitelist = if allow_pipe { "file,pipe" } else { "file" };
     let mut args: Vec<OsString> = vec![
         OsString::from("-max_pixels"),
-        OsString::from(crate::image::MAX_IMAGE_PIXELS.to_string()),
+        OsString::from(max_pixels.to_string()),
         OsString::from("-protocol_whitelist"),
         OsString::from(whitelist),
         OsString::from("-format_whitelist"),
@@ -1025,6 +1035,9 @@ fn run_ffmpeg_checked(args: &[&OsStr]) -> Result<()> {
 // ============================================================================
 // Streaming BT.709 H.264/AAC MP4 Writer (`Mp4StreamWriter`)
 // ============================================================================
+
+#[cfg(feature = "ffmpeg")]
+pub mod color_match;
 
 /// Color range signaling for BT.709 H.264 streams.
 #[cfg(feature = "ffmpeg")]

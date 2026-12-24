@@ -174,6 +174,10 @@ A native package runs its child functions in its own process, so Engine binds th
 
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
 
+### Match a video’s color (cl-1492)
+
+`_/color-match/video` is an optional CPU workflow for one aligned SDR shot. Pass the edit as `video`, the original as `reference` and optionally a grayscale `mask` video (white applies the correction). Only the analysis thumbnails are center-fitted to accommodate small aspect ratio differences. A single RGB transform is validated on separate frames. The package rejects mismatched clocks, divergent layouts, weak estimates and negligible gains. It re-encodes H.264 video and copies any audio track from the edit. The mask blends the edit with its own color-corrected pixels. It never restores pixels from the reference. This operation has no model dependencies or automatic application during generation.
+
 ### Reusable results
 
 A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.

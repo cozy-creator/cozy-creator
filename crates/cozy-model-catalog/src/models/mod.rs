@@ -17,6 +17,8 @@ macro_rules! packages {
 packages! {
     anima,
     birefnet,
+    #[path = "../packages/color_match.rs"]
+    color_match,
     face_identity,
     fibo_2,
     flux_2,

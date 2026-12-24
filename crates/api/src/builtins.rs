@@ -49,6 +49,7 @@ impl BuiltinRuntime {
 /// Re-add each model here as its `#[entrypoint]` port lands.
 pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/birefnet",
+    "_/color-match",
     "_/flux.3-klein",
     "_/qwen-image-2",
     "_/minimax-h3",

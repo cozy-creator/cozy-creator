@@ -54,6 +54,7 @@ export type ModelTarget =
   | "anima/image"
   | "anima/quantize"
   | "birefnet/remove_background"
+  | "color-match/video"
   | "face-identity/extract_faces"
   | "face-identity/refine_faces"
   | "face-identity/swap_face"
@@ -155,6 +156,9 @@ export const MODEL_TARGETS = {
   },
   birefnet: {
     remove_background: "birefnet/remove_background",
+  },
+  color_match: {
+    video: "color-match/video",
   },
   face_identity: {
     extract_faces: "face-identity/extract_faces",
@@ -341,6 +345,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     summary: "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.",
     runtime: "strassen",
     output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "color-match/video": {
+    target: "color-match/video",
+    package: "color-match",
+    function: "video",
+    title: "Match color",
+    summary: "Match the color of an edited SDR video to an aligned reference. Both clips must show the same single shot on the same frame clock. The optional grayscale mask video selects where to apply the correction (white applies it). Keep the edited framing and audio.",
+    runtime: "strassen",
+    output: "video",
     internal: false,
     aliases: [],
   },
@@ -1380,6 +1395,13 @@ export interface BirefnetRemoveBackgroundRequest {
   image: ModelMediaInput;
   output_mode?: "rgba" | "white" | "mask";
   output_format?: "webp" | "png";
+}
+
+/** Request payload for `color-match/video`: Match the color of an edited SDR video to an aligned reference. Both clips must show the same single shot on the same frame clock. The optional grayscale mask video selects where to apply the correction (white applies it). Keep the edited framing and audio. */
+export interface ColorMatchVideoRequest {
+  video: ModelMediaInput;
+  reference: ModelMediaInput;
+  mask?: ModelMediaInput | null;
 }
 
 /** Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits. */
@@ -2483,6 +2505,7 @@ export interface ModelRequestMap {
   "anima/image": AnimaImageRequest;
   "anima/quantize": AnimaQuantizeRequest;
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
+  "color-match/video": ColorMatchVideoRequest;
   "face-identity/extract_faces": FaceIdentityExtractFacesRequest;
   "face-identity/refine_faces": FaceIdentityRefineFacesRequest;
   "face-identity/swap_face": FaceIdentitySwapFaceRequest;
@@ -2621,6 +2644,9 @@ export interface CozyModels {
   };
   readonly birefnet: {
     readonly remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
+  readonly color_match: {
+    readonly video: <TJson = JsonValue>(input: ColorMatchVideoRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly face_identity: {
     readonly extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2774,6 +2800,9 @@ export function createModels(client: CozyClient): CozyModels {
     },
     birefnet: {
       remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("birefnet/remove_background", { ...options, input: toRawInput(input) }),
+    },
+    color_match: {
+      video: <TJson = JsonValue>(input: ColorMatchVideoRequest, options?: ModelCallOptions) => client.run<TJson>("color-match/video", { ...options, input: toRawInput(input) }),
     },
     face_identity: {
       extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/extract_faces", { ...options, input: toRawInput(input) }),

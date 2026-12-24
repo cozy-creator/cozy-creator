@@ -1,0 +1,19 @@
+[package]
+name = "color-match-workflow"
+description = "Match an edited video's color to an aligned reference"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
+
+[lints]
+workspace = true

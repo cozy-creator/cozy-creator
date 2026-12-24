@@ -690,6 +690,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "color-match-workflow"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -894,6 +906,7 @@ dependencies = [
  "base64",
  "birefnet",
  "clap",
+ "color-match-workflow",
  "cozy-model-catalog",
  "cozy-plugin-spec",
  "cozy-wasm-host",
