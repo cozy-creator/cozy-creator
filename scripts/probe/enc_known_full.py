@@ -2,7 +2,15 @@
 import os
 from pathlib import Path
 exec((Path(__file__).with_name("enc_known.py")).read_text().split("\nhalves = []")[0])
-NAMES = {"enc_later_full2/rc-full-6", "enc_later_full/rc-full-2", "enc_later_full4/rc-full-7"}; halves = [t for t in found if "more-" in str(t) and f"{t.parent.name[8:]}/{t.stem}" in NAMES and not (t.parent.name[8:] == "enc_later_full" and "51657711741" in str(t))]; check("the three are there", len(halves) == 3, [str(t) for t in found]); h.kill(signal.SIGTERM); switch(MINE); h.start(); ran(MINE)
+WANT = ("51657711741/damaged-enc_later_full2/rc-full-6", "51660886612/damaged-enc_later_full/rc-full-2", "51660886612/damaged-enc_later_full4/rc-full-7"); halves = [t for t in found if any(str(t.with_suffix("")).endswith(w) for w in WANT)]
+def leave(n):
+    """The disk filled but for about `n` bytes, till `room`."""
+    f = os.open(T / "projects/fill", os.O_CREAT | os.O_WRONLY); os.posix_fallocate(f, 0, shutil.disk_usage(T / "projects").free - n - (4 << 20)); os.lseek(f, 0, os.SEEK_END)
+    try:
+        while shutil.disk_usage(T / "projects").free > n: os.write(f, b"x" * 4096); os.fdatasync(f)
+    except OSError as e: say("  ", e)
+    os.close(f); say("  free:", shutil.disk_usage(T / "projects").free)
+check("the three are there", len(halves) == 3, [str(t) for t in found]); h.kill(signal.SIGTERM); switch(MINE); h.start(); ran(MINE)
 def hashes(d): return {str(f.relative_to(d)): hashlib.sha256(f.read_bytes()).hexdigest()[:10] for f in sorted(d.rglob("*")) if f.is_file()}
 for tgz in halves:
     saved = json.loads(tgz.with_suffix(".saved").read_text()) if tgz.with_suffix(".saved").exists() else None
