@@ -3663,10 +3663,11 @@ mod tests {
         // A paired computer keeps its connection while the list of them can't be read.
         let peers = crate::machine::grant::peers_file(&home_b);
         let kept = std::fs::read(&peers).unwrap();
-        std::fs::write(&peers, b"[{").unwrap();
+        // Whole, as Cozy writes it: the listener's own check must not read a half-written file as an empty list.
+        platform::durable::swap(&peers, b"[{", 0o600).unwrap();
         host_b.sync_remote_listener().unwrap();
         assert!(host_b.reach().is_some(), "an unreadable list must not close the remote listener");
-        std::fs::write(&peers, kept).unwrap();
+        platform::durable::swap(&peers, &kept, 0o600).unwrap();
 
         assert!(host_b.unshare("peer-a-2").unwrap());
         assert!(
