@@ -884,7 +884,7 @@ line: string, rent: RentFor, };
 /**
  * The control a box draws for a field.
  */
-export type FieldType = "words" | "prompt" | "toggle" | "number" | "choice" | "shape" | "slot" | "group" | "seed" | "timeline";
+export type FieldType = "words" | "prompt" | "toggle" | "number" | "choice" | "shape" | "slot" | "group" | "seed" | "timeline" | "mapping";
 
 /**
  * One attached file: `name` is an input's field path (`image`, `frames.0`) or a label, absent for

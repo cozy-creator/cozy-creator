@@ -402,6 +402,8 @@ pub enum FieldType {
     Seed,
     /// An Edit's clips.
     Timeline,
+    /// Any mapping, kept as written: a hidden field's alone, as no box draws one.
+    Mapping,
 }
 
 /// One thing a box asks for: a field of its tool's struct.
@@ -1368,6 +1370,7 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
             out.ty = FieldType::Seed;
             out.auto = false;
         }
+        Type::Map(_) if out.hidden => out.ty = FieldType::Mapping,
         _ => return None,
     }
     Some(out)
@@ -1382,7 +1385,7 @@ pub fn asked(field: &Field) -> (&'static str, String, Option<String>) {
         FieldType::Slot => "add",
         FieldType::Number | FieldType::Toggle | FieldType::Shape | FieldType::Seed => "set",
         FieldType::Group => "fill in",
-        FieldType::Words | FieldType::Prompt | FieldType::Timeline => "write",
+        FieldType::Words | FieldType::Prompt | FieldType::Timeline | FieldType::Mapping => "write",
     };
     let key = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
     let shown: Vec<String> = (drawn.options.iter().flatten())

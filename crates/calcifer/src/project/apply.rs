@@ -1250,7 +1250,7 @@ impl Planning<'_> {
         }
         match field.ty {
             // A value alone, as the asset PATCH checks it too (`values::checked`); a prompt's mentions are the plan's.
-            FieldType::Words | FieldType::Prompt | FieldType::Toggle | FieldType::Number | FieldType::Choice | FieldType::Shape | FieldType::Seed => {
+            FieldType::Words | FieldType::Prompt | FieldType::Toggle | FieldType::Number | FieldType::Choice | FieldType::Shape | FieldType::Seed | FieldType::Mapping => {
                 match values::checked(field, value, self.reads) {
                     Ok((kept, said)) => {
                         said.into_iter().for_each(|line| self.told.warn(path, line));
