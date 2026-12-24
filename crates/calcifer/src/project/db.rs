@@ -544,17 +544,7 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     }
     stored.lock = Arc::new(lock);
     stored.seq = meta(conn, "seq").and_then(|seq| seq.parse().ok()).unwrap_or(0);
-    if let Some(record) = conn.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get::<_, String>(0)).optional().map_err(|e| sql(at, e))? {
-        match serde_json::from_str::<WalkFile>(&record) {
-            Ok(walk) => stored.walk = Arc::new(walk),
-            Err(error) => {
-                tracing::warn!(
-                    "{}: cached walk state could not be decoded ({error}); resetting to default",
-                    at.display()
-                );
-            }
-        }
-    }
+    stored.walk = Arc::new(saved_walk(conn).map_err(|e| sql(at, e))?.unwrap_or_default());
     let mut measured = BTreeMap::new();
     let mut rows = conn.prepare("SELECT sha256, record FROM measured").map_err(|e| sql(at, e))?;
     for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| sql(at, e))? {
@@ -573,6 +563,34 @@ pub(crate) fn load(conn: &Connection, at: &Path) -> Result<Stored, Error> {
     }
     stored.measured = Arc::new(measured);
     Ok(stored)
+}
+
+/// `meta`'s key of what couldn't be read of a saved walk, and whose it was: apart from the walk, so no write of that replaces it, by
+/// this build or one that doesn't know of it.
+const WALK_UNREAD: &str = "walk_unread";
+
+/// The walk as saved, with what of it can't be read. None: there's none.
+fn saved_walk(conn: &Connection) -> rusqlite::Result<Option<WalkFile>> {
+    let row = |of: &str| conn.query_row(of, [], |row| row.get::<_, String>(0)).optional();
+    let record = row("SELECT record FROM walk WHERE id = 1")?;
+    let Some(kept) = row(&format!("SELECT value FROM meta WHERE key = '{WALK_UNREAD}'"))? else { return Ok(record.map(WalkFile::read)) };
+    let mut walk = record.map(WalkFile::read).unwrap_or_default();
+    let (bound, was) = serde_json::from_str(&kept).unwrap_or_else(|_| (None, vec![kept.into()]));
+    walk.bound = walk.bound.or(bound);
+    walk.unread.splice(0..0, was);
+    Ok(Some(walk))
+}
+
+fn save_walk(tx: &Transaction<'_>, walk: &WalkFile) -> rusqlite::Result<()> {
+    match walk.unread.is_empty() {
+        true => tx.execute("DELETE FROM meta WHERE key = ?1", [WALK_UNREAD])?,
+        false => tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
+            params![WALK_UNREAD, json(&(&walk.bound, &walk.unread))])?,
+    };
+    match walk.is_empty() {
+        true => tx.execute("DELETE FROM walk", []),
+        false => tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [json(walk)]),
+    }.map(drop)
 }
 
 /// What a commit's rows say the document stood at as they were written (its heads, and the length of its stream), and their digest.
@@ -1048,14 +1066,8 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
     if !Arc::ptr_eq(&before.lock, &after.lock) {
         lock_written(tx, &before.lock, &after.lock)?;
     }
-    if !Arc::ptr_eq(&before.walk, &after.walk) {
-        let walk = json(&*after.walk);
-        if json(&*before.walk) != walk {
-            match after.walk.is_empty() && after.walk.bound.is_none() {
-                true => drop(tx.execute("DELETE FROM walk", [])?),
-                false => drop(tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [walk])?),
-            }
-        }
+    if !Arc::ptr_eq(&before.walk, &after.walk) && (json(&*before.walk) != json(&*after.walk) || before.walk.unread != after.walk.unread) {
+        save_walk(tx, &after.walk)?;
     }
     if !Arc::ptr_eq(&before.measured, &after.measured) {
         for sha256 in before.measured.keys().filter(|sha256| !after.measured.contains_key(*sha256)) {
@@ -1065,13 +1077,15 @@ fn write(tx: &Transaction, before: &Stored, after: &Stored, extra: &Extra, diges
             tx.execute("INSERT OR REPLACE INTO measured (sha256, record) VALUES (?1, ?2)", params![sha256, json(held)])?;
         }
     }
+    // A snapshot that what's unread names stays with it.
+    let unread = json(&after.walk.unread);
     if extra.asked_cleared {
-        tx.execute("DELETE FROM asked", [])?;
+        tx.execute("DELETE FROM asked WHERE instr(?1, digest) = 0", [&unread])?;
     }
     for (digest, text) in &extra.asked {
         match text {
             Some(text) => drop(tx.execute("INSERT OR REPLACE INTO asked (digest, text) VALUES (?1, ?2)", params![digest, text])?),
-            None => drop(tx.execute("DELETE FROM asked WHERE digest = ?1", [digest])?),
+            None => drop(tx.execute("DELETE FROM asked WHERE digest = ?1 AND instr(?2, digest) = 0", params![digest, unread])?),
         }
     }
     for (_, id) in &extra.ops_gone {
@@ -1446,8 +1460,7 @@ fn moved_names(before: &crdt::Names, after: &crdt::Names) -> Vec<(String, String
 /// The walk's row with each box in `names` by its new name: what's queued and on its way, and the snapshots its renders read. `held` is every name
 /// key the project has now.
 fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTreeSet<String>) -> rusqlite::Result<Option<Moved>> {
-    let record = tx.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get::<_, String>(0)).optional()?;
-    let Some(mut walk) = record.and_then(|record| serde_json::from_str::<WalkFile>(&record).ok()) else { return Ok(None) };
+    let Some(mut walk) = saved_walk(tx)? else { return Ok(None) };
     let mut lock = Lock { pending: std::mem::take(&mut walk.pending), walk: std::mem::take(&mut walk.walk), ..Lock::default() };
     let going = lock.owes();
     for (was, is) in &names {
@@ -1472,7 +1485,7 @@ fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTree
     }
     let asks = lock.walk.asks.clone();
     (walk.pending, walk.walk) = (lock.pending, lock.walk);
-    tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [json(&walk)])?;
+    save_walk(tx, &walk)?;
     Ok(Some(Moved { names, asks, read }))
 }
 

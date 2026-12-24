@@ -453,11 +453,17 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     let key = id_of('c', 1);
     queue(&project, &key);
     let work = Work { name: "hero".into(), target: Target::default(), waits: None };
-    project.folder.update_walk(|walk| drop(walk.walk.works.insert(key.clone(), work))).unwrap();
+    project.folder.update_walk(|walk| {
+        walk.walk.works.insert(key.clone(), work);
+        // What couldn't be read of it is kept as the merge saves it.
+        walk.unread = vec![json!("unread")];
+    }).unwrap();
     f.sync(&f.a).await;
     f.sync_open(&b, &project).await.unwrap();
 
-    let walk = project.folder.walk_now().unwrap().walk;
+    let walk = project.folder.walk_now().unwrap();
+    assert_eq!(walk.unread, [json!("unread")]);
+    let walk = walk.walk;
     assert_eq!(walk.works[&key].name, "hero_2");
     let asked = &walk.asks[0];
     assert_eq!((asked.takes[0].asset.as_str(), asked.takes[0].pickup.as_ref().unwrap().take.as_str()), ("hero_2", "<hero_2.1>"));

@@ -2740,6 +2740,23 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Refused while a run that only what's unread of the walk may know of is going, or its file has yet to land.
+fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
+    let walk = project.folder.walk_now().map_err(Refusal)?;
+    if walk.unread.is_empty() { return Ok(()); }
+    let store = api.calcifer.project_store(&project.id)?;
+    // In this order: a run owes its files here before it settles.
+    let going = store.unsettled()?.into_iter().chain(store.exports_owed()?.into_iter().map(|(id, _)| id));
+    for id in going.filter(|id| project.folder.take_run(id)) {
+        let Some(run) = store.run(id.as_str())? else { continue };
+        if walk.walk.runs.contains_key(&run.number) || walk.pending.values().any(|pending| pending.run == run.number) { continue; }
+        let run = api::calcifer::project::run_label(&project.key(), run.number);
+        let said = format!("Run {run} started before Cozy lost its record of what was rendering, and what it makes isn't here yet. Wait for it to finish, or cancel it.");
+        return Err(Refusal(Error::new(Kind::Conflict, "project_busy", said).next(format!("cozy run watch {run}"))));
+    }
+    Ok(())
+}
+
 /// `POST /v1/projects/{id}/reclaim`: what it would free, and with `yes` frees it: orphans' versions, and any file nothing else
 /// names. What a run left in `.runs/` that `files/` doesn't hold stays, listed. Refused while the project renders. Never automatic.
 async fn reclaim(
@@ -2775,6 +2792,7 @@ async fn reclaim(
         if asked.yes && (going || *project.walking.lock().expect("walking lock")) {
             return Err(busy());
         }
+        if asked.yes { kept_landed(&api, &project)?; }
         if !asked.yes {
             let _collecting = folder.collecting();
             let (doc, lock) = (Doc::load(folder).map_err(Refusal)?, folder.lock().map_err(Refusal)?);
@@ -7440,7 +7458,8 @@ impl Walk {
     /// project's. One of its files that never came means no version: there's nothing of it to see, and a render makes it again.
     fn arrived(&self, run: &Run, version: Option<Coming>) -> Result<(), Error> {
         // Its row says its box's name now, if a rename came meanwhile.
-        let version = self.folder().walk_now()?.walk.runs.remove(&run.number).flatten().or(version);
+        let mut walk = self.folder().walk_now()?;
+        let version = walk.walk.runs.remove(&run.number).flatten().or(version);
         // Once: the walk's own look (`arrivals`) and the follow-up that waited for it both get here.
         if version.is_some() && self.project.walker.lock().expect("walker lock").arrived.contains(&run.number) {
             return Ok(());
@@ -7451,9 +7470,11 @@ impl Walk {
             let said = format!("{}: run {} made its file, but Cozy couldn't download it: {}.", coming.name, run.number, inner(&output.export_error.clone().unwrap_or_default()));
             Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number))
         });
+        // Of a version that may be in what's unread of the walk: its files stay listed as the run's.
+        let unread = version.is_none() && !walk.unread.is_empty();
         // One write, the project first: killed between, what never came is gone and a restart hears of this run again, which changes nothing.
         folder.update_lock(|lock| {
-            lock.runs.retain(|row| row.run != run.number);
+            lock.runs.retain(|row| unread || row.run != run.number);
             lock.walk.runs.remove(&run.number);
             lock.walk.landing.retain(|row| row.run != run.number);
             if let (Some(coming), Some(err)) = (&version, &lost_err)
