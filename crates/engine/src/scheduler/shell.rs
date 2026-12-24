@@ -818,6 +818,11 @@ enum InboxMsg {
     EvictIdle {
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
+    /// Released constructions the worker's `Hello` no longer lists.
+    UnloadsAnswered {
+        client: WorkerClient,
+        gone: BTreeSet<String>,
+    },
     RefreshIdleNvmlFree {
         gpu: PhysicalGpuId,
         worker_incarnation: u64,
@@ -1938,6 +1943,9 @@ impl Reactor {
                         }
                     }
                     let _ = reply.send(pending);
+                }
+                InboxMsg::UnloadsAnswered { client, gone } => {
+                    client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !gone.contains(c));
                 }
                 InboxMsg::RefreshIdleNvmlFree {
                     gpu,
@@ -3927,12 +3935,17 @@ fn handle_worker_frame(
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation };
         let _ = leases.reconcile_unloading_from_hello(&owner, &frame.hello.active_leases);
         let still_leased: BTreeSet<String> = leases.unloading_constructions(&owner).into_iter().collect();
-        client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| {
-            still_leased.contains(c)
-                || frame.resident_models.as_deref().is_some_and(|models| {
+        let mut gone = client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        gone.retain(|c| {
+            !still_leased.contains(c)
+                && !frame.resident_models.as_deref().is_some_and(|models| {
                     models.iter().any(|m| m.tier != executor_api::ResidencyTier::Cold && m.construction == *c)
                 })
         });
+        // Queued behind the worker's report: a release counts as unanswered until that report is applied.
+        if !gone.is_empty() {
+            let _ = inbox.send(InboxMsg::UnloadsAnswered { client: client.clone(), gone });
+        }
     }
     if let Some(ref models) = frame.resident_models {
         let warm_models: Vec<String> = models
@@ -6022,39 +6035,12 @@ mod tests {
         sched.stop();
     }
 
-    #[test]
-    fn memory_an_idle_worker_lets_go_of_is_counted_once() {
-        let sp = MockSpawner::new();
-        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
-        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
-        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)));
-        let send = |id: u64, need: u64| {
-            let (reply, rx) = mpsc::channel();
-            let spec = JobSpec { id: JobId(id), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: need, ..JobSpec::default() };
-            let meta = JobMeta { request_id: format!("r{id}"), ..Default::default() };
-            sched.submit_job(spec, meta, JobAction::GangInvoke { payload: make_gang_payload(&format!("r{id}"), "m"), reply });
-            rx
-        };
-        assert!(send(1, GIB).recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
-        // Another program holds 15 of 24 GiB; Cozy's idle model holds 7, and 2 are free.
-        let held = GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 7 * GIB, quiescent: true, ..Default::default() };
-        sp.push_unsolicited_residency(&gpu_id(0), 1, held);
-        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 2 * GIB)));
-        let rx = send(2, 10 * GIB);
-        assert!(wait_until(Duration::from_secs(2), || !sched.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
-        // The worker has let go of its 7 GiB and hasn't reported yet: the sampler reads 9 free.
-        let sampler = Arc::clone(&sched);
-        sp.hello_hooks.lock().unwrap().insert(gpu_id(0), Box::new(move || {
-            sampler.free_memory_read(|_| Some(9 * GIB));
-            std::thread::sleep(Duration::from_millis(200));
-        }));
-        assert_eq!(sched.evict_idle_workers(), 1);
-        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "sent with 9 GiB free, and it needs 10");
-        sched.stop();
-    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum LetsGo { Evicted, OneModel, AfterItsRun }
 
-    /// A worker lets one model go while a run waits for memory, and a reading that already holds it arrives before its answer.
-    fn release_while_a_run_waits(busy: bool) {
+    /// Another program holds 15 of 24 GiB, Cozy's idle models 7, and a run waits for 10. While the worker lets go of the 7, a reading
+    /// that already holds them arrives before the worker's report; with `behind`, the scheduler handles it only after the worker's answer.
+    fn a_run_waits_while_a_worker_lets_go(how: LetsGo, behind: bool) {
         let sp = MockSpawner::new();
         let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
         let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
@@ -6066,53 +6052,93 @@ mod tests {
             sched.submit_job(spec, meta, JobAction::GangInvoke { payload, reply });
             rx
         };
-        let pid = sched.gpu_occupancy()[0].worker_pid.expect("pid");
-        let held = || GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 7 * GIB, quiescent: true, ..Default::default() };
-        let report = || {
-            sp.push_unsolicited_residency(&gpu_id(0), 1, held());
-            assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 2 * GIB)));
+        let report = |free: u64, reclaimable: u64| GpuResidency {
+            gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: free * GIB, varena_reclaimable_bytes: reclaimable * GIB, quiescent: true, ..Default::default()
         };
-        let sampler = Arc::clone(&sched);
-        let read = Box::new(move || {
+        let pid = sched.gpu_occupancy()[0].worker_pid.expect("pid");
+        assert!(send(1, GIB, make_gang_payload("r1", "m")).recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sp.push_unsolicited_residency(&gpu_id(0), 1, report(2, 7));
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 2 * GIB)));
+
+        // 1: the scheduler stops after its next event; 2: it has stopped; 3: it goes on.
+        let stall = Arc::new(AtomicU64::new(0));
+        let at = Arc::clone(&stall);
+        sched.set_wake_callback(Arc::new(move || {
+            if at.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                wait_until(Duration::from_secs(10), || at.load(Ordering::Acquire) == 3);
+            }
+        }));
+        let (sampler, worker, at, emptied) = (Arc::clone(&sched), sp.clone(), Arc::clone(&stall), report(9, 0));
+        let let_go = Box::new(move || {
             assert!(wait_until(Duration::from_secs(2), || !sampler.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
+            if behind {
+                at.store(1, Ordering::Release);
+                sampler.update_warm_models(gpu_id(0), 1, vec![]);
+                assert!(wait_until(Duration::from_secs(2), || at.load(Ordering::Acquire) == 2), "the scheduler didn't stop");
+            }
             sampler.free_memory_read(|_| Some(9 * GIB));
-            std::thread::sleep(Duration::from_millis(200));
+            if !behind {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            worker.push_unsolicited_residency(&gpu_id(0), 1, emptied);
         });
-        let rx = if busy {
+        let busy = (how == LetsGo::AfterItsRun).then(|| {
             let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
             let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
             sp.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
-            let mut payload = make_gang_payload("r1", "m");
-            payload.on_request = Some(Arc::new(move |_, frame, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok((Answer::ok(frame.seq), None)) }));
-            report();
-            let first = send(1, GIB, payload);
+            let mut payload = make_gang_payload("r2", "m");
+            payload.on_request = Some(Arc::new(move |_, frame, _| {
+                let _ = in_tx.lock().unwrap().send(());
+                let _ = go_rx.lock().unwrap().recv();
+                Ok((Answer::ok(frame.seq), None))
+            }));
+            let run = send(2, GIB, payload);
             in_rx.recv_timeout(Duration::from_secs(3)).expect("entered Invoke");
-            let rx = send(2, 10 * GIB, make_gang_payload("r2", "m"));
-            sp.hello_hooks.lock().unwrap().insert(gpu_id(0), read);
-            assert!(!sched.release_constructions(pid, &["idle".into()]));
+            (run, go_tx)
+        });
+        let rx = send(3, 10 * GIB, make_gang_payload("r3", "m"));
+        sp.hello_hooks.lock().unwrap().insert(gpu_id(0), let_go);
+        match how {
+            LetsGo::Evicted => assert_eq!(sched.evict_idle_workers(), 1),
+            LetsGo::OneModel => assert!(sched.release_constructions(pid, &["idle".into()])),
+            LetsGo::AfterItsRun => assert!(!sched.release_constructions(pid, &["idle".into()])),
+        }
+        stall.store(3, Ordering::Release);
+        if let Some((run, go_tx)) = busy {
             let _ = go_tx.send(());
-            assert!(first.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
-            rx
-        } else {
-            assert!(send(1, GIB, make_gang_payload("r1", "m")).recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
-            report();
-            let rx = send(2, 10 * GIB, make_gang_payload("r2", "m"));
-            sp.hello_hooks.lock().unwrap().insert(gpu_id(0), read);
-            assert!(sched.release_constructions(pid, &["idle".into()]));
-            rx
-        };
-        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "busy={busy}: sent with 9 GiB free, and it needs 10");
+            assert!(run.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "{how:?}, behind={behind}: sent with 9 GiB free, and it needs 10");
+        assert!(sp.hello_hooks.lock().unwrap().is_empty(), "the worker let go of nothing");
         // The other program ends.
-        assert!(wait_until(Duration::from_secs(2), || { sched.free_memory_read(|_| Some(20 * GIB)); sched.short_of_memory.read().unwrap().is_empty() }), "busy={busy}: never started");
+        assert!(wait_until(Duration::from_secs(2), || {
+            sched.free_memory_read(|_| Some(20 * GIB));
+            sched.short_of_memory.read().unwrap().is_empty()
+        }), "{how:?}, behind={behind}: never started");
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
         sched.stop();
     }
 
     #[test]
-    fn a_model_an_idle_worker_lets_go_of_is_counted_once() { release_while_a_run_waits(false); }
+    fn memory_an_idle_worker_lets_go_of_is_counted_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::Evicted, false);
+        a_run_waits_while_a_worker_lets_go(LetsGo::OneModel, false);
+    }
 
     #[test]
-    fn a_model_a_busy_worker_lets_go_of_is_counted_once() { release_while_a_run_waits(true); }
+    fn a_model_a_busy_worker_lets_go_of_is_counted_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::AfterItsRun, false);
+    }
+
+    #[test]
+    fn a_reading_handled_after_an_evicted_worker_answered_counts_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::Evicted, true);
+    }
+
+    #[test]
+    fn a_reading_handled_after_a_model_was_let_go_counts_once() {
+        a_run_waits_while_a_worker_lets_go(LetsGo::OneModel, true);
+    }
 
     #[test]
     fn poisoned_varena_residency_report_kills_and_respawns_worker_unblocking_queue() {
