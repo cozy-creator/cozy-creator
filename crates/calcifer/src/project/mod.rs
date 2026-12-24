@@ -5961,17 +5961,21 @@ impl Walk {
     /// What the file no longer has stops: what waits isn't made, and a run is canceled, so billing stops, and lands nothing. What reads it says so at
     /// its turn. Whether anything left, so that those can have it. Each wake, as a job being sent has a run to cancel only once it's sent.
     fn deletions(&self) -> Result<bool, Error> {
-        let open: Vec<String> = {
-            let mut walker = self.project.walker.lock().expect("walker lock");
-            let Walker { graph, names, .. } = &mut *walker;
-            let Some(names) = self.names_now(names) else { return Ok(false) };
-            graph.open_names().filter(|name| !names.contains(*name)).cloned().collect()
+        let look = || -> Result<HashSet<String>, Error> {
+            let mut gone: HashSet<String> = {
+                let mut walker = self.project.walker.lock().expect("walker lock");
+                let Walker { graph, names, .. } = &mut *walker;
+                let Some(names) = self.names_now(names) else { return Ok(HashSet::new()) };
+                graph.open_names().filter(|name| !names.contains(*name)).cloned().collect()
+            };
+            if !gone.is_empty() {
+                let lock = self.folder().lock()?;
+                gone.retain(|name| !lock.walk.renames.iter().any(|(from, _)| name_key(from) == *name));
+            }
+            Ok(gone)
         };
-        if open.is_empty() {
-            return Ok(false);
-        }
-        let lock = self.folder().lock()?;
-        let gone: HashSet<String> = open.into_iter().filter(|name| !lock.walk.renames.iter().any(|(from, _)| name_key(from) == *name)).collect();
+        // A rename tells the walk its name before it's saved: one under way is over once this has the writer's turn.
+        let gone = if look()?.is_empty() { return Ok(false) } else { self.folder().act(look)? };
         if gone.is_empty() {
             return Ok(false);
         }
