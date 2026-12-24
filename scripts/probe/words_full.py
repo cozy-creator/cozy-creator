@@ -39,7 +39,8 @@ def installed(h, p):
         o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); b.close()
     check("it installs", o[0] < 300, o)
 
-(T / "projects").mkdir(exist_ok=True); subprocess.run(["sudo", "mount", "-t", "tmpfs", "-o", f"size=96m,uid={os.getuid()},mode=755", "tmpfs", str(T / "projects")], check=True)
+(T / "projects").mkdir(exist_ok=True); image = T / "disk.ext4"  # Cozy keeps 1 GB of a disk free: on less, no run starts
+subprocess.run(f"truncate -s 4G {image} && mkfs.ext4 -q -m 0 {image} && sudo mount -o loop {image} {T / 'projects'} && sudo chown $(id -u) {T / 'projects'}", shell=True, check=True)
 def most(kept, got):
     """`kept` is what was `got`, but for its last 256 bytes or an eighth of it; the one word under way when it was cut comes on top of the eighth."""
     kept, got = " ".join(kept.split()), " ".join(got.split()); gone = len(got) - len(kept)
@@ -100,6 +101,7 @@ def logs(h):
 watchdog(600)
 def fill(rid=None, seconds=5):
     f = os.open(T / "projects/fill", os.O_CREAT | os.O_WRONLY)
+    os.posix_fallocate(f, 0, shutil.disk_usage(T / "projects").free - (8 << 20)); os.lseek(f, 0, os.SEEK_END)
     for size in (1 << 20, 4096, 512):
         try:
             while os.write(f, b"x" * size): pass
