@@ -141,6 +141,7 @@ impl<'a> Sender<'a> {
     pub(crate) async fn independent_code(ctx: &'a Context, path: &Path) -> Result<LocalCode, Error> {
         let plan = source_plan(path).await?;
         source_scope(ctx, &plan, CodeScope::Independent).await?;
+        warn_left_out(plan.left());
         let path = std::fs::canonicalize(path).map_err(|error| unreadable(path, error))?;
         ctx.calcifer().await?.post("/v1/maintenance/source", &serde_json::json!({ "path": path }), None).await
     }
@@ -232,6 +233,7 @@ impl<'a> Sender<'a> {
         };
         let plan = source_plan(path).await?;
         source_scope(self.ctx, &plan, CodeScope::Project(project)).await?;
+        warn_left_out(plan.left());
         let staged = tokio::task::spawn_blocking(move || plan.stage(None))
             .await.map_err(|error| Error::internal("stage", error.to_string()))??;
         self.prepared_code(staged).await
@@ -240,10 +242,6 @@ impl<'a> Sender<'a> {
     async fn prepared_code(&self, staged: api::code::Staged) -> Result<LocalCode, Error> {
         let mut progress = Sending::new(self.ctx, self.quiet);
         progress.line.phase("Checking local code");
-        if !staged.left.is_empty() {
-            let warning = format!("left out of the code it sends: {}", staged.left.join(", "));
-            progress.line.println(format!("warning: {warning}"));
-        }
         let code = staged.code();
         let length = staged.document.len() as u64;
         progress.totals(
@@ -400,6 +398,11 @@ async fn source_plan(path: &Path) -> Result<api::code::SourcePlan, Error> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || api::code::plan(&path))
         .await.map_err(|error| Error::internal("stage", error.to_string()))?
+}
+
+/// Said before the code is read, whoever reads it: Calcifer, or this command.
+fn warn_left_out(left: &[String]) {
+    if !left.is_empty() { crate::output::warn(&format!("left out of the code it sends: {}", left.join(", "))); }
 }
 
 async fn source_scope(ctx: &Context, plan: &api::code::SourcePlan, scope: CodeScope<'_>) -> Result<(), Error> {
@@ -565,4 +568,47 @@ fn collect(value: &Value, out: &mut Vec<String>) {
 
 fn unreadable(path: &Path, e: std::io::Error) -> Error {
     Error::new(Kind::Usage, "file_unreadable", format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    /// Sent from outside any project, a package's owner reads what stays out of it, as from inside one. In a process of its own, whose
+    /// stderr is what a person reads.
+    #[tokio::test]
+    async fn a_package_sent_from_outside_a_project_says_what_it_leaves_out() {
+        let Some(dir) = std::env::var_os("COZY_LEFT_OUT_FIXTURE").map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "send::tests::a_package_sent_from_outside_a_project_says_what_it_leaves_out", "--nocapture"])
+                .env("COZY_LEFT_OUT_FIXTURE", dir.path()).output().unwrap();
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success(), "{said}{}", String::from_utf8_lossy(&ran.stdout));
+            assert!(said.contains("left out of the code it sends: templates/starter (a Cozy project)"), "{said}");
+            return;
+        };
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("templates/starter")).unwrap();
+        for (name, text) in [("cozy.toml", "[package]\nname = \"fixture\"\n"), ("templates/starter/project.db", "fixture"), ("templates/starter/prompt.txt", "needed")] {
+            std::fs::write(package.join(name), text).unwrap();
+        }
+        // A Calcifer that finds no project there, and captures the source.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || for socket in listener.incoming() {
+            let (mut socket, mut raw) = (socket.unwrap(), vec![0; 64 << 10]);
+            let asked = socket.read(&mut raw).unwrap();
+            let (status, body) = if raw[..asked].starts_with(b"POST /v1/maintenance/source ") {
+                ("200 OK", serde_json::to_string(&LocalCode { tree: Digest::of(b"captured"), at: String::new() }).unwrap())
+            } else {
+                ("404 Not Found", serde_json::to_string(&api::error::Envelope { error: Error::new(Kind::NotFound, "project_not_found", "It isn't in a project.") }).unwrap())
+            };
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let loaded = api::config::Loaded { config: Default::default(), home: platform::paths::Home::under(&dir), user_home: dir.clone(), warnings: vec![] };
+        let ctx = Context::new(false, false, false, loaded, crate::output::Term::detect()).with_calcifer(crate::calcifer_client::Client::for_test(&dir, address));
+        assert_eq!(Sender::independent_code(&ctx, &package).await.unwrap().tree, Digest::of(b"captured"));
+    }
 }

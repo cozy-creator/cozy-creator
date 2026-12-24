@@ -37,8 +37,6 @@ pub struct Staged {
     pub document: Vec<u8>,
     pub files: Vec<StagedInput>,
     pub at: String,
-    /// What never goes, as people read it (`source_files`).
-    pub left: Vec<String>,
 }
 
 /// Source ownership can be checked before hashing, a digest memo, or any upload.
@@ -54,6 +52,11 @@ impl SourcePlan {
     /// The canonical package root.
     pub fn roots(&self) -> impl Iterator<Item = &Path> {
         self.roots.iter().map(PathBuf::as_path)
+    }
+
+    /// What never goes, as people read it (`source_files`).
+    pub fn left(&self) -> &[String] {
+        &self.left
     }
 
     /// Every file that would be sent, without reading or hashing its content.
@@ -138,7 +141,6 @@ impl SourcePlan {
             document,
             files,
             at,
-            left: self.left,
         })
     }
 }

@@ -187,7 +187,7 @@ fn folder(path: &Path) -> String {
 
 impl Store {
     pub(crate) fn known_project(&self, id: &str) -> Result<Option<KnownProject>> {
-        self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE id = ?1"), [id], known).optional()?))
+        self.read(|conn| Ok(conn.query_row(&format!("{KNOWN} WHERE id = ?1"), [id], known).optional()?))?.map(|entry| self.settled(entry)).transpose()
     }
 
     /// When each project's deleted boxes are next due (`project::purge`), kept so a start opens only those: a project with none has
@@ -214,8 +214,17 @@ impl Store {
     pub(crate) fn known_projects(&self) -> Result<Vec<KnownProject>> {
         self.read(|conn| {
             let mut statement = conn.prepare(&format!("{KNOWN} ORDER BY used_at_ms DESC, id"))?;
-            Ok(statement.query_map([], known)?.collect::<rusqlite::Result<_>>()?)
-        })
+            Ok(statement.query_map([], known)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?.into_iter().map(|entry| self.settled(entry)).collect()
+    }
+
+    /// `entry` by its folder's real path, kept so: a folder above it that moved, a link left in its place, has the index name the
+    /// folder as every request for it does.
+    fn settled(&self, entry: KnownProject) -> Result<KnownProject> {
+        let real = crate::project::vault::real(&entry.path);
+        if real == entry.path { return Ok(entry); }
+        self.project_moved(&entry.path, &real)?;
+        Ok(KnownProject { path: real, ..entry })
     }
 
     /// These left the index: their folders are gone (cl-1031). Only where each was stays, as a locked project's folder does: not its

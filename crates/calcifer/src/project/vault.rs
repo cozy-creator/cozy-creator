@@ -918,7 +918,7 @@ fn held(root: &FsPath) -> Option<Held> { SESSIONS.lock().expect("vault sessions"
 
 /// Whether the encrypted project at `root` is locked: no session, and no conversion of its storage going (cl-1064).
 pub(crate) fn is_locked(root: &FsPath) -> bool {
-    status(root).state == "locked" && !CONVERTING.lock().expect("vault conversions").contains(root)
+    status(root).state == "locked" && !converting(root)
 }
 pub(crate) fn mount_identity(root: &FsPath) -> Option<MountIdentity> { held(root).map(|session| session.lock().expect("vault session").identity.clone()) }
 /// Whether `view` is an unencrypted project's own folder: no keybag behind it and no mounted view's place.
@@ -1008,7 +1008,7 @@ pub(crate) fn logical(path: &FsPath) -> PathBuf {
 /// The private view for a registered encrypted project. No keybag means an ordinary project.
 pub(super) fn view(root: &FsPath) -> Result<PathBuf, Error> {
     recover_conversion(root)?;
-    if CONVERTING.lock().expect("vault conversions").contains(root) { return Err(error("vault_busy", "the project's storage is being converted")); }
+    if converting(root) { return Err(error("vault_busy", "the project's storage is being converted")); }
     if !encrypted(root) {
         if exists(&receipt_path(root))? { return Err(error("vault_recovery", "the project's storage transition needs recovery; retry after active requests finish")); }
         return Ok(root.to_owned());
@@ -1023,8 +1023,9 @@ pub(super) fn view(root: &FsPath) -> Result<PathBuf, Error> {
 /// The conversion flag and filesystem classification are one observation. In
 /// particular listing cannot retire the index while its directory is renamed.
 pub(super) fn keeps_index(root: &FsPath) -> bool {
+    let real = real(root);
     let converting = CONVERTING.lock().expect("vault conversions");
-    converting.contains(root) || receipt_path(root).is_file() || super::Folder::is_project(root) || encrypted(root)
+    converting.contains(&real) || receipt_path(root).is_file() || super::Folder::is_project(root) || encrypted(root)
 }
 
 /// A key-holding work lease can drain already-authorized work while the viewing session is locking.
@@ -1068,6 +1069,13 @@ impl OperationLock {
     }
 }
 
+/// The one path Calcifer keys a project's guards, index row and receipt by, however a request spells it: its folder's real one. With
+/// its folder gone, its name in the real folder that held it.
+pub(crate) fn real(root: &FsPath) -> PathBuf {
+    let canonical = |path: &FsPath| platform::durable::canonical(path).ok();
+    canonical(root).or_else(|| Some(canonical(root.parent()?)?.join(root.file_name()?))).unwrap_or_else(|| root.to_owned())
+}
+
 fn operation(root: &FsPath) -> Arc<OperationLock> {
     let mut operations = OPERATIONS.lock().expect("vault operations");
     operations.retain(|_, weak| weak.strong_count() > 0);
@@ -1105,15 +1113,17 @@ impl Drop for Operating {
 }
 
 fn operating(root: &FsPath) -> Operating {
-    let lock = operation(root);
+    let root = real(root);
+    let lock = operation(&root);
     lock.lock();
-    Operating { root: root.to_owned(), lock: Some(lock), wakes: true }
+    Operating { root, lock: Some(lock), wakes: true }
 }
 
 /// [`operating`] now or not at all: what goes on without the operation while one is going (the clock's look, a recovery in a view).
 fn operating_now(root: &FsPath) -> Option<Operating> {
-    let lock = operation(root);
-    lock.try_lock().then(|| Operating { root: root.to_owned(), lock: Some(lock), wakes: false })
+    let root = real(root);
+    let lock = operation(&root);
+    lock.try_lock().then(|| Operating { root, lock: Some(lock), wakes: false })
 }
 
 /// Who holds a project's gate or asks for it: its tokio task (inside `block_in_place` and `spawn_blocking` too), else its thread (the
@@ -1312,7 +1322,7 @@ fn granted(root: &FsPath, who: Holder, guard: tokio::sync::OwnedRwLockReadGuard<
 
 /// A read of `root`'s gate, waited for in order.
 pub(crate) async fn read_gate(root: &FsPath) -> Result<Read, Error> {
-    let who = holder();
+    let (root, who) = (&*real(root), holder());
     match ask(root, who)? {
         Turn::Now(read) => Ok(read),
         Turn::Queued(lock, closing) => Ok(granted(root, who, queued(root, lock, closing).await?)),
@@ -1321,7 +1331,7 @@ pub(crate) async fn read_gate(root: &FsPath) -> Result<Read, Error> {
 
 /// [`read_gate`], for code that can't await: it waits off the runtime's workers.
 pub(crate) fn read_gate_blocking(root: &FsPath) -> Result<Read, Error> {
-    let who = holder();
+    let (root, who) = (&*real(root), holder());
     match ask(root, who)? {
         Turn::Now(read) => Ok(read),
         Turn::Queued(lock, closing) => {
@@ -1334,13 +1344,14 @@ pub(crate) fn read_gate_blocking(root: &FsPath) -> Result<Read, Error> {
 /// A read of `root`'s gate for a use of its database writer, asked before the writer is taken (`Folder::writer_turn`), waited for in
 /// order. None for the transition's own writes: it holds the project alone.
 pub(crate) fn read_for_writer(root: &FsPath) -> Result<Option<Read>, Error> {
+    let root = &*real(root);
     if gates().get(root).is_some_and(|gate| gate.transition == Some(holder())) { return Ok(None); }
     read_gate_blocking(root).map(Some)
 }
 
 /// [`read_gate`] now or not at all, only where waiting would be wrong; each caller says why.
 pub(crate) fn try_read_gate(root: &FsPath) -> Option<Read> {
-    let who = holder();
+    let (root, who) = (&*real(root), holder());
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();
     if gate.transition == Some(who) { return None; }
@@ -1362,7 +1373,7 @@ fn holding(api: &Api, root: &FsPath) -> &'static str {
 /// `root`'s gate alone, waited for in order behind the reads held now until `until`, else `project_busy` naming what holds it. Only
 /// from a blocking thread (`block_in_place`, `spawn_blocking`); asked by a holder of the project's gate, it fails at once.
 fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Result<ProjectTransition, Error> {
-    let who = holder();
+    let (root, who) = (&*real(root), holder());
     let lock = {
         let mut gates = gates();
         let gate = gates.entry(root.to_owned()).or_default();
@@ -1383,7 +1394,7 @@ fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Res
 
 /// [`transition`] now or not at all: a recovery in `view`, asked under its caller's own read of the project, would wait on itself.
 fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
-    let who = holder();
+    let (root, who) = (&*real(root), holder());
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();
     if gate.transition.is_some() || gate.reads.contains_key(&who) { return None; }
@@ -1433,7 +1444,7 @@ pub(crate) fn try_admit_root(root: &FsPath) -> Result<Option<Read>, Error> {
 
 /// Whether a lock waits for this project, or holds it: what holds a read of it for long (an upload's body) lets go then, and asks again.
 pub(crate) fn lock_waiting(root: &FsPath) -> bool {
-    let lock = gates().entry(root.to_owned()).or_default().lock.clone();
+    let lock = gates().entry(real(root)).or_default().lock.clone();
     lock.try_read().is_err()
 }
 
@@ -2607,7 +2618,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         if let Ok(keybag) = Keybag::load(&root.join(KEYBAG_FILE)) {
             let state = status(root);
             crate::events::project_vault(&keybag.info().project_id, &state.state);
-            let converting = CONVERTING.lock().expect("vault conversions").contains(root);
+            let converting = converting(root);
             if state.state != "locked" && !converting {
                 return Err(error("project_storage_pending", "the project is closed; its storage change finishes at its next unlock"));
             }
@@ -3046,7 +3057,7 @@ fn still_holding(api: &Arc<Api>, root: &FsPath, failure: &Error) -> String {
         }
         _ => {}
     }
-    let reads = gates().get(root).map_or(0, |gate| gate.reads.values().map(|(count, _)| count).sum::<usize>());
+    let reads = gates().get(&real(root)).map_or(0, |gate| gate.reads.values().map(|(count, _)| count).sum::<usize>());
     if reads > 0 { held.push(format!("{reads} read(s) of it")); }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         if project.walking.try_lock().map_or(true, |walking| *walking) { held.push("a render".into()); }
@@ -3602,8 +3613,7 @@ pub(super) fn relocate(api: &Arc<Api>, root: &FsPath, to: &Relocation) -> Result
     // From here no new request opens it (`view` answers `vault_busy`), and the index keeps it while it moves: a listing never takes the
     // old path for a folder gone.
     if matches!(to, Relocation::Trash) && !encrypted(root) { end_work(api, root)?; }
-    CONVERTING.lock().expect("vault conversions").insert(root.to_owned());
-    let _converting = Converting(root.to_owned());
+    let _converting = Converting::begin(root);
     // A move to the trash closes the project: reads of it are refused while it has it. A rename's queue behind it.
     let closes = if matches!(to, Relocation::Trash) { Closing::Closes } else { Closing::Stays };
     let transition = transition(api, root, closes, Instant::now() + LOCK_DRAIN)?;
@@ -3647,6 +3657,14 @@ fn require_transition_ready(root: &FsPath, action: &str) -> Result<(), Error> {
 }
 
 struct Converting(PathBuf);
+impl Converting {
+    /// None while another change of it is going.
+    fn begin(root: &FsPath) -> Option<Self> {
+        let root = real(root);
+        CONVERTING.lock().expect("vault conversions").insert(root.clone()).then(|| Self(root))
+    }
+}
+fn converting(root: &FsPath) -> bool { CONVERTING.lock().expect("vault conversions").contains(&real(root)) }
 impl Drop for Converting { fn drop(&mut self) { CONVERTING.lock().expect("vault conversions").remove(&self.0); } }
 
 /// Only paths created by this conversion are ever recovered or retired. This receipt is durable
@@ -3914,6 +3932,10 @@ fn conversion(root: &FsPath) -> Result<Option<Conversion>, Error> {
     let mut record: Conversion = serde_json::from_slice(&bytes).map_err(|_| error("vault_recovery", "invalid conversion receipt"))?;
     // The same folder, renamed since by Cozy or by hand: what the receipt names in it went with it.
     if record.internal && record.root != root && record.root_id == Some(directory_id(root)?) {
+        // Still where it says too: the folder is mounted at two paths, and a change going on is known by that one.
+        if real(&record.root) != real(root) && directory_id(&record.root).ok() == record.root_id {
+            return Err(error("vault_recovery", format!("the project's storage was last changed at {}, which is this same folder; open it there", record.root.display())));
+        }
         for path in [&mut record.staged, &mut record.saved] {
             if let Ok(inside) = path.strip_prefix(&record.root) { *path = root.join(inside); }
         }
@@ -3936,6 +3958,7 @@ fn conversion(root: &FsPath) -> Result<Option<Conversion>, Error> {
 
 pub(super) fn recover_conversion(root: &FsPath) -> Result<(), Error> {
     if !exists(&receipt_path(root))? { return Ok(()); }
+    let root = &*real(root);
     // Now or not at all: it runs inside `view`, under its caller's own read of the project, and an operation going recovers it itself.
     let Some(_operation) = operating_now(root) else { return Ok(()) };
     let Some(_access) = try_transition(root) else { return Ok(()) };
@@ -3946,10 +3969,7 @@ pub(super) fn recover_conversion(root: &FsPath) -> Result<(), Error> {
 /// Reloading under those guards prevents a delayed recovery from retiring a newer receipt.
 fn recover_under_guards(root: &FsPath) -> Result<(), Error> {
     let Some(record) = conversion(root)? else { return Ok(()); };
-    if !CONVERTING.lock().expect("vault conversions").insert(root.to_owned()) {
-        return Err(error("vault_busy", "the project's storage transition is already active"));
-    }
-    let _converting = Converting(root.to_owned());
+    let _converting = Converting::begin(root).ok_or_else(|| error("vault_busy", "the project's storage transition is already active"))?;
     if record.internal {
         // No session: any view of this root is a dead Calcifer's.
         if held(root).is_none() { retire_orphaned_views(root)?; }
@@ -4027,7 +4047,7 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
         // First, so that no stop and no lost reply leaves a copy the person isn't told of.
         let mut copies = kept(root);
         copies.retain(|copy| !copy.gone(root));
-        copies.push(KeptCopy { path: aside.clone(), unencrypted, id: directory_id(&record.saved)? });
+        copies.push(KeptCopy { path: aside.clone(), unencrypted, id: Some(directory_id(&record.saved)?) });
         keep(root, &copies)?;
         step()?;
         fs::rename(&record.saved, &aside).map_err(|why| error("vault_cleanup_pending", format!("couldn't move the project's earlier copy out of {}: {why}", record.saved.display())))?;
@@ -4044,7 +4064,13 @@ fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
 
 /// A copy of the project from before a storage change, moved out beside it by [`finish_or_set_aside`].
 #[derive(serde::Serialize, serde::Deserialize)]
-struct KeptCopy { path: PathBuf, unencrypted: bool, id: [u64; 2] }
+struct KeptCopy {
+    path: PathBuf,
+    unencrypted: bool,
+    /// None in a record from before copies were told apart by it: whatever is where that one says is the copy.
+    #[serde(default)]
+    id: Option<[u64; 2]>,
+}
 
 impl KeptCopy {
     /// Where it is now: where it was put, or still beside the project if the folder they share has moved. It's the folder moved
@@ -4053,7 +4079,10 @@ impl KeptCopy {
         let project = |at: &FsPath| project_id(at).or_else(|| plain_project_id(at));
         let beside = self.path.file_name().map(|name| root.with_file_name(name));
         [Some(self.path.clone()), beside].into_iter().flatten().find(|path| match exists(path) {
-            Ok(there) => there && (directory_id(path).is_ok_and(|id| id == self.id) || project(path).is_some_and(|id| project(root) == Some(id))),
+            // Encrypted, it's no longer an unencrypted copy, or never was this one.
+            Ok(there) => there && !(self.unencrypted && encrypted(path))
+                && (self.id.is_none() && path == &self.path || self.id.is_some() && directory_id(path).ok() == self.id
+                    || project(path).is_some_and(|id| project(root) == Some(id))),
             // One that can't be looked at may be there.
             Err(_) => true,
         })
@@ -4100,8 +4129,17 @@ pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
         if let Err(why) = keep(root, &copies) { once(root, "kept", &why.code, || format!("{}: {}", root.display(), why.message)); }
     }
     let inside = leftover(root).map(|record| {
-        let then = if record.verified { "to remove it" } else { "and Cozy removes it, or moves it out beside the project if it can't be checked" };
-        format!("Cozy hasn't yet removed {}: {}. Unlock the project {then}.", earlier(record.source_key.is_none()), record.saved.display())
+        let unreadable = || work_view(root).is_ok_and(|view| super::kept_identity(&view).map(|(id, _)| id) != project_id(root));
+        let then = if verify_owned_directories(&record).is_err() {
+            "Cozy can't remove it, because the project's folder was copied or put back since and isn't the one that change was made in. Keep it until you've seen the project open, then delete it."
+        } else if unreadable() {
+            "The project's database can't be read, so keep this copy: it may be the only good one."
+        } else if record.verified {
+            "Unlock the project and Cozy removes it. If it then says the project's database can't be read, keep the copy."
+        } else {
+            "Unlock the project and Cozy removes it, or moves it out beside the project if it can't be checked."
+        };
+        format!("Cozy hasn't yet removed {}: {}. {then}", earlier(record.source_key.is_none()), record.saved.display())
     });
     inside.into_iter().chain(copies.iter().filter_map(|copy| copy.found(root).map(|path| {
         format!("Cozy kept {}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", earlier(copy.unencrypted), path.display())
@@ -4261,8 +4299,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
     }
     no_nested(api, root)?;
     let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
-    if !CONVERTING.lock().expect("vault conversions").insert(root.to_owned()) { return Err(error("vault_busy", "the project is already being converted")); }
-    let converting = Converting(root.to_owned());
+    let converting = Converting::begin(root).ok_or_else(|| error("vault_busy", "the project is already being converted"))?;
     close(api, root, transition)?;
     root.parent().ok_or_else(|| error("vault_root", "cannot decrypt a filesystem root"))?;
     let suffix = fresh();
@@ -4357,8 +4394,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
         return Err(error("vault_key", "the plaintext execution generation changed before encryption"));
     }
     let target_keybag = keybag.clone();
-    if !CONVERTING.lock().expect("vault conversions").insert(root.to_owned()) { return Err(error("vault_busy", "the project is already being converted")); }
-    let _converting = Converting(root.to_owned());
+    let _converting = Converting::begin(root).ok_or_else(|| error("vault_busy", "the project is already being converted"))?;
     forget(api, root, transition)?;
     if old_secret.is_none() {
         if let crate::private_io::Sealed::Owed(_) = tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root))? {

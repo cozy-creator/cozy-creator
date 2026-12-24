@@ -501,7 +501,7 @@ impl Projects {
     /// The project in `dir` (canonical), opened if it isn't, given its id and name and recorded in the index; its walk goes on when
     /// one is owed. It stays open while the answer is held.
     fn open(&self, api: &Arc<Api>, dir: &FsPath) -> Result<Arc<Project>, Error> {
-        let root = vault::logical(dir);
+        let root = vault::logical(&vault::real(dir));
         let mount_id = vault::mount_identity(&root);
         let physical = current_view(&root)?;
         let dir = physical.as_path();
@@ -663,7 +663,7 @@ pub(crate) fn named(api: &Api, text: &str) -> Result<PathBuf, Error> {
         }
         vault::recover_conversion(path)?;
         let root = match path.ancestors().find(|root| vault::encrypted(root)) {
-            Some(root) => root.to_owned(),
+            Some(root) => vault::real(root),
             None => holding(path)?,
         };
         refuse_own_folder(&root)?;
