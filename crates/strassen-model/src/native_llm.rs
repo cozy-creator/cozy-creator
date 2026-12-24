@@ -263,6 +263,17 @@ pub fn normalize_gguf_kv_json(val: Json) -> Json {
 /// Resolve raw JSON config document (HF `config.json`, component config metadata, or GGUF KV JSON)
 /// from a TensorFS `.cozytensors` checkpoint without reading any weight tensors.
 fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Result<Json> {
+    // On `cozytensors/2`, `comp.config` is the authoritative canonical config synthesized by
+    // `tfs migrate-v2` (carrying `cozy_canonical`, `cozy_gguf_canonical`, and Qwen4 QSA/PLE
+    // fields). Read it first so bundled legacy `config.json` / `*.gguf.json` assets cannot shadow
+    // the canonical v2 header config.
+    if ckpt.header().is_v2() && !comp.config.is_empty() {
+        let val = comp
+            .config_as::<Json>()
+            .map_err(|e| Error::Config(format!("invalid v2 component config: {e}")))?;
+        return Ok(normalize_gguf_kv_json(val));
+    }
+
     let direct_bytes = if let Ok(bytes) = ckpt.asset(&comp.name, "config.json") {
         Some(bytes)
     } else if comp.config_name() != "config.json"
@@ -1501,7 +1512,8 @@ mod tests {
     use serde_json::json;
     use strassen::prelude::{Kv, LmOut, Ops, Pos, Toks};
     use tensorfs::format::{
-        ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
+        ClassRef, Component, ComponentV2, Config, Dtype, GroupKind, GroupMeta, Header, Location,
+        Metadata, Tensor,
     };
     use tensorfs::store::Store;
 
@@ -1589,7 +1601,12 @@ mod tests {
             let retained = count_retained_layers(ctx.store, ctx.slot, declared);
             let mtp = has_mtp_draft_weights(ctx.store, ctx.slot, retained);
             Ok(ParsedLlmConfig {
-                config_json: json!({ "layers": retained, "has_mtp_draft": mtp }),
+                config_json: json!({
+                    "layers": retained,
+                    "has_mtp_draft": mtp,
+                    "gguf_values": ctx.raw_config.get(GGUF_VALUES).cloned().unwrap_or(Json::Null),
+                    "cozy_canonical": ctx.raw_config.get("cozy_canonical").cloned().unwrap_or(Json::Null),
+                }),
                 facts: MountedArchFacts {
                     declared_layers: declared,
                     retained_layers: retained,
@@ -1993,5 +2010,190 @@ mod tests {
             gguf_kv_json_to_common_hf_json(&flat).expect("v3 GGUF KV converts cleanly to HF JSON");
         assert_eq!(hf["num_hidden_layers"], json!(40));
         assert_eq!(hf["num_experts"], json!(256));
+    }
+
+    #[test]
+    fn v2_hf_canonicalized_blk_keys_preserve_non_gguf_flag_while_gguf_and_v1_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_bytes = vec![0u8; (3 * tensorfs::format::ALIGN) as usize];
+        let chunk_ref = store.put_bytes(&chunk_bytes).unwrap();
+        let tok_ref = put_wordlevel_tokenizer_json(&store, "hello");
+
+        let mut reg = LlmArchRegistry::new();
+        reg.register(&MOCK_ARCH);
+
+        let build_v2 = |cfg: Config| -> Arc<Checkpoint> {
+            let tensors = vec![
+                make_dummy_tensor("token_embd.weight", 0),
+                make_dummy_tensor("blk.0.attn_norm.weight", 1),
+                make_dummy_tensor("output.weight", 2),
+            ];
+            let groups = BTreeMap::from([(
+                0u32,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk_ref.length,
+                },
+            )]);
+            let comp_v2 = ComponentV2 {
+                component: Component {
+                    name: "model".into(),
+                    class: ClassRef::new("transformers", "5", "MockLM"),
+                    config: cfg,
+                    tensors,
+                    assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+                    config_file: None,
+                },
+                arch: "test.mock_lm/1".into(),
+                groups,
+                tensor_groups: vec![0, 0, 0],
+            };
+            let hdr =
+                Header::new_v2(vec![chunk_ref.clone()], None, vec![comp_v2], Metadata::new())
+                    .unwrap();
+            Arc::new(
+                store
+                    .checkpoint(&store.put_bytes(&hdr.to_cbor().unwrap()).unwrap())
+                    .unwrap(),
+            )
+        };
+
+        // 1. Migrated cozytensors/2 HF checkpoint with canonicalized `blk.*` keys and
+        //    `cozy_gguf_canonical: false` (or omitted) MUST report `gguf_values = false`.
+        for extra in [Some(false), None] {
+            let mut cfg: Config = json!({
+                "architectures": ["MockLM"],
+                "model_type": "mock_lm",
+                "num_hidden_layers": 1,
+                "cozy_canonical": true
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            if let Some(flag) = extra {
+                cfg.insert("cozy_gguf_canonical".into(), json!(flag));
+            }
+            let ck = build_v2(cfg);
+            let ws = CheckpointWeightStore::new();
+            let mounted =
+                mount_cozytensors_llm_into_store_with_registry(&reg, &ws, "m", &ck, None, false)
+                    .unwrap();
+            assert_eq!(
+                mounted.config_json["gguf_values"],
+                json!(false),
+                "v2 HF checkpoint with cozy_gguf_canonical={extra:?} must not set gguf_values"
+            );
+            assert_eq!(mounted.config_json["cozy_canonical"], json!(true));
+        }
+
+        // 2. Migrated cozytensors/2 GGUF checkpoint with `cozy_gguf_canonical: true` reports true.
+        let cfg_v2_gguf: Config = json!({
+            "architectures": ["MockLM"],
+            "model_type": "mock_lm",
+            "num_hidden_layers": 1,
+            "cozy_canonical": true,
+            "cozy_gguf_canonical": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ck_v2_gguf = build_v2(cfg_v2_gguf);
+        let ws = CheckpointWeightStore::new();
+        let mounted_v2_gguf = mount_cozytensors_llm_into_store_with_registry(
+            &reg,
+            &ws,
+            "m",
+            &ck_v2_gguf,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(mounted_v2_gguf.config_json["gguf_values"], json!(true));
+
+        // 3. Unmigrated cozytensors/1 GGUF checkpoint (`.gguf.json` record) reports `gguf_values = true`,
+        //    while a v1 checkpoint without GGUF metadata reports `false` even with `blk.*` tensor keys
+        //    (per cr-526: the checkpoint metadata says which form its values have, never tensor names).
+        let gguf_record_ref = store.put_bytes(b"{}").unwrap();
+        let cfg_v1: Config = json!({
+            "architectures": ["MockLM"],
+            "model_type": "mock_lm",
+            "num_hidden_layers": 1
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let hdr_v1_gguf = Header::new(
+            vec![chunk_ref.clone()],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "MockLM"),
+                config: cfg_v1.clone(),
+                tensors: vec![
+                    make_dummy_tensor("token_embd.weight", 0),
+                    make_dummy_tensor("blk.0.attn_norm.weight", 1),
+                    make_dummy_tensor("output.weight", 2),
+                ],
+                assets: BTreeMap::from([
+                    ("tokenizer.json".into(), tok_ref.clone()),
+                    ("model.gguf.json".into(), gguf_record_ref),
+                ]),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ck_v1_gguf = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&hdr_v1_gguf.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+        let ws_v1_gguf = CheckpointWeightStore::new();
+        let mounted_v1_gguf = mount_cozytensors_llm_into_store_with_registry(
+            &reg,
+            &ws_v1_gguf,
+            "m",
+            &ck_v1_gguf,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(mounted_v1_gguf.config_json["gguf_values"], json!(true));
+
+        let hdr_v1_hf = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "MockLM"),
+                config: cfg_v1,
+                tensors: vec![
+                    make_dummy_tensor("token_embd.weight", 0),
+                    make_dummy_tensor("blk.0.attn_norm.weight", 1),
+                    make_dummy_tensor("output.weight", 2),
+                ],
+                assets: BTreeMap::from([("tokenizer.json".into(), tok_ref)]),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ck_v1_hf = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&hdr_v1_hf.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+        let ws_v1_hf = CheckpointWeightStore::new();
+        let mounted_v1_hf = mount_cozytensors_llm_into_store_with_registry(
+            &reg,
+            &ws_v1_hf,
+            "m",
+            &ck_v1_hf,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(mounted_v1_hf.config_json["gguf_values"], json!(false));
     }
 }
