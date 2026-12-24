@@ -2615,6 +2615,47 @@ pub struct SidecarArtifactSpec {
     pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
+/// Host-side in-memory multimodal reference payload staged via [`crate::author::Request::stage_media`]
+/// into a [`crate::author::Media`] handle for multimodal [`crate::author::Request::encode_text`].
+#[derive(Debug, Clone)]
+pub enum HostMedia {
+    /// Raw in-memory host image (`RGB8`/`RGBA8`).
+    Image(HostImage),
+    /// Decoded RGB8 video frames with source/sample FPS and per-frame timestamps (seconds).
+    VideoRgb8 {
+        width: u32,
+        height: u32,
+        source_fps: RationalFps,
+        sample_fps: f32,
+        frames: Vec<Vec<u8>>,
+        frame_times: Vec<f64>,
+        has_audio: bool,
+    },
+    /// Lightweight audio reference placeholder marker (sample rate + channel count).
+    AudioPlaceholder {
+        sample_rate: u32,
+        channels: u16,
+    },
+}
+
+/// Complete pre-encoded video output bundle emitted via [`crate::author::Request::emit_encoded_video`],
+/// consolidating encoded container bytes, video/output receipt metadata, optional active variant
+/// override, and companion binary sidecars (e.g. `AVContext` v3 `.safetensors`) in one call.
+#[derive(Debug, Clone)]
+pub struct EncodedVideoOutput {
+    pub bytes: Vec<u8>,
+    pub media_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: RationalFps,
+    pub frame_count: u32,
+    pub has_audio: bool,
+    pub video_meta: BTreeMap<String, serde_json::Value>,
+    pub output_meta: BTreeMap<String, serde_json::Value>,
+    pub model_override: Option<String>,
+    pub sidecars: Vec<SidecarArtifactSpec>,
+}
+
 // ============================================================================
 // Host-Side Immutable Artifact Store (NEVER exported in `strassen::prelude`)
 // ============================================================================

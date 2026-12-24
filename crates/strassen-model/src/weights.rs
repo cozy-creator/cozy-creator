@@ -37,6 +37,9 @@ pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
 /// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
 pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
 
+/// Host-attached resource key storing the optional request-scoped scratch working directory (`PathBuf`).
+pub const WORK_DIR_RESOURCE_KEY: &str = "work_dir";
+
 /// One active bound adapter/overlay checkpoint passed from the host into a [`crate::ModelPlugin`].
 #[derive(Clone)]
 pub struct AdapterCheckpointSlot {

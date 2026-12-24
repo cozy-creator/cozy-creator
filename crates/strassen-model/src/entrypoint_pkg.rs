@@ -815,6 +815,26 @@ impl TypedEntrypointPackage {
         self
     }
 
+    /// Transform the already-configured [`EntrypointMountPlan`] (e.g. adding extra declared roles
+    /// or companion-aware warm keys onto [`crate::image_dit_package`]).
+    pub fn map_mount_plan<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&WeightSlots, &EntrypointPrepareHints, EntrypointMountPlan) -> Result<EntrypointMountPlan>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let prev = self.mount_plan.take();
+        self.mount_plan = Some(Arc::new(move |weights, hints| {
+            let base = match prev.as_ref() {
+                Some(p) => p(weights, hints)?,
+                None => EntrypointMountPlan::default(),
+            };
+            f(weights, hints, base)
+        }));
+        self
+    }
+
     pub fn with_validate_before_load(
         mut self,
         f: fn(&EntrypointPrepareHints, &WeightSlots) -> Result<()>,

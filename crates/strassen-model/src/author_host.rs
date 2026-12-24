@@ -2468,15 +2468,11 @@ impl HostAuthorSession {
                 .with_stage_cb(move |stage| {
                     vram_monitor.sample_now();
                     if let Ok(mut guard) = sink_ref.lock() {
-                        guard.0.on_stage(stage);
-                        guard.3.clear();
-                        guard.3.push_str(stage);
-                    }
-                })
-                .with_stage_phase_cb(move |stage, phase| {
-                    vram_monitor.sample_now();
-                    if let Ok(mut guard) = sink_ref.lock() {
-                        guard.0.on_stage_with_phase(stage, Some(phase));
+                        if stage == crate::diffusion::STAGE_DECODING {
+                            guard.0.on_stage_with_phase(stage, Some("peak_decode"));
+                        } else {
+                            guard.0.on_stage(stage);
+                        }
                         guard.3.clear();
                         guard.3.push_str(stage);
                     }
@@ -2495,17 +2491,14 @@ impl HostAuthorSession {
                             guard.0.on_progress(step, total, None);
                         }
                     }
-                })
-                .with_progress_sigma_cb(move |step, total, sigma| {
-                    vram_monitor.sample_now();
-                    if let Ok(mut guard) = sink_ref.lock() {
-                        guard.1 = step;
-                        guard.2 = total;
-                        guard.0.on_progress(step, total, sigma);
-                    }
                 });
             if let Some(dir) = work_dir {
-                host = host.with_work_dir(dir);
+                host = host
+                    .with_host_resource_any(
+                        crate::weights::WORK_DIR_RESOURCE_KEY,
+                        Arc::new(dir.clone()),
+                    )
+                    .with_work_dir(dir);
             }
             {
                 let eng_ephem = Arc::clone(&engine);
