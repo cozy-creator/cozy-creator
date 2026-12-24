@@ -19,18 +19,20 @@ def snapped(p, tag):
     ran(p, tag); s = p.snapshot(); ran(p, tag); return s
 
 from playwright.sync_api import sync_playwright
+TRASHED = []
 chrome = sync_playwright().start().chromium.launch(channel="chrome")
 
 def settings(p, act, gone):
     """The project's settings, as a person opens and uses them; what the page says went wrong, or None once the folder `gone` has left."""
-    url = p.cozy("open", "--json").json()["url"].rstrip("/"); page = chrome.new_page(); said = []
+    url = p.cozy("open", "--json").json()["url"].rstrip("/"); page = chrome.new_page(); said = []; TRASHED.clear()
+    page.on("response", lambda r: r.request.method == "DELETE" and TRASHED.append(r))
     page.on("response", lambda r: r.request.method in ("PUT", "DELETE") and said.append((r.request.method, r.status)))
     try:
         page.goto(url + "/project-settings"); act(page); t = time.time()
         while gone.exists() and time.time() - t < 60:
             if page.get_by_role("alert").count(): return page.get_by_role("alert").first.inner_text()
             page.wait_for_timeout(50)
-        page.wait_for_timeout(1000); say("the page's calls", said); return f"still there: {said}" if gone.exists() else None
+        page.wait_for_timeout(1000); TRASHED[:] = [r.text() for r in TRASHED]; say(TRASHED, "the page's calls", said); return f"still there: {said}" if gone.exists() else None
     except Exception as e: page.screenshot(path=str(T / "page.png")); return f"{e}\n{page.inner_text('body')[:1500]}"
     finally: page.close()
 def rename(name): 
@@ -50,6 +52,7 @@ for plain in (False, True):
     if not plain: check("5 move: it locks", p.lock().code == 0)
     elsewhere = T / "elsewhere"; elsewhere.mkdir(exist_ok=True); shutil.move(str(p.dir), elsewhere / p.dir.name); p.dir = elsewhere / p.dir.name
     if not plain: u = p.unlock(); check("5 move: it unlocks where it is now", u.code == 0, u)
+    say("after the move", p.cozy("status", "--json"), p.cozy("run", "ls", "--json")); say("again", p.cozy("run", "ls", "--json"))
     whole(p, s, f"5 move by hand ({kind})"); s = snapped(p, "5 copy")
     # Copied by hand. An encrypted copy is refused while the first is where it was ("move it away before restoring a copy"); a plain one opens as its own project.
     if not plain: p.lock()
@@ -60,10 +63,10 @@ for plain in (False, True):
         whole(p, s, f"5 copy ({kind}), the first")
     else:
         (T / "away").mkdir(exist_ok=True); shutil.move(str(first), T / "away" / first.name); p.dir = copy
-        u = p.unlock(); check("5 copy: the copy unlocks once the first is away", u.code == 0, u); whole(p, s, f"5 copy ({kind})")
+        u = p.unlock(); check("5 copy: the copy unlocks once the first is away", u.code == 0, u); s = json.loads(json.dumps(s).replace(first.name, copy.name)); whole(p, s, f"5 copy ({kind})")
     # Trashed right after a run, then put back.
     s = snapped(p, "5 trash"); why = settings(p, delete, p.dir); check(f"5 trash ({kind}): right after a run", why is None, why)
-    gone = next(iter(h.dir.rglob(f"Trash/files/{p.dir.name}")), None); check(f"5 trash ({kind}): it's in the trash", gone, [str(x) for x in h.dir.rglob("*Trash*")])
+    gone = next((Path(d) for d, _, _ in os.walk("/home/runner") if d.endswith(f"/files/{p.dir.name}")), None); check(f"5 trash ({kind}): it's in the trash", gone, TRASHED)
     if gone and gone.exists():
         say("in the trash", os.listdir(gone)); shutil.move(str(gone), p.dir)
         if not plain: u = p.unlock(); check("5 trash: put back, it unlocks", u.code == 0, u)

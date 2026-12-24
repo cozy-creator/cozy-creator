@@ -92,7 +92,7 @@ class Project:
         v = s.vault().get("view"); return Path(v) if v else None
     def runs(s):
         o = s.cozy("run", "ls", "--limit", "0", "--json"); j = o.json()
-        if j is None: check("run ls", False, o); return []
+        if j is None or "error" in j: say("run ls", o); return []
         return j.get("runs", j) if isinstance(j, dict) else j
     def snapshot(s):
         """Every record of every run, as `show` and `watch --once` (its logs) give it."""
