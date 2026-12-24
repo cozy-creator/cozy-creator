@@ -1602,9 +1602,7 @@ fn node_of(doc: &Doc, i: usize) -> Node {
         name: asset.name.clone(),
         spec: hex::encode(Sha256::digest(said)),
         reads: doc.upstream[i].clone(),
-        makes: doc.makes(i),
         free: doc.tool(i).is_some(),
-        pinned: asset.pin.is_some(),
         shot: video && doc.tool(i).is_none(),
         video,
     }
@@ -1729,7 +1727,7 @@ impl Project {
                 let job = pending.job_of(key);
                 if graph.id(job).is_none() {
                     let node = reading.doc.find(&pending.asset).map(|i| reading.nodes[i].clone()).unwrap_or_default();
-                    graph.adopt(&ask.id, job, &pending.asset, &node, pending.approve);
+                    graph.adopt(&ask.id, job, &pending.asset, &node, pending.approve());
                 }
             }
             graph.add(&ask.id, &mut Now { reading, lock }, &asked_of(ask));
@@ -1739,7 +1737,7 @@ impl Project {
 
 /// What render `ask` owes, as the walker's graph takes it.
 fn asked_of(ask: &Ask) -> walker::Asked {
-    walker::Asked { takes: ask.takes.iter().map(|take| Named { key: take.key.clone(), asset: take.asset.clone(), approve: take.approve }).collect() }
+    walker::Asked { takes: ask.takes.iter().map(|take| Named { key: take.key.clone(), asset: take.asset.clone(), approve: take.approve, reads: take.reads.clone() }).collect() }
 }
 
 /// What a project and its render say while what landed can't go in.
@@ -3061,6 +3059,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
         move_snapshot(&mut pending.version);
         if name_key(&pending.asset) == key {
             pending.asset = to.into();
+            pending.take.iter_mut().for_each(|take| take.asset = to.into());
         }
     }
     for ask in &mut lock.walk.asks {
@@ -3154,10 +3153,10 @@ struct Plan {
     /// The digest of the project it was planned on: its ask's, but for a question of its own.
     stood: String,
     ask: Ask,
-    /// How many takes it adds.
-    added: u32,
     /// Each take it asks was asked already by its id.
     resent: bool,
+    /// A take going already may answer it (`Runs::join`).
+    join: bool,
     lines: Vec<Said>,
 }
 
@@ -3299,6 +3298,7 @@ fn build_auto_effective_fields(
 async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result<Plan, Refusal> {
     let (api, id) = (api.clone(), id.to_owned());
     api::calcifer::machine_set(&asked.on).map_err(Refusal)?;
+    format::rewriter_choice(asked.rewriter.as_deref().map(Value::from).as_ref()).map_err(Refusal)?;
     if asked.approve && asked.n > 1 {
         let said = format!("--approve approves one new version, but -n {} makes {}.", asked.n, asked.n);
         return Err(Refusal(Error::new(Kind::Usage, "approve_one", said).remedy("Leave out --approve or -n.")));
@@ -3394,6 +3394,12 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         !seen.is_disjoint(&asked_of)
     };
+    let asked_as = |i: usize| {
+        let rewriter = doc.assets[i].rewriter.as_deref().unwrap_or_else(|| api.machines.prompt_enhancer().as_str());
+        // By themselves too: while one it reads has nothing, `stand` says nothing of the others.
+        let files: Vec<_> = doc.upstream[i].iter().map(|&read| (&doc.assets[read].description, &stand[read].files)).collect();
+        hex::encode(Sha256::digest(json!([doc.key_with_enhanced(i, &stand[i].reads, None), rewriter, files]).to_string()))
+    };
     for i in named {
         let asset = &doc.assets[i];
         let name = asset.name.clone();
@@ -3411,7 +3417,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, chat: None, seed: None, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan });
+            takes.push(Take { key: new_key(), asset: name.clone(), asked_as: asked_as(i), target: target.clone(), approve, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan, ..Take::default() });
             continue;
         }
         if asset.hollow {
@@ -3440,6 +3446,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         let take = |idx: u32| Take {
             key: new_key(),
             asset: name.clone(),
+            asked_as: asked_as(i),
             target: target.clone(),
             approve,
             pickup: pickup.clone(),
@@ -3448,6 +3455,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance,
             verify_plan: asked.verify_plan,
+            ..Take::default()
         };
         takes.extend((0..n).map(take));
     }
@@ -3468,9 +3476,9 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         takes.retain(|take| !held.contains(take.key.as_str()));
         takes.is_empty()
     };
-    let added = if resent { 0 } else { takes.len() as u32 };
-    let ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
-    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, added, resent, lines: lines.into_inner() })
+    let mut ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
+    actions::answers(&mut ask, &doc, vec![]);
+    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, resent, join: asked.join, lines: lines.into_inner() })
 }
 
 /// `question` as the words of the one chat box in `names`, in `written`, a render's own copy of the project (`Runs::question`): what it
@@ -3495,7 +3503,7 @@ async fn put_question(api: &Arc<Api>, folder: &Folder, names: &[String], questio
 
 /// `plan` added to its project's walk, which takes it from here.
 fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
-    let Plan { project, doc, lock, snapshot, stood, mut ask, mut added, resent, mut lines } = plan;
+    let Plan { project, doc, lock, snapshot, stood, mut ask, resent, join, mut lines } = plan;
     let (id, digest) = (project.id.clone(), ask.digest.clone());
     project.unsent.lock().expect("unsent lock").clear();
     // Hold admission through the commit and its board. The previous walk
@@ -3507,15 +3515,22 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     // Bind the receipt to concrete jobs under the admission lock. A new
     // same-name job on a later board must never be silently adopted.
     project.require_view().map_err(Refusal)?;
-    let ids = if receipt {
-        let walk = project.folder.walk_now().map_err(Refusal)?;
-        Some(actions::bind(&mut ask, &project.jobs.board(), &walk.walk.asks, &mut lines).map_err(Refusal)?)
-    } else {
-        None
-    };
-    if receipt {
-        added = ask.takes.len() as u32;
+    let mut takes = vec![];
+    if receipt || join {
+        let (mut walk, mut board) = (project.folder.walk_now().map_err(Refusal)?, project.jobs.board());
+        // A take told to stop answers nobody, whoever told it.
+        let store = api.calcifer.project_store(&project.id)?;
+        let stopping = |pending: &Pending| pending.run > 0 && store.run_by_number(pending.run).ok().flatten().is_none_or(|run| run.cancel_requested);
+        for (key, pending) in walk.pending.extract_if(.., |_, pending| stopping(pending)) {
+            board.jobs.retain(|job| job.id != pending.job_of(&key));
+        }
+        takes = match receipt {
+            true => actions::bind(&mut ask, &doc, &board, &walk, &mut lines).map_err(Refusal)?,
+            false => actions::join(&mut ask, &doc, &board, &walk, &mut lines),
+        };
     }
+    takes.extend(ask.takes.iter().map(|take| take.key.clone()).filter(|id| !takes.contains(id)).collect::<Vec<_>>());
+    let (added, ids) = (ask.takes.len() as u32, receipt.then_some(takes.as_slice()));
     // One transaction: its snapshot, the ask, and its key, so a retry however late runs nothing twice. What the project has lost is set aside,
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
@@ -3548,11 +3563,11 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
             })
             .collect();
         board.jobs.extend(next);
-        actions::scope(&mut board, ids.as_deref());
+        actions::scope(&mut board, ids);
         let path = project.folder.dir.clone();
         let next = vec!["cozy status".into()];
         let said = lines.clone();
-        keyed::answering(StatusCode::ACCEPTED, &Asked { id: id.clone(), ask: begun.clone(), path, joined, added, queued: vec![], said, next, board });
+        keyed::answering(StatusCode::ACCEPTED, &Asked { id: id.clone(), ask: begun.clone(), path, joined, added, takes: takes.clone(), queued: vec![], said, next, board });
         Ok(())
     }))
     .map_err(Refusal)?;
@@ -3564,9 +3579,9 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     walk_under(api, &project, &mut walking);
     sync_jobs(&project, numbered(api, &project.id)).map_err(Refusal)?;
     let mut board = project.jobs.board();
-    actions::scope(&mut board, ids.as_deref());
+    actions::scope(&mut board, ids);
     drop(walking);
-    Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, queued, said: lines, next: vec!["cozy status".into()], board })
+    Ok(Asked { id, ask: begun, path: project.folder.dir.clone(), joined, added, takes, queued, said: lines, next: vec!["cozy status".into()], board })
 }
 
 /// `POST /v1/projects/{id}/runs/{run}/retry` (cl-1085): a run that ended without its result asked again, placed as a run naming no machine
@@ -3599,7 +3614,7 @@ async fn retry(
         }).transpose().map_err(Refusal)?;
         let pickup = after.map(|after| api::calcifer::project::Pickup { take: format!("<{}.{}>", held.name, after.number), out_frame: 0 });
         let (question, returned) = version.and_then(chat::asked).map(|asked| (asked.text, asked.returned)).unzip();
-        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -6817,9 +6832,7 @@ impl Walk {
             version.pickup = pickup;
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
-            let take_verify_plan = next.take.as_ref().is_some_and(|t| t.verify_plan);
-            let waited = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited);
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, waited, verify_plan: take_verify_plan, take: next.take.clone() };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(Box::new), words, target: send_target };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -7033,9 +7046,9 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            verify_plan: pending.verify_plan,
+            verify_plan: pending.take.as_ref().is_some_and(|take| take.verify_plan),
             // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
-            priority: if pending.waited { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
+            priority: if pending.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited) { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
@@ -7470,7 +7483,7 @@ impl Walk {
         let noun = if take { "take" } else { "version" };
         // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads.
         let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
-        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve && !stopped, list_away)? else {
+        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped && !run.cancel_requested, list_away)? else {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         };
@@ -7478,9 +7491,19 @@ impl Walk {
             keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }
         if let Some(sha256) = selected {
-            self.select_asked(&pending.ask, &name, number, &sha256)?;
+            self.select_read(&pending.ask, pending.job_of(key), &name, number, &sha256)?;
         }
         Ok(on_its_way(number))
+    }
+
+    /// `select_asked` for render `ask`, whose take `job` this is, and for each that joined it to read it.
+    fn select_read(&self, ask: &str, job: &str, name: &str, number: u32, sha256: &str) -> Result<(), Error> {
+        for mine in self.folder().walk_now()?.walk.asks {
+            if mine.id == ask || mine.takes.iter().any(|take| take.reads.contains(job)) {
+                self.select_asked(&mine.id, name, number, sha256)?;
+            }
+        }
+        Ok(())
     }
 
     /// An initially empty source gains the media this render made. A completed
@@ -7580,9 +7603,10 @@ impl Walk {
         version.number = number.get();
         let selected = version.main().cloned();
         let approve = ask.takes.iter().any(|take| name_key(&take.asset) == name_key(&name) && take.approve);
+        let job = version.id.clone();
         self.record_free(&name, &asset.kind, version, noun(doc, lock, i), approve)?;
         if let Some(sha256) = selected {
-            self.select_asked(&ask.id, &name, number.get(), &sha256)?;
+            self.select_read(&ask.id, &job, &name, number.get(), &sha256)?;
         }
         Ok(())
     }
