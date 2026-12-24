@@ -88,7 +88,8 @@ use crate::regenerate::{
 };
 use crate::runner::{
     H3AdalnSource, H3TextCondInput, PrecomputedAdalnTables, canonical_f32_bits,
-    denoise_h3_ref2va_on_request, detect_outlier_key_blocks,
+    denoise_h3_ref2va_on_request, denoise_h3_ref2va_on_request_from, detect_outlier_key_blocks,
+    unpack_h3_elastic_step_state,
 };
 use crate::story as h3_story;
 use crate::video_vae::decoder::{
@@ -2839,8 +2840,58 @@ pub async fn execute_minimax_h3_on_request(
     let rank_cfg = req.ulysses_rank();
     let is_distributed = rank_cfg.is_distributed();
 
-    // Multi-GPU Ulysses follower path: receive broadcast plan & participate cleanly in SP denoise.
+    // Multi-GPU Ulysses follower path: either join mid-run via `ElasticStepState` broadcast
+    // (`cr-468`), or receive the step-0 broadcast plan and participate cleanly in SP denoise.
     if is_distributed && rank_cfg.rank > 0 {
+        if let Some(join_ctx) = req.elastic_join_context() {
+            let synced = req.broadcast_elastic_step_state(None)?;
+            let (h3_meta, _v_sync, _a_sync, hidden_states_bf16) =
+                unpack_h3_elastic_step_state(&synced).map_err(|e| AuthorError::InvalidOp {
+                    op: "unpack_h3_elastic_step_state".into(),
+                    detail: e.to_string(),
+                })?;
+            req.ack_elastic_reconfig_resumed(
+                join_ctx.reconfig_epoch,
+                join_ctx.completed_step,
+                rank_cfg.world_size,
+            );
+            let mut plan = h3_meta.plan_hdr;
+            let mut clip_rows = h3_meta.clip_rows;
+            let schedule = h3_meta.schedule;
+            let adaln_source = resolve_adaln_source_on_request(
+                req,
+                &meta,
+                adapters.adaln_tables.clone(),
+                adapters.adaln_layout.clone(),
+                &plan,
+                &schedule,
+            )
+            .await?;
+            let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
+            let clips_opt = clip_rows.as_mut().filter(|c| c.releases());
+            let denoise_res = denoise_h3_ref2va_on_request_from(
+                req,
+                cfg,
+                &mut plan,
+                clips_opt,
+                &schedule,
+                H3TextCondInput::HostBf16(&hidden_states_bf16),
+                adapters.pdd8_heads.as_deref(),
+                &adaln_source,
+                &attn_policy,
+                &meta.outlier_key_blocks,
+                false,
+                Some((h3_meta.step_idx, h3_meta.clip_released)),
+            )
+            .await?;
+            req.check_cancelled()?;
+            if denoise_res.is_some() && req.ulysses_rank().is_distributed() {
+                run_h3_video_vae_follower_on_request(req, &meta).await?;
+            }
+            req.check_cancelled()?;
+            return Ok(MinimaxH3ExecOutput::follower_completed(0));
+        }
+
         let raw = req.ulysses_broadcast_bytes(None)?;
         let (mut plan, mut clip_rows, schedule, hidden_states_bf16) =
             unpack_h3_broadcast_packet(&raw).map_err(|e| AuthorError::InvalidOp {
@@ -2858,7 +2909,7 @@ pub async fn execute_minimax_h3_on_request(
         .await?;
         let attn_policy = eff_req.resolve_attention_policy(req.sm_arch())?;
         let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-        let _ = denoise_h3_ref2va_on_request(
+        let denoise_res = denoise_h3_ref2va_on_request(
             req,
             cfg,
             &mut plan,
@@ -2873,7 +2924,11 @@ pub async fn execute_minimax_h3_on_request(
         )
         .await?;
         req.check_cancelled()?;
-        run_h3_video_vae_follower_on_request(req, &meta).await?;
+        // Only participate in parallel temporal-window VAE decode if this follower stayed in the
+        // distributed gang through the end of denoising (detached followers exit immediately).
+        if denoise_res.is_some() && req.ulysses_rank().is_distributed() {
+            run_h3_video_vae_follower_on_request(req, &meta).await?;
+        }
         req.check_cancelled()?;
         return Ok(MinimaxH3ExecOutput::follower_completed(0));
     }

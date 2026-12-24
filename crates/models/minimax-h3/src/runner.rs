@@ -1301,12 +1301,21 @@ pub struct H3ElasticStepMeta {
     pub schedule: H3DualSchedule,
 }
 
-/// Pack MiniMax-H3 `(step_idx, video_latent, audio_latent, Ref2VaPackedPlan/ClipRows/schedule)`
-/// into a compact [`ElasticStepState`] for step-boundary elastic broadcast (`cr-468`).
+/// Pack MiniMax-H3 `(step_idx, video_latent, audio_latent, optional text_cond_bf16,
+/// Ref2VaPackedPlan/ClipRows/schedule)` into a compact [`ElasticStepState`] for step-boundary
+/// elastic broadcast (`cr-468`). Including `text_cond_bf16` allows a newly joining follower rank
+/// to enter mid-run without having seen step-0 text encoding.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_h3_elastic_step_state(
-    step_idx: usize, total_steps: usize, clip_released: bool, plan: &Ref2VaPackedPlan,
-    clips: Option<&ClipRows>, schedule: &H3DualSchedule, target_video_f32: &[f32], target_audio_f32: &[f32],
+    step_idx: usize,
+    total_steps: usize,
+    clip_released: bool,
+    plan: &Ref2VaPackedPlan,
+    clips: Option<&ClipRows>,
+    schedule: &H3DualSchedule,
+    target_video_f32: &[f32],
+    target_audio_f32: &[f32],
+    text_cond_bf16: Option<&[u8]>,
 ) -> Result<ElasticStepState> {
     let mut plan_hdr = plan.clone();
     plan_hdr.video_latents.truncate(plan.num_condition_video_rows * plan.video_patch_dim);
@@ -1315,19 +1324,36 @@ pub fn pack_h3_elastic_step_state(
         step_idx, clip_released, plan_hdr, clip_rows: clips.cloned(), schedule: schedule.clone(),
     })?;
     let to_le = |xs: &[f32]| xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let mut latents = vec![
+        ElasticTensorBlob { name: "h3_video".into(), shape: vec![plan.target_video_rows(), plan.video_patch_dim], dtype: DType::F32, bytes: to_le(target_video_f32) },
+        ElasticTensorBlob { name: "h3_audio".into(), shape: vec![plan.target_audio_rows(), plan.audio_in_channels], dtype: DType::F32, bytes: to_le(target_audio_f32) },
+    ];
+    if let Some(txt) = text_cond_bf16.filter(|b| !b.is_empty()) {
+        let rows = plan.text_indices.len();
+        let cols = if rows > 0 { txt.len() / (rows * 2) } else { 0 };
+        latents.push(ElasticTensorBlob {
+            name: "h3_text_bf16".into(),
+            shape: vec![rows, cols],
+            dtype: DType::Bf16,
+            bytes: txt.to_vec(),
+        });
+    }
     Ok(ElasticStepState {
         step_idx, total_steps, model_meta,
-        latents: vec![
-            ElasticTensorBlob { name: "h3_video".into(), shape: vec![plan.target_video_rows(), plan.video_patch_dim], dtype: DType::F32, bytes: to_le(target_video_f32) },
-            ElasticTensorBlob { name: "h3_audio".into(), shape: vec![plan.target_audio_rows(), plan.audio_in_channels], dtype: DType::F32, bytes: to_le(target_audio_f32) },
-        ],
+        latents,
     })
 }
 
-/// Unpack a broadcast [`ElasticStepState`] back into `(H3ElasticStepMeta, target_video_f32, target_audio_f32)`.
-pub fn unpack_h3_elastic_step_state(state: &ElasticStepState) -> Result<(H3ElasticStepMeta, Vec<f32>, Vec<f32>)> {
-    if state.latents.len() != 2 {
-        return Err(MinimaxH3Error::Runtime(format!("H3 ElasticStepState expected 2 latents, got {}", state.latents.len())));
+/// Unpack a broadcast [`ElasticStepState`] back into
+/// `(H3ElasticStepMeta, target_video_f32, target_audio_f32, text_cond_bf16)`.
+pub fn unpack_h3_elastic_step_state(
+    state: &ElasticStepState,
+) -> Result<(H3ElasticStepMeta, Vec<f32>, Vec<f32>, Vec<u8>)> {
+    if !(2..=3).contains(&state.latents.len()) {
+        return Err(MinimaxH3Error::Runtime(format!(
+            "H3 ElasticStepState expected 2 or 3 latents, got {}",
+            state.latents.len()
+        )));
     }
     let mut meta: H3ElasticStepMeta = serde_json::from_slice(&state.model_meta)?;
     let decode_f32 = |blob: &ElasticTensorBlob| -> Result<Vec<f32>> {
@@ -1337,9 +1363,20 @@ pub fn unpack_h3_elastic_step_state(state: &ElasticStepState) -> Result<(H3Elast
         Ok(blob.bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     };
     let (v, a) = (decode_f32(&state.latents[0])?, decode_f32(&state.latents[1])?);
+    let text_bf16 = if let Some(tb) = state.latents.get(2) {
+        if tb.dtype != DType::Bf16 || !tb.bytes.len().is_multiple_of(2) {
+            return Err(MinimaxH3Error::Runtime(format!(
+                "H3 ElasticStepState blob '{}' invalid ({:?}, {} B)",
+                tb.name, tb.dtype, tb.bytes.len()
+            )));
+        }
+        tb.bytes.clone()
+    } else {
+        Vec::new()
+    };
     meta.plan_hdr.video_latents.extend_from_slice(&v);
     meta.plan_hdr.audio_latents.extend_from_slice(&a);
-    Ok((meta, v, a))
+    Ok((meta, v, a, text_bf16))
 }
 
 /// Read static per-block `(norm1.weight, norm2.weight)` vectors `[H]` through `req.read_weight_f32`
@@ -1378,6 +1415,40 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     req: &mut Request<'r>,
     cfg: &MinimaxH3Config,
     plan: &mut Ref2VaPackedPlan,
+    clips: Option<&mut ClipRows>,
+    schedule: &H3DualSchedule,
+    text_cond: H3TextCondInput<'_, 'r>,
+    pdd8_heads: Option<&PddOutputHeads>,
+    adaln_source: &H3AdalnSource,
+    attn_policy: &AttentionPolicy,
+    outlier_key_blocks: &[bool],
+    report_steps: bool,
+) -> AuthorResult<Option<H3DenoiseOutput>> {
+    denoise_h3_ref2va_on_request_from(
+        req,
+        cfg,
+        plan,
+        clips,
+        schedule,
+        text_cond,
+        pdd8_heads,
+        adaln_source,
+        attn_policy,
+        outlier_key_blocks,
+        report_steps,
+        None,
+    )
+    .await
+}
+
+/// Same as [`denoise_h3_ref2va_on_request`], optionally entering mid-run at
+/// `initial_step_state = Some((start_step, clip_released))` for a joining elastic follower rank
+/// (`cr-468`).
+#[allow(clippy::too_many_arguments)]
+pub async fn denoise_h3_ref2va_on_request_from<'r>(
+    req: &mut Request<'r>,
+    cfg: &MinimaxH3Config,
+    plan: &mut Ref2VaPackedPlan,
     mut clips: Option<&mut ClipRows>,
     schedule: &H3DualSchedule,
     text_cond: H3TextCondInput<'_, 'r>,
@@ -1386,6 +1457,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
     attn_policy: &AttentionPolicy,
     outlier_key_blocks: &[bool],
     report_steps: bool,
+    initial_step_state: Option<(usize, bool)>,
 ) -> AuthorResult<Option<H3DenoiseOutput>> {
     let num_steps = schedule.num_evaluations();
     let h = cfg.hidden_size as usize;
@@ -1437,9 +1509,9 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         load_h3_block_norm_weights_on_request(req, "model", cfg.num_layers, h);
     let fold_norm_weights = block_norm_weights.is_some();
 
-    let mut cur_step = 0usize;
+    let mut rank0_text_bf16_cache: Option<Vec<u8>> = None;
+    let (mut cur_step, mut clip_released) = initial_step_state.unwrap_or((0usize, false));
     let mut phase_idx = 0usize;
-    let mut clip_released = false;
     while cur_step < num_steps {
         let is_sp = rank_cfg.is_distributed();
         if !clip_released
@@ -1790,12 +1862,35 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                     rank_cfg = req.ulysses_rank();
                     cur_step = next_step;
                     if rank_cfg.is_distributed() {
-                        let r0 = (rank_cfg.rank == 0)
-                            .then(|| pack_h3_elastic_step_state(cur_step, num_steps, clip_released, plan, clips.as_deref(), schedule, &cur_target_video, &cur_target_audio))
-                            .transpose()
-                            .map_err(|e| e.into_author_error("pack_h3_elastic_step_state"))?;
+                        let r0 = if rank_cfg.rank == 0 {
+                            if rank0_text_bf16_cache.is_none() && text_rows > 0 {
+                                let bytes = match text_cond {
+                                    H3TextCondInput::HostBf16(b) => b.to_vec(),
+                                    H3TextCondInput::Device(t) => {
+                                        strassen_model::readback_tensor_bf16_bytes(req, t).await?
+                                    }
+                                };
+                                rank0_text_bf16_cache = Some(bytes);
+                            }
+                            Some(
+                                pack_h3_elastic_step_state(
+                                    cur_step,
+                                    num_steps,
+                                    clip_released,
+                                    plan,
+                                    clips.as_deref(),
+                                    schedule,
+                                    &cur_target_video,
+                                    &cur_target_audio,
+                                    rank0_text_bf16_cache.as_deref(),
+                                )
+                                .map_err(|e| e.into_author_error("pack_h3_elastic_step_state"))?,
+                            )
+                        } else {
+                            None
+                        };
                         let synced = req.broadcast_elastic_step_state(r0.as_ref())?;
-                        let (meta, v_sync, a_sync) = unpack_h3_elastic_step_state(&synced)
+                        let (meta, v_sync, a_sync, _text_bf16) = unpack_h3_elastic_step_state(&synced)
                             .map_err(|e| e.into_author_error("unpack_h3_elastic_step_state"))?;
                         (cur_target_video, cur_target_audio, clip_released) = (v_sync, a_sync, meta.clip_released);
                         if rank_cfg.rank > 0 {
@@ -2823,9 +2918,10 @@ mod tests {
             video_latents: vec![9.0, 8.0, 7.0, 6.0, 1.5, -2.5, 3.25, 0.5, -4.0, 2.0, 1.0, -0.25],
             audio_latents: vec![0.125, -0.5, 0.75, 1.25], row_timestep_plan: vec![],
         };
-        let wire = pack_h3_elastic_step_state(3, 8, true, &plan, None, &schedule, plan.target_video_slice(), plan.target_audio_slice()).unwrap().to_bytes().unwrap();
-        let (meta, v_out, a_out) = unpack_h3_elastic_step_state(&ElasticStepState::from_bytes(&wire).unwrap()).unwrap();
-        assert_eq!((meta.step_idx, meta.clip_released, v_out.as_slice(), a_out.as_slice()), (3, true, plan.target_video_slice(), plan.target_audio_slice()));
+        let sample_txt: Vec<u8> = (0u8..16).collect();
+        let wire = pack_h3_elastic_step_state(3, 8, true, &plan, None, &schedule, plan.target_video_slice(), plan.target_audio_slice(), Some(&sample_txt)).unwrap().to_bytes().unwrap();
+        let (meta, v_out, a_out, txt_out) = unpack_h3_elastic_step_state(&ElasticStepState::from_bytes(&wire).unwrap()).unwrap();
+        assert_eq!((meta.step_idx, meta.clip_released, v_out.as_slice(), a_out.as_slice(), txt_out.as_slice()), (3, true, plan.target_video_slice(), plan.target_audio_slice(), sample_txt.as_slice()));
         assert_eq!((&meta.plan_hdr.video_latents, &meta.plan_hdr.audio_latents), (&plan.video_latents, &plan.audio_latents));
 
         // 2. Pure-CPU `sample_streams` 1 -> 2(gen=1) -> 1 -> 2(gen=2) bit-identical to static W=1 baseline!

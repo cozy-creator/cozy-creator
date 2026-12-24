@@ -232,6 +232,7 @@ pub(crate) struct GangGrant {
     pub(crate) yield_flag: Arc<AtomicBool>,
     preempt_paused: Arc<AtomicBool>,
     ranks: Vec<DispatchedRank>,
+    elastic_join_rx: Option<mpsc::Receiver<DispatchedRank>>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
     finished: bool,
@@ -280,8 +281,23 @@ impl GangGrant {
     /// offset recorded strictly before `JobFinished` returns the worker to the scheduler.
     pub(crate) fn execute_gang_with_stderr_end(mut self, payload: GangInvokePayload) -> io::Result<(Frame, u64)> {
         self.finished = true;
-        let (ranks, (tx, rx), stderr_end) = (std::mem::take(&mut self.ranks), mpsc::channel(), AtomicU64::new(0));
-        execute_gang_job(self.job_id, ranks, payload, Arc::clone(&self.preempt_paused), tx, self.inbox.clone(), Arc::clone(&self.leases), Some(&stderr_end));
+        let (ranks, join_rx, (tx, rx), stderr_end) = (
+            std::mem::take(&mut self.ranks),
+            self.elastic_join_rx.take(),
+            mpsc::channel(),
+            AtomicU64::new(0),
+        );
+        execute_gang_job(
+            self.job_id,
+            ranks,
+            join_rx,
+            payload,
+            Arc::clone(&self.preempt_paused),
+            tx,
+            self.inbox.clone(),
+            Arc::clone(&self.leases),
+            Some(&stderr_end),
+        );
         let frame = rx.recv().unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))?;
         Ok((frame, stderr_end.load(Ordering::Acquire)))
     }
@@ -675,7 +691,13 @@ struct PendingJob {
 struct ActiveJob {
     meta: JobMeta,
     gang_gpus: Vec<PhysicalGpuId>,
+    active_rank_gpus: BTreeSet<PhysicalGpuId>,
     comm: Option<(u64, u64)>,
+    attempt_id: executor_api::AttemptId,
+    scope_id: executor_api::ScopeId,
+    host_ram_credit_bytes: u64,
+    vram_budget_bytes: u64,
+    elastic_join_tx: Option<mpsc::Sender<DispatchedRank>>,
     yielded: Arc<AtomicBool>,
     preempt_paused: Arc<AtomicBool>,
 }
@@ -2362,16 +2384,70 @@ impl Reactor {
                     let _ = self.send_worker_wire(&gpu, worker_incarnation, &WireCommand::CancelExpandStage(CancelExpandStage { stamp, request_id: self.active_request_id(job_id), reason }));
                 }
                 CoreCommand::ReconfigGang { stamp, job_id, gpu, worker_incarnation, target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, step_idx, detach } => {
-                    if !detach && new_rank == 0 {
+                    if detach {
                         if let Some(a) = self.active_jobs.get_mut(&job_id) {
-                            a.gang_gpus = target_gpus.clone();
-                            a.comm = target_comm_id.zip(target_comm_gen);
-                            a.yielded.store(false, Ordering::Release);
-                            a.preempt_paused.store(false, Ordering::Release);
+                            a.active_rank_gpus.remove(&gpu);
+                        }
+                        let wire = WireCommand::ReconfigGang(ReconfigGang { stamp, request_id: self.active_request_id(job_id), target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, step_idx: Some(step_idx), detach: true });
+                        let _ = self.send_worker_wire(&gpu, worker_incarnation, &wire);
+                    } else {
+                        let already_active = self
+                            .active_jobs
+                            .get(&job_id)
+                            .is_some_and(|a| a.active_rank_gpus.contains(&gpu));
+                        if already_active {
+                            if new_rank == 0 {
+                                if let Some(a) = self.active_jobs.get_mut(&job_id) {
+                                    a.gang_gpus = target_gpus.clone();
+                                    a.comm = target_comm_id.zip(target_comm_gen);
+                                    a.yielded.store(false, Ordering::Release);
+                                    a.preempt_paused.store(false, Ordering::Release);
+                                }
+                            }
+                            let wire = WireCommand::ReconfigGang(ReconfigGang { stamp, request_id: self.active_request_id(job_id), target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, step_idx: Some(step_idx), detach: false });
+                            if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) { let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected { stamp, gpu, reason })); }
+                        } else {
+                            // Newly joining follower rank on mid-run elastic expand (`cr-468`):
+                            // dispatch `Start`/`Load`/`PrepareRequest`/`Invoke` carrying
+                            // `resume_from_elastic_step` + `elastic_reconfig_stamp` into the live
+                            // `execute_gang_job` scope instead of sending `ReconfigGang` to an idle
+                            // worker with no active `Invoke`.
+                            let join_rank = self.build_elastic_join_rank(
+                                job_id,
+                                stamp,
+                                &gpu,
+                                worker_incarnation,
+                                &target_gpus,
+                                new_rank,
+                                new_world_size,
+                                target_comm_id,
+                                target_comm_gen,
+                                step_idx,
+                            );
+                            match join_rank {
+                                Ok((dr, tx)) => {
+                                    if tx.send(dr).is_ok() {
+                                        if let Some(a) = self.active_jobs.get_mut(&job_id) {
+                                            a.active_rank_gpus.insert(gpu);
+                                        }
+                                    } else {
+                                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected {
+                                            stamp,
+                                            gpu,
+                                            reason: "elastic_join_channel_closed".into(),
+                                        }));
+                                    }
+                                }
+                                Err(reason) => {
+                                    let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected {
+                                        stamp,
+                                        gpu,
+                                        reason,
+                                    }));
+                                }
+                            }
                         }
                     }
-                    let wire = WireCommand::ReconfigGang(ReconfigGang { stamp, request_id: self.active_request_id(job_id), target_gpus, new_rank, new_world_size, target_comm_id, target_comm_gen, step_idx: Some(step_idx), detach });
-                    if let Err(reason) = self.send_worker_wire(&gpu, worker_incarnation, &wire) { if !detach { let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::GangReconfigRejected { stamp, gpu, reason })); } }
                 }
                 CoreCommand::ParentGpuReleaseAck { job_id, ok, detail } => {
                     if ok {
@@ -2743,12 +2819,92 @@ impl Reactor {
                             nccl_bootstrap,
                             host_ram_credit_bytes,
                             vram_budget_bytes,
+                            resume_from_elastic_step: None,
+                            elastic_reconfig_stamp: None,
                         });
                     }
                 }
             }
         }
         (ordered_physical_ranks, host_credit, vram_budget, ranks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_elastic_join_rank(
+        &self,
+        job_id: JobId,
+        stamp: executor_api::GangControlStamp,
+        gpu: &PhysicalGpuId,
+        worker_incarnation: u64,
+        target_gpus: &[PhysicalGpuId],
+        new_rank: u32,
+        new_world_size: u32,
+        target_comm_id: Option<u64>,
+        target_comm_gen: Option<u64>,
+        step_idx: u64,
+    ) -> Result<(DispatchedRank, mpsc::Sender<DispatchedRank>), String> {
+        let active = self
+            .active_jobs
+            .get(&job_id)
+            .ok_or_else(|| "elastic_join_job_not_active".to_owned())?;
+        let tx = active
+            .elastic_join_tx
+            .clone()
+            .ok_or_else(|| "elastic_join_unsupported_for_job".to_owned())?;
+        let w = self
+            .workers
+            .get(gpu)
+            .filter(|w| w.incarnation == worker_incarnation)
+            .ok_or_else(|| "elastic_join_worker_missing_or_stale".to_owned())?;
+        let client = w
+            .client
+            .clone()
+            .ok_or_else(|| "elastic_join_worker_no_client".to_owned())?;
+        let comm = target_comm_id.zip(target_comm_gen);
+        let comm_info = comm.and_then(|k| self.comm_meta.get(&k));
+        let ordered_physical_ranks: Vec<u32> = comm_info
+            .map(|m| m.ordered_physical_ranks.clone())
+            .unwrap_or_else(|| {
+                target_gpus
+                    .iter()
+                    .filter_map(|g| self.gpu_info.get(g).map(|i| i.ordinal))
+                    .collect()
+            });
+        let unique_id_b64 = comm_info
+            .map(|m| m.unique_id_b64.clone())
+            .unwrap_or_default();
+        let nccl_bootstrap = (new_world_size > 1).then(|| NcclBootstrap {
+            comm_id: target_comm_id.unwrap_or(0),
+            comm_generation: target_comm_gen.unwrap_or(0),
+            gang_gpus: target_gpus.to_vec(),
+            ordered_physical_ranks: ordered_physical_ranks.clone(),
+            rank: new_rank,
+            world_size: new_world_size,
+            unique_id_b64,
+        });
+        Ok((
+            DispatchedRank {
+                client,
+                pid: w.pid,
+                root_path: w.root_path.clone(),
+                hello: w.hello.clone(),
+                job_id,
+                attempt_id: active.attempt_id,
+                scope_id: active.scope_id,
+                rank: new_rank,
+                world_size: new_world_size,
+                gang_gpus: target_gpus.to_vec(),
+                ordered_physical_ranks,
+                comm_id: target_comm_id,
+                comm_generation: target_comm_gen,
+                nccl_bootstrap,
+                host_ram_credit_bytes: active.host_ram_credit_bytes,
+                vram_budget_bytes: active.vram_budget_bytes,
+                resume_from_elastic_step: Some(step_idx),
+                elastic_reconfig_stamp: Some(stamp),
+            },
+            tx,
+        ))
     }
 
     fn require_all_ranks(&self, job_id: JobId, expected: usize, actual: usize) -> Result<(), String> {
@@ -2767,9 +2923,13 @@ impl Reactor {
             return;
         };
         let Some(CoreCommand::DispatchGangRank {
+            attempt_id,
+            scope_id,
             gang_gpus,
             comm_id,
             comm_generation,
+            host_ram_credit_bytes,
+            vram_budget_bytes,
             ..
         }) = rank_cmds.first().cloned()
         else {
@@ -2782,12 +2942,25 @@ impl Reactor {
             .cloned()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let preempt_paused = Arc::new(AtomicBool::new(false));
+        let (join_tx, join_rx) = match &pending.action {
+            JobAction::ExclusiveLease { .. } => (None, None),
+            JobAction::OnDispatch(_) | JobAction::GangInvoke { .. } => {
+                let (tx, rx) = mpsc::channel();
+                (Some(tx), Some(rx))
+            }
+        };
         self.active_jobs.insert(
             job_id,
             ActiveJob {
                 meta: pending.meta.clone(),
+                active_rank_gpus: gang_gpus.iter().cloned().collect(),
                 gang_gpus: gang_gpus.clone(),
                 comm,
+                attempt_id,
+                scope_id,
+                host_ram_credit_bytes,
+                vram_budget_bytes,
+                elastic_join_tx: join_tx,
                 yielded,
                 preempt_paused: Arc::clone(&preempt_paused),
             },
@@ -2850,6 +3023,7 @@ impl Reactor {
                     yield_flag,
                     preempt_paused,
                     ranks,
+                    elastic_join_rx: join_rx,
                     inbox: self.inbox_tx.clone(),
                     leases: Arc::clone(&self.leases),
                     finished: false,
@@ -2868,7 +3042,7 @@ impl Reactor {
                 if let Ok(handle) = std::thread::Builder::new()
                     .name(format!("gang-job-{}", job_id.0))
                     .spawn(move || {
-                        execute_gang_job(job_id, ranks, *payload, preempt_paused, reply, inbox, leases, None)
+                        execute_gang_job(job_id, ranks, join_rx, *payload, preempt_paused, reply, inbox, leases, None)
                     })
                 {
                     self.job_threads.push(handle);
@@ -2895,19 +3069,34 @@ struct DispatchedRank {
     nccl_bootstrap: Option<NcclBootstrap>,
     host_ram_credit_bytes: u64,
     vram_budget_bytes: u64,
+    resume_from_elastic_step: Option<u64>,
+    elastic_reconfig_stamp: Option<executor_api::GangControlStamp>,
 }
 
-fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32, request_id: &str) {
-    for peer in ranks.iter().filter(|r| r.rank != failed_rank) {
-        let _ = peer.client.send_wire(&WireCommand::Cancel(Cancel {
+fn cancel_gang_peers_live(
+    live_peers: &Mutex<Vec<(PhysicalGpuId, WorkerClient)>>,
+    failed_gpu: &PhysicalGpuId,
+    request_id: &str,
+) {
+    let clients: Vec<WorkerClient> = live_peers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(g, _)| g != failed_gpu)
+        .map(|(_, c)| c.clone())
+        .collect();
+    for client in clients {
+        let _ = client.send_wire(&WireCommand::Cancel(Cancel {
             request_id: request_id.to_owned(),
         }));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_gang_job(
     job_id: JobId,
     ranks: Vec<DispatchedRank>,
+    elastic_join_rx: Option<mpsc::Receiver<DispatchedRank>>,
     payload: GangInvokePayload,
     preempt_paused: Arc<AtomicBool>,
     reply_tx: mpsc::Sender<io::Result<Frame>>,
@@ -2915,73 +3104,156 @@ fn execute_gang_job(
     leases: Arc<WorkerLeaseTable>,
     stderr_end_out: Option<&AtomicU64>,
 ) {
+    struct RankDone {
+        rank: u32,
+        pid: Option<u32>,
+        root_path: PathBuf,
+        stderr_from: u64,
+        res: io::Result<Frame>,
+    }
+
     let aborted = AtomicBool::new(false);
     let gang_progress = Arc::new(AtomicU64::new(0));
-    let results: Vec<(u32, u64, io::Result<Frame>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranks
+    let live_peers: Mutex<Vec<(PhysicalGpuId, WorkerClient)>> = Mutex::new(
+        ranks
             .iter()
-            .map(|r| {
-                let ranks_ref = &ranks;
-                let payload_ref = &payload;
-                let paused_ref = &preempt_paused;
-                let gang_progress_ref = &gang_progress;
-                let aborted_ref = &aborted;
-                let inbox_ref = &inbox;
-                let leases_ref = &leases;
-                scope.spawn(move || {
-                    let stderr_from = (!r.root_path.as_os_str().is_empty())
-                        .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
-                        .unwrap_or(0);
-                    let res = run_single_rank(r, payload_ref, paused_ref, gang_progress_ref, inbox_ref, leases_ref, stderr_end_out);
-                    let failed = match &res {
-                        Err(e) => Some(e.to_string()),
-                        Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
-                            if !f.detail.is_empty() {
-                                f.detail.clone()
-                            } else {
-                                "rank invoke failed".into()
-                            },
-                        ),
-                        Ok(f)
-                            if f.outcome
+            .map(|r| (r.client.gpu.clone(), r.client.clone()))
+            .collect(),
+    );
+
+    let results: Vec<RankDone> = std::thread::scope(|scope| {
+        let (done_tx, done_rx) = mpsc::channel::<RankDone>();
+        let spawn_rank = |r: DispatchedRank,
+                          done_tx: mpsc::Sender<RankDone>,
+                          payload_ref: &GangInvokePayload,
+                          paused_ref: &Arc<AtomicBool>,
+                          gang_progress_ref: &Arc<AtomicU64>,
+                          aborted_ref: &AtomicBool,
+                          live_peers_ref: &Mutex<Vec<(PhysicalGpuId, WorkerClient)>>,
+                          inbox_ref: &mpsc::Sender<InboxMsg>,
+                          leases_ref: &Arc<WorkerLeaseTable>| {
+            scope.spawn(move || {
+                let stderr_from = (!r.root_path.as_os_str().is_empty())
+                    .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
+                    .unwrap_or(0);
+                let res = run_single_rank(&r, payload_ref, paused_ref, gang_progress_ref, inbox_ref, leases_ref, stderr_end_out);
+                let failed = match &res {
+                    Err(e) => Some(e.to_string()),
+                    Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
+                        if !f.detail.is_empty() {
+                            f.detail.clone()
+                        } else {
+                            "rank invoke failed".into()
+                        },
+                    ),
+                    Ok(f)
+                        if f.outcome
+                            .as_ref()
+                            .is_none_or(|o| o.terminal != "succeeded") =>
+                    {
+                        Some(
+                            f.outcome
                                 .as_ref()
-                                .is_none_or(|o| o.terminal != "succeeded") =>
-                        {
-                            Some(
-                                f.outcome
-                                    .as_ref()
-                                    .map(|o| o.message.clone())
-                                    .unwrap_or_else(|| "rank did not succeed".into()),
-                            )
-                        }
-                        Ok(_) => None,
-                    };
-                    if let Some(reason) = failed {
-                        if !aborted_ref.swap(true, Ordering::AcqRel) && r.world_size > 1 {
-                            if let (Some(comm_id), Some(comm_generation)) = (r.comm_id, r.comm_generation) {
-                                let _ = inbox_ref.send(InboxMsg::CoreEvent(
-                                    CoreEvent::NcclCommInvalidated {
-                                        comm_id,
-                                        comm_generation,
-                                        gang_gpus: r.gang_gpus.clone(),
-                                        reason: reason.clone(),
-                                    },
-                                ));
-                            }
-                            cancel_gang_peers(ranks_ref, r.rank, &payload_ref.request_id);
-                        }
+                                .map(|o| o.message.clone())
+                                .unwrap_or_else(|| "rank did not succeed".into()),
+                        )
                     }
-                    (r.rank, stderr_from, res)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| (u32::MAX, 0, Err(io::Error::other("gang rank thread panicked"))))
-            })
-            .collect()
+                    Ok(_) => None,
+                };
+                if let Some(reason) = failed {
+                    let has_peers = live_peers_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len()
+                        > 1;
+                    if !aborted_ref.swap(true, Ordering::AcqRel) && (r.world_size > 1 || has_peers) {
+                        if let (Some(comm_id), Some(comm_generation)) = (r.comm_id, r.comm_generation) {
+                            let _ = inbox_ref.send(InboxMsg::CoreEvent(
+                                CoreEvent::NcclCommInvalidated {
+                                    comm_id,
+                                    comm_generation,
+                                    gang_gpus: r.gang_gpus.clone(),
+                                    reason: reason.clone(),
+                                },
+                            ));
+                        }
+                        cancel_gang_peers_live(live_peers_ref, &r.client.gpu, &payload_ref.request_id);
+                    }
+                }
+                live_peers_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(g, _)| *g != r.client.gpu);
+                let _ = done_tx.send(RankDone {
+                    rank: r.rank,
+                    pid: r.pid,
+                    root_path: r.root_path,
+                    stderr_from,
+                    res,
+                });
+            });
+        };
+
+        let mut active_threads = 0usize;
+        let mut rank0_done = false;
+        let mut collected = Vec::with_capacity(ranks.len());
+        for r in ranks {
+            active_threads += 1;
+            spawn_rank(
+                r,
+                done_tx.clone(),
+                &payload,
+                &preempt_paused,
+                &gang_progress,
+                &aborted,
+                &live_peers,
+                &inbox,
+                &leases,
+            );
+        }
+
+        while active_threads > 0 {
+            if let Some(ref jrx) = elastic_join_rx {
+                if !rank0_done {
+                    while let Ok(jr) = jrx.try_recv() {
+                        live_peers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((jr.client.gpu.clone(), jr.client.clone()));
+                        active_threads += 1;
+                        spawn_rank(
+                            jr,
+                            done_tx.clone(),
+                            &payload,
+                            &preempt_paused,
+                            &gang_progress,
+                            &aborted,
+                            &live_peers,
+                            &inbox,
+                            &leases,
+                        );
+                    }
+                }
+            }
+            let next = if elastic_join_rx.is_some() && !rank0_done {
+                match done_rx.recv_timeout(Duration::from_millis(15)) {
+                    Ok(done) => Some(done),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                done_rx.recv().ok()
+            };
+            if let Some(done) = next {
+                if done.rank == 0 {
+                    rank0_done = true;
+                }
+                active_threads = active_threads.saturating_sub(1);
+                collected.push(done);
+            }
+        }
+        drop(done_tx);
+        collected
     });
 
     let clean_terminal = |f: &Frame, term: &str| {
@@ -2990,30 +3262,31 @@ fn execute_gang_job(
             && f.outcome.as_ref().is_some_and(|o| o.terminal == term)
     };
     let mut rank0: Option<io::Result<Frame>> = None;
-    let mut followers: Vec<(u32, u64, io::Result<Frame>)> = Vec::with_capacity(results.len().saturating_sub(1));
-    for (rank, stderr_from, res) in results {
-        if rank == 0 {
-            rank0 = Some(res);
+    let mut followers: Vec<RankDone> = Vec::with_capacity(results.len().saturating_sub(1));
+    for done in results {
+        if done.rank == 0 {
+            rank0 = Some(done.res);
         } else {
-            followers.push((rank, stderr_from, res));
+            followers.push(done);
         }
     }
     let rank0_non_succeeded_frame = rank0
         .as_ref()
         .is_some_and(|r| r.as_ref().is_ok_and(|f| !clean_terminal(f, "succeeded")));
     let mut follower_err: Option<io::Error> = None;
-    for (rank, stderr_from, res) in followers {
+    for done in followers {
+        let RankDone { rank, pid, root_path, stderr_from, res } = done;
         match res {
             Ok(f)
                 if clean_terminal(&f, "succeeded")
                     || (rank0_non_succeeded_frame && clean_terminal(&f, "canceled")) =>
             {
                 // Follower ranks legitimately complete quiescent with NO result_ref/outputs
-                // (or cooperatively cancel cleanly when rank 0 did not succeed).
+                // (including elastic detach returning succeeded, or cooperative cancel when rank 0
+                // did not succeed).
             }
             Ok(f) => {
                 follower_err.get_or_insert_with(|| {
-                    let r = ranks.iter().find(|r| r.rank == rank);
                     let phase = if f.reply == "prepare_request" { WorkerRpcPhase::PrepareRequest } else { WorkerRpcPhase::Invoke };
                     let code = if !f.code.is_empty() { f.code.clone() }
                         else if let Some(c) = f.outcome.as_ref().map(|o| o.code.as_str()).filter(|c| !c.is_empty() && *c != "ok") { c.to_owned() }
@@ -3022,9 +3295,9 @@ fn execute_gang_job(
                     let detail = if !f.detail.is_empty() { f.detail }
                         else if !f.poisoned.is_empty() { f.poisoned }
                         else { f.outcome.map(|o| o.message).unwrap_or_default() };
-                    let stderr_tail = r.map_or_else(String::new, |r| read_worker_stderr_tail(&r.root_path, stderr_from));
+                    let stderr_tail = read_worker_stderr_tail(&root_path, stderr_from);
                     io::Error::other(WorkerCallError {
-                        pid: r.and_then(|r| r.pid), phase, reused_worker: false, channel_lost: false,
+                        pid, phase, reused_worker: false, channel_lost: false,
                         refusal_code: Some(code.clone()), ended: None, stderr_tail, exit_unproven: None,
                         stalled: None, message: format!("follower rank {rank} failed: {code} {detail}"),
                     })
@@ -3269,6 +3542,8 @@ fn run_single_rank(
     if r.vram_budget_bytes > 0 { invoke.vram_budget = Some(r.vram_budget_bytes); }
     invoke.host_ram_credit_bytes = Some(r.host_ram_credit_bytes);
     invoke.store_leases = resident_lease_id.into_iter().chain(invoke_extra_guard.lease_ids()).collect();
+    invoke.resume_from_elastic_step = r.resume_from_elastic_step;
+    invoke.elastic_reconfig_stamp = r.elastic_reconfig_stamp;
 
     let cbs = Some(RankCallbacks {
         rank: r.rank,

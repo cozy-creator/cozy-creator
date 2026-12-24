@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::DType;
 use crate::exec::ulysses::UlyssesRankConfig;
-use crate::v1::engine::ProcessGroup;
+use crate::engine::ProcessGroup;
 use crate::{Error, Result};
 
 const ELASTIC_STEP_STATE_MAGIC: [u8; 4] = *b"ELST";
