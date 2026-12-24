@@ -4893,14 +4893,14 @@ export class CanvasStore {
     const of = version && (this.nameOf(version.name) ?? (isSelf(version.name) ? asset : null))
     if (of && version) return { name: of, number: version.number, gone: !numbersOf(this.get(of)?.asset).includes(version.number) }
     const dotted = mention.includes(".") ? this.nameOf(asName(mention)) : null
-    if (dotted) return { name: dotted }
     const selector = /^([^.]+)\.([^.]+)$/.exec(mention)
     const base = selector && this.nameOf(selector[1])
     const character = base && characterOf(this.valueOf(base, "character"))
-    if (!character || !selector || !base) return null
+    // A literal name was checked first. An underscore-normalized filename
+    // must not steal a Look from an explicitly named Character.
+    if (!character || !selector || !base) return dotted ? { name: dotted } : null
     const look = resolveLook(character, selector[2])
     return { name: base, look: selector[2], gone: !look?.approved }
-
   }
 
   fileOf(mention: string, asset: string): Shown | null {

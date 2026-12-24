@@ -19,6 +19,11 @@ import "./CharacterFocus.css"
 
 type Props = { name: string; view: NodeRecord }
 
+// Match the binder's description grammar. Look instructions can include markup,
+// but the reusable appearance text is plain prose.
+const reservedText = /[<>\[\]]|(?:subject_definitions|summary|retention_analysis|detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music):/i
+const descriptionHelp = "Remove brackets and model section headings from the description."
+
 export function CharacterFocus(props: Props) {
   const character = characterOf(valueIn(props.view, "character"))
   if (!character) return <p role="alert">This character could not be read. Its references have been left unchanged.</p>
@@ -135,7 +140,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const preview = (id: string) => setViewed((v) => ({ ...v, [look.id]: id }))
   const approve = (id: string) => {
     preview(id)
-    void change((current) => current.takes.some((t) => t.id === id) ? { ...current, approved: id } : current)
+    if (reservedText.test(look.takes.find((t) => t.id === id)?.description ?? "")) return void say(descriptionHelp)
+    void change((current) => current.takes.some((t) => t.id === id && !reservedText.test(t.description)) ? { ...current, approved: id } : current)
   }
 
   function addLook() {
@@ -218,7 +224,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
               <button type="button" className="tb" disabled={take.id === look.approved} onClick={() => approve(take.id)}>
                 {take.id === look.approved ? "Approved" : "Approve take"}
               </button>
-              <textarea id="look-description" key={take.id} value={take.description} rows={3} onBlur={save}
+              {reservedText.test(take.description) && <span role="alert" style={{ gridColumn: "1 / -1" }}>{descriptionHelp}</span>}
+              <textarea id="look-description" aria-invalid={reservedText.test(take.description)} key={take.id} value={take.description} rows={3} onBlur={save}
                 onChange={(event) => {
                   const description = event.target.value
                   void change((l) => ({ ...l, takes: l.takes.map((t) => t.id === take.id ? { ...t, description } : t) }), true)
