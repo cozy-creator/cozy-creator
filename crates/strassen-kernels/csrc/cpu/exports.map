@@ -1,0 +1,6 @@
+{
+    global:
+        strassen_cpu_kernels;
+    local:
+        *;
+};
