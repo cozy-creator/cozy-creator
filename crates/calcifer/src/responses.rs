@@ -1,11 +1,10 @@
-//! `POST /v1/openai/responses` (xs-209): OpenAI's Responses API over Calcifer's runs, for any program that speaks it (the official SDKs,
-//! their base URL `http://<Calcifer>/v1/openai`: OpenAI's own paths, `models` and `files`, are Cozy's under `/v1`).
-//! A request is one ordinary run of the function `model` names, in the project `metadata.project` names: recorded, placed and followed
+//! `POST /v1/projects/{id}/openai/responses` (xs-209): OpenAI's Responses API over Calcifer's runs, for any program that speaks it (the
+//! official SDKs). Its base URL is the project's own address for apps, `http://<Calcifer>/v1/projects/<id>/openai` (cl-1485).
+//! A request is one ordinary run of the function `model` names, in the project its address names: recorded, placed and followed
 //! as any run is, so `cozy run list` shows it. Its words come as its machine makes them (`Event::OutputTextDelta`); `stream: true` says
 //! each as a server-sent event as it comes, else the Response is answered once the run ends. A client that leaves a streamed response
-//! cancels its run. It is one more route under Calcifer's one access rule: a program brings the CLI's bearer as its API key.
+//! cancels its run. It is under Calcifer's one access rule (`loopback::admitted`) and needs no key: whatever an SDK sends as one is ignored.
 //!
-//! The project is `metadata.project`, else the `OpenAI-Project` header (the SDKs' `project`), else that of the response it goes on from.
 //! `model` is the function as `cozy run` names it, `[org/]pkg/fn[@release]`, and `:<checkpoint>` after it sets its model slot
 //! (`qwen3/write`, `qwen3/ask:huihui-ai/huihui-qwen3.5-0.8b-abliterated@0.1.0`). `input` is a string, one user message, or a whole
 //! conversation: messages of `input_text`, `input_image` and `input_video` parts (Cozy's, shaped as `input_image`, with `video_url`), and
@@ -23,8 +22,7 @@ use std::{collections::VecDeque, convert::Infallible, sync::Arc};
 
 use axum::{
     body::Bytes,
-    extract::{State, rejection::BytesRejection},
-    http::HeaderMap,
+    extract::{Path, State, rejection::BytesRejection},
     response::{IntoResponse as _, Response, sse::{self, KeepAlive, Sse}},
     Json,
 };
@@ -40,9 +38,14 @@ use tokio::sync::{broadcast, watch};
 
 use crate::{api::{Api, Refusal}, store::RunJournal};
 
-/// `GET /v1/openai/models` (xs-209): the tools that write words, as OpenAI's model list says them, each by the name `cozy run` and
-/// `POST /v1/openai/responses` take it (`qwen3/write`), so a program that lists models first finds them.
-pub(crate) async fn models(State(api): State<Arc<Api>>) -> Result<Response, Refusal> {
+/// Its routes, as `api::router` names them: a program there can't know the bearer, so `loopback::admitted` doesn't ask it for one.
+pub(crate) const CREATE: &str = "/v1/projects/{id}/openai/responses";
+pub(crate) const MODELS: &str = "/v1/projects/{id}/openai/models";
+
+/// `GET /v1/projects/{id}/openai/models` (xs-209): the tools that write words, as OpenAI's model list says them, each by the name `cozy run`
+/// and `responses` take it (`qwen3/write`), so a program that lists models first finds them.
+pub(crate) async fn models(State(api): State<Arc<Api>>, Path(project): Path<String>) -> Result<Response, Refusal> {
+    crate::project::named(&api, &project).map_err(Refusal)?;
     let tools = crate::toolbox::listed(&api).await?;
     let data: Vec<Value> = (tools.iter().filter(|tool| tool.makes == "text"))
         .map(|tool| {
@@ -284,11 +287,8 @@ fn invalid(code: &str, message: impl Into<String>) -> Refusal {
     Refusal(Error::new(Kind::Validation, code, message))
 }
 
-/// The header the SDKs name a project in.
-const PROJECT: &str = "openai-project";
-
-/// `POST /v1/openai/responses`.
-pub(crate) async fn create(State(api): State<Arc<Api>>, headers: HeaderMap, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
+/// `POST /v1/projects/{id}/openai/responses`.
+pub(crate) async fn create(State(api): State<Arc<Api>>, Path(project): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     let body = body?;
     let asked: Asked = serde_json::from_slice(&body).map_err(|e| invalid("invalid_request", format!("Cozy couldn't read this Responses request: {e}")))?;
     let unserved = [
@@ -299,16 +299,6 @@ pub(crate) async fn create(State(api): State<Arc<Api>>, headers: HeaderMap, body
     if let Some((name, _, instead)) = unserved.iter().find(|(_, asked, _)| *asked) {
         return Err(invalid("unsupported_parameter", format!("`{name}` isn't served. {instead}")));
     }
-    // Some apps send a setting left blank: it names none.
-    let said = |name: &&str| !name.trim().is_empty();
-    let in_body = asked.metadata.as_ref().and_then(|metadata| metadata.get("project")).and_then(Value::as_str).filter(said);
-    let in_header = headers.get(PROJECT).and_then(|name| name.to_str().ok()).filter(said);
-    let project = in_body.or(in_header).map(str::to_owned);
-    let project = match (project, &asked.previous_response_id) {
-        (Some(project), _) => project,
-        (None, Some(id)) => ran_in(&api, id)?,
-        (None, None) => return Err(invalid("project_required", "Name the project its run belongs to in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`.")),
-    };
     let answerer = api.clone();
     let asked = Arc::new(asked);
     let within = project.clone();
@@ -368,20 +358,10 @@ struct Before {
     turns: Vec<Turn>,
 }
 
-/// The project the response `id` ran in, of those open now, for a request that names none.
-fn ran_in(api: &Arc<Api>, id: &str) -> Result<String, Refusal> {
-    let row = id.strip_prefix("resp_").and_then(|run| api.calcifer.run_store(run).and_then(|store| Ok(store.run(run)?)).ok().flatten());
-    let project = row.map(|row| api.calcifer.record(&row)).transpose()?.and_then(|run| run.project_id);
-    project.ok_or_else(|| {
-        let said = format!("No project open now has the response {id}. Name its project in the `OpenAI-Project` header (an SDK's `project`) or in `metadata.project`.");
-        Refusal(Error::new(Kind::NotFound, "previous_response_not_found", said))
-    })
-}
-
 /// The conversation the response `id` ended: what its run was asked, then its answer, one stopped partway too. Only a run of the project
 /// asked in, `store`: another's words, an encrypted one's among them, never go into this one's record.
 fn previous(api: &Arc<Api>, store: &crate::project::ProjectStore, id: &str) -> Result<Before, Refusal> {
-    let gone = || Refusal(Error::new(Kind::NotFound, "previous_response_not_found", format!("This project has no answered response {id}.")).remedy("Name the project it was answered in, or send the whole conversation in `input`."));
+    let gone = || Refusal(Error::new(Kind::NotFound, "previous_response_not_found", format!("This project has no answered response {id}.")).remedy("Ask at the address of the project it was answered in, or send the whole conversation in `input`."));
     let run = id.strip_prefix("resp_").ok_or_else(gone)?;
     let row = store.run(run).ok().flatten().ok_or_else(gone)?;
     let record = api.calcifer.record(&row)?;

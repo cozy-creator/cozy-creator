@@ -315,9 +315,10 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
             "/v1/workflows/{id}/outputs/{name}",
             get(crate::workflows::output),
         )
-        // OpenAI's API, under its own base (`/v1/openai`): its paths (`models`, `files`) are Cozy's own under `/v1` (xs-209).
-        .route("/v1/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
-        .route("/v1/openai/models", get(crate::responses::models))
+        // A project's address for apps that speak OpenAI's API (cl-1485). Outside the project router: an SDK sends an `Idempotency-Key`
+        // with every request, and `project::keyed` holds a whole answer back to keep it, so none would stream.
+        .route("/v1/projects/{id}/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
+        .route("/v1/projects/{id}/openai/models", get(crate::responses::models))
         .route("/v1/prompts/route", post(crate::prompts_route::route))
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
@@ -569,7 +570,8 @@ async fn admit(State(api): State<Arc<Api>>, ConnectInfo(peer): ConnectInfo<Peer>
     // Calcifer's own account, then its own page or this computer's cozy (`loopback::admitted`).
     let began = std::time::Instant::now();
     let (method, path, headers) = (request.method(), request.uri().path(), request.headers());
-    let admitted = crate::loopback::admitted(&api, &peer, method, path, headers).await;
+    let route = request.extensions().get::<MatchedPath>().map_or("unrouted", MatchedPath::as_str);
+    let admitted = crate::loopback::admitted(&api, &peer, method, path, route, headers).await;
     if let Some(timing) = request.extensions().get::<crate::loopback::Timing>() {
         timing.admitted(began.elapsed());
     }

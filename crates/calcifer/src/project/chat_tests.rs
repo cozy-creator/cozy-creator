@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use api::{calcifer::project::Pickup, machine as v1};
-use axum::{Json, body::Bytes, extract::{Path, Query, State}, http::HeaderMap, response::IntoResponse as _};
+use axum::{Json, body::Bytes, extract::{Path, Query, State}, response::IntoResponse as _};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -301,32 +301,72 @@ async fn response_in_its_project() {
     // A plain project closes a moment after its last request, no page having it open.
     api.projects.close_lingering(std::time::Instant::now() + super::LINGER * 2);
     assert!(api.projects.open_now(&mine).is_none());
-    let ask = async |project: Option<&str>| {
-        let mut headers = HeaderMap::new();
-        if let Some(project) = project {
-            headers.insert("OpenAI-Project", project.parse().unwrap());
-        }
+    let ask = async |project: &str| {
         let body = json!({"model": TOOL, "input": "And at night?", "previous_response_id": response, "stream": true});
-        let reply = crate::responses::create(State(api.clone()), headers, Ok(Bytes::from(body.to_string()))).await.into_response();
+        let reply = crate::responses::create(State(api.clone()), Path(project.to_owned()), Ok(Bytes::from(body.to_string()))).await.into_response();
         if reply.status().is_success() {
             return Value::Null;
         }
         let said = axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap();
         serde_json::from_slice::<Value>(&said).unwrap()["error"].take()
     };
-    let unnamed = ask(None).await;
-    assert_eq!(unnamed["code"], "previous_response_not_found");
-    assert!(unnamed["message"].as_str().unwrap().contains("Name its project"), "{unnamed}");
-    assert_eq!(ask(Some(&mine)).await, Value::Null);
+    assert_eq!(ask(&mine).await, Value::Null);
     let store = api.projects.store(&api, &mine).await.unwrap();
     // Open, it still isn't another project's to read.
     assert!(api.projects.open_now(&mine).is_some());
-    assert_eq!(ask(Some(&other)).await["code"], "previous_response_not_found");
+    assert_eq!(ask(&other).await["code"], "previous_response_not_found");
     let asked = store.run_by_number(2).unwrap().unwrap().spec.payload.unwrap();
     let asked: Value = serde_json::from_str(asked.get()).unwrap();
     assert_eq!(asked["prompt"]["text"], "And at night?");
     let said: Vec<&str> = asked["messages"].as_array().unwrap().iter().map(|message| message["text"]["text"].as_str().or(message["text"].as_str()).unwrap()).collect();
     assert_eq!(said, ["The sky's colour?", "Blue."]);
+}
+
+/// A program of this account needs only a project's address for apps, whatever it sends as a key. Another site and another name for
+/// this computer are refused there as everywhere, and the address opens nothing else.
+#[test]
+fn an_app_needs_only_its_projects_address() {
+    deep(app_at_its_address());
+}
+
+async fn app_at_its_address() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = crate::api::router(api.clone()).into_make_service_with_connect_info::<crate::loopback::Peer>();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = tensorfs::fetch::http(&[]).unwrap().no_proxy().build().unwrap();
+    let answer = async |request: reqwest::RequestBuilder| {
+        let reply = request.send().await.unwrap();
+        let status = reply.status().as_u16();
+        let said: Value = reply.json().await.unwrap_or_default();
+        (status, said["error"]["code"].as_str().unwrap_or_default().to_owned())
+    };
+    let own = format!("{base}/projects/{}/openai", project.id);
+    let models = || client.get(format!("{own}/models"));
+    let asks = || client.post(format!("{own}/responses")).header("idempotency-key", "stainless-node-retry-1").json(&json!({"input": "Hi"}));
+    let ok = |status: u16| (status, String::new());
+    assert_eq!(answer(models()).await, ok(200));
+    assert_eq!(answer(models().bearer_auth("sk-anything")).await, ok(200));
+    // Past the door: refused for what it asks.
+    let (status, code) = answer(asks().bearer_auth("sk-anything")).await;
+    assert_eq!((status, code.as_str()), (400, "invalid_request"));
+    assert_eq!(answer(client.get(format!("{base}/projects/nothing-here/openai/models"))).await.0, 404);
+
+    for site in ["cross-site", "same-site", "none"] {
+        for request in [models(), asks()] {
+            assert_eq!(answer(request.header("sec-fetch-site", site)).await, (403, "not_own_page".into()), "{site}");
+        }
+    }
+    assert_eq!(answer(asks().header("origin", "http://localhost:3000")).await, (403, "origin_not_allowed".into()));
+    assert_eq!(answer(models().header("host", "evil.example")).await, (403, "host_not_allowed".into()));
+
+    for path in ["status".to_owned(), "runs".into(), format!("projects/{}", project.id), format!("projects/{}/assets/openai", project.id)] {
+        let get = || client.get(format!("{base}/{path}"));
+        assert_eq!(answer(get()).await, (401, "unauthenticated".into()), "{path}");
+        assert_eq!(answer(get().bearer_auth("sk-anything")).await, (401, "unauthenticated".into()), "{path}");
+    }
 }
 
 /// Retry asks a failed follow-up's own question after the answer it was asked after, whatever the composer holds now.
