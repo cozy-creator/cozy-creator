@@ -49,8 +49,6 @@ pub(super) struct GpuRecord {
     pub(super) pinned: u64,
     pub(super) nccl_comm: u64,
     pub(super) host_used: u64,
-    #[serde(default)]
-    pub(super) host_reclaimable: u64,
     pub(super) warm_models: BTreeSet<String>,
     pub(super) remaining_ms: Option<u64>,
     pub(super) last_step_ms: Option<u64>,
@@ -478,7 +476,6 @@ impl Core {
                         telemetry_reported: r.nvml_free.is_some(),
                         busy: matches!(r.state, GpuState::Busy { .. }),
                         host_ram_used_bytes: r.host_used,
-                        host_ram_reclaimable_bytes: r.host_reclaimable,
                     },
                 )
             })
@@ -565,7 +562,6 @@ impl Core {
                     .filter(|r| r.incarnation == worker_incarnation)
                 {
                     r.worker_reported = true;
-                    r.host_reclaimable = residency.host_ram_reclaimable_bytes.unwrap_or(r.host_reclaimable);
                     (r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (
                         Some(residency.nvml_free_bytes),
                         residency.varena_reclaimable_bytes,
@@ -1139,7 +1135,6 @@ impl Core {
         let respawn = exited_inc.map(|_| {
             r.incarnation = r.incarnation.saturating_add(1);
             r.worker_reported = false;
-            r.host_reclaimable = 0;
             (r.registered, r.concurrent_llm, r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) =
                 (false, false, None, 0, 0, 0, 0);
             r.warm_models.clear();

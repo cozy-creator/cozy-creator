@@ -100,8 +100,6 @@ pub struct GpuStatusOverlay {
     pub busy: bool,
     #[serde(default)]
     pub host_ram_used_bytes: u64,
-    #[serde(default)]
-    pub host_ram_reclaimable_bytes: u64,
 }
 
 /// Canonical sorted GPU UUID tuple identifying a lazy per-gang NCCL communicator (`cl-1444`).

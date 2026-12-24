@@ -396,8 +396,6 @@ pub(crate) struct Look {
     /// Outside this machine, on a shared computer, and what its other programs keep of it; -1 where neither counts.
     pub outside: i64,
     pub reserve: i64,
-    /// Whether an idle process without a GPU may end: none has yet, or the last end raised the budget.
-    pub may_end: bool,
 }
 
 impl Look {
@@ -410,22 +408,29 @@ impl Look {
     }
 }
 
+/// What is known of the shortage under way.
+#[derive(Default)]
+struct Shortage {
+    /// The look that found it last.
+    look: Look,
+    /// The room when something was last let go for it.
+    went: Option<i64>,
+    /// It was logged as one nobody can relieve.
+    told: bool,
+}
+
 /// The host rule (#1851) on the platform's watcher: each pressure event, or a nudge (Engine's
 /// own events, where the kernel gives none), is a look. What the calls running on these GPUs
 /// must keep free, each process's measured anonymous peak less its anonymous bytes now plus
 /// the growth seen past it ([`Growth`]), against the live budget, page cache counted as room.
-/// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool ends one
-/// idle process without a GPU, or has those with one give back what is missing of the host RAM they
-/// keep (never what is on the GPU). Each answer and each run's end is a look too. Another process is ended only once
-/// the last end measurably raised the budget: when ending cannot help (a growing call alone exceeds
-/// the host), the call meets its own limit and the idle processes stay. A look that is not short
+/// Each look that finds it short, the events thread hears it ([`Woke::HostShort`]): the pool lets one
+/// idle holder of RAM go, a process without a GPU first. That and each run's end is a look too. Another goes only once the
+/// last one measurably raised the budget: when letting go cannot help (a growing call alone exceeds
+/// the host), the call meets its own limit and the idle ones stay. A look that is not short
 /// starts over. No timer.
 pub(crate) struct Host {
     short: Arc<Signal>,
-    /// The look that signalled short last.
-    found: Arc<Mutex<Look>>,
-    /// This shortage was logged as one nobody can relieve.
-    told: Arc<AtomicBool>,
+    shortage: Arc<Mutex<Shortage>>,
     nudge: Nudge,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -467,7 +472,6 @@ impl Host {
                 need: i64::try_from(keep.look(calls)).unwrap_or(i64::MAX),
                 outside: if mode == HostMode::Shared { host_memory::available_outside() } else { -1 },
                 reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
-                may_end: false,
             }
         })
     }
@@ -481,31 +485,21 @@ impl Host {
         let nudge = pressure.nudge();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let found = Arc::new(Mutex::new(Look::default()));
-        let told = Arc::new(AtomicBool::new(false));
-        let (signal, seen, over) = (short.clone(), found.clone(), told.clone());
+        let shortage = Arc::new(Mutex::new(Shortage::default()));
+        let (signal, known) = (short.clone(), shortage.clone());
         let watching = std::thread::Builder::new().name("host-pressure".into()).spawn(move || {
-            // The room when an idle process without a GPU could last be ended: the next needs more than it.
-            let mut ended: Option<i64> = None;
             while !stopped.load(Ordering::Acquire) && pressure.wait().is_ok() {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
                 let look = read();
-                let room = look.room();
-                if room >= 0 {
-                    ended = None;
-                    over.store(false, Ordering::Release);
-                    continue;
+                let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+                if look.room() >= 0 {
+                    *known = Shortage::default();
+                } else {
+                    known.look = look;
+                    signal.set();
                 }
-                let may_end = ended.is_none_or(|was| room > was);
-                if may_end {
-                    ended = Some(room);
-                }
-                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-                // One the events thread hasn't heard yet still counts.
-                *seen = Look { may_end: may_end || seen.may_end, ..look };
-                signal.set();
             }
         });
         let thread = match watching {
@@ -515,7 +509,7 @@ impl Host {
                 return None;
             }
         };
-        Some(Arc::new(Host { short, found, told, nudge, stop, thread: Mutex::new(Some(thread)) }))
+        Some(Arc::new(Host { short, shortage, nudge, stop, thread: Mutex::new(Some(thread)) }))
     }
 
     /// Signals the `host-pressure` watcher thread to exit and joins it.
@@ -539,17 +533,22 @@ impl Host {
         self.short.clear()
     }
 
-    /// The look that signalled short last.
-    pub(crate) fn found(&self) -> Look {
-        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        let look = *found;
-        found.may_end = false;
-        look
+    /// What the last look was short of; None once it is over, or while what went last hasn't raised the room.
+    pub(crate) fn found(&self) -> Option<Look> {
+        let known = self.shortage.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = known.look.room();
+        (room < 0 && known.went.is_none_or(|was| room > was)).then_some(known.look)
+    }
+
+    /// Something was let go for `look`: looks again.
+    pub(crate) fn went(&self, look: Look) {
+        self.shortage.lock().unwrap_or_else(PoisonError::into_inner).went = Some(look.room());
+        self.nudge();
     }
 
     /// Whether nobody was told yet that nothing can relieve this shortage; now they are.
     pub(crate) fn tell(&self) -> bool {
-        !self.told.swap(true, Ordering::AcqRel)
+        !std::mem::replace(&mut self.shortage.lock().unwrap_or_else(PoisonError::into_inner).told, true)
     }
 
     #[cfg(test)]

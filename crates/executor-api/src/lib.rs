@@ -212,10 +212,6 @@ pub struct GpuResidency {
     /// Host RAM currently consumed by this worker against its scheduler-issued host credit.
     #[serde(skip_serializing_if = "is_zero")]
     pub host_ram_used_bytes: u64,
-    /// The weights kept in RAM for later runs, pinned or not: what [`Command::ReclaimHostRam`] can get back. None
-    /// during a run: as last said.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub host_ram_reclaimable_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resident_models: Vec<ResidentModel>,
     /// `true` when emitted from a quiescent (between-invoke) executor point (`Load`, `Map`,
@@ -254,9 +250,6 @@ pub enum Command {
     /// Constructions no call of its needs go (tfs-303); consumed out of band, without a reply. Sent
     /// only to an executor whose hello says `releases`.
     Release(Release),
-    /// The host is short of RAM (cr-514): an idle executor gives back what it keeps there for later runs. What is
-    /// on a GPU stays. Consumed out of band, without a reply; a residency report follows once anything went.
-    ReclaimHostRam(ReclaimHostRam),
     /// Out-of-band background pre-pack & optional secondary-stream H2D pre-upload hint for the
     /// next queued construction while the active GPU model is denoising (#4301); consumed out of
     /// band, without a reply. Sent only to an executor whose hello says `prewarms`. An empty
@@ -284,7 +277,7 @@ pub enum Command {
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 18] = [
+    pub const NAMES: [&'static str; 17] = [
         "hello",
         "start",
         "load",
@@ -295,7 +288,6 @@ impl Command {
         "map",
         "preview",
         "release",
-        "reclaim_host_ram",
         "prewarm",
         "forget_project",
         "mint_nccl_unique_id",
@@ -324,7 +316,6 @@ impl Command {
             "map" => Command::Map(one(fields)?),
             "preview" => Command::Preview(one(fields)?),
             "release" => Command::Release(one(fields)?),
-            "reclaim_host_ram" => Command::ReclaimHostRam(one(fields)?),
             "prewarm" => Command::Prewarm(Box::new(one(fields)?)),
             "forget_project" => Command::ForgetProject(one(fields)?),
             "mint_nccl_unique_id" => Command::MintNcclUniqueId(one(fields)?),
@@ -349,7 +340,6 @@ impl Command {
             Self::Map(_) => "map",
             Self::Preview(_) => "preview",
             Self::Release(_) => "release",
-            Self::ReclaimHostRam(_) => "reclaim_host_ram",
             Self::Prewarm(_) => "prewarm",
             Self::ForgetProject(_) => "forget_project",
             Self::MintNcclUniqueId(_) => "mint_nccl_unique_id",
@@ -502,13 +492,6 @@ pub struct Preview {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Release {
     pub constructions: Vec<String>,
-}
-
-/// How much host RAM the computer is short of (cr-514).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReclaimHostRam {
-    pub bytes: u64,
 }
 
 /// Out-of-band background pre-pack & optional secondary-stream H2D pre-upload hint for the next
@@ -2252,7 +2235,6 @@ mod tests {
                     varena_pinned_bytes: 4 << 30,
                     nccl_comm_bytes: 55 << 20,
                     host_ram_used_bytes: 12 << 30,
-                    host_ram_reclaimable_bytes: Some(11 << 30),
                     resident_models: vec![],
                     quiescent: true,
                     varena_poisoned: false,
@@ -2266,7 +2248,6 @@ mod tests {
                     varena_pinned_bytes: 0,
                     nccl_comm_bytes: 0,
                     host_ram_used_bytes: 0,
-                    host_ram_reclaimable_bytes: None,
                     resident_models: vec![],
                     quiescent: false,
                     varena_poisoned: true,

@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub use executor_api::{
@@ -1193,12 +1193,6 @@ impl BackgroundPrewarmCoordinator {
         state.handover_grace.retain(|_, (c, _)| c != construction);
     }
 
-    /// The host RAM of the weights staged for runs to come.
-    fn retained_host_bytes(&self) -> u64 {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.retained.values().filter_map(|staged| staged.host.as_ref()).map(|host| host.total_bytes).sum()
-    }
-
     /// Drop retained prewarm slabs to relieve host-RAM or VRAM pressure, optionally preserving
     /// slabs belonging to `exclude` (e.g. the construction about to be invoked).
     fn clear_retained_except(&self, exclude: Option<&str>) -> usize {
@@ -1905,10 +1899,6 @@ impl ExecutorSession {
         }
     }
 
-    fn answers_running(&self) -> bool {
-        *self.active_llm_tasks.0.lock().unwrap_or_else(|e| e.into_inner()) > 0
-    }
-
     /// Returns `true` when `invoke` targets a loaded native Strassen LLM construction eligible
     /// for non-blocking multiplexed execution atop the construction's shared [`WorkerLlmHost`].
     fn is_concurrent_llm_invoke(&self, invoke: &executor_api::Invoke) -> bool {
@@ -1926,12 +1916,10 @@ impl ExecutorSession {
     /// executing this LLM `Invoke` concurrently against the construction's shared
     /// `WorkerLlmHost` over `FrameSinkWriter(sink)` so subsequent `PrepareRequest`, concurrent
     /// `Invoke`, `Cancel`, and `ForgetProject` commands stay immediately responsive (`cr-445`).
-    /// The thread calls `ended` last.
     fn spawn_concurrent_llm_invoke(
         &mut self,
         invoke: executor_api::Invoke,
         sink: Arc<dyn FrameSink>,
-        ended: impl FnOnce() + Send + 'static,
     ) -> io::Result<()> {
         let t0 = Instant::now();
         let req_id = invoke.request_id.clone();
@@ -2501,7 +2489,6 @@ impl ExecutorSession {
                 }
                 let _ = write_frame(&mut sink_writer, &frame);
             });
-            ended();
         });
         if let Err(err) = spawn_res {
             clear_cancel_flag(&self.cancelled_ids, &req_id);
@@ -3004,11 +2991,6 @@ impl ExecutorSession {
                 self.emit_residency_report(writer, true)?;
                 Ok(None)
             }
-            Command::ReclaimHostRam(asked) => {
-                self.on_reclaim_host_ram(asked.bytes);
-                self.emit_residency_report(writer, true)?;
-                Ok(None)
-            }
             Command::Prewarm(prewarm) => {
                 self.on_prewarm(*prewarm);
                 Ok(None)
@@ -3068,7 +3050,6 @@ impl ExecutorSession {
             primary_dev,
             self.snapshot_resident_models(),
             quiescent,
-            Some(self.reclaimable_host_ram_bytes()),
         );
         write_frame(writer, &frame)
     }
@@ -5397,51 +5378,7 @@ impl ExecutorSession {
     /// Same as [`Self::enforce_host_ram_budget`], while protecting `exclude` (e.g. the incoming
     /// construction about to be invoked) from both prewarm-slab dropping and host-RAM eviction.
     fn enforce_host_ram_budget_excluding(&mut self, exclude: Option<&str>) -> usize {
-        self.fit_host_ram(self.effective_host_ram_budget_bytes(), exclude)
-    }
-
-    /// The host is short of `bytes` of RAM (cr-514): gives back pinned host copies, the least recently used first,
-    /// and only for more than those hold the ones staged for a run to come, then the models parked in RAM. A model on
-    /// a GPU stays there; one that streams reads its blocks from the store again.
-    fn on_reclaim_host_ram(&mut self, bytes: u64) {
-        if self.is_cuda_poisoned() {
-            return;
-        }
-        // A finished upload holds its copy until its fence is looked at.
-        #[cfg(any(feature = "cuda", feature = "metal"))]
-        for dev in parse_all_cuda_devices(&self.devices) {
-            let _ = crate::gpu_residency::reclaim_pending_persistent_vram(dev);
-        }
-        let pinned = || varena::global_pinned_host_budget().used_bytes() as u64;
-        let drop_copies = |left: u64| strassen::internal::weights::evict_pinned_host_slabs_to_fit(usize::try_from(left).unwrap_or(usize::MAX)) as u64;
-        let (before, held) = (pinned(), self.reclaimable_host_ram_bytes());
-        let (mut gave, mut staged, mut parked) = (drop_copies(bytes), 0, 0);
-        if gave < bytes {
-            gave += self.prewarm.retained_host_bytes();
-            staged = self.prewarm.clear_retained_except(None);
-            gave += drop_copies(bytes.saturating_sub(gave));
-        }
-        if gave < bytes {
-            parked = self.fit_host_ram(self.retained_host_ram_bytes().saturating_sub(bytes - gave), None);
-            drop_copies(bytes - gave);
-        }
-        let holds = self.reclaimable_host_ram_bytes();
-        if holds < held {
-            tracing::info!(asked_mib = bytes >> 20, held_mib = held >> 20, holds_mib = holds >> 20, staged, parked,
-                pinned_before_mib = before >> 20, pinned_after_mib = pinned() >> 20, "gave host RAM back: the computer is short of it");
-        }
-    }
-
-    /// What [`Self::on_reclaim_host_ram`] can give back: pinned copies, weights staged for a run to come, and models
-    /// parked in RAM.
-    fn reclaimable_host_ram_bytes(&self) -> u64 {
-        (strassen::internal::weights::demoted_pinned_host_slab_bytes() as u64)
-            .saturating_add(self.prewarm.retained_host_bytes())
-            .saturating_add(self.retained_host_ram_bytes())
-    }
-
-    /// Gives back retained host RAM past `budget`, sparing `exclude`. Returns how many parked models went.
-    fn fit_host_ram(&mut self, budget: u64, exclude: Option<&str>) -> usize {
+        let budget = self.effective_host_ram_budget_bytes();
         let exclude_cache_ptr = exclude
             .and_then(|ex| self.constructions.get(ex))
             .map(|c| Arc::as_ptr(&c.warm_runner) as usize);
@@ -10336,7 +10273,6 @@ fn build_residency_report_frame(
     primary_dev: i32,
     resident_models: Vec<ResidentModel>,
     quiescent: bool,
-    host_ram_reclaimable_bytes: Option<u64>,
 ) -> Frame {
     #[cfg(feature = "cuda")]
     let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes, varena_poisoned) = {
@@ -10386,7 +10322,6 @@ fn build_residency_report_frame(
             varena_pinned_bytes,
             nccl_comm_bytes: worker_state.total_nccl_comm_bytes(),
             host_ram_used_bytes: varena::global_pinned_host_budget().used_bytes() as u64,
-            host_ram_reclaimable_bytes,
             resident_models,
             quiescent,
             varena_poisoned,
@@ -10688,7 +10623,7 @@ impl ActiveYieldRegistry {
                 models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
             }
         }
-        let frame = build_residency_report_frame(ws, local_device, models, quiescent, None);
+        let frame = build_residency_report_frame(ws, local_device, models, quiescent);
         if let Ok(val) = serde_json::to_value(&frame) {
             let _ = sink.send_frame(&val);
         }
@@ -10786,15 +10721,10 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
         CancelCleanup(String),
         DecodeError(String),
         Eof,
-        /// An answer that ran beside this loop ended.
-        AnswerEnded,
         IoError(io::Error),
     }
 
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
-    // The reader's alone to keep: the loop ends with it.
-    let tx = Arc::new(tx);
-    let ended_tx = Arc::downgrade(&tx);
     let cancel_reg = session.cancel_registry();
     let yield_reg = session.yield_registry();
     let prewarm_coord = session.prewarm_coordinator();
@@ -10939,11 +10869,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                 if llm_yield_sink.is_some() && session.is_concurrent_llm_invoke(&invoke) =>
             {
                 let sink = Arc::clone(llm_yield_sink.as_ref().expect("checked Some"));
-                let ended_tx = Weak::clone(&ended_tx);
-                let ended = move || {
-                    if let Some(tx) = ended_tx.upgrade() { let _ = tx.send(ReaderMsg::AnswerEnded); }
-                };
-                if let Err(err) = session.spawn_concurrent_llm_invoke(*invoke, sink, ended) {
+                if let Err(err) = session.spawn_concurrent_llm_invoke(*invoke, sink) {
                     result = Err(Error::Io(err));
                     break;
                 }
@@ -10951,7 +10877,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
             ReaderMsg::Command(cmd) => {
                 if matches!(
                     cmd,
-                    Command::Release(_) | Command::ReclaimHostRam(_) | Command::Map(_) | Command::Invoke(_) | Command::Start(_)
+                    Command::Release(_) | Command::Map(_) | Command::Invoke(_) | Command::Start(_)
                 ) {
                     session.wait_for_active_concurrent_llm();
                 }
@@ -10979,13 +10905,6 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
             }
             ReaderMsg::CancelCleanup(request_id) => {
                 session.on_cancel_cleanup(&request_id);
-            }
-            // An answer's own report can't say what host RAM the worker could give back (cr-514).
-            ReaderMsg::AnswerEnded => {
-                if !session.answers_running() && !session.is_cuda_poisoned() {
-                    if let Err(err) = session.emit_residency_report(&mut *writer, true) { result = Err(Error::Io(err)); break; }
-                    let _ = writer.flush();
-                }
             }
             ReaderMsg::DecodeError(err) => {
                 if let Err(io_err) =
@@ -12150,8 +12069,6 @@ mod tests {
 
     #[test]
     fn executor_api_full_lifecycle_round_trip_with_real_cozytensors_header() {
-        // It sweeps the process-wide slab registry.
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("model.cozytensors");
         std::fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
@@ -12992,8 +12909,6 @@ mod tests {
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn map_ram_enforces_host_ram_budget_with_lru_eviction() {
-        // It sweeps the process-wide slab registry.
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         use crate::warm_cache::WarmRunnerKey;
 
         let dir = tempfile::tempdir().unwrap();
@@ -14124,8 +14039,6 @@ mod tests {
 
     #[test]
     fn out_of_band_prewarm_resolves_model_and_cancels_cleanly() {
-        // It sweeps the process-wide slab registry.
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let flux_header = dir.path().join("prewarm-flux2.cozytensors");
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
@@ -14211,8 +14124,6 @@ mod tests {
 
     #[test]
     fn prewarm_clears_retained_on_map_ram_host_budget_and_invoke_exit() {
-        // It sweeps the process-wide slab registry.
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let flux_header = dir.path().join("prewarm-retain-flux2.cozytensors");
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
@@ -15522,8 +15433,6 @@ mod tests {
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn on_map_ram_does_not_resurrect_host_ram_when_budget_evicts_to_cold() {
-        // It sweeps the process-wide slab registry.
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         use crate::warm_cache::WarmRunnerKey;
 
         let dir = tempfile::tempdir().unwrap();
@@ -17371,8 +17280,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn store_leases_tracked_and_echoed_in_hello_active_leases() {
-        // It sweeps the process-wide slab registry.
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let store_root = dir.path().join("ro-store");
         fs::create_dir_all(&store_root).unwrap();
@@ -17839,47 +17746,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(host_budget.used_bytes(), 0, "host budget must drop to 0 once zero occupied constructions remain");
     }
 
-    /// cr-514: a host short of RAM gets back the host copies used least recently, then the models parked in RAM. What
-    /// is on the GPU stays, however much is asked.
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    #[test]
-    fn reclaiming_host_ram_leaves_the_model_on_the_gpu() {
-        use crate::warm_cache::WarmRunnerKey;
-        use strassen::internal::weights::{EvictablePinnedEntry, EvictablePinnedSlot, GlobalPinnedHostBudget};
-        const MIB: usize = 1024 * 1024;
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = ExecutorSession::new(ServerConfig::default());
-        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
-        start.application = "flux_3_klein:app".into();
-        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-        for (name, header) in [("on-gpu", build_synthetic_klein_base_header_cbor()), ("parked", build_synthetic_flux2_header_cbor())] {
-            let path = dir.path().join(name);
-            fs::write(&path, header).unwrap();
-            let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
-            load.construction = name.into();
-            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
-            session.constructions[name].warm_runner.insert(WarmRunnerKey::new("flux3-klein", 0, name, "", strassen::adapter::QuantPolicy::auto()), ());
-        }
-        assert!(session.constructions["parked"].warm_runner.demote_to_ram().is_some());
-        let budget = GlobalPinnedHostBudget::with_limit(16 * MIB);
-        let slots = ["on-gpu", "parked"].map(|name| {
-            let slot = Arc::new(EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(name, "transformer", "denoise"), 8 * MIB));
-            strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&slot) as std::sync::Weak<dyn EvictablePinnedEntry>);
-            slot.set(Arc::new(budget.try_reserve(8 * MIB).unwrap()));
-            slot
-        });
-        let mut reclaim = |bytes: u64| {
-            let _ = session.handle_command(Command::ReclaimHostRam(executor_api::ReclaimHostRam { bytes }));
-            let on = |name: &str| session.constructions[name].warm_runner.residency();
-            (slots.each_ref().map(|slot| slot.is_present()), on("on-gpu"), on("parked"), session.reclaimable_host_ram_bytes() > 0)
-        };
-        assert_eq!(reclaim(8 * MIB as u64), ([false, true], Some(WarmResidency::Gpu), Some(WarmResidency::HostRam), true));
-        // With no pinned copy left, the parked model still counts as something to ask for.
-        assert_eq!(reclaim(8 * MIB as u64), ([false, false], Some(WarmResidency::Gpu), Some(WarmResidency::HostRam), true));
-        assert_eq!(reclaim(1 << 40), ([false, false], Some(WarmResidency::Gpu), None, false));
-    }
-
     #[test]
     fn reclaim_pinned_host_slabs_for_release_skips_when_poisoned() {
         const MIB: usize = 1024 * 1024;
@@ -18046,9 +17912,6 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn qwen_image_2_turbo_construction_shares_base_warm_cache_without_evicting_base_dit() {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
-
-        // It sweeps the process-wide slab registry.
-        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
 
         const GIB: u64 = 1024 * 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
