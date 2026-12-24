@@ -12,7 +12,7 @@ useradd -m -s /bin/bash $who; home=$(getent passwd $who | cut -d: -f6)
 end() { pkill -TERM -u $who || true; for _ in $(seq 60); do pgrep -u $who >/dev/null || break; sleep 0.5; done; pkill -KILL -u $who || true; rm -rf /root/card-results; [ -d "$home/out" ] && { rm -rf "$home/out/projects" "$home/out/cozy" "$home"/out/*.pass "$home"/out/*.recovery; cp -r "$home/out" /root/card-results; chown -R root: /root/card-results; }; userdel -r $who 2>/dev/null || true; say "left of $who: $(pgrep -u $who 2>/dev/null | wc -l) processes; on the card: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"; echo CARDDONE; }
 trap end EXIT; trap 'exit 1' TERM INT HUP
 # The model as it is here: its store is only read, and copied on this disk, which takes seconds. Downloaded only if there's none or no room.
-store=$(find / -xdev -maxdepth 9 -path "*/tensorfs/refs/$model.json" 2>/dev/null | head -1 || true); store=${store%/refs/"$model".json}
+store=$(timeout 60 find / -maxdepth 9 \( -path /proc -o -path /sys -o -path /dev \) -prune -o -path "*/tensorfs/refs/$model.json" -print 2>/dev/null | head -1 || true); store=${store%/refs/"$model".json}
 if [ -n "$store" ]; then
   needs=$(du -sm "$store" | cut -f1) room=$(df -m --output=avail "$home" | tail -1)
   say "the model is in $store: $needs MB, $room MB free"; install -d -o $who -g $who "$home/.cache"
