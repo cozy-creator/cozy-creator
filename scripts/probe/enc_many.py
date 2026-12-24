@@ -194,11 +194,15 @@ def copied(p, tag, bad):
         if how == "locked": p.lock()
         to = T / "copies" / f"{p.dir.name}-{how}"; to.parent.mkdir(exist_ok=True); c = subprocess.run(["cp", "-a", str(p.dir), str(to)], capture_output=True, text=True); lines = c.stderr.strip().splitlines()
         d = subprocess.run(["diff", "-r", str(p.dir), str(to)], capture_output=True, text=True) if how == "locked" else None
-        if how == "open": subprocess.run(["rm", "-rf", str(to / ".vault-runtime")])
+        if how == "open":
+            clear = [f for f in (to / ".vault-runtime").rglob("project.db")]; say(f"  {tag} copied open: decrypted files in the copy: {len([f for f in (to / '.vault-runtime').rglob('*') if f.is_file()])}, project.db begins with {clear and clear[0].read_bytes()[:15]}"); subprocess.run(["rm", "-rf", str(to / ".vault-runtime")])
         q = copy(p); q.h = other; q.dir = to; u = q.unlock(); there, err = boxes(q); again = run(q, f"{tag} copied {how}", 40) == 0; n, said = note(q, "in-the-copy")
         say(f"  {tag} copied {how}, {len(bad)} files unreadable in it: cp {c.returncode}, {len(lines)} lines: {lines[:3]}; diff {d and d.returncode} {d and (d.stdout + d.stderr)[:200]}; unlock {u.code} {'' if u.code == 0 else (u.err or u.out)[-250:]}; the same edits {there == names}; runs {again}; a new edit {n == 0}")
         for k, ok in {"cp says nothing": c.returncode == 0 and not lines, "the copy unlocks": u.code == 0, "the same edits": there == names, "runs": again, "a new edit": n == 0}.items(): SEEN.setdefault(("copy", how, "elsewhere"), {}).setdefault(k, []).append(ok)
         q.lock()
+        if how == "locked": # the same project twice in one home: what does it say?
+            two = T / "copies" / f"{p.dir.name}-twice"; subprocess.run(["cp", "-a", str(to), str(two)], check=True); q.dir = two; u = q.unlock(); say(f"  {tag} twice in one home: unlock {u.code}: {(u.out + u.err).strip()[-500:]}; then {q.vault()}; get: {boxes(q)}"); q.lock(); shutil.rmtree(two, ignore_errors=True)
+        shutil.rmtree(to, ignore_errors=True)
     p.unlock()
 def again(p, side, kind, i):
     """Locked and unlocked once more, so all of its logs are in their databases: is each file readable, and each database sound?"""
