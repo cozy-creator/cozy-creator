@@ -924,9 +924,16 @@ pub fn select_kernel_from_table(
         });
     };
 
-    let (workspace_bytes, workspace_query) = match chosen.workspace {
-        WorkspaceRule::Zero => (Some(0), None),
-        WorkspaceRule::Prepared { query } => (None, Some(query.to_owned())),
+    let (workspace_bytes, workspace_query) = match (&node.op, chosen.source, chosen.workspace) {
+        // `SwiGluLinear` runs `silu_mul_bf16` into a scratch buffer before the GEMM even when
+        // the underlying GEMM row (such as `gemm_nvfp4`) takes zero workspace for plain `Linear`.
+        (OpKind::SwiGluLinear { .. }, s, WorkspaceRule::Zero)
+            if s != KernelSource::CpuReference =>
+        {
+            (None, Some("swiglu_linear_workspace_bytes".to_owned()))
+        }
+        (_, _, WorkspaceRule::Zero) => (Some(0), None),
+        (_, _, WorkspaceRule::Prepared { query }) => (None, Some(query.to_owned())),
     };
     let capture_safe = if chosen.kernel_id == "cuda_backend::gather_rows" {
         match (&node.op, input_descs.first(), input_descs.get(1)) {
@@ -1631,5 +1638,57 @@ mod tests {
             chosen(&g, ExecTarget::Sm86),
             Err(PlanError::KernelSelectionRefused { .. })
         ));
+    }
+
+    #[test]
+    fn nvfp4_swiglu_linear_requests_scratch_workspace_while_plain_linear_keeps_zero() {
+        use crate::exec::graph::WeightRef;
+
+        let w = WeightRef::new(
+            "model",
+            "ff.net.2.weight",
+            WeightEncoding::NvFp4.device_bytes(&[64, 256]).unwrap(),
+            WeightEncoding::NvFp4,
+        );
+
+        let mut gb_lin = GraphBuilder::new();
+        let x_lin = gb_lin.input("x", TensorDesc::contiguous(vec![16, 256], DType::Bf16));
+        let y_lin = gb_lin.linear(
+            "nvfp4_lin",
+            x_lin,
+            256,
+            64,
+            w.clone(),
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
+        );
+        gb_lin.mark_output(y_lin);
+        let g_lin = gb_lin.finish().expect("nvfp4 linear graph");
+        let lin_choice = chosen(&g_lin, ExecTarget::Sm120).expect("nvfp4 linear on sm120");
+        assert_eq!(lin_choice.kernel_id, "gemm_nvfp4");
+        assert_eq!(lin_choice.workspace_bytes, Some(0));
+        assert_eq!(lin_choice.workspace_query, None);
+
+        let mut gb_swi = GraphBuilder::new();
+        let x_swi = gb_swi.input("x", TensorDesc::contiguous(vec![16, 512], DType::Bf16));
+        let y_swi = gb_swi.swiglu_linear(
+            "nvfp4_swiglu",
+            x_swi,
+            256,
+            64,
+            false,
+            w,
+            None,
+            PrecisionReq::for_weight_encoding(WeightEncoding::NvFp4),
+        );
+        gb_swi.mark_output(y_swi);
+        let g_swi = gb_swi.finish().expect("nvfp4 swiglu graph");
+        let swi_choice = chosen(&g_swi, ExecTarget::Sm120).expect("nvfp4 swiglu on sm120");
+        assert_eq!(swi_choice.kernel_id, "gemm_nvfp4");
+        assert_eq!(swi_choice.workspace_bytes, None);
+        assert_eq!(
+            swi_choice.workspace_query.as_deref(),
+            Some("swiglu_linear_workspace_bytes")
+        );
     }
 }

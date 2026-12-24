@@ -10560,10 +10560,24 @@ impl LiveExecBackend {
                 }
             }
             (
+                "swiglu_linear_workspace_bytes",
+                OpKind::SwiGluLinear { in_features, .. },
+            ) => {
+                let x = input(0, 1)?;
+                let rows =
+                    x.numel().map_err(|e| refuse(e.to_string()))? / (2 * *in_features).max(1);
+                ((rows as u64)
+                    .checked_mul(*in_features as u64)
+                    .and_then(|v| v.checked_mul(x.dtype.byte_size() as u64))
+                    .and_then(|v| v.checked_next_multiple_of(256)))
+                .ok_or_else(|| refuse("swiglu_linear workspace overflow".to_owned()))
+            }
+            (
                 "cublasLtMatmulAlgoGetHeuristic",
                 OpKind::SwiGluLinear {
                     in_features,
                     out_features,
+                    weight,
                     ..
                 },
             ) => {
@@ -10575,15 +10589,46 @@ impl LiveExecBackend {
                     .saturating_mul(x.dtype.byte_size() as u64))
                 .checked_next_multiple_of(256)
                 .ok_or_else(|| refuse("swiglu_linear workspace overflow".to_owned()))?;
-                cuda.cublas()
-                    .linear_plan_workspace_bytes(
-                        x.dtype,
-                        rows,
-                        *out_features,
-                        *in_features,
-                        cuda.cublas_workspace().bytes(),
-                    )
-                    .map(|_| act_bytes)
+                if weight.encoding == WeightEncoding::Fp8 {
+                    if x.dtype != DType::Bf16 {
+                        return Err(refuse(format!(
+                            "cublaslt_matmul_fp8 SwiGluLinear requires BF16 activations, got {}",
+                            x.dtype
+                        )));
+                    }
+                    cuda.cublas()
+                        .linear_fp8_e4m3_to_f32_plan_workspace_bytes(
+                            rows,
+                            *out_features,
+                            *in_features,
+                            cuda.cublas_workspace().bytes(),
+                        )
+                        .and_then(|_| {
+                            let fp8_bytes = cublaslt_fp8_ws_layout(rows, *out_features, *in_features)
+                                .map(|l| l.total_bytes)
+                                .ok_or_else(|| {
+                                    Error::Config(
+                                        "cublaslt_matmul_fp8 SwiGluLinear workspace overflow".into(),
+                                    )
+                                })?;
+                            act_bytes.checked_add(fp8_bytes).ok_or_else(|| {
+                                Error::Config(
+                                    "cublaslt_matmul_fp8 SwiGluLinear total workspace overflow"
+                                        .into(),
+                                )
+                            })
+                        })
+                } else {
+                    cuda.cublas()
+                        .linear_plan_workspace_bytes(
+                            x.dtype,
+                            rows,
+                            *out_features,
+                            *in_features,
+                            cuda.cublas_workspace().bytes(),
+                        )
+                        .map(|_| act_bytes)
+                }
             }
             (
                 "ggml_linear_workspace_bytes",
@@ -13762,6 +13807,23 @@ impl LiveExecBackend {
                         detail: format!("CUDA SwiGluLinear unsupported dtype {}", in_desc.dtype),
                     });
                 }
+                let act_bytes = (rows as u64)
+                    .checked_mul(*in_features as u64)
+                    .and_then(|v| v.checked_mul(2))
+                    .and_then(|v| v.checked_next_multiple_of(256))
+                    .ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: "swiglu_linear intermediate workspace overflow".to_owned(),
+                    })?;
+                if ws_slice.len < act_bytes {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!(
+                            "CUDA SwiGluLinear ({kernel_id}) workspace {} B < needed {} B",
+                            ws_slice.len, act_bytes
+                        ),
+                    });
+                }
                 cuda.ops()
                     .silu_mul_bf16(
                         x_ptr,
@@ -13775,6 +13837,43 @@ impl LiveExecBackend {
                         stream,
                     )
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                if kernel_id == "gemm_nvfp4" {
+                    return dispatch_cuda_quant_linear(
+                        cuda,
+                        kernel_id,
+                        weight,
+                        in_desc.dtype,
+                        [ws_ptr, w_ptr, out_ptr],
+                        b_ptr,
+                        [rows, *out_features, *in_features],
+                        None,
+                        None,
+                        None,
+                        None,
+                        self.engine.sm_count(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
+                if kernel_id == "cublaslt_matmul_fp8" {
+                    let sub_ws = Some((ws_ptr + act_bytes, ws_slice.len - act_bytes));
+                    return dispatch_cuda_quant_linear(
+                        cuda,
+                        kernel_id,
+                        weight,
+                        in_desc.dtype,
+                        [ws_ptr, w_ptr, out_ptr],
+                        b_ptr,
+                        [rows, *out_features, *in_features],
+                        sub_ws,
+                        sub_ws,
+                        None,
+                        None,
+                        self.engine.sm_count(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
                 dispatch_cuda_linear(
                     cuda,
                     in_desc.dtype,
