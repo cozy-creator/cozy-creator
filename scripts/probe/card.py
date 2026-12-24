@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""#5646 (words) and #5660 (records) against the RC, with a real model on this machine's own card. Some ten minutes once the model is there.
+"""#5646 (words), and #5660 (records) if its build is there too, against the RC, with a real model on this machine's own card. Some ten minutes once the model is there.
 
-    python3 card.py <dir with the builds rc, words and records> <dir for the results>
+    python3 card.py <dir with the builds rc, words and perhaps records> <dir for the results>
 
-As an ordinary user of the machine, whose Calcifer it stops and starts; the machine needs /dev/fuse and fusermount3 for the encrypted
-project, so a VM or real hardware, not a container that lacks them. It rents nothing, and removes the projects it makes. Each build has a plain and an encrypted project:
-  1. short answers, two of 400 tokens and one of 1,500: first word, tokens per second, the longest pause, memory (rc, words, records, rc)
-  2. an answer of 400 tokens, Calcifer killed at half of it: what the run kept of what was read (rc, words)
-  3. another program holds the project's records: before a run begins, and in the middle of an answer (rc, records)
+As an ordinary user of the machine, whose Calcifer it stops and starts. It rents nothing, and removes the projects it makes. Each build has a plain project, and an encrypted one where the machine has /dev/fuse and fusermount3 (containers mostly lack them):
+  1. short answers, two of 400 tokens and one of 1,500: first word, tokens per second, the longest pause, memory (rc, words, words, rc)
+  2. an answer of 400 tokens, Calcifer killed at half of it: what the run kept of what was read, and what the next answer in that conversation knows of it (rc, words)
+  3. with records: another program holds the project's records, before a run begins and in the middle of an answer (rc, records)
 Every number goes to <results>/card.jsonl, the tables to <results>/card.md."""
 import argparse, http.client, json, os, re, shutil, signal, sqlite3, statistics, subprocess, sys, threading, time
 from pathlib import Path
 from urllib.parse import urlparse
 
-a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc words records rc"); a.add_argument("--kinds", default="plain encrypted")
+a = argparse.ArgumentParser(); a.add_argument("bins"); a.add_argument("out"); a.add_argument("--rounds", default="rc words words rc"); a.add_argument("--kinds", default="")
 a.add_argument("--tool", default="_/qwen3.5/write"); a.add_argument("--model", default="qwen/qwen3.5-9b@0.2.2"); a.add_argument("--stand-in", action="store_true", help="no card: a tool that says words, to try this script")
-A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []
+A = a.parse_args(); BINS, OUT = Path(A.bins).resolve(), Path(A.out).resolve(); OUT.mkdir(parents=True, exist_ok=True); H = Path.home(); W = OUT / "projects"; W.mkdir(exist_ok=True); COZY = str(OUT / "cozy"); T0 = time.time(); RAW = open(OUT / "card.jsonl", "a"); BAD = []; FUSE = os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount")); A.kinds = A.kinds or ("plain encrypted" if FUSE else "plain")
 def say(*x): print(f"{time.time() - T0:7.1f}", *x, flush=True)
 def keep(what, **v): print(json.dumps({"what": what, **v}), file=RAW, flush=True); return v
 def check(what, ok, detail=""): keep("check", name=what, ok=bool(ok), detail=str(detail)[:2000]); say("PASS" if ok else "FAIL", what, "" if ok else str(detail)[:900]); ok or BAD.append(what); return ok
@@ -75,16 +74,19 @@ class Project:
                 if m and (not told or told[-1][1] != m): told.append((round(time.time() - t, 1), m))
         q.wait(); late.cancel(); gaps = [y - x for x, y in zip(times, times[1:])] or [0]
         return {"said": said, "first": times[0] if times else None, "pieces": len(times), "longest": max(gaps), "told": told[:12], "status": end.get("status"), "reason": end.get("reason"), "run": rid, "took": time.time() - t, "stderr": q.stderr.read()[-400:], "t": t}
-    def answer(s, ask, most):
-        """The same through the address that apps use, which gives the count of tokens."""
-        body = {"model": A.tool.removeprefix("_/") + ("" if A.stand_in else ":" + A.model), "input": ask, "stream": True, **({} if A.stand_in else {"reasoning": {"effort": "none"}, "max_output_tokens": most, "temperature": 0})}
-        t = time.time(); c = http.client.HTTPConnection(s.at.hostname, s.at.port, timeout=240); c.request("POST", f"/v1/projects/{s.id}/openai/responses", json.dumps(body), {"content-type": "application/json"}); r = c.getresponse(); d, done = [], {}
+    def answer(s, ask, most, after=None):
+        """The same through the address that apps use, which gives the count of tokens; `after` a run, as the next question of its conversation."""
+        body = {"model": A.tool.removeprefix("_/") + ("" if A.stand_in else ":" + A.model), "input": ask, "stream": True, **({} if A.stand_in else {"reasoning": {"effort": "none"}, "max_output_tokens": most, "temperature": 0}), **({"previous_response_id": "resp_" + after} if after else {})}
+        t = time.time(); c = http.client.HTTPConnection(s.at.hostname, s.at.port, timeout=240); c.request("POST", f"/v1/projects/{s.id}/openai/responses", json.dumps(body), {"content-type": "application/json"}); r = c.getresponse(); d, done, said = [], {}, ""
+        if after and r.status == 404: return {"said": "", "status": json.loads(r.read())["error"]["code"]}
         if r.status >= 300: raise SystemExit(f"{r.status} {r.read()[:600]}")
         for l in r:
             if l.startswith(b"data:"):
-                v = json.loads(l[5:]); v["type"] == "response.output_text.delta" and d.append(time.time()); done = v.get("response") or done
+                v = json.loads(l[5:]); 
+                if v["type"] == "response.output_text.delta": d.append(time.time()); said += v["delta"]
+                done = v.get("response") or done
         n = (done.get("usage") or {}).get("output_tokens") or len(d); gaps = [y - x for x, y in zip(d, d[1:])] or [0]
-        return {"first_ms": (d[0] - t) * 1e3 if d else None, "tokens": n, "tok_s": (n - 1) / (d[-1] - d[0]) if len(d) > 1 else None, "longest_ms": max(gaps) * 1e3, "tail_ms": (time.time() - d[-1]) * 1e3 if d else None, "status": done.get("status")}
+        return {"first_ms": (d[0] - t) * 1e3 if d else None, "tokens": n, "tok_s": (n - 1) / (d[-1] - d[0]) if len(d) > 1 else None, "longest_ms": max(gaps) * 1e3, "tail_ms": (time.time() - d[-1]) * 1e3 if d else None, "status": done.get("status"), **({"said": said} if after else {})}
     def text(s, rid):
         v = cozy("run", "show", rid, "--json", "--full", cwd=s.dir).json or {}; v = v.get("run", v); return v.get("status"), v.get("reason"), (v.get("result") or {}).get("text") or ""
     def gone(s): cozy("lock", "--json", cwd=s.dir) if s.enc else None; shutil.rmtree(s.dir, ignore_errors=True)
@@ -121,6 +123,8 @@ def cut(b):
         r = p.run(long(), 400, 150, lambda: (stop(signal.SIGKILL), back.start())); back.is_alive() and back.join(); status, reason, kept = p.text(r["run"]); read, had = flat(r["said"]), flat(kept)
         v = {"build": b, "kind": kind, "read": len(read), "kept": len(had), "begins_the_same": bool(had) and (read.startswith(had) or had.startswith(read)), "status": status, "reason": reason, "reader_told": r["reason"] or r["stderr"][-200:]}; CUT.append(v); keep("cut", **v, said=r["said"], text=kept); say(v)
         if b == "words": check(f"{b}, {kind}: the run keeps what was read, less an eighth at most", v["begins_the_same"] and len(read) - len(had) <= max(256, len(had) // 8 + 60), v)
+        begin = " ".join(had.split()[:6]); v = p.answer("Quote the first sentence of your story exactly as you wrote it, and nothing else." if not A.stand_in else "RECALL SAY 0 5", 80, r["run"]); CUT[-1]["next"] = " ".join(v["said"].split())[:160] or v["status"]; keep("next", build=b, kind=kind, **v); say("the next question in that conversation:", CUT[-1]["next"])
+        if b == "words": check(f"{b}, {kind}: the next answer knows the cut one", begin.lower() in flat(v["said"]).lower() if not A.stand_in else had.split()[-1] in v["said"], (begin, v["said"]))
         after = p.run(short(), 60); check(f"{b}, {kind}: the next run answers", after["status"] == "completed" and after["pieces"], after)
 HOLD = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=5)\ntry: c.execute('BEGIN IMMEDIATE'); print('held', flush=True)\nexcept sqlite3.OperationalError as e: print('refused:', e, flush=True)\nsys.stdin.read()\n"
 def hold(p):
@@ -149,13 +153,14 @@ def told():
         for kind in A.kinds.split():
             of = lambda path, k: [x[k] for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, path) and x.get(k)]; mid = lambda v: round(statistics.median(v), 1) if v else "none"; m = [x for x in SPEED if (x["build"], x["turn"], x["kind"], x["path"]) == (b, turn, kind, "memory")]
             rows.append([turn, b, kind, mid(of("short", "first_ms")), mid(of("400 tokens", "tok_s")), mid(of("1,500 tokens", "tok_s")), mid([max(of(x, "longest_ms")) for x in ("400 tokens", "1,500 tokens") if of(x, "longest_ms")]), m and m[0]["gpu_mib"], m and m[0]["ram_mib"]])
-    md += [table(rows, ["Turn", "Build", "Project", "First word, ms", "Tokens/s, 400", "Tokens/s, 1,500", "Longest pause, ms", "Card, MiB", "Memory, MiB"]), "", table([[v["build"], v["kind"], v["read"], v["kept"], v["status"], v["reason"]] for v in CUT], ["Cut at its half", "Project", "Characters read", "Kept", "Status", "Reason"]), ""]
+    md += [table(rows, ["Turn", "Build", "Project", "First word, ms", "Tokens/s, 400", "Tokens/s, 1,500", "Longest pause, ms", "Card, MiB", "Memory, MiB"]), "", table([[v["build"], v["kind"], v["read"], v["kept"], v["status"], v["reason"], v.get("next")] for v in CUT], ["Cut at its half", "Project", "Characters read", "Kept", "Status", "Reason", "Asked for its first sentence"]), ""]
     md += [table([[v["build"], v["kind"], v["how"], v["other_program"], v.get("told", ""), v.get("first_after_release_s", ""), v.get("longest_ms", ""), v["status"]] for v in HELD], ["Held", "Project", "How", "The other program", "What the reader was told", "First word after release, s", "Longest pause, ms", "Status"]), "", "Failed: " + ("; ".join(BAD) or "nothing")]
     (OUT / "card.md").write_text("\n".join(md) + "\n"); print("\n".join(md), flush=True)
 def main():
-    need = sorted({*A.rounds.split(), "rc", "words", "records"}); lacks = [b for b in need if not (BINS / b).is_file()]
+    need = sorted({*A.rounds.split(), "rc", "words"} | {"records"} & {f.name for f in BINS.iterdir()}); lacks = [b for b in need if not (BINS / b).is_file()]
     if lacks: raise SystemExit(f"no build {lacks} in {BINS}")
-    if "encrypted" in A.kinds and not (os.access("/dev/fuse", os.R_OK | os.W_OK) and (shutil.which("fusermount3") or shutil.which("fusermount"))): raise SystemExit("this machine can't mount an encrypted project: it lacks /dev/fuse or fusermount3. Use another, or --kinds plain")
+    if "encrypted" in A.kinds and not FUSE: raise SystemExit("this machine can't mount an encrypted project: it lacks /dev/fuse or fusermount3")
+    say("projects:", A.kinds, "" if FUSE else "(no /dev/fuse here, so no encrypted one)")
     if not A.stand_in and [p for p in smi("--query-compute-apps=pid") if p.strip()]: raise SystemExit("another program uses the card; nothing was started")
     if mine(): raise SystemExit(f"this user already runs cozy, and it isn't ours to stop: {mine()}")
     if os.environ.get("COZY_HOME"): raise SystemExit("COZY_HOME is set; it must not be")
@@ -163,7 +168,7 @@ def main():
     if not A.stand_in: build("rc"); p = project("rc", "plain"); r = p.run(short(), 60, bound=1500); check("the model is there and answers", r["status"] == "completed", r); say(f"the first answer took {r['took']:.0f} s, with whatever had to be downloaded")
     t = time.time()
     try:
-        [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [cut(b) for b in ("rc", "words")]; [held(b) for b in ("rc", "records")]
+        [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [cut(b) for b in ("rc", "words")]; [held(b) for b in ("rc", "records") if "records" in need]
     finally:
         say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")
     raise SystemExit(1 if BAD else 0)
