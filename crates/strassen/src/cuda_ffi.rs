@@ -35,7 +35,7 @@ pub use crate::kernels::abi::{
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{
-    StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle,
+    StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle,
 };
 use libloading::Library;
 
@@ -206,6 +206,8 @@ const CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: CuResult = 713;
 const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: the GPU has no memory of its own.
+const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
@@ -658,6 +660,16 @@ impl CudaDriver {
             )
         })?;
         Ok(count)
+    }
+
+    /// Whether `device` shares the computer's RAM instead of having memory of its own.
+    pub fn device_shares_host_ram(&self, device: CuDevice) -> Result<bool> {
+        let mut integrated: c_int = 0;
+        // SAFETY: Out-pointer is valid and driver is initialized.
+        check_cu("cuDeviceGetAttribute(INTEGRATED)", unsafe {
+            (self.cu_device_get_attribute)(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device)
+        })?;
+        Ok(integrated != 0)
     }
 
     /// Query total device memory in bytes (`cuDeviceTotalMem_v2`) without creating or retaining a
@@ -3427,6 +3439,13 @@ impl CudaBlockGraphRuntime {
         driver.device_total_mem(device)
     }
 
+    /// Whether the GPU `device_ordinal` shares the computer's RAM instead of having memory of its own.
+    pub fn shares_host_ram(device_ordinal: c_int) -> Result<bool> {
+        let driver = CudaDriver::load()?;
+        let device = driver.device_get(device_ordinal)?;
+        driver.device_shares_host_ram(device)
+    }
+
     /// Query compute capability as `major * 10 + minor` (e.g. `89` for RTX 4090).
     pub fn sm_code(&self) -> Result<u32> {
         let (major, minor) = self.driver.device_compute_capability(self.device)?;
@@ -5961,17 +5980,6 @@ impl StrassenKernelOps {
             .expect("StrassenKernelOps::load validated elementwise bundle")
     }
 
-    #[inline]
-    fn ltx(&self) -> Result<&StrassenLtxOpsBundle> {
-        Ok(self.sidecar.require_ltx_ops()?)
-    }
-
-    /// Verify that the loaded sidecar exports all LTX-2.5 dual-stream BF16 elementwise/RoPE/gating kernels.
-    pub fn require_ltx_ops(&self) -> Result<()> {
-        let _ = self.sidecar.require_ltx_ops()?;
-        Ok(())
-    }
-
     /// Whether the loaded sidecar exports `quantize_int8_hadamard` + `gemm_int8_mma`.
     pub fn has_int8_convrot(&self) -> bool {
         self.sidecar.has_int8_convrot()
@@ -8117,36 +8125,6 @@ impl StrassenKernelOps {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn affine_modulate_bf16(
-        &self,
-        x: CuDevicePtr,
-        shift: Option<CuDevicePtr>,
-        scale: Option<CuDevicePtr>,
-        out: CuDevicePtr,
-        rows: i64,
-        dim: i32,
-        rows_per_frame: i64,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let ltx = self.ltx()?;
-        let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
-        let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("modulate_bf16", unsafe {
-            (ltx.affine_modulate_bf16)(
-                x as *const c_void,
-                shift_ptr,
-                scale_ptr,
-                out as *mut c_void,
-                rows,
-                dim,
-                rows_per_frame,
-                stream.raw(),
-            )
-        })
-    }
-
     pub fn gelu_tanh_bf16(
         &self,
         x: CuDevicePtr,
@@ -8154,10 +8132,9 @@ impl StrassenKernelOps {
         count: i64,
         stream: StreamHandle,
     ) -> Result<()> {
-        let ltx = self.ltx()?;
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
         check_cu("gelu_tanh_bf16", unsafe {
-            (ltx.gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
+            (self.ew().gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
 
@@ -8483,11 +8460,12 @@ impl StrassenKernelOps {
                 )
             });
         }
-        self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)?;
         if shift.is_some() || scale.is_some() {
-            self.affine_modulate_bf16(out, shift, scale, out, rows, cols, rows_per_mod, stream)?;
+            return Err(Error::Unsupported(
+                "loaded sidecar library is missing adaln_rms_norm_bf16; rebuild sidecar".into(),
+            ));
         }
-        Ok(())
+        self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)
     }
 
     /// Single-pass fused LayerNorm (+ optional weight/bias) + AdaLN modulation:

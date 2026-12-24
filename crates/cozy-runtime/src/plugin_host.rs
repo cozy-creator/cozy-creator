@@ -52,7 +52,9 @@ use crate::server::{
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::warm_cache::{SharedVaeKey, WarmRunner, WarmRunnerKey, is_sticky_device_fault_error};
+use crate::warm_cache::{
+    SharedComponentKey, WarmRunner, WarmRunnerKey, is_sticky_device_fault_error,
+};
 
 #[path = "native_te_adapter.rs"]
 pub mod native_te_adapter;
@@ -1111,6 +1113,12 @@ impl WarmEntrypointSession {
         Some(self.host.has_mapped_gpu_weights())
     }
 
+    /// Whether it keeps anything in the computer's RAM besides the GPU.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn keeps_host_ram(&self) -> bool {
+        self.host.keeps_host_ram()
+    }
+
     /// Resident GPU weight bytes currently held by this session on `dev` (covering both
     /// `LiveExecBackend` pinned weight tensors and `Engine` VMM weight regions).
     #[cfg_attr(
@@ -2086,23 +2094,11 @@ impl PluginHost {
                 key
             } else {
                 let vae_warm_tag = match vae_source.as_ref() {
-                    Some(src) => {
-                        let is_flux2_vae = src
-                            .component("vae")
-                            .ok()
-                            .and_then(|comp| {
-                                strassen_components::vae::VaeConfig::from_component(comp).ok()
-                            })
-                            .is_some_and(|cfg| {
-                                cfg.variant == strassen_components::vae::VaeVariant::Flux2
-                            });
-                        if is_flux2_vae {
-                            SharedVaeKey::from_flux2_vae_checkpoint(load_ctx.device, src)
-                                .warm_key_tag()
-                        } else {
-                            src.id().sha256.clone()
-                        }
+                    Some(src) if src.component("vae").is_ok() => {
+                        SharedComponentKey::from_checkpoint_component(load_ctx.device, src, "vae")
+                            .warm_key_tag()
                     }
+                    Some(src) => src.id().sha256.clone(),
                     None => String::new(),
                 };
                 let mut key = WarmRunnerKey::new(

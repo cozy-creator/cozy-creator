@@ -2,7 +2,9 @@
 use cozy_plugin_spec::{MediaKind, PromptInput, StagedMedia};
 use std::path::Path;
 use strassen::SmArch;
-use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
+use strassen::adapter::{
+    AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload, SparseAttentionSchedule,
+};
 
 use crate::{ModelError, Result};
 
@@ -300,6 +302,21 @@ pub fn validate_time_range(label: &str, start_s: f64, end_s: f64) -> Result<()> 
         )));
     }
     Ok(())
+}
+
+/// Resolve an [`AttentionPolicy`] from a caller-supplied [`SparseAttentionSchedule`] for
+/// `(profile, arch)` and apply an optional explicit backend override validated against `arch`.
+pub fn resolve_sparse_attention_policy_with_override(
+    schedule: SparseAttentionSchedule,
+    profile: InferenceProfile,
+    arch: SmArch,
+    override_backend: Option<AttentionBackend>,
+) -> strassen::Result<AttentionPolicy> {
+    let base = AttentionPolicy::from_sparse_schedule(schedule, profile, arch);
+    match override_backend {
+        Some(backend) => base.with_validated_backend(backend, arch),
+        None => Ok(base),
+    }
 }
 
 /// Resolve an [`AttentionPolicy`] from `(workload, profile, arch)` and apply an optional explicit

@@ -14,9 +14,76 @@ use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embeddin
 use strassen::exec::OpGraph;
 use strassen::models::{BlockGroupSpec, ExpectedTensor};
 use strassen::prelude::*;
-use strassen_components::rope::flux3_4d_positions_with_offsets;
 
 use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig, is_quantizable_block_linear};
+
+/// FLUX.3 Klein 4D RoPE position IDs `(0, scale * r, scale * c, 0)` for the target image grid.
+fn flux3_image_positions(rows: u32, cols: u32, scale: f32) -> Vec<[f32; 4]> {
+    let mut ids = Vec::with_capacity((rows as usize) * (cols as usize));
+    for r in 0..rows {
+        let h = (r as f32) * scale;
+        for c in 0..cols {
+            let w = (c as f32) * scale;
+            ids.push([0.0, h, w, 0.0]);
+        }
+    }
+    ids
+}
+
+/// FLUX.3 Klein 4D RoPE position IDs `(0, scale * (r + row_off), scale * (c + col_off), -(1 + ref_idx))`.
+fn flux3_reference_positions_with_offset(
+    rows: u32,
+    cols: u32,
+    row_offset: u32,
+    col_offset: u32,
+    ref_idx: usize,
+    scale: f32,
+) -> Vec<[f32; 4]> {
+    let layer = -((1 + ref_idx) as f32);
+    let mut ids = Vec::with_capacity((rows as usize) * (cols as usize));
+    for r in 0..rows {
+        let h = ((r + row_offset) as f32) * scale;
+        for c in 0..cols {
+            let w = ((c + col_offset) as f32) * scale;
+            ids.push([0.0, h, w, layer]);
+        }
+    }
+    ids
+}
+
+/// FLUX.3 Klein 4D RoPE position IDs `(0, 0, 0, k)` for text tokens.
+fn flux3_text_positions(length: usize) -> Vec<[f32; 4]> {
+    (0..length).map(|k| [0.0, 0.0, 0.0, k as f32]).collect()
+}
+
+/// FLUX.3 Klein joint 4D RoPE coordinates in `[image, text, ref_0, ref_1, ...]` order where each
+/// reference entry is `(rows, cols, row_offset, col_offset)`.
+pub fn flux3_4d_positions_with_offsets(
+    img_rows: u32,
+    img_cols: u32,
+    txt_tokens: usize,
+    ref_specs: &[(u32, u32, u32, u32)],
+    scale: f32,
+) -> Vec<Vec<f32>> {
+    let ref_total: usize = ref_specs
+        .iter()
+        .map(|&(r, c, _, _)| (r as usize) * (c as usize))
+        .sum();
+    let mut positions =
+        Vec::with_capacity((img_rows as usize) * (img_cols as usize) + txt_tokens + ref_total);
+    for p in flux3_image_positions(img_rows, img_cols, scale) {
+        positions.push(p.to_vec());
+    }
+    for p in flux3_text_positions(txt_tokens) {
+        positions.push(p.to_vec());
+    }
+    for (idx, &(r, c, ro, co)) in ref_specs.iter().enumerate() {
+        for p in flux3_reference_positions_with_offset(r, c, ro, co, idx, scale) {
+            positions.push(p.to_vec());
+        }
+    }
+    positions
+}
 
 /// Exact 4D interleaved RoPE `(cos, sin)` tables in `[image, text, ref_0, ref_1, ...]` order
 /// where each reference entry is `(rows, cols, row_offset, col_offset)`.

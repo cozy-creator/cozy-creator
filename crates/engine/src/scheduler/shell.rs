@@ -724,6 +724,8 @@ struct WorkerHandle {
     reader_thread: Option<JoinHandle<()>>,
     exit_thread: Option<JoinHandle<()>>,
     pending_nccl: Option<PendingNcclOp>,
+    /// The models whose release gives the computer RAM back, by its last report.
+    holds_ram: Vec<String>,
     #[cfg(test)]
     reap_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -809,6 +811,7 @@ enum InboxMsg {
     ReleaseConstructions {
         pid: u32,
         constructions: Vec<String>,
+        why: &'static str,
         reply: mpsc::Sender<Option<Vec<PendingUnloadConfirm>>>,
     },
     ActiveWorkerLine {
@@ -816,7 +819,11 @@ enum InboxMsg {
         reply: mpsc::Sender<Option<(u32, u32, device_executor::Line)>>,
     },
     EvictIdle {
+        why: &'static str,
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
+    },
+    ReleaseHostRam {
+        reply: mpsc::Sender<Option<PendingUnloadConfirm>>,
     },
     /// Released constructions the worker's `Hello` no longer lists.
     UnloadsAnswered {
@@ -1221,7 +1228,7 @@ impl NodeScheduler {
     #[cfg(all(test, target_os = "linux"))]
     fn evict_idle_workers_with_liveness(&self, sample_interval: Duration, liveness_floor: Duration) -> u32 {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return 0; }
+        if self.inbox.send(InboxMsg::EvictIdle { why: "test", reply }).is_err() { return 0; }
         let liveness = RpcLivenessCtx {
             on_liveness: None,
             parent_paused: None,
@@ -1233,9 +1240,9 @@ impl NodeScheduler {
         rx.recv().map_or(0, |pending| self.confirm_unloads_with_liveness(pending, &liveness).len() as u32)
     }
 
-    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String]) -> SchedulerReleaseOutcome {
+    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String], why: &'static str) -> SchedulerReleaseOutcome {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), reply }).is_err() {
+        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), why, reply }).is_err() {
             return SchedulerReleaseOutcome::Unconfirmed;
         }
         match rx.recv() {
@@ -1253,7 +1260,7 @@ impl NodeScheduler {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
-        matches!(self.release_constructions_outcome(pid, constructions), SchedulerReleaseOutcome::Confirmed)
+        matches!(self.release_constructions_outcome(pid, constructions, "test"), SchedulerReleaseOutcome::Confirmed)
     }
 
     pub(crate) fn active_worker_line(
@@ -1270,14 +1277,26 @@ impl NodeScheduler {
         rx.recv().ok().flatten()
     }
 
-    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeMap<PhysicalGpuId, Vec<String>> {
+    pub(crate) fn evict_idle_workers_confirmed(&self, why: &'static str) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeMap::new(); }
+        if self.inbox.send(InboxMsg::EvictIdle { why, reply }).is_err() { return BTreeMap::new(); }
         rx.recv().map_or_else(|_| BTreeMap::new(), |pending| self.confirm_unloads(pending))
     }
 
+    #[cfg(test)]
     pub(crate) fn evict_idle_workers(&self) -> u32 {
-        self.evict_idle_workers_confirmed().len() as u32
+        self.evict_idle_workers_confirmed("test").len() as u32
+    }
+
+    /// Has the worker idle the longest let go of the models that hold the computer's RAM, and waits for its answer. None
+    /// when no idle worker has any.
+    pub(crate) fn release_host_ram(&self) -> Option<(PhysicalGpuId, Vec<String>)> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::ReleaseHostRam { reply }).ok()?;
+        let pending = rx.recv().ok().flatten()?;
+        let gone = (pending.gpu.clone(), pending.constructions.clone());
+        self.confirm_unloads(vec![pending]);
+        Some(gone)
     }
 
     /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
@@ -1591,9 +1610,25 @@ impl Reactor {
         }
     }
 
-    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool) -> Option<PendingUnloadConfirm> {
+    /// The GPUs no job holds, the longest idle first.
+    fn idle_gpus(&self) -> Vec<(Tick, PhysicalGpuId)> {
+        let mut idle: Vec<_> = self.workers.keys()
+            .filter(|g| !self.core.has_suspended_parent_on_gpu(g))
+            .filter_map(|g| match self.core.gpu_state(g) {
+                Some(GpuState::Healthy { idle_since }) => Some((*idle_since, g.clone())),
+                _ => None,
+            })
+            .collect();
+        idle.sort();
+        idle
+    }
+
+    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool, why: &str) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
         if constructions.is_empty() { return None; }
+        let seen = self.core.gpu_status_overlays().remove(gpu).unwrap_or_default();
+        tracing::info!(%gpu, ?constructions, why, gpu_free_mib = seen.nvml_free_bytes >> 20, reclaimable_mib = seen.varena_reclaimable_bytes >> 20,
+            host_ram_mib = seen.host_ram_used_bytes >> 20, "a worker lets go of loaded models");
         c.clear_loaded_constructions(constructions);
         if c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
@@ -1620,6 +1655,9 @@ impl Reactor {
                                 "varena_poisoned in residency_report".into(),
                             );
                             continue;
+                        }
+                        if let Some(w) = self.workers.get_mut(gpu).filter(|w| w.incarnation == worker_incarnation) {
+                            w.holds_ram = residency.resident_models.iter().filter(|m| m.holds_ram).map(|m| m.construction.clone()).collect();
                         }
                     }
                     if let CoreEvent::NcclUniqueIdMinted {
@@ -1815,12 +1853,12 @@ impl Reactor {
                         }
                     }
                 }
-                InboxMsg::ReleaseConstructions { pid, constructions, reply } => {
+                InboxMsg::ReleaseConstructions { pid, constructions, why, reply } => {
                     let matched: Vec<_> = self.workers.iter().filter(|(_, w)| w.pid == Some(pid)).collect();
                     let out = (!matched.is_empty()).then(|| matched.into_iter().filter_map(|(gpu, w)| {
                         let wait_confirm = w.client.as_ref().is_some_and(|c| !c.has_blocking_rpc())
                             && !self.core.has_suspended_parent_on_gpu(gpu);
-                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm)
+                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm, why)
                     }).collect());
                     let _ = reply.send(out);
                 }
@@ -1920,15 +1958,18 @@ impl Reactor {
                         self.fail_unservable_queued_jobs();
                     }
                 }
-                InboxMsg::EvictIdle { reply } => {
-                    let idle_gpus: Vec<PhysicalGpuId> = self.workers.keys()
-                        .filter(|g| {
-                            !self.core.has_suspended_parent_on_gpu(g)
-                                && matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. }))
-                        })
-                        .cloned().collect();
+                InboxMsg::ReleaseHostRam { reply } => {
+                    let step = self.idle_gpus().into_iter().find_map(|(_, gpu)| {
+                        let w = self.workers.get(&gpu)?;
+                        let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
+                        self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
+                    });
+                    let _ = reply.send(step);
+                }
+                InboxMsg::EvictIdle { why, reply } => {
                     let mut pending = Vec::new();
-                    for g in idle_gpus {
+                    for (_, g) in self.idle_gpus() {
                         let Some(w) = self.workers.get(&g) else { continue };
                         let Some(c) = &w.client else { continue };
                         let owner = WorkerLeaseOwner::Permanent { gpu: g.clone(), incarnation: w.incarnation };
@@ -1938,7 +1979,7 @@ impl Reactor {
                         set.extend(self.leases.unloading_constructions(&owner));
                         set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         let loaded: Vec<String> = set.into_iter().collect();
-                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true) {
+                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true, why) {
                             pending.push(confirm);
                         }
                     }
@@ -2717,6 +2758,7 @@ impl Reactor {
                         reader_thread: None,
                         exit_thread: None,
                         pending_nccl: None,
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: None,
                     },
@@ -2796,6 +2838,7 @@ impl Reactor {
                         reader_thread,
                         exit_thread,
                         pending_nccl: None,
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: spawned.reap_hook,
                     },
@@ -4854,7 +4897,7 @@ mod tests {
                     construction: "gpu-flux2".into(),
                     gpu: 0,
                     tier: ResidencyTier::Gpu,
-                    needs_load: false,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -5368,6 +5411,46 @@ mod tests {
         assert!(!poison.quiescent);
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
         assert_eq!(lease_counts(&writer), (0, 0));
+        sched.stop();
+    }
+
+    /// cr-514: a computer short of RAM gets back what idle workers say they hold of it, one per look, the longest idle
+    /// first, whatever the last one gave back. A model that holds none stays.
+    #[test]
+    fn a_computer_short_of_ram_lets_go_only_of_models_that_hold_it() {
+        use super::super::leases::test_helpers::{lease_counts, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let blob = |byte: u8| writer.lock().unwrap().handle().put_bytes(&vec![byte; 4096]).expect("put").sha256;
+        let (a, b) = (blob(0x77), blob(0x78));
+        let gpus = (0..2).map(|n| GpuDeviceInfo { gpu: gpu_id(n), ordinal: n, total_vram_bytes: 80 * GIB }).collect();
+        let spawner = MockSpawner::new();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let run = |id: u64, gpu: u32, model: &str, sha: &String| {
+            assert!(submit_c2_job(&sched, id, 1, vec![gpu_id(gpu)], make_leased_payload("run", model, BTreeSet::from([sha.clone()]), BTreeSet::new(), true), false).expect("run").ok);
+            assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
+        };
+        let report = |gpu: u32, model: &str, holds_ram: bool| sched.residency_report(gpu_id(gpu), 1, GpuResidency {
+            gpu: gpu_id(gpu), local_ordinal: gpu, worker_incarnation: 1, nvml_free_bytes: 70 * GIB,
+            resident_models: vec![ResidentModel { construction: model.into(), gpu, holds_ram, ..Default::default() }], ..Default::default()
+        });
+        let went = |gpu: u32, model: &str| Some((gpu_id(gpu), vec![model.to_owned()]));
+
+        (run(1, 0, "model-a", &a), run(2, 1, "model-b", &b));
+        (report(0, "model-a", false), report(1, "model-b", false));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (None, (2, 8192)), "neither holds any");
+        report(1, "model-b", true);
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)));
+
+        run(3, 1, "model-b", &b);
+        (report(0, "model-a", true), report(1, "model-b", true));
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(0, "model-a"), (2, 8192)), "gives nothing back");
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "so the next one goes");
+        (report(0, "model-a", true), report(1, "model-b", false));
+        assert_eq!(sched.release_host_ram(), None, "it was asked already");
         sched.stop();
     }
 

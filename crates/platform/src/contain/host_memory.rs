@@ -33,6 +33,17 @@ pub struct HostMemory {
     pub charged: i64,
 }
 
+impl HostMemory {
+    /// `available`, with the clean active cache counted in, as `MemAvailable` counts the host's: a checkpoint read twice fills a container with active pages, and nothing is short (cr-514).
+    pub fn room(&self) -> i64 {
+        if self.available < 0 {
+            return -1;
+        }
+        let room = self.available + self.active;
+        if self.mem_available < 0 { room } else { room.min(self.mem_available) }
+    }
+}
+
 /// Physical memory; -1 when unreadable.
 pub fn total() -> i64 {
     sys::total()
