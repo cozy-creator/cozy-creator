@@ -178,6 +178,8 @@ The output lane identifies a representation. A named recipe identifies the calle
 
 The Character workflow uses the same crop from the original photograph at every size. It passes the crop directly to the sheet generator and to background removal for the separate identity reference. The caller can supply a better original if the face is small. No super-resolution model runs implicitly.
 
+The expression sheet has two fixed panels, neutral at left and smiling at right. A supplied expression takes precedence. Only a missing expression is edited from the original head crop. Both missing expressions start independently from that crop. The typed result reports `neutral_generated` and `smile_generated` so callers can tell which panels were inferred. A conventional resize for the layout does not recover missing detail. The description uses the original photographs, so a generated turnaround or an inferred smile cannot redefine a person’s identity.
+
 ### Reusable results
 
 A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.

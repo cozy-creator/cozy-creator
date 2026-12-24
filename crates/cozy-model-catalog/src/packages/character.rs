@@ -56,7 +56,7 @@ const fn call(package: &'static str, function: &'static str, gpu: bool) -> CallS
 }
 const ASK: CallSpec = call("qwen4", "ask", true);
 const IMAGE: CallSpec = call("qwen-image-2", "image", true);
-const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"identity","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
+const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"identity","type":{"asset":"image"}},{"name":"description","type":"str"},{"name":"neutral_generated","type":"bool"},{"name":"smile_generated","type":"bool"}]}"#;
 const PICTURE: &str = r#"{"fields":[{"name":"image","type":{"asset":"image"}}]}"#;
 const ENTRIES: &[EntrypointSpec] = &[
     entrypoint_spec::<PrepareInput>(OutputKind::Multi)

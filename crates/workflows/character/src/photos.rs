@@ -121,9 +121,13 @@ pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views>
         }
         let region = crop_box(photo, found.head.ok_or_else(|| invalid(ONE_PERSON))?)?;
         let crop = req.spawn(CROP, region).await?;
+        // The sharpest head may show a different smile from the selected expression.
+        // Prefer a confirmed expression pick over an incidental match.
         match found.expression.trim().to_ascii_lowercase().as_str() {
-            "neutral" if neutral.is_none() => neutral = Some(crop.clone()),
-            "smile" if smile.is_none() => smile = Some(crop.clone()),
+            "neutral" if index == chosen.neutral || neutral.is_none() => {
+                neutral = Some(crop.clone())
+            }
+            "smile" if index == chosen.smile || smile.is_none() => smile = Some(crop.clone()),
             _ => {}
         }
         crops.push((index, crop));

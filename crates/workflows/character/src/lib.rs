@@ -14,6 +14,7 @@ use serde_json::json;
 use strassen::prelude::*;
 use strassen_model::{EntrypointPrepareHints, TypedEntrypointPackage, TypedPrepareCtx};
 
+mod expressions;
 mod photos;
 
 #[derive(Debug, Clone, Serialize, Deserialize, WireSchema)]
@@ -23,6 +24,10 @@ pub struct Sheets {
     /// Original photographic crop, independent of generated expression panels.
     pub identity: Image,
     pub description: String,
+    /// True only if the left panel was inferred from a different expression.
+    pub neutral_generated: bool,
+    /// True only if the right panel was inferred from a different expression.
+    pub smile_generated: bool,
 }
 
 fn invalid(reason: impl ToString) -> AuthorError {
@@ -78,7 +83,7 @@ async fn draw(
     images: &[String],
     text: &str,
     seed: Option<u64>,
-    ratio: &str,
+    megapixels: f64,
     edit: bool,
 ) -> Result<Image> {
     let references: Vec<_> = images
@@ -93,7 +98,7 @@ async fn draw(
         .collect();
     let input = ImageInput::from_wire_value(json!({
         "prompt": { "text": text, "references": references },
-        "aspect_ratio":ratio, "megapixels":4.0, "seed":seed
+        "aspect_ratio":"1:1", "megapixels":megapixels, "seed":seed
     }))
     .map_err(invalid)?;
     req.spawn(qwen_image_2::IMAGE, input).await
@@ -102,48 +107,12 @@ async fn draw(
 #[entrypoint(package = "_/character")]
 async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let photos = photos::select(req, input.images.len()).await?;
-    let head = photos.head.staged_ref();
+    let originals = [photos.wide.clone(), photos.head.staged_ref()];
     req.stage("Generating front and back");
-    let body = draw(
-        req,
-        &[photos.wide.clone(), head.clone()],
-        TURNAROUND,
-        input.seed,
-        "1:1",
-        false,
-    )
-    .await?;
-    req.stage("Generating expressions");
-    let mut views = vec![head];
-    let mut label = |evidence: &Option<Image>| {
-        evidence.as_ref().map(|photo| {
-            if photo.content_digest() == photos.head.content_digest() {
-                return 1;
-            }
-            views.push(photo.staged_ref());
-            views.len()
-        })
-    };
-    let smile = label(&photos.smile);
-    let neutral = label(&photos.neutral);
-    let poses = match (smile, neutral) {
-        (Some(a), Some(b)) if a != b => {
-            format!("The real smile is in <image{a}>. The relaxed expression is in <image{b}>. ")
-        }
-        _ => String::new(),
-    };
-    views.push(body.staged_ref());
-    let face = draw(
-        req,
-        &views,
-        &format!("{PORTRAITS} {poses}"),
-        input.seed,
-        "3:2",
-        false,
-    )
-    .await?;
+    let body = draw(req, &originals, TURNAROUND, input.seed, 4.0, false).await?;
+    let face = expressions::sheet(req, &photos, input.seed).await?;
     req.stage("Describing the appearance");
-    let description = match ask(req, &[body.staged_ref(), face.staged_ref()], DESCRIBE).await {
+    let description = match ask(req, &originals, DESCRIBE).await {
         Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
         Err(err) => {
             req.check_cancelled()?;
@@ -171,6 +140,8 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
         body,
         face,
         description,
+        neutral_generated: photos.neutral.is_none(),
+        smile_generated: photos.smile.is_none(),
     })
 }
 
@@ -192,7 +163,7 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
         &[body.staged_ref(), face.staged_ref()],
         &text,
         input.seed,
-        "1:1",
+        4.0,
         true,
     )
     .await
@@ -220,6 +191,4 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
 
 const TURNAROUND: &str = "Studio catalog photograph. Two head-to-toe views of exactly one adult in a single seamless picture, facing the lens at left and directly away at right. The person at left stands square to camera, head upright and level, eyes straight at lens, relaxed cheeks, closed lips at rest. Both hands open, arms a little clear of the sides, feet shoulder width, both soles on the same ground. Both bodies the same height. The head detail in <image2> shows this person's identity. Copy their actual facial proportions, skin texture, hairline, color and age. Take their clothing and build from <image1>. Pose them afresh, remove props and scenery, create a light gray photo studio with soft even light. Full shoes and top of head visible. No extra figures, details, lettering or borders.";
 
-const PORTRAITS: &str = "Two equal studio portraits of one person side by side in a single horizontal image. Both portraits face the camera directly with a level head, the same scale, even lighting and a plain light gray background. Use <image1> for precise identity and the last picture for appearance. Keep the entire hair, chin, neck and clothed shoulders visible on both sides. Match the person's age, skin texture, natural asymmetry and visible tooth spacing. Left portrait has a relaxed neutral face with lips together. Right portrait has the person's natural broad smile with teeth visible and cheeks raised. Exactly two views. No extra faces, borders, words, props or profile views.";
-
-const DESCRIBE: &str = "These two reference sheets show one character. In under 65 words describe distinguishing facial features, hair, build and clothing for use in other scenes. Omit uncertain details, background, expression, poses, props and page layout. Plain prose only.";
+const DESCRIBE: &str = "The two photographs show one person. Use the wide view for clothing and the close-up for face details. In under 65 words describe distinguishing facial features, hair, build and clothing for use in other scenes. Omit uncertain details, background, expression, poses, props and page layout. Plain prose only.";
