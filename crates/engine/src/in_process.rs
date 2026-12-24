@@ -379,9 +379,15 @@ impl InProcessHost {
                 crate::machine::lifecycle::Jobs { working, ended_ms },
                 lifecycle.epoch(),
             );
-            let (holding, executions) = (lifecycle.clone(), service.engine.clone());
+            let holding = lifecycle.clone();
             service.hold_while(move || holding.holding());
-            lifecycle.on_change(move || executions.notify_activity());
+            // Weak: a log follower keeps the lifecycle past the stop, which waits for whatever holds the engine's store.
+            let executions = Arc::downgrade(&service.engine);
+            lifecycle.on_change(move || {
+                if let Some(executions) = executions.upgrade() {
+                    executions.notify_activity();
+                }
+            });
 
             let updates = crate::machine::update::Updates::open(
                 paths.clone(),
@@ -2860,7 +2866,7 @@ mod tests {
             config: config.clone(),
             actor_public_key,
             enable_webrtc: false,
-            enable_remote_listener: false,
+            enable_remote_listener: true,
             on_restart: None,
             on_idle_stop: None,
         };
@@ -2895,6 +2901,12 @@ mod tests {
         }
         assert!(machine.get_workflow("wf-ended").await.unwrap().status.is_terminal());
         machine.create_workflow(workflow("wf-running", "(loop $s (br $s))")).await.unwrap();
+        // An open follower of its log, and another computer's connection that never signs in, don't keep it from stopping either.
+        let _log = machine.follow_log("engine", 1, None).await.unwrap();
+        host.create_pair_offer(v1::PairOfferRequest { tier: v1::PeerTier::Compute, ttl_secs: Some(300), machine_name: None }).unwrap();
+        let port = host.reach().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+        let leaf = host.live().unwrap().identity.cert_der.to_vec();
+        let _connection = crate::machine::probe::connect(port, &leaf).await.expect("the listener answers");
 
         // Its own thread: a stop that never ends fails this test instead of hanging it.
         let (stopped, stop) = std::sync::mpsc::channel();
