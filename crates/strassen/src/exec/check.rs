@@ -4,7 +4,7 @@
 //! transfer AND complete descriptor, reservation backing, weight-key, kernel-legality, node
 //! coverage, generation, and physical-tiling integrity before device preparation:
 //! 1. Graph fingerprint, target identity, and exact `VmmReservation` backing bounds for every
-//!    `ArenaSlice`, pinned weight, pinned prefix block, and `WeightH2D` staging/ring slot.
+//!    `ArenaSlice`, pinned weight, resident block, and `WeightH2D` staging/ring slot.
 //! 2. Exact `(slot, key, bytes, encoding)` weight bindings on every `WeightH2D` and `ComputeNode`
 //!    against `OpGraph` (catches swapping two same-size weight keys or mismatched encodings).
 //! 3. Legal kernel selection for every `ComputeNode` against `KERNEL_TABLE`, `plan.target`,
@@ -569,7 +569,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         )?;
     }
 
-    // Verify pinned non-block weights and pinned prefix blocks fit strictly in their reservations.
+    // Verify pinned non-block weights and resident blocks fit strictly in their reservations.
     if graph.pinned_weight_bytes > pinned_non_block_backing {
         return Err(CheckError::BackingOutOfBounds {
             context: "graph.pinned_weight_bytes".to_owned(),
@@ -577,16 +577,13 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
             reservation_bytes: pinned_non_block_backing,
         });
     }
-    if plan.pinned_prefix_blocks > graph.blocks.len() {
+    let blocks = graph.blocks.len();
+    if !plan.streamed_blocks.is_sorted_by(|a, b| a < b) || plan.streamed_blocks.last().is_some_and(|&at| at >= blocks) {
         return Err(CheckError::InvalidVmmReservation {
-            context: format!(
-                "pinned_prefix_blocks {} exceeds graph.blocks len {}",
-                plan.pinned_prefix_blocks,
-                graph.blocks.len()
-            ),
+            context: format!("streamed blocks {:?} of {blocks} are not in order", plan.streamed_blocks),
         });
     }
-    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+    for block in plan.resident_blocks(graph) {
         if block.weight_bytes > 0 {
             let backed = pinned_block_backing.get(&block.id).copied().unwrap_or(0);
             if block.weight_bytes > backed {
@@ -604,7 +601,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     for w in &graph.pinned_weights {
         pinned_weight_set.insert(weight_identity(w));
     }
-    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+    for block in plan.resident_blocks(graph) {
         for w in &block.weights {
             pinned_weight_set.insert(weight_identity(w));
         }

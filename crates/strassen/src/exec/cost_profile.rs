@@ -474,6 +474,9 @@ impl RunCostTracker {
             return;
         }
         let ns = nanos(elapsed);
+        if self.compute_start.is_some() {
+            self.in_flight_h2d_ns = self.in_flight_h2d_ns.saturating_add(ns);
+        }
         if bytes == 0 || ns == 0 {
             return;
         }
@@ -481,9 +484,6 @@ impl RunCostTracker {
         self.h2d.1 = self.h2d.1.saturating_add(ns);
         if kind != H2dTransferKind::Unknown {
             self.h2d.2 = kind;
-        }
-        if self.compute_start.is_some() {
-            self.in_flight_h2d_ns = self.in_flight_h2d_ns.saturating_add(ns);
         }
     }
 
@@ -714,13 +714,13 @@ mod tests {
             .plans
             .remove(0);
         let want = PartialResidentPin {
-            pinned_prefix_blocks: 1,
-            tail_ring_slots: 2,
+            resident_blocks: 1,
+            ring_slots: 2,
         };
         assert_eq!(fp_p.residency_mode, want);
         assert!(
             fp_p.estimated_transfer_stall_ms < 1e-6
-                && (sp_p.estimated_transfer_stall_ms - 108.0).abs() < 1e-3
+                && (sp_p.estimated_transfer_stall_ms - 104.0).abs() < 1e-3
         );
 
         let shared = Arc::new(Mutex::new(st));

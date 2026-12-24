@@ -3299,6 +3299,24 @@ impl WeightByteSource for CheckpointWeightStore {
         Ok(Some(out))
     }
 
+    fn weight_origin(&self, weight: &WeightRef) -> Option<(String, String)> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if st.matching_adapters(weight).is_some() {
+            return None;
+        }
+        let (checkpoint, at) = match &st.get(&weight.slot, &weight.key)?.source {
+            EntrySource::RawLocation { checkpoint, location } => (checkpoint, location),
+            EntrySource::PackedEncoded { checkpoint, parts, .. } => (checkpoint, &parts.first()?.location),
+            EntrySource::FileSlice { path, file, offset, .. } => {
+                let now = file.metadata().ok()?;
+                let version = format!("{}:{}:{:?}", path.display(), now.len(), now.modified().ok()?);
+                return Some((version, offset.to_string()));
+            }
+            EntrySource::Inline(_) => return None,
+        };
+        Some((checkpoint.id().sha256.to_string(), format!("{}+{}", at.chunk, at.offset)))
+    }
+
     fn load_weight_file_slices_for_ref(
         &self,
         weight: &WeightRef,

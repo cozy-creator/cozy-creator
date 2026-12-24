@@ -3670,7 +3670,8 @@ pub mod varena_bind {
         VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
     };
     use crate::cuda_ffi::{
-        CuDevicePtr, CudaBlockGraphRuntime, PinnedHostBuf, StreamHandle,
+        CuDevicePtr, CudaBlockGraphRuntime, CudaDriver, InitProof, PinnedHostBuf, RawUninitPinnedHostBuf, StreamHandle,
+        UninitByteSlice,
     };
     use crate::{Error, Result};
 
@@ -3922,6 +3923,31 @@ pub mod varena_bind {
     /// returning exact bytes released back to the OS and [`super::GlobalPinnedHostBudget`].
     pub fn clear_shared_pinned_host_weight_cache() -> usize {
         global_shared_pinned_host_weight_cache().clear()
+    }
+
+    /// The page-locked copy of a weight that is copied to the card in every step. If there is none, `read` fills one, or
+    /// `None` when RAM has no room for it after other models' idle copies have left.
+    pub(crate) fn page_locked_copy<E>(
+        driver: &Arc<CudaDriver>,
+        key: SharedPinnedRegionKey,
+        read: Option<impl FnOnce(UninitByteSlice<'_>) -> std::result::Result<InitProof, E>>,
+    ) -> std::result::Result<Option<Arc<PinnedHostBuf>>, E> {
+        let cache = global_shared_pinned_host_weight_cache();
+        if let Some(held) = cache.get(&key, None) {
+            return Ok(Some(held.pinned_buf()));
+        }
+        let Some(read) = read else { return Ok(None) };
+        let (bytes, model) = (key.byte_len, key.checkpoint_digest.clone());
+        let room = || {
+            let budget = super::global_pinned_host_budget();
+            RawUninitPinnedHostBuf::try_alloc_budgeted(Arc::clone(driver), bytes, budget).ok().flatten()
+        };
+        let made_way = || super::evict_pinned_host_slabs_to_fit_excluding(bytes, Some(&model)) > 0;
+        let Some(room) = room().or_else(|| made_way().then(room).flatten()) else { return Ok(None) };
+        let (buf, ()) = room.try_init_proven(|empty| Ok(((), read(empty)?)))?;
+        let buf = Arc::new(buf);
+        cache.insert(key, None, model, CachedPinnedBacking::Owned(Arc::clone(&buf)));
+        Ok(Some(buf))
     }
 
     pub(super) fn prune_shared_pinned_host_weight_cache_if_init() {

@@ -1641,7 +1641,7 @@ impl ExecBackend for CpuRefBackend {
         self.arena = vec![0u8; arena_len];
         self.total_device_allocations = self.total_device_allocations.saturating_add(1);
 
-        // Provision pinned non-block weights + pinned prefix blocks, failing loudly before Ready
+        // Provision pinned non-block weights + resident blocks, failing loudly before Ready
         // if any required weight is absent (`#5259` MF3 / MF9).
         self.pinned_weights.clear();
         for w in &graph.pinned_weights {
@@ -1656,7 +1656,7 @@ impl ExecBackend for CpuRefBackend {
             self.pinned_weights.insert(key, bytes.clone());
             self.total_device_allocations = self.total_device_allocations.saturating_add(1);
         }
-        for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+        for block in plan.resident_blocks(graph) {
             for w in &block.weights {
                 let key = (w.slot.clone(), w.key.clone());
                 let bytes = self
@@ -3171,7 +3171,7 @@ mod tests {
     }
 
     /// 1P Criterion #4: 50-block H3-shaped model (~40 GiB weights) on 32 GiB GPU picks
-    /// `PartialResidentPin`, pinning ~34 blocks permanently and streaming only ~16 tail blocks
+    /// `PartialResidentPin`, keeping ~34 blocks and streaming only ~16
     /// (~3x-4x less H2D movement than naive LRU!), and `FullResident` moves 0 B warm-to-warm.
     #[test]
     fn test_memory_movement_50_block_h3_picks_partial_resident_pin_and_full_resident_moves_zero() {
@@ -3227,19 +3227,16 @@ mod tests {
         let primary = ladder.primary().expect("primary tier");
 
         let pinned_k = match primary.residency_mode {
-            ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks,
-                tail_ring_slots,
-            } => {
-                assert_eq!(tail_ring_slots, 2);
-                pinned_prefix_blocks
+            ResidencyMode::PartialResidentPin { resident_blocks, ring_slots } => {
+                assert_eq!(ring_slots, 2);
+                resident_blocks
             }
             other => panic!("expected PartialResidentPin on 32 GiB for 50-block model, got {other:?}"),
         };
 
         assert!(
             (33..=37).contains(&pinned_k),
-            "expected ~34-36 permanently pinned prefix blocks on 32 GiB, got {pinned_k}"
+            "expected ~34-36 resident blocks on 32 GiB, got {pinned_k}"
         );
 
         let naive_lru_bytes_per_step = 50 * block_weight_bytes;
@@ -3660,25 +3657,15 @@ mod tests {
 
     /// Codex Counterexample #1 (`design/strassen-model-cutover.md`):
     /// - Nonmonotonic aligned blocks `[2, 16, 2, 2, 2]` MiB in a `22 MiB` weight window MUST
-    ///   discover `PartialResidentPin { pinned_prefix_blocks: 2, tail_ring_slots: 2 }`
-    ///   (`2 + 16 + 2*2 = 22 MiB`) instead of stopping at `k = 1` (`2 + 2*16 = 34 MiB`).
+    ///   discover `PartialResidentPin { resident_blocks: 2, ring_slots: 2 }`
+    ///   (`2 + 16 + 2*2 = 22 MiB`).
     /// - Under a `32 MiB` weight window, `FullResident` needs `24 MiB`; `PlanLadder.plans` MUST be
     ///   strictly decreasing in `peak_total_vram_bytes` (a `32 MiB` two-slot streaming plan must
     ///   NEVER be emitted as a lower-memory retry below the `24 MiB` `FullResident` plan!).
     #[test]
     fn test_codex_counterexample_1_nonmonotonic_prefix_fit_and_strictly_decreasing_ladder() {
-        use crate::exec::planner::find_max_pinned_prefix;
-
         const MIB: u64 = 1024 * 1024;
         let block_sizes_mib: [u64; 5] = [2, 16, 2, 2, 2];
-        let block_vmm: Vec<u64> = block_sizes_mib.iter().map(|&m| m * MIB).collect();
-
-        // Direct suffix-max scan proves k = 2 fits in 22 MiB even though k = 1 costs 34 MiB.
-        assert_eq!(
-            find_max_pinned_prefix(&block_vmm, 22 * MIB, 2).expect("prefix scan"),
-            2,
-            "suffix-max scan must skip k=1 (34 MiB) and find k=2 (22 MiB)"
-        );
 
         // Build concrete 5-block graph with aligned block weights [2, 16, 2, 2, 2] MiB and a
         // small 2 MiB activation arena window.
@@ -3726,10 +3713,10 @@ mod tests {
         assert_eq!(
             primary_22.residency_mode,
             ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks: 2,
-                tail_ring_slots: 2,
+                resident_blocks: 2,
+                ring_slots: 2,
             },
-            "expected PartialResidentPin(k=2, tail=2) in 22 MiB weight window"
+            "expected PartialResidentPin(k=2, slots=2) in 22 MiB weight window"
         );
         assert_eq!(primary_22.peak_total_vram_bytes, arena_vmm + 22 * MIB);
         verify_schedule(&graph, primary_22).expect("PartialResidentPin(k=2) schedule must verify");
