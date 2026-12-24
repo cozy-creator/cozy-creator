@@ -461,7 +461,7 @@ typedef struct StrassenGgmlTopkMoeDesc {
 } StrassenGgmlTopkMoeDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (248 slots)
+ * C-ABI kernel prototypes (251 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -1143,6 +1143,12 @@ STRASSEN_EXPORT CuResult strassen_ggml_ssm_conv(const StrassenGgmlSsmConvDesc* d
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlSsmConvState", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_ssm_conv_state(const StrassenGgmlSsmConvStateDesc* desc, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlMulMatVecF", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,f16,bf16", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_mul_mat_vec_f(const void* weight, int32_t weight_type, const void* x, int32_t x_type, float* out, int32_t cols, int32_t rows, int32_t batch, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenGgmlRmsNorm", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,bf16", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_ggml_rms_norm(const void* x, int32_t x_type, const float* weight_opt, int32_t weight_rows, void* out, int32_t cols, int32_t rows, int32_t batch, float eps, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenGgmlTopKF32", unit = "shims/ggml_cuda_bridge.cu", group = "ggml", precision = "fast_math", sm = "all", os = "all", domain = "f32,i32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ggml_top_k_f32(const float* x, int32_t* ids, int32_t ncols, int32_t nrows, int32_t k, void* scratch, size_t scratch_bytes, cudaStream_t stream);
 
@@ -1491,12 +1497,14 @@ STRASSEN_BUNDLE_FIELD(mmid_plan, strassen_ggml_mmid_plan, true)
 STRASSEN_BUNDLE_FIELD(mmq, strassen_ggml_mmq, true)
 STRASSEN_BUNDLE_FIELD(mmq_workspace_bytes, strassen_ggml_mmq_workspace_bytes, true)
 STRASSEN_BUNDLE_FIELD(mmvq, strassen_ggml_mmvq, true)
+STRASSEN_BUNDLE_FIELD(mul_mat_vec_f, strassen_ggml_mul_mat_vec_f, true)
 STRASSEN_BUNDLE_FIELD(qsa_build_mask_from_topk, strassen_ggml_qsa_build_mask_from_topk, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_and_pool_norm, strassen_ggml_qsa_scatter_and_pool_norm, true)
 STRASSEN_BUNDLE_FIELD(qsa_scatter_pooled, strassen_ggml_qsa_scatter_pooled, true)
 STRASSEN_BUNDLE_FIELD(qsa_sparse_mask, strassen_ggml_qsa_sparse_mask, true)
 STRASSEN_BUNDLE_FIELD(quantize_mmq_q8_1, strassen_ggml_quantize_mmq_q8_1, true)
 STRASSEN_BUNDLE_FIELD(quantize_q8_1, strassen_ggml_quantize_q8_1, true)
+STRASSEN_BUNDLE_FIELD(rms_norm, strassen_ggml_rms_norm, true)
 STRASSEN_BUNDLE_FIELD(rms_norm_q8_1, strassen_ggml_rms_norm_q8_1, true)
 STRASSEN_BUNDLE_FIELD(rope, strassen_ggml_rope, true)
 STRASSEN_BUNDLE_FIELD(set_kv_max, strassen_ggml_set_kv_max, true)

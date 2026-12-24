@@ -14745,6 +14745,55 @@ impl StrassenKernelOps {
         })
     }
 
+    /// `batch` rows, at most 8, times a dense `[rows, cols]` weight; the result is F32. `x` is F32, or BF16 like the weight. Types are `GgmlType`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_mul_mat_vec_f(
+        &self,
+        (weight, weight_type): (CuDevicePtr, i32),
+        (x, x_type): (CuDevicePtr, i32),
+        out: CuDevicePtr,
+        cols: i32,
+        rows: i32,
+        batch: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies `[rows, cols]` weights, `[batch, cols]` `x` and `[batch, rows]` F32 `out`.
+        check_cu("strassen_ggml_mul_mat_vec_f", unsafe {
+            (g.mul_mat_vec_f)(
+                weight as _,
+                weight_type,
+                x as _,
+                x_type,
+                out as _,
+                cols,
+                rows,
+                batch,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// RMS norm over the last of `[batch, rows, cols]`, times an F32 weight of one row or one for each of `rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_rms_norm(
+        &self,
+        x: CuDevicePtr,
+        x_type: i32,
+        weight: Option<(CuDevicePtr, i32)>,
+        out: CuDevicePtr,
+        [batch, rows, cols]: [i32; 3],
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let g = self.require_ggml()?;
+        let (weight, weight_rows) = weight.map_or((std::ptr::null(), 0), |(w, rows)| (w as *const f32, rows));
+        // SAFETY: Caller supplies `x` and `out` of that shape and type, and `[weight_rows, cols]` F32 weights.
+        check_cu("strassen_ggml_rms_norm", unsafe {
+            (g.rms_norm)(x as _, x_type, weight, weight_rows, out as _, cols, rows, batch, eps, stream.raw())
+        })
+    }
+
     /// Launch quantized or dense embedding row gather (`get_rows`).
     #[allow(clippy::too_many_arguments)]
     pub fn ggml_get_rows(

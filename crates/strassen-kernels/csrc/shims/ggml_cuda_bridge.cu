@@ -1898,6 +1898,32 @@ STRASSEN_EXPORT int strassen_ggml_top_k_f32(
     });
 }
 
+STRASSEN_EXPORT int strassen_ggml_mul_mat_vec_f(
+        const void * weight, int32_t weight_type, const void * x, int32_t x_type, float * out,
+        int32_t cols, int32_t rows, int32_t batch, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        // Both are read in pairs.
+        const auto aligned = [](const void * p) { return p && reinterpret_cast<uintptr_t>(p) % 8 == 0; };
+        if (!aligned(weight) || !aligned(x) || !out || cols <= 0 || cols % 2 != 0 || rows <= 0 || batch <= 0 || batch > 8) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return strassen_ggml::launch_mul_mat_vec_f(
+            weight, static_cast<ggml_type>(weight_type), x, static_cast<ggml_type>(x_type), out, cols, rows, batch, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_rms_norm(
+        const void * x, int32_t x_type, const float * weight, int32_t weight_rows, void * out,
+        int32_t cols, int32_t rows, int32_t batch, float eps, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!x || !out || cols <= 0 || rows <= 0 || batch <= 0 || (weight && weight_rows != 1 && weight_rows != rows)) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return strassen_ggml::launch_rms_norm(
+            x, static_cast<ggml_type>(x_type), weight, weight_rows, out, cols, rows, batch, eps, stream);
+    });
+}
+
 STRASSEN_EXPORT int strassen_ggml_get_rows(
         const void * src0, int32_t src0_type, const int32_t * ids, void * dst, int32_t dst_type,
         int64_t ne00, size_t nb01, size_t nb02, size_t nb03,

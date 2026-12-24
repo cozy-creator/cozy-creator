@@ -137,7 +137,9 @@ set(_ggml_required
     "${GGML_DIR}/src/ggml-impl.h"
     "${GGML_DIR}/src/ggml-common.h"
     "${GGML_CUDA_DIR}/common.cuh"
+    "${GGML_CUDA_DIR}/mmvf.cu"
     "${GGML_CUDA_DIR}/mmvq.cu"
+    "${GGML_CUDA_DIR}/norm.cu"
     "${GGML_CUDA_DIR}/quantize.cu"
     "${GGML_CUDA_DIR}/mmq.cuh"
     "${GGML_CUDA_DIR}/mmid.cu"
@@ -367,7 +369,7 @@ sk_apply_common(sk_upstream 17 FALSE)
 # Compiled with ggml's exact flags (`-use_fast_math -extended-lambda`, C++17, `/Zc:preprocessor` on MSVC),
 # cleanly isolated from Cozy's IEEE/C++20/spill gates (`sk_exact`, `sk_adapted`).
 # Each unmodified upstream `.cu` with `static` launchers (`mmvq.cu`, `gated_delta_net.cu`, `ssm-conv.cu`,
-# `topk-moe.cu`, `rope.cu`, `top-k.cu`) is `#include`d ONCE inside its dedicated Cozy wrapper TU under `csrc/shims/ggml/`;
+# `topk-moe.cu`, `rope.cu`, `top-k.cu`, `mmvf.cu`, `norm.cu`) is `#include`d ONCE inside its dedicated Cozy wrapper TU under `csrc/shims/ggml/`;
 # standalone upstream `.cu` files are compiled directly from `${GGML_CUDA_DIR}` preserving upstream's directory layout.
 set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/quantize.cu"
@@ -378,7 +380,9 @@ set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/dsv4-hc.cu"
     "${GGML_CUDA_DIR}/lightning-indexer.cu"
     "${CSRC_DIR}/shims/ggml_cuda_stubs.cpp"
+    "${CSRC_DIR}/shims/ggml/mmvf_inst.cu"
     "${CSRC_DIR}/shims/ggml/mmvq_inst.cu"
+    "${CSRC_DIR}/shims/ggml/norm_inst.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q4_0.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q4_1.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q5_0.cu"
