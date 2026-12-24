@@ -690,7 +690,9 @@ impl<'s> Path<'s> {
                     ways = ways.into_iter().filter_map(Way::on).collect();
                 }
                 if ended {
-                    on = (!ways.is_empty()).then(|| Self { at: At::Value(ways), ..self.clone() });
+                    // While the call still needs a parameter this is the value's end, or a model that forgot one couldn't end the call.
+                    let whole = self.rules().is_none_or(|(_, rules)| json_schema::may_end(rules, &self.given));
+                    on = (whole && !ways.is_empty()).then(|| Self { at: At::Value(ways), ..self.clone() });
                     let span = self.spans.last_mut()?;
                     span.end = span.start.max(self.read - VALUE_END.len());
                     At::Next("\n", Then::Parameter)
@@ -1111,6 +1113,11 @@ mod tests {
             assert_eq!(made("a\n</parameter>\n<parameter=to>\nme"), Some(json!({"note": "a", "to": "me"})));
             assert_eq!(made("a\n</parameter>\n<parameter=cwd>\n/"), None);
             assert_eq!(made("a\n</parameter>\n<parameter=note>\nb"), None);
+            // A model that forgot one the call needs is led to it.
+            let begun = |name: &str, parameter: &str| format!("{CALL}\n<function={name}>\n<parameter={parameter}>\na\n</parameter>\n");
+            for (written, may) in [(begun("save", "note") + "</", true), (begun("save", "to") + "</", false), (begun("save", "to") + "<parameter=note>", true)] {
+                assert_eq!(calls.begin(None).with(written.as_bytes(), true).is_some(), may, "{form:?}: {written}");
+            }
         }
     }
 
@@ -1353,6 +1360,7 @@ mod tests {
                     continue;
                 }
                 let next = match (&read.0[0].at, dice.below(8)) {
+                    _ if step >= free && !tokens && read.closes() => CALL_END.as_bytes(),
                     (At::Next(left, _), _) => left.as_bytes(),
                     (_, 0) => &[dice.below(256) as u8][..],
                     _ if step < free && dice.below(2) == 0 => other[dice.below(other.len())].as_bytes(),
