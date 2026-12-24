@@ -5097,7 +5097,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
-        let mut base_bytes = vec![0u8; 4096];
+        let mut base_bytes = vec![0u8; 4096 * 2];
         let base_chunk = store.put_bytes(&base_bytes).unwrap();
         let make_t = |key: &str, dtype: Dtype, shape: Vec<u64>, offset: u64, length: u64| Tensor {
             key: key.into(),
@@ -5111,7 +5111,7 @@ mod tests {
             config: Config::new(),
             tensors: vec![
                 make_t("transformer_blocks.0.attn.to_q.weight", Dtype::BF16, vec![2, 2], 0, 8),
-                make_t("transformer_blocks.0.attn.to_k.weight", Dtype::BF16, vec![2, 2], 64, 8),
+                make_t("transformer_blocks.0.attn.to_k.weight", Dtype::BF16, vec![2, 2], 4096, 8),
             ],
             ..Default::default()
         };
@@ -5124,7 +5124,7 @@ mod tests {
             base_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         for (i, v) in [3.0f32, 4.0].into_iter().enumerate() {
-            base_bytes[64 + i * 4..64 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            base_bytes[4096 + i * 4..4096 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
         let plate_chunk = store.put_bytes(&base_bytes).unwrap();
         let mut plate_cfg = Config::new();
@@ -5141,9 +5141,9 @@ mod tests {
             config: plate_cfg,
             tensors: vec![
                 make_t("plates.minimax_h3.transformer_blocks.0.attn.to_q.lora_A.weight", Dtype::F32, vec![1, 2], 0, 8),
-                make_t("plates.minimax_h3.transformer_blocks.0.attn.to_q.lora_B.weight", Dtype::F32, vec![2, 1], 64, 8),
+                make_t("plates.minimax_h3.transformer_blocks.0.attn.to_q.lora_B.weight", Dtype::F32, vec![2, 1], 4096, 8),
                 make_t("h3_plate.transformer_blocks.0.attn.to_k.lora_A.weight", Dtype::F32, vec![1, 2], 0, 8),
-                make_t("h3_plate.transformer_blocks.0.attn.to_k.lora_B.weight", Dtype::F32, vec![2, 1], 64, 8),
+                make_t("h3_plate.transformer_blocks.0.attn.to_k.lora_B.weight", Dtype::F32, vec![2, 1], 4096, 8),
             ],
             ..Default::default()
         };
