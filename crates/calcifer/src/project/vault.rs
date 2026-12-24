@@ -4657,7 +4657,10 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
                     if hash(&from)? != hash(&to)? { return Err(error("vault_database", "frozen project database copy did not verify")); }
                 } else {
                     let conn = rusqlite::Connection::open_with_flags(&from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| error("vault_database", format!("open source snapshot: {e}")))?;
-                    conn.backup(rusqlite::MAIN_DB, &to, rusqlite::backup::NO_PROGRESS).map_err(|e| error("vault_database", format!("backup project snapshot: {e}")))?;
+                    conn.backup(rusqlite::MAIN_DB, &to, rusqlite::backup::NO_PROGRESS).map_err(|e| {
+                        let (os, code) = (std::io::Error::last_os_error(), e.sqlite_error().map_or(0, |e| e.extended_code));
+                        error("vault_database", format!("copy {}: {e} (SQLite {code}, last system error: {os})", relative.display()))
+                    })?;
                     progress.copied(fs::metadata(&to).map_err(io)?.len());
                 }
                 // Leave a self-contained database, not a WAL header that needs a writable SHM
