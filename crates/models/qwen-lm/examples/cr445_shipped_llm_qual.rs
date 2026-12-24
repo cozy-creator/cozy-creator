@@ -92,6 +92,7 @@ struct CliArgs {
     dump_logits_32: Option<PathBuf>,
     out_json: Option<PathBuf>,
     experts: Option<usize>,
+    draft: bool,
     prompts: Vec<String>,
 }
 
@@ -108,6 +109,7 @@ fn parse_cli() -> Result<CliArgs, String> {
         dump_logits_32: None,
         out_json: None,
         experts: None,
+        draft: false,
         prompts: Vec::new(),
     };
     let mut i = 0;
@@ -142,6 +144,7 @@ fn parse_cli() -> Result<CliArgs, String> {
                 let count = next(&raw, &mut i, "--experts")?.parse();
                 args.experts = Some(count.map_err(|e| format!("invalid --experts: {e}"))?);
             }
+            "--draft" => args.draft = true,
             "--prompts" => {
                 let text = std::fs::read(next(&raw, &mut i, "--prompts")?).map_err(|e| e.to_string())?;
                 args.prompts = serde_json::from_slice(&text).map_err(|e| format!("invalid --prompts: {e}"))?;
@@ -420,7 +423,7 @@ fn ask_with_experts(
         let opts = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens,
-            draft: DraftPolicy::Off,
+            draft: if args.draft { DraftPolicy::Force(2) } else { DraftPolicy::Off },
             ..GenerateOptions::default()
         };
         let before = expert_copies(host.session());
@@ -450,7 +453,7 @@ fn ask_with_experts(
             moved[1],
         );
         serde_json::json!({
-            "experts": experts, "prompt": i, "prompt_tokens": ids.len(), "tokens": out.tokens, "text": out.text,
+            "experts": experts, "proposed": out.usage.drafted, "kept": out.usage.accepted, "prompt": i, "prompt_tokens": ids.len(), "tokens": out.tokens, "text": out.text,
             "first_ms": first_ms, "tok_s": tok_s, "load_s": load_s, "gpu_bytes": sample_nvml_process_bytes(engine),
             "copied_picked_bytes": moved, "prompt_copied_picked_bytes": prompt_moved,
         })
