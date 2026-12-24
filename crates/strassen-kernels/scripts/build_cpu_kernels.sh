@@ -25,4 +25,6 @@ if [ "$(uname -s)" = Linux ]; then
     [ "$exported" = strassen_cpu_kernels ] || { echo "error: $library exports: $exported" >&2; exit 1; }
     needed="$(readelf -d "$library" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -vE '^(libc|libm|libdl|libpthread|ld-linux-x86-64)\.so' || true)"
     [ -z "$needed" ] || { echo "error: $library needs: $needed" >&2; exit 1; }
+    # In the pinned image this is 2.28 or older, as for cozy itself.
+    echo "needs $(objdump -T "$library" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
 fi

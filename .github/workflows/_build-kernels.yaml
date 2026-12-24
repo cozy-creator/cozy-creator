@@ -156,9 +156,11 @@ jobs:
           abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --print-abi-version)"
 
           linux_cuda_image="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cuda_container_image)"
+          linux_cpu_image="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml linux cpu_container_image)"
           windows_runner="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml windows runner)"
           macos_runner="$(toml_get crates/strassen-kernels/TOOLCHAIN-PINS.toml macos runner)"
           [ -n "$linux_cuda_image" ] || { echo "::error::missing [linux].cuda_container_image in TOOLCHAIN-PINS.toml"; exit 1; }
+          [ -n "$linux_cpu_image" ] || { echo "::error::missing [linux].cpu_container_image in TOOLCHAIN-PINS.toml"; exit 1; }
           [ -n "$windows_runner" ] || { echo "::error::missing [windows].runner in TOOLCHAIN-PINS.toml"; exit 1; }
           [ -n "$macos_runner" ] || { echo "::error::missing [macos].runner in TOOLCHAIN-PINS.toml"; exit 1; }
 
@@ -282,7 +284,8 @@ jobs:
                 runner="ubuntu-24.04"
                 [ "$os" = "windows" ] && runner="$windows_runner"
                 cpu_rows+="$(jq -cn --arg target "$target" --arg os "$os" --arg name "$local_name" --arg runner "$runner" \
-                  '{target:$target,os:$os,local_name:$name,runner:$runner}')"$'\n'
+                  --arg image "$([ "$os" = "linux" ] && echo "$linux_cpu_image")" \
+                  '{target:$target,os:$os,local_name:$name,runner:$runner,image:$image}')"$'\n'
                 continue
               fi
               sm_num="${sm#sm}"
@@ -951,6 +954,7 @@ jobs:
     needs: [plan]
     if: ${{ needs.plan.outputs.need_cpu == 'true' }}
     runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
     timeout-minutes: 20
     permissions:
       attestations: write
@@ -973,6 +977,20 @@ jobs:
           path: third_party/llama.cpp
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Set up the pinned MSVC toolset
+        if: ${{ matrix.os == 'windows' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Pin = Select-String -LiteralPath crates/strassen-kernels/TOOLCHAIN-PINS.toml -Pattern '^msvc_toolset = "([^"]+)"'
+          $Toolset = $Pin.Matches[0].Groups[1].Value
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "`"$VsPath\Common7\Tools\VsDevCmd.bat`" -arch=amd64 -host_arch=amd64 -vcvars_ver=$Toolset >nul && set" |
+            Where-Object { $_ -match '^(Path|INCLUDE|LIB|LIBPATH|VC\w+|Windows\w+|UCRT\w+|Universal\w+)=' } |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=cl", "CXX=cl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build the processor's kernels and compare them with exact results
         shell: bash
