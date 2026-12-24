@@ -378,12 +378,12 @@ mod user_pkg {
                     let (k, v) = kv_out.unwrap();
                     (k, v, y)
                 };
-                let head_norm = if use_hf && s.has_weight("mtp.shared_head_norm.weight") {
-                    "mtp.shared_head_norm"
+                let head_norm = if use_hf {
+                    "mtp.shared_head_norm".to_owned()
                 } else {
-                    cfg.shared_head_norm_or_target()
+                    format!("blk.{}.nextn.shared_head_norm", cfg.trunk_layers)
                 };
-                let h_out = oracle_rms(&s, head_norm, y, cfg)?;
+                let h_out = oracle_rms(&s, &head_norm, y, cfg)?;
                 let last_row = s.slice(h_out, 1, seq_len - 1, 1)?;
                 let logits = s.linear("output", last_row, cfg.vocab_size)?;
                 Ok(vec![k_out, v_out, logits])
@@ -893,7 +893,6 @@ fn tiny_qwen35_config(hf_style: bool, has_mtp_draft: bool) -> Qwen35Config {
         nextn: if has_mtp_draft && !hf_style {
             Some(Qwen35NextnConfig {
                 embed_table: None,
-                shared_head_norm: Some("nextn.shared_head_norm".into()),
                 shared_head: None,
                 draft_vocab_size: None,
                 d2t_key: None,
@@ -1124,14 +1123,14 @@ fn populate_qwen35_weights(
         .unwrap();
 
     if cfg.has_mtp_draft {
-        let (prefix, enorm, hnorm, eh_proj, post_norm, shared_norm) = if hf_style {
+        let (prefix, enorm, hnorm, eh_proj, post_norm, own_norm) = if hf_style {
             (
                 "mtp".to_owned(),
                 "enorm",
                 "hnorm",
                 "eh_proj",
                 "ffn_norm",
-                "mtp.shared_head_norm",
+                "shared_head_norm",
             )
         } else {
             (
@@ -1241,7 +1240,12 @@ fn populate_qwen35_weights(
             )
             .unwrap();
         store
-            .insert_f32(slot, format!("{shared_norm}.weight"), [h], &vec![norm_val; h])
+            .insert_f32(
+                slot,
+                format!("{prefix}.{own_norm}.weight"),
+                [h],
+                &(0..h).map(|i| norm_val + 0.1 * (i % 3) as f32).collect::<Vec<_>>(),
+            )
             .unwrap();
     }
 }
