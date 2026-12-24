@@ -1,6 +1,7 @@
 //! Carries weights to the card through pinned host memory (`<= 128 MiB`, `#5375`, `cr-519`).
 //!
-//! The memory is split into pieces. A piece holds part of a large tensor. Reader threads fill the
+//! The memory is split into pieces. A piece holds part of a large tensor or many small ones, however
+//! far apart they lie on disk and on the card, and is one job for a reader. Reader threads fill the
 //! pieces while the caller goes on (it makes the next tensor's memory on the card, say), and the
 //! caller's thread starts the copies in the order they were queued. So reading, copying and the
 //! caller's own work overlap.
@@ -295,7 +296,6 @@ impl<B: DmaRingBackend> DmaRing<B> {
             done += n;
             self.queued.pinned_bytes += n as u64;
         }
-        self.dispatch();
         Ok(())
     }
 
@@ -755,6 +755,29 @@ mod tests {
         }
         let default = PinnedDmaConfig::default();
         assert!(default.max_total_bytes <= MAX_PINNED_DMA_STAGE_BYTES);
+    }
+
+    #[test]
+    fn small_weights_share_a_piece() {
+        let mut ring = ring(Mock::default(), 64 * 1024);
+        let all = weight(100 * 40, 9);
+        let dst = card(200 * 100);
+        ring.load(|ring| {
+            for (i, w) in all.chunks(40).enumerate() {
+                ring.queue(&dst, 200 * i, &UploadSource::bytes(w.to_vec()), w.len())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // 40 bytes take a cache line of 64, so 64 of them fill a piece.
+        assert_eq!(*ring.backend.log.borrow(), [Op::Start(0), Op::Start(1)]);
+        ring.drain().unwrap();
+        for (i, w) in all.chunks(40).enumerate() {
+            assert!(
+                dst.borrow()[200 * i..][..40] == *w
+                    && dst.borrow()[200 * i + 40..][..160] == [0; 160]
+            );
+        }
     }
 
     /// Bytes that can't be read before the sender says so.
