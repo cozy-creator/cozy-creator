@@ -84,7 +84,8 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await expect(counted.locator(".chat-answer .md")).not.toContainText("400")
     expect(await counted.locator(".chat-answer .md").innerText(), "one number on each line").toMatch(/^10\n11\n12$/m)
     await shots.snap(page, "stopped")
-    expect(await say(page, "What were you counting up to? Just the number.")).toContain("400")
+    // Not "what were you counting up to": stopped at 22, the model is as likely to say 22.
+    expect(await say(page, "What number did I ask you to count to? Just the number.")).toContain("400")
 
     // 5. Answered again, both answers are there, and an edited question is asked in the first one's place.
     const last = turns(page).last()
@@ -107,7 +108,7 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await composer(page).click()
     await page.keyboard.type("half a thought")
     await turns(page).last().getByRole("button", { name: "Edit question" }).click()
-    await expect(composer(page)).toContainText("What were you counting")
+    await expect(composer(page)).toContainText("What number did I ask")
     await page.keyboard.press("Escape")
     await expect(composer(page)).toHaveText("half a thought")
     await expect(turns(page)).toHaveCount(4)
