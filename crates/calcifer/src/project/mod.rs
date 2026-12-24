@@ -1683,7 +1683,6 @@ impl Project {
         for job in self.names_moved(self.walker.lock().expect("walker lock"), &[(from.to_owned(), to.to_owned())], &asks, read) {
             keep_job(&self.folder, Some(job));
         }
-        self.asked.notify_one();
         Ok(())
     }
 
@@ -2996,7 +2995,12 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             folder.edit(|written| written.renamed(&from, &to))?;
         }
         match follows {
-            true => project.rename_walk(&from, &to)?,
+            true => {
+                project.rename_walk(&from, &to)?;
+                // Woken before this commits, it would find no box of the new name, and take it for deleted.
+                let project = project.clone();
+                folder.then(move |_| project.asked.notify_one());
+            }
             false => folder.update_lock(|lock| lock.walk.renames.retain(|(was, _)| name_key(was) != name_key(&from)))?,
         }
         if doc.tool(i) == Some(Tool::Cut) {
@@ -3572,8 +3576,17 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     // and what's asked again fails no more.
     let lost = std::cell::Cell::new(false);
     let begun = ((!joined || added > 0) && !resent).then(|| ask.id.clone());
+    // Whether a box a take is of, reads or picks up from has lost its name since, to another or none: a sync or a rename may have come.
+    let renamed = |now: &written::Written| {
+        ask.takes.iter().any(|take| {
+            let own = doc.find(&take.asset);
+            let picked = take.pickup.iter().flat_map(|pickup| graph::mentions(&pickup.take)).filter_map(|said| doc.find(graph::mention(said)?.name));
+            let mut boxes = own.into_iter().chain(own.into_iter().flat_map(|i| doc.upstream[i].iter().copied())).chain(picked);
+            boxes.any(|i| now.get(&doc.assets[i].name).is_none_or(|held| held.id != doc.assets[i].id))
+        })
+    };
     (project.folder.act(|| {
-        if receipt && project.folder.written()?.snapshot().0 != stood {
+        if project.folder.reading_boxes(renamed)? || receipt && project.folder.written()?.snapshot().0 != stood {
             return Err(Error::new(Kind::Conflict, "render_plan_changed", "The project changed during planning. Review it and retry.").next("cozy get"));
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;

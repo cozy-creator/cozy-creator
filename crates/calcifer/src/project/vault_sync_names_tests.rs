@@ -1,7 +1,7 @@
 //! Boxes two computers gave one name before they synced (cl-1477): whichever computer merges, what names a box goes on meaning the one it was
 //! for, be it a mention, a take on its way or in the queue, a take's saved settings, or an undo.
 use super::*;
-use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, folder::{Ask, Pending, Take, Target, Version}, written::Boxed};
+use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, plain_tests::{booting, deep}, folder::{Ask, Pending, Take, Target, Version}, written::Boxed};
 use serde_json::json;
 
 /// Whose box it is, by its id's first digit: that of the lowest id keeps the name.
@@ -453,6 +453,40 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     settled(&f, &[&b, &f.a]).await;
     let held = takes(&f.a);
     assert_eq!((held.get(&hero(A)), held.get(&hero(B))), (None, Some(&vec![key])));
+}
+
+/// A render planned before the merge isn't begun by the names it had then, be it of the renamed box, one that reads it or one that picks up
+/// from it. Asked again, it is its own box's.
+#[test]
+fn a_render_planned_before_a_merge_is_asked_again() {
+    deep(async {
+        for (name, pickup, again) in [("hero", None, Some("hero_2")), ("shot_7", None, Some("shot_7")), ("clip", Some("<hero.1>"), Some("clip")), ("clip", None, None)] {
+            let f = Fixture::new().await;
+            f.replicas().await;
+            add_hero(&f.a, A);
+            add_hero(&f.b, B);
+            put_box(&f.b, id_of(B, 3), "clip", "a clip");
+            edit(&f.b, |_, written| written.boxes.iter_mut().for_each(|held| held.set("tool", json!("flux.3-klein/image"))));
+            let (api, project, b) = open(&f, &f.b);
+            booting(&api, f.home.path());
+            let asks = |name: &str| {
+                let pickup = pickup.map(|take| json!({"take": take, "out_frame": 8}));
+                serde_json::from_value::<api::calcifer::project::Runs>(json!({"names": [name], "on": ["rental"], "pickup": pickup})).unwrap()
+            };
+            let planned = crate::project::planned(&api, &project.id, asks(name), false).await.map_err(|refused| refused.0).unwrap();
+            f.sync(&f.a).await;
+            f.sync_open(&b, &project).await.unwrap();
+            let begun = crate::project::begin(&api, planned, false).map_err(|refused| refused.0);
+            if let Some(again) = again {
+                assert_eq!(begun.unwrap_err().code, "render_plan_changed", "{name} {pickup:?}");
+                assert!(project.folder.walk_now().unwrap().is_empty());
+                assert_eq!(crate::project::render(&api, &project.id, asks(again)).await.map_err(|refused| refused.0).unwrap().added, 1);
+            } else {
+                assert_eq!(begun.unwrap().added, 1);
+            }
+            api.down().await.unwrap();
+        }
+    });
 }
 
 /// A walk that wakes as the merge commits, or after it couldn't, drops nothing: it and the project have the old names, or both the new.

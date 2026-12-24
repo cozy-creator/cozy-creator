@@ -35,11 +35,16 @@ pub(super) async fn stage(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, St
         lock.files.insert(sha.clone(), File { sha256: sha.clone(), path, here: true, ..Default::default() });
         lock.asset_mut("Performer", "image").versions.push(Version { number: 1, files: Files::from([("image".into(), sha.clone())]), ..Default::default() });
     }).unwrap();
+    booting(&api, root);
+    (api, project, sha)
+}
+
+/// A machine called `rental`, still booting.
+pub(super) fn booting(api: &Api, root: &std::path::Path) {
     api.calcifer.maintenance_store().put_machine(&MachineRow {
         name: "rental".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
         key: root.join("pod.key"), state: MachineState::Booting, served: true, reason: None, tier: None,
     }).unwrap();
-    (api, project, sha)
 }
 
 /// The first run of `project` to be recorded: what it runs, and its payload.
