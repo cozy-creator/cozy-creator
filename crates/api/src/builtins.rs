@@ -232,6 +232,15 @@ impl BuiltinPackage {
         schema_hash(self.package, entrypoint)
     }
 
+    /// Resolve the declarative [`cozy_plugin_spec::EntrypointCapabilities`] for `entrypoint` on
+    /// this built-in package (`cl-1499`).
+    pub fn entrypoint_capabilities(
+        &self,
+        entrypoint: &str,
+    ) -> cozy_plugin_spec::EntrypointCapabilities {
+        self.spec.entrypoint_capabilities(entrypoint)
+    }
+
     /// Parse the projected `cozy.package/1` JSON into a typed [`Interface`].
     pub fn interface(&self) -> Interface {
         let value = self.interface_value();
@@ -455,6 +464,15 @@ pub fn find_by_application(application: &str) -> Option<&'static BuiltinPackage>
 /// Whether `package` names one of Cozy's built-in Strassen/LLM packages.
 pub fn is_builtin(package: &str) -> bool {
     find(package).is_some()
+}
+
+/// Resolve declarative [`cozy_plugin_spec::EntrypointCapabilities`] for a built-in
+/// `(package, entrypoint)` pair (`cl-1499`).
+pub fn entrypoint_capabilities(
+    package: &str,
+    entrypoint: &str,
+) -> Option<cozy_plugin_spec::EntrypointCapabilities> {
+    find(package).map(|b| b.entrypoint_capabilities(entrypoint))
 }
 
 /// All canvas tools across every built-in Strassen and LLM package.

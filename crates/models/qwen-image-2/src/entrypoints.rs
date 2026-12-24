@@ -12,6 +12,7 @@ use cozy_model_catalog::models::qwen_image_2::{
 };
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use qwen_lm::qwen3_vl;
+use serde::{Deserialize, Serialize};
 use strassen::Error;
 use strassen::prelude::*;
 use strassen_components::vae::{
@@ -22,6 +23,7 @@ use strassen_components::vae::{
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
 };
+use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::RoundingMode;
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, compute_aspect_snapped_size,
@@ -35,18 +37,19 @@ use strassen_model::media::{
 };
 use strassen_model::prepare::positive_steps;
 use strassen_model::{
-    BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
-    ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
-    ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PDD_SLOT, PddPlan,
-    TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    image_dit_package, plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
+    BinaryPacketReader, BinaryPacketWriter, BoundaryOverrides, BoundaryWirePolicy,
+    CustomSlotMountFn, EntrypointPrepareHints, ImageCanvasSpec, ImageDitGeometryPolicy,
+    ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput, ImageDitResolvedLayout,
+    ModelError, PDD_SLOT, PddPlan, TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage,
+    TypedPrepareCtx, image_dit_package, plan_image_dit_geometry, preserve_outpaint_rgba8,
+    resolve_prepared_or,
 };
 
 use crate::model::{forward_prefix, forward_step};
 use crate::{
-    QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_SIZE_MULTIPLE, QwenImage2Config,
-    QwenImage2SchedulerConfig, build_joint_layout, build_qwen2_schedule, qwen2_model_timestep,
-    timestep_sinusoidal_bf16,
+    QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_IMG_TOKENS_PER_SLOT, QWEN2_SIZE_MULTIPLE,
+    QwenImage2Config, QwenImage2SchedulerConfig, build_joint_layout, build_qwen2_schedule,
+    qwen2_model_timestep, timestep_sinusoidal_bf16,
 };
 
 pub const QWEN2_MAX_REFERENCES: usize = 10;
@@ -135,12 +138,18 @@ pub fn qwen_image_2_text_encode_request(
     drop_idx: usize,
     expected_hidden_dim: Option<usize>,
 ) -> TextEncodeRequest {
-    let mut req = TextEncodeRequest::new(prompt, 0)
+    let raw_prompt = prompt.into();
+    let num_images = references
+        .iter()
+        .filter(|r| matches!(r, TextEncodeRefMedia::Image(_)))
+        .count();
+    let formatted = format_qwen_image_2_prompt(&raw_prompt, num_images);
+    let mut req = TextEncodeRequest::new(formatted, 0)
         .with_pre_final_norm(true)
         .with_concat_layers(true)
         .with_hf_hidden_state_index(false)
         .with_chat_template_tokens(false, true)
-        .with_qwen3vl_mode("qwen_image_2")
+        .with_drop_prefix(QWEN_IMAGE_2_SYS_PREFIX)
         .with_drop_idx(drop_idx)
         .with_return_image_pad_mask(true)
         .with_references(references);
@@ -218,6 +227,417 @@ fn resolve_qwen2_layout(
     })
 }
 
+const QWEN2_STEP_CHECKPOINT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Qwen2TensorMeta {
+    shape: Vec<usize>,
+    dtype: DType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Qwen2StepCheckpointMeta {
+    version: u32,
+    next_step: usize,
+    total_steps: usize,
+    seed: u64,
+    eff_w: u32,
+    eff_h: u32,
+    turbo: bool,
+    text_seq_len: usize,
+    has_padded_tokens: bool,
+    ref_grids: Vec<(u32, u32)>,
+    has_image_pad_mask: bool,
+    has_outpaint_mask: bool,
+    edit_source_dims: Option<(usize, usize, usize)>,
+    latent: Qwen2TensorMeta,
+    prompt_embeds: Qwen2TensorMeta,
+    ref_latents: Option<Qwen2TensorMeta>,
+}
+
+struct Qwen2StepCheckpoint {
+    meta: Qwen2StepCheckpointMeta,
+    latent: HostTensor,
+    prompt_embeds: HostTensor,
+    ref_latents: Option<HostTensor>,
+    image_pad_mask: Option<Vec<bool>>,
+    outpaint_mask: Option<Vec<u8>>,
+    edit_source: Option<SourceImage>,
+}
+
+fn qwen2_tensor_meta(t: &HostTensor) -> Qwen2TensorMeta {
+    Qwen2TensorMeta {
+        shape: t.shape().to_vec(),
+        dtype: t.dtype(),
+    }
+}
+
+fn read_host_tensor_blob(
+    r: &mut BinaryPacketReader<'_>,
+    meta: &Qwen2TensorMeta,
+) -> Result<HostTensor> {
+    let bytes = r.next_bytes().map_err(|e| AuthorError::InvalidOp {
+        op: "unpack_qwen2_step_checkpoint".into(),
+        detail: e.to_string(),
+    })?;
+    HostTensor::from_raw(TensorDesc::contiguous(meta.shape.clone(), meta.dtype), bytes.to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_qwen2_step_checkpoint(
+    next_step: usize,
+    total_steps: usize,
+    seed: u64,
+    eff_w: u32,
+    eff_h: u32,
+    turbo: bool,
+    text_seq_len: usize,
+    has_padded_tokens: bool,
+    ref_grids: &[(u32, u32)],
+    latent: &HostTensor,
+    prompt_embeds: &HostTensor,
+    ref_latents: Option<&HostTensor>,
+    image_pad_mask: Option<&[bool]>,
+    outpaint_mask: Option<&[u8]>,
+    edit_source: Option<&SourceImage>,
+) -> Result<Vec<u8>> {
+    let meta = Qwen2StepCheckpointMeta {
+        version: QWEN2_STEP_CHECKPOINT_VERSION,
+        next_step,
+        total_steps,
+        seed,
+        eff_w,
+        eff_h,
+        turbo,
+        text_seq_len,
+        has_padded_tokens,
+        ref_grids: ref_grids.to_vec(),
+        has_image_pad_mask: image_pad_mask.is_some(),
+        has_outpaint_mask: outpaint_mask.is_some(),
+        edit_source_dims: edit_source.map(|s| (s.width, s.height, s.channels)),
+        latent: qwen2_tensor_meta(latent),
+        prompt_embeds: qwen2_tensor_meta(prompt_embeds),
+        ref_latents: ref_latents.map(qwen2_tensor_meta),
+    };
+    let mut w = BinaryPacketWriter::new(&meta).map_err(|e| AuthorError::InvalidOp {
+        op: "pack_qwen2_step_checkpoint".into(),
+        detail: e.to_string(),
+    })?;
+    w.push_bytes(latent.bytes());
+    w.push_bytes(prompt_embeds.bytes());
+    if let Some(rl) = ref_latents {
+        w.push_bytes(rl.bytes());
+    }
+    if let Some(mask) = image_pad_mask {
+        let mask_u8: Vec<u8> = mask.iter().map(|&b| u8::from(b)).collect();
+        w.push_bytes(&mask_u8);
+    }
+    if let Some(mask) = outpaint_mask {
+        w.push_bytes(mask);
+    }
+    if let Some(src) = edit_source {
+        w.push_bytes(&src.pixels);
+    }
+    Ok(w.finish())
+}
+
+fn unpack_qwen2_step_checkpoint(raw: &[u8]) -> Result<Qwen2StepCheckpoint> {
+    let (meta, mut r) = BinaryPacketReader::open::<Qwen2StepCheckpointMeta>(raw).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "unpack_qwen2_step_checkpoint".into(),
+            detail: e.to_string(),
+        }
+    })?;
+    if meta.version != QWEN2_STEP_CHECKPOINT_VERSION {
+        return Err(AuthorError::InvalidOp {
+            op: "unpack_qwen2_step_checkpoint".into(),
+            detail: format!("unsupported checkpoint version {}", meta.version),
+        });
+    }
+    let latent = read_host_tensor_blob(&mut r, &meta.latent)?;
+    let prompt_embeds = read_host_tensor_blob(&mut r, &meta.prompt_embeds)?;
+    let ref_latents = match meta.ref_latents.as_ref() {
+        Some(tm) => Some(read_host_tensor_blob(&mut r, tm)?),
+        None => None,
+    };
+    let image_pad_mask = if meta.has_image_pad_mask {
+        let bytes = r.next_bytes().map_err(|e| AuthorError::InvalidOp {
+            op: "unpack_qwen2_step_checkpoint".into(),
+            detail: e.to_string(),
+        })?;
+        let mut mask = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            match b {
+                0 => mask.push(false),
+                1 => mask.push(true),
+                other => {
+                    return Err(AuthorError::InvalidOp {
+                        op: "unpack_qwen2_step_checkpoint".into(),
+                        detail: format!("invalid image_pad_mask byte {other}"),
+                    });
+                }
+            }
+        }
+        Some(mask)
+    } else {
+        None
+    };
+    let outpaint_mask = if meta.has_outpaint_mask {
+        Some(
+            r.next_bytes()
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "unpack_qwen2_step_checkpoint".into(),
+                    detail: e.to_string(),
+                })?
+                .to_vec(),
+        )
+    } else {
+        None
+    };
+    let edit_source = if let Some((width, height, channels)) = meta.edit_source_dims {
+        let pixels = r
+            .next_bytes()
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "unpack_qwen2_step_checkpoint".into(),
+                detail: e.to_string(),
+            })?
+            .to_vec();
+        let src = match channels {
+            3 => SourceImage::rgb8(width, height, pixels),
+            4 => SourceImage::rgba8(width, height, pixels),
+            other => {
+                return Err(AuthorError::InvalidOp {
+                    op: "unpack_qwen2_step_checkpoint".into(),
+                    detail: format!("unsupported edit_source channels {other}"),
+                });
+            }
+        }
+        .map_err(|e| AuthorError::InvalidOp {
+            op: "unpack_qwen2_step_checkpoint".into(),
+            detail: e.to_string(),
+        })?;
+        Some(src)
+    } else {
+        None
+    };
+    r.finish().map_err(|e| AuthorError::InvalidOp {
+        op: "unpack_qwen2_step_checkpoint".into(),
+        detail: e.to_string(),
+    })?;
+    Ok(Qwen2StepCheckpoint {
+        meta,
+        latent,
+        prompt_embeds,
+        ref_latents,
+        image_pad_mask,
+        outpaint_mask,
+        edit_source,
+    })
+}
+
+#[inline]
+fn is_float_dtype(dt: DType) -> bool {
+    matches!(dt, DType::Bf16 | DType::Fp16 | DType::F32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_qwen2_resume_checkpoint(
+    ckpt: &Qwen2StepCheckpoint,
+    layout: &Qwen2ResolvedLayout,
+    cfg: &QwenImage2Config,
+    eff_w: u32,
+    eff_h: u32,
+    target_len: usize,
+    expected_steps: usize,
+) -> Result<()> {
+    let op = "qwen_image_2::resume_checkpoint";
+    let packed_in_ch = cfg.packed_in_channels() as usize;
+    let ctx_dim = cfg.context_in_dim as usize;
+    if ckpt.meta.eff_w != eff_w || ckpt.meta.eff_h != eff_h {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint canvas {}x{} != request canvas {eff_w}x{eff_h}",
+                ckpt.meta.eff_w, ckpt.meta.eff_h
+            ),
+        });
+    }
+    if ckpt.meta.turbo != layout.turbo {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint turbo={} != request turbo={}",
+                ckpt.meta.turbo, layout.turbo
+            ),
+        });
+    }
+    if ckpt.meta.seed != layout.seed {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint seed {} != request seed {}",
+                ckpt.meta.seed, layout.seed
+            ),
+        });
+    }
+    if ckpt.meta.total_steps != expected_steps
+        || ckpt.meta.next_step == 0
+        || ckpt.meta.next_step >= expected_steps
+    {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint step {}/{} must satisfy 1 <= next_step < expected_steps {expected_steps}",
+                ckpt.meta.next_step, ckpt.meta.total_steps
+            ),
+        });
+    }
+    if ckpt.meta.ref_grids.len() != layout.references.len()
+        || ckpt.meta.ref_grids.len() > QWEN2_MAX_REFERENCES
+    {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: format!(
+                "checkpoint ref count {} != request ref count {} (max {QWEN2_MAX_REFERENCES})",
+                ckpt.meta.ref_grids.len(),
+                layout.references.len()
+            ),
+        });
+    }
+    let mut total_ref_tokens = 0usize;
+    for &(rh, rw) in &ckpt.meta.ref_grids {
+        let rt = usize::try_from(rh)
+            .ok()
+            .and_then(|h| usize::try_from(rw).ok().and_then(|w| h.checked_mul(w)))
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!("checkpoint reference grid {rh}x{rw} overflows usize"),
+            })?;
+        if rt == 0 || !rt.is_multiple_of(QWEN2_IMG_TOKENS_PER_SLOT) {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint reference grid {rh}x{rw} ({rt} tokens) must be a positive multiple of {QWEN2_IMG_TOKENS_PER_SLOT}"
+                ),
+            });
+        }
+        total_ref_tokens = total_ref_tokens
+            .checked_add(rt)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op.into(),
+                detail: "checkpoint total reference tokens overflow usize".into(),
+            })?;
+    }
+    match (ckpt.meta.ref_grids.is_empty(), ckpt.ref_latents.as_ref()) {
+        (true, None) => {}
+        (false, Some(rl)) => {
+            if !is_float_dtype(rl.dtype()) || rl.shape() != [1, total_ref_tokens, packed_in_ch] {
+                return Err(AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: format!(
+                        "checkpoint ref_latents {:?} ({:?}) != expected [1, {total_ref_tokens}, {packed_in_ch}] (float)",
+                        rl.shape(),
+                        rl.dtype()
+                    ),
+                });
+            }
+        }
+        _ => {
+            return Err(AuthorError::InvalidOp {
+                op: op.into(),
+                detail: "inconsistent ref_latents/ref_grids in checkpoint".into(),
+            });
+        }
+    }
+    if ckpt.latent.dtype() != DType::F32 || ckpt.latent.shape() != [1, target_len, packed_in_ch] {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint latent {:?} ({:?}) != expected [1, {target_len}, {packed_in_ch}] (F32)",
+                ckpt.latent.shape(),
+                ckpt.latent.dtype()
+            ),
+        });
+    }
+    if !is_float_dtype(ckpt.prompt_embeds.dtype()) {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint prompt_embeds dtype {:?} is not a supported float dtype",
+                ckpt.prompt_embeds.dtype()
+            ),
+        });
+    }
+    let prompt_seq = match ckpt.prompt_embeds.shape() {
+        &[s, c] | &[1, s, c] if s > 0 && c == ctx_dim => s,
+        other => {
+            return Err(AuthorError::InvalidShape {
+                op: op.into(),
+                detail: format!(
+                    "checkpoint prompt_embeds shape {other:?} != [S, {ctx_dim}] or [1, S, {ctx_dim}]"
+                ),
+            });
+        }
+    };
+    if prompt_seq != ckpt.meta.text_seq_len {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint text_seq_len {} != prompt_embeds seq len {prompt_seq}",
+                ckpt.meta.text_seq_len
+            ),
+        });
+    }
+    if let Some(ref mask) = ckpt.image_pad_mask
+        && mask.len() != ckpt.meta.text_seq_len
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint image_pad_mask len {} != text_seq_len {}",
+                mask.len(),
+                ckpt.meta.text_seq_len
+            ),
+        });
+    }
+    if layout.upscale && (ckpt.outpaint_mask.is_some() || ckpt.edit_source.is_some()) {
+        return Err(AuthorError::InvalidOp {
+            op: op.into(),
+            detail: "unexpected outpaint_mask/edit_source in qwen-image-2/upscale checkpoint".into(),
+        });
+    }
+    let canvas_pixels = usize::try_from(eff_w)
+        .ok()
+        .and_then(|w| usize::try_from(eff_h).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!("checkpoint canvas {eff_w}x{eff_h} overflows usize"),
+        })?;
+    if let Some(ref mask) = ckpt.outpaint_mask
+        && mask.len() != canvas_pixels
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint outpaint_mask len {} != canvas pixels {canvas_pixels}",
+                mask.len()
+            ),
+        });
+    }
+    if let Some(ref src) = ckpt.edit_source
+        && (src.width != eff_w as usize || src.height != eff_h as usize)
+    {
+        return Err(AuthorError::InvalidShape {
+            op: op.into(),
+            detail: format!(
+                "checkpoint edit_source {}x{} != canvas {eff_w}x{eff_h}",
+                src.width, src.height
+            ),
+        });
+    }
+    Ok(())
+}
+
 async fn run_qwen2_entrypoint<'r>(
     req: &mut Request<'r>,
     layout: &Qwen2ResolvedLayout,
@@ -243,104 +663,14 @@ async fn run_qwen2_entrypoint<'r>(
     }
 
     let (eff_w, eff_h) = (layout.width, layout.height);
+    let (target_lat_h, target_lat_w) = (eff_h / vae_scale, eff_w / vae_scale);
+    let target_len = (target_lat_h as usize).saturating_mul(target_lat_w as usize);
+    let packed_in_ch = cfg.packed_in_channels() as usize;
 
-    // 1. Preprocess staged references for VLM + 4-channel RGBA QwenImage21VAE + edit preservation.
-    let prep_refs = prepare_staged_image_references(
-        req,
-        layout,
-        ImageRefPrepPolicy {
-            op_prefix: "qwen_image_2",
-            vae_in_channels: vae_cfg.in_channels,
-            patch_px: vae_scale,
-            outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
-            outpaint_blend: QWEN2_OUTPAINT_BLEND,
-            allow_pixel_preserve: layout.has_edit_target,
-            stage_vlm_media: true,
-        },
-        |r, _| Ok((r.prep_width, r.prep_height)),
-        |rgba, (w, h), r| {
-            let (r_rgba, r_rgb) = resize_rgba8_and_white_rgb8(
-                rgba, w, h, r.prep_width, r.prep_height, RoundingMode::TiesToEven, "qwen_image_2",
-            )?;
-            Ok((r_rgba, Some(r_rgb), r.prep_width, r.prep_height))
-        },
-    )
-    .await?;
-    let ref_digests = layout.ref_digests(false, false);
-
-    // 2. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
-    let has_native_te = enter_text_encode_stage(req, TE_SLOT);
-    let t_te0 = std::time::Instant::now();
-    let encoded = if has_native_te {
-        let drop_prefix = req
-            .tokenize(TE_SLOT, QWEN_IMAGE_2_SYS_PREFIX, &TokenizeOpts {
-                add_special_tokens: false, parse_special: true, max_tokens: None, pad_to: None,
-            })?
-            .len() as u32;
-        let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
-        let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
-        let te_spec = TextEncode::raw(&qwen3_vl::MODEL, &formatted)
-            .with_media(&prep_refs.vlm_media)
-            .with_taps(Taps::pre_final_norm())
-            .with_special(false, true)
-            .with_drop_prefix(drop_prefix)
-            .with_overflow(overflow);
-        req.reusable().encode_text(TE_SLOT, &te_spec).await?
-    } else {
-        let te_spec = TextEncode::chat(&qwen3_vl::MODEL, &layout.effective_prompt)
-            .with_media(&prep_refs.vlm_media)
-            .with_taps(Taps::pre_final_norm())
-            .with_special(false, true);
-        req.reusable().encode_text(TE_SLOT, &te_spec).await?
-    };
-    let te_ms = t_te0.elapsed().as_secs_f64() * 1000.0;
-    req.tap("text.hidden", &encoded.hidden)?;
-
-    let text_seq_len = validate_text_hidden_seq(
-        &encoded.hidden, cfg.context_in_dim as usize, None, "qwen_image_2::encode_text",
-    )?;
-    let has_padded_tokens = encoded.meta.kinds.iter().any(|&k| k == TokenKind::Pad);
-
-    // 3. Encode optional reference images on device via unified Qwen-Image VAE.
-    let mut enc_refs = Vec::with_capacity(prep_refs.vae_inputs.len());
-    for ht in &prep_refs.vae_inputs {
-        enc_refs.push(qwen_image_vae_encode_packed_on_request(req, VAE_SLOT, ht, &vae_cfg).await?);
-    }
-    let ref_latents = concat_optional_tensors(req, enc_refs, 1).await?;
-
-    // 4. Derive 3-axis interleaved M-RoPE (`NdRope`) + block-causal prefix KV cache.
-    let joint = build_joint_layout(
-        text_seq_len, (eff_h / vae_scale, eff_w / vae_scale), &prep_refs.grids,
-        encoded.meta.image_pad_mask.as_deref(), has_padded_tokens, cfg.axes_dims_rope,
-    )
-    .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::build_joint_layout".into(), detail: e.to_string() })?;
-    let (cos_prefix, sin_prefix) = import_rope_pair(req, &joint.rope.slice_tokens(0, joint.prefix_len)?, DType::F32).await?;
-    let (cos_target, sin_target) = import_rope_pair(req, &joint.rope.slice_tokens(joint.prefix_len, joint.target_len)?, DType::F32).await?;
-
-    let t_dim = cfg.timestep_embed_dim as usize;
-    let t_zero_sin = req
-        .import(HostTensor::from_raw(
-            TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
-            timestep_sinusoidal_bf16(&[0.0], t_dim),
-        )?)
-        .await?;
-
-    let t_prefix0 = std::time::Instant::now();
-    let (prefix_runs, prefix_segments) = (&joint.prefix_runs, &joint.token_metadata.prefix_segments);
-    let prefix_kv: Vec<Tensor<'r>> = req
-        .compute_many(
-            &((&encoded.hidden, &ref_latents), (&t_zero_sin, &cos_prefix, &sin_prefix)),
-            |ops, ((p, refs), (t0, cp, sp))| {
-                forward_prefix(ops, p, refs, t0, cp, sp, prefix_runs, prefix_segments, &cfg)
-            },
-        )
-        .await?;
-    let prefix_ms = t_prefix0.elapsed().as_secs_f64() * 1000.0;
-
-    // 5. Sampler + precomputed `t_sin` tensor table + Diffusers-parity initial noise.
+    // Precompute deterministic flow schedule & sinusoidal timestep table (shared by fresh + resume).
     let sigmas_f64 = match pdd_plan.as_ref() {
         Some(plan) => plan.sigmas.clone(),
-        None => build_qwen2_schedule(&QwenImage2SchedulerConfig::base_21(), layout.steps.max(1), joint.target_len),
+        None => build_qwen2_schedule(&QwenImage2SchedulerConfig::base_21(), layout.steps.max(1), target_len),
     };
     let mut sampler = Sampler::new(
         SamplerKind::Euler,
@@ -349,6 +679,7 @@ async fn run_qwen2_entrypoint<'r>(
     )?;
     let steps_vec: Vec<StepInfo> = sampler.steps().collect();
     let actual_steps = steps_vec.len().max(1);
+    let t_dim = cfg.timestep_embed_dim as usize;
     let t_sins: Vec<_> = steps_vec
         .iter()
         .map(|st| {
@@ -361,28 +692,227 @@ async fn run_qwen2_entrypoint<'r>(
         .collect::<Result<_>>()?;
     sampler = sampler.with_tensor_table("t_sin", t_sins)?;
 
-    let noise_spec = qwen2_latent_noise_spec(
-        layout.seed, joint.target_len, cfg.packed_in_channels() as usize, &ref_digests,
-    );
-    let init_f32 = req.noise(&noise_spec)?;
-    req.tap("init.noise", &init_f32)?;
+    // Resume fast path (`cr-497`): when `Invoke.resume_checkpoint` is present, skip Qwen3-VL
+    // text encoding and QwenImage21VAE reference encoding completely!
+    let (
+        start_step,
+        has_native_te,
+        te_ms,
+        prompt_embeds,
+        text_seq_len,
+        has_padded_tokens,
+        image_pad_mask,
+        ref_latents,
+        ref_grids,
+        outpaint_mask,
+        edit_source,
+        init_f32,
+    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+        let ckpt = unpack_qwen2_step_checkpoint(&resume_bytes)?;
+        validate_qwen2_resume_checkpoint(
+            &ckpt,
+            layout,
+            &cfg,
+            eff_w,
+            eff_h,
+            target_len,
+            sampler.num_steps(),
+        )?;
+        let prompt_embeds = req.import(ckpt.prompt_embeds).await?;
+        let text_seq_len = validate_text_hidden_seq(
+            &prompt_embeds,
+            cfg.context_in_dim as usize,
+            None,
+            "qwen_image_2::resume_checkpoint",
+        )?;
+        let ref_latents = match ckpt.ref_latents {
+            Some(ht) => Some(req.import(ht).await?),
+            None => None,
+        };
+        let init_f32 = req.import(ckpt.latent).await?;
+        (
+            ckpt.meta.next_step,
+            false,
+            0.0_f64,
+            prompt_embeds,
+            text_seq_len,
+            ckpt.meta.has_padded_tokens,
+            ckpt.image_pad_mask,
+            ref_latents,
+            ckpt.meta.ref_grids,
+            ckpt.outpaint_mask,
+            ckpt.edit_source,
+            init_f32,
+        )
+    } else {
+        // 1. Preprocess staged references for VLM + 4-channel RGBA QwenImage21VAE + edit preservation.
+        let prep_refs = prepare_staged_image_references(
+            req,
+            layout,
+            ImageRefPrepPolicy {
+                op_prefix: "qwen_image_2",
+                vae_in_channels: vae_cfg.in_channels,
+                patch_px: vae_scale,
+                outpaint_fill: QWEN2_OUTPAINT_STRATEGY.fill_or(OutpaintFill::White),
+                outpaint_blend: QWEN2_OUTPAINT_BLEND,
+                allow_pixel_preserve: layout.has_edit_target,
+                stage_vlm_media: true,
+            },
+            |r, _| Ok((r.prep_width, r.prep_height)),
+            |rgba, (w, h), r| {
+                let (r_rgba, r_rgb) = resize_rgba8_and_white_rgb8(
+                    rgba, w, h, r.prep_width, r.prep_height, RoundingMode::TiesToEven, "qwen_image_2",
+                )?;
+                Ok((r_rgba, Some(r_rgb), r.prep_width, r.prep_height))
+            },
+        )
+        .await?;
+        let ref_digests = layout.ref_digests(false, false);
 
-    // 6. On-device FP32 denoising strictly through canonical `req.sample(...)`.
+        // 2. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
+        let has_native_te = enter_text_encode_stage(req, TE_SLOT);
+        let t_te0 = std::time::Instant::now();
+        let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
+        let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
+        let drop_prefix = if has_native_te {
+            req.tokenize(TE_SLOT, QWEN_IMAGE_2_SYS_PREFIX, &TokenizeOpts {
+                add_special_tokens: false, parse_special: true, max_tokens: None, pad_to: None,
+            })?
+            .len() as u32
+        } else {
+            0
+        };
+        let te_spec = TextEncode::raw(&qwen3_vl::MODEL, &formatted)
+            .with_media(&prep_refs.vlm_media)
+            .with_taps(Taps::pre_final_norm())
+            .with_special(false, true)
+            .with_drop_prefix(drop_prefix)
+            .with_overflow(overflow);
+        let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
+        let te_ms = t_te0.elapsed().as_secs_f64() * 1000.0;
+        req.tap("text.hidden", &encoded.hidden)?;
+
+        let text_seq_len = validate_text_hidden_seq(
+            &encoded.hidden, cfg.context_in_dim as usize, None, "qwen_image_2::encode_text",
+        )?;
+        let has_padded_tokens = encoded.meta.kinds.iter().any(|&k| k == TokenKind::Pad);
+
+        // 3. Encode optional reference images on device via unified Qwen-Image VAE.
+        let mut enc_refs = Vec::with_capacity(prep_refs.vae_inputs.len());
+        for ht in &prep_refs.vae_inputs {
+            enc_refs.push(qwen_image_vae_encode_packed_on_request(req, VAE_SLOT, ht, &vae_cfg).await?);
+        }
+        let ref_latents = concat_optional_tensors(req, enc_refs, 1).await?;
+
+        let noise_spec = qwen2_latent_noise_spec(
+            layout.seed, target_len, packed_in_ch, &ref_digests,
+        );
+        let init_f32 = req.noise(&noise_spec)?;
+        req.tap("init.noise", &init_f32)?;
+
+        (
+            0usize,
+            has_native_te,
+            te_ms,
+            encoded.hidden,
+            text_seq_len,
+            has_padded_tokens,
+            encoded.meta.image_pad_mask,
+            ref_latents,
+            prep_refs.grids,
+            prep_refs.outpaint_mask,
+            prep_refs.edit_source,
+            init_f32,
+        )
+    };
+
+    // 4. Derive 3-axis interleaved M-RoPE (`NdRope`) + block-causal prefix KV cache (deterministic).
+    let joint = build_joint_layout(
+        text_seq_len, (target_lat_h, target_lat_w), &ref_grids,
+        image_pad_mask.as_deref(), has_padded_tokens, cfg.axes_dims_rope,
+    )
+    .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::build_joint_layout".into(), detail: e.to_string() })?;
+    let (cos_prefix, sin_prefix) = import_rope_pair(req, &joint.rope.slice_tokens(0, joint.prefix_len)?, DType::F32).await?;
+    let (cos_target, sin_target) = import_rope_pair(req, &joint.rope.slice_tokens(joint.prefix_len, joint.target_len)?, DType::F32).await?;
+
+    let t_zero_sin = req
+        .import(HostTensor::from_raw(
+            TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
+            timestep_sinusoidal_bf16(&[0.0], t_dim),
+        )?)
+        .await?;
+
+    let t_prefix0 = std::time::Instant::now();
+    let (prefix_runs, prefix_segments) = (&joint.prefix_runs, &joint.token_metadata.prefix_segments);
+    let prefix_kv: Vec<Tensor<'r>> = req
+        .compute_many(
+            &((&prompt_embeds, &ref_latents), (&t_zero_sin, &cos_prefix, &sin_prefix)),
+            |ops, ((p, refs), (t0, cp, sp))| {
+                forward_prefix(ops, p, refs, t0, cp, sp, prefix_runs, prefix_segments, &cfg)
+            },
+        )
+        .await?;
+    let prefix_ms = t_prefix0.elapsed().as_secs_f64() * 1000.0;
+
+    // 5. On-device FP32 denoising strictly through resumable `req.sample_resumable(...)`.
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
     let attention = req.dense_attention();
     let pdd_steps = pdd_plan.as_ref().map(|p| p.steps);
     let cond = (&cos_target, &sin_target, &prefix_kv);
-    let final_latent = req
-        .sample(init_f32, &sampler, &cond, |ops, x_f32, st, (ct, st_r, pkv)| {
+    let sample_outcome = req
+        .sample_resumable(init_f32, start_step, &sampler, &cond, |ops, x_f32, st, (ct, st_r, pkv)| {
             let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
             forward_step(ops, x_f32, st.tensor("t_sin")?, ct, st_r, &pkv, &cfg, pdd_step, &attention)
         })
         .await?;
+    let final_latent = match sample_outcome {
+        SampleOutcome::Completed(t) => t,
+        SampleOutcome::Paused {
+            state_tensors,
+            next_step,
+            total_steps,
+        } => {
+            let cur_lat_t = state_tensors.into_iter().next().ok_or_else(|| {
+                AuthorError::InvalidOp {
+                    op: "qwen_image_2::pause".into(),
+                    detail: "paused sampler returned empty state_tensors".into(),
+                }
+            })?;
+            let latent_ht = req.readback(&cur_lat_t).await?;
+            let prompt_ht = req.readback(&prompt_embeds).await?;
+            let ref_ht = match ref_latents.as_ref() {
+                Some(rt) => Some(req.readback(rt).await?),
+                None => None,
+            };
+            let bytes = pack_qwen2_step_checkpoint(
+                next_step,
+                total_steps,
+                layout.seed,
+                eff_w,
+                eff_h,
+                layout.turbo,
+                text_seq_len,
+                has_padded_tokens,
+                &ref_grids,
+                &latent_ht,
+                &prompt_ht,
+                ref_ht.as_ref(),
+                image_pad_mask.as_deref(),
+                outpaint_mask.as_deref(),
+                edit_source.as_ref(),
+            )?;
+            req.finish_paused(&bytes, next_step, total_steps)?;
+            return Err(AuthorError::InvalidOp {
+                op: "qwen_image_2::pause".into(),
+                detail: "finish_paused unexpectedly returned Ok".into(),
+            });
+        }
+    };
     let denoise_ms = t_denoise0.elapsed().as_secs_f64() * 1000.0;
     req.tap("latent.final", &final_latent)?;
 
-    // 7. Unified Qwen-Image VAE decode + optional masked edit preservation + WebP encode.
+    // 6. Unified Qwen-Image VAE decode + optional masked edit preservation + WebP encode.
     req.stage(STAGE_DECODING);
     let t_vae0 = std::time::Instant::now();
     let decoded_nchw =
@@ -397,16 +927,16 @@ async fn run_qwen2_entrypoint<'r>(
     let (out_w, out_h) = (decoded.width, decoded.height);
     let rgba = if layout.has_edit_target && !layout.upscale {
         preserve_outpaint_rgba8(
-            decoded.into_rgba8(), out_w, out_h, prep_refs.outpaint_mask.as_deref(),
-            prep_refs.edit_source.as_ref(), "qwen_image_2::edit_preserve",
+            decoded.into_rgba8(), out_w, out_h, outpaint_mask.as_deref(),
+            edit_source.as_ref(), "qwen_image_2::edit_preserve",
         )?
     } else {
         decoded.into_rgba8()
     };
 
     tracing::info!(
-        native_te = has_native_te, turbo = layout.turbo, steps = actual_steps,
-        refs = layout.references.len(), te_ms = format_args!("{te_ms:.1}"),
+        native_te = has_native_te, resumed = start_step > 0, start_step, turbo = layout.turbo,
+        steps = actual_steps, refs = layout.references.len(), te_ms = format_args!("{te_ms:.1}"),
         prefix_ms = format_args!("{prefix_ms:.1}"), denoise_ms = format_args!("{denoise_ms:.1}"),
         vae_ms = format_args!("{vae_ms:.1}"),
         total_ms = format_args!("{:.1}", t_req0.elapsed().as_secs_f64() * 1000.0),
@@ -1095,5 +1625,387 @@ mod tests {
         );
         assert!(host.artifact_store().lock().unwrap().snapshot_ids().is_empty());
         assert_eq!(host.artifact_store().lock().unwrap().retained_bytes(), 0);
+    }
+
+    #[test]
+    fn qwen2_step_checkpoint_roundtrips_t2i_and_ref_outpaint() {
+        let latent =
+            HostTensor::from_f32(&[0.25_f32, -0.5, 1.5, -2.0, 0.1, 0.2, 0.3, 0.4], [1, 2, 4])
+                .unwrap();
+        let prompt = HostTensor::from_f32_as(&[1.0_f32; 12], [1, 3, 4], DType::Bf16).unwrap();
+
+        // 1. Minimal T2I checkpoint.
+        let raw_t2i = pack_qwen2_step_checkpoint(
+            2, 40, 42, 64, 32, false, 3, false, &[], &latent, &prompt, None, None, None, None,
+        )
+        .unwrap();
+        let dec_t2i = unpack_qwen2_step_checkpoint(&raw_t2i).unwrap();
+        assert_eq!(
+            (dec_t2i.meta.next_step, dec_t2i.meta.total_steps, dec_t2i.meta.seed),
+            (2, 40, 42)
+        );
+        assert_eq!((dec_t2i.meta.eff_w, dec_t2i.meta.eff_h, dec_t2i.meta.turbo), (64, 32, false));
+        assert_eq!(dec_t2i.latent, latent);
+        assert_eq!(dec_t2i.prompt_embeds, prompt);
+        assert!(dec_t2i.ref_latents.is_none());
+        assert!(dec_t2i.image_pad_mask.is_none());
+        assert!(dec_t2i.outpaint_mask.is_none());
+        assert!(dec_t2i.edit_source.is_none());
+
+        // 2. Multi-ref + image_pad_mask + outpaint_mask + RGBA8 SourceImage checkpoint.
+        let refs = HostTensor::from_f32_as(&[0.5_f32; 16], [1, 4, 4], DType::Bf16).unwrap();
+        let pad_mask = vec![false, true, false];
+        let out_mask = vec![255u8, 0, 128, 255];
+        let edit_src = SourceImage::rgba8(2, 2, vec![42u8; 16]).unwrap();
+        let raw_full = pack_qwen2_step_checkpoint(
+            2,
+            4,
+            7,
+            64,
+            32,
+            true,
+            3,
+            true,
+            &[(2, 2)],
+            &latent,
+            &prompt,
+            Some(&refs),
+            Some(&pad_mask),
+            Some(&out_mask),
+            Some(&edit_src),
+        )
+        .unwrap();
+        let dec_full = unpack_qwen2_step_checkpoint(&raw_full).unwrap();
+        assert!(dec_full.meta.turbo && dec_full.meta.has_padded_tokens);
+        assert_eq!(dec_full.meta.ref_grids, vec![(2, 2)]);
+        assert_eq!(dec_full.ref_latents.as_ref(), Some(&refs));
+        assert_eq!(dec_full.image_pad_mask.as_deref(), Some(pad_mask.as_slice()));
+        assert_eq!(dec_full.outpaint_mask.as_deref(), Some(out_mask.as_slice()));
+        let dec_src = dec_full.edit_source.expect("edit_source");
+        assert_eq!((dec_src.width, dec_src.height, dec_src.channels), (2, 2, 4));
+        assert_eq!(dec_src.pixels, edit_src.pixels);
+
+        // 3. Truncated bytes fail cleanly.
+        assert!(unpack_qwen2_step_checkpoint(&raw_t2i[..raw_t2i.len() - 3]).is_err());
+
+        // 4. Adversarial resume validation (`next_step` bounds, seed, overflowing ref_grids,
+        //    oversized/non-float ref_latents & prompt_embeds, upscale outpaint artifacts).
+        let tiny_cfg = QwenImage2Config {
+            variant: crate::QwenImage2Variant::Custom,
+            patch_size: 1,
+            in_channels: 4,
+            out_channels: 4,
+            num_layers: 1,
+            num_attention_heads: 1,
+            attention_head_dim: 8,
+            context_in_dim: 4,
+            timestep_embed_dim: 4,
+            mlp_ratio: 2,
+            axes_dims_rope: [2, 2, 4],
+            eps: 1e-6,
+            causal_condition: true,
+        };
+        let mut layout = package()
+            .prepare_invocation(
+                "generate_turbo",
+                json!({
+                    "prompt": { "text": "edit <ref>", "references": { "ref": "img0" } },
+                    "width": 64,
+                    "height": 64,
+                    "seed": 7
+                }),
+                &PrepareMeta::default(),
+                None,
+            )
+            .unwrap()
+            .prepared_state::<Qwen2ResolvedLayout>()
+            .unwrap()
+            .as_ref()
+            .clone();
+        let valid_out_mask = vec![255u8; 64 * 64];
+        let valid_src = SourceImage::rgba8(64, 64, vec![12u8; 64 * 64 * 4]).unwrap();
+        let make_valid_ckpt = || {
+            let raw = pack_qwen2_step_checkpoint(
+                2, 4, 7, 64, 64, true, 3, false, &[(2, 2)], &latent, &prompt, Some(&refs),
+                Some(&pad_mask), Some(&valid_out_mask), Some(&valid_src),
+            )
+            .unwrap();
+            unpack_qwen2_step_checkpoint(&raw).unwrap()
+        };
+        assert!(validate_qwen2_resume_checkpoint(&make_valid_ckpt(), &layout, &tiny_cfg, 64, 64, 2, 4).is_ok());
+
+        for bad_step in [0usize, 4usize] {
+            let mut ck = make_valid_ckpt();
+            ck.meta.next_step = bad_step;
+            assert!(
+                validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err(),
+                "next_step={bad_step} must fail closed"
+            );
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.meta.seed = 999;
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.meta.ref_grids = vec![(u32::MAX, u32::MAX)];
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.ref_latents = Some(HostTensor::from_f32_as(&[0.5_f32; 32], [1, 8, 4], DType::Bf16).unwrap());
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.ref_latents = Some(HostTensor::from_raw(TensorDesc::contiguous(vec![1, 4, 4], DType::U8), vec![0u8; 16]).unwrap());
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            let mut ck = make_valid_ckpt();
+            ck.prompt_embeds = HostTensor::from_raw(TensorDesc::contiguous(vec![1, 3, 4], DType::U8), vec![0u8; 12]).unwrap();
+            assert!(validate_qwen2_resume_checkpoint(&ck, &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+        {
+            layout.upscale = true;
+            assert!(validate_qwen2_resume_checkpoint(&make_valid_ckpt(), &layout, &tiny_cfg, 64, 64, 2, 4).is_err());
+        }
+    }
+
+    #[test]
+    fn qwen2_sample_resumable_pause_and_resume_is_bit_exact_for_base_and_turbo_pdd() {
+        let cfg = QwenImage2Config {
+            variant: crate::QwenImage2Variant::Custom,
+            patch_size: 1,
+            in_channels: 4,
+            out_channels: 4,
+            num_layers: 1,
+            num_attention_heads: 1,
+            attention_head_dim: 8,
+            context_in_dim: 4,
+            timestep_embed_dim: 4,
+            mlp_ratio: 2,
+            axes_dims_rope: [2, 2, 4],
+            eps: 1e-6,
+            causal_condition: true,
+        };
+        let (d, ff, in_c, ctx_c, t_c, hd) = (8usize, 16, 4, 4, 4, 8);
+        let store = Arc::new(CheckpointWeightStore::new());
+        let diag = |rows: usize, cols: usize, s: f32| -> Vec<f32> {
+            let mut w = vec![0.0_f32; rows * cols];
+            for i in 0..rows.min(cols) {
+                w[i * cols + i] = s * (1.0 + (i as f32) * 0.05);
+            }
+            w
+        };
+        store.insert_bf16(DIT_SLOT, "img_in.weight", [d, in_c], &diag(d, in_c, 0.2)).unwrap();
+        store.insert_bf16(DIT_SLOT, "txt_in.text_norm.weight", [ctx_c], &vec![0.1; ctx_c]).unwrap();
+        store.insert_bf16(DIT_SLOT, "txt_in.in_layer.weight", [d, ctx_c], &diag(d, ctx_c, 0.25)).unwrap();
+        store.insert_bf16(DIT_SLOT, "txt_in.out_layer.weight", [d, d], &diag(d, d, 0.25)).unwrap();
+        store.insert_bf16(DIT_SLOT, "time_text_embed.timestep_embedder.linear_1.weight", [d, t_c], &diag(d, t_c, 0.3)).unwrap();
+        store.insert_bf16(DIT_SLOT, "time_text_embed.timestep_embedder.linear_2.weight", [d, d], &diag(d, d, 0.3)).unwrap();
+        store.insert_bf16(DIT_SLOT, "modulation.1.weight", [4 * d, d], &diag(4 * d, d, 0.1)).unwrap();
+        store.insert_bf16(DIT_SLOT, "norm_out.linear.weight", [d, d], &diag(d, d, 0.15)).unwrap();
+        store.insert_bf16(DIT_SLOT, "proj_out.weight", [in_c, d], &diag(in_c, d, 0.2)).unwrap();
+        let p = "transformer_blocks.0";
+        for leaf in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
+            store.insert_bf16(DIT_SLOT, format!("{p}.{leaf}.weight"), [d, d], &diag(d, d, 0.15)).unwrap();
+        }
+        store.insert_bf16(DIT_SLOT, format!("{p}.attn.norm_q.weight"), [hd], &vec![1.0; hd]).unwrap();
+        store.insert_bf16(DIT_SLOT, format!("{p}.attn.norm_k.weight"), [hd], &vec![1.0; hd]).unwrap();
+        store.insert_bf16(DIT_SLOT, format!("{p}.img_mlp.gate_layer.weight"), [ff, d], &diag(ff, d, 0.1)).unwrap();
+        store.insert_bf16(DIT_SLOT, format!("{p}.img_mlp.proj.weight"), [ff, d], &diag(ff, d, 0.1)).unwrap();
+        store.insert_bf16(DIT_SLOT, format!("{p}.img_mlp.out.weight"), [d, ff], &diag(d, ff, 0.1)).unwrap();
+        for step in 0..4 {
+            // Distinct per-step PDD heads prove resumed `st.index()` selects the exact right head!
+            let s = 0.15 + (step as f32) * 0.07;
+            store.insert_bf16(PDD_SLOT, format!("pdd_head.{step}.weight"), [in_c, d], &diag(in_c, d, s)).unwrap();
+        }
+
+        let prompt_ht = HostTensor::from_f32_as(
+            &[0.5, -0.25, 0.75, 0.1, -0.3, 0.4, 0.2, -0.6, 0.15, -0.45, 0.35, 0.25],
+            [1, 3, ctx_c],
+            DType::Bf16,
+        )
+        .unwrap();
+        let ref_ht = HostTensor::from_f32_as(
+            &[0.2, 0.4, -0.1, 0.3, -0.2, 0.1, 0.5, -0.4, 0.3, -0.1, 0.2, 0.6, 0.1, 0.2, -0.3, 0.4],
+            [1, 4, in_c],
+            DType::Bf16,
+        )
+        .unwrap();
+        let init_ht = HostTensor::from_f32(
+            &[0.8, -0.4, 0.2, 1.1, -0.7, 0.3, -0.9, 0.5, 0.1, 0.6, -0.2, 0.4, -0.5, 0.9, 0.3, -0.8],
+            [1, 4, in_c],
+        )
+        .unwrap();
+        let sigmas = [1.0_f64, 0.75, 0.5, 0.25, 0.0];
+        let tmp = tempfile::tempdir().unwrap();
+        let ckpt_path = tmp.path().join("qwen2_step.bin");
+
+        let run_segment = |host: &mut HostAuthorSession,
+                           turbo: bool,
+                           resume: Option<Vec<u8>>,
+                           pause_after: Option<usize>|
+         -> std::result::Result<Vec<f32>, (usize, usize, Vec<u8>)> {
+            let mut harness = LocalRunHarness::new();
+            let gate = StepYieldGate::new_arc();
+            if pause_after.is_some() {
+                harness.yield_gate = Some(Arc::clone(&gate));
+            }
+            let meta = InvokeMeta {
+                pause_checkpoint_path: Some(ckpt_path.clone()),
+                resume_checkpoint: resume.map(Arc::from),
+                ..Default::default()
+            };
+            let mut ctx = harness.ctx().unwrap().with_invoke_meta(meta);
+            let cfg_c = cfg.clone();
+            let prompt_c = prompt_ht.clone();
+            let ref_c = ref_ht.clone();
+            let init_c = init_ht.clone();
+            let gate_c = Arc::clone(&gate);
+            let res = host.run_request(&mut ctx, 4, move |req| {
+                Box::pin(async move {
+                    let mut sampler = Sampler::new(
+                        SamplerKind::Euler,
+                        Grid::sigmas(sigmas.iter().map(|&s| s as f32).collect(), SigmaSpace::Flow)?,
+                        PredictionKind::Velocity,
+                    )?;
+                    let t_sins: Vec<_> = sampler
+                        .steps()
+                        .map(|st| {
+                            HostTensor::from_raw(
+                                TensorDesc::contiguous(vec![1, t_c], DType::Bf16),
+                                timestep_sinusoidal_bf16(&[qwen2_model_timestep(sigmas[st.index()])], t_c),
+                            )
+                        })
+                        .collect::<Result<_>>()?;
+                    sampler = sampler.with_tensor_table("t_sin", t_sins)?;
+
+                    let (start_step, pe, rl, lat, ref_grids, img_pad_mask) =
+                        if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
+                            let ck = unpack_qwen2_step_checkpoint(&raw)?;
+                            assert_eq!(ck.meta.turbo, turbo);
+                            (
+                                ck.meta.next_step,
+                                req.import(ck.prompt_embeds).await?,
+                                match ck.ref_latents {
+                                    Some(r) => Some(req.import(r).await?),
+                                    None => None,
+                                },
+                                req.import(ck.latent).await?,
+                                ck.meta.ref_grids,
+                                ck.image_pad_mask,
+                            )
+                        } else {
+                            (
+                                0usize,
+                                req.import(prompt_c).await?,
+                                Some(req.import(ref_c).await?),
+                                req.import(init_c).await?,
+                                vec![(2u32, 2u32)],
+                                Some(vec![false, true, false]),
+                            )
+                        };
+
+                    let joint = build_joint_layout(
+                        3, (2, 2), &ref_grids, img_pad_mask.as_deref(), false, cfg_c.axes_dims_rope,
+                    )
+                    .map_err(|e| AuthorError::InvalidOp { op: "joint".into(), detail: e.to_string() })?;
+                    let (cp, sp) = import_rope_pair(req, &joint.rope.slice_tokens(0, joint.prefix_len)?, DType::F32).await?;
+                    let (ct, st_r) = import_rope_pair(req, &joint.rope.slice_tokens(joint.prefix_len, joint.target_len)?, DType::F32).await?;
+                    let t0 = req
+                        .import(HostTensor::from_raw(
+                            TensorDesc::contiguous(vec![1, t_c], DType::Bf16),
+                            timestep_sinusoidal_bf16(&[0.0], t_c),
+                        )?)
+                        .await?;
+                    let prefix_kv = req
+                        .compute_many(&((&pe, &rl), (&t0, &cp, &sp)), |ops, ((p, r), (tz, c, s))| {
+                            forward_prefix(ops, p, r, tz, c, s, &joint.prefix_runs, &joint.token_metadata.prefix_segments, &cfg_c)
+                        })
+                        .await?;
+
+                    if let Some(target_pause) = pause_after {
+                        // Trigger clean yield immediately if we want to pause after `start_step + 1` == `target_pause`.
+                        if target_pause == start_step + 1 {
+                            gate_c.request_clean_yield();
+                        }
+                    }
+                    let attention = req.dense_attention();
+                    let pdd_steps = turbo.then_some(4usize);
+                    let cond = (&ct, &st_r, &prefix_kv);
+                    match req
+                        .sample_resumable(lat, start_step, &sampler, &cond, |ops, x, st, (c, s, pkv)| {
+                            let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
+                            forward_step(ops, x, st.tensor("t_sin")?, c, s, &pkv, &cfg_c, pdd_step, &attention)
+                        })
+                        .await?
+                    {
+                        SampleOutcome::Completed(fin) => req.readback(&fin).await?.to_f32(),
+                        SampleOutcome::Paused { state_tensors, next_step, total_steps } => {
+                            let lat_ht = req.readback(&state_tensors[0]).await?;
+                            let pe_ht = req.readback(&pe).await?;
+                            let rl_ht = match rl.as_ref() {
+                                Some(t) => Some(req.readback(t).await?),
+                                None => None,
+                            };
+                            let bytes = pack_qwen2_step_checkpoint(
+                                next_step, total_steps, 42, 32, 32, turbo, 3, false, &ref_grids,
+                                &lat_ht, &pe_ht, rl_ht.as_ref(), img_pad_mask.as_deref(), None, None,
+                            )?;
+                            req.finish_paused(&bytes, next_step, total_steps)?;
+                            unreachable!()
+                        }
+                    }
+                })
+            });
+            match res {
+                Ok(v) => Ok(v),
+                Err(ModelError::Paused {
+                    checkpoint_path: Some(p),
+                    next_step,
+                    total_steps,
+                }) => Err((next_step, total_steps, std::fs::read(p).unwrap())),
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        };
+
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), store)
+            .unwrap()
+            .with_default_slot(DIT_SLOT);
+        for turbo in [false, true] {
+            let uninterrupted = run_segment(&mut host, turbo, None, None).unwrap();
+            // Double pause (0 -> 1 -> 2 -> 4) exercising both base proj_out and distinct PDD heads!
+            let (ns1, tot1, ckpt1) = run_segment(&mut host, turbo, None, Some(1)).unwrap_err();
+            assert_eq!((ns1, tot1), (1, 4));
+            let (ns2, tot2, ckpt2) = run_segment(&mut host, turbo, Some(ckpt1), Some(2)).unwrap_err();
+            assert_eq!((ns2, tot2), (2, 4));
+            let resumed = run_segment(&mut host, turbo, Some(ckpt2), None).unwrap();
+            assert_eq!(
+                resumed.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                uninterrupted.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "qwen-image-2 (turbo={turbo}) double pause+resume must be bit-exact to uninterrupted run"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_image_2_text_encode_request_formats_empty_prompt_with_sys_prefix() {
+        let req = qwen_image_2_text_encode_request("", Vec::new(), 0, Some(3584));
+        let expected = format_qwen_image_2_prompt("", 0);
+        assert_eq!(req.prompt, expected);
+        assert!(
+            req.prompt.starts_with(QWEN_IMAGE_2_SYS_PREFIX),
+            "empty prompt must still carry QWEN_IMAGE_2_SYS_PREFIX so drop_prefix matches"
+        );
+        assert!(
+            req.prompt.len() > QWEN_IMAGE_2_SYS_PREFIX.len(),
+            "formatted empty prompt must have user/assistant tokens beyond drop_prefix"
+        );
+        assert_eq!(req.drop_prefix.as_deref(), Some(QWEN_IMAGE_2_SYS_PREFIX));
+        assert_eq!(req.drop_idx, 0);
+        assert_eq!(req.expected_hidden_dim, Some(3584));
     }
 }

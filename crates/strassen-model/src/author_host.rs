@@ -603,7 +603,12 @@ fn build_text_encode_request(
 
     req.add_special_tokens = spec.special.add_special;
     req.parse_special = spec.special.parse_special;
-    req.drop_idx = spec.drop_prefix as usize;
+    if spec.drop_prefix > 0 {
+        req.drop_idx = spec.drop_prefix as usize;
+        req.drop_prefix = None;
+    } else {
+        req.drop_idx = 0;
+    }
     if let Some(pad_to) = spec.pad_to {
         req.pad_multiple = Some(pad_to as usize);
     }
@@ -665,9 +670,7 @@ fn build_text_encode_request(
     // Resolve ordered reference handles through ArtifactStore preserving exact index order!
     if !spec.media.is_empty() {
         req.return_image_pad_mask = true;
-        let mut rgb_images = Vec::with_capacity(spec.media.len());
         let mut ref_media = Vec::with_capacity(spec.media.len());
-        let mut has_non_image_media = false;
         for media in spec.media {
             match media {
                 Media::Image(img) => {
@@ -680,15 +683,13 @@ fn build_text_encode_request(
                                 detail: e.to_string(),
                             })?;
                     rgb_entry.id = Some(img.artifact_id().to_owned());
-                    ref_media.push(TextEncodeRefMedia::Image(rgb_entry.clone()));
-                    rgb_images.push(rgb_entry);
+                    ref_media.push(TextEncodeRefMedia::Image(rgb_entry));
                 }
                 Media::Video {
                     video,
                     fps,
                     frame_times,
                 } => {
-                    has_non_image_media = true;
                     let (w, h, src_fps, frames_rgb, has_audio) =
                         artifacts.resolve_video_rgb8_frames(video)?;
                     let mut frames = Vec::with_capacity(frames_rgb.len());
@@ -710,24 +711,12 @@ fn build_text_encode_request(
                     }));
                 }
                 Media::Audio(_) => {
-                    has_non_image_media = true;
                     ref_media.push(TextEncodeRefMedia::Audio);
                 }
             }
         }
-        if matches!(spec.template, Template::Raw)
-            && (has_non_image_media || spec.text.contains("<__media__>"))
-            && req.qwen3vl_mode.is_none()
-        {
-            req.qwen3vl_mode = Some("preformatted".to_owned());
-        }
-        if req.qwen3vl_mode.is_some() || has_non_image_media {
-            req.images.clear();
-            req.references = ref_media;
-        } else {
-            req.images = rgb_images;
-            req.references.clear();
-        }
+        req.images.clear();
+        req.references = ref_media;
     }
 
     Ok(req)
@@ -1342,6 +1331,15 @@ impl HostAuthorSession {
     #[inline]
     pub fn resident_pinned_bytes(&self) -> u64 {
         self.resident_pinned_bytes_atomic.load(Ordering::Acquire)
+    }
+
+    /// Whether it keeps anything in the computer's RAM besides the GPU (cr-514): the state of earlier
+    /// chats moved off a full card, a LoRA, or the weights one was worked into.
+    pub fn keeps_host_ram(&self) -> bool {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.tensor_store().host_ram_tier_bytes() > 0
+            || !self.store.adapter_names().is_empty()
+            || self.baked_cache.stats().current_bytes > 0
     }
 
     /// True if this session currently holds resident pinned weights on the GPU.
@@ -3161,6 +3159,18 @@ mod tests {
         );
         assert_eq!(host.resident_pinned_weight_count(), pinned_count_before - 1);
         assert!(host.resident_pinned_bytes() > 0 && host.resident_pinned_bytes() < pinned_before);
+
+        // A full card moves the chat's state into the computer's RAM, and the model says so (cr-514).
+        run_reusable_turn(&mut host, &mut ctx);
+        assert!(!host.keeps_host_ram());
+        {
+            let mut session = host.session.lock().unwrap();
+            let full = session.tensor_store().resident_tensor_bytes();
+            session.backend_mut().config_mut().oom_limit_bytes = Some(full);
+            let one = TensorDesc::contiguous([1], DType::F32);
+            session.import_tensor(one, &[0; 4]).unwrap();
+        }
+        assert!(host.keeps_host_ram());
     }
 
     #[test]
@@ -3358,7 +3368,9 @@ mod tests {
             1.0,
             vec![layer],
         )));
+        assert!(!host.keeps_host_ram());
         host.push_adapter("boost", loras).unwrap();
+        assert!(host.keeps_host_ram());
         let boosted = host
             .run_request(&mut ctx, 4, |req| {
                 Box::pin(async move {

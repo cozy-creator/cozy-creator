@@ -240,4 +240,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

@@ -100,6 +100,11 @@ pub trait WarmCacheValue {
         None
     }
 
+    /// Whether it keeps anything in the computer's RAM while its model is on the GPU (cr-514).
+    fn keeps_host_ram(&self) -> bool {
+        false
+    }
+
     /// Returns `true` when this shared runner (e.g. a concurrent `WorkerLlmHost`) currently has
     /// one or more active requests in flight and therefore MUST NOT be demoted or evicted.
     fn is_busy(&self) -> bool {
@@ -502,6 +507,15 @@ impl<T> WarmRunnerCache<T> {
         }
     }
 
+    /// Whether letting go of it gives the computer RAM back: it is parked there, or keeps some while on the GPU.
+    pub fn holds_ram(&self) -> bool
+    where
+        T: WarmCacheValue,
+    {
+        self.residency() == Some(WarmResidency::HostRam)
+            || self.with_runner(T::keeps_host_ram) == Some(true)
+    }
+
     /// Returns the monotonic last-use sequence number for LRU host-RAM eviction, if occupied.
     pub fn last_used_seq(&self) -> Option<u64> {
         match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -660,6 +674,9 @@ impl<T> WarmRunnerCache<T> {
             }
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
+        if let Some(entry) = &stale {
+            tracing::info!(held = ?entry.key, wanted = ?key, "a loaded model leaves the GPU: another is wanted in its place");
+        }
         drop(stale);
         if let Some(ref runner) = matched {
             runner.on_checkout();
@@ -714,6 +731,9 @@ impl<T> WarmRunnerCache<T> {
             }
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
+        if let Some(entry) = &stale {
+            tracing::info!(held = ?entry.key, wanted = ?key, "a loaded model leaves the GPU: another is wanted in its place");
+        }
         drop(stale);
         if let Some(ref lease) = matched
             && let Some(ref runner) = lease.value
@@ -1006,6 +1026,7 @@ impl<T: WarmCacheValue> Drop for WarmLease<'_, T> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else {
@@ -1073,6 +1094,7 @@ impl<T: WarmCacheValue, U> Drop for TypedWarmLease<'_, T, U> {
     fn drop(&mut self) {
         let val = self.value.take();
         if self.discard || std::thread::panicking() {
+            tracing::info!(key = ?self.key, "a loaded model leaves the GPU: its run hit a device fault or panicked");
             self.cache.release_lease(self.lease_id, self.key.clone(), None);
             drop(val);
         } else if let Some(u) = val {
@@ -1196,6 +1218,26 @@ impl WarmCacheValue for WarmRunner {
             Self::Entrypoint(_) => false,
             Self::LlmWorker(w) => w.is_busy(),
         }
+    }
+
+    fn keeps_host_ram(&self) -> bool {
+        let keeps = match self {
+            Self::Entrypoint(s) => s.keeps_host_ram(),
+            Self::LlmWorker(w) => w.keeps_host_ram(),
+        };
+        #[cfg(feature = "cuda")]
+        let shares = |gpu: i32| {
+            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::shares_host_ram(gpu)
+                .unwrap_or(false)
+        };
+        // Metal: always.
+        #[cfg(not(feature = "cuda"))]
+        let shares = |_: i32| true;
+        keeps
+            || self
+                .engines()
+                .iter()
+                .any(|engine| shares(engine.device_ordinal()))
     }
 
     fn has_mapped_gpu_weights(&self) -> Option<bool> {

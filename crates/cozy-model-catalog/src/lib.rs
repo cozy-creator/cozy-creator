@@ -776,4 +776,65 @@ mod tests {
         }
         assert_eq!(checked_tfs_families, 15);
     }
+
+    #[test]
+    fn every_builtin_quantize_entrypoint_is_ephemeral_and_exclusive() {
+        use cozy_plugin_spec::ConcurrencyMode;
+
+        let mut quantize_count = 0usize;
+        for spec in ALL_SPECS {
+            let Some(ep) = spec.entrypoint("quantize") else {
+                continue;
+            };
+            quantize_count += 1;
+            let caps = spec.entrypoint_capabilities(ep.name);
+            assert!(
+                caps.ephemeral_outputs,
+                "{}/quantize MUST declare ephemeral_outputs == true (cl-1374)",
+                spec.id
+            );
+            assert_eq!(
+                caps.concurrency,
+                ConcurrencyMode::Exclusive,
+                "{}/quantize MUST declare concurrency == Exclusive",
+                spec.id
+            );
+            assert!(
+                !caps.is_interactive(),
+                "{}/quantize must NOT declare Interactive priority",
+                spec.id
+            );
+
+            let doc = spec.to_package_manifest_json();
+            let q_fn = doc["functions"]
+                .as_array()
+                .expect("functions array")
+                .iter()
+                .find(|f| f["name"] == "quantize")
+                .expect("quantize function in manifest");
+            assert_eq!(
+                q_fn["capabilities"]["ephemeral_outputs"],
+                json!(true),
+                "{}/quantize manifest JSON must emit ephemeral_outputs: true",
+                spec.id
+            );
+            assert_eq!(
+                q_fn["capabilities"]["concurrency"],
+                json!("exclusive"),
+                "{}/quantize manifest JSON must emit concurrency: exclusive",
+                spec.id
+            );
+        }
+        // Regression guard: ensure flagship specs with custom or inline quantize specs were checked.
+        assert!(
+            quantize_count >= 20,
+            "expected at least 20 built-in quantize entrypoints, found {quantize_count}"
+        );
+        for flagship in ["_/qwen-image-2", "_/p-h3-image", "_/minimax-h3-image", "_/qwen4", "_/flux.3-klein"] {
+            let spec = find_spec(flagship).expect("flagship spec");
+            let caps = spec.entrypoint_capabilities("quantize");
+            assert!(caps.ephemeral_outputs, "{flagship}/quantize must be ephemeral");
+            assert_eq!(caps.concurrency, ConcurrencyMode::Exclusive, "{flagship}/quantize must be exclusive");
+        }
+    }
 }

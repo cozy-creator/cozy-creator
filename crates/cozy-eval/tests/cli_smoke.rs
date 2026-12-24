@@ -285,7 +285,7 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
             "--manifest",
             manifest_path.to_str().unwrap(),
             "--models",
-            "qwen-image-2,fibo-2",
+            "qwen-image-2,flux.3-klein",
             "--tracks",
             "t2i",
             "--label",
@@ -413,7 +413,7 @@ fn cli_list_models_and_video_dry_run_smoke() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. `list-models` shows both image (including hidream-o1) and video models
+    // 1. `list-models` shows active image, video, and text models from `api::builtins`
     let list = Command::new(bin)
         .current_dir(dir.path())
         .args(["list-models"])
@@ -427,13 +427,15 @@ fn cli_list_models_and_video_dry_run_smoke() {
     let list_out = String::from_utf8_lossy(&list.stdout);
     for expected in [
         "qwen-image-2",
-        "hidream-o1",
+        "flux.3-klein",
+        "minimax-h3-image",
+        "p-h3-image",
+        "birefnet",
         "minimax-h3",
-        "ltx-2.5",
-        "kandinsky-6",
-        "hy-nomas",
         "orbit",
-        "relayvsr",
+        "qwen3",
+        "qwen3.5",
+        "qwen4",
     ] {
         assert!(
             list_out.contains(expected),
@@ -441,11 +443,11 @@ fn cli_list_models_and_video_dry_run_smoke() {
         );
     }
     assert!(
-        !list_out.contains("hunyuan-image-3"),
-        "80 GB non-default hunyuan-image-3 should only appear with --all"
+        !list_out.contains("flux.3-klein-base"),
+        "secondary non-default variant flux.3-klein-base should only appear with --all"
     );
 
-    // `list-models --all` includes hunyuan-image-3
+    // `list-models --all` includes secondary variants (`flux.3-klein-base`, `qwen-image-2-turbo`)
     let list_all = Command::new(bin)
         .current_dir(dir.path())
         .args(["list-models", "--all"])
@@ -453,12 +455,14 @@ fn cli_list_models_and_video_dry_run_smoke() {
         .expect("run cozy-eval list-models --all");
     assert!(list_all.status.success());
     let list_all_out = String::from_utf8_lossy(&list_all.stdout);
-    assert!(
-        list_all_out.contains("hunyuan-image-3"),
-        "expected `hunyuan-image-3` in `list-models --all`:\n{list_all_out}"
-    );
+    for expected_variant in ["flux.3-klein-base", "qwen-image-2-turbo"] {
+        assert!(
+            list_all_out.contains(expected_variant),
+            "expected `{expected_variant}` in `list-models --all`:\n{list_all_out}"
+        );
+    }
 
-    // 2. `--dry-run` on video models (`ltx-2.5`, `relayvsr`) using local --manifest
+    // 2. `--dry-run` on video model (`minimax-h3`) using local --manifest (skips VSR item)
     let video_manifest = dir.path().join("video_suite.json");
     sample_video_suite().save_to_path(&video_manifest).unwrap();
 
@@ -469,7 +473,7 @@ fn cli_list_models_and_video_dry_run_smoke() {
             "--manifest",
             video_manifest.to_str().unwrap(),
             "--models",
-            "ltx-2.5",
+            "minimax-h3",
             "--dry-run",
         ])
         .output()
@@ -481,37 +485,38 @@ fn cli_list_models_and_video_dry_run_smoke() {
     );
     let dry_out = String::from_utf8_lossy(&video_dry.stdout);
     assert!(
-        dry_out.contains("ltx-2.5/generate"),
-        "expected `ltx-2.5/generate` in dry-run output:\n{dry_out}"
+        dry_out.contains("minimax-h3/generate"),
+        "expected `minimax-h3/generate` in dry-run output:\n{dry_out}"
     );
     assert!(
         dry_out.contains("Dry-run verified 1 jobs"),
-        "expected 1 compatible T2V job for ltx-2.5 (skipping VSR):\n{dry_out}"
+        "expected 1 compatible T2V job for minimax-h3 (skipping VSR):\n{dry_out}"
     );
 
-    let vsr_dry = Command::new(bin)
+    // Explicit utility selection (`birefnet`) on image suite skips T2I
+    let image_manifest = dir.path().join("image_suite_alias.json");
+    sample_image_suite().save_to_path(&image_manifest).unwrap();
+    let utility_dry = Command::new(bin)
         .current_dir(dir.path())
         .args([
             "run",
             "--manifest",
-            video_manifest.to_str().unwrap(),
-            "--tracks",
-            "video",
+            image_manifest.to_str().unwrap(),
             "--models",
-            "relayvsr",
+            "birefnet",
             "--dry-run",
         ])
         .output()
-        .expect("run cozy-eval relayvsr dry-run");
+        .expect("run cozy-eval birefnet dry-run");
     assert!(
-        vsr_dry.status.success(),
-        "relayvsr dry-run failed: {}",
-        String::from_utf8_lossy(&vsr_dry.stderr)
+        utility_dry.status.success(),
+        "birefnet dry-run failed: {}",
+        String::from_utf8_lossy(&utility_dry.stderr)
     );
-    let vsr_out = String::from_utf8_lossy(&vsr_dry.stdout);
+    let utility_out = String::from_utf8_lossy(&utility_dry.stdout);
     assert!(
-        vsr_out.contains("relayvsr/upscale"),
-        "expected `relayvsr/upscale` in dry-run output:\n{vsr_out}"
+        utility_out.contains("birefnet/remove_background"),
+        "expected `birefnet/remove_background` in dry-run output:\n{utility_out}"
     );
 
     // 3. `score` rejects path-traversal model label
@@ -533,12 +538,12 @@ fn cli_list_models_and_video_dry_run_smoke() {
         .expect("run cozy-eval score bad model");
     assert!(!bad_score.status.success());
 
-    // 5. `score` respects `ModelSpec::supports_item`: relayvsr with only its VSR clip skips the
-    //    non-VSR video item instead of marking it missing/Fail.
-    let vsr_mp4 = dir
+    // 5. `score` respects `ModelSpec::supports_item`: minimax-h3 with only its T2V clip skips the
+    //    unsupported VSR video item instead of marking it missing/Fail.
+    let t2v_mp4 = dir
         .path()
-        .join("results_vsr/relayvsr/video/video_vsr_01_upscale_street.mp4");
-    std::fs::create_dir_all(vsr_mp4.parent().unwrap()).unwrap();
+        .join("results_vid/minimax-h3/video/video_t2v_01_smoke.mp4");
+    std::fs::create_dir_all(t2v_mp4.parent().unwrap()).unwrap();
     let synth = Command::new("ffmpeg")
         .args([
             "-y",
@@ -552,42 +557,42 @@ fn cli_list_models_and_video_dry_run_smoke() {
             "-c:v",
             "mpeg4",
         ])
-        .arg(&vsr_mp4)
+        .arg(&t2v_mp4)
         .output();
     if synth.is_ok_and(|o| o.status.success()) {
-        let score_vsr = Command::new(bin)
+        let score_vid = Command::new(bin)
             .current_dir(dir.path())
             .args([
                 "score",
                 "--manifest",
                 video_manifest.to_str().unwrap(),
                 "--models",
-                "relayvsr",
+                "minimax-h3",
                 "--results-dir",
-                "results_vsr",
+                "results_vid",
                 "--out-dir",
-                "out_vsr",
+                "out_vid",
             ])
             .output()
-            .expect("run cozy-eval score relayvsr");
+            .expect("run cozy-eval score minimax-h3");
         assert!(
-            score_vsr.status.success(),
-            "score relayvsr failed: {}",
-            String::from_utf8_lossy(&score_vsr.stderr)
+            score_vid.status.success(),
+            "score minimax-h3 failed: {}",
+            String::from_utf8_lossy(&score_vid.stderr)
         );
-        let vsr_report: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.path().join("out_vsr/scores.json")).unwrap(),
+        let vid_report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("out_vid/scores.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            vsr_report["items"].as_array().unwrap().len(),
+            vid_report["items"].as_array().unwrap().len(),
             1,
-            "relayvsr should score only its 1 supported VSR item, skipping unsupported items"
+            "minimax-h3 should score only its 1 supported T2V item, skipping unsupported VSR items"
         );
         // Without a VLM judge the quality verdict is unavailable, never a pass.
-        assert_eq!(vsr_report["gate"]["verdict"], "INDETERMINATE");
+        assert_eq!(vid_report["gate"]["verdict"], "INDETERMINATE");
         assert!(
-            vsr_report["gate"]["reasons"]
+            vid_report["gate"]["reasons"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -596,7 +601,7 @@ fn cli_list_models_and_video_dry_run_smoke() {
                     .unwrap()
                     .contains("judge-based quality metrics unavailable")),
             "expected judge-unavailable gate reason: {}",
-            vsr_report["gate"]
+            vid_report["gate"]
         );
     }
 }
@@ -774,8 +779,8 @@ fn cli_ev020_compare_indeterminate_paired_parity_and_uninspectable_video_fail_cl
         px[2] = 40;
     }
     let out_png = strassen_media::encode_png_rgb(&out_rgb, 32, 32).unwrap();
-    let cand_img = dir.path().join(format!("cand_res/sdxl/{track_dir}/{}.png", edit_item.id));
-    let base_img = dir.path().join(format!("base_res/sdxl/{track_dir}/{}.png", edit_item.id));
+    let cand_img = dir.path().join(format!("cand_res/flux.3-klein/{track_dir}/{}.png", edit_item.id));
+    let base_img = dir.path().join(format!("base_res/flux.3-klein/{track_dir}/{}.png", edit_item.id));
     std::fs::create_dir_all(cand_img.parent().unwrap()).unwrap();
     std::fs::create_dir_all(base_img.parent().unwrap()).unwrap();
     std::fs::write(&cand_img, &out_png).unwrap();
@@ -1203,7 +1208,7 @@ fn cli_prompt_expander_requires_dataset_and_supports_corpus_file_and_sharding() 
             "--corpus-file",
             corpus_path.to_str().unwrap(),
             "--models",
-            "qwen-image-2,ideogram-4-6,fibo-2,minimax-h3,sdxl-pony",
+            "qwen-image-2,flux.3-klein,minimax-h3-image,p-h3-image,minimax-h3",
             "--out-dir",
             out_dir.to_str().unwrap(),
             "--dry-run",
@@ -1231,8 +1236,8 @@ fn cli_prompt_expander_requires_dataset_and_supports_corpus_file_and_sharding() 
     let html = std::fs::read_to_string(&report_html_path).unwrap();
     assert!(html.contains("Enter Blind A/B/C Mode"));
     assert!(html.contains("qwen-image-2"));
+    assert!(html.contains("flux.3-klein"));
     assert!(html.contains("minimax-h3"));
-    assert!(html.contains("sdxl-pony"));
 
     let md = std::fs::read_to_string(&report_md_path).unwrap();
     assert!(md.contains("Prompt-Expander 3-Arm Benchmark Scorecard"));
@@ -1264,7 +1269,7 @@ fn cli_prompt_expander_requires_dataset_and_supports_corpus_file_and_sharding() 
         &std::fs::read_to_string(shard_out.join("prompt_expander_report.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(shard_report["models"].as_array().unwrap().len(), 7);
+    assert_eq!(shard_report["models"].as_array().unwrap().len(), 4);
     assert_eq!(shard_report["corpus_name"], "cli-smoke-pe-corpus");
     assert!(shard_report["by_track"].is_object());
 }
@@ -1467,7 +1472,7 @@ fn cli_ev025_pruned_subcommands_abort_early_flags_and_bench_rc_with_comfyui_dry_
             "--suite",
             suite_path.to_str().unwrap(),
             "--models",
-            "fibo-2-turbo",
+            "qwen-image-2",
             "--cases",
             "t2i",
             "--cache-dir",
@@ -1488,8 +1493,8 @@ fn cli_ev025_pruned_subcommands_abort_early_flags_and_bench_rc_with_comfyui_dry_
         String::from_utf8_lossy(&dry.stderr)
     );
     let stdout = String::from_utf8_lossy(&dry.stdout);
-    assert!(stdout.contains("[rc:comfyui] fibo-2-turbo/t2i"), "stdout:\n{stdout}");
-    assert!(stdout.contains("[rc:raw] fibo-2-turbo/t2i"), "stdout:\n{stdout}");
+    assert!(stdout.contains("[rc:comfyui] qwen-image-2/t2i"), "stdout:\n{stdout}");
+    assert!(stdout.contains("[rc:raw] qwen-image-2/t2i"), "stdout:\n{stdout}");
     assert!(stdout.contains("cozy_runs=1 comfyui_runs=1"), "stdout:\n{stdout}");
     assert!(out_dir.join("index.html").is_file());
 }
@@ -1578,7 +1583,7 @@ fn cli_bench_rc_no_vlm_conflicts_and_native_scorer_coverage() {
     .unwrap();
     std::fs::write(&suite_path, serde_json::to_string(&[&case]).unwrap()).unwrap();
 
-    let model = find_model_spec("flux-2").unwrap();
+    let model = find_model_spec("flux.3-klein").unwrap();
     let runner = CozyRunner::new(CozyRunnerConfig {
         cozy_version: "0.30.0-rc.1".into(),
         gpu_sku: Some("h100-sxm5-80gb".into()),
@@ -1606,7 +1611,7 @@ fn cli_bench_rc_no_vlm_conflicts_and_native_scorer_coverage() {
     let dry_out = dir.path().join("rep_dry");
     let dry = Command::new(bin)
         .args(["bench", "rc", "--machine", "unused", "--version", "0.30.0-rc.1", "--gpu", "h100-sxm5-80gb",
-            "--suite", suite_path.to_str().unwrap(), "--models", "flux-2", "--cases", "edit",
+            "--suite", suite_path.to_str().unwrap(), "--models", "flux.3-klein", "--cases", "edit",
             "--cache-dir", cache_dir.to_str().unwrap(), "--out", dry_out.to_str().unwrap(),
             "--cozy-bin", dir.path().join("no-cozy").to_str().unwrap(),
             "--no-vlm", "--dry-run", "--face-id-dir", "./missing"])
@@ -1641,7 +1646,7 @@ fn cli_bench_rc_no_vlm_conflicts_and_native_scorer_coverage() {
     let rep_rc = dir.path().join("rep_rc_no_vlm");
     let rc_run = Command::new(bin)
         .args(["bench", "rc", "--machine", "unused", "--version", "0.30.0-rc.1", "--gpu", "h100-sxm5-80gb",
-            "--suite", suite_path.to_str().unwrap(), "--models", "flux-2", "--cases", "edit",
+            "--suite", suite_path.to_str().unwrap(), "--models", "flux.3-klein", "--cases", "edit",
             "--cache-dir", cache_dir.to_str().unwrap(), "--out", rep_rc.to_str().unwrap(),
             "--cozy-bin", dir.path().join("no-cozy").to_str().unwrap(),
             "--no-vlm", "--dinov2-weights", dino_weights.to_str().unwrap()])

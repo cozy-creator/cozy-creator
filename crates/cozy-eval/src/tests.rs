@@ -12,8 +12,9 @@ use strassen_media::{RgbImage, decode_image_file_rgb, write_image_rgb};
 
 use crate::manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelModality,
-    PromptStyle, ReferenceAsset, ReferenceStyle, default_model_catalog, primary_image_model_names,
-    primary_model_names, primary_video_model_names, resolve_models, verify_file_sha256,
+    ModelSpec, PromptStyle, ReferenceAsset, ReferenceStyle, default_model_catalog,
+    primary_image_model_names, primary_model_names, primary_text_model_names,
+    primary_video_model_names, resolve_models, verify_file_sha256,
 };
 use crate::metrics::clip::{
     ClipActivation, ClipVisionConfig, NativeClipScorer,
@@ -415,35 +416,68 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     let primaries = primary_model_names();
     let primary_images = primary_image_model_names();
     let primary_videos = primary_video_model_names();
-    assert_eq!(primary_images.len(), 12, "expected 12 primary Cozy image models (11 + hidream-o1)");
-    assert_eq!(primary_videos.len(), 6, "expected 6 primary Cozy video/AV/world/VSR models");
-    assert_eq!(primaries.len(), 18, "expected 18 total primary Cozy models");
-    assert!(catalog.len() >= 26, "expected 18 primary + 8 variant/80GB aliases");
+    let primary_texts = primary_text_model_names();
 
-    let hidream = catalog
+    let expected_servable: Vec<String> = api::builtins::all()
         .iter()
-        .find(|m| m.name == "hidream-o1")
-        .expect("hidream-o1 in catalog");
-    assert!(hidream.primary);
-    assert_eq!(hidream.target, "hidream-o1/generate");
-    assert_eq!(hidream.reference_style, ReferenceStyle::Pictures);
+        .filter(|b| b.servable().is_ok())
+        .map(api::builtins::BuiltinPackage::shown)
+        .collect();
+    assert_eq!(
+        primaries, expected_servable,
+        "default_model_catalog primaries must match active servable api::builtins packages 1-to-1"
+    );
+    assert_eq!(primary_images.len(), 5, "expected 5 primary Cozy image models");
+    assert_eq!(primary_videos.len(), 2, "expected 2 primary Cozy video models (minimax-h3, orbit)");
+    assert_eq!(primary_texts.len(), 3, "expected 3 primary Cozy text/LLM models (qwen3, qwen3.5, qwen4)");
+    assert_eq!(primaries.len(), 10, "expected 10 total active servable Cozy models");
+    assert_eq!(
+        catalog.len(),
+        12,
+        "expected 10 primary active models + 2 variants (qwen-image-2-turbo, flux.3-klein-base)"
+    );
 
-    let hidream_turbo = catalog
+    let klein = catalog
         .iter()
-        .find(|m| m.name == "hidream-o1-turbo")
-        .expect("hidream-o1-turbo in catalog");
-    assert!(!hidream_turbo.primary);
-    assert_eq!(hidream_turbo.target, "hidream-o1/generate_turbo");
-    assert_eq!(hidream_turbo.reference_style, ReferenceStyle::Pictures);
+        .find(|m| m.name == "flux.3-klein")
+        .expect("flux.3-klein in catalog");
+    assert!(klein.primary);
+    assert_eq!(klein.target, "flux.3-klein/generate_turbo");
+    assert_eq!(klein.reference_style, ReferenceStyle::InlineReferences);
 
-    let hunyuan3 = catalog
+    let klein_base = catalog
         .iter()
-        .find(|m| m.name == "hunyuan-image-3")
-        .expect("hunyuan-image-3 in catalog");
-    assert!(!hunyuan3.primary, "hunyuan-image-3 must be non-default (80 GB class)");
-    assert_eq!(hunyuan3.target, "hunyuan-image-3/generate_turbo");
-    assert_eq!(hunyuan3.reference_style, ReferenceStyle::Pictures);
-    assert!(!hunyuan3.supports_megapixels);
+        .find(|m| m.name == "flux.3-klein-base")
+        .expect("flux.3-klein-base in catalog");
+    assert!(!klein_base.primary);
+    assert_eq!(klein_base.target, "flux.3-klein/generate");
+
+    let birefnet = catalog
+        .iter()
+        .find(|m| m.name == "birefnet")
+        .expect("birefnet in catalog");
+    assert!(birefnet.primary);
+    assert_eq!(birefnet.target, "birefnet/remove_background");
+    assert_eq!(birefnet.prompt_style, PromptStyle::None);
+    assert_eq!(birefnet.reference_style, ReferenceStyle::ImageInput);
+    assert!(birefnet.requires_reference);
+    assert!(!birefnet.supports_edit);
+    assert!(!birefnet.supports_seed);
+
+    let minimax_h3 = catalog
+        .iter()
+        .find(|m| m.name == "minimax-h3")
+        .expect("minimax-h3 in catalog");
+    assert!(minimax_h3.supports_audio, "minimax-h3 must preserve supports_audio = true");
+
+    let qwen_img = catalog
+        .iter()
+        .find(|m| m.name == "qwen-image-2")
+        .expect("qwen-image-2 in catalog");
+    assert!(
+        qwen_img.megapixels_min.is_some_and(|v| v > 0.0),
+        "strict `gt = 0.0` megapixels bound must produce positive megapixels_min"
+    );
 
     let minimax = catalog
         .iter()
@@ -490,16 +524,24 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
     verify_file_sha256(&manifest_path, &format!("sha256:{expected_hex}")).unwrap();
     assert!(verify_file_sha256(&manifest_path, "deadbeef").is_err());
 
-    // Model selector resolution
-    assert_eq!(resolve_models("all", &catalog).unwrap().len(), 18);
-    assert_eq!(resolve_models("all-image", &catalog).unwrap().len(), 12);
-    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), 6);
+    // Model selector resolution: generative `all` / `all-image` exclude promptless utility tools
+    // (`birefnet`), while explicit selection by name/alias and `all-utility` work.
+    let all_models = resolve_models("all", &catalog).unwrap();
+    assert_eq!(all_models.len(), 9);
+    assert!(!all_models.iter().any(|m| m.name == "birefnet"));
+    let all_images = resolve_models("all-image", &catalog).unwrap();
+    assert_eq!(all_images.len(), 4);
+    assert!(!all_images.iter().any(|m| m.name == "birefnet"));
+    assert_eq!(resolve_models("all-video", &catalog).unwrap().len(), 2);
+    assert_eq!(resolve_models("all-text", &catalog).unwrap().len(), 3);
+    assert_eq!(resolve_models("all-utility", &catalog).unwrap().len(), 1);
     assert_eq!(resolve_models("all-variants", &catalog).unwrap().len(), catalog.len());
+    let aliased =
+        resolve_models("qwen-image-2,flux-3-klein,birefnet,qwen-4", &catalog).unwrap();
+    let aliased_names: Vec<&str> = aliased.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(
-        resolve_models("qwen-image-2,flux-3-klein", &catalog)
-            .unwrap()
-            .len(),
-        2
+        aliased_names,
+        vec!["qwen-image-2", "flux.3-klein", "birefnet", "qwen4"]
     );
     assert!(resolve_models("nonexistent-model", &catalog).is_err());
 }
@@ -557,69 +599,81 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // Img2img edit models (`anima`) send img2img `image` + `denoise` without prompt `references` (cr-356)
-    let anima = catalog.iter().find(|m| m.name == "anima").unwrap();
-    let edit_payload = build_request_payload(anima, edit_item, dir.path(), 99, None).unwrap();
+    // Promptless ImageInput models (`birefnet`) emit `image` without `prompt`/`seed`,
+    // skip T2I and instruction-based ImageEdit items, and accept reference-bearing items when selected.
+    let birefnet = catalog.iter().find(|m| m.name == "birefnet").unwrap();
+    assert!(!birefnet.supports_edit);
+    assert!(!birefnet.supports_item(&suite.items[0]));
+    assert!(birefnet.supports_item(ref_item));
+    assert!(!birefnet.supports_item(edit_item));
+    let birefnet_payload = build_request_payload(birefnet, ref_item, dir.path(), 42, None).unwrap();
+    assert!(birefnet_payload["image"].is_string());
+    assert!(birefnet_payload.get("prompt").is_none());
+    assert!(birefnet_payload.get("seed").is_none());
+
+    // Img2img edit models send img2img `image` + `denoise` without prompt `references` (cr-356)
+    let mut img2img_spec = ModelSpec::standard("img2img-test", "img2img-test/generate");
+    img2img_spec.reference_style = ReferenceStyle::Img2Img;
+    img2img_spec.edit_use_img2img = true;
+    let edit_payload = build_request_payload(&img2img_spec, edit_item, dir.path(), 99, None).unwrap();
     assert!(edit_payload.get("image").is_some());
     assert_eq!(edit_payload["denoise"], json!(0.75));
     assert!(edit_payload.get("references").is_none());
 
-    // Base SDXL does not support instruction-based ImageEdit, while still supporting T2I and Ref
-    let sdxl = catalog.iter().find(|m| m.name == "sdxl").unwrap();
-    assert!(!sdxl.supports_edit);
-    assert!(sdxl.supports_item(&suite.items[0]));
-    assert!(sdxl.supports_item(ref_item));
-    assert!(!sdxl.supports_item(edit_item));
-    let sdxl_dry_cfg = RunnerConfig {
-        project_dir: dir.path().join("scratch_sdxl"),
+    // Models with `supports_edit = false` skip ImageEdit while still supporting T2I and Ref
+    let mut no_edit = qwen.clone();
+    no_edit.name = "t2i-only-test".to_owned();
+    no_edit.supports_edit = false;
+    assert!(no_edit.supports_item(&suite.items[0]));
+    assert!(no_edit.supports_item(ref_item));
+    assert!(!no_edit.supports_item(edit_item));
+    let no_edit_dry_cfg = RunnerConfig {
+        project_dir: dir.path().join("scratch_no_edit"),
         datasets_dir: dir.path().to_path_buf(),
-        results_dir: dir.path().join("sdxl_results"),
+        results_dir: dir.path().join("no_edit_results"),
         dry_run: true,
         ..RunnerConfig::default()
     };
     let all_items: Vec<&EvalItem> = suite.items.iter().collect();
-    let sdxl_log = run_suite(
-        &[CheckpointTarget::from_model(sdxl.clone())],
+    let no_edit_log = run_suite(
+        &[CheckpointTarget::from_model(no_edit)],
         &all_items,
-        &sdxl_dry_cfg,
+        &no_edit_dry_cfg,
     )
     .unwrap();
-    assert_eq!(sdxl_log.total, 2);
+    assert_eq!(no_edit_log.total, 2);
     assert!(
-        sdxl_log
+        no_edit_log
             .records
             .iter()
             .all(|r| r.track != EvalTrack::ImageEdit),
-        "sdxl must skip ImageEdit items cleanly"
+        "supports_edit=false model must skip ImageEdit items cleanly"
     );
 
-    // Plain `Type::Str` models (`hunyuan-image-3`, `hidream-o1`) do NOT parse `<edit:...>` or
-    // `"role": "edit"`, so Track 3 ImageEdit must leave `<ref1>` intact without injecting `role`.
-    let hy3 = catalog.iter().find(|m| m.name == "hunyuan-image-3").unwrap();
-    let hy3_edit = build_request_payload(hy3, edit_item, dir.path(), 99, None).unwrap();
-    assert!(!hy3_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
-    assert!(hy3_edit["pictures"][0].get("role").is_none());
-
-    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
-    let hidream_edit = build_request_payload(hidream, edit_item, dir.path(), 99, None).unwrap();
-    assert!(hidream_edit["prompt"].as_str().unwrap().contains("<ref1>"));
-    assert!(!hidream_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
-    assert!(hidream_edit["pictures"].is_array());
-    assert!(hidream_edit.get("references").is_none());
-    assert!(hidream_edit["pictures"][0].get("role").is_none());
+    // Plain `Type::Str` + `pictures` models do NOT parse `<edit:...>` or `"role": "edit"`,
+    // so Track 3 ImageEdit must leave `<ref1>` intact without injecting `role`.
+    let mut pictures_spec = ModelSpec::standard("pictures-test", "pictures-test/generate");
+    pictures_spec.reference_style = ReferenceStyle::Pictures;
+    let pics_edit = build_request_payload(&pictures_spec, edit_item, dir.path(), 99, None).unwrap();
+    assert!(pics_edit["prompt"].as_str().unwrap().contains("<ref1>"));
+    assert!(!pics_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
+    assert!(pics_edit["pictures"].is_array());
+    assert!(pics_edit.get("references").is_none());
+    assert!(pics_edit["pictures"][0].get("role").is_none());
 
     // Command building with --on, --lane, --model, and --lora overrides
     let extra_models = BTreeMap::from([("vae".to_owned(), "org/custom-vae@1.0".to_owned())]);
     let extra_loras = vec!["org/my-lora@step1000:0.8".to_owned()];
-    let flux2 = catalog
+    let klein = catalog
         .iter()
-        .find(|m| m.name == "flux-2-klein-4b")
+        .find(|m| m.name == "flux.3-klein")
         .unwrap()
         .clone()
+        .with_model_override("model", "black-forest-labs/flux-3-klein@0.1.0")
         .with_lora_override("org/style-lora@1.0");
     let cmd = build_cozy_command(
         "cozy",
-        &flux2,
+        &klein,
         Path::new("/tmp/req.json"),
         Path::new("/tmp/out"),
         Some("h100-pod"),
@@ -632,7 +686,7 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(cmd.windows(2).any(|w| w == ["--model", "vae=org/custom-vae@1.0"]));
     assert!(cmd
         .windows(2)
-        .any(|w| w == ["--model", "model=black-forest-labs/flux-2-klein-4b@0.1.0"]));
+        .any(|w| w == ["--model", "model=black-forest-labs/flux-3-klein@0.1.0"]));
     assert!(cmd.windows(2).any(|w| w == ["--lora", "org/style-lora@1.0"]));
     assert!(cmd
         .windows(2)
@@ -645,7 +699,7 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(validate_target_label("").is_err());
 
     // Dry-run suite execution with relative results_dir & relative cozy_bin produces absolute paths
-    let targets = vec![CheckpointTarget::from_model(flux2)];
+    let targets = vec![CheckpointTarget::from_model(klein)];
     let cfg = RunnerConfig {
         cozy_bin: "./bin/cozy".to_owned(),
         project_dir: dir.path().join("scratch_proj"),
@@ -1891,10 +1945,11 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
         json!("Combine <ref1> with <ref2> inside <ref3>")
     );
 
-    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
-    let hidream_payload =
-        build_request_payload(hidream, &multi, dir.path(), 42, Some(1.0)).unwrap();
-    let pics = hidream_payload["pictures"].as_array().unwrap();
+    let mut pictures_spec = ModelSpec::standard("pictures-test", "pictures-test/generate");
+    pictures_spec.reference_style = ReferenceStyle::Pictures;
+    let pics_payload =
+        build_request_payload(&pictures_spec, &multi, dir.path(), 42, Some(1.0)).unwrap();
+    let pics = pics_payload["pictures"].as_array().unwrap();
     assert_eq!(pics.len(), 3);
     assert_eq!(pics[0]["name"], json!("ref1"));
     assert_eq!(pics[1]["name"], json!("ref2"));
@@ -1909,10 +1964,10 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
         qwen_tagless["prompt"],
         json!("<ref1> <ref2> <ref3> They go shopping together.")
     );
-    let hidream_tagless =
-        build_request_payload(hidream, &tagless, dir.path(), 42, Some(1.0)).unwrap();
+    let pics_tagless =
+        build_request_payload(&pictures_spec, &tagless, dir.path(), 42, Some(1.0)).unwrap();
     assert_eq!(
-        hidream_tagless["prompt"],
+        pics_tagless["prompt"],
         json!("<ref1> <ref2> <ref3> They go shopping together.")
     );
 
@@ -1938,11 +1993,11 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
         "<ref1> <ref2> <ref3> They go shopping together."
     );
     assert_eq!(
-        normalize_raw_prompt_for_model(hidream, pe_item),
+        normalize_raw_prompt_for_model(&pictures_spec, pe_item),
         "<ref1> <ref2> <ref3> They go shopping together."
     );
     let box_fields = build_calcifer_box_fields(
-        hidream,
+        &pictures_spec,
         pe_item,
         "Expanded prompt with <ref1>, <ref2>, and <ref3>",
         "qwen4",
@@ -2403,6 +2458,11 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
                 spec.name
             )
         });
+        assert!(
+            builtin.servable().is_ok(),
+            "model `{}` in default_model_catalog must be servable (`api::builtins`)",
+            spec.name
+        );
         let doc = builtin.interface_value();
         let ep = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| {
             panic!(
@@ -2411,7 +2471,7 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
             )
         });
 
-        // 1. Verify result modality (`image` vs `video`)
+        // 1. Verify result modality (`image`, `video`, or `text`)
         let res_fields: Vec<&str> = ep["result"]["fields"]
             .as_array()
             .expect("result.fields")
@@ -2428,6 +2488,12 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
             ModelModality::Video => assert!(
                 res_fields.contains(&"video"),
                 "video model `{}` target `{}` missing `video` result field: {res_fields:?}",
+                spec.name,
+                spec.target
+            ),
+            ModelModality::Text => assert!(
+                res_fields.contains(&"text") || res_fields.contains(&"texts"),
+                "text model `{}` target `{}` missing `text`/`texts` result field: {res_fields:?}",
                 spec.name,
                 spec.target
             ),
@@ -2463,6 +2529,7 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
                 _ if spec.requires_reference => vec![i2v_item],
                 _ => vec![t2v_item, i2v_item],
             },
+            ModelModality::Text => vec![&image_suite.items[0], ref_img_item],
         };
 
         for item in sample_items {
@@ -2500,23 +2567,7 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
         }
     }
 
-    // Spot-check specific schemas: hidream-o1, hunyuan-image-3, minimax-h3, relayvsr, orbit
-    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
-    let p_hidream = build_request_payload(hidream, ref_img_item, tmp.path(), 42, Some(1.0)).unwrap();
-    assert!(p_hidream["pictures"].is_array());
-    assert!(p_hidream.get("references").is_none());
-
-    let hidream_turbo = catalog.iter().find(|m| m.name == "hidream-o1-turbo").unwrap();
-    let p_hidream_turbo =
-        build_request_payload(hidream_turbo, ref_img_item, tmp.path(), 42, Some(1.0)).unwrap();
-    assert!(p_hidream_turbo["pictures"].is_array());
-    assert!(p_hidream_turbo.get("references").is_none());
-
-    let hunyuan3 = catalog.iter().find(|m| m.name == "hunyuan-image-3").unwrap();
-    let p_hy3 = build_request_payload(hunyuan3, ref_img_item, tmp.path(), 42, Some(2.0)).unwrap();
-    assert!(p_hy3["pictures"].is_array());
-    assert!(p_hy3.get("megapixels").is_none());
-
+    // Spot-check active schemas: minimax-h3, orbit, birefnet, flux.3-klein, qwen4
     let minimax_h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
     assert_eq!(minimax_h3.prompt_style, PromptStyle::Field);
     assert_eq!(minimax_h3.prompt_field, "prompt");
@@ -2530,11 +2581,28 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
         assert!(p_h3.get(retired).is_none(), "minimax-h3 must not emit retired `{retired}`: {p_h3}");
     }
 
-    let relayvsr = catalog.iter().find(|m| m.name == "relayvsr").unwrap();
-    assert_eq!(relayvsr.prompt_style, PromptStyle::None);
-    let p_vsr = build_request_payload(relayvsr, vsr_item, tmp.path(), 42, None).unwrap();
-    assert!(p_vsr["video"].is_string());
-    assert!(p_vsr.get("prompt").is_none());
+    let orbit = catalog.iter().find(|m| m.name == "orbit").unwrap();
+    assert!(orbit.requires_reference);
+    assert_eq!(orbit.reference_style, ReferenceStyle::InlineReferences);
+    let p_orbit = build_request_payload(orbit, i2v_item, tmp.path(), 42, None).unwrap();
+    assert!(p_orbit["prompt"].as_str().unwrap().contains("<ref1>"));
+    assert!(p_orbit["references"].is_array());
+
+    let spec = catalog.iter().find(|m| m.name == "birefnet").unwrap();
+    assert_eq!(spec.prompt_style, PromptStyle::None);
+    let p = build_request_payload(spec, ref_img_item, tmp.path(), 42, None).unwrap();
+    assert!(p["image"].is_string());
+    assert!(p.get("prompt").is_none());
+    assert!(p.get("seed").is_none());
+
+    let qwen4 = catalog.iter().find(|m| m.name == "qwen4").unwrap();
+    assert_eq!(qwen4.modality, ModelModality::Text);
+    assert_eq!(qwen4.target, "qwen4/ask");
+    assert_eq!(qwen4.reference_style, ReferenceStyle::ImagesList);
+    let qwen4_img = build_request_payload(qwen4, ref_img_item, tmp.path(), 42, None).unwrap();
+    assert!(qwen4_img["images"].is_array());
+    assert_eq!(qwen4_img["images"].as_array().unwrap().len(), 1);
+    assert!(qwen4_img.get("references").is_none());
 }
 
 #[test]
@@ -2554,7 +2622,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
     let video_suite = sample_video_suite();
     let item = &video_suite.items[0];
     let existing_mp4 = results_dir
-        .join("ltx-2.5")
+        .join("minimax-h3")
         .join("video")
         .join(format!("{}.mp4", item.id));
     std::fs::create_dir_all(existing_mp4.parent().unwrap()).unwrap();
@@ -2562,7 +2630,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
     assert!(is_valid_video_file(&existing_mp4));
 
     let catalog = default_model_catalog();
-    let ltx = catalog.into_iter().find(|m| m.name == "ltx-2.5").unwrap();
+    let h3 = catalog.into_iter().find(|m| m.name == "minimax-h3").unwrap();
     let proj_dir = dir.path().join("scratch_proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
     std::fs::write(proj_dir.join("project.db"), b"").unwrap();
@@ -2575,7 +2643,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         overwrite: false,
         ..RunnerConfig::default()
     };
-    let target = CheckpointTarget::from_model(ltx);
+    let target = CheckpointTarget::from_model(h3);
     let mut prior = crate::runner::run_one(&target, item, &RunnerConfig {
         dry_run: true, ..cfg.clone()
     }).unwrap();
@@ -5981,7 +6049,7 @@ fn compare_requires_matching_samples_with_no_duplicates() {
 fn render_cache_binds_request_reference_bytes_and_output() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let model = default_model_catalog().into_iter().find(|m| m.name == "sdxl").unwrap();
+    let model = default_model_catalog().into_iter().find(|m| m.name == "flux.3-klein").unwrap();
     let mut target = CheckpointTarget::from_model(model);
     target.step = Some(50);
     let mut item = sample_image_suite().items.remove(0);
@@ -6110,11 +6178,11 @@ fn runner_cross_pod_resume_survives_relocated_datasets_dir_with_identical_ref_by
 fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_media_changes() {
     use crate::prompt_expander::{
         ArmOutcome, ArmRunStatus, CalciferRewriteHttpClient, PromptExpanderArm, PromptExpanderConfig, PromptExpanderItem,
-        arm_key, cached_arm, prompt_expander_model_catalog,
+        arm_key, cached_arm,
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let mut model = prompt_expander_model_catalog()
+    let mut model = default_model_catalog()
         .into_iter()
         .find(|spec| spec.name == "qwen-image-2")
         .unwrap();
