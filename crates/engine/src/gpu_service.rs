@@ -7346,8 +7346,9 @@ impl Drop for Queued {
 
 /// True ONLY for built-in native Strassen entrypoints wired to between-step checkpoint yield
 /// (`Command::Yield` -> `terminal == "paused"` -> `Invoke.resume_checkpoint`, `cr-497`).
-/// Unmigrated models (`qwen-image-2`, `qwen-lm`, `minimax-h3/upscale`, `.wasm` custom GPU, etc.)
-/// return `false` so `NodeScheduler` never sends `Command::Yield` to them.
+/// Unmigrated / non-iterative models (`qwen-lm`, `minimax-h3/upscale`, `minimax-h3/regenerate_shot`,
+/// `quantize`, `.wasm` custom GPU, etc.) return `false` so `NodeScheduler` never sends
+/// `Command::Yield` to them.
 fn is_checkpoint_yieldable_entrypoint(package: &str, entrypoint: &str, uses_custom_gpu: bool) -> bool {
     if uses_custom_gpu {
         return false;
@@ -7359,7 +7360,11 @@ fn is_checkpoint_yieldable_entrypoint(package: &str, entrypoint: &str, uses_cust
     match bp.package {
         "_/minimax-h3" => !matches!(ep, "upscale" | "regenerate_shot"),
         "_/orbit" => matches!(ep, "" | "orbit"),
-        "_/flux.3-klein" => matches!(ep, "" | "generate" | "generate_turbo" | "image" | "upscale"),
+        "_/flux.3-klein" | "_/qwen-image-2" => {
+            matches!(ep, "" | "generate" | "generate_turbo" | "image" | "upscale")
+        }
+        "_/minimax-h3-image" => matches!(ep, "" | "generate" | "image"),
+        "_/p-h3-image" => matches!(ep, "" | "generate" | "image" | "upscale"),
         _ => false,
     }
 }
@@ -9396,15 +9401,30 @@ mod option_b_pool_tests {
         assert_eq!(at1.construction, at2.construction, "1-GPU and 2-GPU unified Strassen plans must share construction hash");
         assert_eq!(at2.construction, at4.construction, "2-GPU and 4-GPU unified Strassen plans must share construction hash");
 
-        // cr-497 review #2: per-entrypoint `yieldable` gating + `total_steps` extraction.
+        // cr-497 review #2 + PR 3: per-entrypoint `yieldable` gating + `total_steps` extraction.
         assert!(is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", false));
         assert!(is_checkpoint_yieldable_entrypoint("minimax-h3", "edit", false));
         assert!(is_checkpoint_yieldable_entrypoint("_/orbit", "orbit", false));
         assert!(is_checkpoint_yieldable_entrypoint("_/flux.3-klein", "generate", false));
         assert!(is_checkpoint_yieldable_entrypoint("flux-3-klein", "image", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate_turbo", false));
+        assert!(is_checkpoint_yieldable_entrypoint("qwen-image2", "image", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "upscale", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/minimax-h3-image", "generate", false));
+        assert!(is_checkpoint_yieldable_entrypoint("minimax-h3-image", "image", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/p-h3-image", "generate", false));
+        assert!(is_checkpoint_yieldable_entrypoint("ph3-image", "upscale", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/p-h3-image", "image", false));
         assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "upscale", false));
         assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "regenerate_shot", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "quantize", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3-image", "quantize", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/p-h3-image", "quantize", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate", true));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3-image", "generate", true));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/p-h3-image", "generate", true));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/birefnet", "remove_background", false));
         assert!(!is_checkpoint_yieldable_entrypoint("_/qwen4", "ask", false));
         assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", true));
         let step_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
