@@ -12943,12 +12943,12 @@ Reasoning effort is set to xhigh. Please think carefully through the task
     fn a_calls_tags_may_come_only_where_it_begins_and_ends() {
         let tok = Tokenizer::from_whitespace_vocab(&["<unk>", "</s>", CALL, CALL_END, "a", "\n", "<"]);
         let parameters = serde_json::json!({"type": "object", "properties": {"s": {"type": "string"}}});
-        let may = |choice, form, answer: Option<&serde_json::Value>, written: &str| {
+        let after = |thought: &str, choice, form, answer: Option<&serde_json::Value>, written: &str| {
             let function = Function { name: "f".into(), description: String::new(), parameters: parameters.clone(), strict: None };
             let tools = Tools { functions: vec![function], choice, allowed: Vec::new(), parallel: true };
-            let mut stream = StreamAccumulator::new(0, "<think></think>", Vec::new(), false);
+            let mut stream = StreamAccumulator::new(0, "<think>\n", Vec::new(), false);
             stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap())));
-            stream.emit_chunk(written, false, None);
+            stream.push_bytes(format!("{thought}{written}").as_bytes(), None);
             let mut logits = vec![0.0; tok.vocab_size()];
             let grammar = Grammar::Calls(answer.map(ToString::to_string));
             apply_grammar_mask(&mut logits, Some(&grammar), &tok, &stream, 0).unwrap();
@@ -12969,7 +12969,11 @@ Reasoning effort is set to xhigh. Please think carefully through the task
                 (ToolChoice::Auto, Some(&parameters), "", begins),
                 (ToolChoice::Auto, Some(&parameters), "{\"s\": \"a", nowhere),
             ] {
-                assert_eq!(may(choice, form, answer, written), expected, "{form:?} {choice:?} {written:?}");
+                // The thought ended by itself, or at its limit.
+                for thought in ["So.\n</think>\n\n", &format!("So{THOUGHT_CUT}"), "So</think>"] {
+                    let may = after(thought, choice, form, answer, written);
+                    assert_eq!(may, expected, "{form:?} {choice:?} {thought:?} {written:?}");
+                }
             }
         }
     }
