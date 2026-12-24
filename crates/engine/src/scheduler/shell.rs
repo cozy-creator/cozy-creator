@@ -461,6 +461,10 @@ pub(crate) trait WorkerSpawner: Send + Sync + 'static {
     ) -> io::Result<Option<SpawnedWorker>>;
     /// Optional hook called when a worker reports `Hello` (for sidecar/capability caching).
     fn on_worker_hello(&self, _gpu: &PhysicalGpuId, _hello: &Hello) {}
+    /// Whether `gpu`'s free memory is still to be read for the first time: no job goes to it before.
+    fn unread(&self, gpu: &PhysicalGpuId) -> bool {
+        platform::gpu::first_pass_pending(gpu.as_str())
+    }
 }
 
 struct PendingReply {
@@ -823,6 +827,7 @@ enum InboxMsg {
         client: WorkerClient,
         gone: BTreeSet<String>,
     },
+    FreeMemoryRead(Vec<(PhysicalGpuId, Instant, u64)>),
     RefreshIdleNvmlFree {
         gpu: PhysicalGpuId,
         worker_incarnation: u64,
@@ -894,7 +899,7 @@ pub(crate) struct NodeScheduler {
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
-    short_of_memory: Arc<RwLock<BTreeMap<PhysicalGpuId, (u64, u64)>>>,
+    short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
@@ -988,6 +993,9 @@ impl NodeScheduler {
             preemption_hook: Arc::clone(&preemption_hook),
             stopped: Arc::clone(&stopped),
             spawning_gpus: BTreeSet::new(),
+            readings: BTreeMap::new(),
+            known: BTreeMap::new(),
+            unread: Vec::new(),
             spawn_failures: BTreeMap::new(),
             hardware_faulted: BTreeSet::new(),
             pending_spawn_retries: BTreeSet::new(),
@@ -1145,14 +1153,14 @@ impl NodeScheduler {
         }));
     }
 
-    /// After a reading of every GPU's free memory: tells an idle one that now has room for a job it was short for.
-    pub(crate) fn free_memory_read(&self, free: impl Fn(&PhysicalGpuId) -> Option<u64>) {
-        let short = self.short_of_memory.read().unwrap_or_else(|e| e.into_inner()).clone();
-        for (gpu, (incarnation, need)) in short {
-            if let Some(bytes) = free(&gpu).filter(|&bytes| bytes >= need) {
-                self.refresh_idle_nvml_free(gpu, incarnation, Some(bytes), false);
-            }
-        }
+    /// Each GPU's free bytes, and just before when the driver was asked for them. Jobs are placed by the latest.
+    pub(crate) fn free_memory_read(&self, readings: Vec<(PhysicalGpuId, Instant, u64)>) {
+        let _ = self.inbox.send(InboxMsg::FreeMemoryRead(readings));
+    }
+
+    /// The idle GPU that `job` waits for memory of, what that has for it, and what it asks.
+    pub(crate) fn short_of_memory(&self, job: JobId) -> Option<(PhysicalGpuId, u64, u64)> {
+        self.short_of_memory.read().unwrap_or_else(|e| e.into_inner()).get(&job).cloned()
     }
 
     pub(crate) fn refresh_idle_nvml_free(
@@ -1409,11 +1417,17 @@ struct Reactor {
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
-    short_of_memory: Arc<RwLock<BTreeMap<PhysicalGpuId, (u64, u64)>>>,
+    short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
     spawning_gpus: BTreeSet<PhysicalGpuId>,
+    /// Each GPU's latest reading: just before when it was asked for, and its free bytes.
+    readings: BTreeMap<PhysicalGpuId, (Instant, u64)>,
+    /// When the core last learned what each GPU has free.
+    known: BTreeMap<PhysicalGpuId, Instant>,
+    /// Workers that are up before their GPU's memory was read.
+    unread: Vec<(PhysicalGpuId, u32, u64, io::Result<Option<SpawnedWorker>>)>,
     spawn_failures: BTreeMap<PhysicalGpuId, SpawnFailureState>,
     /// GPUs currently faulted by external hardware/NVML `GpuFault` events (never cleared by worker respawn).
     hardware_faulted: BTreeSet<PhysicalGpuId>,
@@ -1947,22 +1961,24 @@ impl Reactor {
                 InboxMsg::UnloadsAnswered { client, gone } => {
                     client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !gone.contains(c));
                 }
+                InboxMsg::FreeMemoryRead(readings) => {
+                    self.readings.extend(readings.into_iter().map(|(gpu, asked, free)| (gpu, (asked, free))));
+                    for (gpu, ordinal, incarnation, result) in std::mem::take(&mut self.unread) {
+                        self.on_worker_spawned(gpu, ordinal, incarnation, result);
+                    }
+                    if !self.core.short_of_memory().is_empty() {
+                        self.take_readings();
+                    }
+                }
                 InboxMsg::RefreshIdleNvmlFree {
                     gpu,
                     worker_incarnation,
                     nvml_free_bytes,
                     clear_reclaimable,
                 } => {
-                    // Until the worker answers a release, the reading may already hold what it still lists as reclaimable.
-                    let releasing = self.workers.get(&gpu).and_then(|w| w.client.as_ref())
-                        .is_some_and(|c| !c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
                     if matches!(self.core.gpu_state(&gpu), Some(GpuState::Healthy { .. })) {
-                        self.apply_event(CoreEvent::NvmlFreeUpdated {
-                            gpu,
-                            worker_incarnation,
-                            nvml_free_bytes,
-                            clear_reclaimable: clear_reclaimable || releasing,
-                        });
+                        let clear_reclaimable = clear_reclaimable || self.releasing(&gpu);
+                        self.apply_event(CoreEvent::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes, clear_reclaimable });
                     }
                 }
                 InboxMsg::KillAllNonblocking { reply } => {
@@ -2008,8 +2024,30 @@ impl Reactor {
         self.shutdown_all();
     }
 
+    /// Until the worker answers a release, a reading may already hold what it still lists as reclaimable.
+    fn releasing(&self, gpu: &PhysicalGpuId) -> bool {
+        self.workers.get(gpu).and_then(|w| w.client.as_ref())
+            .is_some_and(|c| !c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+    }
+
+    /// Gives the core the latest reading of each GPU that no job is on, unless its worker reported since: what is free and what
+    /// the worker can give back count together only as of one moment.
+    fn take_readings(&mut self) {
+        for (gpu, (asked, free)) in self.readings.clone() {
+            let Some(r) = self.core.gpus.get(&gpu).filter(|r| !matches!(r.state, GpuState::Busy { .. })) else { continue };
+            if r.nvml_free.is_some_and(|known| known == free || self.known.get(&gpu).is_some_and(|at| *at >= asked)) {
+                continue;
+            }
+            let (worker_incarnation, clear_reclaimable) = (r.incarnation, self.releasing(&gpu));
+            self.apply_event(CoreEvent::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes: Some(free), clear_reclaimable });
+        }
+    }
+
     fn shutdown_all(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        for (gpu, ordinal, incarnation, result) in std::mem::take(&mut self.unread) {
+            self.on_worker_spawned(gpu, ordinal, incarnation, result);
+        }
         self.worker_liveness.write().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(sig) = &self.stop_signal { sig.set(); }
         for (_, pending) in std::mem::take(&mut self.pending_jobs)
@@ -2243,6 +2281,11 @@ impl Reactor {
     }
 
     fn apply_event(&mut self, ev: CoreEvent) {
+        match &ev {
+            CoreEvent::ResidencyReport { gpu, .. } | CoreEvent::NvmlFreeUpdated { gpu, .. } => drop(self.known.insert(gpu.clone(), Instant::now())),
+            CoreEvent::SubmitJob(_) | CoreEvent::WorkerRegistered { .. } | CoreEvent::GpuRecovered { .. } => self.take_readings(),
+            _ => {}
+        }
         let tick = self.now_tick();
         if !self.pending_wal_events.is_empty() && !self.flush_pending_wal_events() {
             let msg = self.wal_error.clone().unwrap_or_else(|| "pending WAL recovery".into());
@@ -2689,6 +2732,10 @@ impl Reactor {
         incarnation: u64,
         result: io::Result<Option<SpawnedWorker>>,
     ) {
+        if matches!(result, Ok(Some(_))) && !self.stopped.load(Ordering::Acquire) && self.spawner.unread(&gpu) {
+            self.unread.push((gpu, ordinal, incarnation, result));
+            return;
+        }
         self.spawning_gpus.remove(&gpu);
         self.pending_spawn_retries.remove(&gpu);
         if self.stopped.load(Ordering::Acquire) {
@@ -3307,9 +3354,19 @@ fn run_gang_ranks(
     let rank0_non_succeeded_frame = rank0
         .as_ref()
         .is_some_and(|r| r.as_ref().is_ok_and(|f| !clean_terminal(f, "succeeded") && !clean_terminal(f, "paused")));
+    let rank0_yields = rank0
+        .as_ref()
+        .is_some_and(|r| r.as_ref().is_ok_and(|f| clean_terminal(f, "canceled") || clean_terminal(f, "refused") && f.needs_free_bytes.is_some()));
+    // The rank furthest short of memory answers for a gang that was stopped for it.
+    let mut short: Option<Frame> = None;
     let mut follower_err: Option<io::Error> = None;
     for (rank, stderr_from, res) in followers {
         match res {
+            Ok(f) if rank0_yields && clean_terminal(&f, "refused") && f.needs_free_bytes.is_some() => {
+                if short.as_ref().is_none_or(|s| s.needs_free_bytes < f.needs_free_bytes) {
+                    short = Some(f);
+                }
+            }
             Ok(f) if rank0_paused && clean_terminal(&f, "paused") => {
                 // Cooperative step-boundary pause across all gang ranks; NCCL comm stays healthy.
             }
@@ -3387,6 +3444,10 @@ fn run_gang_ranks(
 
     let (ok, detail, result) = match (rank0, follower_err) {
         (Some(Ok(frame)), None) => {
+            let frame = match short.filter(|s| s.needs_free_bytes > frame.needs_free_bytes) {
+                Some(s) => Frame { resident_models: frame.resident_models, ..s },
+                None => frame,
+            };
             let ok = clean_terminal(&frame, "succeeded");
             let detail = if ok {
                 String::new()
@@ -4047,6 +4108,9 @@ mod tests {
         refuse_next_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         fail_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         cancel_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        /// The bytes it says the refused invoke needs.
+        short_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, u64>>>,
+        before_first_reading: AtomicBool,
         fail_next_invoke_poisoned: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         ignore_release: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         hello_hooks: Arc<Mutex<BTreeMap<PhysicalGpuId, Box<dyn FnOnce() + Send>>>>,
@@ -4086,6 +4150,8 @@ mod tests {
                 refuse_next_prepare: Arc::new(Mutex::new(BTreeSet::new())),
                 fail_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
                 cancel_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
+                short_on_next_invoke: Arc::default(),
+                before_first_reading: AtomicBool::new(false),
                 fail_next_invoke_poisoned: Arc::new(Mutex::new(BTreeSet::new())),
                 ignore_release: Arc::new(Mutex::new(BTreeSet::new())),
                 hello_hooks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -4113,6 +4179,10 @@ mod tests {
     }
 
     impl WorkerSpawner for MockSpawner {
+        fn unread(&self, _: &PhysicalGpuId) -> bool {
+            self.before_first_reading.load(Ordering::Acquire)
+        }
+
         fn next_incarnation(&self, gpu: &PhysicalGpuId, min_incarnation: u64) -> io::Result<u64> {
             let mut map = self.incarnations.lock().unwrap();
             let cur = map.get(gpu).copied().unwrap_or(0);
@@ -4213,6 +4283,7 @@ mod tests {
                 Arc::clone(&invokes_seen), Arc::clone(&gate), Arc::clone(&live_comms),
                 Arc::clone(&request_gates), Arc::clone(&resume_checkpoints_seen),
             );
+            let short_inv_cmd = Arc::clone(&self.short_on_next_invoke);
             let (starts_cmd, loads_cmd, inv_leases_cmd, drop_load_cmd, hang_inv_cmd, hang_hello_cmd, req_inv_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, cancel_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
                 Arc::clone(&self.starts_seen), Arc::clone(&self.loads_seen), Arc::clone(&self.invoke_leases_seen), Arc::clone(&self.drop_eof_next_load), Arc::clone(&self.hang_next_invoke), Arc::clone(&self.hang_next_hello), Arc::clone(&self.request_on_next_invoke), Arc::clone(&self.refuse_next_load),
                 Arc::clone(&self.refuse_next_prepare), Arc::clone(&self.fail_next_invoke_quiescent),
@@ -4342,6 +4413,8 @@ mod tests {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
                             } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
+                            } else if let Some(needs) = short_inv_cmd.lock().unwrap().remove(&g_cmd) {
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, needs_free_bytes: Some(needs), outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "device_out_of_memory".into(), message: format!("needs {needs}"), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
@@ -6000,6 +6073,13 @@ mod tests {
         assert_eq!(failed.outcome.as_ref().map(|o| (o.terminal.as_str(), o.message.as_str())), Some(("failed", "injected_invoke_failure")));
         assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
 
+        // A follower short of memory, for which rank 0 was canceled, answers for the gang.
+        sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
+        sp.short_on_next_invoke.lock().unwrap().insert(gpu_id(1), 5 * GIB);
+        let short = submit_c2_job(&sched, 5, 2, gang.clone(), make_gang_payload("r0-cancel-r1-short", "minimax-h3"), true).expect("a refusal is an answer");
+        assert_eq!((short.outcome.as_ref().map(|o| o.terminal.as_str()), short.needs_free_bytes), (Some("refused"), Some(5 * GIB)));
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
+
         // Rank 0 clean cancel + follower poisoned still surfaces the follower error and clears liveness synchronously.
         sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
         sp.fail_next_invoke_poisoned.lock().unwrap().insert(gpu_id(1));
@@ -6028,10 +6108,76 @@ mod tests {
         sched.submit_job(spec, meta, JobAction::GangInvoke { payload: make_gang_payload("held", "qwen4"), reply });
         assert!(wait_until(Duration::from_secs(2), || !sched.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
 
-        sched.free_memory_read(|_| Some(6 * GIB));
+        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 6 * GIB)]);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "it started without the memory it needs");
-        sched.free_memory_read(|_| Some(7 * GIB));
+        assert_eq!(sched.short_of_memory(JobId(1)), Some((gpu_id(0), 8 * GIB, 9 * GIB)));
+        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 7 * GIB)]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("the queued job never started").expect("the queued job failed").ok);
+        sched.stop();
+    }
+
+    /// A 24 GiB GPU whose first reading is still to come when `before_first`, and how a job that needs 9 GiB is sent there.
+    fn one_gpu(before_first: bool) -> (Arc<MockSpawner>, Arc<NodeScheduler>, impl Fn() -> mpsc::Receiver<io::Result<Frame>>) {
+        let sp = MockSpawner::new();
+        sp.before_first_reading.store(before_first, Ordering::Release);
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
+        let sends = Arc::clone(&sched);
+        let send = move || {
+            let (reply, rx) = mpsc::channel();
+            let spec = JobSpec { id: JobId(1), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: 9 * GIB, ..JobSpec::default() };
+            sends.submit_job(spec, JobMeta { request_id: "r1".into(), ..Default::default() }, JobAction::GangInvoke { payload: make_gang_payload("r1", "m"), reply });
+            rx
+        };
+        (sp, sched, send)
+    }
+
+    /// cr-506: another program took the memory since the worker's last report, while no job waited.
+    #[test]
+    fn a_job_is_placed_by_the_latest_reading() {
+        let (sp, sched, send) = one_gpu(false);
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+        sp.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: 20 * GIB, quiescent: true, ..Default::default() });
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 20 * GIB)));
+        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 2 * GIB)]);
+        let rx = send();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent to a GPU another program holds");
+        assert_eq!(sched.short_of_memory(JobId(1)), Some((gpu_id(0), 2 * GIB, 9 * GIB)));
+        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 20 * GIB)]);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sched.stop();
+    }
+
+    /// What the worker let go of since a reading is in its report alone: counted with that reading, it would count twice.
+    #[test]
+    fn a_reading_from_before_the_workers_report_is_not_used() {
+        let (sp, sched, send) = one_gpu(false);
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+        let asked = Instant::now();
+        sp.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: GIB, varena_reclaimable_bytes: 7 * GIB, quiescent: true, ..Default::default() });
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == GIB)));
+        sched.free_memory_read(vec![(gpu_id(0), asked, 8 * GIB)]);
+        let rx = send();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent with 8 GiB, and it needs 9");
+        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 2 * GIB)]);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sched.stop();
+    }
+
+    /// cr-506: a worker is up before its GPU was ever read.
+    #[test]
+    fn no_job_is_sent_before_the_first_reading() {
+        let (sp, sched, send) = one_gpu(true);
+        let rx = send();
+        assert!(wait_until(Duration::from_secs(3), || !sp.spawns.lock().unwrap().is_empty()));
+        sched.free_memory_read(vec![]);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent before anyone knew what is free");
+        sp.before_first_reading.store(false, Ordering::Release);
+        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 2 * GIB)]);
+        assert!(wait_until(Duration::from_secs(3), || sched.short_of_memory(JobId(1)) == Some((gpu_id(0), 2 * GIB, 9 * GIB))));
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "sent to a GPU another program holds");
+        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 20 * GIB)]);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
         sched.stop();
     }
 
@@ -6076,7 +6222,7 @@ mod tests {
                 sampler.update_warm_models(gpu_id(0), 1, vec![]);
                 assert!(wait_until(Duration::from_secs(2), || at.load(Ordering::Acquire) == 2), "the scheduler didn't stop");
             }
-            sampler.free_memory_read(|_| Some(9 * GIB));
+            sampler.free_memory_read(vec![(gpu_id(0), Instant::now(), 9 * GIB)]);
             if !behind {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -6112,7 +6258,7 @@ mod tests {
         assert!(sp.hello_hooks.lock().unwrap().is_empty(), "the worker let go of nothing");
         // The other program ends.
         assert!(wait_until(Duration::from_secs(2), || {
-            sched.free_memory_read(|_| Some(20 * GIB));
+            sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 20 * GIB)]);
             sched.short_of_memory.read().unwrap().is_empty()
         }), "{how:?}, behind={behind}: never started");
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);

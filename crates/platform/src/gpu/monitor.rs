@@ -17,7 +17,7 @@ use std::{
         OnceLock, RwLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Sampling cadence of the dedicated `nvml-sampler` background thread.
@@ -27,6 +27,8 @@ const NVML_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug)]
 pub struct DeviceSnapshot {
     pub reading: Option<Reading>,
+    /// Just before `reading` was asked of the driver.
+    pub asked: Instant,
     pub gauge: Option<Gauge>,
     pub utilization: GpuUtilization,
     pub display_active: bool,
@@ -48,6 +50,8 @@ struct Monitor {
     /// Unix-ms when the last NVML sample pass completed cleanly (`0` before first completion).
     last_ok_ms: AtomicI64,
     started: AtomicBool,
+    /// The first pass is over, or there is no driver to read.
+    passed: AtomicBool,
     nvml_available: AtomicBool,
     after_sample: RwLock<Vec<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -59,6 +63,7 @@ impl Default for Monitor {
             in_flight_since_ms: AtomicI64::new(0),
             last_ok_ms: AtomicI64::new(0),
             started: AtomicBool::new(false),
+            passed: AtomicBool::new(false),
             nvml_available: AtomicBool::new(false),
             after_sample: RwLock::default(),
         }
@@ -99,12 +104,23 @@ pub fn start_monitor(gpus: &[(u32, String)]) {
     if mon.started.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let sampling = std::thread::Builder::new()
         .name("nvml-sampler".into())
         .spawn(move || sample_loop(mon));
+    if sampling.is_err() {
+        pass_over(mon);
+    }
 }
 
-/// Calls `hook` on the sampler's thread after each pass, for as long as the process runs. It must not block.
+fn pass_over(mon: &Monitor) {
+    mon.passed.store(true, Ordering::Release);
+    for hook in mon.after_sample.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        hook();
+    }
+}
+
+/// Calls `hook` on the sampler's thread after each pass, for as long as the process runs, and once when there is no driver to
+/// read. It must not block.
 pub fn after_each_sample(hook: impl Fn() + Send + Sync + 'static) {
     monitor().after_sample.write().unwrap_or_else(|e| e.into_inner()).push(Box::new(hook));
 }
@@ -120,6 +136,7 @@ fn sample_loop(mon: &'static Monitor) {
             | NvmlError::LibraryNotFound,
         ) => {
             mon.nvml_available.store(false, Ordering::Release);
+            pass_over(mon);
             return;
         }
         Err(_) => {
@@ -141,6 +158,7 @@ fn sample_loop(mon: &'static Monitor) {
                 let opened = Device::open(&uuid).or_else(|_| Device::open(&index.to_string()));
                 if let Ok(dev) = opened {
                     mon.nvml_available.store(true, Ordering::Release);
+                    let asked = Instant::now();
                     let reading = dev.read().ok();
                     let gauge = dev.gauge().ok();
                     let prev_ts = last_util_ts.get(&uuid).copied().unwrap_or(0);
@@ -156,6 +174,7 @@ fn sample_loop(mon: &'static Monitor) {
                         uuid,
                         DeviceSnapshot {
                             reading,
+                            asked,
                             gauge,
                             utilization,
                             display_active,
@@ -176,9 +195,7 @@ fn sample_loop(mon: &'static Monitor) {
                 }
             }
         }
-        for hook in mon.after_sample.read().unwrap_or_else(|e| e.into_inner()).iter() {
-            hook();
-        }
+        pass_over(mon);
         std::thread::sleep(NVML_SAMPLE_INTERVAL);
     }
 }
@@ -207,6 +224,19 @@ pub fn cached_reading(id: &str) -> Option<Reading> {
     let mon = MONITOR.get()?;
     let book = mon.book.read().unwrap_or_else(|e| e.into_inner());
     book.by_id.get(id)?.reading.clone()
+}
+
+/// Whether `id` (GPU UUID or index) is monitored and its first pass is still going.
+pub fn first_pass_pending(id: &str) -> bool {
+    is_monitored(id) && !monitor().passed.load(Ordering::Acquire)
+}
+
+/// The latest free bytes of `id` (GPU UUID or index), and just before when they were asked for. Never calls NVML.
+pub fn cached_free(id: &str) -> Option<(Instant, u64)> {
+    let mon = MONITOR.get()?;
+    let book = mon.book.read().unwrap_or_else(|e| e.into_inner());
+    let snapshot = book.by_id.get(id)?;
+    Some((snapshot.asked, snapshot.reading.as_ref()?.free))
 }
 
 /// Latest cached [`Gauge`] for `id` (GPU UUID or index). Never calls NVML or blocks on the driver.

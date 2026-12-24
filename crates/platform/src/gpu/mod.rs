@@ -10,8 +10,8 @@ mod monitor;
 pub use cuda::{open as open_cuda, probe_cudnn_version};
 pub use faults::{Fault, unwatched_gpus, watch_faults};
 pub use monitor::{
-    DeviceSnapshot, after_each_sample, cached_display_active, cached_gauge, cached_reading, cached_utilization,
-    is_monitored, monitor_has_nvml, nvml_in_flight_since_ms, nvml_last_ok_ms, nvml_wedge_age_ms,
+    DeviceSnapshot, after_each_sample, cached_display_active, cached_free, cached_gauge, cached_reading, cached_utilization,
+    first_pass_pending, is_monitored, monitor_has_nvml, nvml_in_flight_since_ms, nvml_last_ok_ms, nvml_wedge_age_ms,
     start_monitor,
 };
 

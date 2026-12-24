@@ -234,7 +234,11 @@ pub struct JobSpec {
     pub estimated_one_gpu_ms: Option<u64>,
     pub workload_tokens: usize,
     pub cold_load_ms: u64,
+    /// What each of its GPUs has for it, as long as one in service may.
     pub per_rank_vram_bytes: u64,
+    /// What it starts with when every GPU in service is idle and has less than that; none: it waits.
+    #[serde(default)]
+    pub least_vram_bytes: Option<u64>,
     /// Uncapped per-rank VRAM demand (weights + KV cache / activation & runtime overhead).
     #[serde(default)]
     pub concurrent_vram_bytes: u64,
@@ -281,6 +285,7 @@ impl Default for JobSpec {
             workload_tokens: 0,
             cold_load_ms: 0,
             per_rank_vram_bytes: 0,
+            least_vram_bytes: None,
             concurrent_vram_bytes: 0,
             per_rank_host_ram_bytes: 0,
             per_rank_host_ram_credit_bytes: 0,
