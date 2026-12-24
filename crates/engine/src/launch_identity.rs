@@ -500,8 +500,7 @@ mod tests {
     fn script(folder: &Path, lines: &str) {
         fs::create_dir_all(folder).unwrap();
         for name in ["ffmpeg", "ffprobe"] {
-            fs::write(folder.join(name), format!("#!/bin/sh\n{lines}\n")).unwrap();
-            fs::set_permissions(folder.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            crate::program(&folder.join(name), &format!("#!/bin/sh\n{lines}\n"));
         }
     }
 
