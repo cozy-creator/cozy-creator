@@ -489,6 +489,18 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
     let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.clone(), ask.sent.len())).collect();
     assert_eq!(owed, [(vec![], 1), (vec![keys[1].1.clone()], 0)]);
     assert_eq!(walk.walk.numbered["chat"], 1);
+
+    // A box a render brings up itself, with no take asked for, is again one it hasn't tried.
+    let key = sent(&project, turn(3, 3, None, "Brought up"), false);
+    project.folder.update_walk(|walk| {
+        let mine = walk.walk.asks.last_mut().unwrap();
+        mine.sent.insert("chat".into());
+        let pending = walk.pending.get_mut(&key).unwrap();
+        (pending.run, pending.ask) = (0, mine.id.clone());
+    }).unwrap();
+    super::owe_unsent(&store).unwrap();
+    let walk = project.folder.walk_now().unwrap();
+    assert!(!walk.pending.contains_key(&key) && walk.walk.asks.last().unwrap().sent.is_empty());
 }
 
 /// Retry asks a failed follow-up's own question after the answer it was asked after, whatever the composer holds now.

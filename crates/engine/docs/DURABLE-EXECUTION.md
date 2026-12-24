@@ -152,8 +152,9 @@ before its Write is acknowledged, and a run's references (`run_objects`: its inp
 and local source; a parent's adopted child results) commit with its acceptance. A project's run
 keeps this bookkeeping (uploads, uses, run objects, held memos) and its journal payloads in `<view>/.vault-machine/objects.sqlite3`,
 opened once, under its verified scope, and closed with it; the machine journal holds only unscoped runs'. Earlier builds kept
-each payload in a file, `.vault-machine/journal/<id>.blob`: those move in when the engine first uses the project's
-records, at a run and not at an unlock, and an earlier build can't read them after that. `Objects::sweep`
+each payload in a file, `.vault-machine/journal/<id>.blob`: those move in when the engine is first asked for
+something of the project (a run, not an unlock), before that request takes the machine journal's lock, and an earlier build can't read
+them after that. One that can't be read or decoded stays where it is, named in the engine's log, and costs only the record that names it. `Objects::sweep`
 releases a root once no unfinished run (any state but completed, failed or canceled) names it and
 nothing used it for the 7-day TTL, or for 10 minutes while the store's disk is low; the store's GC
 then takes the bytes. A root written just before a crash ages from its own mtime.

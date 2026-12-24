@@ -2,7 +2,10 @@
 //! machine journal keeps opaque references and the public scheduling projection. A payload is written once, under a new name, and
 //! is on disk before a durable journal commit names it. A routine commit (`Engine::with_journal_coalesced`) flushes neither: a
 //! power loss may keep its row and lose its payload, which then reads as not found.
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use api::machine::LocalPrivateStorage;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -23,7 +26,7 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "private journal reference or content is invalid")
 }
 fn lost() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "private journal payload was lost with the power")
+    io::Error::new(io::ErrorKind::NotFound, "private journal payload is missing: lost with the power, or its earlier file couldn't be read")
 }
 fn failed(error: rusqlite::Error) -> io::Error {
     io::Error::other(format!("private journal: {error}"))
@@ -107,40 +110,168 @@ fn payload(project: &Connection, reference: &Reference) -> io::Result<Option<Vec
         .map_err(failed)
 }
 
-/// An earlier build kept each payload in a file of its own, `journal/<id>.blob`: they move in, once.
+/// An earlier build kept each payload in a file of its own, `journal/<id>.blob`: they move in, once. One that can't be read or
+/// decoded stays where it is, and costs only the record that names it.
 pub(crate) fn adopt_files(project: &mut Connection, area: &Path) -> io::Result<()> {
+    let began = std::time::Instant::now();
+    let journal = area.join("journal");
+    let files = match earlier_files(&journal) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            tracing::warn!("{} stays as it is, and the runs it kept can't be read: {error}", journal.display());
+            return Ok(());
+        }
+    };
+    let mut moved = vec![];
+    let tx = project.transaction().map_err(failed)?;
+    // Before all that was written here, which is newer, whenever a file moves in.
+    let mut sequence: i64 = tx.query_row("SELECT COALESCE(MIN(sequence),1) FROM payloads", [], |row| row.get(0)).map_err(failed)?;
+    for path in files {
+        match earlier_payload(&path) {
+            Ok((context, body)) => {
+                sequence -= 1;
+                tx.execute(
+                    "INSERT OR IGNORE INTO payloads(sequence,id,context,body) VALUES(?1,?2,?3,?4)",
+                    params![sequence, path.file_name().unwrap_or_default().to_string_lossy(), context, body],
+                )
+                .map_err(failed)?;
+                moved.push(path);
+            }
+            Err(error) => tracing::warn!("{} stays where it is, and the run it was of may not be readable: {error}", path.display()),
+        }
+    }
+    tx.commit().map_err(failed)?;
+    // On disk before their files go; else they stay, and move in again the next time.
+    let busy: i64 = project.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(failed)?;
+    if busy != 0 || moved.is_empty() {
+        return Ok(());
+    }
+    for path in &moved {
+        if let Err(error) = fs::remove_file(path) {
+            tracing::warn!("{} moved in, and couldn't be removed: {error}", path.display());
+        }
+    }
+    // Only when nothing stays in it.
+    let _ = fs::remove_dir(&journal);
+    tracing::info!("{} of a project's earlier journal files moved into its database in {} ms", moved.len(), began.elapsed().as_millis());
+    Ok(())
+}
+
+/// The files `journal` holds, the last written first.
+fn earlier_files(journal: &Path) -> io::Result<Vec<PathBuf>> {
+    if !fs::symlink_metadata(journal)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "it isn't a folder"));
+    }
+    let mut files = vec![];
+    for file in fs::read_dir(journal)? {
+        let file = file?;
+        if file.file_type()?.is_file() {
+            files.push((file.metadata().and_then(|found| found.modified()).ok(), file.path()));
+        }
+    }
+    files.sort_by(|(one, _), (other, _)| other.cmp(one));
+    Ok(files.into_iter().map(|(_, path)| path).collect())
+}
+
+fn earlier_payload(path: &Path) -> io::Result<(String, Vec<u8>)> {
     #[derive(Deserialize)]
     struct Blob {
         context: String,
         payload: String,
     }
-    let directory = area.join("journal");
-    let files = match fs::read_dir(&directory) {
-        Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut moved = vec![];
-    let tx = project.transaction().map_err(failed)?;
-    for file in files {
-        let file = file?;
-        if !file.file_type()?.is_file() {
-            continue;
+    let blob: Blob = serde_json::from_slice(&fs::read(path)?)?;
+    Ok((blob.context, STANDARD.decode(blob.payload).map_err(|_| invalid())?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project_objects::Records;
+    use std::time::{Duration, SystemTime};
+
+    /// As an earlier build wrote it.
+    fn earlier(journal: &Path, context: &str, body: &str) -> PathBuf {
+        let path = journal.join(format!("{}.blob", crate::uuid::simple()));
+        let blob = serde_json::json!({"format": 1, "project_id": "project-1", "generation": 1, "context": context, "payload": STANDARD.encode(body)});
+        fs::write(&path, blob.to_string()).unwrap();
+        path
+    }
+
+    /// What `area`'s database holds, in order.
+    fn held(area: &Path) -> Vec<(String, String)> {
+        let project = Connection::open(area.join("objects.sqlite3")).unwrap();
+        let mut rows = project.prepare("SELECT context,CAST(body AS TEXT) FROM payloads ORDER BY sequence").unwrap();
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter().map(|(context, body)| (context.to_string(), body.to_string())).collect()
+    }
+
+    /// Each file moves in as its bytes were, in the order they were written however the folder lists them, and once: a move stopped
+    /// before it removed them is made again, and changes nothing.
+    #[test]
+    fn earlier_files_move_in_once_in_the_order_they_were_written() {
+        let area = tempfile::tempdir().unwrap();
+        let journal = area.path().join("journal");
+        fs::create_dir(&journal).unwrap();
+        for _ in 0..4 {
+            earlier(&journal, "run-1", "");
         }
-        let Ok(blob) = serde_json::from_slice::<Blob>(&fs::read(file.path())?) else { continue };
-        let Ok(body) = STANDARD.decode(blob.payload) else { continue };
-        tx.execute("INSERT OR IGNORE INTO payloads(id,context,body) VALUES(?1,?2,?3)", params![file.file_name().to_string_lossy(), blob.context, body])
-            .map_err(failed)?;
-        moved.push(file.path());
+        let listed: Vec<_> = fs::read_dir(&journal).unwrap().map(|file| file.unwrap().path()).collect();
+        let mut kept = vec![];
+        for (age, path) in listed.iter().enumerate() {
+            let blob = serde_json::json!({"format": 1, "project_id": "project-1", "generation": 1, "context": "run-1", "payload": STANDARD.encode(format!("{age} old"))});
+            fs::write(path, blob.to_string()).unwrap();
+            let written = SystemTime::now() - Duration::from_secs(60 * age as u64);
+            fs::File::options().write(true).open(path).unwrap().set_modified(written).unwrap();
+            kept.push((path, fs::read(path).unwrap()));
+        }
+        let expected = pairs(&[("run-1", "3 old"), ("run-1", "2 old"), ("run-1", "1 old"), ("run-1", "0 old")]);
+        drop(Records::open(area.path()).unwrap());
+        assert_eq!(held(area.path()), expected);
+        assert!(!journal.exists());
+
+        fs::create_dir(&journal).unwrap();
+        kept.iter().for_each(|(path, bytes)| fs::write(path, bytes).unwrap());
+        drop(Records::open(area.path()).unwrap());
+        assert_eq!(held(area.path()), expected);
+        assert!(!journal.exists());
     }
-    tx.commit().map_err(failed)?;
-    // On disk before their files go.
-    project.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(failed)?;
-    for path in moved {
-        fs::remove_file(path)?;
+
+    /// One that can't be read, or doesn't decode, stays and stops nothing; readable later, it moves in before what was written since.
+    #[cfg(unix)]
+    #[test]
+    fn an_earlier_file_that_cannot_be_read_stays_and_stops_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let area = tempfile::tempdir().unwrap();
+        let journal = area.path().join("journal");
+        fs::create_dir(&journal).unwrap();
+        earlier(&journal, "run-1", "whole");
+        let (shut, torn) = (earlier(&journal, "run-2", "shut"), earlier(&journal, "run-3", "torn"));
+        fs::write(&torn, &fs::read(&torn).unwrap()[..40]).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        for _ in 0..2 {
+            drop(Records::open(area.path()).unwrap());
+            assert_eq!(held(area.path()), pairs(&[("run-1", "whole")]));
+            assert!(shut.exists() && torn.exists());
+        }
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(Records::open(area.path()).unwrap());
+        assert_eq!(held(area.path()), pairs(&[("run-2", "shut"), ("run-1", "whole")]));
+        assert!(!shut.exists() && torn.exists());
     }
-    if let Err(error) = fs::remove_dir(&directory) {
-        tracing::warn!("a project's earlier journal files could not all be moved: {error}");
+
+    /// A `journal` that links elsewhere is left alone, with what it links to, and stops nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_journal_is_left_alone() {
+        let (area, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = earlier(other.path(), "run-1", "another's");
+        std::os::unix::fs::symlink(other.path(), area.path().join("journal")).unwrap();
+        drop(Records::open(area.path()).unwrap());
+        assert_eq!(held(area.path()), []);
+        assert!(file.exists());
     }
-    Ok(())
 }

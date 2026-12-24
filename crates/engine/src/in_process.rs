@@ -1213,7 +1213,7 @@ impl InProcessMachine {
         let token = token.clone();
         let actor = actor_id(self.actor);
         let fresh = tokio::task::spawn_blocking(move || {
-            crate::private_io::register(&checked, &token, &actor)
+            crate::private_io::admit(&checked, &token, &actor)
         })
         .await
         .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?

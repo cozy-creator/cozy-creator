@@ -11090,8 +11090,9 @@ impl LiveExecBackend {
                 }
                 // After a cached prefix, attention runs at a length only known then, with a cuDNN
                 // plan of its own. This one is built just for its size, so one serves 128 lengths.
+                // Never fewer queries than there are: without new keys they can outnumber the keys.
                 let (plan_sq, plan_sk) = if *has_prefix && seq_q > 1 {
-                    (seq_q.next_multiple_of(128).min(max_sk_128), max_sk_128)
+                    (seq_q.next_multiple_of(128).min(max_sk_128).max(seq_q), max_sk_128)
                 } else {
                     (seq_q, max_sk)
                 };

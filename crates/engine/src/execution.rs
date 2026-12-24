@@ -880,8 +880,9 @@ impl Engine {
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
         Ok(self.read_journal(|j| j.installations(actor))?.decoded())
     }
-    /// Durable journal mutation, on disk when it returns, the wait for the disk made with the journal free: `journal.czvb1` of the
-    /// active encrypted scope when sealed vaults are active, else the machine's own journal.
+    /// Durable journal mutation, on disk when it returns: `journal.czvb1` of the active encrypted scope when sealed vaults are
+    /// active, else the machine's own journal. That wait for the disk is made with the journal free; a project's payloads are
+    /// waited for before it, inside the transaction that names them.
     pub(crate) fn with_journal<T>(&self, f: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
         let (out, flush) = self.with_journal_deferred(f)?;
         flush.wait()?;

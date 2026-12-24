@@ -441,7 +441,7 @@ pub(crate) struct Pending {
     /// Strict live StepVerifier qualification mode (`--verify-plan`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_plan: bool,
-    /// The take it is sent for, owed again if its run was never recorded (`WalkFile::owe_again`).
+    /// The take it is sent for, if one was asked for: owed again if its run was never recorded (`WalkFile::owe_again`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take: Option<Take>,
 }
@@ -763,9 +763,9 @@ impl WalkFile {
         if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
             *last -= 1;
         }
-        if let (Some(take), Some(ask)) = (pending.take, self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
+        if let Some(ask) = self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask) {
             ask.sent.remove(&name);
-            ask.takes.push(Take { asset: pending.asset, ..take });
+            ask.takes.extend(pending.take.map(|take| Take { asset: pending.asset, ..take }));
         }
     }
 }
