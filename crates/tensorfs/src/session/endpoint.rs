@@ -87,6 +87,12 @@ impl Endpoint {
         self.inner.document(object).await.map_err(from_native)
     }
 
+    /// The commit to record for `tree`, which this endpoint holds, as another model's: one whose header says no path of the computer
+    /// that wrote it ([`fetch::Endpoint::without_paths`]).
+    pub async fn without_paths(&self, tree: &ObjectRef) -> Result<ObjectRef> {
+        self.inner.without_paths(tree).await.map_err(from_native)
+    }
+
     /// The commit of `model_id` at `release` (none: the newest) in `lane` (none: what `hardware`
     /// runs best), without opening it or filling a cache.
     pub async fn resolve(&self, model_id: &str, release: Option<&str>, lane: Option<&str>, hardware: &fetch::Hardware) -> Result<fetch::Resolved> {
