@@ -756,6 +756,13 @@ impl WalkFile {
         self.pending.is_empty() && self.walk.is_empty()
     }
 
+    /// What was sent under `key` is run `number`.
+    pub(crate) fn sent_as(&mut self, key: &str, number: u64) {
+        let Some(pending) = self.pending.get_mut(key) else { return };
+        pending.run = number;
+        self.walk.runs.insert(number, None);
+    }
+
     /// What was noted as sent under `key` never was: its render owes it again, under the same key and number.
     pub(crate) fn owe_again(&mut self, key: &str) {
         let Some(pending) = self.pending.remove(key) else { return };
