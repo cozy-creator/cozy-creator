@@ -134,7 +134,7 @@ def ask(p, tag, bound, release=None, after=20):
         if isinstance(r, dict): rid = rid or r["id"]; end = r if r.get("status") in ("completed", "failed", "canceled") else end
         if str(v.get("type")).endswith("output_text.delta"): first = first or time.time() - t
         elif first is None:
-            m = v.get("reason") or v.get("message") or (v.get("log") or {}).get("text") if isinstance(v.get("log"), dict) or v.get("message") else (r or {}).get("waiting") if isinstance(r, dict) else None
+            m = v.get("reason") or v.get("message") or (isinstance(v.get("log"), dict) and v["log"].get("text")) or (isinstance(r, dict) and r.get("waiting"))
             if m and (not told or told[-1][1] != m): told.append((round(time.time() - t, 1), m))
     q.wait(); late.cancel(); say(f"{tag}: first word after {first and round(first * 1e3)} ms, let go at {let}, {(end or {}).get('status')} {(end or {}).get('reason')}, over at {time.time() - t:.1f} s"); [say("   told", *x) for x in told[:14]]; err = q.stderr.read().strip(); err and say("   stderr", err[-400:]); return first, end, told, let
 def health(h, since):
@@ -170,10 +170,11 @@ for how, after in (("read", 15), ("write", 15), ("write", 45)):
 for how, after in (("read", 15), ("write", 40)):
     h.kill(signal.SIGTERM); up(p); q, said = hold(f, how); check(f"{kind}, just started: another program gets its {how}", said == "held", said); runs(f"a {how} of {after} s begun before", q, how, after); drop(q)
 # Begun while a run says its words, and let go long after its end; a run of another project meanwhile.
-for how, seconds in (("read", 25), ("write", 25), ("write", 60)):
+for how, seconds in (("read", 30), ("write", 30), ("write", 60)):
     beside = []
     def then(rid):
         q, said = hold(f, how); t = time.time(); say("held in the middle:", said)
+        time.sleep(14)  # The machine runs one of them at a time: until the first has said its words.
         while time.time() - t < seconds: beside.append(ask(q2, f"beside, a {how} held", 60)[0]); time.sleep(2)
         drop(q)
     got, end, rid, top = asked(p, f"{kind}, a {how} of {seconds} s begun in the middle", 300, then, seconds + 60); status, kept = text(p, rid)
