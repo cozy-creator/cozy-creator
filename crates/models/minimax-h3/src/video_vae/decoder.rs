@@ -11,18 +11,20 @@ use strassen::SmArch;
 use tensorfs::format::Component;
 
 use strassen_media::tiling::{
-    LatentStats, TemporalSliceFrameLayout, TemporalWindowSlice, TemporalWindowSliceAssembler,
-    TileGridPlan, concat_axis_f32, pad_temporal_latents_f32, slice_axis_f32, stitch_tiles_f32,
+    LatentStats, TileGridPlan, concat_axis_f32, pad_temporal_latents_f32, slice_axis_f32,
+    stitch_tiles_f32,
 };
 pub use strassen_media::tiling::Rgb8FrameChunk;
-use strassen_model::{
-    DecodedTemporalWindowSlice, TemporalSliceStitchPipeline, stitch_host_tiles,
-};
+use strassen_model::stitch_host_tiles;
 
+use crate::video_vae::distributed::{
+    H3FollowerSlicePayload, H3SliceFrameLayout, H3SliceStitchPipeline, H3TemporalWindowSlice,
+    H3WindowSliceAssembler,
+};
 use crate::video_vae::tiling::{
     CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD,
-    H3SpatialDecodePlan, MIN_OVERLAP, PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO,
-    TILE_SIZE, TOKEN_DROP, TemporalDecodePlan, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
+    H3SpatialDecodePlan, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP,
+    TemporalDecodePlan, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
     denormalize_ncthw_to_rgb8_frames,
 };
 use crate::{MinimaxH3Error, Result};
@@ -986,7 +988,7 @@ async fn decode_h3_vit_video_slice_internal(
     z_denorm: &[f32],
     shape: [usize; 5],
     plan: &TemporalDecodePlan,
-    slice: TemporalWindowSlice,
+    slice: H3TemporalWindowSlice,
     act_dtype: DType,
     spatial_plan: H3SpatialDecodePlan,
     free_vram_bytes: u64,
@@ -1007,7 +1009,7 @@ async fn decode_h3_vit_video_slice_internal(
     }
     if slice.window_end > plan.windows.len() {
         return Err(MinimaxH3Error::Geometry(format!(
-            "TemporalWindowSlice [{}..{}) exceeds plan window count {}",
+            "H3TemporalWindowSlice [{}..{}) exceeds plan window count {}",
             slice.window_start,
             slice.window_end,
             plan.windows.len()
@@ -1039,19 +1041,10 @@ async fn decode_h3_vit_video_slice_internal(
 
     if let Some(grid) = pipelined_grid {
         let ratio = cfg.patch_size_s;
-        let mut pipeline = TemporalSliceStitchPipeline::spawn(
-            plan.0.clone(),
-            slice,
-            &grid,
-            PIXEL_MEAN,
-            PIXEL_STD,
-        );
-        let mut emit = |ch: Rgb8FrameChunk| -> AuthorResult<()> {
-            on_frames(ch).map_err(|e| e.into_author_error("h3_vit_on_frames"))
-        };
+        let mut pipeline = H3SliceStitchPipeline::spawn(plan.clone(), slice, &grid);
         for win in &plan.windows[slice.window_start..slice.window_end] {
             req.check_cancelled()?;
-            pipeline.drain_ready(&mut emit)?;
+            pipeline.drain_ready(&mut on_frames)?;
             acc.windows += 1;
             let (z_win, z_win_sh) =
                 slice_axis_f32(z_padded, z_pad_sh, 2, win.latent_start, win.latent_len())?;
@@ -1077,9 +1070,9 @@ async fn decode_h3_vit_video_slice_internal(
                 &mut acc,
             )
             .await?;
-            pipeline.submit(out_h, &mut emit)?;
+            pipeline.submit(out_h, &mut on_frames)?;
         }
-        let fin = pipeline.finish(&mut emit)?;
+        let fin = pipeline.finish(&mut on_frames)?;
         acc.stitch_ms += fin.stitch_ms;
         acc.rgb8_ms += fin.rgb8_ms;
         return Ok(H3DecodedSliceOutput {
@@ -1091,8 +1084,7 @@ async fn decode_h3_vit_video_slice_internal(
     }
 
     let mut emitted_rgb8_frames = 0usize;
-    let mut assembler =
-        TemporalWindowSliceAssembler::new(plan.0.clone(), slice, PIXEL_MEAN, PIXEL_STD);
+    let mut assembler = H3WindowSliceAssembler::new(plan.clone(), slice);
     for win in &plan.windows[slice.window_start..slice.window_end] {
         req.check_cancelled()?;
         acc.windows += 1;
@@ -1134,17 +1126,17 @@ async fn decode_h3_vit_video_slice_internal(
     })
 }
 
-/// Decode a contiguous temporal window slice (single-GPU `TemporalWindowSlice::all` or multi-GPU
+/// Decode a contiguous temporal window slice (single-GPU `H3TemporalWindowSlice::all` or multi-GPU
 /// rank 0) streaming RGB8 chunks directly into `on_frames` and returning `(emitted_frames, tail_overlap)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn decode_h3_vit_video_slice_streaming_rgb8(
+pub(crate) async fn decode_h3_vit_video_slice_streaming_rgb8(
     req: &mut Request<'_>,
     slot: &str,
     cfg: &H3ViTDecoderConfig,
     z_denorm: &[f32],
     shape: [usize; 5],
     plan: &TemporalDecodePlan,
-    slice: TemporalWindowSlice,
+    slice: H3TemporalWindowSlice,
     act_dtype: DType,
     spatial_plan: H3SpatialDecodePlan,
     free_vram_bytes: u64,
@@ -1181,27 +1173,26 @@ pub async fn decode_h3_vit_video_slice_streaming_rgb8(
     Ok((out.emitted_rgb8_frames, out.tail_f32))
 }
 
-/// Decode one follower rank's contiguous temporal slice into a validated [`DecodedTemporalWindowSlice`].
+/// Decode one follower rank's contiguous temporal slice into a validated [`H3FollowerSlicePayload`].
 #[allow(clippy::too_many_arguments)]
-pub async fn decode_h3_vit_video_follower_slice(
+pub(crate) async fn decode_h3_vit_video_follower_slice(
     req: &mut Request<'_>,
     slot: &str,
     cfg: &H3ViTDecoderConfig,
     z_denorm: &[f32],
     shape: [usize; 5],
     plan: &TemporalDecodePlan,
-    slice: TemporalWindowSlice,
+    slice: H3TemporalWindowSlice,
     act_dtype: DType,
     spatial_plan: H3SpatialDecodePlan,
     free_vram_bytes: u64,
-) -> Result<DecodedTemporalWindowSlice> {
+) -> Result<H3FollowerSlicePayload> {
     if slice.is_empty() {
-        return Ok(DecodedTemporalWindowSlice::empty());
+        return Ok(H3FollowerSlicePayload::default());
     }
     let pix_h = shape[3].saturating_mul(cfg.patch_size_s.max(1));
     let pix_w = shape[4].saturating_mul(cfg.patch_size_s.max(1));
-    let layout =
-        TemporalSliceFrameLayout::compute(&plan.0, pix_h, pix_w, cfg.out_channels, &slice)?;
+    let layout = H3SliceFrameLayout::compute(plan, pix_h, pix_w, cfg.out_channels, &slice)?;
     let t_start = Instant::now();
     let mut rgb8 = Vec::with_capacity(layout.rgb8_bytes);
     let mut rgb8_frames = 0usize;
@@ -1223,8 +1214,8 @@ pub async fn decode_h3_vit_video_follower_slice(
         },
     )
     .await?;
-    let payload = DecodedTemporalWindowSlice::from_assembled(
-        &plan.0,
+    let payload = H3FollowerSlicePayload::from_assembled(
+        plan,
         &slice,
         pix_h,
         pix_w,

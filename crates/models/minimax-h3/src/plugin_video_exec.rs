@@ -30,17 +30,14 @@ use strassen_media::fit::{cover_within_aspect, fit_resampled_rgb8_frames};
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_mp4_packet_copy,
 };
-use strassen_media::tiling::{TemporalWindowPartition, TemporalWindowSlice};
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY,
-    ModelError, ResolvedRequestAdapters, Result as ModelResult, TemporalVaeControl,
-    TemporalVaeDecodePacket, TextEncodeRefMedia, TextEncodeRgbImage, TextEncodeVideoClip,
-    VARIANT_NAME_RESOURCE_KEY, WeightSlots, center_crop_rgb8_frames,
-    decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8, extract_stereo_audio_window,
-    gather_and_emit_temporal_window_slices, load_peft_lora_from_checkpoint,
-    load_safetensors_5d_latents_f32, prefetch_checkpoint_needs, readback_tensor_bf16_bytes,
-    recover_streaming_mp4_writer_on_oom, resample_inline_video_rgb8, resolve_work_dir_on_request,
-    send_temporal_window_slice, verify_mp4_mux_summary,
+    ModelError, ResolvedRequestAdapters, Result as ModelResult, TextEncodeRefMedia,
+    TextEncodeRgbImage, TextEncodeVideoClip, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
+    center_crop_rgb8_frames, decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
+    extract_stereo_audio_window, load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32,
+    prefetch_checkpoint_needs, readback_tensor_bf16_bytes, recover_streaming_mp4_writer_on_oom,
+    resample_inline_video_rgb8, resolve_work_dir_on_request, verify_mp4_mux_summary,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -99,12 +96,15 @@ use crate::video_vae::decoder::{
     denormalize_h3_video_latents_f32, estimate_h3_video_decode_working_set_bytes,
     select_h3_video_decode_tiling,
 };
+use crate::video_vae::distributed::{
+    H3TemporalWindowPlan, H3TemporalWindowSlice, H3VaeControl, H3VaeDecodePacket,
+    gather_and_emit_h3_video_follower_slices, send_h3_video_follower_slice,
+};
 use crate::video_vae::encoder::{
     H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_condition_f32_with_stage,
 };
 use crate::video_vae::tiling::{
-    CONDITION_POSTERIOR_SEED, H3SpatialDecodePlan, LatentStats, PIXEL_MEAN, PIXEL_STD,
-    normalize_rgb8_frames_to_ncthw,
+    CONDITION_POSTERIOR_SEED, H3SpatialDecodePlan, LatentStats, normalize_rgb8_frames_to_ncthw,
 };
 use crate::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
@@ -1881,16 +1881,15 @@ async fn run_h3_video_vae_follower_after_probe(
     let _ = req.ulysses_gather_bytes_ragged(&[local_ready], &vec![1usize; world_size])?;
 
     let raw = req.ulysses_broadcast_bytes(None)?;
-    let Some(pkt) = TemporalVaeDecodePacket::unpack(&raw)
+    let Some(pkt) = H3VaeDecodePacket::unpack(&raw)
         .map_err(|e| invalid_op("unpack_h3_vae_decode_packet", e))?
     else {
         return Ok(());
     };
-    let spatial_plan = H3SpatialDecodePlan::from_tile_spec(pkt.spatial_tile);
     let dec_cfg = &meta.video_dec_cfg;
     let temporal_plan = decode_h3_video_temporal_plan(dec_cfg, pkt.shape[2])
         .map_err(|e| e.into_author_error("h3_vae_follower_temporal_plan"))?;
-    let win_plan = TemporalWindowPartition::build(temporal_plan.windows.len(), world_size);
+    let win_plan = H3TemporalWindowPlan::build(temporal_plan.windows.len(), world_size);
     let my_slice = win_plan.slice_for_rank(rank_cfg.rank);
     if my_slice.is_empty() {
         return Ok(());
@@ -1909,7 +1908,7 @@ async fn run_h3_video_vae_follower_after_probe(
     }
     let mut free_vram = req.free_vram_bytes();
     let min_tiled_bytes =
-        estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, spatial_plan, 0);
+        estimate_h3_video_decode_working_set_bytes(dec_cfg, pix_h, pix_w, pkt.spatial_plan, 0);
     if meta.is_cuda && free_vram > 0 && free_vram < min_tiled_bytes {
         req.relieve_vram_for_decode(min_tiled_bytes, true);
         free_vram = req.free_vram_bytes();
@@ -1926,7 +1925,7 @@ async fn run_h3_video_vae_follower_after_probe(
             &temporal_plan,
             my_slice,
             pkt.act_dtype,
-            spatial_plan,
+            pkt.spatial_plan,
             free_vram,
         )
         .await
@@ -1952,9 +1951,9 @@ async fn run_h3_video_vae_follower_after_probe(
     if meta.is_cuda {
         req.release_ephemera();
     }
-    send_temporal_window_slice(
+    send_h3_video_follower_slice(
         req,
-        &temporal_plan.0,
+        &temporal_plan,
         &win_plan,
         pix_h,
         pix_w,
@@ -1968,11 +1967,11 @@ async fn run_h3_video_vae_follower_on_request(
     meta: &H3VideoSessionMeta,
 ) -> AuthorResult<()> {
     let raw = req.ulysses_broadcast_bytes(None)?;
-    match TemporalVaeControl::unpack(&raw)
+    match H3VaeControl::unpack(&raw)
         .map_err(|e| invalid_op("unpack_h3_vae_control_packet", e))?
     {
-        TemporalVaeControl::Skip => Ok(()),
-        TemporalVaeControl::Probe => run_h3_video_vae_follower_after_probe(req, meta).await,
+        H3VaeControl::Skip => Ok(()),
+        H3VaeControl::Probe => run_h3_video_vae_follower_after_probe(req, meta).await,
     }
 }
 
@@ -2039,7 +2038,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
             && req.has_weight(VAE_DECODER_SLOT, "decoder.proj_in.weight");
         if !can_parallel {
             let skip_pkt = match broadcast_mode {
-                H3VaeBroadcastMode::Standard => TemporalVaeControl::Skip.pack(),
+                H3VaeBroadcastMode::Standard => H3VaeControl::Skip.pack(),
                 H3VaeBroadcastMode::Upscale => pack_h3_upscale_done_packet(),
             }
             .map_err(|e| invalid_op("pack_h3_vae_skip_packet", e))?;
@@ -2047,7 +2046,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
             None
         } else {
             let probe_pkt = match broadcast_mode {
-                H3VaeBroadcastMode::Standard => TemporalVaeControl::Probe.pack(),
+                H3VaeBroadcastMode::Standard => H3VaeControl::Probe.pack(),
                 H3VaeBroadcastMode::Upscale => pack_h3_upscale_vae_probe_packet(),
             }
             .map_err(|e| invalid_op("pack_h3_vae_probe_packet", e))?;
@@ -2062,7 +2061,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                     world_size = rank_cfg.world_size,
                     "multi-GPU temporal Video VAE fallback to single-GPU rank 0: follower missing vae_decoder slot"
                 );
-                let skip_dec = TemporalVaeDecodePacket::pack_skip()
+                let skip_dec = H3VaeDecodePacket::pack_skip()
                     .map_err(|e| invalid_op("pack_h3_vae_skip_decode_packet", e))?;
                 let _ = req.ulysses_broadcast_bytes(Some(&skip_dec))?;
                 None
@@ -2072,18 +2071,16 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                     latent_shape.to_vec(),
                     meta.video_dec_dtype,
                 )?;
-                let dec_pkt = TemporalVaeDecodePacket::pack(
+                let dec_pkt = H3VaeDecodePacket::pack(
                     latent_shape,
                     meta.video_dec_dtype,
-                    plan.to_tile_spec(),
+                    plan,
                     z_wire.bytes(),
                 )
                 .map_err(|e| invalid_op("pack_h3_vae_decode_packet", e))?;
                 let _ = req.ulysses_broadcast_bytes(Some(&dec_pkt))?;
-                let win_plan = TemporalWindowPartition::build(
-                    temporal_plan.windows.len(),
-                    rank_cfg.world_size,
-                );
+                let win_plan =
+                    H3TemporalWindowPlan::build(temporal_plan.windows.len(), rank_cfg.world_size);
                 tracing::info!(
                     world_size = win_plan.world_size,
                     active_ranks = win_plan.active_ranks(),
@@ -2101,7 +2098,7 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
     };
 
     let local_slice = distributed_win_plan.as_ref().map_or_else(
-        || TemporalWindowSlice::all(temporal_plan.windows.len()),
+        || H3TemporalWindowSlice::all(temporal_plan.windows.len()),
         |wp| wp.slice_for_rank(0),
     );
     let mut retried = false;
@@ -2154,15 +2151,13 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
         if meta.is_cuda {
             req.release_ephemera();
         }
-        let (total_frames, timings) = gather_and_emit_temporal_window_slices(
+        return gather_and_emit_h3_video_follower_slices(
             req,
-            &temporal_plan.0,
+            &temporal_plan,
             &win_plan,
             pix_h,
             pix_w,
             dec_cfg.out_channels,
-            PIXEL_MEAN,
-            PIXEL_STD,
             rank0_emitted,
             rank0_tail_overlap,
             |chunk| {
@@ -2170,18 +2165,8 @@ async fn decode_h3_video_with_canonical_tiling_and_oom_retry_on_request<S>(
                     .as_mut()
                     .expect("mp4_writer initialized before follower gather emit");
                 on_frames(state, w, chunk)
-                    .map_err(|e| e.into_author_error("h3_vit_video_gather"))
             },
-        )?;
-        tracing::info!(
-            world_size = win_plan.world_size,
-            active_ranks = win_plan.active_ranks(),
-            total_frames,
-            gather_ms = format_args!("{:.2}", timings.gather_ms),
-            blend_ms = format_args!("{:.2}", timings.blend_ms),
-            "H3ViTDecoder multi-GPU temporal gather + cross-fade complete"
         );
-        return Ok(total_frames);
     }
     Ok(rank0_emitted)
 }
@@ -4771,15 +4756,15 @@ mod tests {
             H3UpscaleBroadcastPacket::VaeProbe
         ));
         assert_eq!(
-            TemporalVaeControl::unpack(&TemporalVaeControl::Skip.pack().unwrap()).unwrap(),
-            TemporalVaeControl::Skip
+            H3VaeControl::unpack(&H3VaeControl::Skip.pack().unwrap()).unwrap(),
+            H3VaeControl::Skip
         );
         assert_eq!(
-            TemporalVaeControl::unpack(&TemporalVaeControl::Probe.pack().unwrap()).unwrap(),
-            TemporalVaeControl::Probe
+            H3VaeControl::unpack(&H3VaeControl::Probe.pack().unwrap()).unwrap(),
+            H3VaeControl::Probe
         );
         assert!(
-            TemporalVaeDecodePacket::unpack(&TemporalVaeDecodePacket::pack_skip().unwrap())
+            H3VaeDecodePacket::unpack(&H3VaeDecodePacket::pack_skip().unwrap())
                 .unwrap()
                 .is_none()
         );
@@ -4793,22 +4778,13 @@ mod tests {
             (DType::F32, H3SpatialDecodePlan::canonical()),
         ] {
             let wire_ht = HostTensor::from_f32_as(&vals, shape.to_vec(), dt).unwrap();
-            let raw = TemporalVaeDecodePacket::pack(
-                shape,
-                dt,
-                spatial_plan.to_tile_spec(),
-                wire_ht.bytes(),
-            )
-            .unwrap();
-            let decoded = TemporalVaeDecodePacket::unpack(&raw)
+            let raw = H3VaeDecodePacket::pack(shape, dt, spatial_plan, wire_ht.bytes()).unwrap();
+            let decoded = H3VaeDecodePacket::unpack(&raw)
                 .unwrap()
                 .expect("proceed packet");
             assert_eq!(decoded.shape, shape);
             assert_eq!(decoded.act_dtype, dt);
-            assert_eq!(
-                H3SpatialDecodePlan::from_tile_spec(decoded.spatial_tile),
-                spatial_plan
-            );
+            assert_eq!(decoded.spatial_plan, spatial_plan);
             assert_eq!(decoded.z_denorm_bytes, wire_ht.bytes());
             // Verify BF16/FP16/F32 round-trip through `to_f32` -> `from_f32_as` is bit-exact.
             let back_f32 = HostTensor::from_raw(

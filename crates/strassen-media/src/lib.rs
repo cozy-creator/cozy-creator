@@ -149,15 +149,13 @@ pub use resize::{
 };
 pub use tiling::{
     CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow, LatentStats,
-    Rgb8FrameChunk, TemporalSliceFinish, TemporalSliceFrameLayout, TemporalWindowPartition,
-    TemporalWindowSlice, TemporalWindowSliceAssembler, TileGrid2d, TileGrid3d, TileGridPlan,
-    TilePlan, TileRect2d, TileRect3d, accumulate_tile_nchw_f32, blend_f32,
-    blend_temporal_seam_head_to_rgb8, blend_temporal_windows, centered_linear_ramp_weight,
+    Rgb8FrameChunk, TileGrid2d, TileGrid3d, TileGridPlan, TilePlan, TileRect2d, TileRect3d,
+    accumulate_tile_nchw_f32, blend_f32, blend_temporal_windows, centered_linear_ramp_weight,
     compute_tile_ranges, concat_axis_f32, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
-    denormalize_ncthw_to_rgb8_frames, emit_ncthw_f32_to_rgb8_chunk, extract_tile_nchw_f32,
-    f16_bits_to_f32, f32_to_f16_bits, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
-    linear_blend_weights, normalize_accumulated_nchw_f32, normalize_rgb8_frames_to_ncthw,
-    pad_temporal_latents_f32, round_trip_f16_f32, round_trip_f16_slice, sample_posterior_f32,
-    slice_axis_f32, split_tiles_aligned, stitch_batched_tiles_16bit_to_ncthw_f32,
-    stitch_tiles_f32, temporal_blend_weights, tile_spans_1d,
+    denormalize_ncthw_to_rgb8_frames, extract_tile_nchw_f32, f16_bits_to_f32, f32_to_f16_bits,
+    feather_ramp_1d, feather_weights_2d, feather_weights_3d, linear_blend_weights,
+    normalize_accumulated_nchw_f32, normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32,
+    round_trip_f16_f32, round_trip_f16_slice, sample_posterior_f32, slice_axis_f32,
+    split_tiles_aligned, stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    temporal_blend_weights, tile_spans_1d,
 };

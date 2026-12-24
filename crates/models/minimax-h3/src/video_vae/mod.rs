@@ -2,6 +2,7 @@
 //! `AutoencoderKLMiniMaxH3Image`, `AutoencoderKLPH3Image`) on the unified Strassen Developer API.
 
 pub mod decoder;
+pub(crate) mod distributed;
 pub mod encoder;
 pub mod tiling;
 
@@ -12,9 +13,9 @@ use strassen::manifest::WeightManifest;
 pub use decoder::{
     H3_VAE_INT8_MIN_TILE_TOKENS, H3DecoderMode, H3ViTDecoderConfig, PH3_IMAGE_FRAME_POSITION,
     Rgb8FrameChunk, build_h3_vit_decoder_rope_tables, decode_h3_vit_image_rgb8,
-    decode_h3_vit_video_slice_streaming_rgb8, estimate_h3_video_decode_working_set_bytes,
-    forward_h3_vit_decoder_tiles, is_consumer_int8_vae_arch, resolve_h3_vae_block_quant_policy,
-    resolve_h3_vae_quant_policy, resolve_h3_vae_tile_batch_size, select_h3_video_decode_tiling,
+    estimate_h3_video_decode_working_set_bytes, forward_h3_vit_decoder_tiles,
+    is_consumer_int8_vae_arch, resolve_h3_vae_block_quant_policy, resolve_h3_vae_quant_policy,
+    resolve_h3_vae_tile_batch_size, select_h3_video_decode_tiling,
 };
 pub use encoder::{
     H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
