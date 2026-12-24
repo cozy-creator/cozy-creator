@@ -549,7 +549,7 @@ fn run_machine(
                         .map(|vk| {
                             crate::runs::actor_id(crate::api::auth::VerifiedActor {
                                 public_key: vk.actor_bytes(),
-                                owner: false,
+                                owner: false, owns_machine: false,
                             })
                         })
                         .collect();
