@@ -82,6 +82,12 @@ pub enum AuthorError {
     ContextLengthExceeded { prompt: usize, limit: usize },
     #[error("request cancelled")]
     Cancelled,
+    #[error("request paused at step {next_step}/{total_steps}")]
+    Paused {
+        checkpoint_path: Option<std::path::PathBuf>,
+        next_step: usize,
+        total_steps: usize,
+    },
     #[error("child operation {call_index} cancelled")]
     ChildCancelled { call_index: u64 },
     #[error("resource exhausted: {0}")]

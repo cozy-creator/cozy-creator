@@ -289,6 +289,8 @@ pub struct RunCtx<'a> {
     authority_scope: Option<String>,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+    resume_checkpoint: Option<Arc<[u8]>>,
+    pause_checkpoint_path: Option<PathBuf>,
 }
 
 impl<'a> RunCtx<'a> {
@@ -311,11 +313,23 @@ impl<'a> RunCtx<'a> {
             authority_scope: None,
             child_dispatcher: None,
             wait_permit: None,
+            resume_checkpoint: None,
+            pause_checkpoint_path: None,
         }
     }
 
     pub fn with_authority_scope(mut self, scope: Option<String>) -> Self {
         self.authority_scope = scope.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_resume_checkpoint(mut self, bytes: Option<Arc<[u8]>>) -> Self {
+        self.resume_checkpoint = bytes;
+        self
+    }
+
+    pub fn with_pause_checkpoint_path(mut self, path: Option<PathBuf>) -> Self {
+        self.pause_checkpoint_path = path;
         self
     }
 
@@ -378,6 +392,8 @@ impl<'a> RunCtx<'a> {
 
     #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }
     #[inline] pub fn wait_permit(&self) -> Option<&Arc<dyn ChildWaitPermit>> { self.wait_permit.as_ref() }
+    #[inline] pub fn resume_checkpoint(&self) -> Option<&Arc<[u8]>> { self.resume_checkpoint.as_ref() }
+    #[inline] pub fn pause_checkpoint_path(&self) -> Option<&Path> { self.pause_checkpoint_path.as_deref() }
 
     /// Allocate an exclusively-owned, non-predictable RAII working directory under the invoke's
     /// scratch/spool root (automatically removed on drop).
@@ -439,6 +455,13 @@ pub struct AppSidecarArtifact {
 pub enum AppOutputs {
     /// Run was cooperatively cancelled before completion.
     Cancelled { peak_vram_bytes: u64 },
+    /// Run paused cleanly at a natural step boundary (`cr-497`).
+    Paused {
+        checkpoint_path: Option<PathBuf>,
+        next_step: u32,
+        total_steps: u32,
+        peak_vram_bytes: u64,
+    },
     /// Single image artifact.
     SingleImage {
         bytes: Vec<u8>,
@@ -511,6 +534,7 @@ impl AppOutputs {
     pub fn peak_vram_bytes(&self) -> u64 {
         match self {
             Self::Cancelled { peak_vram_bytes }
+            | Self::Paused { peak_vram_bytes, .. }
             | Self::FollowerCompleted { peak_vram_bytes }
             | Self::SingleImage { peak_vram_bytes, .. }
             | Self::ImageCollection { peak_vram_bytes, .. }
@@ -524,6 +548,10 @@ impl AppOutputs {
 
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled { .. })
+    }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused { .. })
     }
 }
 

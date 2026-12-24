@@ -13,28 +13,31 @@ use cozy_model_catalog::models::flux_3_klein::{
 };
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use qwen_lm::qwen3_vl::{self, hf_hidden_state_to_tap};
+use serde::{Deserialize, Serialize};
 use strassen::prelude::*;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
 };
 use strassen_media::edit_frame::{OutpaintBlendMode, OutpaintFill, OutpaintStrategy};
+use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, apply_flow_outpaint_preds,
-    apply_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
-    import_rope_pair, prepare_flow_outpaint_from_device, prepare_staged_image_references,
-    reference_conditioned_torch_cpu_noise, validate_text_hidden_seq,
+    apply_flow_outpaint_velocity, attach_flow_outpaint_tables, bytes_to_vae_bf16_nchw,
+    concat_optional_tensors, decoded_host_tensor_to_rgba8, enter_text_encode_stage,
+    finish_rgba8_webp_output, import_rope_pair, prepare_flow_outpaint_from_device,
+    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
+    validate_text_hidden_seq,
 };
 use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
-    BoundaryWirePolicy, EntrypointPrepareHints, ImageDitGeometryPolicy, ImageDitPlanExtras,
-    ImageDitPrepareSummary, ImageDitRequestInput, ImageDitResolvedLayout, ImageDitVaeKind,
-    ModelError, PrepareMeta, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, image_dit_package, plan_image_dit_geometry, preserve_outpaint_rgba8,
-    resolve_prepared_or,
+    BinaryPacketReader, BinaryPacketWriter, BoundaryWirePolicy, EntrypointPrepareHints,
+    ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
+    ImageDitResolvedLayout, ImageDitVaeKind, ModelError, PrepareMeta, TextEncodeRequest,
+    TypedEntrypointPackage, TypedPrepareCtx, active_primary_edit_frame, image_dit_package,
+    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
 };
 
 use crate::config::{
@@ -211,6 +214,218 @@ async fn encode_klein_prompt<'r>(
     Ok((encoded.hidden, seq))
 }
 
+const KLEIN_STEP_CHECKPOINT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KleinTensorMeta {
+    shape: Vec<usize>,
+    dtype: DType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct KleinStepCheckpointMeta {
+    version: u32,
+    next_step: usize,
+    total_steps: usize,
+    seed: u64,
+    rows: u32,
+    cols: u32,
+    pos_seq: usize,
+    neg_seq: Option<usize>,
+    ref_grids: Vec<(u32, u32)>,
+    has_start_latent: bool,
+    has_outpaint_mask: bool,
+    edit_source_dims: Option<(usize, usize, usize)>,
+    latent: KleinTensorMeta,
+    pos_embeds: KleinTensorMeta,
+    neg_embeds: Option<KleinTensorMeta>,
+    ref_latents: Option<KleinTensorMeta>,
+    blend_z_orig: Option<KleinTensorMeta>,
+    blend_eps0: Option<KleinTensorMeta>,
+    blend_keep: Option<KleinTensorMeta>,
+}
+
+struct KleinStepCheckpoint {
+    meta: KleinStepCheckpointMeta,
+    latent: HostTensor,
+    pos_embeds: HostTensor,
+    neg_embeds: Option<HostTensor>,
+    ref_latents: Option<HostTensor>,
+    latent_blend: Option<(HostTensor, HostTensor, HostTensor)>,
+    outpaint_mask: Option<Vec<u8>>,
+    edit_source: Option<SourceImage>,
+}
+
+fn klein_tensor_meta(t: &HostTensor) -> KleinTensorMeta {
+    KleinTensorMeta {
+        shape: t.shape().to_vec(),
+        dtype: t.dtype(),
+    }
+}
+
+fn read_host_tensor_blob(
+    r: &mut BinaryPacketReader<'_>,
+    meta: &KleinTensorMeta,
+) -> Result<HostTensor> {
+    let bytes = r.next_bytes().map_err(|e| AuthorError::InvalidOp {
+        op: "unpack_klein_step_checkpoint".into(),
+        detail: e.to_string(),
+    })?;
+    HostTensor::from_raw(TensorDesc::contiguous(meta.shape.clone(), meta.dtype), bytes.to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_klein_step_checkpoint(
+    next_step: usize,
+    total_steps: usize,
+    seed: u64,
+    rows: u32,
+    cols: u32,
+    pos_seq: usize,
+    neg_seq: Option<usize>,
+    ref_grids: &[(u32, u32)],
+    has_start_latent: bool,
+    latent: &HostTensor,
+    pos_embeds: &HostTensor,
+    neg_embeds: Option<&HostTensor>,
+    ref_latents: Option<&HostTensor>,
+    latent_blend: Option<&(HostTensor, HostTensor, HostTensor)>,
+    outpaint_mask: Option<&[u8]>,
+    edit_source: Option<&SourceImage>,
+) -> Result<Vec<u8>> {
+    let meta = KleinStepCheckpointMeta {
+        version: KLEIN_STEP_CHECKPOINT_VERSION,
+        next_step,
+        total_steps,
+        seed,
+        rows,
+        cols,
+        pos_seq,
+        neg_seq,
+        ref_grids: ref_grids.to_vec(),
+        has_start_latent,
+        has_outpaint_mask: outpaint_mask.is_some(),
+        edit_source_dims: edit_source.map(|s| (s.width, s.height, s.channels)),
+        latent: klein_tensor_meta(latent),
+        pos_embeds: klein_tensor_meta(pos_embeds),
+        neg_embeds: neg_embeds.map(klein_tensor_meta),
+        ref_latents: ref_latents.map(klein_tensor_meta),
+        blend_z_orig: latent_blend.map(|(z, _, _)| klein_tensor_meta(z)),
+        blend_eps0: latent_blend.map(|(_, e, _)| klein_tensor_meta(e)),
+        blend_keep: latent_blend.map(|(_, _, k)| klein_tensor_meta(k)),
+    };
+    let mut w = BinaryPacketWriter::new(&meta).map_err(|e| AuthorError::InvalidOp {
+        op: "pack_klein_step_checkpoint".into(),
+        detail: e.to_string(),
+    })?;
+    w.push_bytes(latent.bytes());
+    w.push_bytes(pos_embeds.bytes());
+    if let Some(neg) = neg_embeds {
+        w.push_bytes(neg.bytes());
+    }
+    if let Some(rl) = ref_latents {
+        w.push_bytes(rl.bytes());
+    }
+    if let Some((z0, eps0, kw)) = latent_blend {
+        w.push_bytes(z0.bytes());
+        w.push_bytes(eps0.bytes());
+        w.push_bytes(kw.bytes());
+    }
+    if let Some(mask) = outpaint_mask {
+        w.push_bytes(mask);
+    }
+    if let Some(src) = edit_source {
+        w.push_bytes(&src.pixels);
+    }
+    Ok(w.finish())
+}
+
+fn unpack_klein_step_checkpoint(raw: &[u8]) -> Result<KleinStepCheckpoint> {
+    let (meta, mut r) = BinaryPacketReader::open::<KleinStepCheckpointMeta>(raw).map_err(|e| {
+        AuthorError::InvalidOp {
+            op: "unpack_klein_step_checkpoint".into(),
+            detail: e.to_string(),
+        }
+    })?;
+    if meta.version != KLEIN_STEP_CHECKPOINT_VERSION {
+        return Err(AuthorError::InvalidOp {
+            op: "unpack_klein_step_checkpoint".into(),
+            detail: format!("unsupported checkpoint version {}", meta.version),
+        });
+    }
+    let latent = read_host_tensor_blob(&mut r, &meta.latent)?;
+    let pos_embeds = read_host_tensor_blob(&mut r, &meta.pos_embeds)?;
+    let neg_embeds = match meta.neg_embeds.as_ref() {
+        Some(tm) => Some(read_host_tensor_blob(&mut r, tm)?),
+        None => None,
+    };
+    let ref_latents = match meta.ref_latents.as_ref() {
+        Some(tm) => Some(read_host_tensor_blob(&mut r, tm)?),
+        None => None,
+    };
+    let latent_blend = match (
+        meta.blend_z_orig.as_ref(),
+        meta.blend_eps0.as_ref(),
+        meta.blend_keep.as_ref(),
+    ) {
+        (Some(zm), Some(em), Some(km)) => Some((
+            read_host_tensor_blob(&mut r, zm)?,
+            read_host_tensor_blob(&mut r, em)?,
+            read_host_tensor_blob(&mut r, km)?,
+        )),
+        (None, None, None) => None,
+        _ => {
+            return Err(AuthorError::InvalidOp {
+                op: "unpack_klein_step_checkpoint".into(),
+                detail: "incomplete outpaint latent_blend checkpoint metadata".into(),
+            });
+        }
+    };
+    let outpaint_mask = if meta.has_outpaint_mask {
+        Some(
+            r.next_bytes()
+                .map_err(|e| AuthorError::InvalidOp {
+                    op: "unpack_klein_step_checkpoint".into(),
+                    detail: e.to_string(),
+                })?
+                .to_vec(),
+        )
+    } else {
+        None
+    };
+    let edit_source = if let Some((width, height, channels)) = meta.edit_source_dims {
+        let pixels = r
+            .next_bytes()
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "unpack_klein_step_checkpoint".into(),
+                detail: e.to_string(),
+            })?
+            .to_vec();
+        Some(SourceImage {
+            width,
+            height,
+            channels,
+            pixels,
+        })
+    } else {
+        None
+    };
+    r.finish().map_err(|e| AuthorError::InvalidOp {
+        op: "unpack_klein_step_checkpoint".into(),
+        detail: e.to_string(),
+    })?;
+    Ok(KleinStepCheckpoint {
+        meta,
+        latent,
+        pos_embeds,
+        neg_embeds,
+        ref_latents,
+        latent_blend,
+        outpaint_mask,
+        edit_source,
+    })
+}
+
 async fn run_klein_entrypoint<'r>(
     req: &mut Request<'r>,
     layout: &KleinResolvedLayout,
@@ -222,97 +437,271 @@ async fn run_klein_entrypoint<'r>(
     let (rows, cols) = (layout.height / patch_px, layout.width / patch_px);
     let img_tokens = (rows as usize) * (cols as usize);
 
-    // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
-    let _ = enter_text_encode_stage(req, TE_SLOT);
-    let (pos_embeds, pos_seq) =
-        encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
-    req.tap("text.hidden", &pos_embeds)?;
-
-    let neg_pair = if !cfg.flow_map && layout.guidance_scale > 1.0 {
-        Some(encode_klein_prompt(req, &layout.negative_prompt, cfg.joint_attention_dim).await?)
-    } else {
-        None
-    };
-
-    // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
-    let is_single_upscale_canvas =
-        layout.upscale && layout.references.is_empty() && layout.init_artifact_id.is_some();
-    let total_cond_refs = layout.references.len() + usize::from(is_single_upscale_canvas);
-    let prep_refs = prepare_staged_image_references(
-        req,
-        layout,
-        klein_ref_prep_policy(patch_px, vae_cfg.in_channels),
-        |_, canvas_dims| {
-            if patch_px == FLUX3_PATCH_PX {
-                Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
-            } else {
-                Ok(canvas_dims)
-            }
-        },
-        |rgba, dims, _| klein_standard_ref_rgba(rgba, dims, total_cond_refs, patch_px),
-    )
-    .await?;
-    let mut ref_tensors = Vec::with_capacity(prep_refs.vae_inputs.len() + usize::from(is_single_upscale_canvas));
-    for ht in prep_refs.vae_inputs {
-        ref_tensors.push(encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?);
-    }
-    let mut ref_grids = prep_refs.grids;
-    let primary_ref_latent = ref_tensors
-        .first()
-        .zip(ref_grids.first())
-        .map(|(t, &(rr, rc))| (t.clone(), rr, rc));
-
-    let mut start_latent: Option<Tensor<'r>> = None;
-    if let Some(ref init_id) = layout.init_artifact_id
-        && (is_single_upscale_canvas || layout.denoise < 1.0)
-    {
-        let init_handle = req.staged_image(init_id)?;
-        let host_img = req.open_image(&init_handle).await?;
-        let canvas_rgba = resize_cover_crop_rgba8(
-            &host_img.to_rgba8()?, host_img.width() as usize, host_img.height() as usize,
-            layout.width as usize, layout.height as usize, RoundingMode::HalfAwayFromZero,
-        )
-        .map_err(|e| AuthorError::InvalidOp { op: "flux3_klein::resize_canvas".into(), detail: e.to_string() })?;
-        let ht = bytes_to_vae_bf16_nchw(
-            &canvas_rgba, 4, vae_cfg.in_channels, layout.width, layout.height, "flux3_klein::vae_init",
+    // Resume fast path (`cr-497`): when `Invoke.resume_checkpoint` is present, skip Qwen3-VL
+    // text encoding and AutoencoderKLFlux2 reference/init VAE encoding completely!
+    let (
+        start_step,
+        has_start_latent,
+        init_f32,
+        pos_embeds,
+        pos_seq,
+        neg_pair,
+        ref_latents,
+        ref_grids,
+        latent_blend,
+        outpaint_mask,
+        raw_edit_source,
+        sampler,
+    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+        let ckpt = unpack_klein_step_checkpoint(&resume_bytes)?;
+        if ckpt.meta.rows != rows || ckpt.meta.cols != cols {
+            return Err(AuthorError::InvalidShape {
+                op: "flux3_klein::resume_checkpoint".into(),
+                detail: format!(
+                    "checkpoint grid {}x{} != request grid {rows}x{cols}",
+                    ckpt.meta.rows, ckpt.meta.cols
+                ),
+            });
+        }
+        let mut sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::flow_match_shifted(layout.steps.max(1), FLUX3_ALPHA)?,
+            PredictionKind::Velocity,
         )?;
-        let encoded_canvas = encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?;
-        if is_single_upscale_canvas {
-            ref_tensors.push(encoded_canvas.clone());
-            ref_grids.push((rows, cols));
+        if ckpt.meta.has_start_latent {
+            sampler = sampler.truncated(Truncation::InsertSigma(layout.denoise as f32))?;
         }
-        if layout.denoise < 1.0 {
-            start_latent = Some(encoded_canvas);
+        if ckpt.meta.total_steps != sampler.num_steps() {
+            return Err(AuthorError::InvalidOp {
+                op: "flux3_klein::resume_checkpoint".into(),
+                detail: format!(
+                    "checkpoint total_steps {} != sampler num_steps {}",
+                    ckpt.meta.total_steps,
+                    sampler.num_steps()
+                ),
+            });
         }
-    }
+        let steps_vec: Vec<StepInfo> = sampler.steps().collect();
+        let t_sins: Vec<_> = steps_vec
+            .iter()
+            .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels))
+            .collect::<Result<_>>()?;
+        sampler = sampler.with_tensor_table("t_sin", t_sins)?;
+        if cfg.flow_map {
+            let t_tgts: Vec<_> = steps_vec
+                .iter()
+                .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels))
+                .collect::<Result<_>>()?;
+            sampler = sampler.with_tensor_table("t_target_sin", t_tgts)?;
+        }
+        let init_f32 = req.import(ckpt.latent).await?;
+        let pos_embeds = req.import(ckpt.pos_embeds).await?;
+        let neg_pair = match (ckpt.neg_embeds, ckpt.meta.neg_seq) {
+            (Some(neg_ht), Some(n_seq)) => Some((req.import(neg_ht).await?, n_seq)),
+            (None, None) => None,
+            _ => {
+                return Err(AuthorError::InvalidOp {
+                    op: "flux3_klein::resume_checkpoint".into(),
+                    detail: "inconsistent neg_embeds/neg_seq in checkpoint".into(),
+                });
+            }
+        };
+        let ref_latents = match ckpt.ref_latents {
+            Some(rl_ht) => Some(req.import(rl_ht).await?),
+            None => None,
+        };
+        let latent_blend = match ckpt.latent_blend {
+            Some((z0, eps0, kw)) => {
+                sampler = attach_flow_outpaint_tables(sampler, &steps_vec, false)?;
+                Some((
+                    req.import(z0).await?,
+                    req.import(eps0).await?,
+                    req.import(kw).await?,
+                ))
+            }
+            None => None,
+        };
+        (
+            ckpt.meta.next_step,
+            ckpt.meta.has_start_latent,
+            init_f32,
+            pos_embeds,
+            ckpt.meta.pos_seq,
+            neg_pair,
+            ref_latents,
+            ckpt.meta.ref_grids,
+            latent_blend,
+            ckpt.outpaint_mask,
+            ckpt.edit_source,
+            sampler,
+        )
+    } else {
+        // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
+        let _ = enter_text_encode_stage(req, TE_SLOT);
+        let (pos_embeds, pos_seq) =
+            encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
+        req.tap("text.hidden", &pos_embeds)?;
 
-    let ref_latents = concat_optional_tensors(req, ref_tensors, 0).await?;
+        let neg_pair = if !cfg.flow_map && layout.guidance_scale > 1.0 {
+            Some(
+                encode_klein_prompt(req, &layout.negative_prompt, cfg.joint_attention_dim).await?,
+            )
+        } else {
+            None
+        };
+
+        // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
+        let is_single_upscale_canvas =
+            layout.upscale && layout.references.is_empty() && layout.init_artifact_id.is_some();
+        let total_cond_refs = layout.references.len() + usize::from(is_single_upscale_canvas);
+        let prep_refs = prepare_staged_image_references(
+            req,
+            layout,
+            klein_ref_prep_policy(patch_px, vae_cfg.in_channels),
+            |_, canvas_dims| {
+                if patch_px == FLUX3_PATCH_PX {
+                    Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
+                } else {
+                    Ok(canvas_dims)
+                }
+            },
+            |rgba, dims, _| klein_standard_ref_rgba(rgba, dims, total_cond_refs, patch_px),
+        )
+        .await?;
+        let mut ref_tensors =
+            Vec::with_capacity(prep_refs.vae_inputs.len() + usize::from(is_single_upscale_canvas));
+        for ht in prep_refs.vae_inputs {
+            ref_tensors.push(encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?);
+        }
+        let mut ref_grids = prep_refs.grids;
+        let primary_ref_latent = ref_tensors
+            .first()
+            .zip(ref_grids.first())
+            .map(|(t, &(rr, rc))| (t.clone(), rr, rc));
+
+        let mut start_latent: Option<Tensor<'r>> = None;
+        if let Some(ref init_id) = layout.init_artifact_id
+            && (is_single_upscale_canvas || layout.denoise < 1.0)
+        {
+            let init_handle = req.staged_image(init_id)?;
+            let host_img = req.open_image(&init_handle).await?;
+            let canvas_rgba = resize_cover_crop_rgba8(
+                &host_img.to_rgba8()?,
+                host_img.width() as usize,
+                host_img.height() as usize,
+                layout.width as usize,
+                layout.height as usize,
+                RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| AuthorError::InvalidOp {
+                op: "flux3_klein::resize_canvas".into(),
+                detail: e.to_string(),
+            })?;
+            let ht = bytes_to_vae_bf16_nchw(
+                &canvas_rgba,
+                4,
+                vae_cfg.in_channels,
+                layout.width,
+                layout.height,
+                "flux3_klein::vae_init",
+            )?;
+            let encoded_canvas = encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?;
+            if is_single_upscale_canvas {
+                ref_tensors.push(encoded_canvas.clone());
+                ref_grids.push((rows, cols));
+            }
+            if layout.denoise < 1.0 {
+                start_latent = Some(encoded_canvas);
+            }
+        }
+
+        let ref_latents = concat_optional_tensors(req, ref_tensors, 0).await?;
+        let has_start_latent = start_latent.is_some();
+
+        // 3. Sampler with precomputed sinusoidal timestep tensor tables (0 B H2D per step).
+        let mut sampler = Sampler::new(
+            SamplerKind::Euler,
+            Grid::flow_match_shifted(layout.steps.max(1), FLUX3_ALPHA)?,
+            PredictionKind::Velocity,
+        )?;
+        if has_start_latent {
+            sampler = sampler.truncated(Truncation::InsertSigma(layout.denoise as f32))?;
+        }
+        let steps_vec: Vec<StepInfo> = sampler.steps().collect();
+        let t_sins: Vec<_> = steps_vec
+            .iter()
+            .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels))
+            .collect::<Result<_>>()?;
+        sampler = sampler.with_tensor_table("t_sin", t_sins)?;
+        if cfg.flow_map {
+            let t_tgts: Vec<_> = steps_vec
+                .iter()
+                .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels))
+                .collect::<Result<_>>()?;
+            sampler = sampler.with_tensor_table("t_target_sin", t_tgts)?;
+        }
+
+        let ref_digests = layout.ref_digests(true, true);
+        let s0 = sampler.sigmas()[0];
+        let init_f32 = match start_latent.as_ref() {
+            Some(start) => {
+                let noise_bf16 = req.noise(&flux3_klein_latent_noise_spec(
+                    layout.seed,
+                    img_tokens,
+                    cfg.in_channels,
+                    DType::Bf16,
+                    &ref_digests,
+                ))?;
+                req.compute(&(&noise_bf16, start), |ops, (n, s)| {
+                    ops.add(
+                        ops.scale(ops.cast(s, DType::F32)?, 1.0 - s0)?,
+                        ops.scale(ops.cast(n, DType::F32)?, s0)?,
+                    )
+                })
+                .await?
+            }
+            None => req.noise(&flux3_klein_latent_noise_spec(
+                layout.seed,
+                img_tokens,
+                cfg.in_channels,
+                DType::F32,
+                &ref_digests,
+            ))?,
+        };
+
+        // Rectified-flow early-step latent outpaint clamping (`FLUX3_KLEIN_OUTPAINT_BLEND`).
+        let (sampler, latent_blend) = if !layout.upscale
+            && FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
+            && let Some(rect) = prep_refs.overlap_tok_rect
+            && let Some((ref ref0_t, rr, rc)) = primary_ref_latent
+            && (rr, rc) == (rows, cols)
+        {
+            prepare_flow_outpaint_from_device(
+                req, sampler, ref0_t, &init_f32, rows, cols, rect, false,
+            )
+            .await?
+        } else {
+            (sampler, None)
+        };
+
+        (
+            0usize,
+            has_start_latent,
+            init_f32,
+            pos_embeds,
+            pos_seq,
+            neg_pair,
+            ref_latents,
+            ref_grids,
+            latent_blend,
+            prep_refs.outpaint_mask,
+            prep_refs.edit_source,
+            sampler,
+        )
+    };
     let total_ref_tokens: usize = ref_grids.iter().map(|&(r, c)| (r as usize) * (c as usize)).sum();
 
-    // 3. Sampler with precomputed sinusoidal timestep tensor tables (0 B H2D per step).
-    let mut sampler = Sampler::new(
-        SamplerKind::Euler,
-        Grid::flow_match_shifted(layout.steps.max(1), FLUX3_ALPHA)?,
-        PredictionKind::Velocity,
-    )?;
-    if start_latent.is_some() {
-        sampler = sampler.truncated(Truncation::InsertSigma(layout.denoise as f32))?;
-    }
-    let steps_vec: Vec<StepInfo> = sampler.steps().collect();
-    let t_sins: Vec<_> = steps_vec
-        .iter()
-        .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels))
-        .collect::<Result<_>>()?;
-    sampler = sampler.with_tensor_table("t_sin", t_sins)?;
-    if cfg.flow_map {
-        let t_tgts: Vec<_> = steps_vec
-            .iter()
-            .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels))
-            .collect::<Result<_>>()?;
-        sampler = sampler.with_tensor_table("t_target_sin", t_tgts)?;
-    }
-
-    // 4. 4D interleaved RoPE tables + initial latent noise.
+    // 4. 4D interleaved RoPE tables + zero timestep embedding (deterministic CPU rebuild < 1 ms).
     let rope_pos = flux3_rope_tables(rows, cols, pos_seq, &ref_grids, &cfg)?;
     let (cos_pos, sin_pos) = import_rope_pair(req, &rope_pos, DType::F32).await?;
     let neg_rope = match neg_pair.as_ref() {
@@ -325,63 +714,27 @@ async fn run_klein_entrypoint<'r>(
     };
     let t_zero = req.import(timestep_sinusoidal_host_tensor(0.0, cfg.timestep_channels)?).await?;
 
-    let ref_digests = layout.ref_digests(true, true);
-
-    let s0 = sampler.sigmas()[0];
-    let init_f32 = match start_latent.as_ref() {
-        Some(start) => {
-            let noise_bf16 = req.noise(&flux3_klein_latent_noise_spec(
-                layout.seed,
-                img_tokens,
-                cfg.in_channels,
-                DType::Bf16,
-                &ref_digests,
-            ))?;
-            req.compute(&(&noise_bf16, start), |ops, (n, s)| {
-                ops.add(
-                    ops.scale(ops.cast(s, DType::F32)?, 1.0 - s0)?,
-                    ops.scale(ops.cast(n, DType::F32)?, s0)?,
-                )
-            })
-            .await?
-        }
-        None => req.noise(&flux3_klein_latent_noise_spec(
-            layout.seed,
-            img_tokens,
-            cfg.in_channels,
-            DType::F32,
-            &ref_digests,
-        ))?,
-    };
-
-    // Rectified-flow early-step latent outpaint clamping (`FLUX3_KLEIN_OUTPAINT_BLEND`).
-    let (sampler, latent_blend) = if !layout.upscale
-        && FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
-        && let Some(rect) = prep_refs.overlap_tok_rect
-        && let Some((ref ref0_t, rr, rc)) = primary_ref_latent
-        && (rr, rc) == (rows, cols)
-    {
-        prepare_flow_outpaint_from_device(req, sampler, ref0_t, &init_f32, rows, cols, rect, false)
-            .await?
-    } else {
-        (sampler, None)
-    };
-
-    // 5. On-device FP32 denoising strictly through canonical `req.sample(...)`.
+    // 5. On-device FP32 denoising strictly through resumable `req.sample_resumable(...)`.
     req.stage(STAGE_DENOISING);
-    let final_latent = if cfg.flow_map {
+    let sample_outcome = if cfg.flow_map {
         let txt_in = req
             .reusable()
             .compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, &cfg, pe))
             .await?;
         let cond = (&t_zero, &txt_in, &cos_pos, &sin_pos, &ref_latents, &latent_blend);
-        req.sample(init_f32, &sampler, &cond, |ops, x_f32, st, (tz, ti, cp, sp, rl, lb)| {
-            let v = flux3_klein_forward_preprojected(
-                ops, &cfg, ops.cast(x_f32, DType::Bf16)?, ti, st.tensor("t_sin")?, tz, cp, sp,
-                Some(st.tensor("t_target_sin")?), rl, &attention,
-            )?;
-            apply_flow_outpaint_velocity(ops, v, x_f32, st, lb)
-        })
+        req.sample_resumable(
+            init_f32,
+            start_step,
+            &sampler,
+            &cond,
+            |ops, x_f32, st, (tz, ti, cp, sp, rl, lb)| {
+                let v = flux3_klein_forward_preprojected(
+                    ops, &cfg, ops.cast(x_f32, DType::Bf16)?, ti, st.tensor("t_sin")?, tz, cp, sp,
+                    Some(st.tensor("t_target_sin")?), rl, &attention,
+                )?;
+                apply_flow_outpaint_velocity(ops, v, x_f32, st, lb)
+            },
+        )
         .await?
     } else {
         let pos_cond = req
@@ -422,11 +775,11 @@ async fn run_klein_entrypoint<'r>(
                 .await?;
             let neg_branch = (
                 (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached),
-                latent_blend,
+                latent_blend.clone(),
             );
             let guided =
                 Guided::new(pos_branch, neg_branch, Guidance::Cfg { scale: layout.guidance_scale });
-            req.sample(init_f32, &sampler, &guided, |ops, x_f32, st, br| {
+            req.sample_resumable(init_f32, start_step, &sampler, &guided, |ops, x_f32, st, br| {
                 let preds = flux3_klein_cached_step_pair(
                     ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?,
                     Branches { cond: br.cond.0, uncond: br.uncond.0 }, &attention,
@@ -435,14 +788,76 @@ async fn run_klein_entrypoint<'r>(
             })
             .await?
         } else {
-            req.sample(init_f32, &sampler, &pos_branch, |ops, x_f32, st, ((ph, pm, cp, sp, rc), lb)| {
-                let v = flux3_klein_cached_step_forward(
-                    ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?, ph, pm, cp, sp,
-                    rc, None, &attention,
-                )?;
-                apply_flow_outpaint_velocity(ops, v, x_f32, st, lb)
-            })
+            req.sample_resumable(
+                init_f32,
+                start_step,
+                &sampler,
+                &pos_branch,
+                |ops, x_f32, st, ((ph, pm, cp, sp, rc), lb)| {
+                    let v = flux3_klein_cached_step_forward(
+                        ops, &cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?, ph, pm, cp,
+                        sp, rc, None, &attention,
+                    )?;
+                    apply_flow_outpaint_velocity(ops, v, x_f32, st, lb)
+                },
+            )
             .await?
+        }
+    };
+    let final_latent = match sample_outcome {
+        SampleOutcome::Completed(t) => t,
+        SampleOutcome::Paused {
+            state_tensors,
+            next_step,
+            total_steps,
+        } => {
+            let cur_lat_t = state_tensors.into_iter().next().ok_or_else(|| {
+                AuthorError::InvalidOp {
+                    op: "flux3_klein::pause".into(),
+                    detail: "paused sampler returned empty state_tensors".into(),
+                }
+            })?;
+            let latent_ht = req.readback(&cur_lat_t).await?;
+            let pos_ht = req.readback(&pos_embeds).await?;
+            let neg_ht = match neg_pair.as_ref() {
+                Some((nt, _)) => Some(req.readback(nt).await?),
+                None => None,
+            };
+            let ref_ht = match ref_latents.as_ref() {
+                Some(rt) => Some(req.readback(rt).await?),
+                None => None,
+            };
+            let blend_ht = match latent_blend.as_ref() {
+                Some((z0, eps0, kw)) => Some((
+                    req.readback(z0).await?,
+                    req.readback(eps0).await?,
+                    req.readback(kw).await?,
+                )),
+                None => None,
+            };
+            let bytes = pack_klein_step_checkpoint(
+                next_step,
+                total_steps,
+                layout.seed,
+                rows,
+                cols,
+                pos_seq,
+                neg_pair.as_ref().map(|(_, s)| *s),
+                &ref_grids,
+                has_start_latent,
+                &latent_ht,
+                &pos_ht,
+                neg_ht.as_ref(),
+                ref_ht.as_ref(),
+                blend_ht.as_ref(),
+                outpaint_mask.as_deref(),
+                raw_edit_source.as_ref(),
+            )?;
+            req.finish_paused(&bytes, next_step, total_steps)?;
+            return Err(AuthorError::InvalidOp {
+                op: "flux3_klein::pause".into(),
+                detail: "finish_paused unexpectedly returned Ok".into(),
+            });
         }
     };
     req.tap("latent.final", &final_latent)?;
@@ -461,8 +876,8 @@ async fn run_klein_entrypoint<'r>(
         rgba_full
     } else {
         preserve_outpaint_rgba8(
-            rgba_full, layout.width, layout.height, prep_refs.outpaint_mask.as_deref(),
-            prep_refs.edit_source.as_ref(), "flux3_klein::edit_preserve",
+            rgba_full, layout.width, layout.height, outpaint_mask.as_deref(),
+            raw_edit_source.as_ref(), "flux3_klein::edit_preserve",
         )?
     };
     req.set_output_meta("steps", serde_json::json!(layout.steps));
@@ -628,7 +1043,6 @@ mod tests {
     use cozy_plugin_spec::{MediaKind, SchemaError, StagedInputs};
     use serde_json::json;
     use strassen_media::edit_frame::EditFrame;
-    use strassen_media::edit_preserve::SourceImage;
     use strassen_model::diffusion::{PreparedImageRefRgba, prepare_image_reference_rgba};
 
     use crate::config::{FLUX3_BASE_DEFAULT_STEPS, FLUX3_TURBO_DEFAULT_STEPS};
@@ -1376,5 +1790,93 @@ mod tests {
                 Tap::BlockOut(31),
             ]
         );
+    }
+
+    #[test]
+    fn klein_step_checkpoint_roundtrips_t2i_and_full_cfg_ref_outpaint() {
+        let latent = HostTensor::from_f32(&[0.25_f32, -0.5, 1.5, -2.0, 0.1, 0.2, 0.3, 0.4], [2, 4])
+            .unwrap();
+        let pos = HostTensor::from_f32_as(&[1.0_f32; 12], [3, 4], DType::Bf16).unwrap();
+
+        // 1. Minimal T2I checkpoint (no CFG neg, no refs, no outpaint).
+        let raw_t2i = pack_klein_step_checkpoint(
+            2,
+            8,
+            42,
+            2,
+            1,
+            3,
+            None,
+            &[],
+            false,
+            &latent,
+            &pos,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let dec_t2i = unpack_klein_step_checkpoint(&raw_t2i).unwrap();
+        assert_eq!(dec_t2i.meta.next_step, 2);
+        assert_eq!(dec_t2i.meta.total_steps, 8);
+        assert_eq!(dec_t2i.meta.seed, 42);
+        assert_eq!((dec_t2i.meta.rows, dec_t2i.meta.cols), (2, 1));
+        assert!(!dec_t2i.meta.has_start_latent);
+        assert_eq!(dec_t2i.latent, latent);
+        assert_eq!(dec_t2i.pos_embeds, pos);
+        assert!(dec_t2i.neg_embeds.is_none());
+        assert!(dec_t2i.ref_latents.is_none());
+        assert!(dec_t2i.latent_blend.is_none());
+        assert!(dec_t2i.outpaint_mask.is_none());
+        assert!(dec_t2i.edit_source.is_none());
+
+        // 2. Full CFG + multi-ref + outpaint blend + mask + SourceImage checkpoint.
+        let neg = HostTensor::from_f32_as(&[-0.5_f32; 8], [2, 4], DType::Bf16).unwrap();
+        let refs = HostTensor::from_f32_as(&[0.75_f32; 16], [4, 4], DType::Bf16).unwrap();
+        let z0 = HostTensor::from_f32(&[0.5_f32; 8], [2, 4]).unwrap();
+        let eps0 = HostTensor::from_f32(&[-0.25_f32; 8], [2, 4]).unwrap();
+        let kw = HostTensor::from_f32(&[1.0_f32, 0.0], [2, 1]).unwrap();
+        let mask = vec![255u8, 0, 128, 255];
+        let edit_src = SourceImage::rgba8(2, 2, vec![10u8; 16]).unwrap();
+
+        let raw_full = pack_klein_step_checkpoint(
+            5,
+            20,
+            99,
+            2,
+            1,
+            3,
+            Some(2),
+            &[(2, 1), (2, 1)],
+            true,
+            &latent,
+            &pos,
+            Some(&neg),
+            Some(&refs),
+            Some(&(z0.clone(), eps0.clone(), kw.clone())),
+            Some(&mask),
+            Some(&edit_src),
+        )
+        .unwrap();
+        let dec_full = unpack_klein_step_checkpoint(&raw_full).unwrap();
+        assert_eq!(dec_full.meta.next_step, 5);
+        assert_eq!(dec_full.meta.total_steps, 20);
+        assert_eq!(dec_full.meta.neg_seq, Some(2));
+        assert_eq!(dec_full.meta.ref_grids, vec![(2, 1), (2, 1)]);
+        assert!(dec_full.meta.has_start_latent);
+        assert_eq!(dec_full.latent, latent);
+        assert_eq!(dec_full.pos_embeds, pos);
+        assert_eq!(dec_full.neg_embeds.as_ref(), Some(&neg));
+        assert_eq!(dec_full.ref_latents.as_ref(), Some(&refs));
+        assert_eq!(dec_full.latent_blend, Some((z0, eps0, kw)));
+        assert_eq!(dec_full.outpaint_mask.as_deref(), Some(mask.as_slice()));
+        let dec_src = dec_full.edit_source.expect("edit_source");
+        assert_eq!((dec_src.width, dec_src.height, dec_src.channels), (2, 2, 4));
+        assert_eq!(dec_src.pixels, edit_src.pixels);
+
+        // 3. Truncated / corrupt bytes must fail cleanly.
+        assert!(unpack_klein_step_checkpoint(&raw_t2i[..raw_t2i.len() - 3]).is_err());
     }
 }

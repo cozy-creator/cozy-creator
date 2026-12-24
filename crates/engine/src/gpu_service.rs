@@ -26,7 +26,7 @@ use crate::{
     scheduler::{
         leases::{WorkerLeaseOwner, WorkerLeaseTable},
         shell::{
-            GangGrant, GangInvokePayload, JobAction, JobMeta, NodeScheduler,
+            GangExecOutcome, GangGrant, GangInvokePayload, JobAction, JobMeta, NodeScheduler,
             SchedulerReleaseOutcome, SpawnedWorker, WorkerSpawner,
         },
         types::{GpuDeviceInfo, GpuStatusOverlay, JobPriority, JobSpec, PairwiseTopology, Tick},
@@ -300,7 +300,8 @@ impl Plan {
         }
         // Derived again, so a preparation journaled under an earlier key shares executors too.
         if let Some(application) = plan.slots.first().map(|slot| slot.binding.application.clone()) {
-            plan.construction = construction(&plan.generation, &application, &plan.slots, plan.degree)?;
+            let construction_degree = if plan.executor_binary.is_some() { 1 } else { plan.degree };
+            plan.construction = construction(&plan.generation, &application, &plan.slots, construction_degree)?;
             plan.executor = match plan.executor_binary.as_deref() {
                 Some(binary) => unified_strassen_environment(binary, plan.degree)?,
                 None => environment(&plan.generation, &application, plan.degree)?,
@@ -326,17 +327,26 @@ impl Plan {
         if let Some(binary) = canonical_strassen_binary(native) {
             self.executor_binary = Some(binary.clone());
             self.executor = unified_strassen_environment(&binary, self.degree)?;
+            if self.construction.starts_with("gpu-") {
+                if let Some(application) = self.slots.first().map(|slot| slot.binding.application.clone()) {
+                    self.construction = construction(&self.generation, &application, &self.slots, 1)?;
+                }
+            }
         }
         Ok(())
     }
     /// The same plan on `degree` GPUs: the machine picks a root's width as it starts (cl-816).
+    /// For unified Option B Strassen plans (`executor_binary.is_some()`), every permanent worker
+    /// loads the identical single-GPU construction (`Load.devices = "0"`) while `OpGraph` hashes
+    /// `(rank, world_size)`, so `construction` stays invariant across `1 <-> 2 <-> 4` resizes (`cr-497`).
     pub(crate) fn at(mut self, degree: u32) -> io::Result<Self> {
         if degree == self.degree || self.degree == 0 || degree == 0 {
             return Ok(self);
         }
         let Some(application) = self.slots.first().map(|slot| slot.binding.application.clone()) else { return Ok(self) };
         self.degree = degree;
-        self.construction = construction(&self.generation, &application, &self.slots, degree)?;
+        let construction_degree = if self.executor_binary.is_some() { 1 } else { degree };
+        self.construction = construction(&self.generation, &application, &self.slots, construction_degree)?;
         self.executor = match self.executor_binary.as_deref() {
             Some(binary) => unified_strassen_environment(binary, degree)?,
             None => environment(&self.generation, &application, degree)?,
@@ -4211,13 +4221,14 @@ impl Pool {
                 Err(e) => return Err(e),
             }
         }
-        let construction = construction(&installed.generation, application, &planned, degree)?;
+        let executor_binary = canonical_strassen_binary(native_executor);
+        let construction_degree = if executor_binary.is_some() { 1 } else { degree };
+        let construction = construction(&installed.generation, application, &planned, construction_degree)?;
         let mut identity = serde_json::json!({"construction": construction, "entrypoint": entrypoint, "slots": planned, "sources": sources});
         if !unbound.is_empty() {
             identity["unbound"] = serde_json::json!(unbound);
         }
         let id = format!("plan-{}", canonical_digest(identity)?);
-        let executor_binary = canonical_strassen_binary(native_executor);
         let executor = match (planned.is_empty(), executor_binary.as_deref()) {
             (true, _) => construction.clone(),
             (false, Some(binary)) => unified_strassen_environment(binary, degree)?,
@@ -4420,7 +4431,6 @@ impl Pool {
             let committed = self.plan_strassen_host_ram_bytes(plan).min(credit);
             (committed, credit)
         };
-        let independent_borrower_path = uses_custom_gpu;
         let shared_llm_model = !uses_custom_gpu
             && api::builtins::find(&record.invocation.package).is_some_and(|bp| {
                 bp.runtime == api::builtins::BuiltinRuntime::Llm && bp.servable().is_ok()
@@ -4456,6 +4466,25 @@ impl Pool {
             effective_size.refs = record.size.as_ref().and_then(|s| s.refs);
         }
         let workload_tokens = api::estimate::estimate_workload_tokens(&function, &effective_size);
+        let yieldable = is_checkpoint_yieldable_entrypoint(
+            &record.invocation.package,
+            &record.invocation.entrypoint,
+            uses_custom_gpu,
+        );
+        let total_steps = record
+            .invocation
+            .input
+            .get("steps")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f.round() as u64)))
+            .or_else(|| {
+                effective_size
+                    .values
+                    .get("steps")
+                    .copied()
+                    .filter(|f| f.is_finite() && *f >= 1.0)
+                    .map(|f| f.round() as u64)
+            })
+            .filter(|&s| s > 0);
         let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
         let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native);
         let scope_id = self.job_scope_id(engine, record);
@@ -4474,9 +4503,10 @@ impl Pool {
             workload_tokens,
             cold_load_ms: estimate_load_ms(plan_gpu_bytes(plan), SOONEST_COLD_LOAD_BYTES_PER_SEC),
             enqueued_at: Tick(0),
-            independent_borrower_path,
             explicit_width,
             shared_llm_model,
+            yieldable,
+            total_steps,
             ..JobSpec::default()
         }
     }
@@ -4741,30 +4771,55 @@ impl Pool {
         let max_busy_retries = self.gpu_ids.len().clamp(1, 4) as u8;
         let (mut pre_invoke_retries, mut device_busy_retries) = (0u8, 0u8);
         let mut seen_busy = BTreeSet::new();
+        let mut registered_birth: Option<Birth> = None;
         loop {
-            let can_retry_busy = device_busy_retries < max_busy_retries;
-            match self.execute_permanent_gang_once(engine, id, &held, &plan, grant, calls, &active_job_id, pre_invoke_retries, can_retry_busy, &seen_busy) {
-                Ok(out) => return Ok(out),
+            let can_retry_busy = device_busy_retries < max_busy_retries && registered_birth.is_none();
+            match self.execute_permanent_gang_once(
+                engine, id, &held, &plan, grant, calls, &active_job_id,
+                pre_invoke_retries, can_retry_busy, &seen_busy, &mut registered_birth,
+            ) {
+                Ok(PermanentGangStep::Done(out)) => return Ok(out),
+                Ok(PermanentGangStep::Paused(resume_rx)) => {
+                    match resume_rx.recv() {
+                        Ok(Ok(next_grant)) => {
+                            grant = next_grant;
+                            continue;
+                        }
+                        Ok(Err(reason)) => {
+                            if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) {
+                                engine.finish(id, Outcome::Canceled)?;
+                                return Ok(None);
+                            }
+                            return Err(io::Error::other(format!("paused run could not resume: {reason}")));
+                        }
+                        Err(_) => {
+                            return Err(io::Error::other("scheduler stopped while paused run waited to resume"));
+                        }
+                    }
+                }
                 Err(err) => {
-                    let retry_plan = if let Some(r) = err.get_ref().and_then(|i| i.downcast_ref::<RetryPreInvoke>()) {
-                        if pre_invoke_retries > 0 { return Err(err); }
-                        pre_invoke_retries += 1;
-                        let mut rs = spec.clone();
-                        rs.allowed_widths = vec![r.width];
-                        Some((rs, "reused permanent worker dropped before invoke; resubmitting once onto fresh incarnation"))
-                    } else if let Some(b) = err.get_ref().and_then(|i| i.downcast_ref::<RetryDeviceBusy>()) {
-                        if device_busy_retries >= max_busy_retries { return Err(err); }
-                        device_busy_retries += 1;
-                        seen_busy.extend(b.busy_gpus.iter().cloned());
-                        let mut rs = spec.clone();
-                        if !b.preferred_gpus.is_empty() { rs.preferred_gpus = b.preferred_gpus.clone(); }
-                        rs.per_rank_vram_bytes = rs.per_rank_vram_bytes.max(b.per_rank_vram_bytes);
-                        Some((rs, "worker reported quiescent device_busy; requeuing in NodeScheduler"))
+                    let retry_plan = if registered_birth.is_some() {
+                        if let Some(r) = err.get_ref().and_then(|i| i.downcast_ref::<RetryPreInvoke>()) {
+                            if pre_invoke_retries > 0 { return Err(err); }
+                            pre_invoke_retries += 1;
+                            let mut rs = spec.clone();
+                            rs.allowed_widths = vec![r.width];
+                            Some((rs, "reused permanent worker dropped before invoke; resubmitting once onto fresh incarnation"))
+                        } else if let Some(b) = err.get_ref().and_then(|i| i.downcast_ref::<RetryDeviceBusy>()) {
+                            if device_busy_retries >= max_busy_retries { return Err(err); }
+                            device_busy_retries += 1;
+                            seen_busy.extend(b.busy_gpus.iter().cloned());
+                            let mut rs = spec.clone();
+                            if !b.preferred_gpus.is_empty() { rs.preferred_gpus = b.preferred_gpus.clone(); }
+                            rs.per_rank_vram_bytes = rs.per_rank_vram_bytes.max(b.per_rank_vram_bytes);
+                            Some((rs, "worker reported quiescent device_busy; requeuing in NodeScheduler"))
+                        } else { None }
                     } else { None };
                     let Some((mut retry_spec, log_msg)) = retry_plan else { return Err(err); };
                     if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some() || r.pending_completion.is_some()) { return Err(err); }
                     tracing::warn!(run_id = id, "{log_msg} ({err})");
                     if !engine.redeliver(id)? { return Ok(None); }
+                    registered_birth = None;
                     (retry_spec.id, retry_spec.enqueued_at) = (self.host_budget.alloc_job_id(), crate::scheduler::Tick(0));
                     active_job_id.store(retry_spec.id.0, Ordering::Release);
                     let (record, scope) = (engine.get(id)?, engine.current_vault_scope());
@@ -4792,14 +4847,21 @@ impl Pool {
 
     #[allow(clippy::too_many_arguments)]
     fn execute_permanent_gang_once(
-        self: &Arc<Self>, engine: &Arc<Engine>, id: &str, held: &HeldGeneration, plan: &Plan,
+        self: &Arc<Self>, engine: &Arc<Engine>, id: &str, held: &HeldGeneration, base_plan: &Plan,
         grant: GangGrant, calls: Option<&Arc<crate::calls::Calls>>,
         active_job_id: &Arc<std::sync::atomic::AtomicU64>, attempt: u8, can_retry_device_busy: bool,
-        prior_busy: &BTreeSet<PhysicalGpuId>,
-    ) -> io::Result<Option<Postprocess>> {
+        prior_busy: &BTreeSet<PhysicalGpuId>, registered_birth: &mut Option<Birth>,
+    ) -> io::Result<PermanentGangStep> {
         let job_id = grant.job_id;
         active_job_id.store(job_id.0, Ordering::Release);
         let width = grant.width();
+        let is_resumed = grant.is_resumed() || registered_birth.is_some();
+        let resized_plan = if width != base_plan.degree {
+            base_plan.clone().at(width)?
+        } else {
+            base_plan.clone()
+        };
+        let plan = &resized_plan;
         let gang_gpus = grant.gang_gpus.clone();
         let start_ord = grant.primary_ordinal() as usize;
         let ordinals = grant.ordered_physical_ranks.clone();
@@ -4810,28 +4872,35 @@ impl Pool {
             .unwrap_or_else(|| self.root.clone());
         let hello = grant.primary_hello().cloned().unwrap_or_default();
         let birth = Birth::of(primary_pid).or_else(|_| Birth::own())?;
-        let sched = Arc::clone(&self.scheduler);
-        let calls_weak = calls.map(Arc::downgrade);
-        let req_id_cancel = id.to_owned();
-        let cancel_job_id = Arc::clone(active_job_id);
-        let halt = Arc::new(move || {
-            sched.cancel_job(JobId(cancel_job_id.load(Ordering::Acquire)), "canceled");
-            if let Some(calls) = calls_weak.as_ref().and_then(Weak::upgrade) {
-                calls.stop_children(&req_id_cancel);
+        if registered_birth.is_none() {
+            let sched = Arc::clone(&self.scheduler);
+            let calls_weak = calls.map(Arc::downgrade);
+            let req_id_cancel = id.to_owned();
+            let cancel_job_id = Arc::clone(active_job_id);
+            let halt = Arc::new(move || {
+                sched.cancel_job(JobId(cancel_job_id.load(Ordering::Acquire)), "canceled");
+                if let Some(calls) = calls_weak.as_ref().and_then(Weak::upgrade) {
+                    calls.stop_children(&req_id_cancel);
+                }
+                Ok(())
+            });
+            engine.register_managed(id, birth.clone(), halt)?;
+            let facts = crate::journal::ExecutorFacts::observed(
+                primary_pid,
+                hello.runtime_version.clone(),
+                hello.tensorfs_version.clone(),
+            )
+            .with_memory_limit(self.memory_limit_bytes());
+            if !engine.authorize_managed(id, Some(facts))? {
+                grant.finish(false, "canceled before running");
+                engine.returned_managed(id, &birth)?;
+                return Ok(PermanentGangStep::Done(None));
             }
-            Ok(())
-        });
-        engine.register_managed(id, birth.clone(), halt)?;
-        let facts = crate::journal::ExecutorFacts::observed(
-            primary_pid,
-            hello.runtime_version.clone(),
-            hello.tensorfs_version.clone(),
-        )
-        .with_memory_limit(self.memory_limit_bytes());
-        if !engine.authorize_managed(id, Some(facts))? {
-            grant.finish(false, "canceled before running");
-            engine.returned_managed(id, &birth)?;
-            return Ok(None);
+            *registered_birth = Some(birth.clone());
+        } else if engine.get(id)?.cancel_actor.is_some() {
+            grant.finish(false, "canceled while resuming");
+            engine.finish(id, Outcome::Canceled)?;
+            return Ok(PermanentGangStep::Done(None));
         }
         self.record_gpu_grant(engine, id, &grant);
 
@@ -5014,6 +5083,7 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: record.invocation.verify_plan,
+            resume_checkpoint: None,
         };
 
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
@@ -5212,32 +5282,52 @@ impl Pool {
             on_liveness: Some(on_liveness),
             liveness_override: None,
         };
-        let _permanent_gpu_guard = self.mark_permanent_gpus_active(&grant.gang_gpus);
-        let reply = grant.execute_gang_with_stderr_end(payload);
-        drop(_permanent_gpu_guard);
+        // Drop `_permanent_gpu_guard` and sync resident accounting inside `before_release`
+        // STRICTLY BEFORE `JobPaused` or `JobFinished` notifies the reactor, so an immediately
+        // dispatched `High` job never sees `is_permanent_gpu_active(gpu) == true` and skips eviction!
+        let mut permanent_gpu_guard = Some(self.mark_permanent_gpus_active(&grant.gang_gpus));
+        let exec_outcome = grant.execute_gang_with_release_hook(payload, |failed_or_canceled, ok| {
+            drop(permanent_gpu_guard.take());
+            self.sync_permanent_rank_models(
+                &rank_identities,
+                &ordinals,
+                &plan.construction,
+                &manifests,
+                if failed_or_canceled { 0 } else { plan_gpu_bytes(plan) },
+                weightless_load && ok,
+            );
+            if failed_or_canceled {
+                for &ord in &ordinals {
+                    self.remove_resident_vram_on(ord as usize, None, &plan.construction);
+                }
+            }
+        });
+        drop(permanent_gpu_guard.take());
         engine.set_liveness(id, None);
+        let reply = match exec_outcome {
+            Ok(GangExecOutcome::Paused { next_step, total_steps, resume_rx }) => {
+                drop(driver);
+                let _ = engine.append_log(
+                    id,
+                    "info",
+                    &format!("paused at step {next_step}/{total_steps}; waiting for scheduler resume"),
+                );
+                return Ok(PermanentGangStep::Paused(resume_rx));
+            }
+            Ok(GangExecOutcome::Settled(frame, stderr_end)) => Ok((frame, stderr_end)),
+            Err(err) => Err(err),
+        };
         let reply_settled_failed_or_canceled = reply.as_ref().is_ok_and(|(f, _)| {
             !f.poisoned.is_empty()
                 || f.outcome.as_ref().is_some_and(|o| matches!(o.terminal.as_str(), "failed" | "canceled"))
         });
-        self.sync_permanent_rank_models(
-            &rank_identities,
-            &ordinals,
-            &plan.construction,
-            &manifests,
-            if reply_settled_failed_or_canceled { 0 } else { plan_gpu_bytes(&plan) },
-            weightless_load && reply.is_ok(),
-        );
-        if reply_settled_failed_or_canceled {
-            for &ord in &ordinals { self.remove_resident_vram_on(ord as usize, None, &plan.construction); }
-        }
         // P1-1: NEVER call `returned_managed` before checking `reply` (avoids `result_custody_failed`).
         let (reply, primary_stderr_end) = match reply {
             Ok(pair) => pair,
             Err(err) => {
                 let mapped_werr = if let Some(werr) = err.get_ref().and_then(|i| i.downcast_ref::<crate::scheduler::shell::WorkerCallError>()) {
                     let (mapped, code, stderr_tail) = map_permanent_worker_error(werr);
-                    if attempt == 0 && werr.is_retryable_pre_invoke_drop() {
+                    if attempt == 0 && !is_resumed && werr.is_retryable_pre_invoke_drop() {
                         return Err(io::Error::other(RetryPreInvoke { detail: mapped.to_string(), width }));
                     }
                     let fault = mapped.to_string();
@@ -5253,7 +5343,7 @@ impl Pool {
                         else if let Some(r) = refused(&mapped) { Outcome::Failed(Failure::executor("failed", "runtime", &r.code, &r.detail)) }
                         else { Outcome::Failed(Failure::abandoned(&fault)) };
                     engine.finish(id, outcome)?;
-                    return Ok(None);
+                    return Ok(PermanentGangStep::Done(None));
                 }
                 return Err(mapped);
             }
@@ -5272,7 +5362,7 @@ impl Pool {
         if reply.reply == "prepare_request" && !reply.ok {
             if reply.terminal == "canceled" && engine.get(id)?.cancel_actor.is_some() {
                 engine.finish(id, Outcome::Canceled)?;
-                return Ok(None);
+                return Ok(PermanentGangStep::Done(None));
             }
             let terminal = if reply.terminal.is_empty() {
                 "refused"
@@ -5284,6 +5374,7 @@ impl Pool {
                 &device_executor::Outcome {
                     terminal: terminal.into(), origin: reply.origin.clone(),
                     code: reply.code.clone(), message: reply.detail.clone(), traceback: reply.traceback.clone(),
+                    paused_checkpoint: None,
                 },
                 &stderr_tail(), "",
             );
@@ -5299,7 +5390,7 @@ impl Pool {
             if crate::machine::local_sidecars::is_sidecar_error(&reply.detail) {
                 self.maybe_heal_sidecars_after_error(&reply.detail);
             }
-            return Ok(None);
+            return Ok(PermanentGangStep::Done(None));
         }
 
         dispatched.record(&reply, &self.config.inventory);
@@ -5379,21 +5470,22 @@ impl Pool {
         match outcome.terminal.as_str() {
             "succeeded" => {
                 // Worker succeeded quiescently: detach run ownership only now, right before CPU postprocess.
-                engine.returned_managed(id, &birth)?;
+                engine.returned_managed(id, registered_birth.as_ref().unwrap_or(&birth))?;
                 let mut post = Postprocess {
                     spool: spool_owner,
                     reply,
                     _generation: held.retention(),
                 };
                 self.report_faults(start_ord..start_ord + width as usize, &mut post);
-                Ok(Some(post))
+                Ok(PermanentGangStep::Done(Some(post)))
             }
             "canceled" if engine.get(id)?.cancel_actor.is_some() => {
                 engine.finish(id, Outcome::Canceled)?;
-                Ok(None)
+                Ok(PermanentGangStep::Done(None))
             }
             _ => {
                 if can_retry_device_busy
+                    && !is_resumed
                     && outcome.terminal == "refused"
                     && outcome.code == "device_busy"
                     && !engine.get(id).is_ok_and(|r| r.cancel_actor.is_some())
@@ -5429,7 +5521,7 @@ impl Pool {
                 if crate::machine::local_sidecars::is_sidecar_error(&msg) {
                     self.maybe_heal_sidecars_after_error(&msg);
                 }
-                Ok(None)
+                Ok(PermanentGangStep::Done(None))
             }
         }
     }
@@ -5986,6 +6078,7 @@ impl Pool {
                     code: prepared.code.clone(),
                     message: prepared.detail.clone(),
                     traceback: prepared.traceback.clone(),
+                    paused_checkpoint: None,
                 },
                 "",
             );
@@ -6130,6 +6223,7 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
             verify_plan: record.invocation.verify_plan,
+            resume_checkpoint: None,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
@@ -6341,6 +6435,7 @@ impl Pool {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
+                    resume_checkpoint: None,
                 },
                 slab_lease: None,
                 load_only: true,
@@ -7213,6 +7308,31 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         }
         _ => engine.finish(id, outcome).map(drop),
     }
+}
+
+/// True ONLY for built-in native Strassen entrypoints wired to between-step checkpoint yield
+/// (`Command::Yield` -> `terminal == "paused"` -> `Invoke.resume_checkpoint`, `cr-497`).
+/// Unmigrated models (`qwen-image-2`, `qwen-lm`, `minimax-h3/upscale`, `.wasm` custom GPU, etc.)
+/// return `false` so `NodeScheduler` never sends `Command::Yield` to them.
+fn is_checkpoint_yieldable_entrypoint(package: &str, entrypoint: &str, uses_custom_gpu: bool) -> bool {
+    if uses_custom_gpu {
+        return false;
+    }
+    let Some(bp) = api::builtins::find(package) else {
+        return false;
+    };
+    let ep = entrypoint.trim();
+    match bp.package {
+        "_/minimax-h3" => !matches!(ep, "upscale" | "regenerate_shot"),
+        "_/orbit" => matches!(ep, "" | "orbit"),
+        "_/flux.3-klein" => matches!(ep, "" | "generate" | "generate_turbo" | "image" | "upscale"),
+        _ => false,
+    }
+}
+
+enum PermanentGangStep {
+    Done(Option<Postprocess>),
+    Paused(std::sync::mpsc::Receiver<Result<GangGrant, String>>),
 }
 
 #[derive(Debug)]
@@ -8506,6 +8626,7 @@ mod option_b_pool_tests {
                 code: CUDA_CONTEXT_POISONED_CODE.into(),
                 message: "verbatim fault".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8521,6 +8642,7 @@ mod option_b_pool_tests {
                 code: "execution_failed".into(),
                 message: "flux-2 execution failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8536,6 +8658,7 @@ mod option_b_pool_tests {
                 code: "device_out_of_memory".into(),
                 message: "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8551,6 +8674,7 @@ mod option_b_pool_tests {
                 code: "text_encoder_failed".into(),
                 message: "text encoder failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8568,6 +8692,7 @@ mod option_b_pool_tests {
                 code: "invalid_input".into(),
                 message: "bad prompt: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -9174,17 +9299,17 @@ mod option_b_pool_tests {
         };
 
         let gang_spec = pool.build_job_spec(&engine, &accept("r-gang4", 4, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        assert_eq!((gang_spec.allowed_widths.as_slice(), gang_spec.explicit_width, gang_spec.independent_borrower_path, gang_spec.per_rank_host_ram_bytes, gang_spec.per_rank_host_ram_credit_bytes), (&[4][..], true, false, 2 * GIB, 32 * GIB));
+        assert_eq!((gang_spec.allowed_widths.as_slice(), gang_spec.explicit_width, gang_spec.per_rank_host_ram_bytes, gang_spec.per_rank_host_ram_credit_bytes), (&[4][..], true, 2 * GIB, 32 * GIB));
         let same_int = pool.build_job_spec(&engine, &accept("r-strassen-int", 1, api::machine::RequestPriority::Interactive), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        assert!(!same_int.independent_borrower_path);
         let normal_w1 = pool.build_job_spec(&engine, &accept("r-normal", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
 
         // Drive all specs built by production `build_job_spec` through `Core`:
-        // 1) Owner decision (2026-12-20): a 4-GPU gang is NEVER preempted by any interactive request.
+        // 1) Owner decision (2026-12-23, cr-497): a 4-GPU Regular gang yields cleanly for High
+        //    (`Command::YieldWorkerJob` on rank 0), while same-tier Regular queues FIFO without churn!
         let mut core = Core::new();
         let gids: Vec<_> = (0..4).map(|i| PhysicalGpuId::new(format!("GPU-prod-{i}"))).collect();
         let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB });
-        for g in &gids { let _ = core.apply(Tick(1), Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false }); }
+        for g in &gids { let _ = core.apply(Tick(1), Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }); }
 
         let m = core.apply(Tick(10), Event::SubmitJob(gang_spec.clone()));
         let (cid, cgen) = match &m[0] { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => (*comm_id, *comm_generation), o => panic!("{o:?}") };
@@ -9192,38 +9317,75 @@ mod option_b_pool_tests {
         for g in &gids { let _ = core.apply(Tick(12), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: gids.clone(), gpu: g.clone(), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }); }
         let _ = core.apply(Tick(13), Event::JobProgress { job_id: gang_spec.id, gpu: gids[0].clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
 
-        // All 1-GPU requests MUST queue behind a 4-GPU gang!
-        assert!(core.apply(Tick(14), Event::SubmitJob(same_int.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
-        assert!(core.apply(Tick(15), Event::SubmitJob(normal_w1.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
-        for g in &gids { assert_eq!(core.gpu_status_overlays()[g].tier2_yield_eta_ms, None); }
-        // When the 4-GPU gang finishes, queued jobs drain without deadlock.
+        for g in &gids { assert_eq!(core.gpu_status_overlays()[g].tier2_yield_eta_ms, Some(500)); }
+        // Same-tier Regular queues FIFO behind running 4-GPU Regular without peer shrink churn.
+        assert!(core.apply(Tick(14), Event::SubmitJob(normal_w1.clone())).is_empty());
+        // High (Interactive) triggers unified YieldWorkerJob on rank 0 of the 4-GPU Regular gang!
+        let yield_cmds = core.apply(Tick(15), Event::SubmitJob(same_int.clone()));
+        assert!(yield_cmds.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id, gpu, .. } if *job_id == gang_spec.id && *gpu == gids[0])));
+        // When the 4-GPU gang finishes/exits, queued High dispatches cleanly.
         let after_gang = core.apply(Tick(18), Event::JobFinished { job_id: gang_spec.id, ok: true, detail: String::new() });
         assert!(after_gang.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == same_int.id)));
         let _ = core.apply(Tick(20), Event::JobFinished { job_id: same_int.id, ok: true, detail: String::new() });
         let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
         let idle_cmds = core.apply(Tick(22), Event::SubmitJob(idle_norm.clone()));
-        assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
+        assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::YieldWorkerJob { .. })));
 
-        // 2) Single-GPU node with production `build_job_spec` (`B1` + `P1-5`): a same-worker
-        //    Strassen borrower and an ordinary job queue safely without preempting.
+        // 2) Single-GPU node with production `build_job_spec` (`cr-497`): same-tier Regular queues
+        //    FIFO while High (Interactive) yields the running Regular job cleanly on the same worker!
         let mut s_core = Core::new();
         let g0 = gids[0].clone();
         let _ = s_core.apply(Tick(0), Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 48 * GIB }], topology: PairwiseTopology::SingleGpu, host_budget_limit_bytes: 128 * GIB });
-        let _ = s_core.apply(Tick(1), Event::WorkerRegistered { gpu: g0.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false });
+        let _ = s_core.apply(Tick(1), Event::WorkerRegistered { gpu: g0.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 });
         let mut single_victim = pool.build_job_spec(&engine, &accept("r-single-bg", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        single_victim.per_rank_host_ram_bytes = 128 * GIB;
+        single_victim.per_rank_host_ram_bytes = 64 * GIB;
         single_victim.per_rank_host_ram_credit_bytes = 128 * GIB;
         let _ = s_core.apply(Tick(10), Event::SubmitJob(single_victim.clone()));
         let _ = s_core.apply(Tick(11), Event::JobProgress { job_id: single_victim.id, gpu: g0.clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
         assert_eq!(s_core.gpu_status_overlays()[&g0].tier2_yield_eta_ms, Some(500));
-        // (a) Unsupported same-worker Strassen borrower queues safely without preempting.
-        assert!(s_core.apply(Tick(12), Event::SubmitJob(same_int.clone())).is_empty() && !s_core.is_job_suspended(single_victim.id));
-        // (b) Ordinary non-interactive job queues without preempting.
-        assert!(s_core.apply(Tick(13), Event::SubmitJob(normal_w1)).is_empty() && !s_core.is_job_suspended(single_victim.id));
+        // (a) Ordinary same-tier Regular job queues FIFO without preempting.
+        assert!(s_core.apply(Tick(12), Event::SubmitJob(normal_w1)).is_empty());
+        // (b) High (Interactive) Strassen job triggers YieldWorkerJob on the same permanent worker!
+        let single_yield = s_core.apply(Tick(13), Event::SubmitJob(same_int));
+        assert!(single_yield.iter().any(|c| matches!(c, Command::YieldWorkerJob { job_id, gpu, .. } if *job_id == single_victim.id && *gpu == g0)));
 
         // B4a: explicit forced width 2 built by production `build_job_spec` carries `explicit_width = true`.
         let forced2 = pool.build_job_spec(&engine, &accept("r-forced2", 2, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 2, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
-        assert_eq!((forced2.allowed_widths.as_slice(), forced2.explicit_width), (&[2][..], true));
+        assert_eq!((forced2.allowed_widths.as_slice(), forced2.explicit_width, forced2.yieldable), (&[2][..], true, true));
+
+        // cr-497 review #3: unified Strassen `Plan::at(width)` keeps `plan.construction` invariant across 1 <-> 2 <-> 4!
+        let mut unified_plan = make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap());
+        unified_plan.construction = construction(&unified_plan.generation, &held_h3.record.application, &unified_plan.slots, 1).unwrap();
+        let at1 = unified_plan.clone().at(1).unwrap();
+        let at2 = unified_plan.clone().at(2).unwrap();
+        let at4 = at1.clone().at(4).unwrap();
+        assert_eq!(at1.construction, at2.construction, "1-GPU and 2-GPU unified Strassen plans must share construction hash");
+        assert_eq!(at2.construction, at4.construction, "2-GPU and 4-GPU unified Strassen plans must share construction hash");
+
+        // cr-497 review #2: per-entrypoint `yieldable` gating + `total_steps` extraction.
+        assert!(is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", false));
+        assert!(is_checkpoint_yieldable_entrypoint("minimax-h3", "edit", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/orbit", "orbit", false));
+        assert!(is_checkpoint_yieldable_entrypoint("_/flux.3-klein", "generate", false));
+        assert!(is_checkpoint_yieldable_entrypoint("flux-3-klein", "image", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "upscale", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "regenerate_shot", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen4", "ask", false));
+        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", true));
+        let step_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "r-steps", digest: "sha256:r-steps",
+            invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "generate".into(), gpus: 1, input: serde_json::json!({"steps": 24}), ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let step_spec = pool.build_job_spec(&engine, &step_rec, &held_h3, &at1);
+        assert_eq!((step_spec.yieldable, step_spec.total_steps), (true, Some(24)));
+        let up_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "r-upscale", digest: "sha256:r-upscale",
+            invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "upscale".into(), gpus: 1, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        assert!(!pool.build_job_spec(&engine, &up_rec, &held_h3, &at1).yieldable);
         pool.stop().expect("stop pool");
     }
 
@@ -9269,7 +9431,7 @@ mod option_b_pool_tests {
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                                 let _ = send(&executor_api::Frame {
                                     reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
-                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
                                     result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
                                     ..Default::default()
                                 });
@@ -9411,10 +9573,10 @@ mod option_b_pool_tests {
                                 append(ALPHA_CANARY);
                                 let body = br#"{"outputs":{}}"#;
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
-                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default() });
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default() });
                             }
                             executor_api::Command::Invoke(inv) if inv.construction == "c-klein-silent-refusal" => {
-                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "unresolved_plan_unknowns".into(), message: "klein admission refused: 2 unknowns".into(), traceback: String::new() }), ..Default::default() });
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "unresolved_plan_unknowns".into(), message: "klein admission refused: 2 unknowns".into(), traceback: String::new(), paused_checkpoint: None }), ..Default::default() });
                             }
                             _ => {}
                         }
@@ -9535,7 +9697,7 @@ mod option_b_pool_tests {
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                                 let _ = send(&executor_api::Frame {
                                     reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
-                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
                                     result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
                                     ..Default::default()
                                 });
@@ -9785,7 +9947,7 @@ mod option_b_pool_tests {
                             let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                             let _ = send(&executor_api::Frame {
                                 reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, resident_models: Some(res),
-                                outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
                                 result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default()
                             });
                         }
@@ -10043,7 +10205,7 @@ mod option_b_pool_tests {
         assert_eq!(pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens, h3_no_refs + 2048);
         let mut core = crate::scheduler::Core::new();
         let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB });
-        for g in [&g0, &g1] { let _ = core.apply(Tick(1), crate::scheduler::types::Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false }); }
+        for g in [&g0, &g1] { let _ = core.apply(Tick(1), crate::scheduler::types::Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203 }); }
         let cmds = core.apply(Tick(2), crate::scheduler::types::Event::SubmitJob(ltx_spec));
         assert!(cmds.iter().any(|c| matches!(c, crate::scheduler::types::Command::MintNcclUniqueId { gang_gpus, .. } if gang_gpus.len() == 2)));
         pool.stop().expect("stop pool");

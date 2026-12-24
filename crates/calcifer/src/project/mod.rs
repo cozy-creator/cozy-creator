@@ -29,6 +29,8 @@ mod retired_storage_tests;
 #[cfg(test)]
 mod plain_tests;
 #[cfg(test)]
+mod rewrite_tests;
+#[cfg(test)]
 mod web_seed_tests;
 pub(crate) mod host;
 mod inspect;
@@ -6519,8 +6521,8 @@ impl Walk {
             };
             let (reserved, title) = (package.reserved(), package.title());
             // Two-layer memoized prompt enhancement (cl-1454 Phase 1B):
-            // 1. If CRDT already holds a fresh enhanced prompt matching the current basis & mode
-            //    (or a manual user edit), reuse it immediately (0 ms).
+            // 1. If CRDT already holds a fresh enhanced prompt matching the current basis & mode,
+            //    reuse it immediately (0 ms).
             // 2. Otherwise run memoized Layer 2 enhancement (joining any in-flight blur/idle
             //    speculative call), persist to project CRDT state, and fall back cleanly to the
             //    raw prompt with a brief note if unavailable.
@@ -6549,10 +6551,10 @@ impl Walk {
                     || iface.prompt_guide.is_some()
                     || take_rewriter.is_some();
                 if eligible {
-                    if let Some(ep) = doc.enhanced_in_force(i, stand).filter(|ep| {
-                        ep.manual == Some(true)
-                            || ep.rewriter.as_deref() == Some(enhancer_mode.as_str())
-                    }) {
+                    if let Some(ep) = doc
+                        .enhanced_in_force(i, stand)
+                        .filter(|ep| ep.rewriter.as_deref() == Some(enhancer_mode.as_str()))
+                    {
                         active_enhanced = Some(ep.clone());
                     } else {
                         let raw_call = binder::Call {
@@ -6607,7 +6609,6 @@ impl Walk {
                                         &model_key,
                                         standing.basis.as_deref(),
                                         ep.clone(),
-                                        false,
                                     );
                                     active_enhanced = Some(ep);
                                 }

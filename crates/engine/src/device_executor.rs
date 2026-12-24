@@ -61,8 +61,8 @@ fn spool(command: &Command) -> Option<(&str, &Path)> {
     }
 }
 
-/// Full-duplex callback receiving unsolicited Option B scheduler/residency/NCCL/preemption
-/// events (`ResidencyReport`, `Nccl*`, `Gang*`, `Ack*`, `LenderRestored`) pushed by a worker.
+/// Full-duplex callback receiving unsolicited Option B scheduler/residency/NCCL
+/// events (`ResidencyReport`, `Nccl*`) pushed by a worker.
 pub(crate) type EventSink = Arc<dyn Fn(Frame) + Send + Sync>;
 
 pub(crate) trait Services {
@@ -1010,7 +1010,7 @@ impl DeviceExecutor {
     }
 
     /// Register a persistent full-duplex sink receiving unsolicited Option B events pushed by this
-    /// worker (`ResidencyReport`, `Nccl*`, `Gang*`, `Ack*`, `LenderRestored`).
+    /// worker (`ResidencyReport`, `Nccl*`).
     pub(crate) fn set_event_sink(&mut self, sink: Option<EventSink>) {
         self.event_sink = sink;
     }
@@ -1331,16 +1331,7 @@ impl DeviceExecutor {
                     | Event::NcclUniqueIdMinted
                     | Event::NcclCommReady
                     | Event::NcclInitFailed
-                    | Event::NcclCommAborted
-                    | Event::GangStepStopped
-                    | Event::AckYielded
-                    | Event::AckNotYieldable
-                    | Event::LenderRestored
-                    | Event::GangResumed
-                    | Event::ExpandRankStaged
-                    | Event::GangReconfigStopped
-                    | Event::GangReconfigResumed
-                    | Event::GangReconfigRejected,
+                    | Event::NcclCommAborted,
                 ) => {
                     if frame.malformed.is_empty() {
                         services.event(&frame);
@@ -1665,15 +1656,6 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
         Some("nccl_comm_ready") => Some(Event::NcclCommReady),
         Some("nccl_init_failed") => Some(Event::NcclInitFailed),
         Some("nccl_comm_aborted") => Some(Event::NcclCommAborted),
-        Some("gang_step_stopped") => Some(Event::GangStepStopped),
-        Some("ack_yielded") => Some(Event::AckYielded),
-        Some("ack_not_yieldable") => Some(Event::AckNotYieldable),
-        Some("lender_restored") => Some(Event::LenderRestored),
-        Some("gang_resumed") => Some(Event::GangResumed),
-        Some("expand_rank_staged") => Some(Event::ExpandRankStaged),
-        Some("gang_reconfig_stopped") => Some(Event::GangReconfigStopped),
-        Some("gang_reconfig_resumed") => Some(Event::GangReconfigResumed),
-        Some("gang_reconfig_rejected") => Some(Event::GangReconfigRejected),
         _ => None,
     };
     let seq = fields.get("seq").and_then(Value::as_u64);
@@ -1701,16 +1683,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
                 | Event::NcclUniqueIdMinted
                 | Event::NcclCommReady
                 | Event::NcclInitFailed
-                | Event::NcclCommAborted
-                | Event::GangStepStopped
-                | Event::AckYielded
-                | Event::AckNotYieldable
-                | Event::LenderRestored
-                | Event::GangResumed
-                | Event::ExpandRankStaged
-                | Event::GangReconfigStopped
-                | Event::GangReconfigResumed
-                | Event::GangReconfigRejected,
+                | Event::NcclCommAborted,
             ),
             _,
         ) => Ok(Frame {
