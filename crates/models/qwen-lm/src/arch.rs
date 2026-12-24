@@ -605,6 +605,10 @@ impl LlmArchSpec for Qwen3ArchSpec {
         &qwen3::MODEL
     }
 
+    fn supports_native_text_encoder(&self) -> bool {
+        true
+    }
+
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig> {
         self.parse_source(ConfigSource::Cozy(ctx))
     }
@@ -675,6 +679,10 @@ impl LlmArchSpec for Qwen3VlArchSpec {
 
     fn model(&self) -> &'static Lm {
         &qwen3_vl::MODEL
+    }
+
+    fn supports_native_text_encoder(&self) -> bool {
+        true
     }
 
     fn default_video_sample_fps(&self) -> Option<f64> {
@@ -752,6 +760,10 @@ impl LlmArchSpec for Qwen35ArchSpec {
 
     fn model(&self) -> &'static Lm {
         &qwen3_5::MODEL
+    }
+
+    fn supports_native_text_encoder(&self) -> bool {
+        true
     }
 
     fn default_video_sample_fps(&self) -> Option<f64> {

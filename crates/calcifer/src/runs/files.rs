@@ -76,7 +76,7 @@ fn writing() -> std::sync::MutexGuard<'static, Writing> { WRITING.lock().unwrap_
 
 pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) {
     let mut now = writing();
-    (now.machine, now.standalone) = (Some(writer), None);
+    (now.machine, now.leaving, now.standalone) = (Some(writer), Weak::new(), None);
     now.moves(false);
 }
 
@@ -105,7 +105,9 @@ impl Handover {
 
 impl Drop for Handover {
     fn drop(&mut self) {
-        writing().moves(false);
+        let mut now = writing();
+        now.leaving = Weak::new();
+        now.moves(false);
     }
 }
 
@@ -287,16 +289,26 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
             drop(now);
             return Ok(StoreHandle::from_shared(shared));
         }
-        if let Some(standalone) = now.standalone.as_ref().filter(|(at, ..)| *at == root).and_then(|(_, open, _)| open.upgrade()) {
-            drop(now);
-            return Ok(StoreHandle::from_standalone(standalone));
+        if let Some((at, open, closed)) = now.standalone.as_ref()
+            && *at == root
+        {
+            if let Some(standalone) = open.upgrade() {
+                drop(now);
+                return Ok(StoreHandle::from_standalone(standalone));
+            }
+            if !*closed.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                let closed = Arc::clone(closed);
+                drop(now);
+                wait_closed(&closed);
+                now = writing();
+                continue;
+            }
         }
         if !*now.moving.borrow() {
             break;
         }
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
-    if let Some((at, _, closed)) = now.standalone.as_ref() && *at == root { wait_closed(closed); }
     let handle = open_active_writer(root.clone())?;
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
@@ -1075,5 +1087,92 @@ mod writer_ownership_tests {
         assert_eq!(freed.objects, 1);
         assert_eq!(freed.bytes, upload_payload.len() as u64);
         assert!(held_in(handle.store(), &upload_digest).is_none());
+    }
+
+    #[test]
+    fn handover_drop_and_reattach_clear_leaving_so_store_never_hands_out_stopped_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runs::files::writer_ownership_tests::handover_clears_leaving_fixture",
+                "--nocapture",
+            ])
+            .env("COZY_HANDOVER_LEAVING_FIXTURE", home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "handover_clears_leaving_fixture failed: {}",
+            output.status
+        );
+    }
+
+    #[test]
+    fn handover_clears_leaving_fixture() {
+        if std::env::var_os("COZY_HANDOVER_LEAVING_FIXTURE").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Separate-root old writer still alive after Handover drops (e.g. timed-out
+        //    InProcessHost::shutdown()): store() must NOT hand out the stopped writer.
+        let mut old_raw = StoreWriter::open_exclusive(dir.path().join("old-machine-store")).unwrap();
+        old_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let old_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(old_raw));
+        attach_shared_writer(Arc::clone(&old_writer));
+
+        let handover = Handover::begin(Some(Arc::clone(&old_writer)));
+        // While handover is in flight, callers holding work for the stopping machine still share it.
+        let during = store().expect("in-flight handover shares leaving writer");
+        assert!(Arc::ptr_eq(&during.writer, &old_writer));
+        drop(during);
+
+        // Once Handover drops — even if a stray clone of `old_writer` is still alive — `leaving`
+        // must be cleared so subsequent `store()` calls never receive the stopped writer.
+        drop(handover);
+        let after = store().expect("store() after Handover drop opens fresh standalone store");
+        assert!(
+            !Arc::ptr_eq(&after.writer, &old_writer),
+            "store() must never hand out a stopped machine's leaving writer after Handover drops"
+        );
+        drop(after);
+        drop(old_writer);
+
+        // 2. Same-root old writer still alive after Handover drops: store() fails closed with
+        //    STORE_BUSY instead of handing out the old writer, and succeeds once it drops.
+        let default_root = store_root().unwrap();
+        let mut same_raw = StoreWriter::open_exclusive(&default_root).unwrap();
+        same_raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let same_writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(same_raw));
+        attach_shared_writer(Arc::clone(&same_writer));
+        let handover = Handover::begin(Some(Arc::clone(&same_writer)));
+        drop(handover);
+        let busy = store().err().expect("same-root store() must not hand out cleared leaving writer");
+        assert_eq!(busy.code, "file_store_unusable");
+        assert!(busy.message.contains("STORE_BUSY"), "unexpected error: {busy:?}");
+        drop(same_writer);
+        let recovered = store().expect("store() must succeed once old writer drops");
+        drop(recovered);
+
+        // 3. attach_shared_writer() also clears `leaving` immediately.
+        let mut w_a = StoreWriter::open_exclusive(dir.path().join("writer-a")).unwrap();
+        w_a.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let w_a: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_a));
+        let mut w_b = StoreWriter::open_exclusive(dir.path().join("writer-b")).unwrap();
+        w_b.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let w_b: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(w_b));
+
+        attach_shared_writer(Arc::clone(&w_a));
+        let _handover = Handover::begin(Some(Arc::clone(&w_a)));
+        attach_shared_writer(Arc::clone(&w_b));
+        assert!(writing().leaving.upgrade().is_none(), "attach_shared_writer must clear leaving");
+        let attached = store().expect("store() returns newly attached writer");
+        assert!(Arc::ptr_eq(&attached.writer, &w_b));
+        drop((attached, _handover, w_a, w_b));
     }
 }
