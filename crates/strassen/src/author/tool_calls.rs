@@ -1154,9 +1154,8 @@ mod tests {
             let named = tools(ToolChoice::Required, &["look_up"], false);
             assert!(may(&named, &one("look_up", "{}")) && !may(&named, &good));
             assert!(!may(&named, &write(form, &[("look_up", "{}"), ("look_up", "{}")]).trim_start().to_owned()));
-            for none in [tools(ToolChoice::None, &[], true), tools(ToolChoice::Closed, &[], true)] {
-                assert!(may(&none, "Words.") && !may(&none, &good));
-            }
+            let silent = [ToolChoice::None, ToolChoice::Closed].map(|choice| tools(choice, &[], true));
+            assert!(silent.iter().all(|none| may(none, "Words.") && !may(none, &good)));
             let free = Tools { functions: vec![function("look", "", schema.clone(), Some(false))], ..must.clone() };
             let other = one("look", r#"{"city": 5}"#);
             assert!(may(&free, &other) && !may(&free, "Words.") && !may(&must, &other), "{form:?}");
@@ -1172,7 +1171,7 @@ mod tests {
             let said = r#"{"a": 1}"#;
             assert!(fits(&auto, said) && fits(&auto, &good) && !fits(&auto, "Words.") && !fits(&auto, &format!("{said}{good}")));
             assert!(fits(&must, &good) && !fits(&must, said) && !fits(&named, said), "{form:?}");
-            assert!(fits(&none, said) && !fits(&none, &good));
+            assert!(silent.iter().all(|none| fits(none, said) && !fits(none, &good)));
         }
         let pattern = json!({"type": "object", "properties": {"a": {"type": "string", "pattern": "x"}}});
         let with = |strict| Tools { functions: vec![function("f", "", pattern.clone(), strict)], ..weather(None) };
