@@ -4397,6 +4397,9 @@ impl PendingCompletion {
         // Re-read groups as well: a member born after custody was recorded may outlive its
         // leader. Unknown identities never count as exit proof.
         for birth in &self.processes {
+            if Birth::own().is_ok_and(|own| own == *birth) {
+                continue;
+            }
             if !birth.ended()? {
                 return Ok(false);
             }

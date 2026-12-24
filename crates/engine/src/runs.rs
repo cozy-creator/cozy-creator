@@ -2985,6 +2985,26 @@ impl Runs {
             },
         };
 
+        let canonical_pkg = canonical_child_package(package);
+        let expected_schema_hash = (!parent.invocation.generation.is_empty())
+            .then(|| self.service.catalog.resolve(&parent.invocation.generation).ok())
+            .flatten()
+            .and_then(|held| {
+                api::interface::entrypoint(&held.record.interface, &parent.invocation.entrypoint)
+                    .and_then(|entry| entry.get("calls"))
+                    .and_then(Value::as_array)
+                    .and_then(|list| {
+                        list.iter().find(|c| {
+                            c.get("function").and_then(Value::as_str) == Some(entrypoint)
+                                && c.get("package")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|p| canonical_child_package(p) == canonical_pkg)
+                        })
+                    })
+                    .and_then(|c| c.get("schema_hash").and_then(Value::as_str))
+                    .and_then(api::registry::normalize_schema_hash)
+            });
+
         let priority = effective_priority(
             context
                 .as_ref()
@@ -3029,6 +3049,7 @@ impl Runs {
                 .map(|c| c.owner.clone())
                 .unwrap_or_default(),
             application: String::new(),
+            expected_schema_hash,
             digest: intent.to_owned(),
             by_owner: false,
             journaled: Vec::new(),
@@ -4867,7 +4888,7 @@ mod model_need_tests {
             own_hub: None,
             contexts: Default::default(),
             projection: Default::default(),
-            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
 

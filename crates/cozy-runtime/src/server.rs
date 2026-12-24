@@ -7513,8 +7513,13 @@ impl ExecutorSession {
             return self.query_device_physical_total_mem(device_ordinal);
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        return self.query_device_physical_total_mem(0);
-        None
+        {
+            self.query_device_physical_total_mem(0)
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        {
+            None
+        }
     }
 
 }

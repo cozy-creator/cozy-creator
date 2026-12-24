@@ -327,8 +327,18 @@ impl Drop for PreparationHalt {
     }
 }
 
+/// Returns `true` when `birth` identifies this Engine host process itself (e.g. an in-process
+/// `.wasm` execution registered with `Birth::own()`). The host process must never be killed by
+/// `end_orphan`, never leak an `exit-of-<self>` watcher thread, and never block `settle_orphan`
+/// once unowned.
+fn is_own_birth(birth: &Birth) -> bool {
+    Birth::own().is_ok_and(|own| own == *birth)
+}
+
 fn all_ended(processes: &[Birth]) -> bool {
-    processes.iter().all(|birth| matches!(birth.ended(), Ok(true)))
+    processes
+        .iter()
+        .all(|birth| is_own_birth(birth) || matches!(birth.ended(), Ok(true)))
 }
 
 /// A cancel of a preparing run past its point of no return is refused; any other stops it.
@@ -3791,7 +3801,7 @@ impl Engine {
         self: &Arc<Self>,
         birth: platform::process::Birth,
     ) -> io::Result<()> {
-        if birth.ended()? {
+        if is_own_birth(&birth) || birth.ended()? {
             return Ok(());
         }
         // One worker runs many runs, and each names it: one watcher each process.
@@ -3846,6 +3856,9 @@ impl Engine {
     /// A previous machine's process has no owner channel and is never adopted: kill that
     /// exact birth (and its group) and wake dispatch when its exit is observed.
     pub(crate) fn end_orphan(self: &Arc<Self>, birth: Birth) -> io::Result<()> {
+        if is_own_birth(&birth) {
+            return Ok(());
+        }
         if let Some(exact) = platform::process::Exact::open(&birth)? {
             exact.kill()?;
         }
@@ -4187,13 +4200,17 @@ impl Engine {
                 }
             };
         }
-        match record.process.as_ref().map(Birth::ended) {
-            None | Some(Ok(true)) => (),
-            Some(Ok(false)) => return Ok(false),
-            Some(Err(error)) => {
-                tracing::warn!("execution {id}: cannot prove executor termination: {error}");
-                return Ok(false);
-            }
+        match record.process.as_ref() {
+            None => (),
+            Some(birth) if is_own_birth(birth) => (),
+            Some(birth) => match birth.ended() {
+                Ok(true) => (),
+                Ok(false) => return Ok(false),
+                Err(error) => {
+                    tracing::warn!("execution {id}: cannot prove executor termination: {error}");
+                    return Ok(false);
+                }
+            },
         }
         if record.state == State::Starting {
             journal.requeue_unstarted(id)?;
@@ -5705,5 +5722,76 @@ mod tests {
             assert_eq!(res.artifacts.len(), 1);
             assert!(!engine.custody_root(&rec.id).unwrap().join("results").join(&rec.id).exists());
         });
+    }
+
+    #[test]
+    fn own_birth_skips_watch_and_end_orphan_and_settles_when_unowned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("exec"), store).unwrap();
+        let own = Birth::own().unwrap();
+
+        // 1. `watch_process(Birth::own())` and `end_orphan(Birth::own())` must be safe no-ops:
+        //    never kill this process and never spawn/insert a leaked exit-watcher entry.
+        engine.watch_process(own.clone()).unwrap();
+        assert!(
+            engine.watched.lock().unwrap().is_empty(),
+            "watch_process(Birth::own()) must not register a permanent self-watcher thread"
+        );
+        engine.end_orphan(own.clone()).unwrap();
+        assert!(
+            engine.watched.lock().unwrap().is_empty(),
+            "end_orphan(Birth::own()) must not kill self or watch self"
+        );
+
+        // 2. An owned `State::Running` record with `process = Some(Birth::own())` stays untouched
+        //    during `reconcile()`, while an unowned one (e.g. after an in-process Engine reboot
+        //    in the same host process) settles cleanly as `State::Failed` rather than hanging
+        //    forever on `Birth::own().ended() == false`.
+        let exec_dir = dir.path().join("exec");
+        let accepting = crate::journal::Accepting {
+            id: "req-own-orphan-1",
+            digest: "sha256:own-orphan-1",
+            invocation: Invocation {
+                package: "acme/inproc".into(),
+                entrypoint: "run".into(),
+                ..Invocation::default()
+            },
+            objects: &[],
+            spec: b"{}",
+        };
+        let (rec, _) = engine
+            .accept_runs("actor-a", vec![accepting], false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        engine
+            .with_journal(|j| {
+                assert!(j.claim(&rec.id, 0)?);
+                j.register_process(&rec.id, own.clone())?;
+                j.running(&rec.id, None)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(engine.get(&rec.id).unwrap().state, State::Running);
+
+        // Owned by this Engine incarnation -> reconcile leaves it Running.
+        engine.reconcile().unwrap();
+        assert_eq!(engine.get(&rec.id).unwrap().state, State::Running);
+
+        // Drop and reopen Engine in the same process (simulating InProcessHost reboot):
+        // the run is now unowned with `process == Some(Birth::own())`, and reconcile must settle it.
+        drop(engine);
+        let store2 = crate::storage::open(&dir.path().join("store")).unwrap();
+        let rebooted = Engine::open(&exec_dir, store2).unwrap();
+        rebooted.reconcile().unwrap();
+        let settled = rebooted.get(&rec.id).unwrap();
+        assert_eq!(
+            settled.state,
+            State::Failed,
+            "unowned Birth::own() orphan must settle cleanly on same-process Engine reboot"
+        );
     }
 }
