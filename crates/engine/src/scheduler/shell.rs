@@ -4172,6 +4172,7 @@ mod tests {
     /// Shared per-request gate modeling rank-0 NCCL broadcast of `Yield` / `Cancel` to followers.
     #[derive(Default)]
     struct RequestGateState {
+        first_attempt_id: Option<executor_api::AttemptId>,
         yielded: bool,
         canceled: bool,
         finish_now: bool,
@@ -4515,7 +4516,25 @@ mod tests {
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
-                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| inv.resume_checkpoint.is_none() && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
+                                let is_first_yieldable_attempt = yield_at_step.is_some()
+                                    && inv.resume_checkpoint.is_none()
+                                    && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))
+                                    && {
+                                        let rg = req_gates_cmd.lock().unwrap()
+                                            .entry(inv.request_id.clone())
+                                            .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))
+                                            .clone();
+                                        let mut st = rg.0.lock().unwrap();
+                                        match (st.first_attempt_id, inv.attempt_id) {
+                                            (None, aid) => {
+                                                st.first_attempt_id = aid;
+                                                true
+                                            }
+                                            (Some(first), Some(cur)) => cur <= first,
+                                            (Some(_), None) => !st.yielded,
+                                        }
+                                    };
+                                let (ok, term, paused_checkpoint) = if let Some((step, total)) = yield_at_step.filter(|_| is_first_yieldable_attempt) {
                                     let rg = req_gates_cmd.lock().unwrap()
                                         .entry(inv.request_id.clone())
                                         .or_insert_with(|| Arc::new((Mutex::new(RequestGateState::default()), Condvar::new())))

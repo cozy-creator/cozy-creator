@@ -17034,13 +17034,19 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             ..Default::default()
         });
         coord.wait_idle();
-        let frames = sink.frames.lock().unwrap().clone();
+        let frames: Vec<Frame> = sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|v| serde_json::from_value::<Frame>(v.clone()).ok())
+            .collect();
         assert!(
-            frames.iter().any(|v| {
-                v.get("event").and_then(Value::as_str) == Some("prewarm_done")
-                    && v.get("ok").and_then(Value::as_bool) == Some(true)
-                    && v.get("prewarm_id").and_then(Value::as_u64) == Some(7)
-                    && v.get("name").and_then(Value::as_str) == Some("c-expand-ok")
+            frames.iter().any(|f| {
+                f.event == Some(Event::PrewarmDone)
+                    && f.ok
+                    && f.prewarm_id == 7
+                    && f.name == "c-expand-ok"
             }),
             "expected PrewarmDone ok=true for prewarm_id=7, got: {frames:?}"
         );
@@ -17059,13 +17065,20 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             ..Default::default()
         });
         coord.wait_idle();
-        let frames2 = sink.frames.lock().unwrap().clone();
+        let frames2: Vec<Frame> = sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|v| serde_json::from_value::<Frame>(v.clone()).ok())
+            .collect();
         assert!(
-            frames2.iter().any(|v| {
-                v.get("event").and_then(Value::as_str) == Some("prewarm_done")
-                    && v.get("ok").and_then(Value::as_bool) == Some(false)
-                    && v.get("prewarm_id").and_then(Value::as_u64) == Some(8)
-                    && v.get("name").and_then(Value::as_str) == Some("c-expand-fail")
+            frames2.iter().any(|f| {
+                f.event == Some(Event::PrewarmDone)
+                    && !f.ok
+                    && f.prewarm_id == 8
+                    && f.name == "c-expand-fail"
+                    && !f.detail.is_empty()
             }),
             "expected PrewarmDone ok=false for prewarm_id=8, got: {frames2:?}"
         );
