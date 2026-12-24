@@ -5,7 +5,7 @@ use cozy_plugin_spec::{
     NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec,
     PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec,
     RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia,
-    WeightsOutputSpec, entrypoint_spec,
+    ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
 use serde_json::Value;
 
@@ -113,6 +113,7 @@ const fn hy3_slot(
         loras: Some(&["model"]),
         needs,
         encoded_leaves: Some("accept"),
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -155,6 +156,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(THINK_SLOTS)
         .with_module("hunyuan_image_3")
         .with_memoize(true, &["seed"])
+        .with_role(ToolRole::Utility)
         .with_result_json(TEXT_RESULT_JSON),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
 ];

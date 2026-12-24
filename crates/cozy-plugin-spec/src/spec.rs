@@ -384,6 +384,51 @@ pub struct CanvasPolicy {
     pub default_mp: f64,
 }
 
+/// Declarative functional role of a callable / canvas tool in `cozy.package/1`.
+///
+/// Drives Auto routing exclusions, prompt-enhancement eligibility, and Canvas palette grouping
+/// without hardcoded package-name or function-name switchboards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRole {
+    /// Primary generative model / creator (default when omitted).
+    #[default]
+    Generate,
+    /// In-place editor / plate editor tool.
+    Edit,
+    /// Resolution upscaler / super-resolution post-processor.
+    Upscale,
+    /// Background removal / alpha matting post-processor.
+    RemoveBackground,
+    /// Face extraction / refinement / identity-swap utility.
+    Face,
+    /// Specialized 360-degree orbit / turntable post-processor.
+    Orbit,
+    /// General post-processor (e.g. video retake) excluded from Auto unless requested.
+    PostProcess,
+    /// Quantization, thinking, or non-generative internal/helper utility.
+    Utility,
+    /// Language / vision-language model (never recursively prompt-enhanced).
+    Llm,
+}
+
+impl ToolRole {
+    /// Canonical lowercase `snake_case` role name emitted into `cozy.package/1`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generate => "generate",
+            Self::Edit => "edit",
+            Self::Upscale => "upscale",
+            Self::RemoveBackground => "remove_background",
+            Self::Face => "face",
+            Self::Orbit => "orbit",
+            Self::PostProcess => "post_process",
+            Self::Utility => "utility",
+            Self::Llm => "llm",
+        }
+    }
+}
+
 /// Role of a declared model weight slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -449,6 +494,17 @@ pub struct SlotSpec {
     pub encoded_leaves: Option<&'static str>,
     /// Optional placeable component list (`["text_encoder"]`).
     pub placeable: &'static [&'static str],
+    /// Optional human-readable slot label for Canvas `ModelPicker` (e.g. `"Speed-up LoRA"`).
+    pub label: Option<&'static str>,
+    /// Optional primary-slot hint for Canvas `ModelPicker` and Auto routing (`Some(true)` promotes
+    /// out of "More components"; `None` falls back to main-model detection).
+    pub primary: Option<bool>,
+    /// Hide this slot from the Canvas `ModelPicker` UI (e.g. internal detector/embedder slots).
+    pub hidden: bool,
+    /// Checkpoint / LoRA model identities (`org/name`) incompatible with this slot in Canvas UI.
+    pub incompatible_models: &'static [&'static str],
+    /// Declarative visibility predicate for Canvas `ModelPicker` (e.g. `"has_image_refs"`, `"!has_image_refs"`).
+    pub visible_when: Option<&'static str>,
 }
 
 impl SlotSpec {
@@ -485,6 +541,11 @@ impl SlotSpec {
         min_bits: None,
         encoded_leaves: None,
         placeable: &[],
+        label: None,
+        primary: None,
+        hidden: false,
+        incompatible_models: &[],
+        visible_when: None,
     };
 }
 
@@ -1084,6 +1145,13 @@ pub struct ToolDeclSpec {
     pub label: &'static str,
     pub named: &'static str,
     pub reserved: &'static [&'static str],
+    /// Optional explicit Canvas palette category (`"image"`, `"upscale_image"`, `"video"`,
+    /// `"upscale_video"`, `"audio"`, `"chat"`, `"llm"`, `"timeline"`).
+    pub category: Option<&'static str>,
+    /// When `true`, omit this tool from the Canvas palette and node switcher (e.g. workflow utilities).
+    pub hidden_in_palette: bool,
+    /// Relative deterministic fallback priority for `cozy/auto` routing (higher wins ties).
+    pub router_priority: i32,
 }
 
 /// Weights output declared by a `quantize` entrypoint.
@@ -1292,6 +1360,14 @@ pub struct EntrypointSpec {
     pub emit_empty_weights_outputs: bool,
     /// Optional per-entrypoint capability overrides merged over [`ModelSpec::capabilities`].
     pub capabilities: EntrypointCapabilityOverrides,
+    /// Optional declarative functional role (`generate`, `edit`, `upscale`, `remove_background`, `face`, `orbit`, `post_process`, `utility`, `llm`).
+    pub role: Option<ToolRole>,
+    /// Explicitly disable automatic prompt enhancement for this entrypoint.
+    pub no_enhance: bool,
+    /// Mark this entrypoint as ephemeral / lightweight (e.g. prompt-enhancer/router LLM calls).
+    pub ephemeral: bool,
+    /// Optional explicit declaration of whether this entrypoint supports instruction-based `<edit:...>` editing.
+    pub supports_edit: Option<bool>,
 }
 
 impl EntrypointSpec {
@@ -1307,6 +1383,9 @@ impl EntrypointSpec {
             label,
             named,
             reserved: &[],
+            category: None,
+            hidden_in_palette: false,
+            router_priority: 0,
         });
         self
     }
@@ -1322,7 +1401,61 @@ impl EntrypointSpec {
             label,
             named,
             reserved,
+            category: None,
+            hidden_in_palette: false,
+            router_priority: 0,
         });
+        self
+    }
+
+    /// Declare the functional role of this entrypoint (`upscale`, `remove_background`, `edit`, etc.).
+    pub const fn with_role(mut self, role: ToolRole) -> Self {
+        self.role = Some(role);
+        self
+    }
+
+    /// Disable automatic prompt enhancement for this entrypoint.
+    pub const fn with_no_enhance(mut self, no_enhance: bool) -> Self {
+        self.no_enhance = no_enhance;
+        self
+    }
+
+    /// Mark this entrypoint as ephemeral.
+    pub const fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
+        self
+    }
+
+    /// Explicitly declare whether this entrypoint supports instruction-based `<edit:...>` editing.
+    pub const fn with_supports_edit(mut self, supports_edit: bool) -> Self {
+        self.supports_edit = Some(supports_edit);
+        self
+    }
+
+    /// Hide this tool from the Canvas palette and node switcher.
+    pub const fn with_hidden_in_palette(mut self, hidden: bool) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.hidden_in_palette = hidden;
+            self.tool = Some(tool);
+        }
+        self
+    }
+
+    /// Set an explicit Canvas palette category on this tool.
+    pub const fn with_tool_category(mut self, category: &'static str) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.category = Some(category);
+            self.tool = Some(tool);
+        }
+        self
+    }
+
+    /// Set deterministic `cozy/auto` fallback priority on this tool (higher wins ties).
+    pub const fn with_router_priority(mut self, priority: i32) -> Self {
+        if let Some(mut tool) = self.tool {
+            tool.router_priority = priority;
+            self.tool = Some(tool);
+        }
         self
     }
 
@@ -1457,6 +1590,10 @@ pub const fn entrypoint_spec<T: ModelInputs>(output: OutputKind) -> EntrypointSp
         weights_outputs: &[],
         emit_empty_weights_outputs: false,
         capabilities: EntrypointCapabilityOverrides::NONE,
+        role: None,
+        no_enhance: false,
+        ephemeral: false,
+        supports_edit: None,
     }
 }
 
@@ -1682,6 +1819,38 @@ impl ModelSpec {
             func.insert("memo_requires".into(), json!(ep.memo_requires));
         }
 
+        let is_quantize = !ep.weights_outputs.is_empty() || ep.emit_empty_weights_outputs;
+        let effective_role = ep
+            .role
+            .or_else(|| is_quantize.then_some(ToolRole::Utility))
+            .or_else(|| (self.runtime == RuntimeKind::NativeLlm).then_some(ToolRole::Llm));
+        if let Some(role) = effective_role {
+            func.insert("role".into(), Value::String(role.as_str().to_owned()));
+        }
+        let no_enhance = ep.no_enhance
+            || self.runtime == RuntimeKind::NativeLlm
+            || matches!(
+                effective_role,
+                Some(
+                    ToolRole::Llm
+                        | ToolRole::Utility
+                        | ToolRole::Upscale
+                        | ToolRole::RemoveBackground
+                        | ToolRole::Face
+                        | ToolRole::Orbit
+                        | ToolRole::PostProcess
+                )
+            );
+        if no_enhance {
+            func.insert("no_enhance".into(), Value::Bool(true));
+        }
+        if ep.ephemeral {
+            func.insert("ephemeral".into(), Value::Bool(true));
+        }
+        if let Some(supports_edit) = ep.supports_edit {
+            func.insert("supports_edit".into(), Value::Bool(supports_edit));
+        }
+
         let slots = ep.slots.unwrap_or(self.slots);
         let models: Vec<Value> = slots
             .iter()
@@ -1742,6 +1911,15 @@ impl ModelSpec {
             t.insert("named".into(), Value::String(tool.named.to_owned()));
             if !tool.reserved.is_empty() {
                 t.insert("reserved".into(), json!(tool.reserved));
+            }
+            if let Some(category) = tool.category {
+                t.insert("category".into(), Value::String(category.to_owned()));
+            }
+            if tool.hidden_in_palette {
+                t.insert("hidden_in_palette".into(), Value::Bool(true));
+            }
+            if tool.router_priority != 0 {
+                t.insert("router_priority".into(), json!(tool.router_priority));
             }
             func.insert("tool".into(), Value::Object(t));
         }
@@ -2035,6 +2213,27 @@ fn emit_slot_json(fn_name: &str, slot: &SlotSpec) -> Value {
     }
     if !slot.placeable.is_empty() {
         m.insert("placeable".into(), json!(slot.placeable));
+    }
+    if let Some(label) = slot.label {
+        m.insert("label".into(), Value::String(label.to_owned()));
+    }
+    if let Some(primary) = slot.primary {
+        m.insert("primary".into(), Value::Bool(primary));
+    }
+    if slot.hidden {
+        m.insert("hidden".into(), Value::Bool(true));
+    }
+    if !slot.incompatible_models.is_empty() {
+        m.insert(
+            "incompatible_models".into(),
+            json!(slot.incompatible_models),
+        );
+    }
+    if let Some(visible_when) = slot.visible_when {
+        m.insert(
+            "visible_when".into(),
+            Value::String(visible_when.to_owned()),
+        );
     }
     Value::Object(m)
 }

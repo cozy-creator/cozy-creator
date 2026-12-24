@@ -15,7 +15,8 @@ use strassen_media::tiling::{
     stitch_tiles_f32,
 };
 pub use strassen_media::tiling::Rgb8FrameChunk;
-use strassen_model::stitch_host_tiles;
+
+use crate::video_io::stitch_host_tiles;
 
 use crate::video_vae::distributed::{
     H3FollowerSlicePayload, H3SliceFrameLayout, H3SliceStitchPipeline, H3TemporalWindowSlice,
