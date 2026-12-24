@@ -9821,6 +9821,11 @@ mod option_b_pool_tests {
         pool.prewarm_on_gpu(&engine, &held_strassen, make_plan(&held_strassen, "c-prewarm-dit", &blob_a.sha256, 4096), acquire_grant(JobPriority::Background, "c-prewarm-dit"), &[]).expect("prewarm ok");
         assert_eq!(lease_counts(&writer), (1, 4096));
         wait_idle();
+
+        // cr-514: the host is short of RAM between two runs. The model on the idle GPU holds none, so it stays.
+        released.lock().unwrap().clear();
+        pool.host_short();
+        assert_eq!((released.lock().unwrap().clone(), lease_counts(&writer)), (vec![], (1, 4096)), "a host shortage took a loaded model off the GPU");
         pool.evict_idle().expect("evict_idle");
         assert_eq!(lease_counts(&writer), (0, 0));
         assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-prewarm-dit")));
