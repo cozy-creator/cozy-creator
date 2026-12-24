@@ -231,6 +231,8 @@ Key guarantees of the `ModelSession` / `RunCtx` lifecycle:
 - **Reusable Diffusion Harness (`DenoiseLoop`, `SlotPool`):** Drives step loops with fixed-VA ping-pong buffers (`SlotPool`), cooperative preemption polling (`StepYieldGate`), step telemetry, and latent RGB preview frames.
 - **Pre-Rewrite Parity Oracle (`cr-420`):** `TapRecorder`, `TapSample`, `OracleReport`, and `compare_against_oracle` capture deterministic tensor sketches at named checkpoints (text embeddings, step-0/mid/final predictions, decoded output) so model rewrites verify numerical parity prior to cutover.
 
+A model that replaces a named projection for a request declares that target and its reason in `ResolvedRequestAdapters`. The runtime checks the composed package and caller LoRAs before updating the warm session. MiniMax H3 uses step-specific PDD output heads in Turbo. An adapter targeting the ordinary video or audio output projection therefore requires `turbo=false`. The H3 importer keeps both video boundary projections as ordinary A/B pairs using the base checkpoint’s canonical names.
+
 ### 2.3 `strassen::toolkit` & VA-Safe CUDA Graph Replay
 
 [`crates/strassen/src/toolkit/`](../crates/strassen/src/toolkit/) consolidates shared diffusion math, caching, and graph capture so model plugins stay concise and bug-free:
