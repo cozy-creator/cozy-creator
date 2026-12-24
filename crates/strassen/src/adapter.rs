@@ -2397,8 +2397,7 @@ impl std::fmt::Display for LoraEpochDigest {
 #[derive(Debug, Clone, Default)]
 pub struct LoraSet {
     adapters: Vec<LoraAdapter>,
-    /// [`Self::epoch_digest`], which reads every factor byte. Weight streaming asks for it once
-    /// per weight, so it is kept until `adapters` changes.
+    /// [`Self::epoch_digest`], which reads every factor byte, so it is kept until `adapters` changes.
     epoch_digest: OnceLock<LoraEpochDigest>,
 }
 

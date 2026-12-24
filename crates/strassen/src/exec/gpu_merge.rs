@@ -39,7 +39,11 @@ impl MergeWork {
         })
     }
 
-    fn holds(&self, bytes: usize, dense: bool) -> bool {
+    pub(crate) fn bytes(&self) -> usize {
+        self.mem.bytes() + self.gemm.as_ref().map_or(0, DeviceBuf::bytes)
+    }
+
+    pub(crate) fn holds(&self, bytes: usize, dense: bool) -> bool {
         self.mem.bytes() >= bytes && (!dense || self.gemm.is_some())
     }
 }

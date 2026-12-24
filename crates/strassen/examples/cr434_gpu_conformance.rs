@@ -4797,7 +4797,7 @@ fn case_8_adapters_cold_streamed(
             ..Default::default()
         },
     );
-    be_cold.bind_weight_source(cold_store);
+    be_cold.bind_weight_source(Arc::clone(&cold_store) as Arc<dyn WeightByteSource>);
     let mut tracker = CompileTracker::default();
     // 6 blocks × 2 MiB = 12 MiB total weights -> 10 MiB tight cap forces streaming tier!
     let plan_cold = tracker
@@ -4820,15 +4820,12 @@ fn case_8_adapters_cold_streamed(
     }
 
     let x_cold = bf16_roundtrip(&det_f32(seq * dim, 899, 0.25));
+    let in_cold = BTreeMap::from([(
+        g_cold.inputs[0],
+        encode_f32_slice(&x_cold, DType::Bf16).map_err(|e| e.to_string())?,
+    )]);
     let out_cold = be_cold
-        .execute_plan_with_graph_capture(
-            &g_cold,
-            &plan_cold,
-            &BTreeMap::from([(
-                g_cold.inputs[0],
-                encode_f32_slice(&x_cold, DType::Bf16).map_err(|e| e.to_string())?,
-            )]),
-        )
+        .execute_plan_with_graph_capture(&g_cold, &plan_cold, &in_cold)
         .map_err(|e| format!("cold streamed LoRA exec failed: {e}"))?;
     if out_cold.allocations_during_run != 0 {
         return Err(format!(
@@ -4870,6 +4867,64 @@ fn case_8_adapters_cold_streamed(
     }
 
     let st = be_cold.stats().clone();
+    // RAM for two of the merged weights: the other streamed ones are merged in their slot each time.
+    let merges_per_run = if is_cuda {
+        let small_cache = Arc::new(BakedWeightCache::new(2 * dim * dim * 2));
+        cold_store.attach_baked_cache(Arc::clone(&small_cache));
+        let mut be_small = LiveExecBackend::with_config(
+            Arc::clone(engine),
+            LiveBackendConfig {
+                enable_cuda_graphs: true,
+                ..Default::default()
+            },
+        );
+        be_small.bind_weight_source(cold_store);
+        let plan = tracker
+            .compile_plan(&g_cold, &be_small, &default_budget(10 << 20))
+            .map_err(|e| e.to_string())?
+            .primary()
+            .ok_or("empty plan")?
+            .clone();
+        let streamed: BTreeSet<_> = plan
+            .schedule
+            .iter()
+            .flat_map(|op| match op {
+                ScheduleOp::WeightH2D { weights, .. } => weights.as_slice(),
+                _ => &[],
+            })
+            .map(|w| w.key.clone())
+            .collect();
+        let mut merges = Vec::new();
+        for run in 0..4 {
+            let before = small_cache.stats().gpu_bakes;
+            let out = be_small
+                .execute_plan_with_graph_capture(&g_cold, &plan, &in_cold)
+                .map_err(|e| format!("run {run} with little RAM failed: {e}"))?;
+            if out.allocations_during_run != 0 {
+                return Err(format!("run {run} with little RAM allocated after Ready"));
+            }
+            if out.outputs != out_cold.outputs {
+                return Err(format!("run {run} with little RAM changed the output"));
+            }
+            merges.push(small_cache.stats().gpu_bakes - before);
+        }
+        // Later runs merge the streamed weights that aren't in RAM, and nothing else.
+        let unkept = streamed.len() as u64 - small_cache.stats().entries as u64;
+        if small_cache.stats().entries != 2 || unkept == 0 || merges[1..] != [unkept; 3] {
+            return Err(format!(
+                "{} streamed weights, {} kept in RAM, merges per run {merges:?}",
+                streamed.len(),
+                small_cache.stats().entries
+            ));
+        }
+        be_small.drain_ephemeral_keep_pinned();
+        if be_small.idle_scratch_bytes() != 0 {
+            return Err("a full drain left scratch on the card".into());
+        }
+        merges
+    } else {
+        Vec::new()
+    };
     // 8c. A merge that fails leaves nothing behind that a later run uses.
     #[cfg(feature = "cuda")]
     let failed_merges = if is_cuda {
@@ -4906,6 +4961,7 @@ fn case_8_adapters_cold_streamed(
             "cold_cache_gpu_bakes": cold_stats.gpu_bakes,
             "cold_cache_cpu_bakes": cold_stats.cpu_bakes,
             "same_output_after_failed_merges": failed_merges,
+            "merges_per_run_with_ram_for_two": merges_per_run,
         }),
         peak_vram_plan_bytes: plan_cold.peak_total_vram_bytes,
         peak_vram_nvml_bytes: sample_nvml_process_bytes(engine),

@@ -411,8 +411,16 @@ fn load_weight_for_dma_ref(
         if let Some(arc) = merged {
             LoadedWeightBytes::ReadonlyArc(arc)
         } else if let Some(spans) = src.checkpoint_spans_for_ref(weight)? {
+            let total_len = spans.iter().map(WeightSpan::len).sum();
+            if let Some(a) = adapters.as_ref().filter(|a| a.bytes() != total_len) {
+                return Err(ExecError::ByteLengthMismatch {
+                    context: a.name().to_owned(),
+                    expected: a.bytes(),
+                    actual: total_len,
+                });
+            }
             LoadedWeightBytes::Spans {
-                total_len: spans.iter().map(WeightSpan::len).sum(),
+                total_len,
                 spans,
                 adapters: adapters.map(Box::new),
             }
@@ -439,7 +447,8 @@ fn load_weight_for_dma_ref(
 }
 
 /// Merges the adapted weights that `plan` streams every step and keeps the results in RAM, as far
-/// as they fit. Returns GPU memory for merging the others in their streaming slot.
+/// as they fit. Returns GPU memory for merging the others in their streaming slot: `work` from the
+/// last call if it is large enough.
 #[cfg(feature = "cuda")]
 fn keep_merged_copies(
     plan: &CompiledPlan,
@@ -447,6 +456,7 @@ fn keep_merged_copies(
     source: &dyn WeightByteSource,
     cuda: &CudaEngineInner,
     dma_ring: &mut PinnedDmaRing,
+    work: Option<MergeWork>,
 ) -> Result<Option<MergeWork>, ExecError> {
     // Holding this plan's copies keeps the cache from dropping one to store another.
     let mut held = Vec::new();
@@ -474,10 +484,7 @@ fn keep_merged_copies(
     let cache = Arc::clone(first.cache());
     let mut room = cache.room_for_plan(missing.iter().map(|(_, a)| a.bytes()).sum());
     let largest = missing.iter().map(|(_, a)| a.bytes()).max().unwrap_or(0);
-    // One buffer is copied to RAM while the next weight is uploaded and merged.
-    let mut readbacks: Vec<ReadBack> = std::iter::from_fn(|| ReadBack::new(cuda, largest))
-        .take(2)
-        .collect();
+    let mut readbacks: Vec<ReadBack> = Vec::new();
     let mut staging: Option<DeviceBuf> = None;
     let mut copies = Vec::with_capacity(missing.len());
     std::thread::scope(|scope| {
@@ -492,6 +499,8 @@ fn keep_merged_copies(
             let staging = match &staging {
                 Some(buf) => buf,
                 None => {
+                    // One is copied to RAM while the next weight is uploaded and merged.
+                    readbacks.extend(std::iter::from_fn(|| ReadBack::new(cuda, largest)).take(2));
                     staging.insert(merge_staging(cuda, largest).map_err(|e| adapters.explain(e))?)
                 }
             };
@@ -520,11 +529,22 @@ fn keep_merged_copies(
         }
         Ok::<_, ExecError>(())
     })?;
-    let unkept = copies.iter().filter(|(_, copy)| copy.is_none());
+    let unkept: Vec<_> = copies.iter().filter(|(_, copy)| copy.is_none()).collect();
     unkept
+        .iter()
         .map(|(adapters, _)| adapters.work_size())
-        .reduce(|(most, any), (work, dense)| (most.max(work), any || dense))
-        .map(|(bytes, dense)| MergeWork::alloc(cuda, bytes, dense))
+        .reduce(|(most, any), (size, dense)| (most.max(size), any || dense))
+        .map(|(bytes, dense)| match work {
+            Some(work) if work.holds(bytes, dense) => Ok(work),
+            _ => {
+                tracing::info!(
+                    weights = unkept.len(),
+                    mib = unkept.iter().map(|(a, _)| a.bytes()).sum::<usize>() >> 20,
+                    "too little RAM to keep these LoRA weights merged: they are merged at every step"
+                );
+                MergeWork::alloc(cuda, bytes, dense)
+            }
+        })
         .transpose()
         .map_err(|e| missing[0].1.explain(e))
 }
@@ -583,7 +603,12 @@ impl ReadBack {
         stream: crate::cuda_ffi::StreamHandle,
     ) -> Result<(), ExecError> {
         from.download_at_to_pinned_async(0, &mut self.pinned, bytes, stream)
-            .and_then(|()| self.arrived.record(stream))
+            .and_then(|()| {
+                self.arrived.record(stream).inspect_err(|_| {
+                    // The copy may still be writing to `pinned`.
+                    let _ = self.driver.synchronize_stream(stream);
+                })
+            })
             .map_err(|e| map_strassen_err("merged_copy_read_back", bytes as u64, e))
     }
 
@@ -1167,7 +1192,7 @@ impl CudaExecState {
         for (buf, _) in self.prepared_outputs.values() {
             bytes = bytes.saturating_add(buf.bytes());
         }
-        bytes
+        bytes.saturating_add(self.merge_work.as_ref().map_or(0, MergeWork::bytes))
     }
 
     // Graphs and stream dependencies must already be retired. These sizes only
@@ -1192,6 +1217,11 @@ impl CudaExecState {
             if let Some(buf) = slot.take() {
                 need = need.saturating_sub(buf.bytes());
             }
+        }
+        if need > 0
+            && let Some(work) = self.merge_work.take()
+        {
+            need = need.saturating_sub(work.bytes());
         }
         if need > 0 && let Some(s) = self.f32_decode_scratch.take() {
             need = need.saturating_sub(s.buf.bytes());
@@ -12325,14 +12355,14 @@ impl LiveExecBackend {
         let mut dma_ring = state.dma_ring.take().unwrap_or_else(|| {
             PinnedDmaRing::new(Arc::clone(&driver), context, copy_stream, self.dma_config)
         });
-        state.merge_work = None;
+        let merge_work = state.merge_work.take();
         if let Some(src) = weight_source {
             // Merges that need the most memory go first, while the card still has room.
             missing_keys.sort_by_cached_key(|(key, _)| {
                 let adapters = src.adapters_for_ref(&required_pinned[key]);
                 std::cmp::Reverse(adapters.ok().flatten().map_or(0, |a| a.work_size().0))
             });
-            match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring) {
+            match keep_merged_copies(plan, host_weights, src, cuda, &mut dma_ring, merge_work) {
                 Ok(work) => state.merge_work = work,
                 Err(e) => {
                     state.dma_ring = Some(dma_ring);

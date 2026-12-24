@@ -1752,7 +1752,7 @@ impl CheckpointWeightStore {
             }
         };
 
-        // 2. Nothing below can fail.
+        // 2. Nothing below changes the store until every overlay is validated.
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let active: Vec<(String, AdapterOverlay)> =
             stack.into_iter().filter(|(_, ov)| !ov.is_empty()).collect();
@@ -1898,6 +1898,22 @@ impl CheckpointWeightStore {
                 context: format!("adapted weight {slot}:{key}"),
                 detail: format!("LoRA/DoRA on a {} weight is unsupported", meta.encoding),
             });
+        }
+        // A weight can be mounted or replaced after the LoRA was set, or come with it.
+        for d in sets.iter().flat_map(|set| set.deltas_for(module)) {
+            let layer = [d.out_features, d.in_features];
+            if meta.shape.as_deref().is_some_and(|shape| shape != layer)
+                || meta.encoding.device_bytes(&layer) != Some(meta.bytes)
+            {
+                return Err(ExecError::Unsupported {
+                    context: format!("adapted weight {slot}:{key}"),
+                    detail: format!(
+                        "LoRA {} changes a {layer:?} layer, and the weight is {:?} ({} bytes). \
+                         Render without the LoRA, or with another version of it.",
+                        d.adapter_name, meta.shape, meta.bytes
+                    ),
+                });
+            }
         }
         let digest = if weight.adapter_subset.is_none() {
             st.adapter_digest_256
@@ -3421,6 +3437,150 @@ mod tests {
             }
             assert_eq!(cache.stats().bakes, before, "plan should fit after release");
         }
+    }
+
+    /// Rank 1: adds `strength * up[row] * down[col]`.
+    fn rank_one(
+        name: &str,
+        module: &str,
+        down: &[f32],
+        up: &[f32],
+        mag: Option<&[f32]>,
+    ) -> Arc<LoraSet> {
+        let fmt = match mag {
+            Some(_) => LoraFormat::Dora,
+            None => LoraFormat::StandardLora,
+        };
+        let (cols, rows, mag) = (down.len(), up.len(), mag.map(<[f32]>::to_vec));
+        let layer = LoraLayerDelta::new(
+            module,
+            cols,
+            rows,
+            1,
+            1.0,
+            down.to_vec(),
+            up.to_vec(),
+            mag,
+            fmt,
+        );
+        Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            name,
+            fmt,
+            1.0,
+            vec![layer.unwrap()],
+        )))
+    }
+
+    fn refused(src: &CheckpointWeightStore, weight: &WeightRef) -> String {
+        let for_gpu = src.adapters_for_ref(weight).err().unwrap().to_string();
+        let on_cpu = src
+            .load_weight_bytes_for_ref(weight)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(for_gpu, on_cpu);
+        for_gpu
+    }
+
+    #[test]
+    fn a_lora_layer_must_have_the_size_of_the_weight_it_is_merged_into() {
+        let src = CheckpointWeightStore::new();
+        let insert = |shape: [usize; 2]| {
+            let values = vec![1.0; shape[0] * shape[1]];
+            src.insert_f32("model", "proj.weight", shape, &values)
+                .unwrap();
+            WeightRef::new(
+                "model",
+                "proj.weight",
+                4 * values.len() as u64,
+                WeightEncoding::F32,
+            )
+        };
+        let four = insert([4, 4]);
+        src.set_adapters(rank_one("style", "proj", &[1.0; 4], &[1.0; 4], None))
+            .unwrap();
+        assert!(src.adapters_for_ref(&four).unwrap().is_some());
+        // Replaced after the LoRA was checked, by a smaller weight and by one of the same length.
+        for shape in [[2, 2], [2, 8]] {
+            let err = refused(&src, &insert(shape));
+            assert!(err.contains("LoRA style changes a [4, 4] layer"), "{err}");
+        }
+        // The caller's length is checked too: it is what the buffer on the card has.
+        insert([4, 4]);
+        let short = WeightRef::new("model", "proj.weight", 16, WeightEncoding::F32);
+        let err = refused(&src, &short);
+        assert!(err.contains("bound byte length"), "{err}");
+    }
+
+    #[test]
+    fn a_lora_layer_larger_than_the_weight_it_brings_is_refused() {
+        let src = CheckpointWeightStore::new();
+        let heads = HostTensor::from_f32(&[1.0; 8], [2, 2, 2]).unwrap();
+        let set = |size: usize| {
+            let lora = rank_one("turbo", "head.1", &vec![1.0; size], &vec![1.0; size], None);
+            src.set_adapter_stack_with_dim0_slices(
+                vec![("turbo".into(), lora.into())],
+                Some(("model", "head", Some(&heads))),
+            )
+            .unwrap();
+        };
+        let weight = WeightRef::new("model", "head.1.weight", 16, WeightEncoding::F32);
+        set(4);
+        let err = refused(&src, &weight);
+        assert!(err.contains("LoRA turbo changes a [4, 4] layer"), "{err}");
+        set(2);
+        let merged = src.load_weight_bytes_for_ref(&weight).unwrap();
+        assert_eq!(decode_f32_slice(&merged, DType::F32).unwrap(), [2.0; 4]);
+    }
+
+    #[test]
+    fn loras_are_merged_in_the_order_they_were_given() {
+        let dora = rank_one("dora", "proj", &[1.0, 0.0], &[2.0, 1.0], Some(&[3.0, 5.0]));
+        let lora = rank_one("lora", "proj", &[0.0, 1.0], &[4.0, 2.0], None);
+        let merged = |base: &[f32], stack: Vec<(String, AdapterOverlay)>| {
+            let src = CheckpointWeightStore::new();
+            src.insert_f32("model", "proj.weight", [2, 2], base)
+                .unwrap();
+            src.set_adapter_stack(stack).unwrap();
+            let bytes = src.load_weight_bytes("model", "proj.weight").unwrap();
+            decode_f32_slice(&bytes, DType::F32).unwrap()
+        };
+        let named = |set: &Arc<LoraSet>| (set.adapters()[0].name.clone(), Arc::clone(set).into());
+        let one_set = |first: &Arc<LoraSet>, second: &Arc<LoraSet>| {
+            let set = LoraSet::clone(first).with_adapter(second.adapters()[0].clone());
+            vec![("both".to_owned(), Arc::new(set).into())]
+        };
+        let base = [1.0, 2.0, 3.0, 4.0];
+        for (first, second) in [(&dora, &lora), (&lora, &dora)] {
+            let expected = merged(&merged(&base, vec![named(first)]), vec![named(second)]);
+            assert_eq!(merged(&base, vec![named(first), named(second)]), expected);
+            assert_eq!(merged(&base, one_set(first, second)), expected);
+            assert_ne!(merged(&base, vec![named(second), named(first)]), expected);
+        }
+    }
+
+    #[test]
+    fn a_merge_that_ends_after_the_lora_changed_does_not_reach_later_runs() {
+        let src = CheckpointWeightStore::new();
+        src.insert_f32("model", "proj.weight", [1, 1], &[10.0])
+            .unwrap();
+        let weight = WeightRef::new("model", "proj.weight", 4, WeightEncoding::F32);
+        src.set_adapters(rank_one("one", "proj", &[1.0], &[1.0], None))
+            .unwrap();
+        let before = src.adapters_for_ref(&weight).unwrap().unwrap();
+        src.set_adapters(rank_one("two", "proj", &[1.0], &[2.0], None))
+            .unwrap();
+        let base = || Ok(10.0_f32.to_le_bytes().to_vec());
+        assert_eq!(
+            *before.merged_on_cpu(|| true, base).unwrap(),
+            11.0_f32.to_le_bytes()
+        );
+        assert!(before.ram_copy().is_some());
+        let now = src.adapters_for_ref(&weight).unwrap().unwrap();
+        assert!(now.ram_copy().is_none());
+        assert_eq!(
+            src.load_weight_bytes_for_ref(&weight).unwrap(),
+            12.0_f32.to_le_bytes()
+        );
     }
 
     #[test]

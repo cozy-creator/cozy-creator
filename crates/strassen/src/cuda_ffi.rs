@@ -6040,24 +6040,6 @@ impl StrassenKernelOps {
         }
     }
 
-    /// Whether the loaded sidecar exports `lora_bake_fp8_rowwise`.
-    #[inline]
-    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
-        self.sidecar.has_lora_bake_fp8_rowwise()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_int8_hadamard`.
-    #[inline]
-    pub fn has_lora_bake_int8_convrot(&self) -> bool {
-        self.sidecar.has_lora_bake_int8_convrot()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_nvfp4`.
-    #[inline]
-    pub fn has_lora_bake_nvfp4(&self) -> bool {
-        self.sidecar.has_lora_bake_nvfp4()
-    }
-
     /// Whether the loaded sidecar exports `lokr_expand_chunk`.
     #[inline]
     pub fn has_lokr_expand_chunk(&self) -> bool {
