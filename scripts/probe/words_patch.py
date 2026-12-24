@@ -3,8 +3,11 @@ p = "crates/cozy-runtime/src/server.rs"; s = open(p).read()
 def sub(a, b):
     global s; assert s.count(a) == 1, (a, s.count(a)); s = s.replace(a, b)
 sub("        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n",
-    "        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n        let mut said = String::new();\n        let mut faulted = false;\n")
+    "        let builtin_handler = self.config.builtin_handler.clone();\n        let mut io_err: Option<io::Error> = None;\n        let mut said = String::new();\n        let mut faulted = false;\n        let mut broke = false;\n")
 sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg }) => {\n", '''                    HostBridgeMsg::Event(WasmHostEvent::Log { msg, .. }) if msg.contains("SAY ") => {
+                        let told: Value = serde_json::from_str(&msg).unwrap_or_default();
+                        // What is asked now, without the conversation before it.
+                        let msg = told["prompt"].as_str().map_or(msg.clone(), str::to_owned);
                         let at = msg.rfind("SAY ").unwrap_or_default();
                         let mut numbers = msg[at + 4..].split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u64>().ok());
                         let (pieces, ms) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
@@ -19,10 +22,20 @@ sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg })
                             if let Err(err) = send_committed_text_delta(&mut *writer, &request_id, "text", 0, 0, "thinking", i + 1, i * 8, &format!("zq{i:05} ")) { io_err = Some(err); break; }
                             std::thread::sleep(Duration::from_millis(ms));
                         }
-                        for i in 0..pieces {
+                        // "RECALL": it answers with the conversation it was given instead. "BREAK <k>": it fails at its k-th word.
+                        let given: Vec<String> = told["messages"].as_array().into_iter().flatten().map(|one| {
+                            let words: Vec<&str> = one["text"].as_str().unwrap_or_default().split_whitespace().collect();
+                            format!("{} said {} words, “{} … {}”.\n\n", one["role"].as_str().unwrap_or("?"), words.len(), words.iter().take(3).copied().collect::<Vec<_>>().join(" "), words.last().unwrap_or(&""))
+                        }).collect();
+                        let recall = msg.contains("RECALL");
+                        let pieces = if recall { given.len() as u64 } else { pieces };
+                        let breaks = msg.rfind("BREAK ").and_then(|at| msg[at + 6..].split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).unwrap_or(u64::MAX);
+                        for i in 0..=pieces {
+                            if i == breaks { broke = true; break; }
+                            if i == pieces { break; }
                             if i == fault && first { let _ = std::fs::write(&mark, ""); faulted = true; break; }
                             if cancel_flag.load(Ordering::Acquire) { break; }
-                            let word = format!("w{i:05} ");
+                            let word = if recall { given[i as usize].clone() } else { format!("w{i:05} ") };
                             if let Err(err) = send_committed_text_delta(&mut *writer, &request_id, "text", 0, 0, "text", i + 1, said.len() as u64, &word) {
                                 cancel_flag.store(true, Ordering::Release);
                                 io_err = Some(err);
@@ -37,7 +50,23 @@ sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg })
 ''')
 sub('''            Ok(outcome) => {
                 let max_result_bytes = MAX_RESULT_JSON_BYTES;
-''', '''            Ok(_) if faulted => Ok(Frame {
+''', '''            Ok(_) if broke => Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: true,
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "author".into(),
+                    code: "model_failed".into(),
+                    message: "The model stopped working partway through its answer.".into(),
+                    traceback: String::new(),
+                    paused_checkpoint: None,
+                }),
+                metrics: Some(Metrics { handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0), ..Default::default() }),
+                ..Frame::default()
+            }),
+            Ok(_) if faulted => Ok(Frame {
                 reply: "invoke".into(),
                 ok: true,
                 request_id: invoke.request_id,
