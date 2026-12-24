@@ -4270,7 +4270,7 @@ impl LiveExecBackend {
                         continue;
                     }
 
-                    // Fused path F_GDN_OUT: F32 `rmsnorm(y, ssm_norm) * silu(z)` -> direct F32 into `ssm_out`.
+                    // Fused path F_GDN_OUT: F32 `rmsnorm(y, ssm_norm) * gate(z)` -> direct F32 into `ssm_out`.
                     if let Some(&out_plan) = decode_opt.fused_gdn_out_gate.get(&op_idx) {
                         if let Some(state) = self.cuda_state.as_mut() {
                             state.cached_quant_act = None;
@@ -6792,9 +6792,12 @@ impl LiveExecBackend {
                 stream,
             )
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-        cuda.ops()
-            .silu_f32(z_f32, z_f32, total as i64, stream)
-            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        if plan.gate == ElementwiseOp::Sigmoid {
+            cv.unary(DType::F32, z_f32, z_f32, 2, 0.0, total, stream)
+        } else {
+            cuda.ops().silu_f32(z_f32, z_f32, total as i64, stream)
+        }
+        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         cv.mul_elementwise(DType::F32, y_f32, z_f32, y_f32, total, stream)
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         if plan.cast_to_arena_dtype.is_some() {
@@ -7848,7 +7851,8 @@ impl<'a> ActiveDecodeFusions<'a> {
                 || !has_conv_vae_ops
                 || f32_lin_cap < gdn.required_f32_lin_bytes
                 || f32_attn_cap < gdn.required_f32_attn_bytes
-                || !active.fused_sibling_linear.contains_key(&gdn.op_sib)
+                || (planned.fused_sibling_linear.contains_key(&gdn.op_sib)
+                    && !active.fused_sibling_linear.contains_key(&gdn.op_sib))
                 || !active.fused_ssm_conv.contains_key(&gdn.op_conv_silu)
                 || !active.fused_gdn_decay_beta.contains_key(&gdn.op_decay)
             {
