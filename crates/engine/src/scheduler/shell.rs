@@ -1922,7 +1922,7 @@ impl Reactor {
                                 && matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. }))
                         })
                         .cloned().collect();
-                    let (mut pending, mut released) = (Vec::new(), Vec::new());
+                    let mut pending = Vec::new();
                     for g in idle_gpus {
                         let Some(w) = self.workers.get(&g) else { continue };
                         let Some(c) = &w.client else { continue };
@@ -1934,13 +1934,8 @@ impl Reactor {
                         set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         let loaded: Vec<String> = set.into_iter().collect();
                         if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true) {
-                            released.push((g.clone(), w.incarnation));
                             pending.push(confirm);
                         }
-                    }
-                    // Until the worker reports, a free-memory reading may already count what it lets go of.
-                    for (gpu, worker_incarnation) in released {
-                        self.apply_event(CoreEvent::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes: None, clear_reclaimable: true });
                     }
                     let _ = reply.send(pending);
                 }
@@ -1950,12 +1945,15 @@ impl Reactor {
                     nvml_free_bytes,
                     clear_reclaimable,
                 } => {
+                    // Until the worker answers a release, the reading may already hold what it still lists as reclaimable.
+                    let releasing = self.workers.get(&gpu).and_then(|w| w.client.as_ref())
+                        .is_some_and(|c| !c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
                     if matches!(self.core.gpu_state(&gpu), Some(GpuState::Healthy { .. })) {
                         self.apply_event(CoreEvent::NvmlFreeUpdated {
                             gpu,
                             worker_incarnation,
                             nvml_free_bytes,
-                            clear_reclaimable,
+                            clear_reclaimable: clear_reclaimable || releasing,
                         });
                     }
                 }
@@ -6054,6 +6052,67 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "sent with 9 GiB free, and it needs 10");
         sched.stop();
     }
+
+    /// A worker lets one model go while a run waits for memory, and a reading that already holds it arrives before its answer.
+    fn release_while_a_run_waits(busy: bool) {
+        let sp = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), sp.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)));
+        let send = |id: u64, need: u64, payload: Box<GangInvokePayload>| {
+            let (reply, rx) = mpsc::channel();
+            let spec = JobSpec { id: JobId(id), model_key: "m".into(), allowed_widths: vec![1], per_rank_vram_bytes: need, ..JobSpec::default() };
+            let meta = JobMeta { request_id: format!("r{id}"), ..Default::default() };
+            sched.submit_job(spec, meta, JobAction::GangInvoke { payload, reply });
+            rx
+        };
+        let pid = sched.gpu_occupancy()[0].worker_pid.expect("pid");
+        let held = || GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 7 * GIB, quiescent: true, ..Default::default() };
+        let report = || {
+            sp.push_unsolicited_residency(&gpu_id(0), 1, held());
+            assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 2 * GIB)));
+        };
+        let sampler = Arc::clone(&sched);
+        let read = Box::new(move || {
+            assert!(wait_until(Duration::from_secs(2), || !sampler.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
+            sampler.free_memory_read(|_| Some(9 * GIB));
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let rx = if busy {
+            let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+            let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
+            sp.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
+            let mut payload = make_gang_payload("r1", "m");
+            payload.on_request = Some(Arc::new(move |_, frame, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok((Answer::ok(frame.seq), None)) }));
+            report();
+            let first = send(1, GIB, payload);
+            in_rx.recv_timeout(Duration::from_secs(3)).expect("entered Invoke");
+            let rx = send(2, 10 * GIB, make_gang_payload("r2", "m"));
+            sp.hello_hooks.lock().unwrap().insert(gpu_id(0), read);
+            assert!(!sched.release_constructions(pid, &["idle".into()]));
+            let _ = go_tx.send(());
+            assert!(first.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+            rx
+        } else {
+            assert!(send(1, GIB, make_gang_payload("r1", "m")).recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+            report();
+            let rx = send(2, 10 * GIB, make_gang_payload("r2", "m"));
+            sp.hello_hooks.lock().unwrap().insert(gpu_id(0), read);
+            assert!(sched.release_constructions(pid, &["idle".into()]));
+            rx
+        };
+        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "busy={busy}: sent with 9 GiB free, and it needs 10");
+        // The other program ends.
+        assert!(wait_until(Duration::from_secs(2), || { sched.free_memory_read(|_| Some(20 * GIB)); sched.short_of_memory.read().unwrap().is_empty() }), "busy={busy}: never started");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
+        sched.stop();
+    }
+
+    #[test]
+    fn a_model_an_idle_worker_lets_go_of_is_counted_once() { release_while_a_run_waits(false); }
+
+    #[test]
+    fn a_model_a_busy_worker_lets_go_of_is_counted_once() { release_while_a_run_waits(true); }
 
     #[test]
     fn poisoned_varena_residency_report_kills_and_respawns_worker_unblocking_queue() {
