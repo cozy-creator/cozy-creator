@@ -185,6 +185,20 @@ def judge(p, side, kind, i, asked, saved, restart):
     for k, ok in r.items(): SEEN.setdefault((side, kind, "started again" if restart else "the same Calcifer"), {}).setdefault(k, []).append(ok)
     if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {[saved.index(m) for m in missing]} of {len(saved)} | unreadable {bad}")
     return all(r.values())
+def copied(p, tag, bad):
+    """The project's folder copied by `cp -a`, open and then locked: does the copy work, and does each open on another computer (a home of its own), run, and take edits?"""
+    from copy import copy
+    other = HOMES.setdefault("other", Home("home-other", h.binary)); other.start(); names, _ = boxes(p)
+    for how in ("open", "locked"):
+        if how == "locked": p.lock()
+        to = T / "copies" / f"{p.dir.name}-{how}"; to.parent.mkdir(exist_ok=True); c = subprocess.run(["cp", "-a", str(p.dir), str(to)], capture_output=True, text=True); lines = c.stderr.strip().splitlines()
+        d = subprocess.run(["diff", "-r", str(p.dir), str(to)], capture_output=True, text=True) if how == "locked" else None
+        if how == "open": subprocess.run(["rm", "-rf", str(to / ".vault-runtime")])
+        q = copy(p); q.h = other; q.dir = to; u = q.unlock(); there, err = boxes(q); again = run(q, f"{tag} copied {how}", 40) == 0; n, said = note(q, "in-the-copy")
+        say(f"  {tag} copied {how}, {len(bad)} files unreadable in it: cp {c.returncode}, {len(lines)} lines: {lines[:3]}; diff {d and d.returncode} {d and (d.stdout + d.stderr)[:200]}; unlock {u.code} {'' if u.code == 0 else (u.err or u.out)[-250:]}; the same edits {there == names}; runs {again}; a new edit {n == 0}")
+        for k, ok in {"cp says nothing": c.returncode == 0 and not lines, "the copy unlocks": u.code == 0, "the same edits": there == names, "runs": again, "a new edit": n == 0}.items(): SEEN.setdefault(("copy", how, "elsewhere"), {}).setdefault(k, []).append(ok)
+        q.lock()
+    p.unlock()
 def again(p, side, kind, i):
     """Locked and unlocked once more, so all of its logs are in their databases: is each file readable, and each database sound?"""
     p.lock(); o = p.unlock(); r = {"unlock": o.code == 0}; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}
@@ -194,6 +208,7 @@ def again(p, side, kind, i):
         except Exception as e: said[name] = repr(e)
         r[f"{name.split('/')[-1]} is sound"] = said[name] == [("ok",)]
     for k, ok in r.items(): SEEN.setdefault((side, kind, "locked and unlocked again"), {}).setdefault(k, []).append(ok)
+    if os.environ.get("COPY") and bad: copied(p, f"{side} {kind} {i}", bad)
     if not all(r.values()): say(f"  {side} {kind} {i} locked and unlocked again: {r} | {'' if o.code == 0 else (o.err or o.out)[-300:].strip()} | {said} | unreadable {bad}")
 def keep(p, tag):
     if len(list(KEEP.iterdir())) < 6: subprocess.run(["tar", "czf", str(KEEP / f"{tag}.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); shutil.copy(p.passfile, KEEP / f"{tag}.pass")
