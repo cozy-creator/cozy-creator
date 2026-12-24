@@ -767,10 +767,6 @@ mod tests {
                     .expect("parse family json");
             let tfs_name = doc["name"].as_str().expect("family name string");
             checked_tfs_families += 1;
-            // Standalone video upscaler component family has no top-level catalog package.
-            if tfs_name == "steppe-h3-video" {
-                continue;
-            }
             let mapped = shared::canonical_catalog_family(tfs_name);
             assert!(
                 catalog_families.contains(mapped),
@@ -782,6 +778,6 @@ mod tests {
                 "family slug mapping must round-trip for {tfs_name:?}"
             );
         }
-        assert_eq!(checked_tfs_families, 16);
+        assert_eq!(checked_tfs_families, 15);
     }
 }
