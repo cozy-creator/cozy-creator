@@ -33,10 +33,10 @@ use crate::author::child::{
 use crate::exec::GraphFingerprint;
 use crate::author::host_tensor::HostTensor;
 use crate::author::llm::{
-    CachedConvHistory, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
+    CachedConvHistory, CachedDraft, CachedGdnState, CachedKvLayer, CachedPrefixEntry, Chat, DetokenizeOpts,
     FastGraphInput, GenerateOptions, Generating, LlmPrefixQuery, LlmPrefixRestored,
     LlmPrefixStoreInput, LlmRuntimeStats, LlmStatEvent, Lm, RestoredConvHistory, RestoredGdnState,
-    RestoredKvLayer, Session, TextDelta, Tokens, execute_encode_text, render_chat_template,
+    RestoredDraft, RestoredKvLayer, Session, StoreKvLayerInput, TextDelta, Tokens, execute_encode_text, render_chat_template,
     start_generate,
 };
 use crate::author::media::{
@@ -6048,8 +6048,8 @@ impl<'a> SessionRequestHost<'a> {
         self.draft_proposals_log.clear();
     }
 
-    /// Inject a one-shot speculative repair failure at `stage` (`"recurrent_rollback"` or
-    /// `"draft_repair"`) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
+    /// Inject a one-shot speculative failure at `stage` (`"recurrent_rollback"`, `"draft_repair"`,
+    /// ...; out of memory when it ends in `_oom`) to prove atomic rollback before publication/callbacks (`cr-445` / P4.3).
     #[doc(hidden)]
     pub fn with_speculative_repair_fault(self, stage: &'static str) -> Self {
         if let Ok(mut guard) = self.speculative_repair_fault.lock() {
@@ -7015,9 +7015,9 @@ impl RequestHost for SessionRequestHost<'_> {
             && guard.is_some_and(|target| target == stage)
         {
             *guard = None;
-            if stage == "kv_growth_oom" {
+            if stage.ends_with("_oom") {
                 return Err(AuthorError::ResourceExhausted(format!(
-                    "injected KV cache growth refusal at stage '{stage}'"
+                    "injected refusal at stage '{stage}'"
                 )));
             }
             return Err(AuthorError::InvalidOp {
@@ -7494,75 +7494,60 @@ impl RequestHost for SessionRequestHost<'_> {
         let Some(hit) = self.session.lookup_llm_prefix(query) else {
             return Ok(None);
         };
-        let mut restored = Vec::with_capacity(hit.layers.len());
-        let mut restored_conv = Vec::with_capacity(hit.conv_histories.len());
-        let mut restored_gdn = Vec::with_capacity(hit.gdn_states.len());
-        let mut retained = Vec::with_capacity(
-            hit.layers.len() * 2 + hit.conv_histories.len() + hit.gdn_states.len(),
-        );
-        for cl in hit.layers {
-            if let Err(e) = self.session.retain_tensor(&cl.k_dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
-                }
-                return Err(e);
+        let mut held = Vec::new();
+        let restored = (|| -> AuthorResult<LlmPrefixRestored> {
+            let mut hold = |dev: DeviceTensorId| -> AuthorResult<HandleRecord> {
+                self.session.retain_tensor(&dev)?;
+                let rec = self.register_device_handle(dev);
+                held.push(rec.0);
+                Ok(rec)
+            };
+            let mut layers = |saved: Vec<CachedKvLayer>| -> AuthorResult<Vec<RestoredKvLayer>> {
+                saved
+                    .into_iter()
+                    .map(|cl| {
+                        Ok(RestoredKvLayer {
+                            layer: cl.layer,
+                            k_rec: hold(cl.k_dev)?,
+                            v_rec: hold(cl.v_dev)?,
+                            cap: cl.cap,
+                            kv_heads: cl.kv_heads,
+                            head_dim: cl.head_dim,
+                            dtype: cl.dtype,
+                            cache: cl.cache,
+                        })
+                    })
+                    .collect()
+            };
+            let target = layers(hit.layers)?;
+            let drafted = hit
+                .draft
+                .map(|d| Ok::<_, AuthorError>((layers(d.layers)?, d.carry)))
+                .transpose()?;
+            Ok(LlmPrefixRestored {
+                matched_len: hit.matched_len,
+                layers: target,
+                draft: drafted
+                    .map(|(layers, carry)| Ok::<_, AuthorError>(RestoredDraft { layers, carry: hold(carry)? }))
+                    .transpose()?,
+                conv_histories: hit
+                    .conv_histories
+                    .into_iter()
+                    .map(|ch| Ok(RestoredConvHistory { layer: ch.layer, name: ch.name, rec: hold(ch.dev)? }))
+                    .collect::<AuthorResult<_>>()?,
+                gdn_states: hit
+                    .gdn_states
+                    .into_iter()
+                    .map(|gs| Ok(RestoredGdnState { layer: gs.layer, rec: hold(gs.dev)? }))
+                    .collect::<AuthorResult<_>>()?,
+            })
+        })();
+        if restored.is_err() {
+            for id in held {
+                self.release_handle(id);
             }
-            retained.push(cl.k_dev.clone());
-            if let Err(e) = self.session.retain_tensor(&cl.v_dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
-                }
-                return Err(e);
-            }
-            retained.push(cl.v_dev.clone());
-            let k_rec = self.register_device_handle(cl.k_dev);
-            let v_rec = self.register_device_handle(cl.v_dev);
-            restored.push(RestoredKvLayer {
-                layer: cl.layer,
-                k_rec,
-                v_rec,
-                cap: cl.cap,
-                kv_heads: cl.kv_heads,
-                head_dim: cl.head_dim,
-                dtype: cl.dtype,
-                cache: cl.cache,
-            });
         }
-        for ch in hit.conv_histories {
-            if let Err(e) = self.session.retain_tensor(&ch.dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
-                }
-                return Err(e);
-            }
-            retained.push(ch.dev.clone());
-            let rec = self.register_device_handle(ch.dev);
-            restored_conv.push(RestoredConvHistory {
-                layer: ch.layer,
-                name: ch.name,
-                rec,
-            });
-        }
-        for gs in hit.gdn_states {
-            if let Err(e) = self.session.retain_tensor(&gs.dev) {
-                for r in retained {
-                    let _ = self.session.release_tensor(&r);
-                }
-                return Err(e);
-            }
-            retained.push(gs.dev.clone());
-            let rec = self.register_device_handle(gs.dev);
-            restored_gdn.push(RestoredGdnState {
-                layer: gs.layer,
-                rec,
-            });
-        }
-        Ok(Some(LlmPrefixRestored {
-            matched_len: hit.matched_len,
-            layers: restored,
-            conv_histories: restored_conv,
-            gdn_states: restored_gdn,
-        }))
+        restored.map(Some)
     }
 
     #[allow(private_interfaces)]
@@ -7581,21 +7566,33 @@ impl RequestHost for SessionRequestHost<'_> {
                 Ok(dev)
             };
             for input in inputs {
-                let mut cached_layers = Vec::with_capacity(input.layers.len());
                 let mut cached_conv = Vec::with_capacity(input.conv_histories.len());
                 let mut cached_gdn = Vec::with_capacity(input.gdn_states.len());
-                for l in input.layers {
-                    cached_layers.push(CachedKvLayer {
-                        layer: l.layer,
-                        k_dev: hold("llm_prefix_store(k)", l.k_handle)?,
-                        v_dev: hold("llm_prefix_store(v)", l.v_handle)?,
-                        cap: l.cap,
-                        kv_heads: l.kv_heads,
-                        head_dim: l.head_dim,
-                        dtype: l.dtype,
-                        cache: l.cache,
-                    });
-                }
+                let mut layers = |saved: Vec<StoreKvLayerInput>| -> AuthorResult<Vec<CachedKvLayer>> {
+                    saved
+                        .into_iter()
+                        .map(|l| {
+                            Ok(CachedKvLayer {
+                                layer: l.layer,
+                                k_dev: hold("llm_prefix_store(k)", l.k_handle)?,
+                                v_dev: hold("llm_prefix_store(v)", l.v_handle)?,
+                                cap: l.cap,
+                                kv_heads: l.kv_heads,
+                                head_dim: l.head_dim,
+                                dtype: l.dtype,
+                                cache: l.cache,
+                            })
+                        })
+                        .collect()
+                };
+                let cached_layers = layers(input.layers)?;
+                let draft = match input.draft {
+                    Some(d) => Some(CachedDraft {
+                        layers: layers(d.layers)?,
+                        carry: hold("llm_prefix_store(draft carry)", d.carry)?,
+                    }),
+                    None => None,
+                };
                 for ch in input.conv_histories {
                     cached_conv.push(CachedConvHistory {
                         layer: ch.layer,
@@ -7628,6 +7625,7 @@ impl RequestHost for SessionRequestHost<'_> {
                     layers: cached_layers,
                     conv_histories: cached_conv,
                     gdn_states: cached_gdn,
+                    draft,
                     last_used_seq: 0,
                 });
             }

@@ -1168,7 +1168,7 @@ impl Runs {
                 return Err(refused("invalid_request", "a project's run's weights output stays in its project: upload it to a Hub model"));
             }
             let upload_store = folder.as_ref().map_or(own_store.as_deref().unwrap_or(publisher.store().as_ref()), |folder| &folder.store);
-            self.uploads_no_local(spec, choice, upload_store, &header, tree.as_ref())?;
+            self.uploads_no_local(spec, choice, upload_store, &header, tree.as_ref(), &stoppable.stop)?;
             if !kept.is_empty() {
                 if folder.is_some() {
                     return Err(refused("invalid_request", "a CozyTensors folder uploads as it is; cut a model to components"));
@@ -1190,7 +1190,7 @@ impl Runs {
                 }
                 // Its header and tree only: what the composition keeps stays the Hub's objects.
                 let on = self.present(actor, id, spec, base, true, observe, stoppable)?;
-                self.uploads_no_local(spec, base, publisher.store(), &on.header, on.tree.as_ref())?;
+                self.uploads_no_local(spec, base, publisher.store(), &on.header, on.tree.as_ref(), &stoppable.stop)?;
                 let record = tensorfs_tools::import::base::Base {
                     model: base.model.clone(),
                     release: on.row["release"].as_str().unwrap_or_default().to_owned(),
@@ -1315,24 +1315,34 @@ impl Runs {
         Ok(models)
     }
 
-    /// Refuses another caller's upload of what `choice` came to, `header` and the commit `tree` (`sends_no_local`). What a source or
-    /// a sent folder made is that caller's own.
+    /// Refuses another caller's upload of what `choice` came to, `header` and the commit `tree` (`sends_no_local`). What a source made
+    /// is that caller's own where the source serves it to them, and so is a folder they sent.
     fn uploads_no_local(
-        &self, spec: &Spec, choice: &stored::ModelChoice, store: &tensorfs::store::Store, header: &ObjectRef, tree: Option<&ObjectRef>,
+        &self, spec: &Spec, choice: &stored::ModelChoice, store: &tensorfs::store::Store, header: &ObjectRef, tree: Option<&ObjectRef>, stop: &Stop,
     ) -> Result<(), Refused> {
         match choice.source.is_empty() {
             true => self.sends_no_local(spec, store, std::iter::once(header).chain(tree)),
-            false => Ok(()),
+            false => self.serves(spec, [&choice.source], stop),
         }
+    }
+
+    /// Refuses another caller's upload made from a source that doesn't serve it to them: this machine may hold it as its owner's import.
+    fn serves<'a>(&self, spec: &Spec, sources: impl IntoIterator<Item = &'a String>, stop: &Stop) -> Result<(), Refused> {
+        if spec.by_owner || spec.weights_destination.is_empty() {
+            return Ok(());
+        }
+        let sources: BTreeSet<&String> = sources.into_iter().collect();
+        sources.into_iter().try_for_each(|source| crate::published::served(source, &spec.providers, stop).map_err(|(code, message)| refused(code, message)))
     }
 
     /// Refuses another caller's run that uploads what it makes of the owner's weights: the output keeps each weight it didn't
     /// change as it was. It asks what the run's models came to, however each was named: by hash, by a Hub, by a slot's default,
-    /// or in an adapter view. What the run `imported` from the sources it names is its caller's own.
-    fn reads_no_local(&self, spec: &Spec, plan: &Plan, imported: &[String]) -> Result<(), Refused> {
+    /// or in an adapter view. What was `imported` from the sources it names is its caller's own, where they serve it to them.
+    fn reads_no_local(&self, spec: &Spec, plan: &Plan, imported: &crate::published::Imported, stop: &Stop) -> Result<(), Refused> {
         if spec.by_owner || spec.weights_destination.is_empty() {
             return Ok(());
         }
+        self.serves(spec, imported.values(), stop)?;
         let store = self.publisher.store();
         let mut ids: Vec<String> = plan.sources.iter().map(|source| source.manifest.clone()).collect();
         for slot in &plan.slots {
@@ -1343,7 +1353,7 @@ impl Runs {
         }
         let (mut seen, mut read) = (BTreeSet::new(), vec![]);
         while let Some(id) = ids.pop() {
-            if imported.contains(&id) || !seen.insert(id.clone()) {
+            if imported.contains_key(&id) || !seen.insert(id.clone()) {
                 continue;
             }
             match crate::storage::view(&id) {
@@ -1593,6 +1603,27 @@ impl Runs {
         }
     }
 
+    /// Refuses a video run before its models load when the ffmpeg its model process would start doesn't work, or there is none: it would
+    /// fail once the GPU had done all its work. Waits for one Calcifer is fetching, unless stopped.
+    fn writes_video(&self, stop: &Stop) -> Result<(), Refused> {
+        let Some(path) = self.service.pool().and_then(|pool| pool.process_path()) else { return Ok(()) };
+        let runtime = tensorfs::fetch::runtime().map_err(|error| refused("preparation_failed", error.to_string()))?;
+        let starts = runtime.block_on(async {
+            tokio::select! {
+                () = stop.cancelled() => true,
+                starts = api::tools::starts_ffmpeg(path.clone()) => starts,
+            }
+        });
+        if starts {
+            return Ok(());
+        }
+        let anywhere = [path, api::tools::path()].concat();
+        Err(refused("ffmpeg_missing", match platform::tools::working_ffmpeg(&anywhere) {
+            Some(_) => "Cozy can use this machine's ffmpeg only once it restarts. Run `cozy restart` on it, then try again.",
+            None => "This machine has no ffmpeg that can write the video. Run `cozy doctor --fix` on it, then try again.",
+        }))
+    }
+
     /// The run's code and models made ready: Ok(None) once it is dispatchable, Ok(Some) for a
     /// warm run's result.
     fn prepare(self: &Arc<Self>, actor: &str, id: &str, mut spec: Spec, stoppable: &Stoppable) -> Result<Option<ResultRecord>, Refused> {
@@ -1685,7 +1716,7 @@ impl Runs {
             Some(&stoppable.stop),
         )?;
         if let Some(plan) = &plan {
-            self.reads_no_local(&spec, plan, &imported)?;
+            self.reads_no_local(&spec, plan, &imported, &stoppable.stop)?;
         }
         let interface: Value = serde_json::from_slice(&installation.interface)
             .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
@@ -1706,6 +1737,10 @@ impl Runs {
                     &spec.inputs,
                 )?;
             }
+        }
+        // A plugin may write its video's bytes itself; a model of Cozy's that it calls is a run of its own.
+        if !spec.warm && api::builtins::is_builtin(&installation.package) && declared.is_some_and(api::interface::makes_video) {
+            self.writes_video(&stoppable.stop)?;
         }
         let generation = self.service.catalog.resolve(&installation.generation)?;
         let admitted = needs::Admitted::of(&interface);
@@ -3127,7 +3162,7 @@ mod model_need_tests {
     use std::collections::BTreeMap;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
 
-    /// `package` installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
+    /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
     fn local_package(dir: &std::path::Path, package: &str) -> Arc<Runs> {
         std::fs::create_dir_all(dir).unwrap();
         let (runs, pool) = read::lease_tests::test_runs_and_pool(dir);
@@ -3160,7 +3195,7 @@ mod model_need_tests {
         std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let (generation, card) = ("a".repeat(32), api::builtins::find(package).unwrap().interface_value());
+        let (generation, card) = ("a".repeat(32), api::builtins::find(package).or(api::builtins::find("_/minimax-h3")).unwrap().interface_value());
         let native = crate::native_executor::NativeExecutor::Strassen(runtime);
         crate::published::publish_native_generation(&dir.join("gens"), &generation, package, "0.1.0", &card, "", &native).unwrap();
         let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
@@ -3175,7 +3210,7 @@ mod model_need_tests {
         prepared_for(runs, function, input, models, (true, ""))
     }
 
-    /// The same by the machine's owner or another caller, uploading what it makes to `destination`.
+    /// A run of `function` by the machine's owner or another caller, uploading what it makes to `destination`.
     fn asked_of(function: &str, input: Value, models: &[stored::ModelChoice], (by_owner, destination): (bool, &str)) -> Spec {
         Spec {
             local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
@@ -3186,16 +3221,23 @@ mod model_need_tests {
         }
     }
 
-    fn prepared_for(
-        runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], caller: (bool, &str),
-    ) -> Result<(Plan, String), Refused> {
+    /// `spec` as a run, prepared.
+    fn prepare(runs: &Arc<Runs>, spec: Spec) -> Result<String, Refused> {
         static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run = read::lease_tests::accept_claimed(runs, "actor", &format!("run-{run}"), run, "", 0).id;
+        runs.prepare("actor", &run, spec, &runs.service.engine.stoppable(&run))?;
+        Ok(run)
+    }
+
+    /// `prepared`, for a caller of `asked_of`.
+    fn prepared_for(
+        runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], caller: (bool, &str),
+    ) -> Result<(Plan, String), Refused> {
         let engine = &runs.service.engine;
         let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
         let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
-        runs.prepare("actor", &run, asked_of(function, input, models, caller), &engine.stoppable(&run))?;
+        let run = prepare(runs, asked_of(function, input, models, caller))?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
         let said = engine.logs(&run).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
         Ok((serde_json::from_slice(&plan.document).unwrap(), said))
@@ -3268,11 +3310,15 @@ mod model_need_tests {
         let sent = |models: &[stored::ModelChoice]| prepared_for(&runs, "quantize", json!({"recipe": ""}), models, (peer, hub)).map(|_| ()).map_err(|refused| refused.code);
         assert_eq!(sent(&[choice]), Err("local_model_owner_only".into()));
 
-        // What the run imported from the sources it names is the peer's own, each part of a view by itself.
+        // What the run imported from the sources that serve it is the peer's own, each part of a view by itself. A file it wrote is one.
         let parts: Vec<String> = slot.view.iter().flat_map(|view| view.parts()).chain(["text_encoder", "turbo_lora"].map(|_| crate::storage::local(store, "local/other").unwrap().unwrap().header.id())).collect();
         let spec = asked_of("generate", json!({}), &models, (peer, hub));
-        assert!(runs.reads_no_local(&spec, &plan, &parts).is_ok());
-        assert_eq!(runs.reads_no_local(&spec, &plan, &parts[1..]).unwrap_err().code, "local_model_owner_only");
+        let read = |parts: &[String]| {
+            let imported = parts.iter().map(|header| (header.clone(), "object://sent".to_owned())).collect();
+            runs.reads_no_local(&spec, &plan, &imported, &Stop::default()).map_err(|refused| refused.code)
+        };
+        assert_eq!(read(&parts), Ok(()));
+        assert_eq!(read(&parts[1..]), Err("local_model_owner_only".into()));
     }
 
     /// Nor through a slot whose default is one of them, though the peer's run names no model.
@@ -3294,6 +3340,36 @@ mod model_need_tests {
         let ask = |caller| prepared_for(&runs, "quantize", json!({"recipe": ""}), &[], caller).map(|_| ()).map_err(|refused| refused.code);
         assert_eq!(ask((true, "someone/copy")), Ok(()), "it is the owner's");
         assert_eq!(ask((false, "someone/copy")), Err("local_model_owner_only".into()), "whether planned anew or held");
+    }
+
+    /// A video run is refused before its models load unless its model process starts an ffmpeg that works: the first on that process's
+    /// own `PATH`, not one cozy finds elsewhere. A plugin may write its video itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_video_run_is_refused_when_its_model_process_starts_no_ffmpeg() {
+        let refusal = |package: &str, ffmpegs: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let runs = local_package(dir.path(), package);
+            for (folder, lines) in ffmpegs {
+                std::fs::create_dir(dir.path().join(folder)).unwrap();
+                for name in ["ffmpeg", "ffprobe"] {
+                    let file = dir.path().join(folder).join(name);
+                    std::fs::write(&file, format!("#!/bin/sh\n{lines}\n")).unwrap();
+                    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+                }
+            }
+            let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+            models.extend(["fl2va_segment", "ref2va_segment"].map(|child| local_choice(&format!("{child}.models.base_model"), "base", &[])));
+            let refused = prepare(&runs, Spec { warm: false, ..asked_of("generate", json!({"prompt": {"text": "she waves"}}), &models, (true, "")) }).err()?;
+            Some((refused.code.to_string(), refused.message.to_string())).filter(|(code, _)| code == "ffmpeg_missing")
+        };
+        let works = "echo 'ffmpeg version 1'; echo ' V....D libx264 H.264'";
+        assert!(refusal("_/minimax-h3", &[]).is_some());
+        assert_eq!(refusal("_/minimax-h3", &[("first", works)]), None);
+        assert_eq!(refusal("_/minimax-h3", &[("second", works)]), None);
+        let (_, message) = refusal("_/minimax-h3", &[("first", "exit 1"), ("second", works)]).expect("its process starts the first");
+        assert!(message.contains("`cozy restart`"), "{message}");
+        assert_eq!(refusal("acme/clips", &[]), None);
     }
 
     #[test]

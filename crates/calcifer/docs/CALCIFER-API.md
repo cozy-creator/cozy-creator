@@ -814,7 +814,7 @@ presentation timestamps and limits analysis to 30 minutes and 60,000 video frame
 
 ### Tools and Calcifer
 Calcifer fetches the external media tool it runs into `~/.cozy/tools` (pinned builds held to their sha256):
-ffmpeg (thumbnails, measures, cuts, clips), fetched by the installers (`cozy doctor --fix`) or at Calcifer start.
+ffmpeg (renders, thumbnails, measures, cuts, clips), fetched by the installers (`cozy doctor --fix`) or at Calcifer start.
 No route asks for it.
 
 - `GET|PUT /v1/appearance` `{theme, options?}` (cl-1097): how the page looks everywhere, in `state.db`, for every page of this Calcifer: a

@@ -2791,15 +2791,43 @@ mod tests {
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listen.local_addr().unwrap());
         tensorfs::fetch::declare_local([&endpoint]).unwrap();
-        let refuses = Router::new().fallback(|| async { StatusCode::FORBIDDEN });
-        let server = tokio::spawn(async move { axum::serve(listen, refuses).await.unwrap() });
+        // Beside it, a source that serves its models at first, then only the public one.
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let serves = {
+            let open = open.clone();
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                let served = uri.path() == "/public.safetensors" || uri.path() == "/private.safetensors" && open.load(std::sync::atomic::Ordering::SeqCst);
+                if !served {
+                    return (StatusCode::FORBIDDEN, axum::http::HeaderMap::new(), vec![]);
+                }
+                let head = serde_json::json!({"w": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}}).to_string();
+                let weight = if uri.path() == "/public.safetensors" { 1 } else { 2 };
+                let file = [&(head.len() as u64).to_le_bytes()[..], head.as_bytes(), &[weight]].concat();
+                let asked = headers.get(header::RANGE).and_then(|range| range.to_str().ok()?.strip_prefix("bytes=")?.split_once('-'));
+                let Some((from, through)) = asked else { return (StatusCode::OK, axum::http::HeaderMap::new(), file) };
+                let from: usize = from.parse().unwrap();
+                let through = through.parse().unwrap_or(file.len() - 1).min(file.len() - 1);
+                let range = format!("bytes {from}-{through}/{}", file.len()).parse().unwrap();
+                (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, range)].into_iter().collect(), file[from..=through].to_vec())
+            }
+        };
+        let server = tokio::spawn(async move { axum::serve(listen, Router::new().fallback(serves)).await.unwrap() });
+        let sourced = |name: &str| v1::ModelChoice {
+            source: format!("{endpoint}/{name}.safetensors"), profiles: vec!["as-is".into()], ..choice("", String::new())
+        };
+        let (private, public) = (sourced("private"), sourced("public"));
+        let only_owners = Some("local_model_owner_only");
+        // Each: what it is, its model, why the peer is refused. The owner's own go first, so what they import is held for the peer's.
         let cases = [
-            ("cut", choice("", cut.id()), true),
-            ("crafted", choice("local/other", crafted.id()), true),
-            ("as-a-file", choice("local/other", as_file.id()), true),
-            ("own", choice("", output.id()), false),
+            ("cut", choice("", cut.id()), only_owners),
+            ("crafted", choice("local/other", crafted.id()), only_owners),
+            ("as-a-file", choice("local/other", as_file.id()), only_owners),
+            ("own", choice("", output.id()), None),
+            ("private-import", private, Some("model_source_failed")),
+            ("public-import", public, None),
         ];
-        for (key, by_peer) in [(&peer, true), (&owner, false)] {
+        for (key, by_peer) in [(&owner, false), (&peer, true)] {
+            open.store(!by_peer, std::sync::atomic::Ordering::SeqCst);
             let actor = VerifiedActor { public_key: key.verifying_key().actor_bytes(), owner: !by_peer, owns_machine: !by_peer };
             for (what, choice, refused) in &cases {
                 let id = format!("resolves-{by_peer}-{what}");
@@ -2819,10 +2847,11 @@ mod tests {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 };
-                let expected = if by_peer && *refused { "local_model_owner_only" } else { "upload_failed" };
-                assert_eq!(ended.reason.map(|reason| reason.code).as_deref(), Some(expected), "{id}");
+                let expected = refused.filter(|_| by_peer).unwrap_or("upload_failed");
+                assert_eq!(ended.reason.as_ref().map(|reason| reason.code.as_str()), Some(expected), "{id}: {:?}", ended.reason);
             }
         }
+        assert_eq!(store.refs().unwrap().iter().filter(|model| model.name.starts_with("local/source-")).count(), 2, "one import each");
         server.abort();
     }
 

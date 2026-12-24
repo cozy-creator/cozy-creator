@@ -1040,8 +1040,16 @@ impl Doc {
             .cloned()?;
         let mut order = vec![];
         self.numbered(i, &mut prompt, &mut order);
-        let parts: Vec<String> = self.parts(i, reads, &mut order).into_iter().map(|(_, part)| part).collect();
+        // These media reach the enhancer outside the prose. Number their
+        // mentions before collecting the versions, just like inline inputs.
         let mut payload = Map::new();
+        for key in ["plate", "first_frame", "last_frame", "edit"] {
+            if let Some(mut value) = written.get(key).filter(|v| !v.is_null()).cloned() {
+                self.numbered(i, &mut value, &mut order);
+                payload.insert(key.to_owned(), value);
+            }
+        }
+        let parts: Vec<String> = self.parts(i, reads, &mut order).into_iter().map(|(_, part)| part).collect();
         payload.insert("prompt".to_owned(), prompt);
         payload.insert("parts".to_owned(), json!(parts));
         if let Some(neg) = written.get(NEGATIVE_PROMPT_FIELD).filter(|v| !v.is_null()) {

@@ -24,6 +24,7 @@ pub struct AskInput {
     pub system: String,
     #[cozy(default = false)]
     pub thinking: bool,
+    /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"))]
     pub reasoning_effort: Option<String>,
     #[cozy(range(1..=32768), type_json = "{\"union\":[\"int\",\"null\"]}")]
@@ -62,6 +63,7 @@ pub struct CaptionInput {
     pub prompt: PromptInput,
     #[cozy(default = false, advanced)]
     pub thinking: bool,
+    /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
     pub reasoning_effort: Option<String>,
     #[cozy(default = "", max_length = 1048576, advanced)]
@@ -89,6 +91,7 @@ pub struct WriteInput {
     pub prompt: PromptInput,
     #[cozy(default = false, advanced)]
     pub thinking: bool,
+    /// How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`.
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
     pub reasoning_effort: Option<String>,
     #[cozy(default = "", max_length = 1048576, advanced)]

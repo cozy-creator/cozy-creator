@@ -171,12 +171,9 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
         self.total_bytes = 0;
     }
 
-    pub(super) fn evict_all_non_required(
-        &mut self,
-        required: &BTreeSet<WeightKey>,
-    ) -> (Vec<WeightKey>, u64) {
+    pub(super) fn evict_where(&mut self, evicts: impl Fn(&WeightKey) -> bool) -> (Vec<WeightKey>, u64) {
         let before = self.total_bytes;
-        let removed = self.retain(|key| required.contains(key));
+        let removed = self.retain(|key| !evicts(key));
         (removed, before - self.total_bytes)
     }
 
@@ -365,7 +362,7 @@ mod tests {
         cache.insert(wkey("v"), slab, 384);
         cache.insert(wkey("other"), Arc::new(vec![0_u8; 256]), 256);
         let required = BTreeSet::from([wkey("q"), wkey("other")]);
-        let (mut removed, credit) = cache.evict_all_non_required(&required);
+        let (mut removed, credit) = cache.evict_where(|k| !required.contains(k));
         let released = if live.upgrade().is_none() { 896 } else { 0 };
         assert_eq!(credit, released, "credited bytes still held by the Q view");
         assert_eq!(cache.total_bytes(), 1152 - released);

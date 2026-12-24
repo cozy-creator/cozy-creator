@@ -1860,7 +1860,10 @@ pub(super) mod lease_tests {
         let store = crate::storage::open(&dir.join("store")).unwrap();
         let origin = crate::origin::Machine::new(store.clone(), None).unwrap();
         let service = crate::service::Service::open(&engine_dir, &gens_dir, 1, store.clone()).unwrap();
-        let cfg: crate::gpu_service::GpuConfig = serde_json::from_value(json!({ "devices": "0,1" })).unwrap();
+        let cfg: crate::gpu_service::GpuConfig = serde_json::from_value(json!({
+            "devices": "0,1", "environment": { "PATH": std::env::join_paths([dir.join("first"), dir.join("second")]).unwrap().to_str() },
+        }))
+        .unwrap();
         let pool = crate::gpu_service::Pool::new(&dir.join("pool"), cfg, store).unwrap();
         let runs = Runs {
             objects: Arc::new(crate::objects::Objects::new(service.engine.clone())),

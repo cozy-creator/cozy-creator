@@ -946,7 +946,8 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
         .with_resolver(store.as_ref())
         .with_slot_config("qwen4", &cfg)
         .unwrap()
-        .with_tokenizer("qwen4", make_tokenizer());
+        .with_tokenizer("qwen4", make_tokenizer())
+        .with_speculative_vram_headroom_bytes(Some(4 << 30));
 
     // 1. Headless `encode_text` exposes `[1, T, d]` HC stream-mean block taps and final norm
     //    (packed with `LayerPack::Concat` -> `[1, 5, 32]`).
@@ -973,13 +974,20 @@ fn qwen4_moe_headless_encode_text_and_mtp_draft_match_greedy_target() {
         draft: DraftPolicy::Force(2),
         ..GenerateOptions::default()
     };
-    let (off_out, mtp_out) = with_request(&mut host, |req| {
+    // `Auto` leaves it off, cold or not: a saved prefix doesn't hold the QSA index caches.
+    let opts_auto = GenerateOptions {
+        draft: DraftPolicy::Auto,
+        ..opts_off.clone()
+    };
+    let (off_out, mtp_out, auto_out) = with_request(&mut host, |req| {
         let a = block_on(user_pkg::run_generate_ids(req, &prompt, &opts_off))?;
         let b = block_on(user_pkg::run_generate_ids(req, &prompt, &opts_mtp))?;
-        Ok::<_, strassen::author::AuthorError>((a, b))
+        let c = block_on(user_pkg::run_generate_ids(req, &prompt, &opts_auto))?;
+        Ok::<_, strassen::author::AuthorError>((a, b, c))
     })
     .expect("Qwen4 ShiftedOwnKv MTP speculative decode succeeds");
     assert_eq!(off_out.tokens, mtp_out.tokens);
+    assert_eq!((&auto_out.tokens, auto_out.usage.drafted), (&off_out.tokens, 0));
     assert!(
         mtp_out.usage.drafted > 0,
         "expected MTP DraftPolicy::Force(2) to propose draft tokens"
