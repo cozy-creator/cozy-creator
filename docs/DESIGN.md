@@ -154,7 +154,7 @@ For the first Qwen Image slice, prove a change in one weight name or projection 
 
 ### Adapter staging
 
-The checkpoint store supplies an immutable shared owner for a prepared adapter weight through the existing read-only DMA interface. The owned and shared paths resolve the same base revision, slot, adapter epoch, subset, encoding and conversion policy. An adapted miss must refill a prepared streaming window or fail. A raw file slice cannot replace it. The DMA ring copies into an owned slot or fences the registered source before returning. Invalidating the binding revokes lookup immediately, while host accounting keeps charging retired payloads until the last reader releases them.
+The checkpoint store names the adapters of each weight, for one base revision, slot, adapter epoch, subset and encoding. Setting adapters only checks that they fit. On a GPU, the upload of an adapted weight is its checkpoint bytes followed by a merge in place, on the copy stream, in the buffer where the weight is used. Weights that a plan streams every step are merged once before the run and read back to the RAM cache; those that don't fit there are merged in their streaming slot each time, with memory reserved before the run. A CPU engine merges as it loads. After a merge in place the checkpoint's bytes are gone from the card, so a plan sees a weight only once its merge has been launched without an error. A merge that fails or is canceled drops the weight, which is then uploaded again, and fails the run with the LoRA's name and what to do. Invalidating the binding revokes lookup immediately, while host accounting keeps charging retired payloads until the last reader releases them.
 
 ### External text conditioning
 

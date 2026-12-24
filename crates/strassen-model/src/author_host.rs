@@ -1267,7 +1267,7 @@ impl HostAuthorSession {
         backend.set_retain_pinned_within_budget(true);
         store.clear_adapters();
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
         let usable = cap.unwrap_or(CPU_TEST_DEFAULT_BUDGET_BYTES);
         let budget = HardwareBudget {
             usable_vram_bytes: usable,
@@ -1299,7 +1299,7 @@ impl HostAuthorSession {
 
         store.clear_adapters();
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
 
         let budget = build_engine_budget(&engine, cap, 1)?;
         let spec = RequestSpec::new(1, OperationId::new("strassen", "session"), budget);
@@ -1748,7 +1748,7 @@ impl HostAuthorSession {
         }
 
         let baked_cache = Arc::new(BakedWeightCache::default());
-        store.attach_baked_cache(Arc::clone(&baked_cache), Some(Arc::clone(&engine)));
+        store.attach_baked_cache(Arc::clone(&baked_cache));
 
         let budget = build_real_budget(ctx, &engine, vram_cap_bytes, 1)?;
         let request_id = derive_request_id(ctx.invoke_meta().request_id.as_deref(), 1);
@@ -2024,7 +2024,7 @@ impl HostAuthorSession {
     }
 
     /// Atomically replace the entire named adapter stack on this session's weight store.
-    /// If validation or GPU prebake fails, rolls back to the exact previous stack (`§1.5`).
+    /// If validation fails, the previous stack stays.
     pub fn set_adapter_stack(
         &mut self,
         stack: Vec<(String, AdapterOverlay)>,

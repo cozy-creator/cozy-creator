@@ -192,7 +192,7 @@ fn control_checkpoint_store_shared_lora_cache_isolation() {
         let src = CheckpointWeightStore::new();
         src.insert_f32("model", "proj.weight", [1, 1], &[base])
             .unwrap();
-        src.attach_baked_cache(Arc::clone(cache), None);
+        src.attach_baked_cache(Arc::clone(cache));
         src.set_adapters(make_plus_one_loras()).unwrap();
         src
     };

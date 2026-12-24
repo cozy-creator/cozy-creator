@@ -2142,29 +2142,41 @@ impl DeviceBuf {
         len: usize,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.download_at_to_pinned_async(byte_offset, dst, len, stream)?;
+        // SAFETY: `stream` was checked by the call above.
+        unsafe { self.driver.stream_synchronize(stream.raw()) }
+    }
+
+    /// Download `len` bytes from `self[byte_offset..]` into `dst` on `stream` without waiting.
+    /// The caller must wait for `stream` to pass this point before reading or dropping `dst`.
+    pub fn download_at_to_pinned_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuf,
+        len: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
         if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes)
             || len > dst.len()
             || stream.raw().is_null()
         {
             return Err(Error::Kernel(
-                "DeviceBuf::download_at_to_pinned_sync invalid bounds or stream".into(),
+                "DeviceBuf::download_at_to_pinned_async invalid bounds or stream".into(),
             ));
         }
         if len == 0 {
             return Ok(());
         }
         // SAFETY: Bounds and non-null stream verified above; `dst` is page-locked host memory
-        // (`CU_MEMHOSTALLOC_PORTABLE`) and `stream_synchronize` completes before returning.
+        // (`CU_MEMHOSTALLOC_PORTABLE`) that the caller keeps until `stream` completes.
         unsafe {
             self.driver.memcpy_dtoh_async(
                 dst.as_mut_slice().as_mut_ptr().cast(),
                 self.ptr + byte_offset as u64,
                 len,
                 stream.raw(),
-            )?;
-            self.driver.stream_synchronize(stream.raw())?;
+            )
         }
-        Ok(())
     }
 
     /// Asynchronously zero-fill the buffer on `stream`.
