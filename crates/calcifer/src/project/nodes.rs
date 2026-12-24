@@ -473,7 +473,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None, character_look: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, summing: false, summary: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -540,7 +540,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None, character_look: None }];
+        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None, character_look: None, summing: false, summary: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");
