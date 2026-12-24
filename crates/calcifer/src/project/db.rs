@@ -176,6 +176,8 @@ fn err(at: &Path, e: impl std::fmt::Display) -> Error {
 fn sql(at: &Path, e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => held(at),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt) => err(at, format_args!("it's damaged, or its disk can't read it, which Cozy can't put right ({e}). Nothing was changed")),
+        Some(rusqlite::ErrorCode::DiskFull) => err(at, e).remedy("Make room on its disk, then try again."),
         _ => err(at, e),
     }
 }
@@ -205,9 +207,7 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
     if read_only && path.with_extension("db-journal").exists() {
         connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
     }
-    let conn = platform::durable::sealed::open(path, flags).map_err(|error| sql(path, error))?;
-    conn.busy_timeout(WAIT).map_err(|error| sql(path, error))?;
-    Ok(conn)
+    platform::durable::sealed::open(path, flags, WAIT).map_err(|error| sql(path, error))
 }
 
 /// A connection that only reads a project.db already opened (and so migrated) here: a run journal's (`Folder::journal_read`), with

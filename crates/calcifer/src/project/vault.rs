@@ -17,7 +17,7 @@ mod decrypt_tests;
 #[path = "vault_locking_tests.rs"]
 pub(super) mod locking_tests;
 
-pub(super) const BACKING: &str = "project.vault.data";
+pub(super) use platform::durable::torn::BACKING;
 const RUNTIME_DIR: &str = ".vault-runtime";
 const RUNTIME_MARKER: &[u8] = b"cozy-project-mount-runtime/1\n";
 const TRANSITION_RECEIPT: &str = ".vault-transition.json";
@@ -1730,7 +1730,8 @@ fn status(root: &FsPath) -> VaultStatus {
             .unwrap_or_else(|| vec!["close applications using the project, then lock again".into()]),
         _ => vec![],
     };
-    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept: kept_copies(root) }
+    let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).collect();
+    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept }
 }
 
 fn milliseconds(seconds: u64) -> i64 { i64::try_from(seconds).unwrap_or(i64::MAX).saturating_mul(1000) }
@@ -2462,8 +2463,7 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
         // A vault may have no retained Project/Folder reader at all. Still checkpoint it before
         // a read-only source mount: immutable SQLite must never ignore committed WAL frames.
         let source = if encrypted(root) { work_view(root)? } else { root.to_owned() };
-        let conn = rusqlite::Connection::open_with_flags(source.join("project.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|e| error("vault_database", format!("open project before storage transition: {e}")))?;
+        let conn = super::db::connect(&source.join(super::db::DB), false)?;
         let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
             .map_err(|e| error("vault_database", format!("checkpoint project before storage transition: {e}")))?;
         // Every reader of Calcifer's has closed: one outside it holds the WAL, and can't be waited for.
@@ -2636,7 +2636,10 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
     // and what local ran in its view is owed a clean-up for when it answers.
     let unanswered = settle_unanswered(api, root, Some(transition))?;
     // Existing accepted work may drain while the key is retained, but no new viewing stream can read it.
-    forget(api, root, transition)?;
+    forget(api, root, transition).or_else(|error| match stays_shut(api, root, &error) {
+        true => forget_with(api, root, transition, false),
+        false => Err(error),
+    })?;
     let sealed = match unanswered {
         true => crate::private_io::let_go(root),
         false => tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root))?,
@@ -2646,6 +2649,14 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         return Err(unanswered_seal());
     }
     crate::runs::files::release_private(root)?;
+    // The engine closed its records, if a run had needed them. If none has since a power loss, a block of their log may be unreadable,
+    // and what copies the project next needs every file: opening them puts that right (cl-1535).
+    if matches!(sealed, crate::private_io::Sealed::Closed) && encrypted(root) && let Ok(view) = work_view(root) {
+        let records = records(&view);
+        if records.with_extension("sqlite3-wal").exists() && let Err(why) = super::db::connect(&records, false) {
+            tracing::warn!("{}: a project's records couldn't be opened as it closed: {}", root.display(), why.message);
+        }
+    }
     if let Some(id) = project_id(root).or_else(|| plain_project_id(root)) { api.calcifer.retire_project(&id); }
     if let Some(held_session) = held(root) {
         let mut session = held_session.lock().expect("vault session");
@@ -3228,8 +3239,11 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         let busy = match held(root).filter(|_| !revoked).map(|_| transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)) {
             Some(Ok(transition)) => {
                 let id = project_id(root).ok_or_else(|| error("vault_identity", "the project has no verified identity"))?;
-                let store = api.projects.transition_store(api, &id, &transition)?;
-                progress.admit_receipt(&store)?;
+                match api.projects.transition_store(api, &id, &transition) {
+                    Ok(store) => progress.admit_receipt(&store)?,
+                    Err(error) if stays_shut(api, root, &error) => {}
+                    Err(error) => return Err(error),
+                }
                 None
             }
             Some(Err(busy)) => Some(busy),
@@ -4268,6 +4282,34 @@ pub(super) fn copies_left_by_deleting(root: &FsPath) -> Vec<String> {
     inside.into_iter().chain(kept(root).iter().filter_map(|copy| copy.found(root).map(|path| {
         format!("Not in the trash: {}. Cozy had kept it, {}. Delete it too if you don't want it.", path.display(), earlier(copy.unencrypted))
     }))).collect()
+}
+
+/// The engine's records of a project's runs, in its area.
+fn records(view: &FsPath) -> PathBuf { view.join(api::machine::project_area::DIR).join("objects.sqlite3") }
+
+/// Whether `error` is that nothing can open this project, as its database can't be read or put right (cl-1535). Then
+/// nothing has it to save first, and it locks as it is.
+fn stays_shut(api: &Arc<Api>, root: &FsPath, error: &Error) -> bool {
+    matches!(error.code.as_str(), "project_db" | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
+}
+
+/// What to tell the person of each log in the open project at `view` whose last save was torn (`platform::durable::torn`), for as long as
+/// what was kept of it is there.
+pub(super) fn damaged_logs(view: &FsPath) -> Vec<String> {
+    let of = |database: PathBuf, what: &str| platform::durable::torn::kept(&database).into_iter().map(|kept| {
+        let missing = match kept.saves {
+            // Its last save was whole all the same.
+            Some(0) => "Nothing is missing".to_owned(),
+            Some(1) => "At most one save is missing".to_owned(),
+            Some(saves) => format!("At most {saves} saves are missing"),
+            None => "How many saves are missing isn't known".to_owned(),
+        };
+        format!(
+            "A power loss or a full disk damaged the end of {what}. {missing}. The database and its log as they were are in {} and {}. Cozy doesn't delete them: check the project, then delete both.",
+            kept.database.display(), kept.log.display(),
+        )
+    }).collect::<Vec<_>>();
+    [of(view.join(super::db::DB), "what this project saved last"), of(records(view), "this project's records of its runs")].concat()
 }
 
 /// A killed conversion's target view can outlive its provider as a dead mount inside the
