@@ -870,7 +870,13 @@ fn load_cozytensors_llm_tokenizer(
         return apply_extras(tok);
     }
 
-    // 3. Fallback path: GGUF KV JSON embedded tokenizer arrays
+    // 3. Fallback path: the tokenizer in a GGUF's own metadata, which a v2 config leaves to the import's record
+    let record = (comp.assets.keys())
+        .filter(|_| raw_cfg.get("tokenizer.ggml.tokens").is_none())
+        .find(|name| tensorfs::format::is_gguf_record(name))
+        .and_then(|name| serde_json::from_slice(&ckpt.asset(&comp.name, name).ok()?).ok())
+        .map(normalize_gguf_kv_json);
+    let raw_cfg = record.as_ref().unwrap_or(raw_cfg);
     if let Some(tokens_arr) = raw_cfg
         .get("tokenizer.ggml.tokens")
         .and_then(Json::as_array)
