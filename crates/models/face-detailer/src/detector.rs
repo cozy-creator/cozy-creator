@@ -4,19 +4,18 @@
 //! Exact layer-for-layer port of `ShiqiYu/libfacedetection.train` (`YuNetBackbone` + `TFPN` +
 //! `YuNetHead`) and OpenCV `modules/objdetect/src/face_detect.cpp` (`FaceDetectorYNImpl`
 //! pad-to-32, BGR `[0, 255]` input convention, anchor-free decoding at strides `8 / 16 / 32`,
-//! `sqrt(sigmoid(cls) * sigmoid(obj))` confidence scoring, and greedy IoU NMS) built strictly
-//! on `strassen::v1` with `#![forbid(unsafe_code)]` and zero Python/ONNX Runtime dependencies.
+//! `sqrt(sigmoid(cls) * sigmoid(obj))` confidence scoring, and greedy IoU NMS), recorded with
+//! [`strassen::author::Net`].
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
-use strassen::engine::Engine;
-use strassen::nn::{self, Conv2dConfig};
-use strassen::{DType, Layout};
-use strassen::tensor::Tensor;
-use strassen::manifest::WeightManifest;
-use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
+use strassen::author::{
+    AuthorError, AuthorResult, BiasMode, CheckpointWeightStore, HostNet, HostTensor, Net,
+    OperationId, Value, WeightMeta, WeightResolver, WeightSlot, derive_manifest_from_graph,
+};
+use strassen::exec::{TensorDesc, WeightEncoding};
+use strassen::{DType, Engine, Layout, WeightManifest};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 
 use crate::{FaceDetailerError, Result};
@@ -31,7 +30,6 @@ pub const YUNET_DIVISOR: usize = 32;
 pub const YUNET_STRIDES: [usize; 3] = [8, 16, 32];
 
 const BATCH_NORM_EPS: f32 = 1e-5;
-const DEFAULT_YUNET_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 const EXP_CLAMP_LIMIT: f32 = 20.0;
 
 // ============================================================================
@@ -117,7 +115,7 @@ pub fn bbox_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
 
 /// Pluggable face detector trait for [`crate::pipeline::FaceDetailerPipeline`].
 ///
-/// Implemented natively by [`YuNetDetector`] and easily implemented for deterministic test
+/// Implemented natively by [`YuNet`] and easily implemented for deterministic test
 /// fixtures or alternative commercially clean detectors (e.g., MediaPipe BlazeFace / SCRFD).
 pub trait FaceDetector {
     /// Detect all faces in an RGB8 image, returning detections sorted by descending confidence.
@@ -368,538 +366,181 @@ impl YuNetConfig {
         Ok(())
     }
 
-    /// Build the canonical dry-run [`WeightManifest`] for this configuration.
+    /// The weights this configuration reads, all FP32.
     pub fn canonical_manifest(&self) -> Result<WeightManifest> {
         self.validate()?;
-        let wl = WeightLoader::manifest();
-        let _ = YuNet::from_loader(&wl, self.clone())?;
-        Ok(wl.finish_manifest())
+        let side = self.spatial_divisor();
+        let graph = Net::record_multi(&[("image", self.input_desc(side, side))], &Fp32Probe, |net, x| {
+            yunet_forward(net, x[0], self)
+        })
+        .map_err(author_err)?;
+        derive_manifest_from_graph(&graph, |_| false).map_err(author_err)
+    }
+
+    fn input_desc(&self, height: usize, width: usize) -> TensorDesc {
+        TensorDesc::new(vec![1, self.stem_channels.0, height, width], DType::F32, Layout::Nchw)
     }
 }
 
 // ============================================================================
-// Strict-FP32 Strassen Building Blocks (`BatchNorm2d`, `ConvDPUnit`, `ConvHead`, ...)
+// Weights Without A Checkpoint
 // ============================================================================
 
-fn canonical_target(wl: &WeightLoader, name: &str) -> String {
-    let p = wl.prefix();
-    let n = name.trim_matches('.');
-    if p.is_empty() {
-        n.to_owned()
-    } else if n.is_empty() {
-        p.to_owned()
-    } else {
-        format!("{p}.{n}")
+/// Answers every weight lookup as FP32, for recording a network without its checkpoint.
+#[derive(Debug, Clone, Copy)]
+pub struct Fp32Probe;
+
+impl WeightResolver for Fp32Probe {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(4, WeightEncoding::F32))
     }
 }
 
-fn load_conv2d_f32(wl: &WeightLoader, name: &str, cfg: Conv2dConfig) -> strassen::Result<nn::Conv2d> {
-    if cfg.groups == 0
-        || !cfg.in_channels.is_multiple_of(cfg.groups)
-        || !cfg.out_channels.is_multiple_of(cfg.groups)
+/// Deterministic made-up FP32 weight values: unit normalisation layers, `0.25` PReLU slopes and
+/// fan-in scaled noise elsewhere.
+pub fn synthetic_weight(key: &str, shape: &[usize], seed: u64) -> Vec<f32> {
+    let numel: usize = shape.iter().copied().product();
+    if key.ends_with(".running_mean") {
+        vec![0.0_f32; numel]
+    } else if key.ends_with(".running_var") {
+        vec![1.0_f32; numel]
+    } else if key.contains("bn")
+        || key.contains("features.")
+        || key.ends_with(".downsample.1.weight")
+        || key.ends_with(".downsample.1.bias")
     {
-        return Err(strassen::Error::Config(format!(
-            "conv2d {name:?}: in_channels {} and out_channels {} must be divisible by groups {}",
-            cfg.in_channels, cfg.out_channels, cfg.groups
-        )));
-    }
-    let sub = wl.pp(name);
-    let lora_target = canonical_target(wl, name);
-    let weight = sub.tensor_dtype(
-        "weight",
-        [
-            cfg.out_channels,
-            cfg.in_channels / cfg.groups,
-            cfg.kernel.0,
-            cfg.kernel.1,
-        ],
-        DType::F32,
-    )?;
-    let bias = if cfg.bias {
-        Some(sub.tensor_dtype("bias", [cfg.out_channels], DType::F32)?)
+        if key.ends_with(".weight") {
+            vec![1.0_f32; numel]
+        } else {
+            vec![0.0_f32; numel]
+        }
+    } else if key.contains("prelu") {
+        vec![0.25_f32; numel]
+    } else if key.ends_with(".bias") {
+        vec![0.0_f32; numel]
     } else {
-        None
-    };
-    Ok(nn::Conv2d {
-        weight,
-        bias,
-        config: cfg,
-        lora_target,
-    })
-}
-
-/// Eval-mode 2D batch normalization (`[B, C, H, W]`, strict FP32 parameters).
-#[derive(Debug, Clone)]
-pub struct BatchNorm2d {
-    pub weight: WeightTensor,
-    pub bias: WeightTensor,
-    pub running_mean: WeightTensor,
-    pub running_var: WeightTensor,
-    pub channels: usize,
-    pub eps: f32,
-    is_synthetic: bool,
-}
-
-impl BatchNorm2d {
-    pub fn from_loader(wl: &WeightLoader, name: &str, channels: usize) -> strassen::Result<Self> {
-        let sub = wl.pp(name);
-        Ok(Self {
-            weight: sub.tensor_dtype("weight", [channels], DType::F32)?,
-            bias: sub.tensor_dtype("bias", [channels], DType::F32)?,
-            running_mean: sub.tensor_dtype("running_mean", [channels], DType::F32)?,
-            running_var: sub.tensor_dtype("running_var", [channels], DType::F32)?,
-            channels,
-            eps: BATCH_NORM_EPS,
-            is_synthetic: wl.synthetic_seed().is_some(),
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        nn::batch_norm_eval_nchw(
-            ctx,
-            x,
-            self.weight.as_tensor(),
-            self.bias.as_tensor(),
-            self.running_mean.as_tensor(),
-            self.running_var.as_tensor(),
-            self.eps,
-            self.is_synthetic,
-        )
-    }
-}
-
-/// YuNet depthwise-separable unit (`ConvDPUnit`):
-/// `conv1(1x1 pointwise, groups=1) -> conv2(3x3 depthwise, pad=1, groups=out_c) -> [bn -> relu]`.
-#[derive(Debug, Clone)]
-pub struct ConvDPUnit {
-    pub conv1: nn::Conv2d,
-    pub conv2: nn::Conv2d,
-    pub bn: Option<BatchNorm2d>,
-}
-
-impl ConvDPUnit {
-    pub fn from_loader(
-        wl: &WeightLoader,
-        in_channels: usize,
-        out_channels: usize,
-        with_bn_relu: bool,
-    ) -> strassen::Result<Self> {
-        let conv1 = load_conv2d_f32(
-            wl,
-            "conv1",
-            Conv2dConfig::new(in_channels, out_channels, (1, 1)),
-        )?;
-        let conv2 = load_conv2d_f32(
-            wl,
-            "conv2",
-            Conv2dConfig::new(out_channels, out_channels, (3, 3))
-                .with_padding((1, 1))
-                .with_groups(out_channels),
-        )?;
-        let bn = if with_bn_relu {
-            Some(BatchNorm2d::from_loader(wl, "bn", out_channels)?)
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for b in key.as_bytes() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(u64::from(*b) + 1);
+        }
+        let fan_in = if shape.len() >= 2 {
+            shape.iter().skip(1).copied().product::<usize>().max(1)
         } else {
-            None
+            1
         };
-        Ok(Self { conv1, conv2, bn })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let x = self.conv1.forward(ctx, x)?;
-        let x = self.conv2.forward(ctx, &x)?;
-        if let Some(ref bn) = self.bn {
-            let x = bn.forward(ctx, &x)?;
-            nn::unary(ctx, &x, nn::UnaryOp::Relu)
-        } else {
-            Ok(x)
-        }
-    }
-}
-
-/// YuNet stem block (`Conv_head`):
-/// `conv1(3x3, stride=2, pad=1) -> bn1 -> relu -> conv2(ConvDPUnit(mid, out, true))`.
-#[derive(Debug, Clone)]
-pub struct ConvHead {
-    pub conv1: nn::Conv2d,
-    pub bn1: BatchNorm2d,
-    pub conv2: ConvDPUnit,
-}
-
-impl ConvHead {
-    pub fn from_loader(
-        wl: &WeightLoader,
-        in_channels: usize,
-        mid_channels: usize,
-        out_channels: usize,
-    ) -> strassen::Result<Self> {
-        let conv1 = load_conv2d_f32(
-            wl,
-            "conv1",
-            Conv2dConfig::new(in_channels, mid_channels, (3, 3))
-                .with_stride((2, 2))
-                .with_padding((1, 1)),
-        )?;
-        let bn1 = BatchNorm2d::from_loader(wl, "bn1", mid_channels)?;
-        let conv2 = ConvDPUnit::from_loader(&wl.pp("conv2"), mid_channels, out_channels, true)?;
-        Ok(Self { conv1, bn1, conv2 })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let x = self.conv1.forward(ctx, x)?;
-        let x = self.bn1.forward(ctx, &x)?;
-        let x = nn::unary(ctx, &x, nn::UnaryOp::Relu)?;
-        self.conv2.forward(ctx, &x)
+        let scale = (2.0_f32 / (fan_in as f32)).sqrt().min(0.25);
+        (0..numel)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let bits = (state >> 40) as u32;
+                let u = (bits as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                u * scale
+            })
+            .collect()
     }
 }
 
-/// YuNet 4-layer block (`Conv4layerBlock`):
-/// `conv1(ConvDPUnit(in_c, in_c, true)) -> conv2(ConvDPUnit(in_c, out_c, with_bn_relu))`.
-#[derive(Debug, Clone)]
-pub struct Conv4LayerBlock {
-    pub conv1: ConvDPUnit,
-    pub conv2: ConvDPUnit,
+/// A store of [`synthetic_weight`]s for every weight in `manifest`.
+pub fn synthetic_store(manifest: &WeightManifest, seed: u64) -> AuthorResult<Arc<CheckpointWeightStore>> {
+    let store = CheckpointWeightStore::new();
+    for w in &manifest.weights {
+        let shape = w.shape.to_vec();
+        let values = synthetic_weight(&w.key, &shape, seed);
+        store.insert_f32(WeightSlot::DEFAULT, w.key.clone(), shape, &values)?;
+    }
+    Ok(Arc::new(store))
 }
 
-impl Conv4LayerBlock {
-    pub fn from_loader(
-        wl: &WeightLoader,
-        in_channels: usize,
-        out_channels: usize,
-        with_bn_relu: bool,
-    ) -> strassen::Result<Self> {
-        let conv1 = ConvDPUnit::from_loader(&wl.pp("conv1"), in_channels, in_channels, true)?;
-        let conv2 =
-            ConvDPUnit::from_loader(&wl.pp("conv2"), in_channels, out_channels, with_bn_relu)?;
-        Ok(Self { conv1, conv2 })
-    }
+// ============================================================================
+// Network
+// ============================================================================
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let x = self.conv1.forward(ctx, x)?;
-        self.conv2.forward(ctx, &x)
-    }
+/// `ConvDPUnit`: `conv1(1x1 pointwise) -> conv2(3x3 depthwise) -> [bn -> relu]`.
+fn conv_dp_unit<'p>(net: &Net<'p>, x: Value<'p>, channels: usize, bn_relu: bool) -> AuthorResult<Value<'p>> {
+    let x = net.conv2d_grouped("conv1", x, channels, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?;
+    let x = net.conv2d_grouped("conv2", x, channels, [3, 3], [1, 1], [1, 1], channels, BiasMode::Required)?;
+    if bn_relu { net.relu(net.batch_norm_2d("bn", x, BATCH_NORM_EPS, false)?) } else { Ok(x) }
 }
 
-/// Exact 2×2 stride-2 max pooling on NCHW `[B, C, H, W]` (`F.max_pool2d(x, 2)`).
-fn max_pool2d_2x2(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-    if x.ndim() != 4 {
-        return Err(strassen::Error::Config(format!(
-            "max_pool2d_2x2 expects 4D NCHW tensor, got {:?}",
-            x.shape()
-        )));
-    }
-    let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-    if h < 2 || w < 2 {
-        return Err(strassen::Error::Config(format!(
-            "max_pool2d_2x2 requires H, W >= 2, got ({h}, {w})"
-        )));
-    }
-    let h_out = h / 2;
-    let w_out = w / 2;
-    let x_c = nn::contiguous(ctx, x)?;
-    let vals = ctx.to_host_f32(&x_c)?;
-    let mut out = vec![0.0_f32; b * c * h_out * w_out];
-    let hw_in = h * w;
-    let hw_out = h_out * w_out;
-
-    for bi in 0..b {
-        for ci in 0..c {
-            let src_base = (bi * c + ci) * hw_in;
-            let dst_base = (bi * c + ci) * hw_out;
-            for oy in 0..h_out {
-                let r0 = src_base + (oy * 2) * w;
-                let r1 = r0 + w;
-                let dst_row = dst_base + oy * w_out;
-                for ox in 0..w_out {
-                    let x0 = ox * 2;
-                    let a = vals[r0 + x0].max(vals[r0 + x0 + 1]);
-                    let b_val = vals[r1 + x0].max(vals[r1 + x0 + 1]);
-                    out[dst_row + ox] = a.max(b_val);
-                }
-            }
-        }
-    }
-
-    let t = ctx.from_host_f32(&out, [b, c, h_out, w_out])?;
-    Ok(t.with_layout(Layout::Nchw))
+/// `max(a, b)`, exact to one rounding of the non-negative feature maps it is used on.
+fn max<'p>(net: &Net<'p>, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
+    net.add(a, net.relu(net.subtract(b, a)?)?)
 }
 
-/// YuNet multi-scale backbone (`YuNetBackbone`: `model0` + `model1..model5` + `max_pool2d(2)`).
-#[derive(Debug, Clone)]
-pub struct YuNetBackbone {
-    pub model0: ConvHead,
-    pub stages: Vec<Conv4LayerBlock>,
-    pub downsample_idx: Vec<usize>,
-    pub out_idx: Vec<usize>,
+/// 2x2 stride-2 max pooling on NCHW, dropping a trailing odd row or column.
+fn max_pool_2x2<'p>(net: &Net<'p>, x: Value<'p>) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(x)?;
+    let (b, c, h, w) = (shape[0], shape[1], shape[2] / 2, shape[3] / 2);
+    let pairs = net.reshape(net.slice(x, 3, 0, 2 * w)?, [b, c, shape[2], w, 2])?;
+    let x = max(net, net.slice(pairs, 4, 0, 1)?, net.slice(pairs, 4, 1, 1)?)?;
+    let pairs = net.reshape(net.slice(x, 2, 0, 2 * h)?, [b, c, h, 2, w])?;
+    let x = max(net, net.slice(pairs, 3, 0, 1)?, net.slice(pairs, 3, 1, 1)?)?;
+    net.reshape(x, [b, c, h, w])
 }
 
-impl YuNetBackbone {
-    pub fn from_loader(wl: &WeightLoader, cfg: &YuNetConfig) -> strassen::Result<Self> {
-        let (c_in, c_mid, c_out) = cfg.stem_channels;
-        let model0 = ConvHead::from_loader(&wl.pp("model0"), c_in, c_mid, c_out)?;
-        let mut stages = Vec::with_capacity(cfg.stage_channels.len());
-        for (i, &(in_c, out_c)) in cfg.stage_channels.iter().enumerate() {
-            let stage_name = format!("model{}", i + 1);
-            stages.push(Conv4LayerBlock::from_loader(
-                &wl.pp(stage_name),
-                in_c,
-                out_c,
-                true,
-            )?);
+/// Record backbone, neck and head over an NCHW FP32 image. Outputs `cls, obj, bbox, kps` for each
+/// stride in turn.
+fn yunet_forward<'p>(net: &Net<'p>, image: Value<'p>, cfg: &YuNetConfig) -> AuthorResult<Vec<Value<'p>>> {
+    let backbone = net.sub("backbone");
+    let stem = backbone.sub("model0");
+    let (_, mid, out) = cfg.stem_channels;
+    let x = stem.conv2d_grouped("conv1", image, mid, [3, 3], [2, 2], [1, 1], 1, BiasMode::Required)?;
+    let x = stem.relu(stem.batch_norm_2d("bn1", x, BATCH_NORM_EPS, false)?)?;
+    let mut x = conv_dp_unit(&stem.sub("conv2"), x, out, true)?;
+
+    let mut levels = Vec::with_capacity(cfg.out_idx.len());
+    for idx in 0..cfg.total_backbone_stages() {
+        if idx > 0 {
+            let stage = backbone.sub(format!("model{idx}"));
+            let (in_channels, out_channels) = cfg.stage_channels[idx - 1];
+            x = conv_dp_unit(&stage.sub("conv1"), x, in_channels, true)?;
+            x = conv_dp_unit(&stage.sub("conv2"), x, out_channels, true)?;
         }
-        Ok(Self {
-            model0,
-            stages,
-            downsample_idx: cfg.downsample_idx.clone(),
-            out_idx: cfg.out_idx.clone(),
-        })
+        if cfg.out_idx.contains(&idx) {
+            levels.push(x);
+        }
+        if cfg.downsample_idx.contains(&idx) {
+            x = max_pool_2x2(&backbone, x)?;
+        }
     }
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Vec<Tensor>> {
-        let mut outputs = Vec::with_capacity(self.out_idx.len());
-        let mut h = self.model0.forward(ctx, x)?;
-        if self.out_idx.contains(&0) {
-            outputs.push(h.clone());
+    // TFPN: each level after its lateral unit is added, upsampled, to the level above.
+    let laterals = net.sub("neck").sub("lateral_convs");
+    for i in (0..levels.len()).rev() {
+        levels[i] = conv_dp_unit(&laterals.sub(i.to_string()), levels[i], cfg.neck_in_channels[i], true)?;
+        if i > 0 {
+            let up = laterals.upsample_nearest_2x(levels[i])?;
+            levels[i - 1] = laterals.add(levels[i - 1], up)?;
         }
-        if self.downsample_idx.contains(&0) {
-            h = max_pool2d_2x2(ctx, &h)?;
-        }
-        for (idx_minus_one, stage) in self.stages.iter().enumerate() {
-            let stage_idx = idx_minus_one + 1;
-            h = stage.forward(ctx, &h)?;
-            if self.out_idx.contains(&stage_idx) {
-                outputs.push(h.clone());
-            }
-            if self.downsample_idx.contains(&stage_idx) {
-                h = max_pool2d_2x2(ctx, &h)?;
-            }
-        }
-        Ok(outputs)
-    }
-}
-
-/// Tiny Feature Pyramid Network (`TFPN`) neck with top-down nearest-neighbor 2× fusion.
-#[derive(Debug, Clone)]
-pub struct TFPN {
-    pub lateral_convs: Vec<ConvDPUnit>,
-    pub out_idx: Vec<usize>,
-}
-
-impl TFPN {
-    pub fn from_loader(wl: &WeightLoader, cfg: &YuNetConfig) -> strassen::Result<Self> {
-        let lat_wl = wl.pp("lateral_convs");
-        let mut lateral_convs = Vec::with_capacity(cfg.neck_in_channels.len());
-        for (i, &c) in cfg.neck_in_channels.iter().enumerate() {
-            lateral_convs.push(ConvDPUnit::from_loader(&lat_wl.pp(i.to_string()), c, c, true)?);
-        }
-        Ok(Self {
-            lateral_convs,
-            out_idx: cfg.neck_out_idx.clone(),
-        })
     }
 
-    pub fn forward(&self, ctx: &StepCtx, mut feats: Vec<Tensor>) -> strassen::Result<Vec<Tensor>> {
-        if feats.len() != self.lateral_convs.len() {
-            return Err(strassen::Error::Config(format!(
-                "TFPN expected {} feature levels, got {}",
-                self.lateral_convs.len(),
-                feats.len()
-            )));
+    let head = net.sub("bbox_head");
+    let unit = |name: &str, level: usize| head.sub(name).sub(level.to_string());
+    let stack = |name: &str, level: usize, depth: usize, mut x: Value<'p>| -> AuthorResult<Value<'p>> {
+        for j in 0..depth {
+            x = conv_dp_unit(&unit(name, level).sub(j.to_string()), x, cfg.feat_channels, true)?;
         }
-        let n = feats.len();
-        for i in (1..n).rev() {
-            feats[i] = self.lateral_convs[i].forward(ctx, &feats[i])?;
-            let up = nn::upsample_nearest_2d(ctx, &feats[i], 2)?;
-            nn::add_in_place(ctx, &mut feats[i - 1], &up)?;
+        Ok(x)
+    };
+    let mut outputs = Vec::with_capacity(4 * cfg.strides.len());
+    for (level, &from) in cfg.neck_out_idx.iter().enumerate() {
+        let shared = stack("multi_level_share_convs", level, cfg.shared_stacked_convs, levels[from])?;
+        let cls = stack("multi_level_cls_convs", level, cfg.stacked_convs, shared)?;
+        let reg = stack("multi_level_reg_convs", level, cfg.stacked_convs, shared)?;
+        for (name, x, channels) in [
+            ("multi_level_cls", cls, cfg.num_classes),
+            ("multi_level_obj", reg, 1),
+            ("multi_level_bbox", reg, 4),
+            ("multi_level_kps", reg, cfg.kps_num * 2),
+        ] {
+            outputs.push(conv_dp_unit(&unit(name, level), x, channels, false)?);
         }
-        if n > 0 {
-            feats[0] = self.lateral_convs[0].forward(ctx, &feats[0])?;
-        }
-        Ok(self.out_idx.iter().map(|&i| feats[i].clone()).collect())
     }
-}
-
-/// Anchor-free multi-scale detection head (`YuNetHead`: `cls`, `obj`, `bbox`, `kps`).
-#[derive(Debug, Clone)]
-pub struct YuNetHead {
-    pub multi_level_share_convs: Vec<Vec<ConvDPUnit>>,
-    pub multi_level_cls_convs: Vec<Vec<ConvDPUnit>>,
-    pub multi_level_reg_convs: Vec<Vec<ConvDPUnit>>,
-    pub multi_level_cls: Vec<ConvDPUnit>,
-    pub multi_level_bbox: Vec<ConvDPUnit>,
-    pub multi_level_obj: Vec<ConvDPUnit>,
-    pub multi_level_kps: Vec<ConvDPUnit>,
-    pub strides: Vec<usize>,
-    pub kps_num: usize,
-}
-
-impl YuNetHead {
-    pub fn from_loader(wl: &WeightLoader, cfg: &YuNetConfig) -> strassen::Result<Self> {
-        let levels = cfg.strides.len();
-        let mut multi_level_share_convs = Vec::new();
-        let mut multi_level_cls_convs = Vec::new();
-        let mut multi_level_reg_convs = Vec::new();
-        let mut multi_level_cls = Vec::with_capacity(levels);
-        let mut multi_level_bbox = Vec::with_capacity(levels);
-        let mut multi_level_obj = Vec::with_capacity(levels);
-        let mut multi_level_kps = Vec::with_capacity(levels);
-
-        for lvl in 0..levels {
-            let lvl_s = lvl.to_string();
-            if cfg.shared_stacked_convs > 0 {
-                let share_wl = wl.pp("multi_level_share_convs").pp(&lvl_s);
-                let mut stack = Vec::with_capacity(cfg.shared_stacked_convs);
-                for j in 0..cfg.shared_stacked_convs {
-                    let chn = if j == 0 {
-                        cfg.in_channels
-                    } else {
-                        cfg.feat_channels
-                    };
-                    stack.push(ConvDPUnit::from_loader(
-                        &share_wl.pp(j.to_string()),
-                        chn,
-                        cfg.feat_channels,
-                        true,
-                    )?);
-                }
-                multi_level_share_convs.push(stack);
-            }
-            if cfg.stacked_convs > 0 {
-                let cls_wl = wl.pp("multi_level_cls_convs").pp(&lvl_s);
-                let reg_wl = wl.pp("multi_level_reg_convs").pp(&lvl_s);
-                let mut cls_stack = Vec::with_capacity(cfg.stacked_convs);
-                let mut reg_stack = Vec::with_capacity(cfg.stacked_convs);
-                for j in 0..cfg.stacked_convs {
-                    let chn = if j == 0 && cfg.shared_stacked_convs == 0 {
-                        cfg.in_channels
-                    } else {
-                        cfg.feat_channels
-                    };
-                    cls_stack.push(ConvDPUnit::from_loader(
-                        &cls_wl.pp(j.to_string()),
-                        chn,
-                        cfg.feat_channels,
-                        true,
-                    )?);
-                    reg_stack.push(ConvDPUnit::from_loader(
-                        &reg_wl.pp(j.to_string()),
-                        chn,
-                        cfg.feat_channels,
-                        true,
-                    )?);
-                }
-                multi_level_cls_convs.push(cls_stack);
-                multi_level_reg_convs.push(reg_stack);
-            }
-            let head_in = if cfg.stacked_convs == 0 && cfg.shared_stacked_convs == 0 {
-                cfg.in_channels
-            } else {
-                cfg.feat_channels
-            };
-            multi_level_cls.push(ConvDPUnit::from_loader(
-                &wl.pp("multi_level_cls").pp(&lvl_s),
-                head_in,
-                cfg.num_classes,
-                false,
-            )?);
-            multi_level_bbox.push(ConvDPUnit::from_loader(
-                &wl.pp("multi_level_bbox").pp(&lvl_s),
-                head_in,
-                4,
-                false,
-            )?);
-            multi_level_obj.push(ConvDPUnit::from_loader(
-                &wl.pp("multi_level_obj").pp(&lvl_s),
-                head_in,
-                1,
-                false,
-            )?);
-            multi_level_kps.push(ConvDPUnit::from_loader(
-                &wl.pp("multi_level_kps").pp(&lvl_s),
-                head_in,
-                cfg.kps_num * 2,
-                false,
-            )?);
-        }
-
-        Ok(Self {
-            multi_level_share_convs,
-            multi_level_cls_convs,
-            multi_level_reg_convs,
-            multi_level_cls,
-            multi_level_bbox,
-            multi_level_obj,
-            multi_level_kps,
-            strides: cfg.strides.clone(),
-            kps_num: cfg.kps_num,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, mut feats: Vec<Tensor>) -> strassen::Result<YuNetRawOutputs> {
-        if feats.len() != self.strides.len() {
-            return Err(strassen::Error::Config(format!(
-                "YuNetHead expected {} pyramid levels, got {}",
-                self.strides.len(),
-                feats.len()
-            )));
-        }
-        if !self.multi_level_share_convs.is_empty() {
-            for (feat, stack) in feats.iter_mut().zip(&self.multi_level_share_convs) {
-                let mut cur = feat.clone();
-                for unit in stack {
-                    cur = unit.forward(ctx, &cur)?;
-                }
-                *feat = cur;
-            }
-        }
-        let mut cls = Vec::with_capacity(self.strides.len());
-        let mut obj = Vec::with_capacity(self.strides.len());
-        let mut bbox = Vec::with_capacity(self.strides.len());
-        let mut kps = Vec::with_capacity(self.strides.len());
-
-        for (lvl, feat) in feats.iter().enumerate() {
-            let (feat_cls, feat_reg) = if !self.multi_level_cls_convs.is_empty() {
-                let mut fc = feat.clone();
-                for unit in &self.multi_level_cls_convs[lvl] {
-                    fc = unit.forward(ctx, &fc)?;
-                }
-                let mut fr = feat.clone();
-                for unit in &self.multi_level_reg_convs[lvl] {
-                    fr = unit.forward(ctx, &fr)?;
-                }
-                (fc, fr)
-            } else {
-                (feat.clone(), feat.clone())
-            };
-
-            cls.push(self.multi_level_cls[lvl].forward(ctx, &feat_cls)?);
-            obj.push(self.multi_level_obj[lvl].forward(ctx, &feat_reg)?);
-            bbox.push(self.multi_level_bbox[lvl].forward(ctx, &feat_reg)?);
-            kps.push(self.multi_level_kps[lvl].forward(ctx, &feat_reg)?);
-        }
-
-        Ok(YuNetRawOutputs {
-            cls,
-            obj,
-            bbox,
-            kps,
-            strides: self.strides.clone(),
-        })
-    }
-}
-
-/// Raw multi-scale NCHW prediction tensors from [`YuNet::forward_raw`].
-#[derive(Debug, Clone)]
-pub struct YuNetRawOutputs {
-    /// Classification logits per stride: `[B, 1, H_l, W_l]`.
-    pub cls: Vec<Tensor>,
-    /// Objectness logits per stride: `[B, 1, H_l, W_l]`.
-    pub obj: Vec<Tensor>,
-    /// Bounding-box regressions per stride: `[B, 4, H_l, W_l]`.
-    pub bbox: Vec<Tensor>,
-    /// 5-landmark regressions per stride: `[B, 10, H_l, W_l]`.
-    pub kps: Vec<Tensor>,
-    /// Stride values (`[8, 16, 32]`).
-    pub strides: Vec<usize>,
+    Ok(outputs)
 }
 
 /// Host-side flat NCHW prediction buffers for one pyramid stride (for decoding and unit testing).
@@ -1175,114 +816,82 @@ pub fn nms_faces(
 }
 
 // ============================================================================
-// Complete `YuNet` Model & `YuNetDetector`
+// `YuNet` Detector
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct YuNetInner {
-    backbone: YuNetBackbone,
-    neck: TFPN,
-    bbox_head: YuNetHead,
-}
-
-/// Complete native Strassen eval-mode **YuNet** face detector (`backbone` + `neck` + `bbox_head`).
+/// Eval-mode **YuNet** face detector (`backbone` + `neck` + `bbox_head`) bound to one engine.
 #[derive(Debug, Clone)]
 pub struct YuNet {
     pub config: YuNetConfig,
-    inner: PinnedModule<Box<YuNetInner>>,
+    net: HostNet,
 }
 
 impl YuNet {
-    /// Load all YuNet eval-mode weights from a `strassen::v1::weights::WeightLoader`.
-    pub fn from_loader(wl: &WeightLoader, config: YuNetConfig) -> Result<Self> {
+    /// Bind FP32 weights in `store` to `engine`, checking every weight the network reads.
+    pub fn from_store(engine: Arc<Engine>, store: Arc<CheckpointWeightStore>, config: YuNetConfig) -> Result<Self> {
         config.validate()?;
-        let inner = wl.pinned_group("yunet", |g| {
-            let backbone = YuNetBackbone::from_loader(&g.pp("backbone"), &config)?;
-            let neck = TFPN::from_loader(&g.pp("neck"), &config)?;
-            let bbox_head = YuNetHead::from_loader(&g.pp("bbox_head"), &config)?;
-            Ok(Box::new(YuNetInner {
-                backbone,
-                neck,
-                bbox_head,
-            }))
-        })?;
-        Ok(Self { config, inner })
+        let net = HostNet::new(engine, store, OperationId::new("face_detailer", "yunet"));
+        let side = config.spatial_divisor();
+        net.check(&[("image", config.input_desc(side, side))], |net, x| yunet_forward(net, x[0], &config))
+            .map_err(author_err)?;
+        Ok(Self { config, net })
     }
 
-    /// Execute the raw YuNet forward pass on an NCHW `[B, 3, H, W]` FP32 tensor where `H` and `W`
-    /// are positive multiples of [`YuNetConfig::spatial_divisor`] (`32`).
-    pub fn forward_raw(&self, ctx: &StepCtx, x: &Tensor) -> Result<YuNetRawOutputs> {
-        if x.ndim() != 4 {
-            return Err(FaceDetailerError::Geometry(format!(
-                "YuNet expects 4D NCHW input, got {:?}",
-                x.shape()
-            )));
-        }
-        let [_, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-        if c != self.config.stem_channels.0 {
-            return Err(FaceDetailerError::Geometry(format!(
-                "YuNet input channels {c} != expected {}",
-                self.config.stem_channels.0
-            )));
-        }
+    /// Deterministic made-up weights, for tests that need a runnable detector.
+    pub fn synthetic(engine: Arc<Engine>, config: YuNetConfig, seed: u64) -> Result<Self> {
+        let store = synthetic_store(&config.canonical_manifest()?, seed).map_err(author_err)?;
+        Self::from_store(engine, store, config)
+    }
+
+    /// The same weights on `engine`.
+    pub fn on_engine(&self, engine: Arc<Engine>) -> Self {
+        Self { config: self.config.clone(), net: self.net.on_engine(engine) }
+    }
+
+    /// Run the network on one NCHW `[3, height, width]` FP32 image whose sides are positive
+    /// multiples of [`YuNetConfig::spatial_divisor`].
+    pub fn forward_raw(&self, nchw: &[f32], height: usize, width: usize) -> Result<Vec<YuNetLevelOutput>> {
         let div = self.config.spatial_divisor();
-        if h == 0 || w == 0 || !h.is_multiple_of(div) || !w.is_multiple_of(div) {
+        if height == 0 || width == 0 || !height.is_multiple_of(div) || !width.is_multiple_of(div) {
             return Err(FaceDetailerError::Geometry(format!(
-                "YuNet spatial size ({h}, {w}) must be positive multiples of {div}"
+                "YuNet spatial size ({height}, {width}) must be positive multiples of {div}"
             )));
         }
-
-        let x_f32 = if x.dtype() == DType::F32 {
-            x.clone()
-        } else {
-            nn::to_dtype(ctx, x, DType::F32)?
-        };
-        let raw = self.inner.with_pinned(ctx, |m| {
-            let feats = m.backbone.forward(ctx, &x_f32)?;
-            let fpn = m.neck.forward(ctx, feats)?;
-            m.bbox_head.forward(ctx, fpn)
-        })?;
-        Ok(raw)
+        let desc = self.config.input_desc(height, width);
+        let image = HostTensor::from_f32(nchw, desc.shape.clone()).map_err(author_err)?.with_layout(desc.layout);
+        let (outputs, _) = self
+            .net
+            .run(&[("image", &image)], None, |net, x| yunet_forward(net, x[0], &self.config))
+            .map_err(author_err)?;
+        let read = |t: &HostTensor| t.to_f32().map_err(author_err);
+        self.config
+            .strides
+            .iter()
+            .zip(outputs.chunks_exact(4))
+            .map(|(&stride, level)| {
+                let shape = level[0].shape();
+                Ok(YuNetLevelOutput {
+                    stride,
+                    rows: shape[2],
+                    cols: shape[3],
+                    cls_logits: read(&level[0])?,
+                    obj_logits: read(&level[1])?,
+                    bbox: read(&level[2])?,
+                    kps: read(&level[3])?,
+                })
+            })
+            .collect()
     }
 
-    /// Run full YuNet preprocessing, forward inference, anchor-free decoding, and NMS using a
-    /// caller-supplied [`StepCtx`].
-    pub fn detect_with_ctx(&self, ctx: &StepCtx, image: &RgbImage) -> Result<Vec<DetectedFace>> {
+    /// Preprocess `image`, run the network, decode its anchor-free outputs and apply NMS.
+    pub fn detect(&self, image: &RgbImage) -> Result<Vec<DetectedFace>> {
         let prep = preprocess_yunet_input(
             image,
             self.config.max_input_side,
             self.config.spatial_divisor(),
             self.config.color_order,
         )?;
-        let levels = ctx.scope(|s| {
-            let input = s
-                .from_host_f32(&prep.nchw, [1, 3, prep.pad_h, prep.pad_w])?
-                .with_layout(Layout::Nchw);
-            let raw = self.forward_raw(s, &input).map_err(|e| match e {
-                FaceDetailerError::Strassen(se) => se,
-                other => strassen::Error::Config(other.to_string()),
-            })?;
-            let mut host_levels = Vec::with_capacity(raw.strides.len());
-            for (i, &stride) in raw.strides.iter().enumerate() {
-                let rows = raw.cls[i].dim(2)?;
-                let cols = raw.cls[i].dim(3)?;
-                let cls_logits = s.to_host_f32(&nn::contiguous(s, &raw.cls[i])?)?;
-                let obj_logits = s.to_host_f32(&nn::contiguous(s, &raw.obj[i])?)?;
-                let bbox = s.to_host_f32(&nn::contiguous(s, &raw.bbox[i])?)?;
-                let kps = s.to_host_f32(&nn::contiguous(s, &raw.kps[i])?)?;
-                host_levels.push(YuNetLevelOutput {
-                    stride,
-                    rows,
-                    cols,
-                    cls_logits,
-                    obj_logits,
-                    bbox,
-                    kps,
-                });
-            }
-            Ok(host_levels)
-        })?;
-
+        let levels = self.forward_raw(&prep.nchw, prep.pad_h, prep.pad_w)?;
         decode_yunet_outputs(
             &levels,
             self.config.score_threshold,
@@ -1296,46 +905,18 @@ impl YuNet {
     }
 }
 
-/// Ready-to-use [`FaceDetector`] wrapping a loaded [`YuNet`] model and a Strassen [`Engine`].
-#[derive(Debug, Clone)]
-pub struct YuNetDetector {
-    model: YuNet,
-    engine: Arc<Engine>,
-    scratch_bytes: usize,
-}
-
-impl YuNetDetector {
-    /// Wrap a [`YuNet`] model and [`Engine`] with default scratch budget (`32 MiB`).
-    pub fn new(model: YuNet, engine: Arc<Engine>) -> Self {
-        Self {
-            model,
-            engine,
-            scratch_bytes: DEFAULT_YUNET_SCRATCH_BYTES,
-        }
-    }
-
-    /// Override the scratch arena size used per [`FaceDetector::detect`] call.
-    pub fn with_scratch_bytes(mut self, scratch_bytes: usize) -> Self {
-        self.scratch_bytes = scratch_bytes;
-        self
-    }
-
-    /// Borrow the underlying [`YuNet`] model.
-    pub fn model(&self) -> &YuNet {
-        &self.model
-    }
-
-    /// Run detection using a caller-owned [`StepCtx`] (avoids allocating a temporary arena).
-    pub fn detect_with_ctx(&self, ctx: &StepCtx, image: &RgbImage) -> Result<Vec<DetectedFace>> {
-        self.model.detect_with_ctx(ctx, image)
-    }
-}
-
-impl FaceDetector for YuNetDetector {
+impl FaceDetector for YuNet {
     fn detect(&self, image: &RgbImage) -> Result<Vec<DetectedFace>> {
-        let ctx = StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)?;
-        self.model.detect_with_ctx(&ctx, image)
+        YuNet::detect(self, image)
     }
+}
+
+fn author_err(e: AuthorError) -> FaceDetailerError {
+    FaceDetailerError::Strassen(match e {
+        AuthorError::Strassen(e) => e,
+        AuthorError::Cancelled => strassen::Error::Cancelled,
+        other => strassen::Error::Runtime(other.to_string()),
+    })
 }
 
 /// Structural heuristic identifying a native Strassen **YuNet** (`face-detailer`) component.

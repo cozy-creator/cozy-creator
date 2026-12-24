@@ -5,9 +5,9 @@ use face_detailer::{
     ColorMatchMode, DetectedFace, FaceDetector, FaceEmbedder, FeatheredMask, MatcherConfig,
     cosine_similarity,
 };
-use strassen::{QuantLane, SmArch};
+use strassen::author::{CheckpointWeightStore, WeightSlot};
 use strassen::engine::Engine;
-use strassen::weights::WeightLoader;
+use strassen::SmArch;
 use strassen_media::RgbImage;
 
 use crate::align::{
@@ -398,7 +398,7 @@ fn occluder_mask_zero_borders_and_preserves_glasses_occluder() {
 // 3. Native Strassen `ArcFaceResNet` + `MultiRefIdentity` Tests
 // ============================================================================
 
-fn build_kaiming_host_weights(manifest: &strassen::manifest::WeightManifest) -> BTreeMap<String, Vec<u8>> {
+fn build_kaiming_host_weights(manifest: &strassen::WeightManifest) -> BTreeMap<String, Vec<f32>> {
     let mut map = BTreeMap::new();
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_unit = || -> f32 {
@@ -440,11 +440,7 @@ fn build_kaiming_host_weights(manifest: &strassen::manifest::WeightManifest) -> 
                 vals.push(next_unit() * scale);
             }
         }
-        let mut bytes = Vec::with_capacity(numel * 4);
-        for v in vals {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        map.insert(name.clone(), bytes);
+        map.insert(name.clone(), vals);
     }
     map
 }
@@ -461,10 +457,9 @@ fn arcface_tiny_strassen_forward_l2_unit_norm_and_face_embedder_trait() {
 
     let engine = Engine::cpu(SmArch::Sm90);
 
-    // 1. Smoke-check synthetic WeightLoader initialization.
-    let wl_synth = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 42);
+    // 1. Synthetic weights.
     let synth_model =
-        ArcFaceResNet::from_loader(&wl_synth, cfg.clone()).expect("build synthetic ArcFaceResNet");
+        ArcFaceResNet::synthetic(engine.clone(), cfg.clone(), 42).expect("build synthetic ArcFaceResNet");
     let synth_embedder = ArcFaceEmbedder::new(synth_model, engine.clone());
 
     let crop_a = make_gradient_canvas(112, 112);
@@ -480,8 +475,17 @@ fn arcface_tiny_strassen_forward_l2_unit_norm_and_face_embedder_trait() {
     // 2. Realistic Kaiming + unit-BN weights: verify full signal propagation through all IR-SE
     //    stages, exact unit norm, determinism, and sensitivity to distinct faces!
     let host_weights = build_kaiming_host_weights(&manifest);
-    let wl = WeightLoader::from_host_bytes_map_on_engine(engine.clone(), host_weights, 42);
-    let model = ArcFaceResNet::from_loader(&wl, cfg).expect("build Kaiming ArcFaceResNet");
+    let mut incomplete = host_weights.clone();
+    incomplete.remove("fc.weight").expect("fc.weight is declared");
+    let store = |weights: &BTreeMap<String, Vec<f32>>| {
+        let store = CheckpointWeightStore::new();
+        for w in manifest.weights.iter().filter(|w| weights.contains_key(&w.key)) {
+            store.insert_f32(WeightSlot::DEFAULT, w.key.clone(), w.shape.to_vec(), &weights[&w.key]).unwrap();
+        }
+        std::sync::Arc::new(store)
+    };
+    assert!(ArcFaceResNet::from_store(engine.clone(), store(&incomplete), cfg.clone()).is_err());
+    let model = ArcFaceResNet::from_store(engine.clone(), store(&host_weights), cfg).expect("build Kaiming ArcFaceResNet");
     let embedder = ArcFaceEmbedder::new(model, engine);
 
     // Invoke through `face_detailer::FaceEmbedder` trait!
@@ -559,8 +563,7 @@ fn adain_latent_swapper_strassen_forward() {
     );
 
     let engine = Engine::cpu(SmArch::Sm90);
-    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 202);
-    let net = AdaInSwapperNet::from_loader(&wl, cfg).expect("build AdaIN net");
+    let net = AdaInSwapperNet::synthetic(engine.clone(), cfg, 202).expect("build AdaIN net");
     let backend = AdaInLatentSwapper::new(net, engine);
 
     // Real native Strassen forward pass: verify output dimensions, finite RGB bytes, and that
@@ -675,8 +678,9 @@ fn face_swap_author_warm_cache_zero_allocs_and_oom_stepdown() {
             oom_limit_bytes: Some(fallback_tier.peak_total_vram_bytes),
         },
     );
-    for (k, sh) in arc_cfg.weight_specs().unwrap() {
-        oom_be.insert_weight_bytes("model", &k, crate::embedder::deterministic_f32_bytes(&k, &sh, 101));
+    for w in arc_cfg.canonical_manifest().unwrap().weights {
+        let values = face_detailer::synthetic_weight(&w.key, w.shape.as_slice(), 101);
+        oom_be.insert_weight_f32("model", &w.key, &values);
     }
     let mut ins = BTreeMap::new();
     ins.insert(
@@ -1139,9 +1143,8 @@ fn build_source_identity_multi_angle_rejects_outlier() {
     sigs.insert([30, 40, 220], vec![0.0, 0.0, 1.0]);
 
     let engine = Engine::cpu(SmArch::Sm90);
-    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 77);
     let swap_net =
-        AdaInSwapperNet::from_loader(&wl, AdaInSwapperConfig::tiny("cozy-adain-tiny")).unwrap();
+        AdaInSwapperNet::synthetic(engine.clone(), AdaInSwapperConfig::tiny("cozy-adain-tiny"), 77).unwrap();
     let swap_backend = AdaInLatentSwapper::new(swap_net, engine);
 
     let pipeline = FaceSwapPipeline::new(
