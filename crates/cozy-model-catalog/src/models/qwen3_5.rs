@@ -62,7 +62,7 @@ pub struct AskInput {
     #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub schema: Option<Value>,
     /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
-    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub tools: Option<Value>,
     #[cozy(advanced)]
@@ -142,7 +142,7 @@ pub struct WriteInput {
     #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub schema: Option<Value>,
     /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice":
-    /// "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    /// "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[cozy(hidden, type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub tools: Option<Value>,
     #[cozy(hidden)]
