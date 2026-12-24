@@ -117,7 +117,8 @@ function steps(connection: Connection, project: string, on: string[], status: St
 }
 
 const bodyPrompt = "Studio catalog photograph. Two head-to-toe views of exactly one adult in a single seamless picture, facing the lens at left and directly away at right. The person at left stands square to camera, head upright and level, eyes straight at lens, relaxed cheeks, closed lips at rest. Both hands open, arms a little clear of the sides, feet shoulder width, both soles on the same ground. Both bodies the same height. The head detail in <image2> shows this person's identity. Copy their actual facial proportions, skin texture, hairline, color and age. Take their clothing and build from <image1>. Pose them afresh, remove props and scenery, create a light gray photo studio with soft even light. Full shoes and top of head visible. No extra figures, details, lettering or borders."
-const facePrompt = "Photographic facial expression sheet of one person. Match the exact identity of the close-up, including eye spacing, teeth, asymmetry, skin texture and hair. Four equal tight headshots in an aligned two-by-two grid on a plain light gray seamless background. Top row: a relaxed neutral expression facing forward, then in profile. Bottom row: the natural smile of this same person facing forward, then three-quarter view. Show the entire head and chin in every view. Even lighting. No lettering, accessories from the background, frames or other people."
+const facePrompt = "One person, four separate studio head-and-shoulders photographs. Silent contact print of exactly two rows and two columns. Use <image1> for precise facial likeness, the last reference for appearance. Match the identity, ears, nose, visible tooth spacing, age, natural skin texture and hairstyle in all four views. Show the full hair, neck and clothed shoulders in each photo. Even light, plain neutral gray background, no text, props or borders."
+const faceLayout = "Top left: relaxed face directly toward camera, lips together. Top right: strict 90-degree side profile facing right, one eye visible, the nose in silhouette, lips still closed. Bottom left: directly facing camera showing the person's characteristic broad toothy smile. Bottom right: the exact same smile with teeth still visible at a three-quarter angle."
 const describe = "These two reference sheets show one character. Write one short factual appearance description under 65 words for reuse in future scenes. Describe distinctive facial features, hairstyle, build, outfit, footwear and colors. Omit expressions, poses, camera, backdrop and image layout. Write only plain prose. No headers, tags or instructions."
 const changeFace = "Does the requested change affect the head, face, hair, age, makeup, headwear or facial features? Answer only yes or no. A clothing-only change below the neck is no. Request: "
 
@@ -170,13 +171,17 @@ export async function prepareCharacter(
   const body = await image(refs, guide + setup + outfit, "Generating front and back")
   if (!face) {
     const views = [...new Set([head, ...expressions, ...(from ? [from.face] : []), body])]
-    const roles = views.map((digest, i) => {
-      const observed = evidence?.find((v) => v.digest === (digest === head ? original : digest)
-        && (v.role === "neutral" || v.role === "smile"))
-      return observed ? "Copy the person's own " + observed.role + " expression from <image" + (i + 1) + ">. " : ""
-    }).join("")
+    const viewNumber = (role: string) => {
+      const digest = evidence?.find((v) => v.role === role)?.digest
+      return digest ? views.indexOf(digest === original ? head : digest) + 1 : 0
+    }
+    const smile = viewNumber("smile"), neutral = viewNumber("neutral")
+    const roles = smile && neutral && smile !== neutral
+      ? "The real smile is in <image" + smile + ">. The relaxed expression is in <image" + neutral + ">."
+      : ""
     const request = change ? "Apply these changes consistently to every view: " + change : ""
-    face = await image(views, "The first image is the identity reference. The last shows the chosen appearance. " + facePrompt + " " + roles + request, "Preparing expressions")
+    const text = [facePrompt, roles, faceLayout, request].filter(Boolean).join(" ")
+    face = await image(views, text, "Generating facial expressions")
   }
   let description = ""
   try {
