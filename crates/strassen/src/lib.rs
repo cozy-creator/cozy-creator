@@ -22,6 +22,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod tokenizer_regex;
+mod vocabulary;
 
 pub mod adapter;
 pub mod author;

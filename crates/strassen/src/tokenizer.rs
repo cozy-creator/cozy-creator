@@ -19,12 +19,14 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::de::DeserializeSeed;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tokenizer_regex::{
     TokenizerRegex, is_unicode_letter, is_unicode_number, is_unicode_punct,
 };
+use crate::vocabulary::{Document, ReadTokens, Scores, Vocabulary};
 use crate::{Error, Result};
 
 /// Canonical GPT-2 `ByteLevel(use_regex=true)` pre-tokenizer regex.
@@ -321,10 +323,8 @@ struct PrecompiledNormalizer {
 /// SentencePiece / HuggingFace `Unigram` Viterbi model state.
 #[derive(Debug, Clone)]
 struct UnigramModel {
-    /// Vocabulary pieces mapped to `(token_id, log_prob_score)`.
-    pieces: HashMap<String, (u32, f64)>,
-    /// Maximum UTF-8 byte length across all vocabulary pieces (bounds DP inner loop).
-    max_piece_bytes: usize,
+    /// The pieces' scores, and the longest piece's length (bounds DP inner loop).
+    scores: Scores,
     /// Unigram unknown-token ID (e.g. `2` for T5 `<unk>`).
     unk_id: u32,
     /// Penalty assigned to a single unknown character (`min_score - 10.0`, SentencePiece `kUnkPenalty`).
@@ -338,13 +338,7 @@ pub struct Tokenizer {
     normalizer: Option<NormalizerStep>,
     pre_tokenizer: PreTokenizerStep,
     decoder_mode: DecoderMode,
-    vocab: Arc<HashMap<String, u32>>,
-    id_to_token: Arc<HashMap<u32, String>>,
-    /// Interned BPE symbol table so `apply_bpe` runs in `O(N log N)` with zero String cloning.
-    bpe_sym_to_id: Arc<HashMap<String, u32>>,
-    bpe_id_to_sym: Arc<Vec<String>>,
-    /// Interned merge rules: `(left_sym_id, right_sym_id) -> (rank, merged_sym_id)`.
-    bpe_merges: Arc<HashMap<(u32, u32), (usize, u32)>>,
+    vocabulary: Arc<Vocabulary>,
     unigram: Option<Arc<UnigramModel>>,
     /// Added tokens matched against raw text BEFORE normalization (`special || !normalized`).
     added_raw: Arc<Vec<AddedToken>>,
@@ -452,7 +446,7 @@ impl Tokenizer {
             ("unk_token", &mut self.special.unk),
         ] {
             if let Some(tok_str) = extract_token_str(key)
-                && let Some(&id) = self.vocab.get(&tok_str)
+                && let Some(id) = self.vocabulary.id(&tok_str)
             {
                 *slot = Some((tok_str, id));
                 Arc::make_mut(&mut self.special_token_ids).insert(id);
@@ -468,7 +462,7 @@ impl Tokenizer {
                         .get("special")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if is_special && self.id_to_token.get(&id).map(String::as_str) == Some(content) {
+                    if is_special && self.vocabulary.token(id) == Some(content) {
                         Arc::make_mut(&mut self.special_token_ids).insert(id);
                     }
                 }
@@ -507,24 +501,24 @@ impl Tokenizer {
     ) -> Result<Self> {
         let vocab_str = std::str::from_utf8(vocab_json)
             .map_err(|e| Error::Config(format!("vocab.json is not valid UTF-8: {e}")))?;
-        let vocab_val: Value = serde_json::from_str(vocab_str)?;
-        if !vocab_val.is_object() {
+        if !vocab_str.trim_start().starts_with('{') {
             return Err(Error::Config("vocab.json root must be a JSON object".into()));
         }
+        let mut vocabulary = Vocabulary::default();
+        let mut scores = Scores::default();
+        let mut json = serde_json::Deserializer::from_str(vocab_str);
+        ReadTokens(&mut vocabulary, &mut scores).deserialize(&mut json)?;
+        json.end()?;
 
         let merges_str = std::str::from_utf8(merges_txt)
             .map_err(|e| Error::Config(format!("merges.txt is not valid UTF-8: {e}")))?;
-        let merges_arr: Vec<Value> = merges_str
+        let merges = merges_str
             .lines()
-            .filter_map(|line| {
-                let line = line.trim_end_matches('\r');
-                if line.is_empty() || line.starts_with("#version:") {
-                    None
-                } else {
-                    Some(Value::String(line.to_owned()))
-                }
-            })
-            .collect();
+            .map(|line| line.trim_end_matches('\r'))
+            .filter(|line| !line.is_empty() && !line.starts_with("#version:"));
+        for (rank, line) in (0..).zip(merges) {
+            vocabulary.add_merge_line(rank, line);
+        }
 
         let mut added_tokens: Vec<Value> = Vec::new();
         if let Some(cfg_bytes) = tokenizer_config_json
@@ -555,7 +549,7 @@ impl Tokenizer {
             }
         }
 
-        let synthetic = serde_json::json!({
+        let root = serde_json::json!({
             "version": "1.0",
             "added_tokens": added_tokens,
             "normalizer": { "type": "NFC" },
@@ -581,15 +575,15 @@ impl Tokenizer {
                 "add_prefix_space": false,
                 "trim_offsets": false,
                 "use_regex": false
-            },
-            "model": {
-                "type": "BPE",
-                "vocab": vocab_val,
-                "merges": merges_arr
             }
         });
 
-        let tok = Self::from_json_value(&synthetic)?;
+        let tok = Self::from_document(Document {
+            root,
+            model: serde_json::json!({ "type": "BPE" }),
+            vocabulary,
+            scores,
+        })?;
         if let Some(cfg_bytes) = tokenizer_config_json {
             tok.with_hf_tokenizer_config_json(cfg_bytes)
         } else {
@@ -599,122 +593,34 @@ impl Tokenizer {
 
     /// Parse a HuggingFace `tokenizer.json` document from a JSON string.
     pub fn from_json_str(json_str: &str) -> Result<Self> {
-        let root: Value = serde_json::from_str(json_str)?;
-        Self::from_json_value(&root)
+        Self::from_document(serde_json::from_str(json_str)?)
     }
 
     /// Parse a HuggingFace `tokenizer.json` document from a [`serde_json::Value`].
     pub fn from_json_value(root: &Value) -> Result<Self> {
-        let model = root
-            .get("model")
-            .and_then(Value::as_object)
-            .ok_or_else(|| Error::Config("tokenizer.json missing `model` object".into()))?;
+        Self::from_document(Document::deserialize(root)?)
+    }
 
+    fn from_document(document: Document) -> Result<Self> {
+        let Document {
+            root,
+            model,
+            mut vocabulary,
+            mut scores,
+        } = document;
         let model_type = model
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let mut vocab = HashMap::new();
-        let mut id_to_token = HashMap::new();
-        let mut unigram_pieces: HashMap<String, (u32, f64)> = HashMap::new();
-        let mut unigram_max_bytes = 0usize;
-        let mut unigram_min_score = 0.0f64;
-        let mut has_unigram_scores = false;
-
-        match model.get("vocab") {
-            Some(Value::Object(map)) => {
-                for (tok, id_val) in map {
-                    let id = id_val.as_u64().ok_or_else(|| {
-                        Error::Config(format!("non-integer vocab id for token {tok:?}"))
-                    })?;
-                    let id = u32::try_from(id).map_err(|_| {
-                        Error::Config(format!("vocab id {id} overflows u32 for token {tok:?}"))
-                    })?;
-                    vocab.insert(tok.clone(), id);
-                    id_to_token.insert(id, tok.clone());
-                }
-            }
-            Some(Value::Array(items)) => {
-                // Unigram-style `[[token, score], ...]`.
-                for (idx, item) in items.iter().enumerate() {
-                    if let Some(pair) = item.as_array()
-                        && let Some(tok) = pair.first().and_then(Value::as_str)
-                    {
-                        let id = idx as u32;
-                        vocab.insert(tok.to_owned(), id);
-                        id_to_token.insert(id, tok.to_owned());
-                        if let Some(score) = pair.get(1).and_then(Value::as_f64) {
-                            if !has_unigram_scores || score < unigram_min_score {
-                                unigram_min_score = score;
-                                has_unigram_scores = true;
-                            }
-                            unigram_max_bytes = unigram_max_bytes.max(tok.len());
-                            // Keep first/best score if duplicate pieces appear.
-                            unigram_pieces
-                                .entry(tok.to_owned())
-                                .and_modify(|existing| {
-                                    if score > existing.1 {
-                                        *existing = (id, score);
-                                    }
-                                })
-                                .or_insert((id, score));
-                        }
-                    }
-                }
-            }
-            _ => {
-                return Err(Error::Config(
-                    "tokenizer.json `model.vocab` must be a map or array".into(),
-                ));
-            }
-        }
-
-        let mut bpe_sym_to_id: HashMap<String, u32> = HashMap::new();
-        let mut bpe_id_to_sym: Vec<String> = Vec::new();
-        let mut intern = |s: &str| -> u32 {
-            if let Some(&id) = bpe_sym_to_id.get(s) {
-                return id;
-            }
-            let id = bpe_id_to_sym.len() as u32;
-            bpe_sym_to_id.insert(s.to_owned(), id);
-            bpe_id_to_sym.push(s.to_owned());
-            id
-        };
-
-        let mut bpe_merges: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
-        if let Some(merge_arr) = model.get("merges").and_then(Value::as_array) {
-            for (rank, entry) in merge_arr.iter().enumerate() {
-                let pair = if let Some(line) = entry.as_str() {
-                    line.split_once(' ')
-                } else if let Some(arr) = entry.as_array()
-                    && arr.len() == 2
-                {
-                    arr[0].as_str().zip(arr[1].as_str())
-                } else {
-                    None
-                };
-                if let Some((a, b)) = pair {
-                    let a_id = intern(a);
-                    let b_id = intern(b);
-                    let mut merged = String::with_capacity(a.len() + b.len());
-                    merged.push_str(a);
-                    merged.push_str(b);
-                    let merged_id = intern(&merged);
-                    // Preserve the earliest (highest-priority) rank when duplicate merge lines occur.
-                    bpe_merges.entry((a_id, b_id)).or_insert((rank, merged_id));
-                }
-            }
-        }
-
         let kind = match model_type.as_str() {
             "bpe" => TokenizerKind::ByteLevelBpe,
             "wordpiece" => TokenizerKind::WordPiece,
             "unigram" => TokenizerKind::Unigram,
             "whitespace" => TokenizerKind::Whitespace,
-            _ if !bpe_merges.is_empty() => TokenizerKind::ByteLevelBpe,
-            _ if has_unigram_scores => TokenizerKind::Unigram,
+            _ if vocabulary.has_merges() => TokenizerKind::ByteLevelBpe,
+            _ if scores.lowest.is_some() => TokenizerKind::Unigram,
             _ => TokenizerKind::Whitespace,
         };
 
@@ -756,8 +662,7 @@ impl Tokenizer {
                     .get("normalized")
                     .and_then(Value::as_bool)
                     .unwrap_or(!special);
-                vocab.insert(content.to_owned(), id);
-                id_to_token.insert(id, content.to_owned());
+                vocabulary.set_token(content, id);
                 added_token_ids.insert(id);
                 if special {
                     special_token_ids.insert(id);
@@ -825,7 +730,7 @@ impl Tokenizer {
             .get("byte_fallback")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            || vocab.contains_key("<0x00>");
+            || vocabulary.id("<0x00>").is_some();
 
         let default_max_length = root
             .get("truncation")
@@ -838,7 +743,7 @@ impl Tokenizer {
             })
             .map(|n| n as usize);
 
-        let special = discover_special_tokens(root, model, &vocab, &id_to_token);
+        let special = discover_special_tokens(&root, &model, &vocabulary);
         for tok in [&special.bos, &special.eos, &special.pad, &special.unk]
             .into_iter()
             .flatten()
@@ -857,15 +762,15 @@ impl Tokenizer {
             // (which carry score 0.0 in T5's vocab array) never hijack normal text; explicit
             // added tokens are already matched by `split_added_tokens` prior to DP.
             for &sid in &special_token_ids {
-                if let Some(tok) = id_to_token.get(&sid) {
-                    unigram_pieces.remove(tok);
+                let token = vocabulary.token(sid);
+                if let Some(symbol) = token.and_then(|token| vocabulary.symbol(token)) {
+                    scores.remove(symbol);
                 }
             }
             Some(UnigramModel {
-                pieces: unigram_pieces,
-                max_piece_bytes: unigram_max_bytes.max(1),
                 unk_id,
-                unk_score: unigram_min_score - 10.0,
+                unk_score: scores.lowest.unwrap_or(0.0) - 10.0,
+                scores,
             })
         } else {
             None
@@ -878,11 +783,7 @@ impl Tokenizer {
             normalizer,
             pre_tokenizer,
             decoder_mode,
-            vocab: Arc::new(vocab),
-            id_to_token: Arc::new(id_to_token),
-            bpe_sym_to_id: Arc::new(bpe_sym_to_id),
-            bpe_id_to_sym: Arc::new(bpe_id_to_sym),
-            bpe_merges: Arc::new(bpe_merges),
+            vocabulary: Arc::new(vocabulary),
             unigram: unigram.map(Arc::new),
             added_raw: Arc::new(added_raw),
             added_normalized: Arc::new(added_normalized),
@@ -909,41 +810,15 @@ impl Tokenizer {
             ));
         }
 
-        let mut vocab = HashMap::with_capacity(meta.tokens.len());
-        let mut id_to_token = HashMap::with_capacity(meta.tokens.len());
+        let mut vocabulary = Vocabulary::default();
         for (idx, tok) in meta.tokens.iter().enumerate() {
             let id = u32::try_from(idx).map_err(|_| {
                 Error::Config(format!("GGUF vocab index {idx} overflows u32"))
             })?;
-            // Preserve first ID if duplicate placeholders exist, while always storing `id_to_token`.
-            vocab.entry(tok.clone()).or_insert(id);
-            id_to_token.insert(id, tok.clone());
+            vocabulary.add_token(tok, id);
         }
-
-        let mut bpe_sym_to_id: HashMap<String, u32> = HashMap::new();
-        let mut bpe_id_to_sym: Vec<String> = Vec::new();
-        let mut intern = |s: &str| -> u32 {
-            if let Some(&id) = bpe_sym_to_id.get(s) {
-                return id;
-            }
-            let id = bpe_id_to_sym.len() as u32;
-            bpe_sym_to_id.insert(s.to_owned(), id);
-            bpe_id_to_sym.push(s.to_owned());
-            id
-        };
-
-        let mut bpe_merges: HashMap<(u32, u32), (usize, u32)> =
-            HashMap::with_capacity(meta.merges.len());
-        for (rank, line) in meta.merges.iter().enumerate() {
-            if let Some((a, b)) = line.split_once(' ') {
-                let a_id = intern(a);
-                let b_id = intern(b);
-                let mut merged = String::with_capacity(a.len() + b.len());
-                merged.push_str(a);
-                merged.push_str(b);
-                let merged_id = intern(&merged);
-                bpe_merges.entry((a_id, b_id)).or_insert((rank, merged_id));
-            }
+        for (rank, line) in (0..).zip(&meta.merges) {
+            vocabulary.add_merge_line(rank, line);
         }
 
         let model_lc = meta.model.to_ascii_lowercase();
@@ -952,7 +827,7 @@ impl Tokenizer {
         let is_gemma_or_spm = model_lc == "gemma4"
             || model_lc == "gemma"
             || pre_lc.starts_with("gemma")
-            || (model_lc == "llama" && bpe_merges.is_empty());
+            || (model_lc == "llama" && !vocabulary.has_merges());
 
         let mut added_raw: Vec<AddedToken> = Vec::new();
         let mut added_token_ids = HashSet::new();
@@ -1034,7 +909,7 @@ impl Tokenizer {
                 ("<end_of_turn>", true),
             ];
             for &(tok, is_special) in KNOWN_SPECIAL {
-                if let Some(&id) = vocab.get(tok) {
+                if let Some(id) = vocabulary.id(tok) {
                     register_added(id, tok, is_special);
                 }
             }
@@ -1047,11 +922,11 @@ impl Tokenizer {
 
         let resolve_id_pair = |opt_id: Option<u32>, fallbacks: &[&str]| -> Option<(String, u32)> {
             if let Some(id) = opt_id
-                && let Some(tok) = id_to_token.get(&id)
+                && let Some(tok) = vocabulary.token(id)
             {
-                return Some((tok.clone(), id));
+                return Some((tok.to_owned(), id));
             }
-            lookup_any(&vocab, fallbacks)
+            lookup_any(&vocabulary, fallbacks)
         };
 
         let bos = resolve_id_pair(
@@ -1089,7 +964,7 @@ impl Tokenizer {
             register_added(pair.1, &pair.0, true);
         }
         if let Some(eot_id) = meta.eot_token_id
-            && let Some(tok) = id_to_token.get(&eot_id)
+            && let Some(tok) = vocabulary.token(eot_id)
         {
             register_added(eot_id, tok, true);
         }
@@ -1102,7 +977,7 @@ impl Tokenizer {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let byte_fallback = has_byte_type || vocab.contains_key("<0x00>");
+        let byte_fallback = has_byte_type || vocabulary.id("<0x00>").is_some();
 
         let (kind, normalizer, pre_tokenizer, decoder_mode, unigram) = if is_gemma_or_spm {
             let prepend_space = meta.add_space_prefix.unwrap_or(model_lc == "llama");
@@ -1124,23 +999,20 @@ impl Tokenizer {
                 replacement: '▁',
                 strip_leading_space: prepend_space,
             };
-            if bpe_merges.is_empty() && !meta.scores.is_empty() {
-                let mut pieces = HashMap::with_capacity(meta.tokens.len());
-                let mut max_piece_bytes = 1usize;
-                let mut min_score = 0.0_f64;
-                let mut has_min = false;
+            if !vocabulary.has_merges() && !meta.scores.is_empty() {
+                let mut scores = Scores::default();
                 for (idx, tok) in meta.tokens.iter().enumerate() {
                     let id = idx as u32;
                     if special_token_ids.contains(&id) {
                         continue;
                     }
-                    let sc = f64::from(meta.scores.get(idx).copied().unwrap_or(0.0));
-                    if !has_min || sc < min_score {
-                        min_score = sc;
-                        has_min = true;
+                    let score = f64::from(meta.scores.get(idx).copied().unwrap_or(0.0));
+                    // Of a token that is there twice, the first counts.
+                    if vocabulary.id(tok) == Some(id)
+                        && let Some(symbol) = vocabulary.symbol(tok)
+                    {
+                        scores.add(&vocabulary, symbol, id, score);
                     }
-                    max_piece_bytes = max_piece_bytes.max(tok.len());
-                    pieces.entry(tok.clone()).or_insert((id, sc));
                 }
                 let unk_id = special.unk.as_ref().map_or(0, |(_, id)| *id);
                 let pre_tok = PreTokenizerStep::Metaspace {
@@ -1154,10 +1026,9 @@ impl Tokenizer {
                     pre_tok,
                     decoder,
                     Some(UnigramModel {
-                        pieces,
-                        max_piece_bytes,
                         unk_id,
-                        unk_score: min_score - 10.0,
+                        unk_score: scores.lowest.unwrap_or(0.0) - 10.0,
+                        scores,
                     }),
                 )
             } else {
@@ -1215,11 +1086,7 @@ impl Tokenizer {
             normalizer,
             pre_tokenizer,
             decoder_mode,
-            vocab: Arc::new(vocab),
-            id_to_token: Arc::new(id_to_token),
-            bpe_sym_to_id: Arc::new(bpe_sym_to_id),
-            bpe_id_to_sym: Arc::new(bpe_id_to_sym),
-            bpe_merges: Arc::new(bpe_merges),
+            vocabulary: Arc::new(vocabulary),
             unigram: unigram.map(Arc::new),
             added_raw: Arc::new(added_raw),
             added_normalized: Arc::new(Vec::new()),
@@ -1239,18 +1106,15 @@ impl Tokenizer {
 
     /// Construct a lightweight fallback whitespace tokenizer directly from a token list.
     pub fn from_whitespace_vocab(tokens: &[&str]) -> Self {
-        let mut vocab = HashMap::new();
-        let mut id_to_token = HashMap::new();
-        for (idx, &tok) in tokens.iter().enumerate() {
-            let id = idx as u32;
-            vocab.insert(tok.to_owned(), id);
-            id_to_token.insert(id, tok.to_owned());
+        let mut vocabulary = Vocabulary::default();
+        for (id, tok) in (0..).zip(tokens) {
+            vocabulary.set_token(tok, id);
         }
         let special = SpecialTokens {
-            bos: lookup_any(&vocab, &["<s>", "<|startoftext|>", "[CLS]"]),
-            eos: lookup_any(&vocab, &["</s>", "<|endoftext|>", "[SEP]"]),
-            pad: lookup_any(&vocab, &["<pad>", "[PAD]"]),
-            unk: lookup_any(&vocab, &["<unk>", "[UNK]"]),
+            bos: lookup_any(&vocabulary, &["<s>", "<|startoftext|>", "[CLS]"]),
+            eos: lookup_any(&vocabulary, &["</s>", "<|endoftext|>", "[SEP]"]),
+            pad: lookup_any(&vocabulary, &["<pad>", "[PAD]"]),
+            unk: lookup_any(&vocabulary, &["<unk>", "[UNK]"]),
             add_bos_default: false,
             add_eos_default: false,
         };
@@ -1267,11 +1131,7 @@ impl Tokenizer {
             normalizer: None,
             pre_tokenizer: PreTokenizerStep::WhitespaceSplit,
             decoder_mode: DecoderMode::Plain,
-            vocab: Arc::new(vocab),
-            id_to_token: Arc::new(id_to_token),
-            bpe_sym_to_id: Arc::new(HashMap::new()),
-            bpe_id_to_sym: Arc::new(Vec::new()),
-            bpe_merges: Arc::new(HashMap::new()),
+            vocabulary: Arc::new(vocabulary),
             unigram: None,
             added_raw: Arc::new(Vec::new()),
             added_normalized: Arc::new(Vec::new()),
@@ -1294,7 +1154,7 @@ impl Tokenizer {
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.vocab.len()
+        self.vocabulary.len()
     }
 
     pub fn special_tokens(&self) -> &SpecialTokens {
@@ -1310,11 +1170,11 @@ impl Tokenizer {
     }
 
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.vocab.get(token).copied()
+        self.vocabulary.id(token)
     }
 
     pub fn id_to_token(&self, id: u32) -> Option<&str> {
-        self.id_to_token.get(&id).map(String::as_str)
+        self.vocabulary.token(id)
     }
 
     /// Encode text into raw token IDs without BOS/EOS, truncation, or padding.
@@ -1465,7 +1325,7 @@ impl Tokenizer {
     }
 
     pub fn decode_token_bytes(&self, id: u32) -> Option<Vec<u8>> {
-        let piece = self.id_to_token.get(&id)?.as_str();
+        let piece = self.vocabulary.token(id)?;
         if self.added_token_ids.contains(&id) { return Some(piece.as_bytes().to_vec()); }
         match (self.kind, self.decoder_mode) {
             (TokenizerKind::ByteLevelBpe, DecoderMode::ByteLevel) => {
@@ -1492,7 +1352,7 @@ impl Tokenizer {
             if skip_special && self.special_token_ids.contains(&id) { continue; }
             let Some(tb) = self.decode_token_bytes(id) else { continue };
             if self.kind == TokenizerKind::WordPiece {
-                let p = self.id_to_token.get(&id).map_or("", String::as_str);
+                let p = self.vocabulary.token(id).unwrap_or("");
                 if !(!self.continuing_subword_prefix.is_empty() && p.starts_with(&self.continuing_subword_prefix)) && !bytes.is_empty() { bytes.push(b' '); }
             } else if word_join && !bytes.is_empty() { bytes.push(b' '); }
             bytes.extend_from_slice(&tb);
@@ -1544,7 +1404,7 @@ impl Tokenizer {
         if symbols.is_empty() {
             return;
         }
-        if symbols.len() == 1 || self.bpe_merges.is_empty() {
+        if symbols.len() == 1 || !self.vocabulary.has_merges() {
             for tok in symbols {
                 self.push_token_or_fallback(tok, out);
             }
@@ -1553,7 +1413,7 @@ impl Tokenizer {
 
         #[derive(Clone, Copy)]
         struct Node {
-            /// Interned ID in `self.bpe_id_to_sym`, or `None` if uninterned (refer to `orig_idx`).
+            /// Its number in the vocabulary, or `None` if it isn't there (refer to `orig_idx`).
             sym: Option<u32>,
             orig_idx: usize,
             prev: Option<usize>,
@@ -1566,7 +1426,7 @@ impl Tokenizer {
         let mut nodes: Vec<Node> = Vec::with_capacity(n);
         for (i, s) in symbols.iter().enumerate() {
             nodes.push(Node {
-                sym: self.bpe_sym_to_id.get(s.as_str()).copied(),
+                sym: self.vocabulary.symbol(s),
                 orig_idx: i,
                 prev: i.checked_sub(1),
                 next: if i + 1 < n { Some(i + 1) } else { None },
@@ -1576,10 +1436,10 @@ impl Tokenizer {
         }
 
         // Min-heap ordered by `(rank, left_idx, left_ver, right_ver)` so ties break left-to-right.
-        let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::new();
+        let mut heap: BinaryHeap<Reverse<(u32, usize, u32, u32)>> = BinaryHeap::new();
         for i in 0..n.saturating_sub(1) {
             if let (Some(a), Some(b)) = (nodes[i].sym, nodes[i + 1].sym)
-                && let Some(&(rank, _)) = self.bpe_merges.get(&(a, b))
+                && let Some((rank, _)) = self.vocabulary.merge(a, b)
             {
                 heap.push(Reverse((rank, i, 0, 0)));
             }
@@ -1600,7 +1460,7 @@ impl Tokenizer {
             let (Some(a), Some(b)) = (left.sym, right.sym) else {
                 continue;
             };
-            let Some(&(_cur_rank, merged_sym)) = self.bpe_merges.get(&(a, b)) else {
+            let Some((_cur_rank, merged_sym)) = self.vocabulary.merge(a, b) else {
                 continue;
             };
 
@@ -1617,14 +1477,14 @@ impl Tokenizer {
             if let Some(prev_idx) = nodes[left_idx].prev
                 && nodes[prev_idx].alive
                 && let Some(prev_sym) = nodes[prev_idx].sym
-                && let Some(&(r, _)) = self.bpe_merges.get(&(prev_sym, merged_sym))
+                && let Some((r, _)) = self.vocabulary.merge(prev_sym, merged_sym)
             {
                 heap.push(Reverse((r, prev_idx, nodes[prev_idx].version, new_lv)));
             }
             if let Some(after_idx) = next_after
                 && nodes[after_idx].alive
                 && let Some(after_sym) = nodes[after_idx].sym
-                && let Some(&(r, _)) = self.bpe_merges.get(&(merged_sym, after_sym))
+                && let Some((r, _)) = self.vocabulary.merge(merged_sym, after_sym)
             {
                 heap.push(Reverse((r, left_idx, new_lv, nodes[after_idx].version)));
             }
@@ -1635,7 +1495,7 @@ impl Tokenizer {
             let node = nodes[idx];
             if node.alive {
                 let tok = match node.sym {
-                    Some(id) => self.bpe_id_to_sym[id as usize].as_str(),
+                    Some(symbol) => self.vocabulary.text(symbol),
                     None => symbols[node.orig_idx].as_str(),
                 };
                 self.push_token_or_fallback(tok, out);
@@ -1646,7 +1506,7 @@ impl Tokenizer {
 
     fn encode_wordpiece_segment(&self, text: &str, out: &mut Vec<u32>) {
         for word in split_whitespace_and_punct(text) {
-            if let Some(&id) = self.vocab.get(word) {
+            if let Some(id) = self.vocabulary.id(word) {
                 out.push(id);
                 continue;
             }
@@ -1670,7 +1530,7 @@ impl Tokenizer {
                     } else {
                         piece
                     };
-                    if let Some(&id) = self.vocab.get(&candidate) {
+                    if let Some(id) = self.vocabulary.id(&candidate) {
                         matched = Some((id, end));
                         break;
                     }
@@ -1725,7 +1585,7 @@ impl Tokenizer {
             if !cur_score.is_finite() {
                 continue;
             }
-            let mut max_end = (i + model.max_piece_bytes).min(n);
+            let mut max_end = (i + model.scores.longest.max(1)).min(n);
             while max_end > i && !piece.is_char_boundary(max_end) {
                 max_end -= 1;
             }
@@ -1736,7 +1596,8 @@ impl Tokenizer {
             for (rel_idx, next_ch) in rest.char_indices() {
                 let end = i + rel_idx + next_ch.len_utf8();
                 let sub = &piece[i..end];
-                if let Some(&(id, score)) = model.pieces.get(sub) {
+                let symbol = self.vocabulary.symbol(sub);
+                if let Some((id, score)) = symbol.and_then(|symbol| model.scores.get(symbol)) {
                     if end == ch_end {
                         has_single_char_match = true;
                     }
@@ -1780,7 +1641,7 @@ impl Tokenizer {
                     let mut byte_ids = Vec::with_capacity(sub.len());
                     for &b in sub.as_bytes() {
                         let hex_tok = format!("<0x{b:02X}>");
-                        if let Some(&bid) = self.vocab.get(&hex_tok) {
+                        if let Some(bid) = self.vocabulary.id(&hex_tok) {
                             byte_ids.push(bid);
                         } else {
                             all_found = false;
@@ -1806,9 +1667,9 @@ impl Tokenizer {
 
     fn encode_whitespace_segment(&self, text: &str, out: &mut Vec<u32>) {
         for word in text.split_whitespace() {
-            if let Some(&id) = self.vocab.get(word) {
+            if let Some(id) = self.vocabulary.id(word) {
                 out.push(id);
-            } else if let Some(&id) = self.vocab.get(&word.to_lowercase()) {
+            } else if let Some(id) = self.vocabulary.id(&word.to_lowercase()) {
                 out.push(id);
             } else {
                 self.push_token_or_fallback(word, out);
@@ -1817,7 +1678,7 @@ impl Tokenizer {
     }
 
     fn push_token_or_fallback(&self, token: &str, out: &mut Vec<u32>) {
-        if let Some(&id) = self.vocab.get(token) {
+        if let Some(id) = self.vocabulary.id(token) {
             out.push(id);
             return;
         }
@@ -1826,7 +1687,7 @@ impl Tokenizer {
             let mut byte_ids = Vec::with_capacity(token.len());
             for &b in token.as_bytes() {
                 let hex_tok = format!("<0x{b:02X}>");
-                if let Some(&id) = self.vocab.get(&hex_tok) {
+                if let Some(id) = self.vocabulary.id(&hex_tok) {
                     byte_ids.push(id);
                 } else {
                     all_found = false;
@@ -3173,12 +3034,7 @@ fn decode_base64_minimal(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn discover_special_tokens(
-    root: &Value,
-    model: &serde_json::Map<String, Value>,
-    vocab: &HashMap<String, u32>,
-    id_to_token: &HashMap<u32, String>,
-) -> SpecialTokens {
+fn discover_special_tokens(root: &Value, model: &Value, vocabulary: &Vocabulary) -> SpecialTokens {
     let mut special = SpecialTokens::default();
 
     // 1. Post-processor explicit BOS/EOS declarations (`TemplateProcessing` / `RobertaProcessing`).
@@ -3191,22 +3047,22 @@ fn discover_special_tokens(
                 .get("pad_id")
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
-                .or_else(|| vocab.get(tok).copied())
+                .or_else(|| vocabulary.id(tok))
         {
             special.pad = Some((tok.to_owned(), id));
         } else if let Some(id) = pad
             .get("pad_id")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
-            && let Some(tok) = id_to_token.get(&id)
+            && let Some(tok) = vocabulary.token(id)
         {
-            special.pad = Some((tok.clone(), id));
+            special.pad = Some((tok.to_owned(), id));
         }
     }
 
     // 3. Model `unk_token` or Unigram integer `unk_id`.
     if let Some(unk_tok) = model.get("unk_token").and_then(Value::as_str)
-        && let Some(&id) = vocab.get(unk_tok)
+        && let Some(id) = vocabulary.id(unk_tok)
     {
         special.unk = Some((unk_tok.to_owned(), id));
     } else if let Some(unk_id) = model
@@ -3214,23 +3070,20 @@ fn discover_special_tokens(
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
     {
-        let tok = id_to_token
-            .get(&unk_id)
-            .cloned()
-            .unwrap_or_else(|| "<unk>".to_owned());
-        special.unk = Some((tok, unk_id));
+        let tok = vocabulary.token(unk_id).unwrap_or("<unk>");
+        special.unk = Some((tok.to_owned(), unk_id));
     }
 
     // 4. Fallback well-known special token names across CLIP, GPT-2, Qwen, Mistral, BERT.
     if special.bos.is_none() {
         special.bos = lookup_any(
-            vocab,
+            vocabulary,
             &["<|startoftext|>", "<s>", "<|bos|>", "<bos>", "[CLS]"],
         );
     }
     if special.eos.is_none() {
         special.eos = lookup_any(
-            vocab,
+            vocabulary,
             &[
                 "<|endoftext|>",
                 "</s>",
@@ -3242,10 +3095,10 @@ fn discover_special_tokens(
         );
     }
     if special.pad.is_none() {
-        special.pad = lookup_any(vocab, &["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]);
+        special.pad = lookup_any(vocabulary, &["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]);
     }
     if special.unk.is_none() {
-        special.unk = lookup_any(vocab, &["<unk>", "[UNK]", "<|unk|>"]);
+        special.unk = lookup_any(vocabulary, &["<unk>", "[UNK]", "<|unk|>"]);
     }
 
     special
@@ -3347,9 +3200,9 @@ fn lookup_template_special(
     Some((tok.to_owned(), id))
 }
 
-fn lookup_any(vocab: &HashMap<String, u32>, candidates: &[&str]) -> Option<(String, u32)> {
+fn lookup_any(vocabulary: &Vocabulary, candidates: &[&str]) -> Option<(String, u32)> {
     for &name in candidates {
-        if let Some(&id) = vocab.get(name) {
+        if let Some(id) = vocabulary.id(name) {
             return Some((name.to_owned(), id));
         }
     }
@@ -4111,7 +3964,7 @@ mod tests {
             "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
             "model": {
                 "type": "BPE",
-                "vocab": &*qwen_tok.vocab,
+                "vocab": qwen_tok.vocabulary.tokens().collect::<HashMap<_, _>>(),
                 "merges": [
                     ["1", "9"], ["19", "2"], ["192", "0"],
                     ["H", "e"], ["He", "l"], ["Hel", "l"], ["Hell", "o"], ["\"", "Hello"],
