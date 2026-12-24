@@ -303,12 +303,15 @@ fn failed(why: &str) -> Error {
 }
 
 /// `talk` summed up by its own model. `run` answers one input of its function with the run's result. None: there's nothing older than
-/// what should stay as it is.
+/// what should stay as it is, or its next question doesn't fit by itself.
 pub(crate) async fn compact<'a>(mut talk: Talk<'a>, run: &'a (dyn Fn(Map<String, Value>) -> BoxFuture<'a, Result<Value, Error>> + Send + Sync)) -> Result<Option<Compacted>, Error> {
     let length = |field: &str| talk.input.get(field).map_or(0, |held| held.as_str().map_or_else(|| held.to_string().len(), str::len)) as u64;
     let mut scale = Scale { fixed: length("system") + length("tools"), each: 1.0, limit: talk.room.limit, reads: talk.reads };
     let next = talk.next.as_ref().map_or(0, weight);
     scale.each = talk.room.tokens as f64 / (scale.whole(&talk.messages) + next).max(1) as f64;
+    if scale.of(scale.fixed + next) >= scale.limit {
+        return Ok(None);
+    }
     let mut held = std::mem::take(&mut talk.messages);
     let mut done: Option<Compacted> = None;
     let mut again = false;
