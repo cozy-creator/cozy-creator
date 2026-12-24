@@ -93,6 +93,9 @@ pub struct GpuStatusOverlay {
     pub warm_models: Vec<String>,
     #[serde(default)]
     pub telemetry_reported: bool,
+    /// The driver says what other programs hold.
+    #[serde(default)]
+    pub others_told: bool,
     /// A residency report from this worker, distinct from a driver-only refresh.
     #[serde(default)]
     pub worker_reported: bool,
@@ -100,6 +103,16 @@ pub struct GpuStatusOverlay {
     pub busy: bool,
     #[serde(default)]
     pub host_ram_used_bytes: u64,
+}
+
+/// One GPU's memory as the driver told it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FreeMemory {
+    /// Just before the driver was asked.
+    pub(crate) asked: std::time::Instant,
+    pub(crate) free: u64,
+    /// What other programs than its worker hold; none: the driver doesn't say.
+    pub(crate) others: Option<u64>,
 }
 
 /// Canonical sorted GPU UUID tuple identifying a lazy per-gang NCCL communicator (`cl-1444`).
@@ -239,6 +252,9 @@ pub struct JobSpec {
     /// What it starts with when every GPU in service is idle and has less than that; none: it waits.
     #[serde(default)]
     pub least_vram_bytes: Option<u64>,
+    /// What its worker said each of its GPUs must have for it, once one refused it for less.
+    #[serde(default)]
+    pub needs_vram_bytes: Option<u64>,
     /// Uncapped per-rank VRAM demand (weights + KV cache / activation & runtime overhead).
     #[serde(default)]
     pub concurrent_vram_bytes: u64,
@@ -286,6 +302,7 @@ impl Default for JobSpec {
             cold_load_ms: 0,
             per_rank_vram_bytes: 0,
             least_vram_bytes: None,
+            needs_vram_bytes: None,
             concurrent_vram_bytes: 0,
             per_rank_host_ram_bytes: 0,
             per_rank_host_ram_credit_bytes: 0,
@@ -376,6 +393,9 @@ pub enum Event {
         gpu: PhysicalGpuId,
         worker_incarnation: u64,
         nvml_free_bytes: Option<u64>,
+        /// What other programs hold; none: the driver doesn't say.
+        #[serde(default)]
+        others_bytes: Option<u64>,
         #[serde(default)]
         clear_reclaimable: bool,
     },

@@ -92,6 +92,8 @@ pub struct ServerConfig {
     pub target_arch_explicit: bool,
     pub transport_challenge: String,
     pub root: Option<PathBuf>,
+    /// Optional TensorFS store directory (`--tensorfs-store`), matching Engine's checkpoint store.
+    pub tensorfs_store: Option<PathBuf>,
     pub kernel_cache: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
     /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
@@ -126,6 +128,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("target_arch", &self.target_arch)
             .field("target_arch_explicit", &self.target_arch_explicit)
             .field("root", &self.root)
+            .field("tensorfs_store", &self.tensorfs_store)
             .field("kernel_cache", &self.kernel_cache)
             .field("sidecar_path", &self.sidecar_path)
             .field("wasm_module", &self.wasm_module)
@@ -150,6 +153,7 @@ impl Default for ServerConfig {
             target_arch_explicit: false,
             transport_challenge: String::new(),
             root: None,
+            tensorfs_store: None,
             kernel_cache: None,
             sidecar_path: None,
             host_ram_budget_bytes: None,
@@ -161,6 +165,33 @@ impl Default for ServerConfig {
             verify_plan: false,
         }
     }
+}
+
+impl ServerConfig {
+    /// Configured TensorFS store root (`--tensorfs-store`), falling back to `--root` when set.
+    pub fn store_root(&self) -> Option<&Path> {
+        self.tensorfs_store.as_deref().or(self.root.as_deref())
+    }
+}
+
+/// Resolve `(source_store, output_store)` for `quantize::execute`.
+///
+/// Engine passes `--tensorfs-store` at worker launch (e.g. `/var/lib/tensorfs`) and may also
+/// specify a per-invoke `Invoke.store`. Falling back to `None` writes quantized blobs to
+/// `$HOME/.cache/tensorfs`, where Engine's `checkpoint_item` publish cannot find them.
+fn quantize_store_paths<'a>(
+    config: &'a ServerConfig,
+    invoke_store: Option<&'a Path>,
+) -> (Option<&'a Path>, Option<&'a Path>) {
+    let source_store = config
+        .tensorfs_store
+        .as_deref()
+        .or(invoke_store)
+        .or(config.root.as_deref());
+    let output_store = invoke_store
+        .or(config.tensorfs_store.as_deref())
+        .or(config.root.as_deref());
+    (source_store, output_store)
 }
 
 #[derive(Serialize)]
@@ -1717,6 +1748,7 @@ pub struct ExecutorSession {
     start_display_limit: Vec<u64>,
     shared_gpu: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
+    places: Places,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared: Arc<Mutex<PreparedState>>,
     requested_attention_pins: BTreeMap<String, String>,
@@ -1819,7 +1851,7 @@ impl ExecutorSession {
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: devices.clone(),
             vram_budget_bytes,
-            root: config.root.clone(),
+            root: config.store_root().map(Path::to_path_buf),
         };
         let vram_authority = worker_state.vram_authority();
         let prepared = Arc::new(Mutex::new(PreparedState::default()));
@@ -1842,6 +1874,7 @@ impl ExecutorSession {
             start_display_limit: Vec::new(),
             shared_gpu: false,
             constructions: BTreeMap::new(),
+            places: Places::default(),
             weightless_constructions: BTreeMap::new(),
             prepared,
             requested_attention_pins: BTreeMap::new(),
@@ -1923,7 +1956,7 @@ impl ExecutorSession {
     ) -> io::Result<()> {
         let t0 = Instant::now();
         let req_id = invoke.request_id.clone();
-        let (worker_state, answering) = (Arc::clone(&self.worker_state), Arc::clone(&self.active_llm_tasks));
+        let (worker_state, answering, places) = (Arc::clone(&self.worker_state), Arc::clone(&self.active_llm_tasks), self.places.clone());
         let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
         let send_final = |mut frame: Frame| -> io::Result<()> {
             if frame.request_id.is_empty() && !req_id.is_empty() {
@@ -1932,7 +1965,7 @@ impl ExecutorSession {
             // Whoever places it again goes by what is free now.
             if frame.needs_free_bytes.is_some() {
                 let last = *answering.0.lock().unwrap_or_else(|e| e.into_inner()) == 0;
-                ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &sink, last);
+                ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &places, &sink, last);
             }
             let mut w = FrameSinkWriter(Arc::clone(&sink));
             write_frame(&mut w, &frame)
@@ -2333,6 +2366,7 @@ impl ExecutorSession {
         };
         let active_llm_guard = ActiveLlmTaskGuard::enter(Arc::clone(&self.active_llm_tasks));
         let report_dev = first_device_ordinal(&self.devices).unwrap_or(0);
+        let places = self.places.clone();
         let thread_name = format!(
             "cozy-llm-inv-{}",
             req_id.chars().take(16).collect::<String>()
@@ -2398,7 +2432,7 @@ impl ExecutorSession {
             let mut output = BeforeFirstWrite {
                 inner: FrameSinkWriter(Arc::clone(&thread_sink)),
                 before: Some(|| {
-                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &thread_sink, false);
+                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &places, &thread_sink, false);
                 }),
             };
             let mut run_ctx = RunCtx::new(
@@ -2492,7 +2526,7 @@ impl ExecutorSession {
             active_guard.finish(|last| {
                 // A poisoned worker's reply says so itself.
                 if frame.poisoned.is_empty() {
-                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &thread_sink, last);
+                    ActiveYieldRegistry::emit_residency_to_sink(&worker_state, report_dev, &places, &thread_sink, last);
                 }
                 let _ = write_frame(&mut sink_writer, &frame);
             });
@@ -2519,52 +2553,8 @@ impl ExecutorSession {
     /// Emitted on `Map` and `Invoke` replies so Engine immediately learns about in-process
     /// VRAM -> Host RAM demotions, Cold/NVMe evictions, and multi-GPU Ulysses gang quiesce.
     pub fn snapshot_resident_models(&self) -> Vec<ResidentModel> {
-        let mut entries: BTreeMap<(u32, String), ResidencyTier> = BTreeMap::new();
-
-        // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
-        for ctx in self.vram_authority.device_contexts() {
-            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else {
-                continue;
-            };
-            for rec in ctx.models() {
-                let tier = match rec.residency {
-                    ModelResidencyTier::Gpu => ResidencyTier::Gpu,
-                    ModelResidencyTier::HostRam => ResidencyTier::Ram,
-                    ModelResidencyTier::Cold => ResidencyTier::Cold,
-                };
-                entries.insert((gpu, rec.name), tier);
-            }
-        }
-
-        // 2. Overlay this lane's own loaded constructions (ensuring non-CUDA builds and immediate
-        //    post-`Map`/post-`Invoke` transitions are reflected accurately without downgrading
-        //    sibling lanes on the same GPU).
         let session_devs = parse_all_cuda_devices(&self.devices);
-        for (name, c) in &self.constructions {
-            let tier = match c.warm_runner.residency() {
-                Some(WarmResidency::Gpu) => ResidencyTier::Gpu,
-                Some(WarmResidency::HostRam) => ResidencyTier::Ram,
-                None => ResidencyTier::Cold,
-            };
-            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-            let engine_devs: Vec<i32> = c
-                .warm_runner
-                .resident_engines()
-                .iter()
-                .map(|e| e.device_ordinal())
-                .collect();
-            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-            let engine_devs: Vec<i32> = Vec::new();
-            let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
-            let target_devs =
-                construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
-            for dev in target_devs {
-                let Ok(gpu) = u32::try_from(dev) else {
-                    continue;
-                };
-                entries.insert((gpu, name.clone()), tier);
-            }
-        }
+        let mut models = self.places.resident(&self.vram_authority, &session_devs);
         // Keep weightless & WASM constructions represented at `Cold` so Engine knows they remain
         // loaded in this executor (no redundant `Command::Load`) without reporting GPU/Host VRAM.
         for name in self
@@ -2576,21 +2566,20 @@ impl ExecutorSession {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                entries
-                    .entry((gpu, name.clone()))
-                    .or_insert(ResidencyTier::Cold);
+                if !models
+                    .iter()
+                    .any(|m| m.gpu == gpu && m.construction == *name)
+                {
+                    models.push(ResidentModel {
+                        construction: name.clone(),
+                        gpu,
+                        tier: ResidencyTier::Cold,
+                        ..ResidentModel::default()
+                    });
+                }
             }
         }
-
-        entries
-            .into_iter()
-            .map(|((gpu, construction), tier)| ResidentModel {
-                construction,
-                gpu,
-                tier,
-                needs_load: false,
-            })
-            .collect()
+        models
     }
 
     fn ensure_external_vram_donor_registered(&mut self) {
@@ -2780,7 +2769,7 @@ impl ExecutorSession {
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
             vram_budget_bytes: self.vram_budget_bytes,
-            root: self.config.root.clone(),
+            root: self.config.store_root().map(Path::to_path_buf),
         });
     }
 
@@ -3880,7 +3869,7 @@ impl ExecutorSession {
 
         for (idx, binding) in bindings.iter().enumerate() {
             let slot_name = binding_slot_name(binding, idx);
-            let ck = match open_binding_checkpoint(binding, &slot_name, self.config.root.as_deref())
+            let ck = match open_binding_checkpoint(binding, &slot_name, self.config.store_root())
             {
                 Ok(ck) => Arc::new(
                     ck.with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
@@ -4019,7 +4008,9 @@ impl ExecutorSession {
                             .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
                         text_encoder_binding = Some((
                             PathBuf::from(&binding.snapshot),
-                            store_path.clone().or_else(|| self.config.root.clone()),
+                            store_path
+                                .clone()
+                                .or_else(|| self.config.store_root().map(Path::to_path_buf)),
                             comp_name,
                         ));
                         text_encoder_model_name = if !binding.model.trim().is_empty() {
@@ -4301,7 +4292,7 @@ impl ExecutorSession {
             tokenizer,
             tokenizer_2,
             slots,
-            store_root: self.config.root.clone(),
+            store_root: self.config.store_root().map(Path::to_path_buf),
             warm_runner: Arc::new(ConstructionWarmCache::new()),
         };
         // Share warm base-checkpoint `ConstructionWarmCache` across constructions that share the
@@ -4323,6 +4314,14 @@ impl ExecutorSession {
                 "reusing shared base-checkpoint ConstructionWarmCache across adapter/LoRA construction"
             );
         }
+        self.places
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                load.construction.clone(),
+                Arc::downgrade(&loaded.warm_runner),
+            );
         self.constructions.insert(load.construction.clone(), loaded);
         // Live `varena::select_regime` invocation on EVERY model load (`var-043`, Codex #11).
         let loaded_ref = &self.constructions[&load.construction];
@@ -5742,10 +5741,20 @@ impl ExecutorSession {
         } else {
             parse_all_cuda_devices(&self.devices)
         };
+        #[cfg(feature = "cuda")]
+        let gpu_free_mib: Vec<_> = session_devs.iter().map(|&dev| varena::query_nvml_free_bytes(dev).map(|free| free >> 20)).collect();
+        #[cfg(not(feature = "cuda"))]
+        let gpu_free_mib = Vec::<Option<u64>>::new();
+        tracing::info!(?constructions, ?gpu_free_mib, "releasing loaded models: Engine asked");
         let mut removed_owners: Vec<String> = Vec::new();
         for name in constructions {
             self.worker_state.release_construction_leases(name);
             self.prewarm.release(name);
+            self.places
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(name);
             if let Some(loaded) = self.constructions.remove(name) {
                 let still_shared = self
                     .constructions
@@ -5831,6 +5840,8 @@ impl ExecutorSession {
                 "released pinned host weight slabs on Command::Release"
             );
         }
+        // The allocator would keep what was freed until something allocates again, and an idle worker doesn't (cr-514).
+        platform::heap::give_back();
     }
 
     fn on_map(&mut self, map: executor_api::Map) -> Frame {
@@ -5885,6 +5896,7 @@ impl ExecutorSession {
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
                 let outcome = loaded.demote_warm_runner_to_ram(!any_other_gpu);
+                tracing::info!(construction = %map.construction, ?outcome, "moving a loaded model off the GPU: Engine asked for it in RAM");
                 match outcome {
                     WarmDemoteOutcome::EvictedToCold(dev) => Some(dev),
                     WarmDemoteOutcome::DemotedToHostRam(_)
@@ -6343,13 +6355,15 @@ impl ExecutorSession {
                 .get(&prep.req.lane)
                 .copied()
                 .unwrap_or(u64::MAX);
+            let (source_store, output_store) =
+                quantize_store_paths(&self.config, invoke.store.as_deref());
             let quant_res = quantize::execute(
                 &invoke.request_id,
                 &prep.req,
                 construction_iface.as_ref(),
                 source_ref,
-                self.config.root.as_deref(),
-                invoke.store.as_deref(),
+                source_store,
+                output_store,
                 invoke.tensorfs.as_ref(),
                 max_new_bytes,
                 Arc::clone(&prep.cancelled),
@@ -10265,6 +10279,72 @@ fn compute_reported_reclaimable_and_pinned_vram(
     }
 }
 
+/// The models a session has loaded, for all who report where each of them is now: the session, and each chat's thread
+/// once its model is on the GPU and when it ends.
+#[derive(Clone, Default)]
+struct Places(Arc<Mutex<BTreeMap<String, std::sync::Weak<ConstructionWarmCache>>>>);
+
+impl Places {
+    fn resident(&self, authority: &GpuMemoryAuthority, session_devs: &[i32]) -> Vec<ResidentModel> {
+        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool)> = BTreeMap::new();
+
+        // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
+        for ctx in authority.device_contexts() {
+            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else {
+                continue;
+            };
+            for rec in ctx.models() {
+                let tier = match rec.residency {
+                    ModelResidencyTier::Gpu => ResidencyTier::Gpu,
+                    ModelResidencyTier::HostRam => ResidencyTier::Ram,
+                    ModelResidencyTier::Cold => ResidencyTier::Cold,
+                };
+                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram));
+            }
+        }
+
+        // 2. Overlay this lane's own loaded constructions (ensuring non-CUDA builds and immediate
+        //    post-`Map`/post-`Invoke` transitions are reflected accurately without downgrading
+        //    sibling lanes on the same GPU).
+        for (name, cache) in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let Some(cache) = cache.upgrade() else {
+                continue;
+            };
+            let tier = match cache.residency() {
+                Some(WarmResidency::Gpu) => ResidencyTier::Gpu,
+                Some(WarmResidency::HostRam) => ResidencyTier::Ram,
+                None => ResidencyTier::Cold,
+            };
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            let engine_devs: Vec<i32> = cache
+                .resident_engines()
+                .iter()
+                .map(|e| e.device_ordinal())
+                .collect();
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+            let engine_devs: Vec<i32> = Vec::new();
+            let cached_key_dev = cache.cached_key().map(|k| k.device);
+            for dev in construction_target_devices(&engine_devs, cached_key_dev, session_devs) {
+                let Ok(gpu) = u32::try_from(dev) else {
+                    continue;
+                };
+                entries.insert((gpu, name.clone()), (tier, cache.holds_ram()));
+            }
+        }
+
+        entries
+            .into_iter()
+            .map(|((gpu, construction), (tier, holds_ram))| ResidentModel {
+                construction,
+                gpu,
+                tier,
+                holds_ram,
+                ..ResidentModel::default()
+            })
+            .collect()
+    }
+}
+
 /// What the driver has free on `primary_dev`, what this worker can give back there and what it can't, and whether it is poisoned.
 fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) -> (u64, u64, u64, bool) {
     #[cfg(feature = "cuda")]
@@ -10305,10 +10385,11 @@ fn device_memory(worker_state: &WorkerState, primary_dev: i32, quiescent: bool) 
     }
 }
 
-/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for.
+/// `Frame::needs_free_bytes` of a request that `gpu_id` had `shortfall_bytes` too little for: at least 64 MiB more than it had.
 fn needs_free_bytes(worker_state: &WorkerState, gpu_id: i32, shortfall_bytes: u64) -> Option<u64> {
     let (free, reclaimable, _, poisoned) = device_memory(worker_state, gpu_id, true);
-    (!poisoned && free > 0).then(|| free.saturating_add(reclaimable).saturating_add(shortfall_bytes))
+    let limit = worker_state.vram_authority().device(gpu_id).and_then(|on| on.snapshot().software_cap_bytes).unwrap_or(u64::MAX);
+    (!poisoned && free > 0).then(|| free.saturating_add(reclaimable).min(limit).saturating_add(shortfall_bytes.max(64 << 20)))
 }
 
 fn build_residency_report_frame(
@@ -10619,20 +10700,19 @@ impl ActiveYieldRegistry {
         guard.latch_pending_clean_yield(request_id, attempt_id);
     }
 
-    fn emit_residency_to_sink(ws: &WorkerState, local_device: i32, sink: &Arc<dyn FrameSink>, quiescent: bool) {
-        let mut models = Vec::new();
-        for ctx in ws.vram_authority().device_contexts() {
-            let Ok(gpu) = u32::try_from(ctx.gpu_id()) else { continue };
-            for rec in ctx.models() {
-                let tier = match rec.residency {
-                    ModelResidencyTier::Gpu => ResidencyTier::Gpu,
-                    ModelResidencyTier::HostRam => ResidencyTier::Ram,
-                    ModelResidencyTier::Cold => ResidencyTier::Cold,
-                };
-                models.push(ResidentModel { construction: rec.name, gpu, tier, ..ResidentModel::default() });
-            }
-        }
-        let frame = build_residency_report_frame(ws, local_device, models, quiescent);
+    fn emit_residency_to_sink(
+        ws: &WorkerState,
+        local_device: i32,
+        places: &Places,
+        sink: &Arc<dyn FrameSink>,
+        quiescent: bool,
+    ) {
+        let frame = build_residency_report_frame(
+            ws,
+            local_device,
+            places.resident(&ws.vram_authority(), &[local_device]),
+            quiescent,
+        );
         if let Ok(val) = serde_json::to_value(&frame) {
             let _ = sink.send_frame(&val);
         }
@@ -10978,7 +11058,7 @@ fn prepare_gpu_park_release(
     #[cfg(feature = "cuda")]
     crate::gpu_residency::try_reclaim_pending_persistent_vram(local_device)
         .map_err(|err| format!("ephemeral VRAM drain before gpu_release failed: {err}"))?;
-    ActiveYieldRegistry::emit_residency_to_sink(ws, local_device, sink, false);
+    ActiveYieldRegistry::emit_residency_to_sink(ws, local_device, &Places::default(), sink, false);
     Ok(())
 }
 
@@ -11021,6 +11101,7 @@ fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send
                 ActiveYieldRegistry::emit_residency_to_sink(
                     &wait_ws_reacquire,
                     0,
+                    &Places::default(),
                     &wait_sink_reacquire,
                     false,
                 );
@@ -17676,6 +17757,88 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
+    fn a_chat_reports_where_each_model_is_when_it_ends() {
+        // cr-514: the memory records a chat starts with say its model is parked. Loaded since, it holds no RAM any more.
+        use crate::warm_cache::WarmRunnerKey;
+        let dir = tempfile::tempdir().unwrap();
+        let (hdr_a, hdr_b) = (
+            dir.path().join("chat-a.cozytensors"),
+            dir.path().join("chat-b.cozytensors"),
+        );
+        fs::write(&hdr_a, build_synthetic_klein_base_header_cbor()).unwrap();
+        fs::write(&hdr_b, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let Command::Start(mut start) = sample_start_command() else {
+            unreachable!()
+        };
+        start.application = "flux_3_klein:app".into();
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let run = |session: &ExecutorSession, name: &str| {
+            let key = WarmRunnerKey::new(
+                "flux3-klein",
+                0,
+                name,
+                "",
+                strassen::adapter::QuantPolicy::auto(),
+            );
+            session.constructions[name].warm_runner.insert(key, ());
+        };
+        for (name, path) in [("model-a", &hdr_a), ("model-b", &hdr_b)] {
+            let Command::Load(mut load) = sample_load_command(path) else {
+                unreachable!()
+            };
+            load.construction = name.into();
+            assert!(session.handle_command(Command::Load(load)).unwrap().ok);
+            run(&session, name);
+            assert!(
+                session.constructions[name]
+                    .warm_runner
+                    .demote_to_ram()
+                    .is_some()
+            );
+        }
+        let records = session.vram_authority.get_or_create_device(0, 0);
+        for name in ["model-a", "model-b"] {
+            records.set_model_residency(name, ModelResidencyTier::HostRam, 0, 0, 0, 1);
+        }
+        let places = session.places.clone();
+        let report = |session: &ExecutorSession| {
+            let sink = Arc::new(BufferedFrameSink::default());
+            let dyn_sink: Arc<dyn FrameSink> = sink.clone();
+            ActiveYieldRegistry::emit_residency_to_sink(
+                &session.worker_state,
+                0,
+                &places,
+                &dyn_sink,
+                true,
+            );
+            let frame: Frame =
+                serde_json::from_value(sink.frames.lock().unwrap()[0].clone()).unwrap();
+            frame.gpu_residency[0]
+                .resident_models
+                .iter()
+                .map(|m| (m.construction.clone(), m.tier, m.holds_ram))
+                .collect::<Vec<_>>()
+        };
+        run(&session, "model-a");
+        assert_eq!(
+            report(&session),
+            [
+                ("model-a".to_owned(), ResidencyTier::Gpu, false),
+                ("model-b".to_owned(), ResidencyTier::Ram, true)
+            ]
+        );
+        let _ = session.handle_command(Command::Release(executor_api::Release {
+            constructions: vec!["model-b".into()],
+        }));
+        assert_eq!(
+            report(&session),
+            [("model-a".to_owned(), ResidencyTier::Gpu, false)]
+        );
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
     fn on_release_evicts_pinned_host_slabs_for_released_constructions() {
         use crate::warm_cache::WarmRunnerKey;
         const MIB: usize = 1024 * 1024;
@@ -18668,5 +18831,57 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             inv_reply.outcome.as_ref().map(|o| (o.terminal.as_str(), o.code.as_str())),
             Some(("refused", "invalid_resume_checkpoint"))
         );
+    }
+
+    #[test]
+    fn quantize_store_paths_propagates_configured_tensorfs_store() {
+        let tfs_store = PathBuf::from("/var/lib/tensorfs");
+        let inv_store = PathBuf::from("/var/lib/custom-invoke-store");
+        let work_root = PathBuf::from("/var/lib/cozy/work-root");
+
+        // Production worker case (`leviathan`): `--tensorfs-store` is set, `--root` and
+        // `Invoke.store` are both `None`. Both source and output MUST target `--tensorfs-store`
+        // rather than falling back to `None` (`$HOME/.cache/tensorfs`).
+        let cfg_tfs = ServerConfig {
+            tensorfs_store: Some(tfs_store.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_tfs, None),
+            (Some(tfs_store.as_path()), Some(tfs_store.as_path()))
+        );
+        assert_eq!(cfg_tfs.store_root(), Some(tfs_store.as_path()));
+
+        // Per-invoke `Invoke.store` overrides output_store while preserving configured source store.
+        assert_eq!(
+            quantize_store_paths(&cfg_tfs, Some(inv_store.as_path())),
+            (Some(tfs_store.as_path()), Some(inv_store.as_path()))
+        );
+
+        // When `--tensorfs-store` is absent, `Invoke.store` takes precedence over `--root`.
+        let cfg_root_only = ServerConfig {
+            root: Some(work_root.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_root_only, Some(inv_store.as_path())),
+            (Some(inv_store.as_path()), Some(inv_store.as_path()))
+        );
+        assert_eq!(
+            quantize_store_paths(&cfg_root_only, None),
+            (Some(work_root.as_path()), Some(work_root.as_path()))
+        );
+
+        // `--tensorfs-store` wins over `--root` when both are set.
+        let cfg_both = ServerConfig {
+            root: Some(work_root),
+            tensorfs_store: Some(tfs_store.clone()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            quantize_store_paths(&cfg_both, None),
+            (Some(tfs_store.as_path()), Some(tfs_store.as_path()))
+        );
+        assert_eq!(cfg_both.store_root(), Some(tfs_store.as_path()));
     }
 }

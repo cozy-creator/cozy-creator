@@ -672,7 +672,6 @@ fn lora_format_tag(fmt: crate::adapter::LoraFormat) -> u64 {
         crate::adapter::LoraFormat::LycorisLoha => 3,
         crate::adapter::LoraFormat::LycorisLokr => 4,
         crate::adapter::LoraFormat::Dora => 5,
-        crate::adapter::LoraFormat::MiniMaxPlate => 6,
     }
 }
 

@@ -44,6 +44,7 @@ pub struct GpuSlot {
     pub gpu: PhysicalGpuId,
     pub ordinal: u32,
     pub total_vram_bytes: u64,
+    /// A busy one's: what it had when the job on it was sent there.
     pub avail_vram_bytes: u64,
     pub step_yield: bool,
     pub warm_models: BTreeSet<String>,
@@ -1151,7 +1152,8 @@ fn choose_placement(
                 }
             }
             let s = gpu_by_id[*g];
-            if s.total_vram_bytes < job.per_rank_vram_bytes {
+            // A job is paused only for one that its GPU then has room for.
+            if s.total_vram_bytes < job.per_rank_vram_bytes || s.avail_vram_bytes < job.free_vram_bytes {
                 return false;
             }
             match running_owner.get(*g) {
@@ -1162,7 +1164,7 @@ fn choose_placement(
                             ReclaimPolicy::AllowUpTo(min_victim_prio) => yprio >= min_victim_prio,
                         }
                     } else {
-                        s.idle && s.avail_vram_bytes >= job.free_vram_bytes
+                        s.idle
                     }
                 }
                 Some(&(_, vprio, _, _)) => match reclaim {

@@ -231,12 +231,12 @@ pub fn first_pass_pending(id: &str) -> bool {
     is_monitored(id) && !monitor().passed.load(Ordering::Acquire)
 }
 
-/// The latest free bytes of `id` (GPU UUID or index), and just before when they were asked for. Never calls NVML.
-pub fn cached_free(id: &str) -> Option<(Instant, u64)> {
+/// [`cached_reading`], and just before when it was asked for.
+pub fn reading_asked(id: &str) -> Option<(Instant, Reading)> {
     let mon = MONITOR.get()?;
     let book = mon.book.read().unwrap_or_else(|e| e.into_inner());
     let snapshot = book.by_id.get(id)?;
-    Some((snapshot.asked, snapshot.reading.as_ref()?.free))
+    Some((snapshot.asked, snapshot.reading.clone()?))
 }
 
 /// Latest cached [`Gauge`] for `id` (GPU UUID or index). Never calls NVML or blocks on the driver.

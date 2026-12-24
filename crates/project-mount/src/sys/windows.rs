@@ -206,6 +206,8 @@ pub(crate) fn unmount_with_budget(
 
 pub(crate) fn detach_stale(_view: &Path) {}
 
+pub(crate) fn detach_moved(_view: &Path) {}
+
 pub(crate) fn ender_cleanup(_view: &Path, _live: bool) {}
 
 pub(crate) fn install_permissions(_file: &File, _executable: bool) -> Result<()> {

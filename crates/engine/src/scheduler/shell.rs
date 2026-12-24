@@ -28,7 +28,7 @@ use super::event_log::{ReplayReport, SchedulerEventLog};
 use super::host_budget::{HostRamBudget, SharedHostWeightPool, SharedSlabLease};
 use super::leases::{WorkerLeaseOwner, WorkerLeaseTable};
 use super::types::{
-    Command as CoreCommand, Event as CoreEvent, GpuDeviceInfo, GpuState, GpuStatusOverlay,
+    Command as CoreCommand, Event as CoreEvent, FreeMemory, GpuDeviceInfo, GpuState, GpuStatusOverlay,
     JobSpec, PairwiseTopology, Tick,
 };
 use crate::device_executor::{self, DeviceExecutor};
@@ -728,6 +728,8 @@ struct WorkerHandle {
     reader_thread: Option<JoinHandle<()>>,
     exit_thread: Option<JoinHandle<()>>,
     pending_nccl: Option<PendingNcclOp>,
+    /// The models whose release gives the computer RAM back, by its last report.
+    holds_ram: Vec<String>,
     #[cfg(test)]
     reap_hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -813,6 +815,7 @@ enum InboxMsg {
     ReleaseConstructions {
         pid: u32,
         constructions: Vec<String>,
+        why: &'static str,
         reply: mpsc::Sender<Option<Vec<PendingUnloadConfirm>>>,
     },
     ActiveWorkerLine {
@@ -820,14 +823,18 @@ enum InboxMsg {
         reply: mpsc::Sender<Option<(u32, u32, device_executor::Line)>>,
     },
     EvictIdle {
+        why: &'static str,
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
+    },
+    ReleaseHostRam {
+        reply: mpsc::Sender<Option<PendingUnloadConfirm>>,
     },
     /// Released constructions the worker's `Hello` no longer lists.
     UnloadsAnswered {
         client: WorkerClient,
         gone: BTreeSet<String>,
     },
-    FreeMemoryRead(Vec<(PhysicalGpuId, Instant, u64)>),
+    FreeMemoryRead(Vec<(PhysicalGpuId, FreeMemory)>),
     RefreshIdleNvmlFree {
         gpu: PhysicalGpuId,
         worker_incarnation: u64,
@@ -1149,12 +1156,13 @@ impl NodeScheduler {
             gpu,
             worker_incarnation,
             nvml_free_bytes: Some(nvml_free_bytes),
+            others_bytes: None,
             clear_reclaimable: false,
         }));
     }
 
-    /// Each GPU's free bytes, and just before when the driver was asked for them. Jobs are placed by the latest.
-    pub(crate) fn free_memory_read(&self, readings: Vec<(PhysicalGpuId, Instant, u64)>) {
+    /// Jobs are placed by each GPU's latest reading.
+    pub(crate) fn free_memory_read(&self, readings: Vec<(PhysicalGpuId, FreeMemory)>) {
         let _ = self.inbox.send(InboxMsg::FreeMemoryRead(readings));
     }
 
@@ -1229,7 +1237,7 @@ impl NodeScheduler {
     #[cfg(all(test, target_os = "linux"))]
     fn evict_idle_workers_with_liveness(&self, sample_interval: Duration, liveness_floor: Duration) -> u32 {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return 0; }
+        if self.inbox.send(InboxMsg::EvictIdle { why: "test", reply }).is_err() { return 0; }
         let liveness = RpcLivenessCtx {
             on_liveness: None,
             parent_paused: None,
@@ -1241,9 +1249,9 @@ impl NodeScheduler {
         rx.recv().map_or(0, |pending| self.confirm_unloads_with_liveness(pending, &liveness).len() as u32)
     }
 
-    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String]) -> SchedulerReleaseOutcome {
+    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String], why: &'static str) -> SchedulerReleaseOutcome {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), reply }).is_err() {
+        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), why, reply }).is_err() {
             return SchedulerReleaseOutcome::Unconfirmed;
         }
         match rx.recv() {
@@ -1261,7 +1269,7 @@ impl NodeScheduler {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
-        matches!(self.release_constructions_outcome(pid, constructions), SchedulerReleaseOutcome::Confirmed)
+        matches!(self.release_constructions_outcome(pid, constructions, "test"), SchedulerReleaseOutcome::Confirmed)
     }
 
     pub(crate) fn active_worker_line(
@@ -1278,14 +1286,26 @@ impl NodeScheduler {
         rx.recv().ok().flatten()
     }
 
-    pub(crate) fn evict_idle_workers_confirmed(&self) -> BTreeMap<PhysicalGpuId, Vec<String>> {
+    pub(crate) fn evict_idle_workers_confirmed(&self, why: &'static str) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return BTreeMap::new(); }
+        if self.inbox.send(InboxMsg::EvictIdle { why, reply }).is_err() { return BTreeMap::new(); }
         rx.recv().map_or_else(|_| BTreeMap::new(), |pending| self.confirm_unloads(pending))
     }
 
+    #[cfg(test)]
     pub(crate) fn evict_idle_workers(&self) -> u32 {
-        self.evict_idle_workers_confirmed().len() as u32
+        self.evict_idle_workers_confirmed("test").len() as u32
+    }
+
+    /// Has the worker idle the longest let go of the models that hold the computer's RAM, and waits for its answer. None
+    /// when no idle worker has any.
+    pub(crate) fn release_host_ram(&self) -> Option<(PhysicalGpuId, Vec<String>)> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::ReleaseHostRam { reply }).ok()?;
+        let pending = rx.recv().ok().flatten()?;
+        let gone = (pending.gpu.clone(), pending.constructions.clone());
+        self.confirm_unloads(vec![pending]);
+        Some(gone)
     }
 
     /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
@@ -1422,8 +1442,8 @@ struct Reactor {
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
     spawning_gpus: BTreeSet<PhysicalGpuId>,
-    /// Each GPU's latest reading: just before when it was asked for, and its free bytes.
-    readings: BTreeMap<PhysicalGpuId, (Instant, u64)>,
+    /// Each GPU's latest reading.
+    readings: BTreeMap<PhysicalGpuId, FreeMemory>,
     /// When the core last learned what each GPU has free.
     known: BTreeMap<PhysicalGpuId, Instant>,
     /// Workers that are up before their GPU's memory was read.
@@ -1605,9 +1625,25 @@ impl Reactor {
         }
     }
 
-    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool) -> Option<PendingUnloadConfirm> {
+    /// The GPUs no job holds, the longest idle first.
+    fn idle_gpus(&self) -> Vec<(Tick, PhysicalGpuId)> {
+        let mut idle: Vec<_> = self.workers.keys()
+            .filter(|g| !self.core.has_suspended_parent_on_gpu(g))
+            .filter_map(|g| match self.core.gpu_state(g) {
+                Some(GpuState::Healthy { idle_since }) => Some((*idle_since, g.clone())),
+                _ => None,
+            })
+            .collect();
+        idle.sort();
+        idle
+    }
+
+    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool, why: &str) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
         if constructions.is_empty() { return None; }
+        let seen = self.core.gpu_status_overlays().remove(gpu).unwrap_or_default();
+        tracing::info!(%gpu, ?constructions, why, gpu_free_mib = seen.nvml_free_bytes >> 20, reclaimable_mib = seen.varena_reclaimable_bytes >> 20,
+            host_ram_mib = seen.host_ram_used_bytes >> 20, "a worker lets go of loaded models");
         c.clear_loaded_constructions(constructions);
         if c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
@@ -1634,6 +1670,9 @@ impl Reactor {
                                 "varena_poisoned in residency_report".into(),
                             );
                             continue;
+                        }
+                        if let Some(w) = self.workers.get_mut(gpu).filter(|w| w.incarnation == worker_incarnation) {
+                            w.holds_ram = residency.resident_models.iter().filter(|m| m.holds_ram).map(|m| m.construction.clone()).collect();
                         }
                     }
                     if let CoreEvent::NcclUniqueIdMinted {
@@ -1829,12 +1868,12 @@ impl Reactor {
                         }
                     }
                 }
-                InboxMsg::ReleaseConstructions { pid, constructions, reply } => {
+                InboxMsg::ReleaseConstructions { pid, constructions, why, reply } => {
                     let matched: Vec<_> = self.workers.iter().filter(|(_, w)| w.pid == Some(pid)).collect();
                     let out = (!matched.is_empty()).then(|| matched.into_iter().filter_map(|(gpu, w)| {
                         let wait_confirm = w.client.as_ref().is_some_and(|c| !c.has_blocking_rpc())
                             && !self.core.has_suspended_parent_on_gpu(gpu);
-                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm)
+                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm, why)
                     }).collect());
                     let _ = reply.send(out);
                 }
@@ -1934,15 +1973,18 @@ impl Reactor {
                         self.fail_unservable_queued_jobs();
                     }
                 }
-                InboxMsg::EvictIdle { reply } => {
-                    let idle_gpus: Vec<PhysicalGpuId> = self.workers.keys()
-                        .filter(|g| {
-                            !self.core.has_suspended_parent_on_gpu(g)
-                                && matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. }))
-                        })
-                        .cloned().collect();
+                InboxMsg::ReleaseHostRam { reply } => {
+                    let step = self.idle_gpus().into_iter().find_map(|(_, gpu)| {
+                        let w = self.workers.get(&gpu)?;
+                        let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
+                        self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
+                    });
+                    let _ = reply.send(step);
+                }
+                InboxMsg::EvictIdle { why, reply } => {
                     let mut pending = Vec::new();
-                    for g in idle_gpus {
+                    for (_, g) in self.idle_gpus() {
                         let Some(w) = self.workers.get(&g) else { continue };
                         let Some(c) = &w.client else { continue };
                         let owner = WorkerLeaseOwner::Permanent { gpu: g.clone(), incarnation: w.incarnation };
@@ -1952,7 +1994,7 @@ impl Reactor {
                         set.extend(self.leases.unloading_constructions(&owner));
                         set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         let loaded: Vec<String> = set.into_iter().collect();
-                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true) {
+                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true, why) {
                             pending.push(confirm);
                         }
                     }
@@ -1962,7 +2004,7 @@ impl Reactor {
                     client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !gone.contains(c));
                 }
                 InboxMsg::FreeMemoryRead(readings) => {
-                    self.readings.extend(readings.into_iter().map(|(gpu, asked, free)| (gpu, (asked, free))));
+                    self.readings.extend(readings);
                     for (gpu, ordinal, incarnation, result) in std::mem::take(&mut self.unread) {
                         self.on_worker_spawned(gpu, ordinal, incarnation, result);
                     }
@@ -1978,7 +2020,7 @@ impl Reactor {
                 } => {
                     if matches!(self.core.gpu_state(&gpu), Some(GpuState::Healthy { .. })) {
                         let clear_reclaimable = clear_reclaimable || self.releasing(&gpu);
-                        self.apply_event(CoreEvent::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes, clear_reclaimable });
+                        self.apply_event(CoreEvent::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes, others_bytes: None, clear_reclaimable });
                     }
                 }
                 InboxMsg::KillAllNonblocking { reply } => {
@@ -2033,13 +2075,17 @@ impl Reactor {
     /// Gives the core the latest reading of each GPU that no job is on, unless its worker reported since: what is free and what
     /// the worker can give back count together only as of one moment.
     fn take_readings(&mut self) {
-        for (gpu, (asked, free)) in self.readings.clone() {
+        for (gpu, FreeMemory { asked, free, others }) in self.readings.clone() {
             let Some(r) = self.core.gpus.get(&gpu).filter(|r| !matches!(r.state, GpuState::Busy { .. })) else { continue };
-            if r.nvml_free.is_some_and(|known| known == free || self.known.get(&gpu).is_some_and(|at| *at >= asked)) {
+            let clear_reclaimable = self.releasing(&gpu);
+            // While a worker lets go of memory, what it still holds isn't known.
+            let others_bytes = others.filter(|_| !clear_reclaimable);
+            let same = r.nvml_free == Some(free) && r.others == others_bytes;
+            if same || r.nvml_free.is_some() && self.known.get(&gpu).is_some_and(|at| *at >= asked) {
                 continue;
             }
-            let (worker_incarnation, clear_reclaimable) = (r.incarnation, self.releasing(&gpu));
-            self.apply_event(CoreEvent::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes: Some(free), clear_reclaimable });
+            let worker_incarnation = r.incarnation;
+            self.apply_event(CoreEvent::NvmlFreeUpdated { gpu, worker_incarnation, nvml_free_bytes: Some(free), others_bytes, clear_reclaimable });
         }
     }
 
@@ -2124,7 +2170,10 @@ impl Reactor {
 
     fn publish_snapshots(&self) {
         *self.short_of_memory.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_memory();
-        let ov = self.core.gpu_status_overlays();
+        let mut ov = self.core.gpu_status_overlays();
+        for (gpu, overlay) in &mut ov {
+            overlay.others_told = self.readings.get(gpu).is_some_and(|read| read.others.is_some());
+        }
         *self.overlays.write().unwrap_or_else(|e| e.into_inner()) = ov;
         let mut liveness = Vec::with_capacity(self.gpu_info.len());
         let mut occ: Vec<GpuOccupancy> = self
@@ -2764,6 +2813,7 @@ impl Reactor {
                         reader_thread: None,
                         exit_thread: None,
                         pending_nccl: None,
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: None,
                     },
@@ -2843,6 +2893,7 @@ impl Reactor {
                         reader_thread,
                         exit_thread,
                         pending_nccl: None,
+                        holds_ram: vec![],
                         #[cfg(test)]
                         reap_hook: spawned.reap_hook,
                     },
@@ -4928,7 +4979,7 @@ mod tests {
                     construction: "gpu-flux2".into(),
                     gpu: 0,
                     tier: ResidencyTier::Gpu,
-                    needs_load: false,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -5442,6 +5493,46 @@ mod tests {
         assert!(!poison.quiescent);
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
         assert_eq!(lease_counts(&writer), (0, 0));
+        sched.stop();
+    }
+
+    /// cr-514: a computer short of RAM gets back what idle workers say they hold of it, one per look, the longest idle
+    /// first, whatever the last one gave back. A model that holds none stays.
+    #[test]
+    fn a_computer_short_of_ram_lets_go_only_of_models_that_hold_it() {
+        use super::super::leases::test_helpers::{lease_counts, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let blob = |byte: u8| writer.lock().unwrap().handle().put_bytes(&vec![byte; 4096]).expect("put").sha256;
+        let (a, b) = (blob(0x77), blob(0x78));
+        let gpus = (0..2).map(|n| GpuDeviceInfo { gpu: gpu_id(n), ordinal: n, total_vram_bytes: 80 * GIB }).collect();
+        let spawner = MockSpawner::new();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let run = |id: u64, gpu: u32, model: &str, sha: &String| {
+            assert!(submit_c2_job(&sched, id, 1, vec![gpu_id(gpu)], make_leased_payload("run", model, BTreeSet::from([sha.clone()]), BTreeSet::new(), true), false).expect("run").ok);
+            assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
+        };
+        let report = |gpu: u32, model: &str, holds_ram: bool| sched.residency_report(gpu_id(gpu), 1, GpuResidency {
+            gpu: gpu_id(gpu), local_ordinal: gpu, worker_incarnation: 1, nvml_free_bytes: 70 * GIB,
+            resident_models: vec![ResidentModel { construction: model.into(), gpu, holds_ram, ..Default::default() }], ..Default::default()
+        });
+        let went = |gpu: u32, model: &str| Some((gpu_id(gpu), vec![model.to_owned()]));
+
+        (run(1, 0, "model-a", &a), run(2, 1, "model-b", &b));
+        (report(0, "model-a", false), report(1, "model-b", false));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (None, (2, 8192)), "neither holds any");
+        report(1, "model-b", true);
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)));
+
+        run(3, 1, "model-b", &b);
+        (report(0, "model-a", true), report(1, "model-b", true));
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(0, "model-a"), (2, 8192)), "gives nothing back");
+        assert_eq!((sched.release_host_ram(), lease_counts(&writer)), (went(1, "model-b"), (1, 4096)), "so the next one goes");
+        (report(0, "model-a", true), report(1, "model-b", false));
+        assert_eq!(sched.release_host_ram(), None, "it was asked already");
         sched.stop();
     }
 
@@ -6109,10 +6200,10 @@ mod tests {
         sched.submit_job(spec, meta, JobAction::GangInvoke { payload: make_gang_payload("held", "qwen4"), reply });
         assert!(wait_until(Duration::from_secs(2), || !sched.short_of_memory.read().unwrap().is_empty()), "nothing waits for memory");
 
-        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 6 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 6 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "it started without the memory it needs");
         assert_eq!(sched.short_of_memory(JobId(1)), Some((gpu_id(0), 8 * GIB, 9 * GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 7 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 7 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).expect("the queued job never started").expect("the queued job failed").ok);
         sched.stop();
     }
@@ -6140,11 +6231,11 @@ mod tests {
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
         sp.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: 20 * GIB, quiescent: true, ..Default::default() });
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == 20 * GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 2 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, others: None })]);
         let rx = send();
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent to a GPU another program holds");
         assert_eq!(sched.short_of_memory(JobId(1)), Some((gpu_id(0), 2 * GIB, 9 * GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 20 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
         sched.stop();
     }
@@ -6157,10 +6248,10 @@ mod tests {
         let asked = Instant::now();
         sp.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), worker_incarnation: 1, nvml_free_bytes: GIB, varena_reclaimable_bytes: 7 * GIB, quiescent: true, ..Default::default() });
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.nvml_free_bytes == GIB)));
-        sched.free_memory_read(vec![(gpu_id(0), asked, 8 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: asked, free: 8 * GIB, others: None })]);
         let rx = send();
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent with 8 GiB, and it needs 9");
-        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 2 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
         sched.stop();
     }
@@ -6174,10 +6265,10 @@ mod tests {
         sched.free_memory_read(vec![]);
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "sent before anyone knew what is free");
         sp.before_first_reading.store(false, Ordering::Release);
-        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 2 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 2 * GIB, others: None })]);
         assert!(wait_until(Duration::from_secs(3), || sched.short_of_memory(JobId(1)) == Some((gpu_id(0), 2 * GIB, 9 * GIB))));
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "sent to a GPU another program holds");
-        sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 20 * GIB)]);
+        sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, others: None })]);
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);
         sched.stop();
     }
@@ -6223,7 +6314,7 @@ mod tests {
                 sampler.update_warm_models(gpu_id(0), 1, vec![]);
                 assert!(wait_until(Duration::from_secs(2), || at.load(Ordering::Acquire) == 2), "the scheduler didn't stop");
             }
-            sampler.free_memory_read(vec![(gpu_id(0), Instant::now(), 9 * GIB)]);
+            sampler.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 9 * GIB, others: None })]);
             if !behind {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -6259,7 +6350,7 @@ mod tests {
         assert!(sp.hello_hooks.lock().unwrap().is_empty(), "the worker let go of nothing");
         // The other program ends.
         assert!(wait_until(Duration::from_secs(2), || {
-            sched.free_memory_read(vec![(gpu_id(0), Instant::now(), 20 * GIB)]);
+            sched.free_memory_read(vec![(gpu_id(0), FreeMemory { asked: Instant::now(), free: 20 * GIB, others: None })]);
             sched.short_of_memory.read().unwrap().is_empty()
         }), "{how:?}, behind={behind}: never started");
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().ok);

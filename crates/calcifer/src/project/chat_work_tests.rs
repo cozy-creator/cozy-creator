@@ -37,6 +37,8 @@ impl Chat {
             make(&api, &project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": prompt}})).await;
         }
         let at = serve(&api, &project).await;
+        // Its first request takes up what it owes: before a test lands an answer itself, or the project's own walk may take that away.
+        drop(api.projects.store(&api, &project.id).await.unwrap());
         Self { root, api, project, at, http: reqwest::Client::new(), n: 0 }
     }
 
@@ -696,10 +698,8 @@ fn stop_ends_all_of_it() {
         let (status, said) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["chat"]})).await;
         assert_eq!(status, 200, "{said}");
         // The machine had finished it by then.
-        if chat.project.folder.walk_now().unwrap().pending.contains_key(&key) {
-            Walk::new(&chat.api, &chat.project).land(&key, &calling(&[("write_box", json!({"name": "after", "text": "Never"}))])).unwrap();
-            assert!(chat.turn(&id_of(9)).did.values().all(|did| did.failed));
-        }
+        Walk::new(&chat.api, &chat.project).land(&key, &calling(&[("write_box", json!({"name": "after", "text": "Never"}))])).unwrap();
+        assert_eq!(chat.turn(&id_of(9)).did["call_0"].output, "Not done: the person stopped it.");
         assert_eq!(chat.work(), []);
         let turn = chat.turn(&id_of(1));
         assert!(turn.undone().is_none() && turn.did.values().all(|did| did.output == "Not done: the person stopped it."), "{turn:?}");

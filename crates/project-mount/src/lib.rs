@@ -1106,6 +1106,12 @@ pub fn detach_stale(view: &Path) {
     sys::detach_stale(view);
 }
 
+/// Detaches the view mounted at `view` from where its project's folder is now, the folder having moved with it (Linux). What serves
+/// it sees that and ends. macOS and Windows end a moved view with what serves it.
+pub fn detach_moved(view: &Path) {
+    sys::detach_moved(view);
+}
+
 /// A Unix private directory view, or an unused Windows drive root. Drive mounts disappear on
 /// lock and can never fall through into an ordinary writable directory.
 pub fn view_path(runtime: &Path) -> Result<PathBuf> {

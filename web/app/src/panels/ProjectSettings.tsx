@@ -91,10 +91,12 @@ function Delete({ id, path }: { id: string; path: string }) {
   const ask = useAsk()
   const trash = status.os === "windows" ? "Recycle Bin" : "Trash"
   const remove = () => void ask.run(async () => {
-    await client.deleteProject(id)
+    const { kept = [] } = await client.deleteProject(id)
     await queries.invalidateQueries({ queryKey: ["projects"] })
     navigate("/")
     say(`Moved ${folderName(path)} to the ${trash}.`)
+    // Of no project: these outlive its notes.
+    for (const line of kept) say(line, undefined, { project: "" })
   })
   return (
     <Section title="Delete">

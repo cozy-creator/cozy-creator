@@ -1281,6 +1281,12 @@ pub trait RequestHost {
         graph: &OpGraph,
         input_handles: &[u64],
     ) -> AuthorResult<Vec<HandleRecord>>;
+    /// Wait for previously enqueued device compute work (such as an async CUDA Graph replay)
+    /// to complete before releasing per-step ephemerals, committing state, or emitting
+    /// `on_progress`. No-op on CPU hosts.
+    fn sync_compute(&mut self) -> AuthorResult<()> {
+        Ok(())
+    }
     fn is_cuda_host(&self) -> bool {
         false
     }
@@ -4809,6 +4815,19 @@ impl<'r> Request<'r> {
                         .run_graph_handles(&case.graph, &in_handles);
                     let outs = match run_res {
                         Ok(outs) => {
+                            // Synchronize device compute completion per denoising step BEFORE
+                            // releasing step ephemerals or emitting `on_progress` so resident
+                            // CUDA Graph replays cannot queue all remaining steps in 0.0s host
+                            // time and trip `busy_without_progress_timeout` (or delay cancel).
+                            if let Err(err) = self.host.borrow_mut().sync_compute() {
+                                let mut h = self.host.borrow_mut();
+                                for nh in step_noise_handles {
+                                    h.release_handle(nh);
+                                }
+                                let tentative_ids: Vec<u64> = outs.iter().map(|r| r.0).collect();
+                                h.abort_state_group(&state_slot_ids, &tentative_ids);
+                                return Err(err);
+                            }
                             let mut h = self.host.borrow_mut();
                             for nh in step_noise_handles {
                                 h.release_handle(nh);
@@ -5410,6 +5429,20 @@ impl<'r> Request<'r> {
                         .run_graph_handles(&case.graph, &in_handles);
                     let outs = match run_res {
                         Ok(outs) => {
+                            // Synchronize device compute completion per denoising step BEFORE
+                            // releasing step ephemerals or emitting `on_progress` so resident
+                            // CUDA Graph replays (e.g. MiniMax-H3 `nvfp4` fitting in 16 GiB
+                            // VRAM without CPU-offload layer sync) report true per-step GPU
+                            // completion and never trip `busy_without_progress_timeout`.
+                            if let Err(err) = self.host.borrow_mut().sync_compute() {
+                                let mut h = self.host.borrow_mut();
+                                for eh in step_ephemeral_handles {
+                                    h.release_handle(eh);
+                                }
+                                let tentative_ids: Vec<u64> = outs.iter().map(|r| r.0).collect();
+                                h.abort_state_group(&state_slot_ids, &tentative_ids);
+                                return Err(err);
+                            }
                             let mut h = self.host.borrow_mut();
                             for eh in step_ephemeral_handles {
                                 h.release_handle(eh);
@@ -5809,6 +5842,8 @@ pub struct SessionRequestHost<'a> {
     in_place_write_calls: usize,
     fail_restore_undo: Arc<Mutex<Option<usize>>>,
     restore_undo_calls: Arc<AtomicUsize>,
+    #[cfg(test)]
+    sync_compute_calls: Arc<AtomicUsize>,
     cancel_reusable_snapshot_after_readback: Option<usize>,
     stage_cb: Option<StageFn<'a>>,
     stage_phase_cb: Option<StagePhaseFn<'a>>,
@@ -5881,6 +5916,8 @@ impl<'a> SessionRequestHost<'a> {
             in_place_write_calls: 0,
             fail_restore_undo: Arc::new(Mutex::new(None)),
             restore_undo_calls: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            sync_compute_calls: Arc::new(AtomicUsize::new(0)),
             cancel_reusable_snapshot_after_readback: None,
             stage_cb: None,
             stage_phase_cb: None,
@@ -6942,6 +6979,14 @@ impl RequestHost for SessionRequestHost<'_> {
             }
         }
         Ok(results)
+    }
+
+    fn sync_compute(&mut self) -> AuthorResult<()> {
+        #[cfg(test)]
+        self.sync_compute_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.session.backend().engine().sync_compute()?;
+        Ok(())
     }
 
     fn is_cuda_host(&self) -> bool {
@@ -8020,5 +8065,129 @@ impl RequestHost for SessionRequestHost<'_> {
         let eng = Arc::clone(self.session.backend().engine());
         pg.gather_host_bytes_ragged(&eng, local_payload, rank_byte_counts, 0)
             .map_err(AuthorError::Strassen)
+    }
+}
+
+#[cfg(test)]
+mod step_sync_tests {
+    use super::*;
+    use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
+    use crate::author::pipeline::{OperationId, RequestSpec};
+    use crate::author::sampler::{Grid, PredictionKind, SamplerKind};
+    use crate::exec::HardwareBudget;
+
+    fn test_session() -> AuthorSession {
+        let engine = crate::Engine::cpu(crate::SmArch::Sm120);
+        let spec = RequestSpec::new(
+            1,
+            OperationId::new("test", "step_sync"),
+            HardwareBudget {
+                usable_vram_bytes: 1 << 30,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 4,
+                block_compute_ms_hint: 1.0,
+            },
+        );
+        AuthorSession::new(engine, spec)
+    }
+
+    #[test]
+    fn sample_and_sample_streams_sync_compute_before_each_step_progress() {
+        let resolver = MemoryWeightResolver::new();
+        let x0_data = HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![1, 4]).unwrap();
+
+        // 1. Single-stream `Request::sample`: 4 steps -> `sync_compute` called strictly before
+        //    each `on_progress(step, 4, "denoising")`.
+        {
+            let mut session = test_session();
+            let mut host = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+            let syncs = Arc::clone(&host.sync_compute_calls);
+            let observed: Arc<Mutex<Vec<(usize, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+            let obs_cb = Arc::clone(&observed);
+            let syncs_cb = Arc::clone(&syncs);
+            host = host.with_progress_cb(move |step, total, stage| {
+                if stage == "denoising" {
+                    obs_cb
+                        .lock()
+                        .unwrap()
+                        .push((step, total, syncs_cb.load(Ordering::SeqCst)));
+                }
+            });
+            let sampler = Sampler::new(
+                SamplerKind::Euler,
+                Grid::Times {
+                    t: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+                    increasing: true,
+                },
+                PredictionKind::Velocity,
+            )
+            .unwrap()
+            .with_progress_stage(Some("denoising"));
+
+            let out = with_request(&mut host, |req| -> AuthorResult<HostTensor> {
+                let x0 = block_on(req.import(x0_data.clone()))?;
+                let y = block_on(req.sample(x0, &sampler, &(), |_ops, x, _step, _cond| Ok(x)))?;
+                block_on(req.readback(&y))
+            })
+            .expect("single-stream sample succeeds");
+            assert_eq!(out.desc().shape, vec![1, 4]);
+            assert_eq!(
+                *observed.lock().unwrap(),
+                vec![(1, 4, 1), (2, 4, 2), (3, 4, 3), (4, 4, 4)]
+            );
+            assert_eq!(syncs.load(Ordering::SeqCst), 4);
+        }
+
+        // 2. Multi-stream `Request::sample_streams`: 4 steps across 2 streams -> `sync_compute`
+        //    called strictly once per step BEFORE each `on_progress(step, 4, "denoising")`.
+        {
+            let mut session = test_session();
+            let mut host = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+            let syncs = Arc::clone(&host.sync_compute_calls);
+            let observed: Arc<Mutex<Vec<(usize, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+            let obs_cb = Arc::clone(&observed);
+            let syncs_cb = Arc::clone(&syncs);
+            host = host.with_progress_cb(move |step, total, stage| {
+                if stage == "denoising" {
+                    obs_cb
+                        .lock()
+                        .unwrap()
+                        .push((step, total, syncs_cb.load(Ordering::SeqCst)));
+                }
+            });
+            let s0 = StreamUpdateSchedule::from_dts(vec![0.25, 0.25, 0.25, 0.25]).unwrap();
+            let s1 = StreamUpdateSchedule::from_dts(vec![0.1, 0.1, 0.1, 0.1]).unwrap();
+            let base = Sampler::new(
+                SamplerKind::Euler,
+                Grid::Times {
+                    t: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+                    increasing: true,
+                },
+                PredictionKind::Velocity,
+            )
+            .unwrap()
+            .with_progress_stage(Some("denoising"));
+            let ms = MultiStreamSampler::from_base(base, vec![s0, s1]).unwrap();
+
+            let outs = with_request(&mut host, |req| -> AuthorResult<Vec<HostTensor>> {
+                let a = block_on(req.import(x0_data.clone()))?;
+                let b = block_on(req.import(x0_data.clone()))?;
+                let ys = block_on(req.sample_streams(
+                    vec![a, b],
+                    &ms,
+                    &(),
+                    |_ops, xs, _step, _cond| Ok(vec![Some(xs[0]), Some(xs[1])]),
+                ))?;
+                Ok(vec![block_on(req.readback(&ys[0]))?, block_on(req.readback(&ys[1]))?])
+            })
+            .expect("multi-stream sample_streams succeeds");
+            assert_eq!(outs.len(), 2);
+            assert_eq!(
+                *observed.lock().unwrap(),
+                vec![(1, 4, 1), (2, 4, 2), (3, 4, 3), (4, 4, 4)]
+            );
+            assert_eq!(syncs.load(Ordering::SeqCst), 4);
+        }
     }
 }
