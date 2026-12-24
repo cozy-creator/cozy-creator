@@ -134,15 +134,15 @@ for side in ("mine", "rc"): # rc is here the head before: sealed pieces
             t = time.time()
             while time.time() - t < 30:
                 v = p.cozy("run", "show", rid, "--json").json() or {}
-                if (v.get("run", v).get("attempt") or 1) > 1: break
+                if v.get("run", v).get("retry"): break
                 time.sleep(0.02)
             cancel(rid)
-        at = {300: 300 * 7 + 40 * 7, 301: 301 * 7 + 600 * 7}.get(fault)
+        at = {300: 300 * 7 + 40 * 7, 301: 301 * 7 + 600 * 7}.get(fault); fault += 10 * (side == "rc") # each fails once on this computer
         heard, _, rid, shown = ask(p, f"{side}: a second attempt, canceled {name}", f"SAY 1200 5 FAULT {fault}", cancel if at else lose, at or 1); got = "".join(heard.values()); kept = (shown.get("result") or {}).get("text") or ""
         say(f"{side}, {name}: read {len(got)}, kept {len(kept)}"); check(f"{side}, a second attempt, canceled {name}: it was one", (shown.get("attempt") or 0) == 2 or shown.get("retry"), shown.get("attempt"))
         check(f"{side}, a second attempt, canceled {name}: every word read is kept", shown.get("status") == "canceled" and got and kept.startswith(got) and whole.startswith(kept), (shown.get("status"), len(got), len(kept)))
     check(f"{side}: no row is left after them", rows(p.view() / "project.db") == 0); left = [r["context"] for r in sealed(p) if "words" in r["context"]]; check(f"{side}: nor any file", not left, len(left))
     texts = p.view(); raw = {f.name: f.read_bytes().count(b"zq000") for f in texts.glob("project.db*")}; say(f"{side}: bytes of its thoughts still inside the encrypted database's files, open: {raw}")
-    h.kill(signal.SIGTERM); time.sleep(1); raw = {f.name: f.read_bytes().count(b"zq000") for f in texts.glob("project.db*")} if texts.is_dir() else "locked"; say(f"{side}: after Calcifer stops: {raw}")
+    p.lock(); h.kill(signal.SIGTERM); time.sleep(1); raw = {f.name: f.read_bytes().count(b"zq000") for f in texts.glob("project.db*")} if texts.is_dir() else "locked"; say(f"{side}: locked, and Calcifer stopped: {raw}")
     hit, seen = leaks(T / "projects" / f"again-{side}", "w00001 w00002", "zq00001 zq00002"); check(f"{side}: nothing of it can be read in the project's folder itself", not hit and seen, (hit, seen))
 finish()
