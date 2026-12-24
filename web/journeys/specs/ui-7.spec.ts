@@ -4,14 +4,21 @@ import { createScratchProject, GPU_MACHINE, IMAGE_TOOL, PageHealthGuard, readIns
 const CHAT_TOOL = process.env.COZY_JOURNEY_CHAT_TOOL ?? "qwen3.5/write"
 const DAY = "A wooden cabin beside a lake at noon, bright sunshine, blue sky"
 
+const FAST = `aspect_ratio: "1:1"
+    megapixels: 1
+    prompt_drafting: false
+    turbo: true`
+
 const BOXES = `shot_1:
   kind: image
   ${IMAGE_TOOL}:
     prompt: "${DAY}"
+    ${FAST}
 shot_2:
   kind: image
   ${IMAGE_TOOL}:
     prompt: "${DAY}, seen from across the water"
+    ${FAST}
 chat:
   kind: text
   ${CHAT_TOOL}:

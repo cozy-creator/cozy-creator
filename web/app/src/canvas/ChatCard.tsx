@@ -301,7 +301,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
         {!said.length && <p className="chat-empty">Ask anything. Type &lt; to mention a picture or video from the canvas.</p>}
         {!said.length && turns.length > 0 && <button type="button" className="tb canvas-control" onClick={() => show({})}><Icon name="back" />Back to the last conversation</button>}
         {cut && <p className="chat-note">Earlier messages were deleted, so the model doesn't see them.</p>}
-        {said.map((turn) => {
+        {said.map((turn, index) => {
           const among = beside(turns, turn)
           const at = among.findIndex((other) => other.id === turn.id)
           const what = turn.after === undefined ? "Conversation" : "Answer"
@@ -314,6 +314,9 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const own = turn.calls?.filter((call) => call.own) ?? []
           const theirs = turn.calls?.filter((call) => !call.own) ?? []
           const working = work?.answer === turn.id ? work : undefined
+          let question = index
+          while (question > 0 && wentOn(said[question]!)) question--
+          const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-went-on={wentOn(turn) || undefined} data-writing={turn === live || undefined}>
               {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
@@ -345,7 +348,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   </p>
                 )}
               </div>
-              {turn !== live && (turn === last ? !work : !wentOn(turn) || among.length > 1) && (
+              {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (
                 <div className="chat-actions">
                   {among.length > 1 && (
                     <span className="chat-beside" role="group" aria-label={`${what} ${at + 1} of ${among.length}`}>
@@ -357,7 +360,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   {turn.answer && <CopyButton text={turn.answer} title="Copy answer" />}
                   {turn.asked && (
                     <>
-                      {turn.asked.text.trim() && <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={busy} onClick={() => void edit(turn)}><Icon name="edit" /></button>}
+                      {said[question]!.asked?.text.trim() && <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={busy} onClick={() => void edit(said[question]!)}><Icon name="edit" /></button>}
                       <button type="button" className="iconb" aria-label="Answer again" title="Answer again" disabled={busy} onClick={() => {
                         doing.current++
                         if (editing) leaveEdit()
