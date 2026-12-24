@@ -1429,7 +1429,8 @@ impl DitArchitecture for MinimaxH3Model {
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
+    use strassen::adapter::{AttentionPolicy, InferenceProfile};
+    use crate::plugin_video_req::h3_turbo_sparse_schedule;
     use strassen::author::MemoryWeightResolver;
     use strassen::exec::kernels::ExecTarget;
     use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
@@ -1486,7 +1487,11 @@ mod tests {
         assert_eq!(sin.len(), 16 * H3_ROPE_HALF_ROTARY_DIM);
         assert!((cos[0] - 1.0).abs() < 1e-6 && sin[0].abs() < 1e-6);
 
-        let sol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
+        let sol = AttentionPolicy::from_sparse_schedule(
+            h3_turbo_sparse_schedule(InferenceProfile::Fast),
+            InferenceProfile::Fast,
+            SmArch::Sm120,
+        );
         assert!(!h3_block_is_exact_layer(0, false, &sol));
         assert!(!h3_block_is_exact_layer(1, false, &sol));
         assert!(!h3_block_is_exact_layer(45, true, &sol));
@@ -1524,7 +1529,11 @@ mod tests {
             total_steps: 8,
             global_seq_len: 16_384,
             protected_prefix: 64,
-            attn_policy: AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120),
+            attn_policy: AttentionPolicy::from_sparse_schedule(
+                h3_turbo_sparse_schedule(InferenceProfile::Fast),
+                InferenceProfile::Fast,
+                SmArch::Sm120,
+            ),
             outlier_key_blocks: vec![false; 3],
             sequence_parallel: true,
             ff_stripes: 1,

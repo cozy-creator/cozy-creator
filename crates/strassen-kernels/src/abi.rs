@@ -362,7 +362,6 @@ pub struct KernelSidecarBundle {
     manifest: SidecarManifest,
     elementwise: Option<StrassenElementwiseBundle>,
     cudnn: Option<StrassenCudnnBundle>,
-    ltx_ops: Option<StrassenLtxOpsBundle>,
     conv_vae: Option<StrassenConvVaeBundle>,
     vae_3d: Option<StrassenVae3dBundle>,
     audio_f32: Option<StrassenAudioF32Bundle>,
@@ -1033,7 +1032,6 @@ impl KernelSidecarBundle {
             manifest,
             elementwise: StrassenElementwiseBundle::try_from_table(&table),
             cudnn: StrassenCudnnBundle::try_from_table(&table),
-            ltx_ops: StrassenLtxOpsBundle::try_from_table(&table),
             conv_vae: StrassenConvVaeBundle::try_from_table(&table),
             vae_3d: StrassenVae3dBundle::try_from_table(&table),
             audio_f32: StrassenAudioF32Bundle::try_from_table(&table),
@@ -1099,11 +1097,6 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn has_cudnn(&self) -> bool {
         self.cudnn.is_some()
-    }
-
-    #[inline]
-    pub fn has_ltx_ops(&self) -> bool {
-        self.ltx_ops.is_some()
     }
 
     #[inline]
@@ -1467,14 +1460,6 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn cudnn(&self) -> Option<&StrassenCudnnBundle> {
         self.cudnn.as_ref()
-    }
-
-    pub fn require_ltx_ops(&self) -> Result<&StrassenLtxOpsBundle> {
-        self.ltx_ops.as_ref().ok_or_else(|| {
-            Error::Kernel(
-                "loaded sidecar library is missing LTX-2.5 symbols; rebuild sidecar".into(),
-            )
-        })
     }
 
     pub fn require_conv_vae(&self) -> Result<&StrassenConvVaeBundle> {
@@ -2561,7 +2546,6 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         let empty = RawKernelTable::empty();
         assert!(StrassenElementwiseBundle::try_from_table(&empty).is_none());
         assert!(StrassenCudnnBundle::try_from_table(&empty).is_none());
-        assert!(StrassenLtxOpsBundle::try_from_table(&empty).is_none());
         assert!(StrassenConvVaeBundle::try_from_table(&empty).is_none());
         assert!(StrassenVae3dBundle::try_from_table(&empty).is_none());
         assert!(StrassenAudioF32Bundle::try_from_table(&empty).is_none());
@@ -2588,7 +2572,6 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             },
             elementwise: None,
             cudnn: None,
-            ltx_ops: None,
             conv_vae: None,
             vae_3d: None,
             audio_f32: None,

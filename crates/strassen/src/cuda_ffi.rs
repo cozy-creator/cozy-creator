@@ -35,7 +35,7 @@ pub use crate::kernels::abi::{
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{
-    StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle,
+    StrassenConvVaeBundle, StrassenCudnnBundle, StrassenElementwiseBundle,
 };
 use libloading::Library;
 
@@ -5961,17 +5961,6 @@ impl StrassenKernelOps {
             .expect("StrassenKernelOps::load validated elementwise bundle")
     }
 
-    #[inline]
-    fn ltx(&self) -> Result<&StrassenLtxOpsBundle> {
-        Ok(self.sidecar.require_ltx_ops()?)
-    }
-
-    /// Verify that the loaded sidecar exports all LTX-2.5 dual-stream BF16 elementwise/RoPE/gating kernels.
-    pub fn require_ltx_ops(&self) -> Result<()> {
-        let _ = self.sidecar.require_ltx_ops()?;
-        Ok(())
-    }
-
     /// Whether the loaded sidecar exports `quantize_int8_hadamard` + `gemm_int8_mma`.
     pub fn has_int8_convrot(&self) -> bool {
         self.sidecar.has_int8_convrot()
@@ -8117,36 +8106,6 @@ impl StrassenKernelOps {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn affine_modulate_bf16(
-        &self,
-        x: CuDevicePtr,
-        shift: Option<CuDevicePtr>,
-        scale: Option<CuDevicePtr>,
-        out: CuDevicePtr,
-        rows: i64,
-        dim: i32,
-        rows_per_frame: i64,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let ltx = self.ltx()?;
-        let shift_ptr = shift.map_or(std::ptr::null(), |p| p as *const c_void);
-        let scale_ptr = scale.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid BF16 device buffers for `x`, optional `shift`/`scale`, and `out`.
-        check_cu("modulate_bf16", unsafe {
-            (ltx.affine_modulate_bf16)(
-                x as *const c_void,
-                shift_ptr,
-                scale_ptr,
-                out as *mut c_void,
-                rows,
-                dim,
-                rows_per_frame,
-                stream.raw(),
-            )
-        })
-    }
-
     pub fn gelu_tanh_bf16(
         &self,
         x: CuDevicePtr,
@@ -8154,10 +8113,9 @@ impl StrassenKernelOps {
         count: i64,
         stream: StreamHandle,
     ) -> Result<()> {
-        let ltx = self.ltx()?;
         // SAFETY: Caller supplies valid BF16 device buffers of `count` elements.
         check_cu("gelu_tanh_bf16", unsafe {
-            (ltx.gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
+            (self.ew().gelu_tanh_bf16)(x as *const c_void, out as *mut c_void, count, stream.raw())
         })
     }
 
@@ -8483,11 +8441,12 @@ impl StrassenKernelOps {
                 )
             });
         }
-        self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)?;
         if shift.is_some() || scale.is_some() {
-            self.affine_modulate_bf16(out, shift, scale, out, rows, cols, rows_per_mod, stream)?;
+            return Err(Error::Unsupported(
+                "loaded sidecar library is missing adaln_rms_norm_bf16; rebuild sidecar".into(),
+            ));
         }
-        Ok(())
+        self.rms_norm_bf16(x, weight, out, rows, cols, eps, stream)
     }
 
     /// Single-pass fused LayerNorm (+ optional weight/bias) + AdaLN modulation:

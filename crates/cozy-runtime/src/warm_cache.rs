@@ -180,47 +180,66 @@ pub fn canonical_f64_bits(value: f64) -> u64 {
     }
 }
 
-/// Compute a deterministic SHA-256 fingerprint over all structural and numerical scalar fields of
-/// a [`strassen_components::vae::VaeConfig`] (`scaling_factor`, `shift_factor`, `batch_norm_eps`,
-/// `norm_num_groups`, `norm_eps`, `patch_size`, channel widths, variant, and conv/BN flags) so
-/// shared VAE cache entries never alias checkpoints with identical weights but differing configs.
-pub fn vae_config_fingerprint(cfg: &strassen_components::vae::VaeConfig) -> String {
-    let mut h = tensorfs::sha256::Sha256::new();
-    h.update(b"cozy-vae-config-v1\0");
-    let variant_tag: u8 = match cfg.variant {
-        strassen_components::vae::VaeVariant::Sdxl => 1,
-        strassen_components::vae::VaeVariant::Flux2 => 2,
-    };
-    h.update(&[variant_tag]);
-    h.update(&cfg.in_channels.to_le_bytes());
-    h.update(&cfg.latent_channels.to_le_bytes());
-    h.update(&cfg.out_channels.to_le_bytes());
-    h.update(&(cfg.block_out_channels.len() as u64).to_le_bytes());
-    for &c in &cfg.block_out_channels {
-        h.update(&c.to_le_bytes());
-    }
-    match &cfg.decoder_block_out_channels {
-        Some(ch) => {
-            h.update(&[1u8]);
-            h.update(&(ch.len() as u64).to_le_bytes());
-            for &c in ch {
-                h.update(&c.to_le_bytes());
+fn hash_canonical_json(h: &mut tensorfs::sha256::Sha256, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => h.update(b"N"),
+        serde_json::Value::Bool(b) => h.update(if *b { b"T" } else { b"F" }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                h.update(b"I");
+                h.update(&i.to_le_bytes());
+            } else if let Some(u) = n.as_u64() {
+                h.update(b"U");
+                h.update(&u.to_le_bytes());
+            } else if let Some(f) = n.as_f64() {
+                h.update(b"D");
+                h.update(&canonical_f64_bits(f).to_le_bytes());
+            } else {
+                h.update(b"X");
+                let s = n.to_string();
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
             }
         }
-        None => h.update(&[0u8]),
+        serde_json::Value::String(s) => {
+            h.update(b"S");
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        serde_json::Value::Array(arr) => {
+            h.update(b"A");
+            h.update(&(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_canonical_json(h, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            h.update(b"O");
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            h.update(&(keys.len() as u64).to_le_bytes());
+            for k in keys {
+                h.update(&(k.len() as u64).to_le_bytes());
+                h.update(k.as_bytes());
+                hash_canonical_json(h, &map[k]);
+            }
+        }
     }
-    h.update(&(cfg.layers_per_block as u64).to_le_bytes());
-    h.update(&(cfg.norm_num_groups as u64).to_le_bytes());
-    h.update(&canonical_f32_bits(cfg.norm_eps).to_le_bytes());
-    h.update(&canonical_f64_bits(cfg.scaling_factor).to_le_bytes());
-    h.update(&canonical_f64_bits(cfg.shift_factor).to_le_bytes());
-    h.update(&[
-        u8::from(cfg.has_quant_conv),
-        u8::from(cfg.has_post_quant_conv),
-        u8::from(cfg.has_batch_norm),
-    ]);
-    h.update(&canonical_f32_bits(cfg.batch_norm_eps).to_le_bytes());
-    h.update(&(cfg.patch_size as u64).to_le_bytes());
+}
+
+/// Compute a deterministic SHA-256 fingerprint over a checkpoint [`tensorfs::format::Component`]'s
+/// class name and canonicalized configuration JSON so shared component cache entries never alias
+/// checkpoints with identical weights but differing configs (regardless of JSON key insertion
+/// order or unrelated metadata/assets).
+pub fn component_config_fingerprint(comp: &tensorfs::format::Component) -> String {
+    let mut h = tensorfs::sha256::Sha256::new();
+    h.update(b"cozy-component-config-v1\0");
+    h.update(&(comp.name.len() as u64).to_le_bytes());
+    h.update(comp.name.as_bytes());
+    h.update(&(comp.class.name.len() as u64).to_le_bytes());
+    h.update(comp.class.name.as_bytes());
+    let cfg_val = serde_json::to_value(&comp.config).unwrap_or(serde_json::Value::Null);
+    hash_canonical_json(&mut h, &cfg_val);
     tensorfs::sha256::hex(&h.finish())
 }
 
@@ -235,43 +254,46 @@ pub fn component_weights_fingerprint_or_sha(
         .unwrap_or_else(|_| checkpoint.id().sha256.clone())
 }
 
-/// Key identifying a resident shared component (such as `Flux2Vae` across `flux-2`, `fibo-2`,
-/// and `flux-3-klein`) by `(device, weights_fingerprint, config_fingerprint)`.
+/// Key identifying a resident shared checkpoint component (such as a `"vae"` component shared
+/// across model families) by `(device, component, weights_fingerprint, config_fingerprint)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SharedVaeKey {
+pub struct SharedComponentKey {
     pub device: i32,
+    pub component: String,
     pub weights_fingerprint: String,
     pub config_fingerprint: String,
 }
 
-impl SharedVaeKey {
+impl SharedComponentKey {
     pub fn new(
         device: i32,
+        component: impl Into<String>,
         weights_fingerprint: impl Into<String>,
         config_fingerprint: impl Into<String>,
     ) -> Self {
         Self {
             device,
+            component: component.into(),
             weights_fingerprint: weights_fingerprint.into(),
             config_fingerprint: config_fingerprint.into(),
         }
     }
 
-    /// Derive the exact `(device, weights_fingerprint, vae_config_fingerprint)` key for a
-    /// checkpoint's `"vae"` component (falling back cleanly to the checkpoint SHA when the
-    /// component or config cannot be parsed).
-    pub fn from_flux2_vae_checkpoint(
+    /// Derive the exact `(device, component, weights_fingerprint, config_fingerprint)` key for a
+    /// checkpoint's named component by hashing component weights + canonical config JSON
+    /// (falling back cleanly to the checkpoint SHA when the component is absent).
+    pub fn from_checkpoint_component(
         device: i32,
         checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
     ) -> Self {
-        let weights_fp = component_weights_fingerprint_or_sha(checkpoint, "vae");
+        let weights_fp = component_weights_fingerprint_or_sha(checkpoint, component);
         let config_fp = checkpoint
-            .component("vae")
+            .component(component)
             .ok()
-            .and_then(|comp| strassen_components::vae::VaeConfig::from_component(comp).ok())
-            .map(|cfg| vae_config_fingerprint(&cfg))
+            .map(component_config_fingerprint)
             .unwrap_or_else(|| checkpoint.id().sha256.clone());
-        Self::new(device, weights_fp, config_fp)
+        Self::new(device, component, weights_fp, config_fp)
     }
 
     /// Combined `weights_fingerprint:config_fingerprint` tag for [`WarmRunnerKey::vae_sha256`].
@@ -1716,13 +1738,13 @@ mod tests {
         let other_ck = make_vae_ck(diff_vae_chunk, meta_b, 0.3611);
         assert_ne!(flux2_ck.id().sha256, fibo2_ck.id().sha256);
 
-        let key_flux2 = SharedVaeKey::from_flux2_vae_checkpoint(0, &flux2_ck);
-        let key_fibo2 = SharedVaeKey::from_flux2_vae_checkpoint(0, &fibo2_ck);
-        let key_diff_cfg = SharedVaeKey::from_flux2_vae_checkpoint(0, &diff_cfg_ck);
-        let key_other = SharedVaeKey::from_flux2_vae_checkpoint(0, &other_ck);
+        let key_flux2 = SharedComponentKey::from_checkpoint_component(0, &flux2_ck, "vae");
+        let key_fibo2 = SharedComponentKey::from_checkpoint_component(0, &fibo2_ck, "vae");
+        let key_diff_cfg = SharedComponentKey::from_checkpoint_component(0, &diff_cfg_ck, "vae");
+        let key_other = SharedComponentKey::from_checkpoint_component(0, &other_ck, "vae");
         assert_eq!(
             key_flux2, key_fibo2,
-            "identical VAE weights + identical VaeConfig must share SharedVaeKey"
+            "identical component weights + identical canonical config must share SharedComponentKey"
         );
         assert_eq!(
             key_flux2.weights_fingerprint, key_diff_cfg.weights_fingerprint,
@@ -1730,16 +1752,16 @@ mod tests {
         );
         assert_ne!(
             key_flux2, key_diff_cfg,
-            "differing VaeConfig scaling_factor must produce a distinct SharedVaeKey"
+            "differing config scaling_factor must produce a distinct SharedComponentKey"
         );
         assert_ne!(
             key_flux2, key_other,
-            "distinct VAE weights must produce a distinct SharedVaeKey"
+            "distinct component weights must produce a distinct SharedComponentKey"
         );
         assert_ne!(
             key_flux2,
-            SharedVaeKey::from_flux2_vae_checkpoint(1, &flux2_ck),
-            "different GPU ordinal must produce a distinct SharedVaeKey"
+            SharedComponentKey::from_checkpoint_component(1, &flux2_ck, "vae"),
+            "different GPU ordinal must produce a distinct SharedComponentKey"
         );
     }
 

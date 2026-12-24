@@ -5,10 +5,562 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use strassen::exec::{ExecError, PlanError};
 use strassen::prelude::*;
+use tensorfs::format::Component;
 
-use crate::vae::qwen_image::QwenImage21VaeConfig;
+use crate::{Error, Result};
+
+/// Spatial latent downsample factor of `AutoencoderKLQwenImage21` (`16×`).
+pub const QWEN2_VAE_SCALE_FACTOR: u32 = 16;
+
+/// Default epsilon for `QwenImage21RMS_norm` (`(1e-12)^2 = 1e-24` inside `sqrt(mean(x^2) + eps)`).
+pub const QWEN2_VAE_RMS_NORM_EPS: f32 = 1e-24;
+
+/// Alpha noise snap band on decoded RGBA8 images: `<= 4 -> 0`, `>= 251 -> 255`.
+pub const QWEN2_VAE_ALPHA_NOISE_BAND: u8 = 4;
+
+/// Fraction of pixels with `alpha < 0.5` above which a decoded 4-channel canvas is kept as RGBA8.
+pub const QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD: f64 = 0.001;
+
+/// Default 64-channel `latents_mean` for `AutoencoderKLQwenImage21`.
+#[allow(clippy::approx_constant)]
+pub const QWEN2_VAE_LATENTS_MEAN: [f32; 64] = [
+    0.5126, 0.7721, -0.0631, 1.3506, -0.7855, -2.1025, -0.3458, 1.3722, 1.8873, -1.7177, -0.6510,
+    0.2732, 0.7562, -0.6163, -1.0277, 3.8363, 2.0210, 0.0472, 0.9320, 2.0087, 2.4954, -0.1391,
+    -1.4249, 1.8464, -0.5236, 1.2826, 3.7046, -1.3035, 2.7286, -1.4518, -1.9036, -1.9955, -0.0342,
+    -1.0265, -0.7636, 3.0555, 0.0746, -3.0751, -0.1076, 1.7376, -1.0914, -1.9435, -0.2784, -1.3680,
+    0.4809, -0.4433, 0.3764, 0.5729, -2.0595, 1.0960, -1.3260, -2.0211, -5.0179, 0.5275, 4.0162,
+    1.8505, 0.3026, 1.9373, 1.4937, 0.2632, 0.5547, -1.7121, -0.1562, 0.0304,
+];
+
+/// Default 64-channel `latents_std` for `AutoencoderKLQwenImage21`.
+pub const QWEN2_VAE_LATENTS_STD: [f32; 64] = [
+    3.2001, 3.2936, 3.4321, 3.0091, 3.1061, 4.0379, 4.0705, 3.7910, 3.0785, 3.6500, 3.9308, 3.0904,
+    2.8778, 3.7675, 3.7320, 5.0756, 3.2864, 4.0397, 3.1317, 4.0443, 2.9249, 3.9454, 3.0988, 4.2489,
+    3.4896, 3.8513, 3.9323, 3.4719, 3.7498, 4.2830, 3.5694, 4.2467, 3.9037, 3.2947, 5.0770, 3.5075,
+    3.2700, 3.4767, 2.8063, 5.1125, 3.5327, 4.7833, 3.1286, 4.1819, 3.8527, 3.8312, 3.5605, 4.3875,
+    3.9624, 4.0168, 3.5643, 4.0550, 5.5614, 4.2963, 4.4080, 3.4959, 3.8747, 3.7608, 3.5735, 3.1490,
+    3.7662, 3.6746, 3.4563, 3.8161,
+];
+
+/// Default 16-channel `latents_mean` for `AutoencoderKLQwenImage` (`krea-2` / `qwen-image`).
+pub const QWEN_IMAGE_RGB_LATENTS_MEAN: [f32; 16] = [
+    -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
+    -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+];
+
+/// Default 16-channel `latents_std` for `AutoencoderKLQwenImage` (`krea-2` / `qwen-image`).
+pub const QWEN_IMAGE_RGB_LATENTS_STD: [f32; 16] = [
+    2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652,
+    1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
+];
+
+/// Supported Qwen-Image VAE architectural variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QwenImageVaeVariant {
+    QwenImage21,
+    QwenImageRgb,
+    Custom,
+}
+
+/// Structural configuration covering both the canonical 238-tensor `AutoencoderKLQwenImage21`
+/// RGBA VAE and the 194-tensor lone-frame RGB `AutoencoderKLQwenImage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QwenImage21VaeConfig {
+    pub variant: QwenImageVaeVariant,
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub z_dim: usize,
+    pub base_dim: usize,
+    pub decoder_base_dim: usize,
+    pub dim_mult: Vec<usize>,
+    pub num_res_blocks: usize,
+    pub temperal_downsample: Vec<bool>,
+    pub is_residual: bool,
+    pub conv_weights_2d: bool,
+    pub patch_size: Option<usize>,
+    pub norm_eps: f32,
+    pub latents_mean: Vec<f32>,
+    pub latents_std: Vec<f32>,
+}
+
+impl Default for QwenImage21VaeConfig {
+    fn default() -> Self {
+        Self::qwen_image_21()
+    }
+}
+
+impl QwenImage21VaeConfig {
+    /// Canonical 238-tensor `AutoencoderKLQwenImage21` configuration (`qwen-image-2.json`).
+    pub fn qwen_image_21() -> Self {
+        Self {
+            variant: QwenImageVaeVariant::QwenImage21,
+            in_channels: 4,
+            out_channels: 4,
+            z_dim: 64,
+            base_dim: 96,
+            decoder_base_dim: 144,
+            dim_mult: vec![1, 2, 4, 8, 8],
+            num_res_blocks: 2,
+            temperal_downsample: vec![false, true, true, true],
+            is_residual: true,
+            conv_weights_2d: true,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: QWEN2_VAE_LATENTS_MEAN.to_vec(),
+            latents_std: QWEN2_VAE_LATENTS_STD.to_vec(),
+        }
+    }
+
+    /// Canonical 194-tensor lone-frame RGB `AutoencoderKLQwenImage` configuration.
+    pub fn qwen_image_rgb() -> Self {
+        Self {
+            variant: QwenImageVaeVariant::QwenImageRgb,
+            in_channels: 3,
+            out_channels: 3,
+            z_dim: 16,
+            base_dim: 96,
+            decoder_base_dim: 96,
+            dim_mult: vec![1, 2, 4, 4],
+            num_res_blocks: 2,
+            temperal_downsample: vec![false, true, true],
+            is_residual: false,
+            conv_weights_2d: false,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: QWEN_IMAGE_RGB_LATENTS_MEAN.to_vec(),
+            latents_std: QWEN_IMAGE_RGB_LATENTS_STD.to_vec(),
+        }
+    }
+
+    pub fn qwen_image_2() -> Self {
+        Self::qwen_image_21()
+    }
+
+    pub fn krea_2() -> Self {
+        Self::qwen_image_rgb()
+    }
+
+    pub fn anima() -> Self {
+        Self::qwen_image_rgb()
+    }
+
+    #[inline]
+    pub fn is_rgba(&self) -> bool {
+        self.variant == QwenImageVaeVariant::QwenImage21 || self.out_channels == 4
+    }
+
+    #[inline]
+    pub fn spatial_scale_factor(&self) -> u32 {
+        let stages = self.dim_mult.len().saturating_sub(1);
+        let patch = self.patch_size.unwrap_or(1) as u32;
+        (1u32 << stages) * patch
+    }
+
+    pub fn temperal_upsample(&self) -> Vec<bool> {
+        self.temperal_downsample.iter().rev().copied().collect()
+    }
+
+    pub fn encoder_dims(&self) -> Vec<usize> {
+        let mut dims = Vec::with_capacity(self.dim_mult.len() + 1);
+        dims.push(self.base_dim);
+        for &m in &self.dim_mult {
+            dims.push(self.base_dim * m);
+        }
+        dims
+    }
+
+    pub fn decoder_dims(&self) -> Vec<usize> {
+        let mut dims = Vec::with_capacity(self.dim_mult.len() + 1);
+        if let Some(&last) = self.dim_mult.last() {
+            dims.push(self.decoder_base_dim * last);
+        }
+        for &m in self.dim_mult.iter().rev() {
+            dims.push(self.decoder_base_dim * m);
+        }
+        dims
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.in_channels == 0
+            || self.out_channels == 0
+            || self.z_dim == 0
+            || self.base_dim == 0
+            || self.decoder_base_dim == 0
+            || self.num_res_blocks == 0
+        {
+            return Err(Error::Config(
+                "VAE channel counts, base dims, and num_res_blocks must all be > 0".into(),
+            ));
+        }
+        if self.dim_mult.is_empty() || self.dim_mult.contains(&0) {
+            return Err(Error::Config(
+                "VAE dim_mult must be non-empty and positive".into(),
+            ));
+        }
+        let expected_temp = self.dim_mult.len().saturating_sub(1);
+        if self.temperal_downsample.len() != expected_temp {
+            return Err(Error::Config(format!(
+                "VAE temperal_downsample len {} != dim_mult.len() - 1 ({expected_temp})",
+                self.temperal_downsample.len()
+            )));
+        }
+        if self.latents_mean.len() != self.z_dim || self.latents_std.len() != self.z_dim {
+            return Err(Error::Config(format!(
+                "VAE latents_mean ({}) and latents_std ({}) must both match z_dim ({})",
+                self.latents_mean.len(),
+                self.latents_std.len(),
+                self.z_dim
+            )));
+        }
+        if self.latents_std.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+            return Err(Error::Config(
+                "VAE latents_std entries must be finite and strictly positive".into(),
+            ));
+        }
+        if self.latents_mean.iter().any(|&m| !m.is_finite()) {
+            return Err(Error::Config(
+                "VAE latents_mean entries must be finite".into(),
+            ));
+        }
+        if let Some(p) = self.patch_size
+            && p == 0
+        {
+            return Err(Error::Config("VAE patch_size must be >= 1".into()));
+        }
+        if self.is_residual {
+            let enc_dims = self.encoder_dims();
+            for (i, w) in enc_dims.windows(2).enumerate() {
+                let (in_d, out_d) = (w[0], w[1]);
+                let down_flag = i + 1 < self.dim_mult.len();
+                let ft = if down_flag && self.temperal_downsample[i] { 2 } else { 1 };
+                let fs = if down_flag { 2 } else { 1 };
+                let factor = ft * fs * fs;
+                if !(in_d * factor).is_multiple_of(out_d) {
+                    return Err(Error::Config(format!(
+                        "encoder down_blocks.{i} AvgDown3D: in_dim ({in_d}) * factor ({factor}) \
+                         is not divisible by out_dim ({out_d})"
+                    )));
+                }
+            }
+            let dec_dims = self.decoder_dims();
+            let temp_up = self.temperal_upsample();
+            for (i, w) in dec_dims.windows(2).enumerate() {
+                let (in_d, out_d) = (w[0], w[1]);
+                let up_flag = i + 1 < self.dim_mult.len();
+                if up_flag {
+                    let ft = if temp_up[i] { 2 } else { 1 };
+                    let fs = 2;
+                    let factor = ft * fs * fs;
+                    if !(out_d * factor).is_multiple_of(in_d) {
+                        return Err(Error::Config(format!(
+                            "decoder up_blocks.{i} DupUp3D: out_dim ({out_d}) * factor ({factor}) \
+                             is not divisible by in_dim ({in_d})"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Infer [`QwenImage21VaeConfig`] from a `tensorfs::format::Component` (`component = "vae"`).
+    pub fn from_component(component: &Component) -> Result<Self> {
+        let json: serde_json::Value = component
+            .config_as()
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+
+        let mut is_residual = false;
+        let mut conv_weights_2d = true;
+        let mut in_channels = None;
+        let mut out_channels = None;
+        let mut z_dim = None;
+        let mut base_dim = None;
+        let mut decoder_base_dim = None;
+        let mut enc_down_ch: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut enc_down_temp: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut enc_max_resnet: Option<usize> = None;
+
+        for t in &component.tensors {
+            match (t.key.as_str(), t.shape.as_slice()) {
+                ("encoder.conv_in.weight", &[bd, ic, ..]) => {
+                    base_dim = Some(bd as usize);
+                    in_channels = Some(ic as usize);
+                    conv_weights_2d = t.shape.len() == 4;
+                }
+                ("decoder.conv_in.weight", &[_, z, ..]) => {
+                    z_dim = Some(z as usize);
+                    conv_weights_2d = t.shape.len() == 4;
+                }
+                ("decoder.conv_out.weight", &[oc, dbd, ..]) => {
+                    out_channels = Some(oc as usize);
+                    decoder_base_dim = Some(dbd as usize);
+                }
+                _ => {}
+            }
+            if t.key.starts_with("encoder.down_blocks.") && t.key.contains(".resnets.") {
+                is_residual = true;
+                if let Some(rest) = t.key.strip_prefix("encoder.down_blocks.")
+                    && let Some((st_s, tail)) = rest.split_once(".resnets.")
+                    && let Ok(st) = st_s.parse::<usize>()
+                    && let Some((r_s, leaf)) = tail.split_once('.')
+                    && let Ok(r) = r_s.parse::<usize>()
+                    && leaf == "conv1.weight"
+                    && !t.shape.is_empty()
+                {
+                    if r == 0 {
+                        enc_down_ch.insert(st, t.shape[0] as usize);
+                    }
+                    if st == 0 {
+                        enc_max_resnet = Some(enc_max_resnet.map_or(r, |m| m.max(r)));
+                    }
+                }
+            }
+            if let Some(rest) = t.key.strip_prefix("encoder.down_blocks.")
+                && let Some((st_s, tail)) = rest.split_once('.')
+                && let Ok(st) = st_s.parse::<usize>()
+                && tail == "downsampler.time_conv.weight"
+            {
+                enc_down_temp.insert(st, true);
+            }
+        }
+
+        let is_21_class = component.class.name == "AutoencoderKLQwenImage21" || is_residual;
+        let mut cfg = if is_21_class {
+            Self::qwen_image_21()
+        } else {
+            Self::qwen_image_rgb()
+        };
+        cfg.is_residual = is_residual;
+        cfg.conv_weights_2d = conv_weights_2d;
+
+        if let Some(v) = json.get("in_channels").and_then(serde_json::Value::as_u64) {
+            cfg.in_channels = v as usize;
+        } else if let Some(v) = in_channels {
+            cfg.in_channels = v;
+        }
+        if let Some(v) = json.get("out_channels").and_then(serde_json::Value::as_u64) {
+            cfg.out_channels = v as usize;
+        } else if let Some(v) = out_channels {
+            cfg.out_channels = v;
+        }
+        if let Some(v) = json.get("z_dim").and_then(serde_json::Value::as_u64) {
+            cfg.z_dim = v as usize;
+        } else if let Some(v) = z_dim {
+            cfg.z_dim = v;
+        }
+        if let Some(v) = json.get("base_dim").and_then(serde_json::Value::as_u64) {
+            cfg.base_dim = v as usize;
+        } else if let Some(v) = base_dim {
+            cfg.base_dim = v;
+        }
+        if let Some(v) = json.get("decoder_base_dim").and_then(serde_json::Value::as_u64) {
+            cfg.decoder_base_dim = v as usize;
+        } else if let Some(v) = decoder_base_dim {
+            cfg.decoder_base_dim = v;
+        }
+        if let Some(v) = json.get("num_res_blocks").and_then(serde_json::Value::as_u64) {
+            cfg.num_res_blocks = v as usize;
+        } else if let Some(m) = enc_max_resnet {
+            cfg.num_res_blocks = m + 1;
+        }
+        if let Some(arr) = json.get("dim_mult").and_then(serde_json::Value::as_array) {
+            let mults: Vec<usize> = arr
+                .iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect();
+            if mults.len() == arr.len() && !mults.is_empty() {
+                cfg.dim_mult = mults;
+            }
+        } else if !enc_down_ch.is_empty() && cfg.base_dim > 0 {
+            let mults: Vec<usize> = enc_down_ch.values().map(|&c| c / cfg.base_dim).collect();
+            if !mults.is_empty() && !mults.contains(&0) {
+                cfg.dim_mult = mults;
+            }
+        }
+        if let Some(arr) = json
+            .get("temperal_downsample")
+            .and_then(serde_json::Value::as_array)
+        {
+            let flags: Vec<bool> = arr.iter().filter_map(serde_json::Value::as_bool).collect();
+            if flags.len() == arr.len() {
+                cfg.temperal_downsample = flags;
+            }
+        } else if is_residual {
+            let n_down = cfg.dim_mult.len().saturating_sub(1);
+            cfg.temperal_downsample = (0..n_down)
+                .map(|i| enc_down_temp.get(&i).copied().unwrap_or(false))
+                .collect();
+        }
+        if let Some(arr) = json.get("latents_mean").and_then(serde_json::Value::as_array) {
+            let vals: Vec<f32> = arr
+                .iter()
+                .filter_map(|v| v.as_f64().map(|x| x as f32))
+                .collect();
+            if vals.len() == cfg.z_dim {
+                cfg.latents_mean = vals;
+            }
+        }
+        if let Some(arr) = json.get("latents_std").and_then(serde_json::Value::as_array) {
+            let vals: Vec<f32> = arr
+                .iter()
+                .filter_map(|v| v.as_f64().map(|x| x as f32))
+                .collect();
+            if vals.len() == cfg.z_dim {
+                cfg.latents_std = vals;
+            }
+        }
+        if cfg.latents_mean.len() != cfg.z_dim {
+            cfg.latents_mean = vec![0.0; cfg.z_dim];
+        }
+        if cfg.latents_std.len() != cfg.z_dim {
+            cfg.latents_std = vec![1.0; cfg.z_dim];
+        }
+        cfg.patch_size = json
+            .get("patch_size")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize);
+
+        cfg.variant = if cfg == Self::qwen_image_21() {
+            QwenImageVaeVariant::QwenImage21
+        } else if cfg == Self::qwen_image_rgb() {
+            QwenImageVaeVariant::QwenImageRgb
+        } else {
+            QwenImageVaeVariant::Custom
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+/// Interleaved 8-bit pixel layout emitted by [`postprocess_decoded_nchw_f32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PixelFormat {
+    Rgb8,
+    Rgba8,
+}
+
+/// Post-processed 8-bit image buffer produced by the Qwen-Image 2.1 VAE decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub data: Vec<u8>,
+}
+
+impl DecodedImage {
+    /// Convert into a uniform packed RGBA8 buffer (`[H, W, 4]`), setting `A = 255` for opaque
+    /// RGB8 buffers and returning RGBA8 buffers directly without copying.
+    pub fn into_rgba8(self) -> Vec<u8> {
+        match self.format {
+            PixelFormat::Rgba8 => self.data,
+            PixelFormat::Rgb8 => strassen_media::image::rgb8_to_rgba8(&self.data),
+        }
+    }
+
+    /// Borrow or lift pixels into a uniform packed RGBA8 buffer (`[H, W, 4]`).
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        match self.format {
+            PixelFormat::Rgba8 => self.data.clone(),
+            PixelFormat::Rgb8 => strassen_media::image::rgb8_to_rgba8(&self.data),
+        }
+    }
+}
+
+/// Apply Qwen-Image 2.1's output integrity gate (`NaN`/`Inf` refusal), `[-1, 1] -> [0, 255]`
+/// quantization, transparency detection (`mean(alpha < 0.5) > 0.001`), and alpha noise snap
+/// (`<= 4 -> 0`, `>= 251 -> 255`).
+pub fn postprocess_decoded_nchw_f32(
+    pixels_chw: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<DecodedImage> {
+    if channels != 3 && channels != 4 {
+        return Err(Error::Config(format!(
+            "postprocess_decoded_nchw_f32 expects 3 or 4 channels, got {channels}"
+        )));
+    }
+    let hw = height
+        .checked_mul(width)
+        .ok_or_else(|| Error::Config("decoded image dimension overflow".into()))?;
+    if hw == 0 {
+        return Err(Error::Config(
+            "decoded image dimensions must be non-zero".into(),
+        ));
+    }
+    let expected = channels
+        .checked_mul(hw)
+        .ok_or_else(|| Error::Config("decoded image element count overflow".into()))?;
+    if pixels_chw.len() != expected {
+        return Err(Error::Config(format!(
+            "decoded pixel slice length {} != expected {} ({channels}x{height}x{width})",
+            pixels_chw.len(),
+            expected
+        )));
+    }
+
+    strassen_media::image::check_finite_rgb(pixels_chw).map_err(|e| {
+        Error::Kernel(format!(
+            "output_integrity: Qwen-Image 2.1 VAE decoder {e}; refusing corrupt output (verify BF16/F32 execution lane)"
+        ))
+    })?;
+
+    let quantize_u8 = |v: f32| -> u8 { (((v * 0.5 + 0.5).clamp(0.0, 1.0)) * 255.0).round() as u8 };
+
+    if channels == 4 {
+        let a_plane = &pixels_chw[3 * hw..4 * hw];
+        let mut alpha_u8 = Vec::with_capacity(hw);
+        let mut transparent_pixels = 0usize;
+        for &a_f in a_plane {
+            let q = quantize_u8(a_f);
+            if (f32::from(q) / 255.0) < 0.5 {
+                transparent_pixels += 1;
+            }
+            alpha_u8.push(q);
+        }
+        let transparent_fraction = (transparent_pixels as f64) / (hw as f64);
+        if transparent_fraction > QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD {
+            let mut data = Vec::with_capacity(hw * 4);
+            for (idx, &raw_a) in alpha_u8.iter().enumerate() {
+                let snapped_a = if raw_a <= QWEN2_VAE_ALPHA_NOISE_BAND {
+                    0
+                } else if raw_a >= 255 - QWEN2_VAE_ALPHA_NOISE_BAND {
+                    255
+                } else {
+                    raw_a
+                };
+                data.push(quantize_u8(pixels_chw[idx]));
+                data.push(quantize_u8(pixels_chw[hw + idx]));
+                data.push(quantize_u8(pixels_chw[2 * hw + idx]));
+                data.push(snapped_a);
+            }
+            return Ok(DecodedImage {
+                width: width as u32,
+                height: height as u32,
+                format: PixelFormat::Rgba8,
+                data,
+            });
+        }
+    }
+
+    let (data, _) =
+        strassen_media::image::f32_chw_to_rgb_u8(&pixels_chw[..3 * hw], width as u32, height as u32)
+            .map_err(|e| Error::Config(e.to_string()))?;
+    Ok(DecodedImage {
+        width: width as u32,
+        height: height as u32,
+        format: PixelFormat::Rgb8,
+        data,
+    })
+}
 
 /// Canonical configuration for stateless [`Ops`] Qwen-Image VAE encode / decode graphs.
 pub type QwenImageVaeConfig = QwenImage21VaeConfig;
@@ -834,7 +1386,6 @@ fn affine_channels<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vae::qwen_image::{QWEN2_VAE_RMS_NORM_EPS, QwenImageVaeVariant};
     use crate::vae::tests::sized_weights;
     use strassen::author::{MemoryWeightResolver, ProbeWeightResolver, WeightResolver};
     use strassen::exec::{
@@ -906,6 +1457,34 @@ mod tests {
             let dec = dec(&sized_weights(&dec(&ProbeWeightResolver)));
             check(&dec, &[1, cfg.out_channels, hp, wp]);
         }
+    }
+
+    #[test]
+    fn postprocess_decoded_nchw_f32_snaps_alpha_and_rejects_non_finite() {
+        let (h, w) = (2, 2);
+        let mut opaque = vec![0.0_f32; 4 * h * w];
+        opaque[3 * h * w..].fill(1.0);
+        let img_rgb = postprocess_decoded_nchw_f32(&opaque, 4, h, w).unwrap();
+        assert_eq!(img_rgb.format, PixelFormat::Rgb8);
+
+        let mut trans = vec![0.0_f32; 4 * h * w];
+        trans[3 * h * w] = -1.0; // a=0 -> 0
+        trans[3 * h * w + 1] = -0.99; // a<=4 -> snapped to 0
+        trans[3 * h * w + 2] = 0.99; // a>=251 -> snapped to 255
+        trans[3 * h * w + 3] = 0.0; // mid alpha preserved
+        let img_rgba = postprocess_decoded_nchw_f32(&trans, 4, h, w).unwrap();
+        assert_eq!(img_rgba.format, PixelFormat::Rgba8);
+        assert_eq!(img_rgba.data[3], 0);
+        assert_eq!(img_rgba.data[7], 0);
+        assert_eq!(img_rgba.data[11], 255);
+
+        let mut with_nan = opaque.clone();
+        with_nan[0] = f32::NAN;
+        assert!(postprocess_decoded_nchw_f32(&with_nan, 4, h, w).is_err());
+
+        let mut with_inf = opaque;
+        with_inf[1] = f32::INFINITY;
+        assert!(postprocess_decoded_nchw_f32(&with_inf, 4, h, w).is_err());
     }
 
     #[test]

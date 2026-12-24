@@ -15,8 +15,9 @@ use qwen_lm::qwen3_vl;
 use strassen::Error;
 use strassen::prelude::*;
 use strassen_components::vae::{
-    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, postprocess_decoded_nchw_f32,
-    qwen_image_vae_decode_packed_on_request, qwen_image_vae_encode_packed_on_request,
+    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_bf16,
+    postprocess_decoded_nchw_f32, qwen_image_vae_decode_packed_on_request,
+    qwen_image_vae_encode_packed_on_request,
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
@@ -34,11 +35,11 @@ use strassen_model::media::{
 };
 use strassen_model::prepare::positive_steps;
 use strassen_model::{
-    BoundaryOverrides, BoundaryWirePolicy, EntrypointPrepareHints, ImageCanvasSpec,
-    ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
-    ImageDitResolvedLayout, ImageDitVaeKind, ModelError, PDD_SLOT, PddPlan, TextEncodeRefMedia,
-    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, image_dit_package,
-    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
+    BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
+    ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
+    ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PDD_SLOT, PddPlan,
+    TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
+    image_dit_package, plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
 };
 
 use crate::model::{forward_prefix, forward_step};
@@ -522,13 +523,48 @@ fn finalize_qwen2_hints(
     Ok(hints)
 }
 
+fn qwen_image_vae_mount() -> CustomSlotMountFn {
+    Arc::new(|_engine, store, weights, slot_configs, _resources| {
+        let ckpt = weights
+            .checkpoint(VAE_SLOT)
+            .or_else(|| weights.checkpoint_by_leaf(VAE_SLOT))
+            .or_else(|| weights.checkpoint("transformer"))
+            .or_else(|| weights.checkpoint_by_leaf("transformer"))
+            .or_else(|| weights.checkpoint(DIT_SLOT))
+            .or_else(|| weights.checkpoint_by_leaf(DIT_SLOT))
+            .ok_or_else(|| {
+                ModelError::Weights(format!("missing required Qwen-Image VAE checkpoint slot `{VAE_SLOT}`"))
+            })?;
+        let comp_name = if ckpt.header().component(VAE_SLOT).is_some() {
+            VAE_SLOT
+        } else {
+            weights
+                .component_name(VAE_SLOT)
+                .filter(|c| ckpt.header().component(c).is_some())
+                .unwrap_or(VAE_SLOT)
+        };
+        let vae_cfg = ckpt
+            .component(comp_name)
+            .ok()
+            .and_then(|c| QwenImage21VaeConfig::from_component(c).ok())
+            .unwrap_or_else(QwenImage21VaeConfig::qwen_image_21);
+        mount_qwen_image_vae_bf16(store, VAE_SLOT, Arc::clone(ckpt), comp_name).map_err(|e| {
+            ModelError::Weights(format!("mount Qwen-Image VAE slot `{VAE_SLOT}`: {e}"))
+        })?;
+        let vae_cfg_json = serde_json::to_value(&vae_cfg)
+            .map_err(|e| ModelError::Weights(format!("serialize Qwen-Image VAE config: {e}")))?;
+        slot_configs.insert(VAE_SLOT.into(), vae_cfg_json);
+        Ok(())
+    })
+}
+
 /// Declarative typed [`TypedEntrypointPackage`] registering Qwen-Image 2.1's 4 `#[entrypoint]`
 /// operations (`generate`, `generate_turbo`, `image`, `upscale`) with ZERO raw request JSON.
 pub fn package() -> TypedEntrypointPackage {
     image_dit_package(
         &QWEN_IMAGE_2_SPEC,
         BoundaryWirePolicy::image_dit(),
-        ImageDitVaeKind::QwenImage,
+        qwen_image_vae_mount(),
         QwenImage2Config::from_component,
         None,
         Some((|| qwen_image_2_text_encode_request("", Vec::new(), 0, Some(QwenImage2Config::base_21().context_in_dim as usize))) as fn() -> TextEncodeRequest),
