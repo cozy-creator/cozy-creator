@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cozy_plugin_spec::{InputFieldSchema, MediaKind, SchemaError, StagedInputs};
 use cozytensors::sha256::{Sha256, digest as sha256_digest, hex as sha256_hex};
@@ -2626,6 +2626,10 @@ pub struct SidecarArtifactSpec {
 
 #[derive(Debug, Clone)]
 enum StoredPayload {
+    GrantedImage {
+        grant: super::child::ChildByteGrant,
+        encoded: OnceLock<Vec<u8>>,
+    },
     Image {
         host: HostImage,
         encoded: Vec<u8>,
@@ -2733,6 +2737,7 @@ impl ArtifactStore {
             .values()
             .map(|e| match &e.payload {
                 StoredPayload::Image { host, encoded } => host.bytes().len() + encoded.len(),
+                StoredPayload::GrantedImage { encoded, .. } => encoded.get().map_or(0, Vec::len),
                 StoredPayload::Tensor(t) | StoredPayload::Audio(t) => t.bytes().len(),
                 StoredPayload::Text(s) => s.len(),
                 StoredPayload::EncodedVideo { bytes, .. } => bytes.len(),
@@ -3545,11 +3550,65 @@ impl ArtifactStore {
         Ok(entry)
     }
 
+    /// Record only Engine-granted images. Result JSON supplies a typed handle,
+    /// never the file path or authority to open it. Passing an image to another
+    /// child by digest does not read or duplicate its pixels in the parent.
+    pub(super) fn adopt_child_images(
+        &mut self,
+        json: &str,
+        grants: Vec<super::child::ChildByteGrant>,
+    ) -> AuthorResult<()> {
+        if !grants.iter().any(|g| g.media_type.starts_with("image/")) {
+            return Ok(());
+        }
+        let root: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+        for grant in grants.into_iter().filter(|g| g.media_type.starts_with("image/")) {
+            let leaf = grant.output_id.split('.').filter(|s| !s.is_empty()).try_fold(&root, |value, part| {
+                if value.is_array() { value.get(part.parse::<usize>().ok()?) } else { value.get(part) }
+            });
+            let Some(leaf) = leaf.filter(|v| v.get("artifact_id").is_some()) else { continue };
+            let image: Image = serde_json::from_value(leaf.clone())
+                .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+            validate_artifact_id("child image", image.artifact_id())?;
+            if image.staged_ref() != grant.digest || image.byte_len() != grant.length
+                || image.media_type() != grant.media_type || grant.local.is_empty()
+            {
+                return Err(AuthorError::ChildSerialization("child image does not match byte grant".into()));
+            }
+            if self.entries.contains_key(image.artifact_id()) {
+                self.verify_entry("child image", &image)?;
+                continue;
+            }
+            self.entries.insert(image.artifact_id, StoredEntry {
+                media_type: image.media_type,
+                content_digest: image.content_digest,
+                byte_grant: image.byte_grant.unwrap_or_else(|| grant.digest.clone()),
+                payload: StoredPayload::GrantedImage { grant, encoded: OnceLock::new() },
+            });
+        }
+        Ok(())
+    }
+
     /// Resolve a verified [`Image`] artifact into its [`HostImage`].
     pub fn resolve_image(&self, image: &Image) -> AuthorResult<HostImage> {
         let entry = self.verify_entry("ArtifactStore::resolve_image", image)?;
         match &entry.payload {
             StoredPayload::Image { host, .. } => Ok(host.clone()),
+            StoredPayload::GrantedImage { .. } => {
+                let bytes = self.resolve_image_encoded_bytes(image)?;
+                let decoded = match entry.media_type.as_str() {
+                    "image/png" => strassen_media::image::try_decode_png(bytes, true),
+                    "image/webp" => strassen_media::decode_webp_lossless_rgba(bytes)
+                        .ok().map(|(data, w, h)| (w, h, data)),
+                    _ => None,
+                };
+                let (w, h, pixels) = decoded.ok_or_else(|| AuthorError::InvalidOp {
+                    op: "open_image".into(),
+                    detail: "expected a valid PNG or lossless WebP child image".into(),
+                })?;
+                HostImage::from_rgba8(w, h, pixels)
+            }
             _ => Err(AuthorError::InvalidOp {
                 op: "ArtifactStore::resolve_image".into(),
                 detail: format!("artifact '{}' is not an image", image.artifact_id()),
@@ -3562,6 +3621,36 @@ impl ArtifactStore {
         let entry = self.verify_entry("ArtifactStore::resolve_image_encoded_bytes", image)?;
         match &entry.payload {
             StoredPayload::Image { encoded, .. } => Ok(encoded.as_slice()),
+            StoredPayload::GrantedImage { grant, encoded } => {
+                let invalid = || AuthorError::InvalidOp {
+                    op: "child image".into(), detail: "invalid or unavailable image grant".into(),
+                };
+                if grant.length > strassen_media::MAX_IMAGE_FILE_BYTES
+                    || grant.length != image.byte_len() || grant.media_type != image.media_type()
+                {
+                    return Err(invalid());
+                }
+                if encoded.get().is_none() {
+                    let file = File::open(&grant.local).map_err(|_| invalid())?;
+                    let meta = file.metadata().map_err(|_| invalid())?;
+                    if !meta.is_file() || meta.len() != grant.length {
+                        return Err(invalid());
+                    }
+                    let mut bytes = Vec::new();
+                    file.take(grant.length + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+                    if bytes.len() as u64 != grant.length || sha256_digest(&bytes) != entry.content_digest {
+                        return Err(invalid());
+                    }
+                    let _ = encoded.set(bytes);
+                }
+                let bytes = encoded.get().ok_or_else(invalid)?;
+                let info = strassen_media::probe_bytes(bytes).ok_or_else(invalid)?;
+                if image.size() != [info.width, info.height] {
+                    return Err(invalid());
+                }
+                strassen_media::check_pixel_limit(info.width, info.height, "child image").map_err(|_| invalid())?;
+                Ok(bytes)
+            }
             _ => Err(AuthorError::InvalidOp {
                 op: "ArtifactStore::resolve_image_encoded_bytes".into(),
                 detail: format!("artifact '{}' is not an image", image.artifact_id()),
