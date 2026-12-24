@@ -553,8 +553,8 @@ impl Capability {
     }
 
     /// Waits, as a read does (`current`), for the token its run's reads present, saying what it waits on as it changes:
-    /// the Hub's grant, then each attempt the Hub didn't answer (cl-1189). Its run's stop ends the wait.
-    pub(crate) fn granted(&self, stop: Option<&Stop>, say: &dyn Fn(String)) {
+    /// the Hub's grant, then each attempt the Hub didn't answer (cl-1189). `stop` ends the wait.
+    pub(crate) fn granted(&self, stop: &Stop, say: &dyn Fn(String)) {
         let mut token = self.token.subscribe();
         let (until, mut said) = (tokio::time::Instant::now() + GRANT_WAIT, None::<String>);
         loop {
@@ -569,17 +569,8 @@ impl Capability {
                 say(line.clone());
                 said = Some(line);
             }
-            let changed = block(async {
-                let changed = tokio::time::timeout_at(until, token.changed());
-                match stop {
-                    Some(stop) => tokio::select! {
-                        changed = changed => matches!(changed, Ok(Ok(()))),
-                        () = stop.cancelled() => false,
-                    },
-                    None => matches!(changed.await, Ok(Ok(()))),
-                }
-            });
-            if !changed {
+            let changed = block(stop.unless(async { tokio::time::timeout_at(until, token.changed()).await }));
+            if !matches!(changed, Some(Ok(Ok(())))) {
                 return;
             }
         }

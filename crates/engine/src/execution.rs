@@ -3088,6 +3088,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A run accepted just before the machine stops registers its preparation after the stop went by.
+    #[test]
+    fn a_preparation_that_registers_after_the_stop_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Engine::open(&dir.path().join("engine"), store).unwrap();
+        engine.stop_preparations();
+        let late = engine.stoppable("late");
+        assert!(late.stop.is_cancelled() && late.interrupted());
+    }
+
     /// A worker counts each part's bytes from its own start: an answer said in two parts, one after a thought, is whole, and words
     /// it says again are told once.
     #[test]

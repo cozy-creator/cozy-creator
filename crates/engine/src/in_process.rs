@@ -2961,12 +2961,15 @@ mod tests {
                 });
             }
         });
-        let all_asked = || {
-            let mut left = vec!["author/package", "author/model", "author/in-project", "/author/upload/checkpoints"];
+        let all_asked = |mut left: Vec<&str>| {
+            let mut heads = vec![];
+            let until = std::time::Instant::now() + Duration::from_secs(60);
             while !left.is_empty() {
-                let head = asked.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("the Hub was never asked for {left:?}"));
+                let head = asked.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap_or_else(|_| panic!("the Hub was never asked for {left:?}"));
                 left.retain(|name| !head.contains(name));
+                heads.push(head);
             }
+            heads
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -3030,21 +3033,64 @@ mod tests {
                 ..Default::default()
             }
         };
+        // Signed in, with a capability this Hub never grants.
+        let claims = serde_json::json!({"iat": 1, "cnf": {"jkt": crate::hub::workload_key().thumbprint()}}).to_string();
+        let claims = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims);
+        let signed = v1::HubAccess { origin: origin.clone(), capability: format!("_.{claims}._"), ..Default::default() };
+        let signed_in = v1::RunSpec { hub: Some(signed.clone()), ..call("author/signed-in") };
         let sent = [
-            machine.submit_batch(batch(vec![("package", call("author/package")), ("model", model), ("upload", upload)])).await.unwrap().0,
+            machine.submit_batch(batch(vec![("signed-in", signed_in), ("package", call("author/package")), ("model", model), ("upload", upload), ("canceled", call("author/canceled"))])).await.unwrap().0,
             machine.with_private(project.clone(), token.clone()).submit_batch(batch(vec![("in-project", call("author/in-project"))])).await.unwrap().0,
         ];
         sent.into_iter().flatten().for_each(|run| drop(run.unwrap()));
-        all_asked();
+        machine.cancel("canceled").await.unwrap();
+        // What a run's functions read, ahead of their calls, has no stop of its own: weights from a provider, and a model that waits
+        // for the Hub to grant the signed-in run's capability.
+        let runs = host.live().unwrap().runs.clone();
+        let interface = serde_json::json!({"application": "demo:app", "entrypoints": [{"name": "run", "models": [
+            {"path": "run.models.provided", "class": "Model"}, {"path": "run.models.signed_in", "class": "Model"}]}]});
+        let ahead = crate::published::Request {
+            run: "signed-in".into(),
+            source: Some(crate::hub::Source { origin: origin.clone(), ca_der: None, capability: crate::hub::Capability::offer(&actor_id(machine.actor), &signed).unwrap() }),
+            package: "author/ahead".into(),
+            release: String::new(),
+            digest: String::new(),
+            installed: Some(crate::journal::Installation { package: "author/ahead".into(), interface: serde_json::to_vec(&interface).unwrap(), ..Default::default() }),
+            owner: String::new(),
+            providers: Default::default(),
+            entrypoint: "run".into(),
+            choices: vec![
+                crate::stored::ModelChoice { parameter: "run.models.provided".into(), source: format!("{origin}/provider/weights.safetensors"), ..Default::default() },
+                crate::stored::ModelChoice { parameter: "run.models.signed_in".into(), model: "author/signed-in-model".into(), ..Default::default() },
+            ],
+            gpus: 0,
+            lane: String::new(),
+            order: 0,
+            card: None,
+            wasm_object: None,
+            input: serde_json::Value::Null,
+        };
+        std::thread::spawn(move || {
+            let _ = runs.publisher.predicted(&runs.service, &ahead, None, None);
+        });
+        let preparing = ["author/package", "author/model", "author/in-project", "/author/upload/checkpoints"];
+        let _ = all_asked([&preparing[..], &["/provider/weights.safetensors"]].concat());
         stop(host);
         while asked.try_recv().is_ok() {}
 
         let next = InProcessMachine::boot_local(options()).await.expect("the next start");
         let machine = next.machine();
         let in_project = machine.with_private(project, token);
-        let runs = [machine.runs(0, 10).await.unwrap().runs, in_project.runs(0, 10).await.unwrap().runs].concat();
-        assert!(runs.len() >= 4 && runs.iter().all(|run| run.state == "preparing"), "{runs:?}");
-        all_asked();
+        // Its project is asked for several times at once, and each run is still taken up once; the canceled one isn't.
+        let listed = futures_util::future::join_all([&machine, &in_project, &in_project, &in_project].map(|of| of.runs(0, 10))).await;
+        let runs: Vec<_> = listed.into_iter().flat_map(|list| list.unwrap().runs).collect();
+        let states: std::collections::BTreeMap<_, _> = runs.iter().map(|run| (run.id.as_str(), run.state.as_str())).collect();
+        let expected = [("canceled", "canceled"), ("in-project", "preparing"), ("model", "preparing"), ("package", "preparing"), ("signed-in", "needs_access"), ("upload", "preparing")];
+        assert_eq!(states, expected.into());
+        let mut heads = all_asked(preparing.to_vec());
+        heads.extend(asked.try_iter());
+        assert_eq!(preparing.map(|name| heads.iter().filter(|head| head.contains(name)).count()), [1; 4], "{heads:?}");
+        assert!(!heads.iter().any(|head| head.contains("author/canceled")), "{heads:?}");
         stop(next);
     }
 

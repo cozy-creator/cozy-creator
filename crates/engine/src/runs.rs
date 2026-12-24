@@ -1440,7 +1440,7 @@ impl Runs {
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
-            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, stop, &|stage, done, total| {
+            let made = publisher.make_source(source, &choice.profiles, &choice.trained_on, &spec.providers, &stoppable.stop, &|stage, done, total| {
                 import.moved(stage, done, total);
                 observe(stage, done, total)
             })?;
@@ -1496,7 +1496,7 @@ impl Runs {
             let source = hub_access()?;
             // The Hub's grant of the run's reads, waited for as it shows: each attempt it doesn't answer (cl-1189).
             if let Some(capability) = &source.capability {
-                capability.granted(stop, &|said| observe(&said, 0, 0));
+                capability.granted(&stoppable.stop, &|said| observe(&said, 0, 0));
             }
             let downloaded = publisher.download(&self.service, source, named, &hardware, structure, self.order(id, spec, 0), stop, &room, &|done, total| {
                 // Every byte is here (a total this small is still only the header's): what is left is the disk's,
@@ -3276,6 +3276,57 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// The machine stops while its Hub is asked for a LoRA's strength: no later run gets the 1 that stands in for an unread one.
+    #[test]
+    fn a_strength_the_stop_left_unread_is_read_again() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = hub::Source { origin: format!("http://{}", hub.local_addr().unwrap()), ca_der: None, capability: None };
+        let (ask, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || for (nth, socket) in hub.incoming().enumerate() {
+            let (mut socket, ask) = (socket.unwrap(), ask.clone());
+            std::thread::spawn(move || {
+                let mut head = [0; 4096];
+                while let Ok(1..) = socket.read(&mut head) {
+                    let _ = ask.send(());
+                    if nth > 0 {
+                        let card = r#"{"model": {"org": "author", "name": "look", "strength": 0.5}}"#;
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{card}", card.len()).unwrap();
+                    }
+                }
+            });
+        });
+        let spec = |runs: &Arc<Runs>| {
+            let store = runs.publisher.store();
+            let look = crate::storage::local(store, "local/look").unwrap().unwrap();
+            crate::held_models::Pulled { model: "author/look".into(), release: "0.1.0".into(), lane: "bf16".into(), tree: look.tree.clone() }.record(store).unwrap();
+            let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+            models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+            models[2].adapters = vec![stored::DownloadAdapterRef { manifest: look.header.id(), ..Default::default() }];
+            Spec { hub: Some(source.clone()), ..asked_of("generate", json!({}), &models, (true, "")) }
+        };
+        let strengths = |runs: &Arc<Runs>| -> Vec<f64> {
+            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = plans.iter().map(|plan| serde_json::from_slice::<Plan>(&plan.document).unwrap());
+            plans.flat_map(|plan| plan.slots).filter_map(|slot| slot.adapted).flat_map(|adapted| adapted.adapters).map(|lora| lora.strength).collect()
+        };
+
+        let first = local_package(dir.path(), "_/minimax-h3");
+        let (runs, asks) = (first.clone(), spec(&first));
+        let preparing = std::thread::spawn(move || prepare(&runs, asks).map_err(|refused| refused.code));
+        asked.recv_timeout(std::time::Duration::from_secs(30)).expect("its strength is asked");
+        first.stop_preparing();
+        assert_eq!(preparing.join().unwrap(), Err(crate::published::CANCELED));
+        assert!(strengths(&first).is_empty());
+        drop(first);
+
+        let next = local_package(dir.path(), "_/minimax-h3");
+        let _ = prepare(&next, spec(&next)); // its plan is made; this Hub has nothing more for it
+        let read = strengths(&next);
+        assert!(!read.is_empty() && read.iter().all(|strength| *strength == 0.5), "{read:?}");
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.

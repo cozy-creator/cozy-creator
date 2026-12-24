@@ -210,6 +210,11 @@ pub(crate) struct Job {
     pub(crate) held: Mutex<Vec<tensorfs::store::Checkpoint>>,
 }
 impl Job {
+    /// What ends its waits: its run's stop, or `machine`'s for what is read ahead of a call, which has none.
+    fn ends<'a>(&'a self, machine: &'a Machine) -> &'a Stop {
+        self.stop.as_ref().unwrap_or(machine.ended())
+    }
+
     /// What ends a step of its build: its run's stop, or a run's install taking the line from a guess (`yields`), as one, with the
     /// wakes that tell it while they're held.
     pub(crate) fn stops(&self) -> Option<(Stop, Vec<crate::stop::OnCancel>)> {
@@ -487,10 +492,6 @@ impl Publisher {
             "machine_disk_full" => (code, crate::reclaim::advised(&why, self.store.root(), 0)),
             _ => (code, why),
         })?;
-        // What a stop left unread stands in for itself (`forward`, `release_strength`): never the run's answer.
-        if stop.is_some_and(Stop::is_cancelled) {
-            return Err(canceled());
-        }
         // Its plan's checkpoints held before what its resolutions landed lets go.
         if let (Some(plan), Some(gpu)) = (&prepared.plan, service.pool()) {
             prepared.holds = gpu.hold_plan(plan).map_err(io_failure)?;
@@ -516,7 +517,7 @@ impl Publisher {
             ));
         }
         let import = crate::activity::Import::new(&choice.source, &job.caller);
-        let made = self.make(ModelSource::Named(&choice.source), &choice.profiles, &choice.trained_on, providers, job.stop.as_ref(), &|stage, moved, total| {
+        let made = self.make(ModelSource::Named(&choice.source), &choice.profiles, &choice.trained_on, providers, job.ends(&self.machine), &|stage, moved, total| {
             import.moved(stage, moved, total);
             job.set(format!("{stage} for {path}"), moved, total)
         })?;
@@ -598,7 +599,7 @@ impl Publisher {
         profiles: &[String],
         trained_on: &str,
         providers: &Providers,
-        stop: Option<&Stop>,
+        stop: &Stop,
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
         self.make(source, profiles, trained_on, providers, stop, progress)
@@ -607,7 +608,7 @@ impl Publisher {
 
     /// A provider source or a written file made into a local model (`make_source`), one maker per source.
     fn make(&self, source: ModelSource<'_>, profiles: &[String], trained_on: &str, providers: &Providers,
-        stop: Option<&Stop>, progress: &(dyn Fn(&str, u64, u64) + Sync),
+        stop: &Stop, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
         let (source, written) = match source {
@@ -625,7 +626,7 @@ impl Publisher {
         let gate = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
         let made = {
             let _one = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            make_source(&self.store, (source, written), profiles, trained_on, providers, stop.cloned(), progress)
+            make_source(&self.store, (source, written), profiles, trained_on, providers, stop, progress)
         };
         let mut making = self.making.lock().unwrap();
         if Arc::strong_count(&gate) == 2 {
@@ -971,6 +972,10 @@ impl Publisher {
                 },
             }
         };
+        // What stands in for a read the machine's stop cut (`forward`, `stays`) isn't kept in a plan.
+        if self.machine.ended().is_cancelled() {
+            return Err(canceled());
+        }
         let reasons = forward.into_iter().chain(answer.reasons).collect();
         Ok(Named { release: answer.release, lane: answer.lane, tree: Some(answer.checkpoint), header: Some(answer.header), reasons, ..named })
     }
@@ -1592,26 +1597,24 @@ impl Publisher {
                 .map_err(io_failure)?;
             buf
         } else if !wasm.url.trim().is_empty() {
-            let mut buf = Vec::new();
-            let mut sink = |at: u64, chunk: &[u8]| -> Result<(), tensorfs::err::Refusal> {
-                if (at as usize).saturating_add(chunk.len()) > MAX_WASM_BYTES {
-                    return Err(tensorfs::err::Refusal {
-                        code: tensorfs::err::Code::SIZE_CAP,
-                        detail: "wasm artifact exceeds 32 MiB limit".into(),
-                    });
-                }
-                buf.truncate(at as usize);
-                buf.extend_from_slice(chunk);
-                Ok(())
-            };
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(io_failure)?;
-            rt.block_on(self.machine.ended().unless(tensorfs::fetch::get_pinned_trusting(&wasm.url, None, &mut sink)))
-                .unwrap_or_else(|| tensorfs::err::refuse(tensorfs::err::Code::TRANSFER_FAILED, "the machine is stopping"))
-                .map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", wasm.url)))?;
-            buf
+            let url = wasm.url.clone();
+            let download = self.machine.block(job.ends(&self.machine), async move {
+                let mut buf = Vec::new();
+                let mut sink = |at: u64, chunk: &[u8]| -> Result<(), tensorfs::err::Refusal> {
+                    if (at as usize).saturating_add(chunk.len()) > MAX_WASM_BYTES {
+                        return Err(tensorfs::err::Refusal {
+                            code: tensorfs::err::Code::SIZE_CAP,
+                            detail: "wasm artifact exceeds 32 MiB limit".into(),
+                        });
+                    }
+                    buf.truncate(at as usize);
+                    buf.extend_from_slice(chunk);
+                    Ok(())
+                };
+                tensorfs::fetch::get_pinned_trusting(&url, None, &mut sink).await?;
+                Ok(buf)
+            });
+            download.map_err(|e| ("wasm_download_failed", format!("downloading {}: {e}", wasm.url)))?
         } else {
             return Err((
                 "wasm_object_missing",
@@ -2097,7 +2100,7 @@ impl Publisher {
             // What it waits on shows: the Hub's grant of the run's reads, each attempt it doesn't answer (cl-1189), then the Hub's answer.
             let began = std::time::Instant::now();
             if let Some(capability) = &source.capability {
-                capability.granted(job.stop.as_ref(), &|said| job.stage(said));
+                capability.granted(job.ends(&self.machine), &|said| job.stage(said));
             }
             let granted = began.elapsed();
             job.stage(format!("resolving {}", named.shown()));
@@ -2394,14 +2397,14 @@ pub(crate) struct Made {
 }
 
 /// The providers as `providers`' tokens open them, until `stop`.
-fn provider_access(providers: &Providers, stop: Option<&Stop>) -> tensorfs_tools::import::Access {
+fn provider_access(providers: &Providers, stop: &Stop) -> tensorfs_tools::import::Access {
     let bearer = |token: &str| if token.is_empty() { String::new() } else { format!("bearer {token}") };
-    let (cancelled, cancel_notify) = stop.map(Stop::flag).unzip();
+    let (cancelled, cancel_notify) = stop.flag();
     tensorfs_tools::import::Access {
         huggingface_token: bearer(&providers.huggingface),
         civitai_token: bearer(&providers.civitai),
-        cancelled,
-        cancel_notify,
+        cancelled: Some(cancelled),
+        cancel_notify: Some(cancel_notify),
         ..Default::default()
     }
 }
@@ -2410,7 +2413,7 @@ fn provider_access(providers: &Providers, stop: Option<&Stop>) -> tensorfs_tools
 /// of who may have it, and a listing little: Civitai lists what it won't serve, and a URL isn't asked at all.
 pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result<(), Failure> {
     use tensorfs_tools::import::remote;
-    let access = provider_access(providers, Some(stop));
+    let access = provider_access(providers, stop);
     let read = || {
         let spec = remote::parse(source)?;
         if matches!(spec, remote::Spec::Local(_)) {
@@ -2438,10 +2441,14 @@ fn make_source(
     profiles: &[String],
     trained_on: &str,
     providers: &Providers,
-    cancellation: Option<Stop>,
+    stop: &Stop,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
-    let access = provider_access(providers, cancellation.as_ref());
+    let access = provider_access(providers, stop);
+    let failed = |e: Refusal| match stop.is_cancelled() {
+        true => canceled(),
+        false => refused("model_source_failed", e),
+    };
     let [converter] = match profiles {
         [] => [None],
         [one] => [Some(one.as_str())],
@@ -2449,7 +2456,7 @@ fn make_source(
     };
     let listed = tensorfs_tools::import::remote::parse(source)
         .and_then(|spec| tensorfs_tools::import::remote::list(&spec, &access))
-        .map_err(|e| refused("model_source_failed", e))?;
+        .map_err(failed)?;
     let pinned = written.unwrap_or(&listed.pinned);
     let tables = tensorfs_tools::import::tables_digest();
     let families = tensorfs_tools::family::families_digest();
@@ -2474,7 +2481,6 @@ fn make_source(
         crate::storage::transport(store, "import", tensorfs::fetch::shown(source), &format!("header={} reused", local.header.id()));
         return Ok(made(local.header));
     }
-    let stop = || cancellation.as_ref().is_some_and(Stop::is_cancelled);
     // What the import downloaded, for its transport line.
     let downloaded = std::sync::atomic::AtomicU64::new(0);
     let counted = |stage: &str, done: u64, total: u64| {
@@ -2497,10 +2503,7 @@ fn make_source(
     let started = Instant::now();
     let (header, files) = tensorfs_tools::import::into_store(store, &request, Some(&name)).map_err(|e| {
         crate::storage::transport(store, "import-failed", tensorfs::fetch::shown(source), &e.to_string());
-        match stop() {
-            true => canceled(),
-            false => refused("model_source_failed", e),
-        }
+        failed(e)
     })?;
     let closure = store.closure(&header).unwrap_or_default();
     let detail = format!(
@@ -3318,7 +3321,7 @@ fn apply_adapters(
         } else {
             // A provider-source LoRA (civitai://, hf://) is made here, normalized at ingest.
             let import = crate::activity::Import::new(&adapter.source, &job.caller);
-            let made = publisher.make(ModelSource::Named(&adapter.source), &adapter.profiles, "", providers, job.stop.as_ref(), &|stage, moved, total| {
+            let made = publisher.make(ModelSource::Named(&adapter.source), &adapter.profiles, "", providers, job.ends(&publisher.machine), &|stage, moved, total| {
                 import.moved(stage, moved, total);
                 job.set(format!("{stage} for an adapter of {}", grant.slot), moved, total)
             })?;
@@ -3329,7 +3332,7 @@ fn apply_adapters(
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
         let strength = if adapter.strength.is_empty() {
-            match carded.zip(source).map(|(model, source)| release_strength(source, &model, publisher.machine.ended())) {
+            match carded.zip(source).map(|(model, source)| release_strength(source, &model, publisher.machine.ended())).transpose()? {
                 Some(Ok(strength)) => strength.unwrap_or(1.0),
                 Some(Err(why)) => {
                     unread.push(format!("{name}: its release's strength wasn't read ({why}), so it ran at 1"));
@@ -3383,23 +3386,24 @@ fn apply_adapters(
 /// A LoRA's recommended strength, as its Hub card says (none: unread, or none set), kept 10 minutes: its owner can change it.
 /// A pull records no card (`held_models::Pulled`: model, release, lane, tree), so this is the one read of it. Ok(None): the card names
 /// none. A failed read is kept the same 10 minutes (Err: why), so a run in them asks the Hub once and its notes say why it ran at 1;
-/// one `stop` ended is not.
-fn release_strength(source: &hub::Source, model: &str, stop: &Stop) -> Result<Option<f64>, String> {
+/// one `stop` ended is no answer.
+fn release_strength(source: &hub::Source, model: &str, stop: &Stop) -> Result<Result<Option<f64>, String>, Failure> {
     type Read = (Instant, Result<Option<f64>, String>);
     static READ: std::sync::LazyLock<Mutex<HashMap<String, Read>>> = std::sync::LazyLock::new(Default::default);
     let key = format!("{} {model}", source.origin);
     if let Some((_, strength)) = READ.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
-        return strength.clone();
+        return Ok(strength.clone());
     }
     let read = (|| {
         let (org, name) = model.split_once('/').ok_or_else(|| format!("{model} names no org"))?;
         let card = hub::Catalog::new(source, stop).map_err(|e| e.0)?.model(org, name).map_err(|e| e.to_string())?;
         Ok(card.model.strength.filter(|strength| strength.is_finite()))
     })();
-    if !stop.is_cancelled() {
-        READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
+    if stop.is_cancelled() {
+        return Err(canceled());
     }
-    read
+    READ.lock().unwrap().insert(key, (Instant::now(), read.clone()));
+    Ok(read)
 }
 
 /// A catalog read the Hub answered 404 to is the thing named absent there; any other failure
@@ -4908,6 +4912,28 @@ mod tests {
             };
             assert_eq!(slot_choice(&slots[0], &[selected]).unwrap().model, "local/chosen");
             assert!(unneeded_slots(&doc, "generate", &json!({})).contains("aux"));
+        }
+    }
+
+    /// A read its stop cut is answered by a stand-in: the release named instead of its newest fix, an answer held from before.
+    #[test]
+    fn a_stopping_machine_resolves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&dir.path().join("engine"), &dir.path().join("gens"), 1, store.clone()).unwrap();
+        let source = hub::Source { origin: "http://127.0.0.1:9".into(), ca_der: None, capability: None };
+        let object = || ObjectRef { sha256: "a".repeat(64), length: 1 };
+        for (stopping, resolved) in [(false, Ok(())), (true, Err(CANCELED))] {
+            let machine = Machine::new(store.clone(), None).unwrap();
+            if stopping {
+                machine.end();
+            }
+            let ask = |_: &Named, hardware: &Hardware| Ok(Answer {
+                release: "0.1.0".into(), lane: "bf16".into(), checkpoint: object(), header: object(), reasons: vec![], hardware: hardware.clone(),
+            });
+            let named = Named { model: "author/model".into(), ..Default::default() };
+            let answer = Publisher::new(machine).resolve_by(&service, &source, named, &Hardware::default(), 0, false, &ask);
+            assert_eq!(answer.map(drop).map_err(|(code, _)| code), resolved);
         }
     }
 
