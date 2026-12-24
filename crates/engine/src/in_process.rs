@@ -379,9 +379,15 @@ impl InProcessHost {
                 crate::machine::lifecycle::Jobs { working, ended_ms },
                 lifecycle.epoch(),
             );
-            let (holding, executions) = (lifecycle.clone(), service.engine.clone());
+            let holding = lifecycle.clone();
             service.hold_while(move || holding.holding());
-            lifecycle.on_change(move || executions.notify_activity());
+            // Weak: a log follower keeps the lifecycle past the stop, which waits for whatever holds the engine's store.
+            let executions = Arc::downgrade(&service.engine);
+            lifecycle.on_change(move || {
+                if let Some(executions) = executions.upgrade() {
+                    executions.notify_activity();
+                }
+            });
 
             let updates = crate::machine::update::Updates::open(
                 paths.clone(),
@@ -716,8 +722,8 @@ impl InProcessHost {
                         move || stop_service.stop(),
                         move || {
                             let has_pairing = pairing_for_idle.has_active();
-                            let authorized = crate::machine::grant::authorized(&home_for_idle);
-                            if !has_pairing && !authorized {
+                            let shared = !crate::machine::grant::unshared(&home_for_idle);
+                            if !has_pairing && !shared {
                                 close_remote_listener_if_unused(
                                     &home_for_idle,
                                     &pairing_for_idle,
@@ -728,7 +734,7 @@ impl InProcessHost {
                             }
                             let swapped = crate::machine::binary::launch()
                                 .is_some_and(|launch| launch.swapped());
-                            (authorized || warm.keeps_warm() || has_pairing) && !swapped
+                            (shared || warm.keeps_warm() || has_pairing) && !swapped
                         },
                         move || {
                             if let Some(callback) = on_idle_stop {
@@ -855,9 +861,10 @@ impl InProcessHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let has_pairing = live.identity.pairing.has_active();
-        let authorized = crate::machine::grant::authorized(&self.home);
-        let want_listener = has_pairing || authorized;
-        if !want_listener {
+        if !has_pairing && !crate::machine::grant::authorized(&self.home) {
+            if !crate::machine::grant::unshared(&self.home) {
+                return Ok(());
+            }
             if let Some(handle) = remote.take() {
                 handle.abort();
             }
@@ -908,7 +915,7 @@ impl InProcessHost {
                 Ok(offer) => offer,
                 Err(err) => {
                     let still_needed = live.identity.pairing.has_active()
-                        || crate::machine::grant::authorized(&self.home);
+                        || !crate::machine::grant::unshared(&self.home);
                     if !still_needed {
                         if let Some(handle) = remote.take() {
                             handle.abort();
@@ -1109,9 +1116,9 @@ fn close_remote_listener_if_unused(
     reach_addresses: &std::sync::RwLock<Vec<String>>,
 ) -> bool {
     let mut remote = remote_listener.lock().unwrap_or_else(|e| e.into_inner());
-    // Check `has_active()` BEFORE `authorized(home)`: `claim` writes `peers.json` before removing
+    // Check `has_active()` BEFORE `unshared(home)`: `claim` writes `peers.json` before removing
     // the active offer, so checking in this order never observes a transient false-false gap.
-    if pairing.has_active() || crate::machine::grant::authorized(home) {
+    if pairing.has_active() || !crate::machine::grant::unshared(home) {
         return false;
     }
     let had = remote
@@ -2860,7 +2867,7 @@ mod tests {
             config: config.clone(),
             actor_public_key,
             enable_webrtc: false,
-            enable_remote_listener: false,
+            enable_remote_listener: true,
             on_restart: None,
             on_idle_stop: None,
         };
@@ -2895,6 +2902,12 @@ mod tests {
         }
         assert!(machine.get_workflow("wf-ended").await.unwrap().status.is_terminal());
         machine.create_workflow(workflow("wf-running", "(loop $s (br $s))")).await.unwrap();
+        // An open follower of its log, and another computer's connection that never signs in, don't keep it from stopping either.
+        let _log = machine.follow_log("engine", 1, None).await.unwrap();
+        host.create_pair_offer(v1::PairOfferRequest { tier: v1::PeerTier::Compute, ttl_secs: Some(300), machine_name: None }).unwrap();
+        let port = host.reach().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+        let leaf = host.live().unwrap().identity.cert_der.to_vec();
+        let _connection = crate::machine::probe::connect(port, &leaf).await.expect("the listener answers");
 
         // Its own thread: a stop that never ends fails this test instead of hanging it.
         let (stopped, stop) = std::sync::mpsc::channel();
@@ -3646,6 +3659,14 @@ mod tests {
             host_b.live().is_some_and(|l| l.identity.pairing.has_active()),
             host_b.is_stopped(),
         );
+
+        // A paired computer keeps its connection while the list of them can't be read.
+        let peers = crate::machine::grant::peers_file(&home_b);
+        let kept = std::fs::read(&peers).unwrap();
+        std::fs::write(&peers, b"[{").unwrap();
+        host_b.sync_remote_listener().unwrap();
+        assert!(host_b.reach().is_some(), "an unreadable list must not close the remote listener");
+        std::fs::write(&peers, kept).unwrap();
 
         assert!(host_b.unshare("peer-a-2").unwrap());
         assert!(

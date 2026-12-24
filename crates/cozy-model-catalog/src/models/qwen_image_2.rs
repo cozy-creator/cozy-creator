@@ -2,38 +2,43 @@
 
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, NativeMentionStyle, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 
-use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QuantizeInput};
+use crate::shared::{
+    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
+    QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output,
+};
+
+const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Qwen-Image-2.1, the 40-step base model.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "transparent" => "The `transparent` toggle has been removed; use `_/birefnet/remove_background` for transparent cutouts."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "Qwen-Image-2.1 with Alibaba PAI's Fun Acc: the same inputs, in 4 steps.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "transparent" => "The `transparent` toggle has been removed; use `_/birefnet/remove_background` for transparent cutouts."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "transparent" => "The `transparent` toggle has been removed; use `_/birefnet/remove_background` for transparent cutouts."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<image{n}>\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
@@ -42,7 +47,7 @@ pub struct ImageInput {
     #[cozy(default = 4, gt = 0.0, le = 16.0)]
     pub megapixels: f64,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
@@ -58,414 +63,137 @@ pub struct UpscaleInput {
     pub seed: Option<u64>,
 }
 
-const GENERATE_SLOTS: &[SlotSpec] = &[
+const fn enhancer_slot(name: &'static str, default_ref: &'static str) -> SlotSpec {
     SlotSpec {
-        name: "expander_i2i",
+        name,
         kind: SlotKind::Upsampler,
         required: false,
-        default_ref: Some("darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0"),
+        default_ref: Some(default_ref),
         class: Some("Enhancer"),
         components: &["model"],
-        component_use: &[
-            ("answer", &["model"]),
-            ("ask", &["model"]),
-        ],
+        component_use: &[("answer", &["model"]), ("ask", &["model"])],
         loras: Some(&[]),
         needs: Some("false"),
         phase: Some("decode"),
         min_bits: Some(4),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "expander_t2i",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0"),
-        class: Some("Enhancer"),
-        components: &["model"],
-        component_use: &[
-            ("answer", &["model"]),
-            ("ask", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("qwen/qwen-image-2.1@0.1.0"),
-        class: Some("QwenImage21DiT"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1"),
-        class: Some("QwenImage21TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-            ("encode_image_prompt", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "vae",
-        kind: SlotKind::Vae,
-        required: true,
-        default_ref: Some("madebyollin/texture-fix-vae@0.3.0"),
-        class: Some("QwenImage21VAE"),
-        components: &["vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("encode_canvas", &["vae"]),
-            ("encode_reference_images", &["vae"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
+    }
+}
 
+const EXPANDER_I2I_SLOT: SlotSpec =
+    enhancer_slot("expander_i2i", "darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0");
+const EXPANDER_T2I_SLOT: SlotSpec =
+    enhancer_slot("expander_t2i", "pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0");
+
+const MODEL_SLOT: SlotSpec = SlotSpec {
+    name: "model",
+    kind: SlotKind::Checkpoint,
+    required: true,
+    default_ref: Some("qwen/qwen-image-2.1@0.1.0"),
+    class: Some("QwenImage21DiT"),
+    components: &["transformer"],
+    component_use: &[("denoise", &["transformer"])],
+    lora_target: Some("transformer"),
+    loras: Some(&["transformer"]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+};
+
+const TEXT_ENCODER_SLOT: SlotSpec = SlotSpec {
+    name: "text_encoder",
+    kind: SlotKind::TextEncoder,
+    required: true,
+    default_ref: Some("atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1"),
+    class: Some("QwenImage21TextEncoder"),
+    components: &["text_encoder"],
+    component_use: &[("encode", &["text_encoder"]), ("encode_image_prompt", &["text_encoder"])],
+    loras: Some(&[]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+};
+
+const VAE_SLOT: SlotSpec = SlotSpec {
+    name: "vae",
+    kind: SlotKind::Vae,
+    required: true,
+    default_ref: Some("madebyollin/texture-fix-vae@0.3.0"),
+    class: Some("QwenImage21VAE"),
+    components: &["vae"],
+    component_use: &[
+        ("decode", &["vae"]),
+        ("encode_canvas", &["vae"]),
+        ("encode_reference_images", &["vae"]),
+    ],
+    loras: Some(&[]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+};
+
+const fn turbo_lora_slot(required: bool, needs: Option<&'static str>) -> SlotSpec {
+    SlotSpec {
+        name: "turbo_lora",
+        kind: SlotKind::Lora,
+        required,
+        default_ref: Some("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1"),
+        class: Some("FunAccLoRA"),
+        components: &["transformer"],
+        component_use: &[("denoise", &["transformer"])],
+        loras: Some(&[]),
+        needs,
+        min_bits: Some(16),
+        encoded_leaves: Some("refuse"),
+        ..SlotSpec::EMPTY
+    }
+}
+
+const RESTORE_LORA_SLOT: SlotSpec = SlotSpec {
+    name: "restore_lora",
+    kind: SlotKind::Lora,
+    required: true,
+    default_ref: Some("ausboss/restore@0.1.0"),
+    class: Some("QwenImage21LoRA"),
+    components: &["transformer"],
+    component_use: &[("over", &["transformer"])],
+    loras: Some(&[]),
+    min_bits: Some(16),
+    encoded_leaves: Some("refuse"),
+    ..SlotSpec::EMPTY
+};
+
+const GENERATE_SLOTS: &[SlotSpec] =
+    &[EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT, TEXT_ENCODER_SLOT, VAE_SLOT];
 const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "expander_i2i",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0"),
-        class: Some("Enhancer"),
-        components: &["model"],
-        component_use: &[
-            ("answer", &["model"]),
-            ("ask", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "expander_t2i",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0"),
-        class: Some("Enhancer"),
-        components: &["model"],
-        component_use: &[
-            ("answer", &["model"]),
-            ("ask", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("qwen/qwen-image-2.1@0.1.0"),
-        class: Some("QwenImage21DiT"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1"),
-        class: Some("QwenImage21TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-            ("encode_image_prompt", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "turbo_lora",
-        kind: SlotKind::Lora,
-        required: true,
-        default_ref: Some("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1"),
-        class: Some("FunAccLoRA"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "vae",
-        kind: SlotKind::Vae,
-        required: true,
-        default_ref: Some("madebyollin/texture-fix-vae@0.3.0"),
-        class: Some("QwenImage21VAE"),
-        components: &["vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("encode_canvas", &["vae"]),
-            ("encode_reference_images", &["vae"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT, TEXT_ENCODER_SLOT,
+    turbo_lora_slot(true, None), VAE_SLOT,
 ];
-
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "expander_i2i",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0"),
-        class: Some("Enhancer"),
-        components: &["model"],
-        component_use: &[
-            ("answer", &["model"]),
-            ("ask", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "expander_t2i",
-        kind: SlotKind::Upsampler,
-        required: false,
-        default_ref: Some("pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0"),
-        class: Some("Enhancer"),
-        components: &["model"],
-        component_use: &[
-            ("answer", &["model"]),
-            ("ask", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        phase: Some("decode"),
-        min_bits: Some(4),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("qwen/qwen-image-2.1@0.1.0"),
-        class: Some("QwenImage21DiT"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1"),
-        class: Some("QwenImage21TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-            ("encode_image_prompt", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "turbo_lora",
-        kind: SlotKind::Lora,
-        required: false,
-        default_ref: Some("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1"),
-        class: Some("FunAccLoRA"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("request.turbo"),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "vae",
-        kind: SlotKind::Vae,
-        required: true,
-        default_ref: Some("madebyollin/texture-fix-vae@0.3.0"),
-        class: Some("QwenImage21VAE"),
-        components: &["vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("encode_canvas", &["vae"]),
-            ("encode_reference_images", &["vae"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    EXPANDER_I2I_SLOT, EXPANDER_T2I_SLOT, MODEL_SLOT, TEXT_ENCODER_SLOT,
+    turbo_lora_slot(false, Some("request.turbo")), VAE_SLOT,
 ];
-
 const QUANTIZE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "source",
-        kind: SlotKind::Weights,
-        required: true,
-        class: Some("Model"),
-        weights: true,
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    QUANTIZE_SOURCE_SLOTS[0],
     SlotSpec {
         name: "model",
         kind: SlotKind::Checkpoint,
         required: false,
         class: Some("QwenImage21Model"),
         components: &["text_encoder", "transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-        ],
+        component_use: &[("denoise", &["transformer"]), ("encode", &["text_encoder"])],
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
     },
 ];
-
 const UPSCALE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("qwen/qwen-image-2.1@0.1.0"),
-        class: Some("QwenImage21DiT"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "restore_lora",
-        kind: SlotKind::Lora,
-        required: true,
-        default_ref: Some("ausboss/restore@0.1.0"),
-        class: Some("QwenImage21LoRA"),
-        components: &["transformer"],
-        component_use: &[
-            ("over", &["transformer"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("atomicchat/qwen-image-2.1-text-encoder-abliterated@0.2.1"),
-        class: Some("QwenImage21TextEncoder"),
-        components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-            ("encode_image_prompt", &["text_encoder"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "turbo_lora",
-        kind: SlotKind::Lora,
-        required: true,
-        default_ref: Some("alibaba-pai/qwen-image-2.1-fun-acc@0.1.1"),
-        class: Some("FunAccLoRA"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "vae",
-        kind: SlotKind::Vae,
-        required: true,
-        default_ref: Some("madebyollin/texture-fix-vae@0.3.0"),
-        class: Some("QwenImage21VAE"),
-        components: &["vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("encode_canvas", &["vae"]),
-            ("encode_reference_images", &["vae"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+    MODEL_SLOT, RESTORE_LORA_SLOT, TEXT_ENCODER_SLOT, turbo_lora_slot(true, None), VAE_SLOT,
 ];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "svdq-nvfp4",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "w4a8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
+    weights_output("int8"),
+    weights_output("svdq-nvfp4"),
+    weights_output("w4a8"),
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
@@ -550,81 +278,59 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
+const QWEN2_RECIPE_INCLUDE: &[&str] = &[
+    "transformer.transformer_blocks.*.attn.to_[qkv].weight",
+    "transformer.transformer_blocks.*.attn.to_out.0.weight",
+    "transformer.transformer_blocks.*.img_mlp.*.weight",
+    "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
+    "text_encoder.model.language_model.layers.*.mlp.*_proj.weight",
+];
+
+const fn qwen2_recipe(
+    name: &'static str,
+    lane: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    calibrate: Option<&'static str>,
+    encodings: &'static [(&'static str, &'static str)],
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane,
+        export,
+        fingerprint,
+        calibrate,
+        model_class: "QwenImage21Model",
+        component_use: &[("denoise", &["transformer"]), ("encode", &["text_encoder"])],
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding: "int8.convrot",
+            components: &["transformer", "text_encoder"],
+            include: QWEN2_RECIPE_INCLUDE,
+            exclude: GGML_DEFAULT_EXCLUDES,
+            encodings,
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
 const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        export: "INT8",
-        fingerprint: "sha256:d589f0eec53010fbf2be21dc31482a181c04386d203aeeb5f4fef314e589b0d4",
-        calibrate: None,
-        model_class: "QwenImage21Model",
-        component_use: &[
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.img_mlp.*.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "svdq_nvfp4",
-        lane: "svdq-nvfp4",
-        export: "SVDQ_NVFP4",
-        fingerprint: "",
-        calibrate: Some("qwen_image_2.quantize:calibrate"),
-        model_class: "QwenImage21Model",
-        component_use: &[
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.img_mlp.*.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-                ("transformer.*", "svdq.nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "w4a8",
-        lane: "w4a8",
-        export: "W4A8",
-        fingerprint: "sha256:a7cd0d09bc38560b3c7d8dfc53ccb8fc7f3eeb5657b67145dd646d62aa69f62c",
-        calibrate: None,
-        model_class: "QwenImage21Model",
-        component_use: &[
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.img_mlp.*.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-                ("transformer.*", "w4a8.convrot"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+    qwen2_recipe(
+        "int8", "int8", "INT8",
+        "sha256:d589f0eec53010fbf2be21dc31482a181c04386d203aeeb5f4fef314e589b0d4",
+        None, &[("text_encoder.*", "ggml.q8_0")],
+    ),
+    qwen2_recipe(
+        "svdq_nvfp4", "svdq-nvfp4", "SVDQ_NVFP4",
+        "", Some("qwen_image_2.quantize:calibrate"),
+        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "svdq.nvfp4")],
+    ),
+    qwen2_recipe(
+        "w4a8", "w4a8", "W4A8",
+        "sha256:a7cd0d09bc38560b3c7d8dfc53ccb8fc7f3eeb5657b67145dd646d62aa69f62c",
+        None, &[("text_encoder.*", "ggml.q8_0"), ("transformer.*", "w4a8.convrot")],
+    ),
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[

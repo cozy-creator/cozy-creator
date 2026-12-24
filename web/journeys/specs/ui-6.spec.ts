@@ -84,7 +84,8 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await expect(counted.locator(".chat-answer .md")).not.toContainText("400")
     expect(await counted.locator(".chat-answer .md").innerText(), "one number on each line").toMatch(/^10\n11\n12$/m)
     await shots.snap(page, "stopped")
-    expect(await say(page, "What were you counting up to? Just the number.")).toContain("400")
+    // Not "what were you counting up to": stopped at 22, the model is as likely to say 22.
+    expect(await say(page, "What number did I ask you to count to? Just the number.")).toContain("400")
 
     // 5. Answered again, both answers are there, and an edited question is asked in the first one's place.
     const last = turns(page).last()
@@ -107,7 +108,7 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await composer(page).click()
     await page.keyboard.type("half a thought")
     await turns(page).last().getByRole("button", { name: "Edit question" }).click()
-    await expect(composer(page)).toContainText("What were you counting")
+    await expect(composer(page)).toContainText("What number did I ask")
     await page.keyboard.press("Escape")
     await expect(composer(page)).toHaveText("half a thought")
     await expect(turns(page)).toHaveCount(4)
@@ -162,6 +163,21 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await page.getByRole("button", { name: "Back to canvas" }).click()
     await waitForCanvasReady(page)
     await shots.snap(page, "on_the_canvas")
+
+    // 11. Another app on this computer needs only the project's address, whatever it sends as a key (cl-1485).
+    await page.getByRole("button", { name: "Menu" }).click()
+    await page.getByRole("menuitem", { name: "Project settings" }).click()
+    const address = (await page.locator(".sect", { hasText: "Use in other apps" }).locator("code").innerText()).trim()
+    await page.locator(".sect", { hasText: "Use in other apps" }).scrollIntoViewIfNeeded()
+    await shots.snap(page, "address_for_apps")
+    const app = await fetch(`${address}/responses`, {
+      method: "POST",
+      headers: { authorization: "Bearer anything", "content-type": "application/json" },
+      body: JSON.stringify({ model: CHAT_TOOL, input: "What is the capital of France? One word.", reasoning: { effort: "none" } }),
+    })
+    const said = await app.text()
+    expect(app.status, said).toBe(200)
+    expect(said).toContain("Paris")
     health.assertClean("UI-6")
   } finally {
     proj.cleanup()

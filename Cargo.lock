@@ -841,6 +841,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "jiff",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

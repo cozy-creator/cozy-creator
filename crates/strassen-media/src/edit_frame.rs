@@ -294,6 +294,17 @@ pub enum OutpaintStrategy {
     UnpaddedTargetSize,
 }
 
+impl OutpaintStrategy {
+    /// Return the configured [`OutpaintFill`] when `PaddedCanvas`, or `fallback` otherwise.
+    #[inline]
+    pub const fn fill_or(self, fallback: OutpaintFill) -> OutpaintFill {
+        match self {
+            Self::PaddedCanvas { fill } => fill,
+            _ => fallback,
+        }
+    }
+}
+
 /// Compositing / preservation blend mode applied to the original overlap region (`cl-1463`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -8,6 +8,12 @@
 use serde::{Deserialize, Serialize};
 use strassen::prelude::*;
 
+use crate::common::{
+    embed_3d, final_norm_with_taps, hf_text_obj, opt_bool, opt_f32, opt_usize_checked,
+    parse_hf_json_root, parse_rope_theta, parse_tie_word_embeddings, qkv_proj, req_usize,
+    resolve_lm_head_key, swiglu,
+};
+
 /// Validated Qwen3 dense slot configuration (`SlotConfig`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3Config {
@@ -36,65 +42,21 @@ impl Qwen3Config {
     /// Parse a standard HuggingFace `config.json` (including nested `text_config` and
     /// `rope_parameters.rope_theta` variants) into a validated [`Qwen3Config`].
     pub fn from_hf_config_json(bytes: &[u8]) -> Result<Self> {
-        let root: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|e| AuthorError::InvalidOp {
-                op: "qwen3::Qwen3Config::from_hf_config_json".into(),
-                detail: format!("invalid HF config.json: {e}"),
-            })?;
-        let root_obj = root.as_object().ok_or_else(|| AuthorError::InvalidOp {
-            op: "qwen3::Qwen3Config::from_hf_config_json".into(),
-            detail: "HF config.json root must be a JSON object".into(),
-        })?;
-        let cfg_obj = if root_obj.contains_key("num_hidden_layers") {
-            root_obj
-        } else if let Some(tc) = root_obj
-            .get("text_config")
-            .and_then(serde_json::Value::as_object)
-        {
-            tc
-        } else {
-            root_obj
-        };
+        const OP: &str = "qwen3::Qwen3Config::from_hf_config_json";
+        let root = parse_hf_json_root(bytes, OP)?;
+        let root_obj = root.as_object().expect("validated object");
+        let cfg_obj = hf_text_obj(root_obj, true);
 
-        let req_usize = |key: &str| -> Result<usize> {
-            let v = cfg_obj
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| AuthorError::InvalidOp {
-                    op: "qwen3::Qwen3Config::from_hf_config_json".into(),
-                    detail: format!("HF config.json missing positive integer '{key}'"),
-                })?;
-            usize::try_from(v).map_err(|_| AuthorError::InvalidOp {
-                op: "qwen3::Qwen3Config::from_hf_config_json".into(),
-                detail: format!("HF config.json '{key}'={v} overflows usize"),
-            })
-        };
-        let opt_usize = |key: &str| -> Result<Option<usize>> {
-            match cfg_obj.get(key) {
-                None | Some(serde_json::Value::Null) => Ok(None),
-                Some(v) => {
-                    let n = v.as_u64().ok_or_else(|| AuthorError::InvalidOp {
-                        op: "qwen3::Qwen3Config::from_hf_config_json".into(),
-                        detail: format!("HF config.json '{key}' must be a non-negative integer"),
-                    })?;
-                    usize::try_from(n).map(Some).map_err(|_| AuthorError::InvalidOp {
-                        op: "qwen3::Qwen3Config::from_hf_config_json".into(),
-                        detail: format!("HF config.json '{key}'={n} overflows usize"),
-                    })
-                }
-            }
-        };
-
-        let layers = req_usize("num_hidden_layers")?;
-        let hidden_size = req_usize("hidden_size")?;
-        let heads = req_usize("num_attention_heads")?;
-        let kv_heads = opt_usize("num_key_value_heads")?.unwrap_or(heads);
-        let head_dim = match opt_usize("head_dim")? {
+        let layers = req_usize(cfg_obj, "num_hidden_layers", OP)?;
+        let hidden_size = req_usize(cfg_obj, "hidden_size", OP)?;
+        let heads = req_usize(cfg_obj, "num_attention_heads", OP)?;
+        let kv_heads = opt_usize_checked(cfg_obj, "num_key_value_heads", OP)?.unwrap_or(heads);
+        let head_dim = match opt_usize_checked(cfg_obj, "head_dim", OP)? {
             Some(hd) => hd,
             None => {
                 if heads == 0 || !hidden_size.is_multiple_of(heads) {
                     return Err(AuthorError::InvalidOp {
-                        op: "qwen3::Qwen3Config::from_hf_config_json".into(),
+                        op: OP.into(),
                         detail: format!(
                             "HF config.json omitted 'head_dim' and hidden_size ({hidden_size}) is not divisible by num_attention_heads ({heads})"
                         ),
@@ -103,53 +65,9 @@ impl Qwen3Config {
                 hidden_size / heads
             }
         };
-        let intermediate_size = req_usize("intermediate_size")?;
-        let vocab_size = req_usize("vocab_size")?;
-
-        let rms_norm_eps = cfg_obj
-            .get("rms_norm_eps")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(1e-6) as f32;
-
-        let rope_theta = cfg_obj
-            .get("rope_theta")
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                cfg_obj
-                    .get("rope_parameters")
-                    .and_then(|v| v.get("rope_theta"))
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .or_else(|| {
-                cfg_obj
-                    .get("rope_scaling")
-                    .and_then(|v| v.get("rope_theta"))
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .or_else(|| {
-                root_obj
-                    .get("rope_theta")
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .unwrap_or(1_000_000.0) as f32;
-
-        let tie_word_embeddings = cfg_obj
-            .get("tie_word_embeddings")
-            .and_then(serde_json::Value::as_bool)
-            .or_else(|| {
-                root_obj
-                    .get("tie_word_embeddings")
-                    .and_then(serde_json::Value::as_bool)
-            })
-            .unwrap_or(false);
-
-        let qkv_bias = cfg_obj
-            .get("attention_bias")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let max_position_embeddings = opt_usize("max_position_embeddings")?
-            .or(opt_usize("context_length")?)
-            .or(opt_usize("max_seq_len")?)
+        let max_position_embeddings = opt_usize_checked(cfg_obj, "max_position_embeddings", OP)?
+            .or(opt_usize_checked(cfg_obj, "context_length", OP)?)
+            .or(opt_usize_checked(cfg_obj, "max_seq_len", OP)?)
             .filter(|&n| n > 0);
 
         let config = Self {
@@ -158,13 +76,13 @@ impl Qwen3Config {
             heads,
             kv_heads,
             head_dim,
-            intermediate_size,
-            vocab_size,
-            rms_norm_eps,
-            rope_theta,
-            tie_word_embeddings,
+            intermediate_size: req_usize(cfg_obj, "intermediate_size", OP)?,
+            vocab_size: req_usize(cfg_obj, "vocab_size", OP)?,
+            rms_norm_eps: opt_f32(cfg_obj, "rms_norm_eps").unwrap_or(1e-6),
+            rope_theta: parse_rope_theta(cfg_obj, root_obj, 1_000_000.0),
+            tie_word_embeddings: parse_tie_word_embeddings(cfg_obj, root_obj),
             fused_qkv: false,
-            qkv_bias,
+            qkv_bias: opt_bool(cfg_obj, "attention_bias").unwrap_or(false),
             max_position_embeddings,
         };
         config.validate()?;
@@ -207,10 +125,7 @@ pub fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> R
     let c = o.config::<Qwen3Config>()?;
     c.validate()?;
 
-    let emb = t.embed(o, "token_embd", 1.0)?;
-    let emb_shape = o.shape(emb)?;
-    let seq_len = emb_shape[0];
-    let x0 = o.reshape(emb, [1, seq_len, c.hidden_size])?;
+    let (batch, seq_len, x0) = embed_3d(o, t, "token_embd", c.hidden_size, false, "qwen3::forward")?;
     let mut x = o.tap_layer("embedding", None, x0);
 
     let causal_seq = p.seq(MediaAttention::Causal);
@@ -220,37 +135,14 @@ pub fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> R
     for i in 0..c.layers {
         x = o.block(i, "blk", |b| {
             let n = b.rms_norm_weighted("attn_norm", x, c.rms_norm_eps)?;
-            let (q_lin, k_lin, v_lin) = if c.fused_qkv {
-                let qkv = if c.qkv_bias {
-                    b.linear_opt_bias("attn_qkv", n, q_dim + 2 * kv_dim)?
-                } else {
-                    b.linear("attn_qkv", n, q_dim + 2 * kv_dim)?
-                };
-                let q = b.slice(qkv, 2, 0, q_dim)?;
-                let k = b.slice(qkv, 2, q_dim, kv_dim)?;
-                let v = b.slice(qkv, 2, q_dim + kv_dim, kv_dim)?;
-                (q, k, v)
-            } else if c.qkv_bias {
-                (
-                    b.linear_opt_bias("attn_q", n, q_dim)?,
-                    b.linear_opt_bias("attn_k", n, kv_dim)?,
-                    b.linear_opt_bias("attn_v", n, kv_dim)?,
-                )
-            } else {
-                (
-                    b.linear("attn_q", n, q_dim)?,
-                    b.linear("attn_k", n, kv_dim)?,
-                    b.linear("attn_v", n, kv_dim)?,
-                )
-            };
+            let (q_lin, k_lin, v_lin) = qkv_proj(b, n, q_dim, kv_dim, c.fused_qkv, c.qkv_bias)?;
 
-            let q = b.reshape(q_lin, [1, seq_len, c.heads, c.head_dim])?;
-            let k = b.reshape(k_lin, [1, seq_len, c.kv_heads, c.head_dim])?;
-            let v = b.reshape(v_lin, [1, seq_len, c.kv_heads, c.head_dim])?;
+            let q = b.reshape(q_lin, [batch, seq_len, c.heads, c.head_dim])?;
+            let k = b.reshape(k_lin, [batch, seq_len, c.kv_heads, c.head_dim])?;
+            let v = b.reshape(v_lin, [batch, seq_len, c.kv_heads, c.head_dim])?;
 
             let q = b.rms_norm_weighted("attn_q_norm", q, c.rms_norm_eps)?;
             let k = b.rms_norm_weighted("attn_k_norm", k, c.rms_norm_eps)?;
-
             let q = b.rope_pos(q, p.ids(), c.head_dim, false, c.rope_theta)?;
             let k = b.rope_pos(k, p.ids(), c.head_dim, false, c.rope_theta)?;
 
@@ -259,38 +151,20 @@ pub fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> R
             attn.segments = Some((causal_seq, causal_seq));
             let y = kv.attend(b, i, Cache::Full, q, Some((k, v)), &attn)?;
 
-            let y_flat = b.reshape(y, [1, seq_len, q_dim])?;
-            let attn_out = b.linear_opt_bias("attn_output", y_flat, c.hidden_size)?;
-            let u = b.add(x, attn_out)?;
+            let y_flat = b.reshape(y, [batch, seq_len, q_dim])?;
+            let u = b.add(x, b.linear_opt_bias("attn_output", y_flat, c.hidden_size)?)?;
 
             let fn_in = b.rms_norm_weighted("ffn_norm", u, c.rms_norm_eps)?;
-            let gate = b.linear("ffn_gate", fn_in, c.intermediate_size)?;
-            let up = b.linear("ffn_up", fn_in, c.intermediate_size)?;
-            let act = b.silu_mul(gate, up)?;
-            let down = b.linear("ffn_down", act, c.hidden_size)?;
+            let down = swiglu(b, fn_in, c.intermediate_size, c.hidden_size)?;
             b.add(u, down)
         })?;
         x = o.tap_layer("l_out", Some(i), x);
     }
 
-    let x = o.tap_layer("result_pre_norm", None, x);
-    let z = if o.has_weight("output_norm.weight") || p.needs_logits() {
-        o.tap_layer(
-            "result_norm",
-            None,
-            o.rms_norm_weighted("output_norm", x, c.rms_norm_eps)?,
-        )
-    } else {
-        x
-    };
-
+    let z = final_norm_with_taps(o, p, x, c.rms_norm_eps, false)?;
     let logits = if p.needs_logits() {
         let selected = o.gather_rows(z, p.outputs(), 1)?;
-        let head_key = if c.tie_word_embeddings && !o.has_weight("output.weight") {
-            "token_embd"
-        } else {
-            "output"
-        };
+        let head_key = resolve_lm_head_key(o, "output", c.tie_word_embeddings);
         Some(o.linear_opt_bias(head_key, selected, c.vocab_size)?)
     } else {
         None

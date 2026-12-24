@@ -13,11 +13,17 @@ use strassen::adapter::{
 };
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
+use strassen_media::edit_frame::{
+    EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
+};
+use strassen_media::edit_preserve::SourceImage;
 use strassen_media::image::{composite_rgba8_over_white, f32_chw_to_rgba_u8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 
 use crate::ctx::RunCtx;
 use crate::error::{ModelError, Result};
+use crate::geometry::{active_primary_edit_frame, prepare_conditioned_edit_frame_rgba_with_fill};
+use crate::prepare::{ImageDitResolvedLayout, ResolvedImageRef};
 
 pub const STAGE_LOADING_TEXT_ENCODER: &str = "loading text encoder";
 pub const STAGE_ENCODING_PROMPT: &str = "encoding prompt";
@@ -960,6 +966,180 @@ pub fn blend_flow_outpaint_velocity<'g>(
     let z_known = ops.add(ops.mul(z_orig_f32, w_z0_full)?, ops.mul(noise_f32, w_eps0_full)?)?;
     let v_known = ops.mul(ops.add(z_known, ops.scale(x_f32, -1.0)?)?, inv_dt_full)?;
     ops.add(v_f32, ops.mul(eff_w_full, ops.add(v_known, ops.scale(v_f32, -1.0)?)?)?)
+}
+
+/// Pre-uploaded device tensors `(z_orig_f32, noise_f32, keep_weights_f32)` for rectified-flow
+/// early-step latent outpaint clamping (`cl-1463`). Implements `strassen::prelude::Bindings`.
+pub type FlowOutpaintDevice<'r> = (
+    strassen::prelude::Tensor<'r>,
+    strassen::prelude::Tensor<'r>,
+    strassen::prelude::Tensor<'r>,
+);
+
+/// Attach flow-outpaint tables to `sampler` and prepare `(z_orig_f32, noise, keep_weights)` from
+/// an on-device reference latent tensor (`[rows * cols, channels]`), casting on device to `F32`.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_flow_outpaint_from_device<'r>(
+    req: &mut strassen::prelude::Request<'r>, sampler: strassen::prelude::Sampler,
+    ref_latent: &strassen::prelude::Tensor<'r>, noise_f32: &strassen::prelude::Tensor<'r>,
+    rows: u32, cols: u32, overlap_tok_rect: (u32, u32, u32, u32), data_ward: bool,
+) -> strassen::prelude::Result<(strassen::prelude::Sampler, Option<FlowOutpaintDevice<'r>>)> {
+    let tokens = (rows as usize).saturating_mul(cols as usize);
+    if ref_latent.shape() != noise_f32.shape() || noise_f32.shape().first().copied() != Some(tokens) {
+        return Ok((sampler, None));
+    }
+    let z0 = if ref_latent.dtype() == DType::F32 { ref_latent.clone() } else { req.compute(ref_latent, |ops, r| ops.cast(r, DType::F32)).await? };
+    let kw = req.import(strassen::prelude::HostTensor::from_f32(&build_latent_keep_weights_f32(rows, cols, overlap_tok_rect, 1), vec![tokens, 1])?).await?;
+    let steps: Vec<strassen::prelude::StepInfo> = sampler.steps().collect();
+    Ok((attach_flow_outpaint_tables(sampler, &steps, data_ward)?, Some((z0, noise_f32.clone(), kw))))
+}
+
+/// Attach flow-outpaint tables to `sampler` and upload `(z_orig, noise, keep_weights)` from host `f32`.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_flow_outpaint_from_host<'r>(
+    req: &mut strassen::prelude::Request<'r>, sampler: strassen::prelude::Sampler,
+    z_orig_f32: &[f32], noise_f32: &strassen::prelude::Tensor<'r>, keep_weights_f32: &[f32],
+    tokens: usize, channels: usize, data_ward: bool,
+) -> strassen::prelude::Result<(strassen::prelude::Sampler, Option<FlowOutpaintDevice<'r>>)> {
+    if z_orig_f32.len() != tokens.saturating_mul(channels) || keep_weights_f32.len() != tokens {
+        return Ok((sampler, None));
+    }
+    let steps: Vec<strassen::prelude::StepInfo> = sampler.steps().collect();
+    let sampler = attach_flow_outpaint_tables(sampler, &steps, data_ward)?;
+    let z0 = req.import(strassen::prelude::HostTensor::from_f32(z_orig_f32, vec![tokens, channels])?).await?;
+    let kw = req.import(strassen::prelude::HostTensor::from_f32(keep_weights_f32, vec![tokens, 1])?).await?;
+    Ok((sampler, Some((z0, noise_f32.clone(), kw))))
+}
+
+/// Apply [`blend_flow_outpaint_velocity`] inside a `Request::sample` closure when `blend` is `Some`.
+pub fn apply_flow_outpaint_velocity<'g>(
+    ops: &strassen::prelude::Ops<'g>, v: strassen::prelude::Value<'g>,
+    x_f32: strassen::prelude::Value<'g>, st: &strassen::prelude::Step<'g>,
+    blend: Option<(strassen::prelude::Value<'g>, strassen::prelude::Value<'g>, strassen::prelude::Value<'g>)>,
+) -> strassen::prelude::Result<strassen::prelude::Value<'g>> {
+    let Some((z0, eps0, kw)) = blend else { return Ok(v); };
+    blend_flow_outpaint_velocity(ops, v, x_f32, z0, eps0, kw, st.tensor("op_w_z0")?, st.tensor("op_w_eps0")?, st.tensor("op_inv_dt")?, st.tensor("op_str")?)
+}
+
+/// Apply [`apply_flow_outpaint_velocity`] to both branches of a guided [`strassen::prelude::Preds`].
+pub fn apply_flow_outpaint_preds<'g>(
+    ops: &strassen::prelude::Ops<'g>, preds: strassen::prelude::Preds<'g>,
+    x_f32: strassen::prelude::Value<'g>, st: &strassen::prelude::Step<'g>,
+    blend: Option<(strassen::prelude::Value<'g>, strassen::prelude::Value<'g>, strassen::prelude::Value<'g>)>,
+) -> strassen::prelude::Result<strassen::prelude::Preds<'g>> {
+    let Some(b) = blend else { return Ok(preds); };
+    let cond = apply_flow_outpaint_velocity(ops, preds.cond, x_f32, st, Some(b))?;
+    let uncond = preds.uncond.map(|u| apply_flow_outpaint_velocity(ops, u, x_f32, st, Some(b))).transpose()?;
+    Ok(strassen::prelude::Preds { cond, uncond })
+}
+
+// ---- 7. Staged RGBA Image-Reference Prep Helper ----
+
+/// Policy configuring [`prepare_image_reference_rgba`] and [`prepare_staged_image_references`].
+#[derive(Debug, Clone, Copy)]
+pub struct ImageRefPrepPolicy<'a> {
+    pub op_prefix: &'a str,
+    pub vae_in_channels: usize,
+    pub patch_px: u32,
+    pub outpaint_fill: OutpaintFill,
+    pub outpaint_blend: OutpaintBlendMode,
+    pub allow_pixel_preserve: bool,
+    pub stage_vlm_media: bool,
+}
+
+/// Prepared RGBA8 image reference with optional VLM RGB8 buffer and outpaint tracking.
+pub struct PreparedImageRefRgba {
+    pub rgba: Vec<u8>,
+    pub vlm_rgb: Option<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub outpaint_mask: Option<Vec<u8>>,
+    pub overlap_tok_rect: Option<(u32, u32, u32, u32)>,
+    pub edit_source: Option<SourceImage>,
+}
+
+/// Prepared staged image references ready for VAE encoding, optional VLM encoding, and outpaint.
+pub struct PreparedImageReferences {
+    pub vae_inputs: Vec<strassen::prelude::HostTensor>,
+    pub grids: Vec<(u32, u32)>,
+    pub vlm_media: Vec<strassen::prelude::Media>,
+    pub outpaint_mask: Option<Vec<u8>>,
+    pub overlap_tok_rect: Option<(u32, u32, u32, u32)>,
+    pub edit_source: Option<SourceImage>,
+}
+
+/// Prepare one RGBA8 reference image with active-primary edit framing or `prep_standard`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_image_reference_rgba<FE, FS>(
+    rgba: &[u8], src_dims: (u32, u32), idx: usize, layout: &ImageDitResolvedLayout,
+    edit_frame: Option<EditFrame>, policy: ImageRefPrepPolicy<'_>,
+    cond_dims_for_edit: FE, prep_standard: FS,
+) -> strassen::prelude::Result<PreparedImageRefRgba>
+where
+    FE: FnOnce((u32, u32)) -> strassen::prelude::Result<(u32, u32)>,
+    FS: FnOnce(&[u8], (u32, u32)) -> strassen::prelude::Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)>,
+{
+    let canvas_dims = (layout.width, layout.height);
+    if let Some(ef) = active_primary_edit_frame(idx, layout.upscale, layout.has_edit_target, edit_frame, src_dims, canvas_dims) {
+        let cond_dims = cond_dims_for_edit(canvas_dims)?;
+        let use_pixel_preserve = policy.allow_pixel_preserve
+            && (policy.outpaint_blend == OutpaintBlendMode::PixelPaste || cond_dims != canvas_dims);
+        let framed = prepare_conditioned_edit_frame_rgba_with_fill(
+            rgba, src_dims, canvas_dims, cond_dims, &ef, use_pixel_preserve, policy.outpaint_fill, policy.op_prefix,
+        )?;
+        let (ox, oy, ow, oh) = framed.overlap_rect;
+        let p = policy.patch_px.max(1);
+        let overlap_tok_rect = framed.outpaint_mask.as_ref().map(|_| (ox / p, oy / p, ow.div_ceil(p), oh.div_ceil(p)));
+        return Ok(PreparedImageRefRgba {
+            rgba: framed.vae_rgba, vlm_rgb: policy.stage_vlm_media.then_some(framed.vlm_rgb),
+            width: cond_dims.0, height: cond_dims.1, outpaint_mask: framed.outpaint_mask,
+            overlap_tok_rect, edit_source: framed.edit_source,
+        });
+    }
+    let (vae_rgba, vlm_rgb, width, height) = prep_standard(rgba, src_dims)?;
+    Ok(PreparedImageRefRgba {
+        rgba: vae_rgba, vlm_rgb: if policy.stage_vlm_media { vlm_rgb } else { None },
+        width, height, outpaint_mask: None, overlap_tok_rect: None, edit_source: None,
+    })
+}
+
+/// Open, edit-frame/prep, and pack all staged image references in `layout` into BF16 NCHW VAE
+/// host tensors (plus optional white-composited RGB8 `Media::Image` handles for VLM encoders).
+pub async fn prepare_staged_image_references<FE, FS>(
+    req: &mut strassen::prelude::Request<'_>, layout: &ImageDitResolvedLayout,
+    policy: ImageRefPrepPolicy<'_>, mut cond_dims_for_edit: FE, mut prep_standard: FS,
+) -> strassen::prelude::Result<PreparedImageReferences>
+where
+    FE: FnMut(&ResolvedImageRef, (u32, u32)) -> strassen::prelude::Result<(u32, u32)>,
+    FS: FnMut(&[u8], (u32, u32), &ResolvedImageRef) -> strassen::prelude::Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)>,
+{
+    let edit_frame = layout.edit_frame_parsed(&format!("{}::edit_frame", policy.op_prefix))?;
+    let (vae_op, n, p) = (format!("{}::vae_ref", policy.op_prefix), layout.references.len(), policy.patch_px.max(1));
+    let (mut vae_inputs, mut grids) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let mut vlm_media = Vec::with_capacity(if policy.stage_vlm_media { n } else { 0 });
+    let (mut outpaint_mask, mut overlap_tok_rect, mut edit_source) = (None, None, None);
+
+    for (idx, r) in layout.references.iter().enumerate() {
+        let img_handle = req.staged_image(&r.artifact_id)?;
+        let host_img = req.open_image(&img_handle).await?;
+        let rgba = host_img.to_rgba8()?;
+        let prepared = prepare_image_reference_rgba(
+            &rgba, (host_img.width(), host_img.height()), idx, layout, edit_frame, policy,
+            |canvas_dims| cond_dims_for_edit(r, canvas_dims),
+            |buf, dims| prep_standard(buf, dims, r),
+        )?;
+        if prepared.outpaint_mask.is_some() {
+            (outpaint_mask, overlap_tok_rect) = (prepared.outpaint_mask, prepared.overlap_tok_rect);
+        }
+        if prepared.edit_source.is_some() { edit_source = prepared.edit_source; }
+        if let Some(vlm_rgb) = prepared.vlm_rgb {
+            let vlm_img = req.stage_host_image(strassen::prelude::HostImage::from_rgb8(prepared.width, prepared.height, vlm_rgb)?)?;
+            vlm_media.push(strassen::prelude::Media::Image(vlm_img));
+        }
+        vae_inputs.push(bytes_to_vae_bf16_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?);
+        grids.push((prepared.height / p, prepared.width / p));
+    }
+    Ok(PreparedImageReferences { vae_inputs, grids, vlm_media, outpaint_mask, overlap_tok_rect, edit_source })
 }
 
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----

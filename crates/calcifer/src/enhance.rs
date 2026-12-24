@@ -75,7 +75,6 @@ impl EnhancedResult {
             checkpoint: (!self.checkpoint.is_empty()).then(|| self.checkpoint.clone()),
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
-            manual: None,
         }
     }
 }

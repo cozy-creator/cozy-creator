@@ -2,7 +2,10 @@
 
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 
-use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON,
+    OPT_FLOAT_TYPE_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, weights_output,
+};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -11,10 +14,10 @@ pub struct GenerateInput {
     pub prompt: PromptInput,
     #[cozy(extra_json = "{\"ratios\":{\"max\":2.3333333333333335,\"min\":0.42857142857142855}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(range(4.0..=20.0), extra_json = "{\"step\":1,\"unit\":\"MP\"}", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(range(4.0..=20.0), extra_json = "{\"step\":1,\"unit\":\"MP\"}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
@@ -86,26 +89,10 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
 ];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "nvfp4",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q4_k",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q8_0",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
+    weights_output("int8"),
+    weights_output("nvfp4"),
+    weights_output("q4_k"),
+    weights_output("q8_0"),
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
@@ -170,101 +157,64 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
+const H3_IMAGE_PE_INCLUDE: &[&str] = &[
+    "model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight",
+    "model.model.language_model.layers.*.linear_attn.out_proj.weight",
+    "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight",
+    "model.model.language_model.layers.*.mlp.*_proj.weight",
+];
+
+const H3_IMAGE_DIT_INCLUDE: &[&str] = &[
+    "transformer.transformer_blocks.*.attn.to_[qkv].weight",
+    "transformer.transformer_blocks.*.attn.to_out.0.weight",
+    "transformer.transformer_blocks.*.ff.net.0.proj.weight",
+    "transformer.transformer_blocks.*.ff.net.2.weight",
+    "transformer.token_refiner.refiner_blocks.*.attn.to_[qkv].weight",
+    "transformer.token_refiner.refiner_blocks.*.attn.to_out.0.weight",
+    "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight",
+    "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight",
+    "transformer.context_embedder.weight",
+    "vae_decoder.decoder.transformer_blocks.*.attn.to_[qkv].weight",
+    "vae_decoder.decoder.transformer_blocks.*.attn.to_out.0.weight",
+    "vae_decoder.decoder.transformer_blocks.*.ff.net.0.proj.weight",
+    "vae_decoder.decoder.transformer_blocks.*.ff.net.2.weight",
+];
+
+const fn h3_image_pe_recipe(
+    name: &'static str, lane: &'static str, export: &'static str, fingerprint: &'static str,
+    encodings: &'static [(&'static str, &'static str)],
+) -> RecipeSpec {
+    RecipeSpec {
+        name, lane, export, fingerprint, calibrate: None, model_class: "H3ImagePE",
+        component_use: &[("ask", &["model"]), ("expand", &["model"]), ("residuals", &["model"])],
+        plan: QuantizePlanSpec {
+            kind: "quantization", encoding: "ggml.q8_0", components: &["model"],
+            include: H3_IMAGE_PE_INCLUDE, exclude: GGML_DEFAULT_EXCLUDES, encodings,
+            output_precision: Some("preserve"), hook: None,
+        },
+    }
+}
+
+const fn h3_image_dit_recipe(
+    name: &'static str, lane: &'static str, export: &'static str, fingerprint: &'static str,
+    encodings: &'static [(&'static str, &'static str)],
+) -> RecipeSpec {
+    RecipeSpec {
+        name, lane, export, fingerprint, calibrate: None, model_class: "H3Image",
+        component_use: &[("decode", &["vae_decoder"]), ("denoise", &["transformer"])],
+        plan: QuantizePlanSpec {
+            kind: "quantization", encoding: "int8.convrot", components: &["transformer", "vae_decoder"],
+            include: H3_IMAGE_DIT_INCLUDE, exclude: &[], encodings,
+            output_precision: Some("preserve"), hook: None,
+        },
+    }
+}
+
 const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "expander_q8_0",
-        lane: "q8_0",
-        export: "EXPANDER_Q8_0",
-        fingerprint: "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9",
-        calibrate: None,
-        model_class: "H3ImagePE",
-        component_use: &[
-            ("ask", &["model"]),
-            ("expand", &["model"]),
-            ("residuals", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "expander_q4_k",
-        lane: "q4_k",
-        export: "EXPANDER_Q4_K",
-        fingerprint: "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700",
-        calibrate: None,
-        model_class: "H3ImagePE",
-        component_use: &[
-            ("ask", &["model"]),
-            ("expand", &["model"]),
-            ("residuals", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.linear_attn.in_proj_[qz]*.weight", "model.model.language_model.layers.*.linear_attn.out_proj.weight", "model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("model.model.language_model.layers.*.mlp.*", "ggml.q4_k"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        export: "INT8",
-        fingerprint: "sha256:73bdfd546d21e3a31b41cc19303128a8dc2d6f4a46b11b62ab5167929c06db81",
-        calibrate: None,
-        model_class: "H3Image",
-        component_use: &[
-            ("decode", &["vae_decoder"]),
-            ("denoise", &["transformer"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "vae_decoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.ff.net.0.proj.weight", "transformer.transformer_blocks.*.ff.net.2.weight", "transformer.token_refiner.refiner_blocks.*.attn.to_[qkv].weight", "transformer.token_refiner.refiner_blocks.*.attn.to_out.0.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight", "transformer.context_embedder.weight", "vae_decoder.decoder.transformer_blocks.*.attn.to_[qkv].weight", "vae_decoder.decoder.transformer_blocks.*.attn.to_out.0.weight", "vae_decoder.decoder.transformer_blocks.*.ff.net.0.proj.weight", "vae_decoder.decoder.transformer_blocks.*.ff.net.2.weight"],
-            exclude: &[],
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "nvfp4",
-        lane: "nvfp4",
-        export: "NVFP4",
-        fingerprint: "sha256:70f67e244d9be510f0473e289a7ee23274e3332482eecf3f0b014032be2ec99b",
-        calibrate: None,
-        model_class: "H3Image",
-        component_use: &[
-            ("decode", &["vae_decoder"]),
-            ("denoise", &["transformer"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "vae_decoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_[qkv].weight", "transformer.transformer_blocks.*.attn.to_out.0.weight", "transformer.transformer_blocks.*.ff.net.0.proj.weight", "transformer.transformer_blocks.*.ff.net.2.weight", "transformer.token_refiner.refiner_blocks.*.attn.to_[qkv].weight", "transformer.token_refiner.refiner_blocks.*.attn.to_out.0.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.0.proj.weight", "transformer.token_refiner.refiner_blocks.*.ff.net.2.weight", "transformer.context_embedder.weight", "vae_decoder.decoder.transformer_blocks.*.attn.to_[qkv].weight", "vae_decoder.decoder.transformer_blocks.*.attn.to_out.0.weight", "vae_decoder.decoder.transformer_blocks.*.ff.net.0.proj.weight", "vae_decoder.decoder.transformer_blocks.*.ff.net.2.weight"],
-            exclude: &[],
-            encodings: &[
-                ("transformer.transformer_blocks.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+    h3_image_pe_recipe("expander_q8_0", "q8_0", "EXPANDER_Q8_0", "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9", &[]),
+    h3_image_pe_recipe("expander_q4_k", "q4_k", "EXPANDER_Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.model.language_model.layers.*.mlp.*", "ggml.q4_k")]),
+    h3_image_dit_recipe("int8", "int8", "INT8", "sha256:73bdfd546d21e3a31b41cc19303128a8dc2d6f4a46b11b62ab5167929c06db81", &[]),
+    h3_image_dit_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:70f67e244d9be510f0473e289a7ee23274e3332482eecf3f0b014032be2ec99b", &[("transformer.transformer_blocks.*", "nvfp4")]),
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[

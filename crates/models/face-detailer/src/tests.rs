@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
 
-use strassen::{QuantLane, SmArch};
-use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::{DType, Layout};
-use strassen::weights::WeightLoader;
+use strassen::{DType, SmArch};
 use strassen_media::RgbImage;
 
 use crate::composite::{
@@ -17,8 +14,8 @@ use crate::crop::{
     plan_detailer_tile,
 };
 use crate::detector::{
-    DetectedFace, FaceDetector, InputColorOrder, YuNet, YuNetConfig, YuNetDetector,
-    YuNetLevelOutput, bbox_iou, decode_yunet_outputs, nms_faces, preprocess_yunet_input,
+    DetectedFace, FaceDetector, InputColorOrder, YuNet, YuNetConfig, YuNetLevelOutput,
+    bbox_iou, decode_yunet_outputs, nms_faces, preprocess_yunet_input,
 };
 use crate::matcher::{
     FaceEmbedder, HistogramGeometryEmbedder, MatcherConfig, cosine_similarity, match_faces,
@@ -112,10 +109,6 @@ fn yunet_n_and_yunet_s_canonical_manifests_match_upstream_architecture() {
     let cfg_n = YuNetConfig::yunet_n();
     let manifest_n = cfg_n.canonical_manifest().expect("yunet_n manifest");
     assert!(
-        manifest_n.weights.iter().all(|w| w.group == "yunet"),
-        "all YuNet weights must live in pinned group \"yunet\""
-    );
-    assert!(
         manifest_n.weights.iter().all(|w| w.dtype == DType::F32),
         "YuNet uses strict FP32 weights"
     );
@@ -201,50 +194,38 @@ fn yunet_n_and_yunet_s_canonical_manifests_match_upstream_architecture() {
 #[test]
 fn yunet_forward_pass_tiny_and_standard_rgb_inputs() {
     let engine = Engine::cpu(SmArch::Sm80);
-    let wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 42);
-    let cfg = YuNetConfig::yunet_n();
-    let model = YuNet::from_loader(&wl, cfg).expect("build synthetic YuNet");
+    let model = YuNet::synthetic(engine, YuNetConfig::yunet_n(), 42).expect("build synthetic YuNet");
 
     // 1) Raw forward on tiny 64x64 tensor -> pyramid sizes (8x8, 4x4, 2x2).
-    let ctx = StepCtx::with_engine(engine.clone(), 16 * 1024 * 1024).expect("ctx");
-    let x_tiny = ctx
-        .from_host_f32(&vec![127.5_f32; 3 * 64 * 64], [1, 3, 64, 64])
-        .expect("upload")
-        .with_layout(Layout::Nchw);
-    let raw = model.forward_raw(&ctx, &x_tiny).expect("forward_raw 64x64");
-    assert_eq!(raw.strides, vec![8, 16, 32]);
-    let expected_hw = [(8, 8), (4, 4), (2, 2)];
-    for (lvl, &(eh, ew)) in expected_hw.iter().enumerate() {
-        assert_eq!(raw.cls[lvl].shape(), &[1, 1, eh, ew]);
-        assert_eq!(raw.obj[lvl].shape(), &[1, 1, eh, ew]);
-        assert_eq!(raw.bbox[lvl].shape(), &[1, 4, eh, ew]);
-        assert_eq!(raw.kps[lvl].shape(), &[1, 10, eh, ew]);
-        let cls_vals = ctx.to_host_f32(&raw.cls[lvl]).expect("download cls");
-        assert!(cls_vals.iter().all(|v| v.is_finite()));
+    let raw = model.forward_raw(&vec![127.5_f32; 3 * 64 * 64], 64, 64).expect("forward_raw 64x64");
+    let got: Vec<_> = raw.iter().map(|l| (l.stride, l.rows, l.cols)).collect();
+    assert_eq!(got, [(8, 8, 8), (16, 4, 4), (32, 2, 2)]);
+    for l in &raw {
+        let cells = l.rows * l.cols;
+        let lens = [l.cls_logits.len(), l.obj_logits.len(), l.bbox.len(), l.kps.len()];
+        assert_eq!(lens, [cells, cells, 4 * cells, 10 * cells]);
+        assert!(l.cls_logits.iter().all(|v| v.is_finite()));
     }
+    assert!(model.forward_raw(&[0.0; 3 * 48 * 64], 48, 64).is_err());
 
-    // 2) Full YuNetDetector::detect on non-multiple-of-32 (100x70) and standard (320x240) RGB images.
-    let detector = YuNetDetector::new(model, engine);
+    // 2) Full detect on non-multiple-of-32 (100x70) and standard (320x240) RGB images.
     let img_odd = gradient_image(100, 70, [0, 0, 0]);
-    let dets_odd = detector.detect(&img_odd).expect("detect 100x70");
+    let dets_odd = model.detect(&img_odd).expect("detect 100x70");
     for d in &dets_odd {
         assert!(d.score.is_finite() && d.bbox[0] >= 0.0 && d.bbox[2] <= 100.0);
         assert!(d.bbox[1] >= 0.0 && d.bbox[3] <= 70.0);
     }
 
     let img_std = gradient_image(320, 240, [10, -10, 5]);
-    let dets_std = detector.detect(&img_std).expect("detect 320x240");
+    let dets_std = model.detect(&img_std).expect("detect 320x240");
     for d in &dets_std {
         assert!(d.score.is_finite() && d.bbox[0] >= 0.0 && d.bbox[2] <= 320.0);
         assert!(d.bbox[1] >= 0.0 && d.bbox[3] <= 240.0);
     }
 
     // 3) Also verify yunet_s variant forward pass end-to-end.
-    let engine_s = Engine::cpu(SmArch::Sm80);
-    let wl_s = WeightLoader::synthetic_on(engine_s.clone(), QuantLane::Bf16, 7);
-    let model_s = YuNet::from_loader(&wl_s, YuNetConfig::yunet_s()).expect("build yunet_s");
-    let det_s = YuNetDetector::new(model_s, engine_s);
-    let dets_s = det_s.detect(&img_odd).expect("yunet_s detect 100x70");
+    let model_s = YuNet::synthetic(Engine::cpu(SmArch::Sm80), YuNetConfig::yunet_s(), 7).expect("build yunet_s");
+    let dets_s = model_s.detect(&img_odd).expect("yunet_s detect 100x70");
     assert!(dets_s.iter().all(|d| d.score.is_finite()));
 }
 

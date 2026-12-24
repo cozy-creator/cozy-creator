@@ -1,8 +1,16 @@
 //! Built-in model specification for `_/kandinsky-6`.
 
-use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec,
+    NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec,
+    PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RewriterSamplingSpec,
+    RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec,
+};
 
-use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    FP8_INT8_WEIGHTS_OUTPUTS, GGML_DEFAULT_EXCLUDES, OPT_INT_TYPE_JSON, RETIRED_INSTRUCTIONS,
+    VIDEO_RESULT_JSON, quantize_entrypoint,
+};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "guidance_scale" => "Use `guidance` instead of `guidance_scale`."))]
@@ -39,12 +47,21 @@ pub struct UpscaleInput {
     pub video: StagedMedia,
     #[cozy(default = 2.25, alias = "scale", type_json = "{\"literal\":[2,2.25,4]}")]
     pub resolution_scale: f64,
-    #[cozy(range(1..=50), advanced, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(1..=50), advanced, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
     #[cozy(default = 0.7, range(0.05..=1.0), advanced)]
     pub lq_noise_scale: f64,
     pub seed: Option<u64>,
 }
+
+const K6_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("decode_audio", &["audio_vae", "vocoder"]),
+    ("decode_video", &["vae"]),
+    ("denoise", &["transformer"]),
+    ("encode_audio", &["audio_vae"]),
+    ("encode_clip", &["text_encoder_2", "tokenizer_2"]),
+    ("encode_video", &["vae"]),
+];
 
 const GENERATE_SLOTS: &[SlotSpec] = &[
     SlotSpec {
@@ -54,14 +71,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0"),
         class: Some("Kandinsky6"),
         components: &["audio_vae", "text_encoder_2", "tokenizer_2", "transformer", "vae", "vocoder"],
-        component_use: &[
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_clip", &["text_encoder_2", "tokenizer_2"]),
-            ("encode_video", &["vae"]),
-        ],
+        component_use: K6_COMPONENT_USE,
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),
@@ -74,47 +84,30 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0"),
         class: Some("Kandinsky6TextEncoder"),
         components: &["text_encoder", "tokenizer"],
-        component_use: &[
-            ("encode", &["text_encoder", "tokenizer"]),
-        ],
+        component_use: &[("encode", &["text_encoder", "tokenizer"])],
         loras: Some(&[]),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
     },
 ];
 
-const UPSCALE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("kandinskylab/kandinsky-6.0-vsr-2.0-distilled2steps@0.1.0"),
-        class: Some("Kandinsky6SR"),
-        components: &["latent_upscaler", "transformer", "vae"],
-        component_use: &[
-            ("decode_video", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_video", &["vae"]),
-            ("upscale_latents", &["latent_upscaler"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
+const UPSCALE_SLOTS: &[SlotSpec] = &[SlotSpec {
+    name: "model",
+    kind: SlotKind::Checkpoint,
+    required: true,
+    default_ref: Some("kandinskylab/kandinsky-6.0-vsr-2.0-distilled2steps@0.1.0"),
+    class: Some("Kandinsky6SR"),
+    components: &["latent_upscaler", "transformer", "vae"],
+    component_use: &[
+        ("decode_video", &["vae"]),
+        ("denoise", &["transformer"]),
+        ("encode_video", &["vae"]),
+        ("upscale_latents", &["latent_upscaler"]),
+    ],
+    loras: Some(&[]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+}];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Video)
@@ -123,21 +116,15 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("Kandinsky 6.0", "video")
-        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"}]}"),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+        .with_result_json(VIDEO_RESULT_JSON),
+    quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Video)
         .with_slots(UPSCALE_SLOTS)
         .with_module("kandinsky_6")
         .with_memoize(true, &["seed"])
         .with_prompting("video")
         .with_tool("Kandinsky 6.0 VSR Upscale", "upscale")
-        .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"}]}"),
+        .with_result_json(VIDEO_RESULT_JSON),
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -180,63 +167,51 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
+const K6_INCLUDE: &[&str] = &[
+    "transformer.visual_transformer_blocks.*.video_dec_block.*.to_*.weight",
+    "transformer.visual_transformer_blocks.*.video_dec_block.*.out_layer.weight",
+    "transformer.visual_transformer_blocks.*.video_dec_block.feed_forward.net.*.weight",
+    "transformer.visual_transformer_blocks.*.audio_dec_block.*.to_*.weight",
+    "transformer.visual_transformer_blocks.*.audio_dec_block.*.out_layer.weight",
+    "transformer.visual_transformer_blocks.*.audio_dec_block.feed_forward.net.*.weight",
+    "transformer.visual_transformer_blocks.*.va_cross_attention.to_*.weight",
+    "transformer.visual_transformer_blocks.*.va_cross_attention.out_layer.weight",
+    "transformer.visual_transformer_blocks.*.av_cross_attention.to_*.weight",
+    "transformer.visual_transformer_blocks.*.av_cross_attention.out_layer.weight",
+    "text_encoder.model.layers.*.self_attn.[qkvo]_proj.weight",
+    "text_encoder.model.layers.*.mlp.*_proj.weight",
+];
+
+const fn k6_recipe(
+    name: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane: name,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "Kandinsky6",
+        component_use: K6_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["transformer", "text_encoder"],
+            include: K6_INCLUDE,
+            exclude: GGML_DEFAULT_EXCLUDES,
+            encodings: &[("text_encoder.*", "ggml.q8_0")],
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
 const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        export: "FP8",
-        fingerprint: "sha256:046492f9f7795d687a57e22cc42ed89e2962d984a017452f93d6a33b84f95e66",
-        calibrate: None,
-        model_class: "Kandinsky6",
-        component_use: &[
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_clip", &["text_encoder_2", "tokenizer_2"]),
-            ("encode_video", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.visual_transformer_blocks.*.video_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.video_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.video_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.out_layer.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.out_layer.weight", "text_encoder.model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        export: "INT8",
-        fingerprint: "sha256:52cb910e0da120e0745a59fd470673ee9d43f52e46c4847c1834d3f3a355a711",
-        calibrate: None,
-        model_class: "Kandinsky6",
-        component_use: &[
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_clip", &["text_encoder_2", "tokenizer_2"]),
-            ("encode_video", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.visual_transformer_blocks.*.video_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.video_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.video_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.to_*.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.*.out_layer.weight", "transformer.visual_transformer_blocks.*.audio_dec_block.feed_forward.net.*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.va_cross_attention.out_layer.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.to_*.weight", "transformer.visual_transformer_blocks.*.av_cross_attention.out_layer.weight", "text_encoder.model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+    k6_recipe("fp8", "FP8", "sha256:046492f9f7795d687a57e22cc42ed89e2962d984a017452f93d6a33b84f95e66", "fp8.rowwise"),
+    k6_recipe("int8", "INT8", "sha256:52cb910e0da120e0745a59fd470673ee9d43f52e46c4847c1834d3f3a355a711", "int8.convrot"),
 ];
 
 const KANDINSKY6_T2VA_USER_TEMPLATE: &str = concat!(
@@ -257,10 +232,6 @@ const KANDINSKY6_I2VA_USER_TEMPLATE: &str = concat!(
     "    The reference image is the ground truth for the initial scene. Keep every visible fact that you mention consistent with it. Do not mainly describe the image: focus on the requested actions, motion, interactions, camera changes, speech, and audio, explaining the changes relative to the initial image. Add only details that are compatible with the reference image; never invent conflicting objects, identities, colors, locations, or actions.\n",
     "    Preserve any direct speech between <S> and <E> exactly as written. If the prompt requests speech without exact words, add suitable direct speech between those tags. Put general audio descriptions between <AUDCAP> and <ENDAUDCAP>. Make the prompt dynamic and describe how the scene evolves from the provided image. Answer only with the expanded prompt."
 );
-
-const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
-    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
-];
 
 /// Canonical specification for `_/kandinsky-6`.
 pub const SPEC: ModelSpec = ModelSpec {
@@ -310,5 +281,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: None,
     recipes: RECIPES,
-    retired_fields: RETIRED_FIELDS,
+    retired_fields: RETIRED_INSTRUCTIONS,
 };

@@ -15,7 +15,6 @@ use cozy_model_catalog::models::minimax_h3::{
     RetakeInput, SPEC as MINIMAX_H3_SPEC, UpscaleInput,
 };
 use cozy_model_catalog::models::orbit::{OrbitInput, SPEC as ORBIT_SPEC};
-use cozy_plugin_spec::ModelSpec;
 use strassen::adapter::{InferenceProfile, ModelWorkload};
 use strassen::prelude::*;
 use strassen_model::entrypoint_pkg::{
@@ -24,12 +23,11 @@ use strassen_model::entrypoint_pkg::{
 };
 use strassen_model::{
     BoundaryWirePolicy, ModelError, Result as ModelResult, TextEncodeRequest, TypedPrepareCtx,
-    WeightSlots,
+    WeightSlots, resolve_prepared_or,
 };
 
 use crate::audio_vae::H3_AUDIO_VAE_SLOT;
 use crate::checkpoints::{minimax_h3_active_variant_name, resolve_effective_trunk};
-use crate::plates::H3AdapterKind;
 use crate::plugin_video_exec::{
     H3_VIDEO_META_RESOURCE_KEY, H3VideoSessionMeta, LATENT_UPSCALER_SLOT, TE_SLOT,
     VAE_DECODER_SLOT, VAE_ENCODER_SLOT, emit_minimax_h3_video_on_request,
@@ -46,20 +44,11 @@ use crate::plugin_video_req::{
 };
 use crate::{H3_AUDIO_SAMPLING_RATE, MinimaxH3Variant};
 
-pub use cozy_model_catalog::models::minimax_h3::{
-    GenerateInput as MinimaxH3Inputs, GenerateInputFields as MinimaxH3InputsFields,
-};
-
 pub const TAP_TEXT_HIDDEN: &str = "text.hidden";
-pub const TAP_V_STEP0: &str = "v.step0";
-pub const TAP_V_STEP4_SPARSE: &str = "v.step4_sparse";
 pub const TAP_LATENT_FINAL: &str = "latent.final";
 pub const TAP_AUDIO_LATENT_FINAL: &str = "audio.latent.final";
 pub const TAP_VIDEO_FRAMES: &str = "video.frames";
 pub const TAP_AUDIO_WAV: &str = "audio.wav";
-
-pub const MINIMAX_H3_PLUGIN_SPEC: ModelSpec = MINIMAX_H3_SPEC;
-pub const H3_PLUGIN_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 
 // ============================================================================
 // Pure Typed `#[entrypoint]` Functions (All 7 `_/minimax-h3` + `_/orbit`)
@@ -70,13 +59,7 @@ fn resolve_h3_prepared(
     entrypoint: &str,
     fallback: impl FnOnce() -> ModelResult<MinimaxH3PreparedRequest>,
 ) -> AuthorResult<Arc<MinimaxH3PreparedRequest>> {
-    if let Some(prepared) = req.prepared::<MinimaxH3PreparedRequest>() {
-        return Ok(prepared);
-    }
-    fallback().map(Arc::new).map_err(|e| AuthorError::InvalidOp {
-        op: format!("minimax_h3::{entrypoint}"),
-        detail: e.to_string(),
-    })
+    resolve_prepared_or(req, &format!("minimax_h3::{entrypoint}"), fallback)
 }
 
 async fn dispatch_h3_prepared_request(
@@ -255,80 +238,6 @@ fn finalize_h3_hints(
     Ok(hints)
 }
 
-fn prepare_generate_hints(
-    input: &GenerateInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_generate_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_edit_hints(
-    input: &EditInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_edit_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_retake_hints(
-    input: &RetakeInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_retake_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_upscale_hints(
-    input: &UpscaleInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(prepare_upscale_request(input)?, ctx)
-}
-
-fn prepare_fl2va_segment_hints(
-    input: &Fl2vaSegmentInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_fl2va_segment_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_ref2va_segment_hints(
-    input: &Ref2vaSegmentInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_ref2va_segment_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
-fn prepare_regenerate_shot_hints(
-    input: &RegenerateShotInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(prepare_regenerate_shot_request(input)?, ctx)
-}
-
-fn prepare_orbit_hints(
-    input: &OrbitInput,
-    ctx: &TypedPrepareCtx<'_>,
-) -> ModelResult<EntrypointPrepareHints> {
-    finalize_h3_hints(
-        prepare_orbit_request(input, (ctx.overrides.width, ctx.overrides.height))?,
-        ctx,
-    )
-}
-
 fn prepared_from_hints(hints: &EntrypointPrepareHints) -> ModelResult<Arc<MinimaxH3PreparedRequest>> {
     hints
         .prepared_state::<MinimaxH3PreparedRequest>()
@@ -346,25 +255,14 @@ fn validate_h3_before_load(
         MinimaxH3PreparedRequest::Standard(h3_req) => {
             let checkpoints =
                 select_minimax_h3_checkpoints_from_weights(weights, h3_req.target_trunk());
-            ensure_h3_turbo_overlay_present(
-                h3_req,
-                checkpoints.pdd8_overlay_bytes.is_some(),
-                checkpoints.pdd8_checkpoint.is_some(),
-            )?;
-            let has_explicit_plate = h3_req
-                .plate
-                .is_some_and(|m| h3_req.loras.iter().any(|l| l.kind == H3AdapterKind::Plate(m)));
-            let _ = resolve_h3_plate_lora_from_weights(weights, h3_req.plate, has_explicit_plate)?;
+            ensure_h3_turbo_overlay_present(h3_req.turbo, checkpoints.pdd8_checkpoint.is_some())?;
+            let _ = resolve_h3_plate_lora_from_weights(weights, h3_req.plate)?;
             Ok(())
         }
         MinimaxH3PreparedRequest::Orbit(orbit_req) => {
             let checkpoints =
                 select_minimax_h3_checkpoints_from_weights(weights, MinimaxH3Variant::Ref2va);
-            if orbit_req.turbo && checkpoints.pdd8_checkpoint.is_none() {
-                return Err(ModelError::InvalidInput(
-                    "minimax-h3 turbo mode requires a bound turbo_lora / PDD-8 overlay".into(),
-                ));
-            }
+            ensure_h3_turbo_overlay_present(orbit_req.turbo, checkpoints.pdd8_checkpoint.is_some())?;
             let _ = resolve_orbit_orb360_lora_from_weights(weights)?;
             Ok(())
         }
@@ -485,17 +383,36 @@ fn h3_video_mount_plan(
 /// Declarative pure typed `#[entrypoint]` package for **MiniMax-H3** (`_/minimax-h3`) and
 /// companion **Orbit** (`_/orbit`) with ZERO raw request JSON parsing.
 pub fn video_package() -> TypedEntrypointPackage {
+    fn dims(ctx: &TypedPrepareCtx<'_>) -> (Option<u32>, Option<u32>) {
+        (ctx.overrides.width, ctx.overrides.height)
+    }
     TypedEntrypointPackage::new(&MINIMAX_H3_SPEC)
         .with_companion_specs(&[&ORBIT_SPEC])
         .with_companion_slots(H3_COMPANION_SLOTS)
-        .with_entrypoint(&GENERATE_REGISTRATION, prepare_generate_hints)
-        .with_entrypoint(&EDIT_REGISTRATION, prepare_edit_hints)
-        .with_entrypoint(&RETAKE_REGISTRATION, prepare_retake_hints)
-        .with_entrypoint(&UPSCALE_REGISTRATION, prepare_upscale_hints)
-        .with_entrypoint(&FL2VA_SEGMENT_REGISTRATION, prepare_fl2va_segment_hints)
-        .with_entrypoint(&REF2VA_SEGMENT_REGISTRATION, prepare_ref2va_segment_hints)
-        .with_entrypoint(&REGENERATE_SHOT_REGISTRATION, prepare_regenerate_shot_hints)
-        .with_entrypoint(&ORBIT_REGISTRATION, prepare_orbit_hints)
+        .with_entrypoint(&GENERATE_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_generate_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&EDIT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_edit_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&RETAKE_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_retake_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&UPSCALE_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_upscale_request(i)?, ctx)
+        })
+        .with_entrypoint(&FL2VA_SEGMENT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_fl2va_segment_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&REF2VA_SEGMENT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_ref2va_segment_request(i, dims(ctx))?, ctx)
+        })
+        .with_entrypoint(&REGENERATE_SHOT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_regenerate_shot_request(i)?, ctx)
+        })
+        .with_entrypoint(&ORBIT_REGISTRATION, |i, ctx| {
+            finalize_h3_hints(prepare_orbit_request(i, dims(ctx))?, ctx)
+        })
         .with_workload(ModelWorkload::H3Turbo)
         .with_wire_policy(BoundaryWirePolicy {
             allow_dimensions: true,
