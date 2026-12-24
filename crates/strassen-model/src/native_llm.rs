@@ -474,8 +474,13 @@ pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
     let mut out = serde_json::Map::new();
     out.insert("cozy_gguf_canonical".into(), Json::Bool(true));
     out.insert("model_type".into(), Json::String(arch.to_owned()));
+    // `block_count` counts the MTP head's layers too.
+    let mtp_layers = get_u64("nextn_predict_layers").unwrap_or(0);
+    if mtp_layers > 0 {
+        out.insert("mtp_num_hidden_layers".into(), Json::from(mtp_layers));
+    }
     if let Some(v) = get_u64("block_count") {
-        out.insert("num_hidden_layers".into(), Json::from(v));
+        out.insert("num_hidden_layers".into(), Json::from(v.saturating_sub(mtp_layers)));
     }
     if let Some(v) = get_u64("embedding_length") {
         out.insert("hidden_size".into(), Json::from(v));

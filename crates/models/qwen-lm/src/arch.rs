@@ -314,7 +314,9 @@ fn enrich_qwen4_hf_json(kv: &impl KvLookup, hf_val: &mut Json) {
         .and_then(Json::as_u64)
         .and_then(|v| usize::try_from(v).ok());
     let compress_kpool = kv.arch_u64_vec("attention.compress_ratios").and_then(|arr| {
-        let rec: Vec<Json> = arr.iter().map(|&r| Json::Bool(r == 0)).collect();
+        // One entry a layer, the MTP head's after the model's own.
+        let own = expected_layers.unwrap_or(arr.len());
+        let rec: Vec<Json> = arr.iter().take(own).map(|&r| Json::Bool(r == 0)).collect();
         if !rec.is_empty() && expected_layers.is_none_or(|n| rec.len() == n) {
             out.insert("layer_is_recurrent".into(), Json::Array(rec));
         }
@@ -1264,6 +1266,18 @@ mod tests {
         assert_eq!(cfg.shared_expert_intermediate_size, 512);
         assert!(!cfg.zero_centered_rmsnorm);
         assert!(!cfg.gdn_repeat_interleave);
+
+        // The same file with its MTP head: one more block, and one more entry in each per-layer list.
+        let mut headed = kv.clone();
+        headed["qwen4exp.block_count"] = json!(41);
+        headed["qwen4exp.nextn_predict_layers"] = json!(1);
+        headed["qwen4exp.attention.compress_ratios"].as_array_mut().unwrap().push(json!(4));
+        let headed = cozytensors_hf_cfg_bytes(&headed, true).unwrap();
+        let headed = Qwen4Config::from_hf_config_json(&headed).unwrap();
+        assert_eq!((headed.trunk_layers, headed.has_mtp_draft), (40, true));
+        assert_eq!(headed.layer_is_recurrent, cfg.layer_is_recurrent);
+        assert_eq!((cfg.layer_is_recurrent.len(), cfg.has_mtp_draft), (40, false));
+
         let qsa = cfg.qsa.expect("QSA parsed");
         assert_eq!(
             (

@@ -164,7 +164,10 @@ pub struct GgufMetadata {
     pub version: u32,
     pub architecture: String,
     pub kv: BTreeMap<String, GgufValue>,
+    /// The model's own layers: the file's `block_count` also counts its MTP head's.
     pub block_count: Option<usize>,
+    /// Layers of its MTP head (`nextn_predict_layers`), which follow the model's own; 0 without a head.
+    pub mtp_layers: usize,
     pub embedding_length: Option<usize>,
     pub head_count: Option<usize>,
     pub head_count_kv: Option<usize>,
@@ -325,6 +328,9 @@ impl GgufMetadata {
         }
         if let Some(v) = self.block_count {
             obj.insert("num_hidden_layers".into(), serde_json::json!(v));
+        }
+        if self.mtp_layers > 0 {
+            obj.insert("mtp_num_hidden_layers".into(), serde_json::json!(self.mtp_layers));
         }
         if let Some(v) = self.embedding_length {
             obj.insert("hidden_size".into(), serde_json::json!(v));
@@ -1058,7 +1064,10 @@ pub(crate) fn parse_gguf_file(
         }
     };
 
-    let block_count = arch_get("block_count").and_then(GgufValue::as_usize);
+    let mtp_layers = arch_get("nextn_predict_layers").and_then(GgufValue::as_usize).unwrap_or(0);
+    let block_count = arch_get("block_count")
+        .and_then(GgufValue::as_usize)
+        .map(|all| all.saturating_sub(mtp_layers));
     let embedding_length = arch_get("embedding_length").and_then(GgufValue::as_usize);
     let head_count = arch_get("attention.head_count").and_then(GgufValue::first_positive_usize);
     let head_count_kv = arch_get("attention.head_count_kv")
@@ -1096,6 +1105,7 @@ pub(crate) fn parse_gguf_file(
         architecture,
         kv,
         block_count,
+        mtp_layers,
         embedding_length,
         head_count,
         head_count_kv,
@@ -1237,7 +1247,8 @@ mod tests {
             3,
             &[
                 TestKv::Str("general.architecture", "qwen3"),
-                TestKv::U32("qwen3.block_count", 2),
+                TestKv::U32("qwen3.block_count", 3),
+                TestKv::U32("qwen3.nextn_predict_layers", 1),
                 TestKv::U32("qwen3.embedding_length", 32),
                 TestKv::U32("qwen3.attention.head_count", 4),
                 TestKv::U32("qwen3.attention.head_count_kv", 2),
@@ -1307,7 +1318,7 @@ mod tests {
             .unwrap();
         assert_eq!(meta.version, 3);
         assert_eq!(meta.architecture, "qwen3");
-        assert_eq!(meta.block_count, Some(2));
+        assert_eq!((meta.block_count, meta.mtp_layers), (Some(2), 1));
         assert_eq!(meta.embedding_length, Some(32));
         assert_eq!(meta.head_count, Some(4));
         assert_eq!(meta.head_count_kv, Some(2));
