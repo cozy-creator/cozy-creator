@@ -5092,7 +5092,7 @@ mod tests {
     #[tokio::test]
     async fn follow_on_terminal_workflow_drains_multi_event_backlog_and_terminates() {
         use futures_util::StreamExt as _;
-        let manager = WorkflowManager::default();
+        let manager = WorkflowManager::new();
         let actor = owner_actor();
         let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(MockDispatcher::default());
         let (tx, _) = broadcast::channel(8);
