@@ -702,8 +702,15 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
     let store = api.calcifer.store();
     let failed = |e: crate::store::StoreError| Error::internal("calcifer_store", e.to_string());
     let known = store.known_projects().map_err(failed)?;
-    for entry in &known { vault::recover_conversion(&entry.path)?; }
-    let (mut here, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|entry| vault::keeps_index(&entry.path));
+    // One whose storage change can't be recovered stays, and says why when it's opened: the others are found without it.
+    let stuck: HashSet<_> = known.iter().filter(|entry| match vault::recover_conversion(&entry.path) {
+        Ok(()) => false,
+        Err(why) => {
+            vault::once(&entry.path, "conversion", &why.code, || format!("{}: its last storage change isn't finished: {}", entry.path.display(), why.message));
+            true
+        }
+    }).map(|entry| entry.id.clone()).collect();
+    let (mut here, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|entry| stuck.contains(&entry.id) || vault::keeps_index(&entry.path));
     if !gone.is_empty() {
         let_go(api, &gone.into_iter().map(|entry| entry.id).collect::<Vec<_>>())?;
     }
@@ -1992,7 +1999,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
     state.covered = covered;
     state.unsent = project.unsent.lock().expect("unsent lock").clone();
     state.warnings.extend(project.said.lock().expect("said lock").drain(..).map(ProjectWarning::of_project));
-    state.warnings.extend(loosened(&project.root).map(ProjectWarning::of_project));
+    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).map(ProjectWarning::of_project));
     copy_told(&project.root);
     Ok(Json(state))
 }

@@ -1750,6 +1750,10 @@ pub struct VaultStatus {
     /// open); empty: not said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub holding: String,
+    /// A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
+    /// delete: said for as long as the copy is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// The default local project unlock window; explicit zero still disables idle expiry.
@@ -1801,10 +1805,6 @@ pub struct VaultChanged {
     /// next sync.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_copies: Vec<String>,
-    /// What an unlock says when it moved a copy from an earlier storage change out beside the project, for the person to check
-    /// and delete.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kept: Option<String>,
 }
 
 /// A private vault-operation stream. Progress counts copied bytes and completed files, not an estimated percentage.

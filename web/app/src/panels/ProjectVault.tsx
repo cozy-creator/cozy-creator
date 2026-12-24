@@ -290,9 +290,10 @@ export function VaultBody({ id }: { id: string }) {
   if (!status) return <><p>Checking whether this project is locked…</p><Failure error={error} /><button className="tb" type="button" onClick={() => void refetch()}>Try again</button></>
   const unlocked = status.state === "unlocked"
   return (
-    <div className="stack" data-vault-state={status.state}>
+    <div className="stack" style={{ overflowWrap: "anywhere" }} data-vault-state={status.state}>
       <p>{!status.encrypted ? "This project isn't encrypted. Its files are ordinary files on this computer." : unlocked ? "This project is unlocked." : status.state === "locking" ? (status.holding === "runs" ? "Locking: a run is still finishing. The project locks once it ends." : "Couldn't lock the project yet: another app still has one of its files open. Close that app, then try again.") : "This project is locked."}</p>
       <Failure error={ask.error} plain />
+      {status.kept?.map((line) => <p className="warn" key={line}>{line}</p>)}
       {sourceRemoved && !error && status.encrypted && unlocked && <p>The unencrypted copy of the project was removed.</p>}
       {ended.length > 0 && <p className="muted">Locking the project canceled {ended.length === 1 ? "run" : "runs"} {ended.join(", ")}.</p>}
       {skipped.length > 0 && !error && (!status.encrypted || unlocked) && <div className="warn">

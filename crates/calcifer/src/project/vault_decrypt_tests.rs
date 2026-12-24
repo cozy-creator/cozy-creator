@@ -587,6 +587,20 @@ impl Replacing {
         Self { _home: home, api, id, root, view, record, created, rekeyed }
     }
 
+    /// Switched by an earlier build, which hadn't verified it, and open.
+    fn unverified(rekeyed: bool) -> Self {
+        let project = Self::new(rekeyed);
+        save_conversion(&Conversion { verified: false, ..project.record.clone() }).unwrap();
+        switch_storage(&project.record).unwrap();
+        project.open();
+        project
+    }
+
+    /// Where its original goes when it can't be compared any more.
+    fn aside(&self) -> PathBuf {
+        self.root.with_file_name(if self.rekeyed { "film-old-keys-copy" } else { "film-unencrypted-copy" })
+    }
+
     /// Its replacement mounted, as an unlock or a restarted Calcifer adopting the live mount leaves it.
     fn open(&self) {
         locking_tests::hold(&self.root, &self.view, self.created.keybag.clone(), self.created.secret.duplicate());
@@ -705,31 +719,98 @@ async fn a_locked_project_keeps_its_source_until_it_opens() {
 async fn a_change_an_earlier_build_left_unverified_never_loses_its_source() {
     let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
     for rekeyed in [false, true] {
-        let earlier = || {
-            let project = Replacing::new(rekeyed);
-            save_conversion(&Conversion { verified: false, ..project.record.clone() }).unwrap();
-            switch_storage(&project.record).unwrap();
-            project.open();
-            project
-        };
         // Not used yet: it verifies on unlock, and is done.
-        let project = earlier();
+        let project = Replacing::unverified(rekeyed);
         view(&project.root).unwrap();
         assert!(project.original_is_whole(&project.record.saved), "nothing verified it yet");
-        assert_eq!(project.unlock().unwrap().kept, None);
+        assert!(project.unlock().unwrap().vault.kept.is_empty());
         assert!(project.cleaned_up());
 
         // Used since: its source moves out whole, and storage changes work again.
-        let project = earlier();
+        let project = Replacing::unverified(rekeyed);
         project.used();
         view(&project.root).unwrap();
         assert_eq!(require_transition_ready(&project.root, "rotate").unwrap_err().code, "vault_cleanup_pending");
-        let said = project.unlock().unwrap().kept.unwrap();
-        let aside = project.root.with_file_name(if rekeyed { "film-old-keys-copy" } else { "film-unencrypted-copy" });
-        assert!(said.contains(aside.to_str().unwrap()), "{said}");
-        assert!(project.original_is_whole(&aside) && project.cleaned_up());
-        assert_eq!(project.unlock().unwrap().kept, None);
+        let told = project.unlock().unwrap().vault.kept;
+        assert!(told.len() == 1 && told[0].contains(project.aside().to_str().unwrap()), "{told:?}");
+        assert!(project.original_is_whole(&project.aside()) && project.cleaned_up());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_moved_out_is_told_of_until_it_is_gone_wherever_the_move_stopped() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for rekeyed in [false, true] {
+        let mut moved = 0;
+        for after in 0.. {
+            let project = Replacing::unverified(rekeyed);
+            project.used();
+            // The reply is lost either way.
+            let cut = stopped(after, || project.unlock().map(drop));
+            let aside = project.aside();
+            let told = || status(&project.root).kept;
+            if cut {
+                assert_eq!(told().len(), usize::from(aside.exists()), "step {after}: {:?}", told());
+                moved += usize::from(aside.exists());
+                project.unlock().unwrap();
+            }
+            assert!(project.original_is_whole(&aside) && project.cleaned_up(), "step {after}");
+            for _ in 0..2 {
+                assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "step {after}: {:?}", told());
+            }
+            assert_eq!(project.unlock().unwrap().vault.kept, told());
+            fs::remove_dir_all(&aside).unwrap();
+            assert!(told().is_empty());
+            if !cut { break; }
+        }
+        assert!(moved >= 4, "{moved} stops after the move");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_kept_beside_a_project_outlives_its_storage_changes_and_moves() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    let folder = project.root.parent().unwrap();
+    let aside = folder.join("film-old-keys-copy");
+    fs::create_dir(&aside).unwrap();
+    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false }]).unwrap()).unwrap();
+    let copied = folder.join("copied");
+    fs::create_dir(&copied).unwrap();
+    copy_tree(&project.root, &copied).unwrap();
+    assert!(copied.join("clip.mp4").is_file() && !copied.join(KEPT_COPIES).exists());
+    switch_storage(&project.record).unwrap();
+    assert_eq!(kept_copies(&project.root).len(), 1);
+
+    let moved = folder.join("moved");
+    fs::create_dir(&moved).unwrap();
+    for at in [&project.root, &aside] { fs::rename(at, moved.join(at.file_name().unwrap())).unwrap(); }
+    let told = kept_copies(&moved.join("film"));
+    assert!(told.len() == 1 && told[0].contains(moved.join("film-old-keys-copy").to_str().unwrap()), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_that_can_t_be_recovered_leaves_the_others_found() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let other = Replacing::new(false);
+    fs::remove_file(receipt_path(&other.root)).unwrap();
+    let store = other.api.calcifer.store();
+    store.project_opened(&other.id, "film", &other.root, None, None).unwrap();
+    // A decryption an earlier build left unverified, one of its files edited since.
+    let created = Keybag::create(&format!("stuck-{}", fresh()), SecretString::from("stuck passphrase".to_owned())).unwrap();
+    let mut record = staged(other.root.parent().unwrap(), "stuck", &created.keybag);
+    record.plain.as_mut().unwrap().ready = true;
+    save_conversion(&record).unwrap();
+    fs::write(record.staged.join("retained.txt"), b"edited since").unwrap();
+    let id = created.keybag.info().project_id;
+    store.project_opened(&id, "stuck", &record.root, None, None).unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(super::super::known(&other.api, "film").unwrap().path, other.root);
+        assert_eq!(super::super::known(&other.api, "stuck").unwrap().path, record.root);
+    }
+    assert_eq!(view(&record.root).unwrap_err().code, "vault_verify");
+    assert!(record.saved.join(KEYBAG_FILE).is_file() && record.saved.join(BACKING).is_dir());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

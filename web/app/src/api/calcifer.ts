@@ -4019,12 +4019,7 @@ index?: string | null,
  * The machines whose synced copy still opens with the passphrase, recovery secret or keys this change replaced, until its
  * next sync.
  */
-stale_copies?: Array<string>,
-/**
- * What an unlock says when it moved a copy from an earlier storage change out beside the project, for the person to check
- * and delete.
- */
-kept?: string | null, };
+stale_copies?: Array<string>, };
 
 /**
  * A private vault-operation stream. Progress counts copied bytes and completed files, not an estimated percentage.
@@ -4044,7 +4039,12 @@ state: string, path: string, view?: string | null, expires_at_ms?: number | null
  * While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing) or `files` (an app with its files
  * open); empty: not said.
  */
-holding?: string, };
+holding?: string,
+/**
+ * A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
+ * delete: said for as long as the copy is there.
+ */
+kept?: Array<string>, };
 
 /**
  * One version (a take, if it holds a video).

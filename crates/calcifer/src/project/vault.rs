@@ -22,6 +22,8 @@ const RUNTIME_DIR: &str = ".vault-runtime";
 const RUNTIME_MARKER: &[u8] = b"cozy-project-mount-runtime/1\n";
 const TRANSITION_RECEIPT: &str = ".vault-transition.json";
 const TRANSITION_VERIFY: &str = ".vault-transition.verify.json";
+/// Where the project's [`KeptCopy`]s are, in its folder.
+const KEPT_COPIES: &str = ".vault-kept.json";
 const DEFAULT_IDLE: u64 = api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS;
 type Held = Arc<Mutex<Session>>;
 
@@ -1596,7 +1598,7 @@ fn lock_failed(root: &FsPath, failure: &Error) {
 /// lock's failure, a checkpoint an outside reader holds.
 static SAID_ONCE: LazyLock<Mutex<BTreeSet<(PathBuf, &'static str, String)>>> = LazyLock::new(Mutex::default);
 
-fn once(root: &FsPath, what: &'static str, code: &str, said: impl FnOnce() -> String) {
+pub(super) fn once(root: &FsPath, what: &'static str, code: &str, said: impl FnOnce() -> String) {
     if SAID_ONCE.lock().expect("vault said once").insert((root.to_owned(), what, code.to_owned())) { tracing::warn!("{}", said()); }
 }
 
@@ -1640,7 +1642,7 @@ fn status(root: &FsPath) -> VaultStatus {
             .unwrap_or_else(|| vec!["close applications using the project, then lock again".into()]),
         _ => vec![],
     };
-    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into() }
+    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept: kept_copies(root) }
 }
 
 fn milliseconds(seconds: u64) -> i64 { i64::try_from(seconds).unwrap_or(i64::MAX).saturating_mul(1000) }
@@ -3084,7 +3086,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
                 say(root, "activity op", || "its idle clock restarts on a page's activity".into());
             }
         }
-        return Ok(VaultChanged { vault: status(root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![], kept: None });
+        return Ok(VaultChanged { vault: status(root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
     }
     if ask.action == "lock" && !encrypted(root) {
         return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked"));
@@ -3134,7 +3136,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
             if ended.is_empty() { return Err(busy); }
             holds(root, RUNS);
             progress.readable = readable_token(root);
-            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![], kept: None });
+            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
         }
     }
     // A lock or a decrypt waits its turn on the project, up to `LOCK_DRAIN`: for the reads held now, for the tools and the walk it
@@ -3157,7 +3159,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         Err(busy) if settling && busy.code == "project_busy" => {
             holds(root, RUNS);
             progress.readable = readable_token(root);
-            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![], kept: None });
+            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
         }
         Err(error) => return Err(error),
     };
@@ -3166,7 +3168,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let failed = |error: Error| if decrypting { decrypt_failed(root, error) } else { error };
     let mut changed = match change(api, root, ask, progress, &transition) {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
-        Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![], kept: None } },
+        Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] } },
         changed => changed.map_err(failed)?,
     };
     changed.ended = ended;
@@ -3351,7 +3353,6 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
     }
     let mut recovery_secret = None;
     let mut stale_copies = vec![];
-    let mut kept = None;
     match ask.action.as_str() {
         "encrypt" => {
             if encrypted(root) { return Err(Error::new(Kind::Conflict, "project_encrypted", "the project is already encrypted")); }
@@ -3418,7 +3419,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             // contents, whose legitimate writes would change the copied hash.
             if conversion(root)?.is_some_and(|record| record.internal && record.plain.is_none()) {
                 progress.phase("finishing_storage_change");
-                kept = finish_or_set_aside(root)?;
+                finish_or_set_aside(root)?;
             }
             let id = project_id(root).ok_or_else(|| error("vault_identity", "the unlocked project has no verified identity"))?;
             // Open it at this root first: a moved folder is gone from the index by its old path.
@@ -3472,7 +3473,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         let store = api.projects.transition_store(api, &id, transition)?;
         progress.finish_receipt(&store, "completed")?;
     }
-    Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), index: index_said(root), stale_copies, kept })
+    Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), index: index_said(root), stale_copies })
 }
 
 /// What holds an unlocked vault open: why, whether its end stirs the vault clock (one that doesn't is looked at again shortly), and how
@@ -3773,7 +3774,7 @@ fn move_children(source: &FsPath, target: &FsPath, skip: &[PathBuf]) -> Result<(
 }
 
 fn root_control_paths(record: &Conversion) -> Vec<PathBuf> {
-    vec![record.staged.clone(), record.saved.clone(), record.root.join(RUNTIME_DIR), record.root.join(TRANSITION_RECEIPT)]
+    vec![record.staged.clone(), record.saved.clone(), record.root.join(RUNTIME_DIR), record.root.join(TRANSITION_RECEIPT), record.root.join(KEPT_COPIES)]
 }
 
 /// Only exact recorded directories may be moved or retired, including recovery after restart.
@@ -3988,36 +3989,66 @@ fn finish_conversion(root: &FsPath) -> Result<(), Error> {
 }
 
 /// [`finish_conversion`], for a project used before an earlier build's change of it was verified: nothing can show now that it holds
-/// everything its source did. The source moves out beside the project, whole, for the person to look at; answers what to tell them.
-fn finish_or_set_aside(root: &FsPath) -> Result<Option<String>, Error> {
+/// everything its source did. The source moves out beside the project, whole, for the person to look at ([`kept_copies`]).
+fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
     match finish_conversion(root) {
         Err(why) if why.code == "vault_verify" => {}
-        finished => return finished.map(|()| None),
+        finished => return finished,
     }
     let record = conversion(root)?.filter(|record| internal_target(record).unwrap_or(false))
         .ok_or_else(|| error("vault_recovery", "the project's last storage change can't be read; all copies were preserved"))?;
-    let mut said = None;
     if exists(&record.saved)? {
         let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Err(error("vault_root", "project has no parent")) };
-        let (kind, copy) = match record.source_key {
-            Some(_) => ("old-keys", "a copy of this project from before its keys changed"),
-            None => ("unencrypted", "an unencrypted copy of this project from before it was encrypted"),
-        };
+        let unencrypted = record.source_key.is_none();
+        let kind = if unencrypted { "unencrypted" } else { "old-keys" };
         let mut aside = parent.join(format!("{}-{kind}-copy", name.to_string_lossy()));
         let mut number = 1;
         while exists(&aside)? {
             number += 1;
             aside = parent.join(format!("{}-{kind}-copy-{number}", name.to_string_lossy()));
         }
+        // First, so that no stop and no lost reply leaves a copy the person isn't told of.
+        let mut copies = kept(root);
+        copies.retain(|copy| copy.found(root).is_some());
+        copies.push(KeptCopy { path: aside.clone(), unencrypted });
+        let bytes = serde_json::to_vec(&copies).map_err(|why| error("vault_recovery", why))?;
+        platform::durable::replace(&root.join(KEPT_COPIES), &bytes, 0o600).map_err(provider)?;
+        step()?;
         fs::rename(&record.saved, &aside).map_err(|why| error("vault_cleanup_pending", format!("couldn't move the project's earlier copy out of {}: {why}", record.saved.display())))?;
+        step()?;
         platform::durable::sync_dir(parent).map_err(provider)?;
         platform::durable::sync_dir(root).map_err(provider)?;
-        said = Some(format!("Cozy kept {copy}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", aside.display()));
     }
     remove_stage(&record.staged)?;
     clear_conversion(&record)?;
+    step()?;
     let _ = fs::remove_file(work_view(root)?.join(TRANSITION_VERIFY));
-    Ok(said)
+    Ok(())
+}
+
+/// A copy of the project from before a storage change, moved out beside it by [`finish_or_set_aside`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptCopy { path: PathBuf, unencrypted: bool }
+
+impl KeptCopy {
+    /// Where it is now: where it was put, or still beside the project if the folder they share has moved. None once it's gone.
+    fn found(&self, root: &FsPath) -> Option<PathBuf> {
+        let beside = self.path.file_name().map(|name| root.with_file_name(name));
+        // One that can't be looked at may be there.
+        [Some(self.path.clone()), beside].into_iter().flatten().find(|path| exists(path).unwrap_or(true))
+    }
+}
+
+fn kept(root: &FsPath) -> Vec<KeptCopy> {
+    fs::read(root.join(KEPT_COPIES)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// What to tell the person of each copy Cozy moved out beside the project, for as long as it's there.
+pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
+    kept(root).iter().filter_map(|copy| {
+        let kind = if copy.unencrypted { "an unencrypted copy of this project from before it was encrypted" } else { "a copy of this project from before its keys changed" };
+        copy.found(root).map(|path| format!("Cozy kept {kind}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", path.display()))
+    }).collect()
 }
 
 /// A killed conversion's target view can outlive its provider as a dead mount inside the

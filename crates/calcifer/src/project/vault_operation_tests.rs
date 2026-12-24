@@ -23,8 +23,8 @@ fn revoked_result_cannot_reveal_recovery_or_old_view() {
         finished: Mutex::new(None), readable: Mutex::new(Some(token.clone())), available: AtomicBool::new(true), locked: AtomicBool::new(false) };
     let mut event = VaultEvent::Completed { changed: VaultChanged {
         vault: api::calcifer::project::VaultStatus { encrypted: true, state: "unlocked".into(), path: "/project".into(),
-            view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900, next: vec![], holding: String::new() },
-        recovery_secret: Some("synthetic recovery".into()), ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![], kept: None,
+            view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900, next: vec![], holding: String::new(), kept: vec![] },
+        recovery_secret: Some("synthetic recovery".into()), ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![],
     }};
     token.store(false, Ordering::Release);
     let mut locked = event.clone();
@@ -83,10 +83,10 @@ fn revoke_does_not_poison_queued_unlock_error() {
             vault: api::calcifer::project::VaultStatus {
                 encrypted: true, state: "unlocked".into(), path: root.clone(),
                 view: Some("/readable".into()), expires_at_ms: None, idle_timeout_s: 900,
-                next: vec![], holding: String::new(),
+                next: vec![], holding: String::new(), kept: vec![],
             },
             recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![],
-            deferred: vec![], owed: None, index: None, stale_copies: vec![], kept: None,
+            deferred: vec![], owed: None, index: None, stale_copies: vec![],
         },
     });
     let queued_decrypt = make_op("decrypt", VaultEvent::Accepted { action: "decrypt".into() });
