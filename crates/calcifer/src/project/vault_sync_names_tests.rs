@@ -1,7 +1,7 @@
 //! Boxes two computers gave one name before they synced (cl-1477): whichever computer merges, what names a box goes on meaning the one it was
 //! for, be it a mention, a take on its way or in the queue, a take's saved settings, or an undo.
 use super::*;
-use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, plain_tests::{booting, deep}, folder::{Ask, Pending, Take, Target, Version}, written::Boxed};
+use crate::project::{Project, RunStatus, Walk, audit_tests::sample_run, chat_work::Work, plain_tests::{deep, rental}, folder::{Ask, Pending, Take, Target, Version}, written::Boxed};
 use serde_json::json;
 
 /// Whose box it is, by its id's first digit: that of the lowest id keeps the name.
@@ -136,7 +136,7 @@ fn send(project: &Project, key: &str, name: &str) {
     let version = Version { id: key.to_owned(), number: 1, inputs: "inputs".into(), fields: Some(serde_json::Map::from_iter([("prompt".to_owned(), json!(format!("<{name}>")))])), ..Default::default() };
     let pending = Pending {
         kind: "image".into(), job: String::new(), ask: String::new(), asset: name.to_owned(), version, run: 42,
-        words: Some("text".into()), target: Target::default(), take: Some(Box::new(take(key, name))),
+        words: Some("text".into()), target: Target::default(), take: Some(Box::new(take(key, name))), stopped: false,
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.to_owned(), pending))).unwrap();
 }
@@ -370,7 +370,7 @@ async fn a_take_on_its_way_lands_in_its_own_box() {
         assert_eq!(*pending.take.unwrap(), take(&key, "hero_2"));
         land(&api, &project, &key);
         // One that read its box's name just before the merge lists nothing in the box that took it.
-        let refused = Walk::new(&api, &project).record(Some(&late), "hero", "image", Version { id: late.clone(), ..Default::default() }, "version", true, |_, _| {}).unwrap_err();
+        let refused = Walk::new(&api, &project).record(Some(&late), "hero", "image", Version { id: late.clone(), ..Default::default() }, "version", true, |_, _, _| {}).unwrap_err();
         assert_eq!(refused.code, crate::project::RENAMED);
         settled(&f, &[&b, &f.a]).await;
         for dir in [&b, &f.a] {
@@ -430,10 +430,13 @@ async fn a_queued_take_goes_on_with_its_own_box() {
     let (api, project, b) = open(&f, &f.b);
     let key = id_of('c', 1);
     queue(&project, &key);
+    let work = Work { name: "hero".into(), target: Target::default(), waits: None };
+    project.folder.update_walk(|walk| drop(walk.walk.works.insert(key.clone(), work))).unwrap();
     f.sync(&f.a).await;
     f.sync_open(&b, &project).await.unwrap();
 
     let walk = project.folder.walk_now().unwrap().walk;
+    assert_eq!(walk.works[&key].name, "hero_2");
     let asked = &walk.asks[0];
     assert_eq!((asked.takes[0].asset.as_str(), asked.takes[0].pickup.as_ref().unwrap().take.as_str()), ("hero_2", "<hero_2.1>"));
     // It reads what it was asked on, which never had A's hero.
@@ -468,15 +471,15 @@ fn a_render_planned_before_a_merge_is_asked_again() {
             put_box(&f.b, id_of(B, 3), "clip", "a clip");
             edit(&f.b, |_, written| written.boxes.iter_mut().for_each(|held| held.set("tool", json!("flux.3-klein/image"))));
             let (api, project, b) = open(&f, &f.b);
-            booting(&api, f.home.path());
+            rental(&api, f.home.path());
             let asks = |name: &str| {
                 let pickup = pickup.map(|take| json!({"take": take, "out_frame": 8}));
                 serde_json::from_value::<api::calcifer::project::Runs>(json!({"names": [name], "on": ["rental"], "pickup": pickup})).unwrap()
             };
-            let planned = crate::project::planned(&api, &project.id, asks(name), false).await.map_err(|refused| refused.0).unwrap();
+            let planned = crate::project::planned(&api, &project.id, asks(name), &Default::default()).await.map_err(|refused| refused.0).unwrap();
             f.sync(&f.a).await;
             f.sync_open(&b, &project).await.unwrap();
-            let begun = crate::project::begin(&api, planned, false).map_err(|refused| refused.0);
+            let begun = crate::project::begin(&api, planned, &Default::default()).map_err(|refused| refused.0);
             if let Some(again) = again {
                 assert_eq!(begun.unwrap_err().code, "render_plan_changed", "{name} {pickup:?}");
                 assert!(project.folder.walk_now().unwrap().is_empty());
