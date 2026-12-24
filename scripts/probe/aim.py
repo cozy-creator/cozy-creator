@@ -6,13 +6,18 @@ N = int(os.environ.get("N", "100")); MARKS = Path("/tmp/marks")
 for side in ("COZY_RC", "COZY_MINE"):
     h = Home("home-" + side.lower().split("_")[1], os.environ[side]); h.start(); package(h); p = Project(h, side.lower()); p.echo("warm")
     said, run_ms, lock_ms, inside, refused = collections.Counter(), [], [], 0, 0
+    median = lambda v, d: sorted(v[-15:])[len(v[-15:]) // 2] if v else d
+    def marks(): return sorted((int(m[1]), m[2].strip()) for m in re.finditer(r"(\d{16}) ([A-Za-z][^\n]*)", MARKS.read_text()))
+    for i in range(8):  # what a run takes here, unlocked
+        MARKS.unlink(missing_ok=True); begun = time.time(); p.echo(f"alone{i}"); time.sleep(0.2)
+        run_ms.append(dict((b, a) for a, b in marks())["last batch recorded"] / 1e3 - begun * 1e3)
     for i in range(N):
-        MARKS.unlink(missing_ok=True); median = lambda v, d: sorted(v[-15:])[len(v[-15:]) // 2] if v else d
-        wait = max(0, median(run_ms, 150) - median(lock_ms, 60) + (i % 12 - 2))
+        MARKS.unlink(missing_ok=True);
+        wait = max(0, median(run_ms, 150) - median(lock_ms, 60) + (i % 16 - 4))
         r = h.popen("run", f"{T}/pkg/module.wasm/echo", f"input=CANARY{i}", "--json", cwd=p.dir); begun = time.time()
         while (time.time() - begun) * 1e3 < wait: time.sleep(0.0002)
         asked = time.time(); l = p.lock(); r.communicate(timeout=100); time.sleep(0.3)
-        t = sorted((int(m[1]), m[2].strip()) for m in re.finditer(r"(\d{16}) ([A-Za-z][^\n]*)", MARKS.read_text())); at = {b: a for a, b in t}
+        t = marks(); at = {b: a for a, b in t}
         if "last batch recorded" in at: run_ms.append(at["last batch recorded"] / 1e3 - begun * 1e3)
         if "LOCK operating" in at: lock_ms.append(at["LOCK operating"] / 1e3 - asked * 1e3)
         ended = next((a for a, b in t if b.startswith("LOCK ended 0")), None)
