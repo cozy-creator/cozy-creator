@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, WORKS_ON_PROJECT},
+    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::api::{Api, Refusal};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 11] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, WORKS_ON_PROJECT, ENHANCED];
+const OWN: [&str; 10] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]

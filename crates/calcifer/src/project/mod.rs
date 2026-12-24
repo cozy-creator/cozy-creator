@@ -10,7 +10,6 @@ mod apply;
 mod assets;
 mod canvas;
 mod chat;
-mod chat_tools;
 mod chat_work;
 pub(crate) mod code;
 mod db;
@@ -19,6 +18,7 @@ mod crop;
 mod benchmarks;
 pub(crate) mod fit;
 mod folder;
+mod functions;
 pub(crate) mod format;
 mod guess;
 pub(crate) mod graph;
@@ -265,6 +265,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/view", get(view::read).patch(view::patch))
         .route("/v1/projects/{id}/thumbs/{sha256}", get(thumbs::thumb))
         .route("/v1/projects/{id}/runs", post(runs).get(crate::api::project_list))
+        .route("/v1/projects/{id}/functions", get(functions::list))
+        .route("/v1/projects/{id}/functions/{name}", post(functions::call))
         .route("/v1/projects/{id}/render-actions", post(actions::submit))
         .route("/v1/projects/{id}/render-actions/{action}", get(actions::read))
         .route("/v1/projects/{id}/render-quotes", post(render_quotes))
@@ -2532,7 +2534,6 @@ fn row(reading: &Reading, i: usize) -> Row {
         approved: asset.pin.as_ref().and(standing.version()),
         pinned: asset.pin.is_some(),
         starred: asset.starred,
-        works_on_project: asset.works_on_project,
         work: vec![],
         inputs: standing.inputs.clone(),
         basis: standing.basis.clone(),
@@ -3106,6 +3107,8 @@ struct Terms<'a> {
     goes_on: Option<bool>,
     /// Written with its ask, in its transaction, or neither is.
     with: Option<&'a (dyn Fn(&Ask) -> Result<(), Error> + Send + Sync)>,
+    /// Keeps what a keyed request that asked it answers, in that transaction: None, this render's own answer.
+    says: Option<&'a (dyn Fn(&Asked) + Send + Sync)>,
 }
 
 async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) -> Result<Asked, Refusal> {
@@ -3552,7 +3555,8 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         let path = project.folder.dir.clone();
         let next = vec!["cozy status".into()];
         let said = lines.clone();
-        keyed::answering(StatusCode::ACCEPTED, &Asked { id: id.clone(), ask: begun.clone(), path, joined, added, queued: vec![], said, next, board });
+        let asked = Asked { id: id.clone(), ask: begun.clone(), path, joined, added, queued: vec![], said, next, board };
+        how.says.map_or_else(|| keyed::answering(StatusCode::ACCEPTED, &asked), |says| says(&asked));
         Ok(())
     }))
     .map_err(Refusal)?;
@@ -6682,7 +6686,7 @@ impl Walk {
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
                     let (mut turn, gone) = chat::turn(self.folder(), &now, &name, prompt, &mut input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
-                    turn.works = asset.works_on_project && chat_tools::offered(&name, &callable.request, &mut input, turn.asks())?;
+                    turn.functions = functions::offered(&name, &mut input, turn.asks())?;
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {
                         let clip = self.clips.lock().expect("clips lock").get(file).cloned();

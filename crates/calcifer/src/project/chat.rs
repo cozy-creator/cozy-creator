@@ -1,7 +1,7 @@
 //! A chat (cl-1462): a box whose function reads `messages`. Each of its versions is one turn: the question as its model was sent it,
 //! and its answer. A take picked up from a version goes on from it: the turns up to there are sent again as they were, so the model
 //! reads only what's new. A take picked up from nothing opens a conversation of its own. An answer that calls functions is gone on from
-//! with what each returned: Cozy's own, which a box that works on its project can call, say so on the answer (`Did`, cl-1486).
+//! with what each returned: Cozy's, which its box lists by name, say so on the answer (`Did`, cl-1486).
 use std::collections::{BTreeMap, BTreeSet};
 
 use api::{
@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use super::{
     folder::{self, Asset, Folder, Lock},
     format::{Doc, TEXT},
-    graph, chat_tools,
+    graph,
 };
 
 /// The field that holds what was said before.
@@ -40,9 +40,9 @@ pub(crate) struct Turn {
     pub calls: Vec<Called>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thinking: String,
-    /// It could call Cozy's own functions (`chat_tools`), and what each it called did, by the call's id.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub works: bool,
+    /// Those of Cozy's functions its model could call (`functions`), and what each call of one did, by the call's id.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub functions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub did: BTreeMap<String, Did>,
     /// A person let the chat go on here: what it does for one question counts from here.
@@ -168,7 +168,7 @@ impl Turn {
         let Some(item) = run.result.as_ref().and_then(|result| result.pointer("/items/0")) else { return };
         let calls: Vec<Call> = item.get("calls").and_then(|calls| serde_json::from_value(calls.clone()).ok()).unwrap_or_default();
         self.calls = (calls.into_iter())
-            .map(|Call { id, name, arguments }| Called { own: self.works && chat_tools::is(&name), id, name, arguments, did: String::new(), failed: false })
+            .map(|Call { id, name, arguments }| Called { own: self.functions.contains(&name), id, name, arguments, did: String::new(), failed: false })
             .collect();
         if !self.calls.is_empty() {
             self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();

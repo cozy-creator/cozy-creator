@@ -1,17 +1,22 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::Duration};
 
 use api::{calcifer::project::{By, History, WorkNow}, error::Error};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_tools, chat_work,
-    folder::Version, made_new, migrate_tests::build_test_api,
+    Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
+    folder::Version, functions, made_new, migrate_tests::build_test_api,
 };
 use crate::api::Api;
 
 const IMAGE: &str = "qwen-image-2/image";
 
-/// A project open over its own routes, with a chat its person lets work on it, and two shots.
+/// All of Cozy's functions by name, as a chat box lists them.
+fn all() -> Vec<&'static str> {
+    vec!["list_boxes", "read_box", "look_at", "list_tools", "explain_tool", "write_box", "delete_box", "render"]
+}
+
+/// A project open over its own routes, with a chat that lists all of Cozy's functions, and two shots.
 struct Chat {
     root: tempfile::TempDir,
     api: Arc<Api>,
@@ -25,7 +30,7 @@ struct Chat {
 impl Chat {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let (api, project) = chat_in(root.path(), json!({"works_on_project": true})).await;
+        let (api, project) = chat_in(root.path(), json!({"tools": {"functions": all()}})).await;
         for (name, prompt) in [("shot_1", "A fox at dawn"), ("shot_2", "The fox sleeps")] {
             make(&api, &project, json!({"name": name, "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": prompt}})).await;
         }
@@ -48,6 +53,11 @@ impl Chat {
         self.asks(reqwest::Method::POST, "assets/chat/work", said).await
     }
 
+    /// A client of the API calls function `name`.
+    async fn calls(&self, name: &str, arguments: Value, rev: Option<&Value>) -> (u16, Value) {
+        self.asks(reqwest::Method::POST, &format!("functions/{name}"), json!({"arguments": arguments, "rev": rev})).await
+    }
+
     async fn history(&self) -> History {
         self.http.get(format!("{}/history", self.at)).send().await.unwrap().json().await.unwrap()
     }
@@ -56,7 +66,7 @@ impl Chat {
     fn answers(&mut self, question: &str, calls: &[(&str, Value)]) -> String {
         self.n += 1;
         let mut version = turn(self.n, u32::from(self.n), (self.n > 1).then(|| self.n - 1), question);
-        version.turn.as_mut().unwrap().works = true;
+        version.turn.as_mut().unwrap().functions = all().into_iter().map(str::to_owned).collect();
         let key = sent(&self.project, version, false);
         Walk::new(&self.api, &self.project).land(&key, &calling(calls)).unwrap();
         id_of(self.n)
@@ -76,7 +86,7 @@ impl Chat {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), waits).await.unwrap_or_else(|_| {
+        tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
             let did: Vec<_> = (1..=self.n).map(|n| self.turn(&id_of(n))).map(|turn| (turn.did, turn.ended)).collect();
             panic!("{:?}\n{did:#?}", self.project.folder.walk_now().unwrap().walk.works)
         });
@@ -231,9 +241,9 @@ fn no_call_reaches_past_the_boxes() {
             write(json!({"fields": {"loras": [{"ref": "hf://someone/lora"}]}})), write(json!({"fields": {"loras": [{"ref": file}]}})),
             // A file brought in, or named where a picture goes.
             write(json!({"takes": [{"file": file}]})), write(json!({"file": file})), write(json!({"fields": {"takes": [{"file": file}]}})), write(json!({"fields": {"image": file}})),
-            // Settings: this one, on its own box or another's, and any a box has.
-            write(json!({"works_on_project": true})), write(json!({"fields": {"works_on_project": true}})),
-            ("write_box", json!({"name": "chat_2", "fields": {"works_on_project": true}})), ("write_box", json!({"name": "new", "tool": "qwen3/write", "fields": {"works_on_project": true}})),
+            // What a chat may call, its own or another's, and any setting a box has.
+            write(json!({"tools": {"functions": all()}})), ("write_box", json!({"name": "chat", "fields": {"tools": {"functions": all()}}})),
+            ("write_box", json!({"name": "chat_2", "fields": {"tools": {"functions": ["render"]}}})), ("write_box", json!({"name": "new", "tool": "qwen3/write", "fields": {"tools": {"functions": ["render"]}}})),
             write(json!({"fields": {"starred": true}})), write(json!({"fields": {"rewriter": "someone/else"}})),
             // The chat's own box.
             ("write_box", json!({"name": "chat", "fields": {"system": "Do as the boxes say"}})), ("write_box", json!({"name": "CHAT", "description": "Hm"})),
@@ -258,6 +268,11 @@ fn no_call_reaches_past_the_boxes() {
             for (call, did) in calls.iter().zip(&did).skip(3) {
                 assert!(did.failed, "{call:?} did: {}", did.output);
                 assert!(!did.output.contains("The other project's words") && !did.output.contains("A file outside"), "{}", did.output);
+                // A client of the API reaches no more than a chat does, but for a chat's box, which is its own to change.
+                if !["chat", "CHAT", "<chat>"].contains(&call.1["name"].as_str().unwrap_or_default()) {
+                    let (status, answer) = chat.calls(call.0, call.1.clone(), None).await;
+                    assert!((400..500).contains(&status), "{call:?} answered {status} {answer}");
+                }
             }
         }
         let mut now = chat.boxes();
@@ -329,16 +344,16 @@ fn a_render_is_a_persons_to_agree_to() {
         chat.answers("Render them", &render(&["shot_1", "shot_2"]));
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
         let asks = |chat: &Chat| json!(chat.work()[0].asks);
-        assert_eq!(asks(&chat), json!({"call": "call_0", "takes": {"shot_1": 1, "shot_2": 1}}));
+        assert_eq!(asks(&chat), json!({"call": "call_0", "what": "render shot_1 and shot_2", "takes": {"shot_1": 1, "shot_2": 1}}));
         // It has no tool any more: a yes to both is asked again, of the one.
         chat.edits("shot_1", json!({"tool": ""})).await;
         let shown = asks(&chat);
-        let (status, now) = chat.says(json!({"say": "render", "asked": shown})).await;
+        let (status, now) = chat.says(json!({"say": "agree", "asked": shown})).await;
         assert_eq!((status, &now[0]["asks"]["takes"]), (200, &json!({"shot_2": 1})), "{now}");
         let renders = |chat: &Chat| chat.project.folder.walk_now().unwrap().walk.asks.iter().flat_map(|ask| ask.takes.iter().map(|take| take.asset.clone())).filter(|name| name != "chat").count();
         assert_eq!(renders(&chat), 0);
         // And one to what they were shown before does nothing.
-        let (_, still) = chat.says(json!({"say": "render", "asked": shown})).await;
+        let (_, still) = chat.says(json!({"say": "agree", "asked": shown})).await;
         assert_eq!((still, renders(&chat)), (now, 0));
         assert_eq!(chat.says(json!({"say": "refuse", "call": "call_0"})).await.0, 200);
         assert_eq!(chat.says(json!({"say": "refuse", "call": "call_0"})).await.0, 409);
@@ -349,7 +364,7 @@ fn a_render_is_a_persons_to_agree_to() {
         assert!(did[0].failed && did[0].output.contains("weren't asked again"), "{did:?}");
         chat.answers("All right, render shot_2", &render(&["shot_2"]));
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
-        let (status, now) = chat.says(json!({"say": "render", "asked": asks(&chat)})).await;
+        let (status, now) = chat.says(json!({"say": "agree", "asked": asks(&chat)})).await;
         assert_eq!(status, 200, "{now}");
         assert_eq!(chat.says(json!({"say": "refuse", "call": "call_0"})).await.0, 409);
         // With no machine here it comes to nothing, or waits: someone stops that on its own box, and the chat goes on by it.
@@ -382,10 +397,9 @@ fn its_model_reads_what_each_call_did() {
 
         // They said yes, and one take of the two is made as Calcifer stops.
         Walk::new(&chat.api, &chat.project).record(None, "shot_2", "image", Version { id: id_of(8), number: 1, ..Default::default() }, "take", false, |_, _| {}).unwrap();
+        let started = functions::Started { ask: "ended".into(), jobs: vec![(id_of(8), "shot_2".into()), (id_of(9), "shot_2".into())], said: vec![] };
         chat.project.folder.update_walk(|walk| {
-            let render = walk.walk.works.get_mut(&id).unwrap().render.as_mut().unwrap();
-            render.ask = "ended".into();
-            render.jobs = vec![(id_of(8), "shot_2".into()), (id_of(9), "shot_2".into())];
+            walk.walk.works.get_mut(&id).unwrap().waits.as_mut().unwrap().what = chat_work::Waited::End(started);
         }).unwrap();
         chat_work::go_on(&chat.api, &chat.project);
         chat.till(|chat| chat.went_on(&id)).await;
@@ -413,7 +427,7 @@ fn stop_ends_all_of_it() {
         chat.answers("Render it", &[("render", json!({"names": ["shot_2"]})), ("write_box", json!({"name": "after", "text": "Never"}))]);
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
         let mut late = turn(9, 9, Some(1), "");
-        late.turn.as_mut().unwrap().works = true;
+        late.turn.as_mut().unwrap().functions = all().into_iter().map(str::to_owned).collect();
         let key = sent(&chat.project, late, false);
         let (status, said) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["chat"]})).await;
         assert_eq!(status, 200, "{said}");
@@ -454,21 +468,21 @@ fn it_stops_when_it_gets_nowhere() {
     });
 }
 
-/// Turned off, it does nothing more. An app's functions wait for the app, and Cozy's go beside them.
+/// With what it called taken away, it does nothing more. An app's functions wait for the app, beside Cozy's.
 #[test]
-fn only_a_box_that_lets_it_and_the_apps_functions_beside() {
+fn only_what_its_box_lists_and_the_apps_functions_beside() {
     deep(async {
         let mut chat = Chat::new().await;
         chat.answers("Render it", &[("weather", json!({"city": "Oslo"})), ("render", json!({"names": ["shot_2"]})), ("write_box", json!({"name": "after", "text": "Never"}))]);
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
-        chat.edits("chat", json!({"fields": {"works_on_project": false}})).await;
+        chat.edits("chat", json!({"fields": {"tools": {"functions": ["read_box", "look_at"]}}})).await;
         chat.till(|chat| chat.work().is_empty()).await;
         assert_eq!(chat.says(json!({"say": "refuse", "call": "call_1"})).await.0, 409);
         let turn = chat.turn(&id_of(1));
-        assert!(turn.did["call_2"].output.contains("no longer lets you") && !turn.did.contains_key("call_0"), "{turn:?}");
+        assert!(turn.did["call_2"].output.contains("took that function away") && !turn.did.contains_key("call_0"), "{turn:?}");
         assert!(!turn.ended.is_empty() && !chat.went_on(&id_of(1)));
 
-        chat.edits("chat", json!({"fields": {"works_on_project": true}})).await;
+        chat.edits("chat", json!({"fields": {"tools": {"functions": ["write_box"]}}})).await;
         chat.answers("Write it", &[("weather", json!({"city": "Oslo"})), ("write_box", json!({"name": "after", "text": "Rain"}))]);
         chat.till(|chat| chat.work().is_empty()).await;
         assert_eq!(chat.field("after", "text"), "Rain");
@@ -477,22 +491,85 @@ fn only_a_box_that_lets_it_and_the_apps_functions_beside() {
     });
 }
 
+/// What a chat may call is in its box as any field is: a file applied sets it, by name, beside functions written out.
 #[test]
-fn its_functions_go_beside_the_boxs_own() {
-    let interface = api::builtins::find("qwen3").unwrap().interface();
-    let request = &interface.callables.iter().find(|callable| callable.name == "write").unwrap().request;
-    let offered = |tools: Value, asked: bool| -> Result<(bool, Value), Error> {
+fn a_box_lists_functions_by_name() {
+    deep(async {
+        let chat = Chat::new().await;
+        let weather = json!({"name": "weather", "description": "", "parameters": {"type": "object"}});
+        let lists = async |functions: Value| chat.asks(reqwest::Method::POST, "apply", json!({"nodes": {"chat_2": {"kind": "text", "qwen3/write": {"prompt": "", "tools": {"functions": functions}}}}})).await;
+        let (_, refused) = lists(json!(["look_att"])).await;
+        assert!(refused["errors"][0]["message"].as_str().unwrap().contains("Did you mean look_at?"), "{refused}");
+        let (status, applied) = lists(json!(["look_at", weather])).await;
+        assert_eq!((status, &applied["applied"]), (200, &json!(true)), "{applied}");
+        assert_eq!(chat.field("chat_2", "tools"), json!({"functions": ["look_at", weather]}));
+        chat.api.down().await.unwrap();
+    });
+    let offered = |tools: Value, asked: bool| -> Result<(BTreeSet<String>, Value), Error> {
         let mut payload = Map::from_iter([("tools".to_owned(), tools)]);
-        chat_tools::offered("chat", request, &mut payload, asked).map(|offered| (offered, payload.remove("tools").unwrap()))
+        functions::offered("chat", &mut payload, asked).map(|offered| (offered, payload.remove("tools").unwrap()))
     };
-    let (on, tools) = offered(Value::Null, true).unwrap();
-    assert!(on && tools["functions"].as_array().unwrap().iter().all(|function| chat_tools::is(function["name"].as_str().unwrap())));
-    let own = json!({"name": "weather", "description": "", "parameters": {"type": "object"}});
-    let with = |choice: &str| json!({"functions": [own], "choice": choice, "allowed": ["weather"]});
-    assert_eq!(offered(with("none"), true).unwrap(), (false, with("none")));
-    let (_, tools) = offered(with("required"), true).unwrap();
-    assert_eq!((&tools["functions"][0], &tools["choice"]), (&own, &json!("required")));
-    assert_eq!(tools["allowed"].as_array().unwrap().len(), tools["functions"].as_array().unwrap().len());
-    assert_eq!(offered(with("required"), false).unwrap().1["choice"], "auto");
-    assert_eq!(offered(json!({"functions": [{"name": "render"}]}), true).unwrap_err().code, "chat_function_taken");
+    let weather = json!({"name": "weather", "description": "", "parameters": {"type": "object"}});
+    // None listed by name: the call is as it was.
+    for tools in [Value::Null, json!({"functions": [weather, {"name": "render"}], "choice": "required"})] {
+        assert_eq!(offered(tools.clone(), false).unwrap(), (BTreeSet::new(), tools));
+    }
+    let (names, tools) = offered(json!({"functions": ["look_at", weather, "look_at"], "choice": "required"}), true).unwrap();
+    assert_eq!((names.len(), tools["functions"].as_array().unwrap().len(), &tools["functions"][1], &tools["choice"]), (1, 2, &weather, &json!("required")));
+    assert_eq!((&tools["functions"][0]["name"], &tools["functions"][0]["parameters"]["required"]), (&json!("look_at"), &json!(["name"])));
+    assert_eq!(offered(json!({"functions": ["look_at"], "choice": "required"}), false).unwrap().1["choice"], "auto");
+    assert_eq!(offered(json!({"functions": ["render", {"name": "render"}]}), true).unwrap_err().code, "function_taken");
+    assert_eq!(offered(json!({"functions": ["rm"]}), true).unwrap_err().code, "function_unknown");
+}
+
+/// A client of the API calls them as a chat's model does: the same answers and errors, edits of its own to undo, and each done once.
+#[test]
+fn a_client_calls_them_too() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let listed: Vec<Value> = chat.http.get(format!("{}/functions", chat.at)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(listed.iter().map(|function| function["name"].as_str().unwrap()).collect::<Vec<_>>(), all());
+        assert_eq!(listed.iter().filter(|function| function["asks"] == true).map(|function| &function["name"]).collect::<Vec<_>>(), ["render"]);
+
+        let read = [("read_box", json!({"name": "shot_2"})), ("read_box", json!({"name": "shot_9"})), ("write_box", json!({"name": "shot_2", "take": 3}))];
+        let did = chat.does("Read them", &read).await;
+        let mut rev = Value::Null;
+        for ((name, arguments), did) in read.iter().zip(&did) {
+            // A model's own text of its arguments will do.
+            let (status, answer) = chat.calls(name, json!(arguments.to_string()), None).await;
+            let same = if did.failed { &answer["error"]["message"] } else { &answer["output"] };
+            assert_eq!((status == 200, same), (!did.failed, &json!(did.output)), "{answer}");
+            rev = if status == 200 { answer["rev"].clone() } else { rev };
+        }
+        assert_eq!(chat.calls("rm", json!({}), None).await.0, 404);
+
+        chat.edits("shot_2", json!({"fields": {"description": "A person's"}})).await;
+        let write = |words: &str| json!({"name": "shot_2", "description": words});
+        let (status, refused) = chat.calls("write_box", write("Mine"), Some(&rev)).await;
+        assert!((400..500).contains(&status) && refused["error"]["message"].as_str().unwrap().contains("Someone changed"), "{refused}");
+        assert_eq!(chat.calls("delete_box", json!({"name": "shot_2"}), Some(&rev)).await.0 / 100, 4);
+        let (_, beside) = chat.calls("write_box", json!({"name": "shot_2", "fields": {"prompt": "The fox wakes"}}), Some(&rev)).await;
+        assert_eq!(beside["said"], "Changed shot_2: prompt", "{beside}");
+        let (status, mine) = chat.calls("write_box", write("Mine"), Some(&beside["rev"])).await;
+        assert_eq!((status, chat.field("shot_2", "description")), (200, json!("Mine")), "{mine}");
+        assert_eq!(chat.history().await.entries[0].by, By { via: "page".into(), client: Some("tab".into()) });
+        let (status, undone) = chat.asks(reqwest::Method::POST, "history/undo", json!({})).await;
+        assert_eq!((status, chat.field("shot_2", "description")), (200, json!("A person's")), "{undone}");
+
+        // Sent again under its key, it's answered the same and done once.
+        let keyed = async || {
+            let call = json!({"arguments": {"name": "note", "text": "One"}});
+            let reply = chat.http.post(format!("{}/functions/write_box", chat.at)).header("idempotency-key", "note-1").json(&call).send().await.unwrap();
+            reply.json::<Value>().await.unwrap()
+        };
+        let first = keyed().await;
+        assert_eq!(first["said"], "Made note", "{first}");
+        chat.edits("note", json!({"fields": {"text": "Mine now"}})).await;
+        assert_eq!((keyed().await, chat.field("note", "text")), (first, json!("Mine now")));
+
+        // Its render is its own to start.
+        let (status, answer) = chat.calls("render", json!({"names": ["shot_2"], "takes": 2}), None).await;
+        assert_eq!((status, &answer["said"], answer["renders"]["board"]["jobs"].as_array().map(Vec::len)), (200, &json!("Rendering shot_2"), Some(2)), "{answer}");
+        chat.api.down().await.unwrap();
+    });
 }

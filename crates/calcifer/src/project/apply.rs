@@ -2019,6 +2019,7 @@ impl Worked {
         if approving {
             answer.warnings.extend(super::settle(api, project).await.into_iter().map(|said| Said::new("", said)));
         }
+        super::chat_work::go_on(api, project);
         let names: Vec<String> = answer.nodes.iter().map(|node| node.name.clone()).collect();
         answer.merged = Some(nodes::nodes_of(api, project, &names, Shown::Some).await?);
         answer.next = next(&project.folder, &planned)?;

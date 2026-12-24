@@ -411,8 +411,13 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::format::STARRED)?))) {
         return format!("{} {name}", if after.as_bool() == Some(true) { "Starred" } else { "Unstarred" });
     }
-    if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::format::WORKS_ON_PROJECT)?))) {
-        return format!("{} {name} work on this project", if after.as_bool() == Some(true) { "Let" } else { "No longer let" });
+    if let Some((name, (before, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::functions::FIELD)?))) {
+        let none = |tools: &Value| super::functions::chosen(tools).is_ok_and(|chosen| chosen.is_empty());
+        return match (none(before), none(after)) {
+            (true, false) => format!("Let {name} work on this project"),
+            (false, true) => format!("No longer let {name} work on this project"),
+            _ => format!("Changed which functions {name} has"),
+        };
     }
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get("approved")?))) {
         let Some(prefix) = after.as_str() else { return format!("Unapproved {name}") };
@@ -476,9 +481,9 @@ struct Editing {
 }
 
 /// `edit` done as chat `name`'s, not a request's: its entry says so, and `tag` names it.
-pub(super) fn as_chat<R>(name: &str, tag: String, edit: impl FnOnce() -> R) -> R {
+pub(super) async fn as_chat<R>(name: &str, tag: String, edit: impl Future<Output = R>) -> R {
     let by = By { via: "chat".to_owned(), client: Some(name.to_owned()) };
-    EDITING.sync_scope(RefCell::new(Editing { by, edits: vec![tag], quiet: false }), edit)
+    EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], quiet: false }), edit).await
 }
 
 /// Rows this request's write set: each as it was and is now.
@@ -531,6 +536,7 @@ fn kept(method: &Method, path: &str) -> bool {
     match (method.as_str(), rest) {
         ("POST", ["imports" | "assets" | "copies" | "approve" | "unpin" | "rename" | "apply"]) => true,
         ("POST", ["assets", _, "versions" | "caption" | "crop"]) => true,
+        ("POST", ["functions", _]) => true,
         ("PATCH" | "DELETE", ["assets", _]) => true,
         ("PATCH" | "DELETE", ["assets", _, "versions", _]) => true,
         ("PATCH", ["canvas"]) => true,

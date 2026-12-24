@@ -285,7 +285,7 @@ pub struct Called {
     pub id: String,
     pub name: String,
     pub arguments: String,
-    /// One of Cozy's own, which a box that `works_on_project` can call (cl-1486).
+    /// One of Cozy's functions, which the box lists by name (cl-1486).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
     /// What it did, in a few words, once it has: `Changed shot_2`.
@@ -296,40 +296,96 @@ pub struct Called {
     pub failed: bool,
 }
 
-/// A chat working on its project (cl-1486): the answer whose calls Calcifer is doing.
+/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
+/// name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Function {
+    pub name: String,
+    pub description: String,
+    /// The JSON schema of its arguments.
+    #[cfg_attr(feature = "ts", ts(type = "JsonValue"))]
+    pub parameters: Value,
+    /// Called by a chat, it waits for its person's yes. A client's call is its own to make.
+    pub asks: bool,
+}
+
+/// `POST /v1/projects/{id}/functions/{name}`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionCall {
+    /// As its `parameters` say, or a model's own text of that.
+    #[serde(default)]
+    pub arguments: Value,
+    /// The project's revision as last read here: an edit merges with what changed since, or is refused, as an apply's is. None: it's made
+    /// on the box as it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+/// What it did. A call that did nothing is refused, in the words a chat's model reads.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FunctionDid {
+    /// As a model reads it.
+    pub output: String,
+    /// The same in a few words, for a person.
+    pub said: String,
+    /// The file it shows: `GET /v1/projects/{id}/files/{sha256}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FunctionFile>,
+    /// The revision it read, or left the project at: what the next edit of that box says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// The render it started, as `POST /v1/projects/{id}/render-actions` answers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renders: Option<Asked>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FunctionFile {
+    /// The box that made it.
+    pub name: String,
+    pub kind: String,
+    pub sha256: String,
+}
+
+/// A chat whose answer called functions (cl-1486): the answer whose calls Calcifer is doing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct WorkNow {
     /// The answer's id (`VersionPrefix::id`).
     pub answer: String,
-    /// The render one of them asks a person for. Nothing goes on until they say (`WorkSay`).
+    /// What one of them asks a person first. Nothing goes on until they say (`WorkSay`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asks: Option<WorkRender>,
+    pub asks: Option<WorkAsks>,
     /// It waits for a render they agreed to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renders: bool,
 }
 
-/// A render a chat asks a person for, as Render of those boxes would make it.
+/// What a call of a chat's would do once its person agrees (`Function::asks`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct WorkRender {
+pub struct WorkAsks {
     /// The call that asks (`Called::id`).
     pub call: String,
-    /// Each box it makes new takes of, and how many.
+    /// After `It wants to`: `render shot_1 (2 takes) and shot_2`.
+    pub what: String,
+    /// Of a render, as Render of those boxes would make it: each box it makes new takes of, and how many.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub takes: BTreeMap<String, u32>,
 }
 
-/// `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as it works on the project, answered with what it's
-/// doing then (`Asset::work`).
+/// `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing
+/// then (`Asset::work`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "say", rename_all = "snake_case")]
 pub enum WorkSay {
-    /// Yes to the render it asks for, as they were shown it: on these machines, at this price, as `Runs` says them. One that would make
-    /// something else by now is asked for again.
-    Render {
-        asked: WorkRender,
+    /// Yes to what it asks, as they were shown it; a render, on these machines, at this price, as `Runs` says them. What would come to
+    /// something else by now is asked again.
+    Agree {
+        asked: WorkAsks,
         #[serde(default)]
         on: Vec<On>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -900,9 +956,6 @@ pub struct Asset {
     /// A person starred it, to find it again (cl-892): `starred: true` in its fields, which `PATCH` sets. Never part of its key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starred: bool,
-    /// A chat box a person lets look at the project and edit it (cl-1486): `works_on_project: true` in its fields. Never part of its key.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub works_on_project: bool,
     /// The answers of it whose calls Calcifer is doing there now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<WorkNow>,
