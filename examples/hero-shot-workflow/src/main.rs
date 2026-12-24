@@ -27,7 +27,7 @@ async fn main() -> ExitCode {
         concept,
         candidates: 3,
         aspect_ratio: "16:9".to_owned(),
-        resolution: "2160p".to_owned(),
+        megapixels: 8.0,
     };
 
     match run_hero_shot(&ctx, params).await {
