@@ -528,14 +528,12 @@ pub fn score_record_if_needed(
                 if let Ok(sim) = dino.dinov2_i(&ref_imgs[0], &out_img) {
                     score.dinov2_i = Some(round4(sim));
                 }
-            } else if let Ok(ctx) = dino.new_step_ctx()
-                && let Ok(out_f32) = dino.extract_features_with_ctx(&ctx, &out_img)
-            {
+            } else if let Ok(out_f32) = dino.extract_features(&out_img) {
                 let emb_out: Vec<f64> = out_f32.into_iter().map(f64::from).collect();
                 let mut sum = 0.0_f64;
                 let mut ok_n = 0usize;
                 for r_img in &ref_imgs {
-                    if let Ok(ref_f32) = dino.extract_features_with_ctx(&ctx, r_img) {
+                    if let Ok(ref_f32) = dino.extract_features(r_img) {
                         let emb_ref: Vec<f64> = ref_f32.into_iter().map(f64::from).collect();
                         if let Ok(sim) = clip_cosine_similarity(&emb_ref, &emb_out) {
                             sum += sim;

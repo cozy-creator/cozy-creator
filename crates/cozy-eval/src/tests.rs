@@ -2,13 +2,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use face_detailer::{DetectedFace, FaceDetector, YuNetConfig};
+use face_detailer::{DetectedFace, FaceDetector, YuNet, YuNetConfig};
 use face_swap::{ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use strassen::{QuantLane, SmArch};
+use strassen::SmArch;
 use strassen::engine::Engine;
-use strassen::weights::WeightLoader;
 use strassen_media::{RgbImage, decode_image_file_rgb, write_image_rgb};
 
 use crate::manifest::{
@@ -785,16 +784,9 @@ fn native_face_id_pipeline_detect_align_embed_cosine_end_to_end() {
 
     // 1. Verify full NativeFaceIdScorer (real YuNet + real Umeyama + real ArcFaceResNet) loads
     //    and runs cleanly on CPU with synthetic Strassen weights (zero downloads needed).
-    let yunet_wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 11);
-    let arcface_wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 22);
-    let native_scorer = NativeFaceIdScorer::from_strassen_weights(
-        &yunet_wl,
-        yunet_cfg,
-        &arcface_wl,
-        arcface_cfg.clone(),
-        engine.clone(),
-    )
-    .expect("construct NativeFaceIdScorer from synthetic Strassen weights");
+    let yunet = YuNet::synthetic(engine.clone(), yunet_cfg, 11).expect("build synthetic YuNet");
+    let arcface = ArcFaceResNet::synthetic(engine.clone(), arcface_cfg, 22).expect("build tiny ArcFace");
+    let native_scorer = NativeFaceIdScorer::from_models(yunet, arcface.clone(), engine.clone());
 
     let img_a = gradient_image(128, 128, 15);
     let native_res = native_scorer.score_pair(&img_a, &img_a);
@@ -811,9 +803,7 @@ fn native_face_id_pipeline_detect_align_embed_cosine_end_to_end() {
 
     // 2. Verify exact detect -> Umeyama 5-point warp -> Strassen ArcFace embed -> cosine score
     //    using real ArcFaceEmbedder + ScriptedDetector so detections are deterministic.
-    let arcface_model =
-        ArcFaceResNet::from_loader(&arcface_wl, arcface_cfg).expect("build tiny ArcFace");
-    let arcface_embedder = ArcFaceEmbedder::new(arcface_model, engine);
+    let arcface_embedder = ArcFaceEmbedder::new(arcface, engine);
     let face = make_face(64.0, 64.0, 60.0, 72.0, 0.99);
 
     let det_same = ScriptedDetector::new(vec![vec![face.clone()], vec![face.clone()]]);
@@ -2725,8 +2715,7 @@ fn face_id_weight_discovery_and_video_keyframe_consistency() {
     assert!(NativeFaceIdScorer::from_safetensors_files(&yunet_path, &arcface_path, engine.clone()).is_err());
 
     // Video keyframe FaceID consistency with scripted detector + tiny ArcFace embedder
-    let arc_wl = WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 99);
-    let arc = ArcFaceResNet::from_loader(&arc_wl, ArcFaceConfig::tiny()).unwrap();
+    let arc = ArcFaceResNet::synthetic(engine.clone(), ArcFaceConfig::tiny(), 99).unwrap();
     let embedder = crate::metrics::face_id::PreAlignedArcFaceEmbedder(ArcFaceEmbedder::new(arc, engine));
     let face = make_face(64.0, 64.0, 48.0, 56.0, 0.99);
     let detector = ScriptedDetector::new(vec![vec![face.clone()]; 12]);
