@@ -1833,14 +1833,21 @@ pub struct VaultSyncRequest {
 
 /// What a synced copy opens with, beside this project's own passphrase and recovery secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultCopyKeys {
+    pub passphrase: VaultCopyKey,
+    pub recovery: VaultCopyKey,
+}
+
+/// A synced copy's passphrase, or its recovery secret, beside this project's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum VaultCopyKeys {
+pub enum VaultCopyKey {
     /// The same.
     Current,
-    /// Ones this project has replaced since: the next sync updates the copy.
+    /// One this project has replaced since: the next sync updates the copy.
     Outdated,
-    /// Ones this project never had, or had before Cozy kept track. Another device may have set them later than this one set its
-    /// own, so a sync leaves them.
+    /// One this project never had, or had before Cozy kept track. Another device may have set it later than this one set its own,
+    /// so a sync leaves it.
     Different,
 }
 

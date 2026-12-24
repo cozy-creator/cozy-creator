@@ -16,6 +16,7 @@ const MEDIA: &[u8] = b"shared media";
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) enum Step {
     CloneLog,
+    Asked,
     Listed,
     Merge,
 }

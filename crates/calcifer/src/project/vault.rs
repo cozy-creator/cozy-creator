@@ -3441,7 +3441,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             if ask.action == "passphrase" { keybag.change_passphrase(secret, new_passphrase(ask)?).map_err(key)?; }
             else { recovery_secret = Some(keybag.replace_recovery(secret).map_err(key)?.expose().to_owned()); }
             // First, so no crash leaves a new keybag that a sync can't tell from another device's.
-            stale_copies = super::vault_sync::keybag_replaced(session.mount.view(), &session.keybag)?;
+            stale_copies = super::vault_sync::keybag_replaced(session.mount.view(), &session.keybag, &keybag)?;
             keybag.save(&root.join(KEYBAG_FILE)).map_err(key)?;
             session.keybag = keybag;
             if session.timer.activity() {
@@ -3455,7 +3455,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let created = session.lock().expect("vault session").keybag.new_generation(new_passphrase(ask)?).map_err(key)?;
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
             convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
-            stale_copies = super::vault_sync::copies(&work_view(root)?);
+            // Best effort: the reply holds the new recovery secret.
+            stale_copies = work_view(root).map(|view| super::vault_sync::copies(&view)).unwrap_or_default();
         }
         _ => return Err(Error::new(Kind::Usage, "vault_action", "unknown local vault action")),
     }
