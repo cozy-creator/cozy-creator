@@ -173,7 +173,7 @@ def judge(p, side, kind, i, asked, saved, restart):
     r = {}
     if restart: o = p.unlock(); r["unlock"] = o.code == 0; why = "" if o.code == 0 else (o.err or o.out)[-260:].strip()
     else: why = ""
-    names, err = boxes(p); r["opens"] = names is not None; missing = [n for n in saved if n not in (names or [])]; r["all saved edits are there"] = names is not None and not missing
+    restart and r["unlock"] and half(p, f"{side} {kind} {i}"); names, err = boxes(p); r["opens"] = names is not None; missing = [n for n in saved if n not in (names or [])]; r["all saved edits are there"] = names is not None and not missing
     c, said = note(p, f"after{i}{int(restart)}{int(time.time() * 100)}"); r["a new edit is saved"] = c == 0; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}; left = {f: at for f, at in bad.items() if ".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f}; r["every other file can be read"] = not {f for f in bad if f not in left}
     r["it runs"] = run(p, f"{side} {kind} {i}", 40) == 0; going = None
     for _ in range(20):
@@ -203,6 +203,24 @@ def switch(binary):
     h.binary = binary
 def ran(want):
     exe = os.readlink(f"/proc/{h.pid()}/exe"); ok = exe == str(want); ok or check(f"Calcifer is {want}", False, exe); return ok
+HALF = {}
+def half(p, tag):
+    """Of each log that is kept because a part of it couldn't be read: what of the save that is cut away is in the database, by pages?"""
+    for name in ("project.db", ".vault-machine/objects.sqlite3"):
+        for kept in sorted((p.view() / name).parent.glob(Path(name).name + "-wal.damaged-*")):
+            b = kept.read_bytes(); db = (p.view() / name).read_bytes(); page = int.from_bytes(b[8:12], "big"); big = b[3] & 1; at, c, seen, cut, commits, end = 32, None, {}, {}, 0, 32
+            if not page: say(f"  {tag}: {name}: the log's own beginning can't be read, {len(b)} bytes"); continue
+            fmt = (">" if big else "<"); import struct
+            c = struct.unpack(">2I", b[24:32])
+            while at + 24 + page <= len(b) and b[at + 8:at + 16] == b[16:24]:
+                x, y = c
+                for u, v in struct.iter_unpack(fmt + "2I", b[at:at + 8] + b[at + 24:at + 24 + page]): x = (x + u + y) & 0xffffffff; y = (y + v + x) & 0xffffffff
+                if (x, y) != struct.unpack(">2I", b[at + 16:at + 24]): break
+                c = (x, y); n, whole = struct.unpack(">2I", b[at:at + 8]); cut[n] = b[at + 24:at + 24 + page]; at += 24 + page
+                if whole: seen.update(cut); cut = {}; commits += 1; end = at
+            there = lambda n: db[(n - 1) * page:n * page]; copied = [n for n, was in cut.items() if there(n) == was and seen.get(n) != was]; mixed = [n for n in copied if n not in seen]
+            zeros = [k for k in range(len(b) // 4096) if not any(b[k * 4096:k * 4096 + 4096])]
+            say(f"  {tag}: {name}: {commits} whole saves to {end}, then {len(cut)} pages of one cut away; of those {len(copied)} are in the database, {len(mixed)} with nothing in the log over them: {mixed[:8]}; blocks of zeros {zeros[:3]} of {len(b) // 4096}"); HALF.setdefault(name, []).append((len(cut), len(copied), len(mixed)))
 def change(p, side, kind, i, saved):
     """A new key, then decrypted: both read every file of the project. Is each saved edit still there, and does it run?"""
     r = {}; p.unlock(); s0 = [f.name for f in (p.view() or p.dir).rglob("*.damaged-*")]
@@ -282,5 +300,6 @@ for side in os.environ.get("SIDES", "rc mine").split():
             if name == "-wal": saved = [] # the edits were only there
             say(f"{side} index {i}: project.db{name} {how}, {found[0].stat().st_size} bytes encrypted"); h.start(); kind = f"project.db{name} {how}"; judge(p, side, kind, i, 0, saved, True); again(p, side, kind, i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
 for (side, kind, when), r in SEEN.items(): say(f"{side}, {'the disk full' if kind == 'full' else 'cut off' if kind == 'cut' else kind}, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
+for name, all_ in HALF.items(): say(f"{name}: {len(all_)} logs kept; a save was cut away in {sum(c > 0 for c, _, _ in all_)}, a part of it was in the database in {sum(d > 0 for _, d, _ in all_)}, and nothing over it in {sum(m > 0 for _, _, m in all_)}")
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
 finish()
