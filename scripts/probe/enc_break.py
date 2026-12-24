@@ -204,17 +204,28 @@ def last_block(f):
     while at + 24 + page <= len(b) and b[at + 8:at + 16] == b[16:24]: at += 24 + page
     return at, (at - 1) // 4096
 def broken(p, name):
+    if not (p.view() / name).is_file(): say(f"  {name} isn't there"); return False
     view = p.view() / name; size = view.stat().st_size; end, block = last_block(view); want = 16 + size + 28 * -(-size // 4096)
     found = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]
     if len(found) != 1: say(f"  {name}: {size} bytes, {len(found)} files are as long"); return False
     with open(found[0], "r+b") as f: f.seek(16 + block * 4124 + 2000); old = f.read(8); f.seek(-8, 1); f.write(bytes(x ^ 255 for x in old)); f.flush(); os.fsync(f.fileno())
     say(f"  {name}: {size} bytes, its commits end at {end}: block {block} broken"); return True
+PW = sync_playwright().start(); CHROME = PW.chromium.launch(channel="chrome") # an open page keeps the project's database open
+def wal(p, name):
+    for _ in range(50):
+        try:
+            if (p.view() / name).stat().st_size > 32: return
+        except OSError: pass
+        time.sleep(0.2)
+    say(f"  {name} isn't there")
 for side in os.environ.get("SIDES", "rc mine").split():
     h = HOMES[side]
     for i in range(int(os.environ.get("REPEATS", 6))):
         h.start(); p = started(side, f"{side}-break-{i}"); saved = []
         for n in range(4): c, said = note(p, f"b{n}", 2000); c == 0 and saved.append(f"b{n}")
-        run(p, "before")
+        page = CHROME.new_page(); page.goto(p.cozy("open", "--json").json()["url"]); page.wait_for_timeout(1500)
+        for n in range(4, 7): c, said = note(p, f"b{n}", 2000); c == 0 and saved.append(f"b{n}")
+        run(p, "before"); wal(p, "project.db-wal")
         if broken(p, "project.db-wal"):
             tries = [note(p, f"t{n}", 2000) for n in range(4)]; say(f"  {side} {i}: four edits after it:", [c for c, _ in tries], next((why for c, why in tries if c), "")); saved += [f"t{n}" for n, (c, _) in enumerate(tries) if c == 0]
             SEEN.setdefault((side, "break", "project.db, the same Calcifer"), {}).setdefault("the second edit is saved", []).append(tries[1][0] == 0); judge(p, side, "break", i, 0, saved, False)
@@ -228,7 +239,7 @@ for side in os.environ.get("SIDES", "rc mine").split():
         else: other.stdin.close(); other.wait()
         if broken(p, ".vault-machine/objects.sqlite3-wal"):
             runs = [run(p, f"{side} {i}: run {n} after it", 40) for n in range(3)]; SEEN.setdefault((side, "break", "objects.sqlite3, the same Calcifer"), {}).setdefault("the second run works", []).append(runs[1] == 0); say(f"  {side} {i}: three runs after it:", runs)
-        judge(p, side, "break", i, 0, saved, False); h.kill(signal.SIGTERM); h.start(); judge(p, side, "break", i, 0, saved, True); again(p, side, "break", i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+        judge(p, side, "break", i, 0, saved, False); page.close(); h.kill(signal.SIGTERM); h.start(); judge(p, side, "break", i, 0, saved, True); again(p, side, "break", i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
 for (side, kind, when), r in SEEN.items(): say(f"{side}, a block broken, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
 finish()
