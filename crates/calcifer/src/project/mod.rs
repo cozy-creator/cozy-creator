@@ -1227,8 +1227,9 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     Ok(Identified { id, name, code, key })
 }
 
+/// Whether anything of it goes on where it was opened: a render, a run, or a chat's calls between two answers.
 fn at_work(api: &Api, open: &Project) -> bool {
-    *open.walking.lock().expect("walking lock") || api.calcifer.has_runs(&open.id)
+    *open.walking.lock().expect("walking lock") || api.calcifer.has_runs(&open.id) || !open.working.lock().expect("working lock").is_empty()
 }
 
 /// A project moved by hand while it works isn't taken up in its new place: its runs land in the old one.
