@@ -1515,6 +1515,27 @@ impl Runs {
         }
     }
 
+    /// Refuses a video run before its models load when the ffmpeg its model process would start doesn't work, or there is none: it would
+    /// fail once the GPU had done all its work. Waits for one Calcifer is fetching, unless stopped.
+    fn writes_video(&self, stop: &Stop) -> Result<(), Refused> {
+        let Some(path) = self.service.pool().and_then(|pool| pool.process_path()) else { return Ok(()) };
+        let runtime = tensorfs::fetch::runtime().map_err(|error| refused("preparation_failed", error.to_string()))?;
+        let starts = runtime.block_on(async {
+            tokio::select! {
+                () = stop.cancelled() => true,
+                starts = api::tools::starts_ffmpeg(path.clone()) => starts,
+            }
+        });
+        if starts {
+            return Ok(());
+        }
+        let anywhere = [path, api::tools::path()].concat();
+        Err(refused("ffmpeg_missing", match platform::tools::working_ffmpeg(&anywhere) {
+            Some(_) => "Cozy can use this machine's ffmpeg only once it restarts. Run `cozy restart` on it, then try again.",
+            None => "This machine has no ffmpeg that can write the video. Run `cozy doctor --fix` on it, then try again.",
+        }))
+    }
+
     /// The run's code and models made ready: Ok(None) once it is dispatchable, Ok(Some) for a
     /// warm run's result.
     fn prepare(self: &Arc<Self>, actor: &str, id: &str, mut spec: Spec, stoppable: &Stoppable) -> Result<Option<ResultRecord>, Refused> {
@@ -1625,6 +1646,10 @@ impl Runs {
                     &spec.inputs,
                 )?;
             }
+        }
+        // A plugin may write its video's bytes itself; a model of Cozy's that it calls is a run of its own.
+        if !spec.warm && api::builtins::is_builtin(&installation.package) && declared.is_some_and(api::interface::makes_video) {
+            self.writes_video(&stoppable.stop)?;
         }
         let generation = self.service.catalog.resolve(&installation.generation)?;
         let admitted = needs::Admitted::of(&interface);
@@ -3044,7 +3069,7 @@ mod model_need_tests {
     use std::collections::BTreeMap;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
 
-    /// `package` installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
+    /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
     fn local_package(dir: &std::path::Path, package: &str) -> Arc<Runs> {
         std::fs::create_dir_all(dir).unwrap();
         let (runs, pool) = read::lease_tests::test_runs_and_pool(dir);
@@ -3077,7 +3102,7 @@ mod model_need_tests {
         std::fs::write(&runtime, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let (generation, card) = ("a".repeat(32), api::builtins::find(package).unwrap().interface_value());
+        let (generation, card) = ("a".repeat(32), api::builtins::find(package).or(api::builtins::find("_/minimax-h3")).unwrap().interface_value());
         let native = crate::native_executor::NativeExecutor::Strassen(runtime);
         crate::published::publish_native_generation(&dir.join("gens"), &generation, package, "0.1.0", &card, "", &native).unwrap();
         let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
@@ -3087,22 +3112,28 @@ mod model_need_tests {
         Arc::new(runs)
     }
 
-    /// The plan a run of `function` prepares, and what it warned of. It is a warm run: the same plan, without a call's staged files.
-    fn prepared(runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<(Plan, String), Refused> {
+    /// A run of `function`, prepared; `warm`, only that.
+    fn prepare(runs: &Arc<Runs>, warm: bool, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<String, Refused> {
         static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run = read::lease_tests::accept_claimed(runs, "actor", &format!("run-{run}"), run, "", 0).id;
-        let engine = &runs.service.engine;
-        let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
-        let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
         let spec = Spec {
-            local_private: None, warm: true, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
+            local_private: None, warm, remove: false, set: None, parent: String::new(), source: Source::Installation("held".into()),
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
             attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: String::new(),
             owner: String::new(), application: String::new(), digest: String::new(), journaled: vec![],
         };
-        runs.prepare("actor", &run, spec, &engine.stoppable(&run))?;
+        runs.prepare("actor", &run, spec, &runs.service.engine.stoppable(&run))?;
+        Ok(run)
+    }
+
+    /// The plan a run of `function` prepares, and what it warned of. It is a warm run: the same plan, without a call's staged files.
+    fn prepared(runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice]) -> Result<(Plan, String), Refused> {
+        let engine = &runs.service.engine;
+        let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+        let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
+        let run = prepare(runs, true, function, input, models)?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
         let said = engine.logs(&run).unwrap().iter().map(|line| String::from_utf8_lossy(&line.product).into_owned()).collect();
         Ok((serde_json::from_slice(&plan.document).unwrap(), said))
@@ -3124,6 +3155,36 @@ mod model_need_tests {
                 adapted.adapters.iter().flat_map(|lora| &lora.components).map(String::as_str).collect(),
             ))
         }).collect()
+    }
+
+    /// A video run is refused before its models load unless its model process starts an ffmpeg that works: the first on that process's
+    /// own `PATH`, not one cozy finds elsewhere. A plugin may write its video itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_video_run_is_refused_when_its_model_process_starts_no_ffmpeg() {
+        let refusal = |package: &str, ffmpegs: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let runs = local_package(dir.path(), package);
+            for (folder, lines) in ffmpegs {
+                std::fs::create_dir(dir.path().join(folder)).unwrap();
+                for name in ["ffmpeg", "ffprobe"] {
+                    let file = dir.path().join(folder).join(name);
+                    std::fs::write(&file, format!("#!/bin/sh\n{lines}\n")).unwrap();
+                    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+                }
+            }
+            let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+            models.extend(["fl2va_segment", "ref2va_segment"].map(|child| local_choice(&format!("{child}.models.base_model"), "base", &[])));
+            let refused = prepare(&runs, false, "generate", json!({"prompt": {"text": "she waves"}}), &models).err()?;
+            Some((refused.code.to_string(), refused.message.to_string())).filter(|(code, _)| code == "ffmpeg_missing")
+        };
+        let works = "echo 'ffmpeg version 1'; echo ' V....D libx264 H.264'";
+        assert!(refusal("_/minimax-h3", &[]).is_some());
+        assert_eq!(refusal("_/minimax-h3", &[("first", works)]), None);
+        assert_eq!(refusal("_/minimax-h3", &[("second", works)]), None);
+        let (_, message) = refusal("_/minimax-h3", &[("first", "exit 1"), ("second", works)]).expect("its process starts the first");
+        assert!(message.contains("`cozy restart`"), "{message}");
+        assert_eq!(refusal("acme/clips", &[]), None);
     }
 
     #[test]
