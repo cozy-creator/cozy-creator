@@ -498,6 +498,17 @@ where
         _ => {}
     }
 
+    // An earlier bundle of ours is replaced as well. Without a stamp the files are the system's.
+    let bundle = pins
+        .pins
+        .iter()
+        .find(|p| p.target == target && p.sm == CUDA_RUNTIME_PIN_SM && is_valid_sha256_hex(&p.sha256));
+    if let (Some(pin), Ok(installed)) = (bundle, fs::read_to_string(dirs.lib_dir.join(CUDA_RUNTIME_STAMP))) {
+        if !installed.trim().eq_ignore_ascii_case(&pin.sha256) {
+            missing_runtime.push(pin.local_name.clone());
+        }
+    }
+
     // Kernel Sidecars Track (CUDA `.so`/`.dll` + macOS `.metallib`), driven by `KERNEL_PINS`.
     let expected_schema_hash = parse_schema_hash_hex(&pins.schema_hash);
     for sm in kernel_pin_targets_for_backend(target, backend) {
@@ -998,8 +1009,8 @@ pub(super) fn check_kernel_file_header(path: &Path, name: &str) -> Result<(), St
 
 /// **Track 2 — CUDA runtime libraries:** installs the compiled-in `(target, "cuda-runtime")`
 /// `KERNEL_PINS` bundle (CUDA runtime, cuBLAS, NVRTC and cuDNN libraries the kernel sidecars load)
-/// into `dirs.lib_dir` when a runtime library is missing, or when `force` and the installed
-/// bundle's stamp differs from the pin. Downloads from `pin.url` (honoring the
+/// into `dirs.lib_dir` when a runtime library is missing, when the installed bundle's stamp differs
+/// from the pin, or when `force` and there is no stamp. Downloads from `pin.url` (honoring the
 /// `COZY_DOWNLOAD_URL` mirror override), verifies `actual_sha256 == pin.sha256`, unpacks with the
 /// Strassen archive allowlist, validates each library, then backs up and atomically swaps.
 ///
@@ -1021,7 +1032,7 @@ pub(super) fn provision_cuda_runtime<VB>(
 where
     VB: Fn(&StrassenSwapItem, &[&Path]) -> Result<(), ProvisionError>,
 {
-    let missing = !check_completeness_with_probe(dirs, target, backend, |_, _| Ok(()))
+    let missing = !check_completeness_with_pins(dirs, target, backend, pins, false, |_, _| Ok(()), |_| Ok(()))
         .missing_runtime_items
         .is_empty();
     if !missing && !force {
@@ -2317,7 +2328,7 @@ mod tests {
         assert!(run(&pins, true, &quiet).unwrap().is_empty());
         assert!(quiet.downloads().is_empty());
 
-        // 6. Forced against a newer pin upgrades by digest.
+        // 6. A newer pin upgrades by digest.
         let newer = make_zip(&[
             ("libcudart.so.13", b"newer-libcudart"),
             ("libcublas.so.13", b"newer-libcublas"),
@@ -2326,7 +2337,7 @@ mod tests {
         ]);
         let upgrade = MockTransport::new();
         upgrade.set_blob(url, newer.clone());
-        let installed = run(&pins_for(sha256_bytes(&newer)), true, &upgrade).unwrap();
+        let installed = run(&pins_for(sha256_bytes(&newer)), false, &upgrade).unwrap();
         assert!(installed.contains(&"libcudnn.so.9".to_owned()));
         assert_eq!(fs::read(lib_dir.join("libcudart.so.13")).unwrap(), b"newer-libcudart");
     }
