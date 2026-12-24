@@ -511,10 +511,13 @@ fn strip_leading_markdown_title(text: &str) -> &str {
     }
     let is_md_heading = first.starts_with('#')
         && first.trim_start_matches('#').starts_with(' ');
+    // A full stop inside a name (`FLUX.3`, `Qwen-Image 2.1`) ends no sentence.
+    let words = first.trim_matches(['*', ':']);
+    let ends_a_sentence = words.ends_with('.') || words.contains(". ");
     let is_standalone_bold_title = first.starts_with("**")
         && (first.ends_with("**") || first.ends_with("**:"))
         && first.matches("**").count() == 2
-        && !first.contains('.');
+        && !ends_a_sentence;
     if is_md_heading || is_standalone_bold_title {
         rest
     } else {
@@ -939,6 +942,9 @@ mod tests {
             validate_enhanced_output(&t2i, &format!("### Enhanced Prompt\n\n{prose}")).unwrap(),
             prose
         );
+
+        let bold_sentence = format!("**A red fox. Fresh snow.**\n{prose}");
+        assert_eq!(validate_enhanced_output(&t2i, &bold_sentence).unwrap(), bold_sentence);
 
         // Structured MiniMax-H3 sections and real edit prompts with media tags are untouched.
         let edit = single_edit("Edit <Picture 1> to add soft snow.", "<Picture 1>");
