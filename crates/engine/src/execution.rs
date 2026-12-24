@@ -2645,6 +2645,9 @@ impl Engine {
         value: Value,
         paths: Vec<String>,
     ) -> io::Result<ResultRecord> {
+        if paths.is_empty() {
+            return Ok(ResultRecord { value, artifacts: vec![], asset_bindings: vec![], adjustments: vec![] });
+        }
         let encrypt = self.private_storage(id)?.is_none() && self.is_encrypted_fallback();
         let storage_root = self.custody_root(id)?;
         let destination = storage_root.join("results").join(id);

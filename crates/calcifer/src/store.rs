@@ -792,6 +792,9 @@ pub(crate) trait RunJournal {
     fn journal_owner_id(&self) -> Option<&str>;
     fn journal_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T>;
     fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T>;
+    /// `journal_write` of what is read again from the run's machine, past the cursor kept with it, if a power loss took it: seen
+    /// at once, on disk with the next write that waits.
+    fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T>;
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()>;
     fn journal_require_machine(&self, name: &str) -> Result<()>;
     fn journal_keep_machine(&self, machine: &MachineRow) -> Result<()>;
@@ -1349,7 +1352,7 @@ pub(crate) trait RunJournal {
 
     /// Records `machine`'s first `RunState` of the run.
     fn accept(&self, id: &str, machine: &str, state: &v1::RunState) -> Result<Acceptance> {
-        self.journal_write(|tx| {
+        self.journal_observe(|tx| {
             let row = run_in(tx, id)?.ok_or_else(|| StoreError::Corrupt(format!("no run {id}")))?;
             if row.machine.as_deref() != Some(machine) || row.state == State::Queued {
                 return Ok(Acceptance::Stale);
@@ -1375,7 +1378,7 @@ pub(crate) trait RunJournal {
 
     /// Records a batch of an accepted run's frames and moves its cursor past them.
     fn observe(&self, id: &str, batch: Batch) -> Result<Vec<Event>> {
-        self.journal_write(|tx| {
+        self.journal_observe(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Accepted) else {
                 return Ok(vec![]);
             };
@@ -2243,7 +2246,7 @@ impl Store {
     /// (`Durable::wait`) or triggering `WAL.retry() -> empty_wal()` on the request path.
     /// The commit is still ACID and immediately visible to all readers in WAL mode, and will
     /// be synced by the next durable write or WAL checkpoint. Use ONLY for non-critical,
-    /// reconstructible UI/metadata state.
+    /// reconstructible UI/metadata state, or what a run's machine tells again (`journal_observe`).
     pub(crate) fn write_ephemeral<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         blocking(|| {
             let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -3743,6 +3746,9 @@ impl RunJournal for Store {
     fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write(f)
     }
+    fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write_ephemeral(f)
+    }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
         if new.project.is_some() {
             return Err(StoreError::Protected("project_store_required".into()));
@@ -3785,6 +3791,9 @@ impl RunJournal for crate::project::ProjectStore {
     fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write(f)
     }
+    fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write_ephemeral(f)
+    }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
         self.admit_submission(new)
     }
@@ -3824,6 +3833,12 @@ impl RunJournal for RunStore<'_> {
         match self {
             Self::Maintenance(store) => store.journal_write(f),
             Self::Project(store) => store.journal_write(f),
+        }
+    }
+    fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Maintenance(store) => store.journal_observe(f),
+            Self::Project(store) => store.journal_observe(f),
         }
     }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
@@ -3866,6 +3881,9 @@ impl RunJournal for crate::project::journal::SealingStore<'_> {
         self.read(f)
     }
     fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write(f)
+    }
+    fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write(f)
     }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
