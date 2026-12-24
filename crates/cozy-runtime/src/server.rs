@@ -12101,6 +12101,8 @@ mod tests {
 
     #[test]
     fn executor_api_full_lifecycle_round_trip_with_real_cozytensors_header() {
+        // It sweeps the process-wide slab registry.
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("model.cozytensors");
         std::fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
@@ -12941,6 +12943,8 @@ mod tests {
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn map_ram_enforces_host_ram_budget_with_lru_eviction() {
+        // It sweeps the process-wide slab registry.
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         use crate::warm_cache::WarmRunnerKey;
 
         let dir = tempfile::tempdir().unwrap();
@@ -14071,6 +14075,8 @@ mod tests {
 
     #[test]
     fn out_of_band_prewarm_resolves_model_and_cancels_cleanly() {
+        // It sweeps the process-wide slab registry.
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let flux_header = dir.path().join("prewarm-flux2.cozytensors");
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
@@ -14156,6 +14162,8 @@ mod tests {
 
     #[test]
     fn prewarm_clears_retained_on_map_ram_host_budget_and_invoke_exit() {
+        // It sweeps the process-wide slab registry.
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let flux_header = dir.path().join("prewarm-retain-flux2.cozytensors");
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
@@ -15465,6 +15473,8 @@ mod tests {
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     #[test]
     fn on_map_ram_does_not_resurrect_host_ram_when_budget_evicts_to_cold() {
+        // It sweeps the process-wide slab registry.
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         use crate::warm_cache::WarmRunnerKey;
 
         let dir = tempfile::tempdir().unwrap();
@@ -17312,6 +17322,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn store_leases_tracked_and_echoed_in_hello_active_leases() {
+        // It sweeps the process-wide slab registry.
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let store_root = dir.path().join("ro-store");
         fs::create_dir_all(&store_root).unwrap();
@@ -17792,20 +17804,22 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let Command::Start(mut start) = sample_start_command() else { unreachable!() };
         start.application = "flux_3_klein:app".into();
         assert!(session.handle_command(Command::Start(start)).unwrap().ok);
-        let budget = GlobalPinnedHostBudget::with_limit(16 * MIB);
-        let slots = [("on-gpu", build_synthetic_klein_base_header_cbor()), ("parked", build_synthetic_flux2_header_cbor())].map(|(name, header)| {
+        for (name, header) in [("on-gpu", build_synthetic_klein_base_header_cbor()), ("parked", build_synthetic_flux2_header_cbor())] {
             let path = dir.path().join(name);
             fs::write(&path, header).unwrap();
             let Command::Load(mut load) = sample_load_command(&path) else { unreachable!() };
             load.construction = name.into();
             assert!(session.handle_command(Command::Load(load)).unwrap().ok);
             session.constructions[name].warm_runner.insert(WarmRunnerKey::new("flux3-klein", 0, name, "", strassen::adapter::QuantPolicy::auto()), ());
+        }
+        assert!(session.constructions["parked"].warm_runner.demote_to_ram().is_some());
+        let budget = GlobalPinnedHostBudget::with_limit(16 * MIB);
+        let slots = ["on-gpu", "parked"].map(|name| {
             let slot = Arc::new(EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(name, "transformer", "denoise"), 8 * MIB));
             strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&slot) as std::sync::Weak<dyn EvictablePinnedEntry>);
             slot.set(Arc::new(budget.try_reserve(8 * MIB).unwrap()));
             slot
         });
-        assert!(session.constructions["parked"].warm_runner.demote_to_ram().is_some());
         let mut reclaim = |bytes: u64| {
             let _ = session.handle_command(Command::ReclaimHostRam(executor_api::ReclaimHostRam { bytes }));
             let on = |name: &str| session.constructions[name].warm_runner.residency();
@@ -17981,6 +17995,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn qwen_image_2_turbo_construction_shares_base_warm_cache_without_evicting_base_dit() {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+
+        // It sweeps the process-wide slab registry.
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
 
         const GIB: u64 = 1024 * 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
