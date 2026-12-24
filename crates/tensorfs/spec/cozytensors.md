@@ -159,8 +159,11 @@ location  = [chunk_index, offset, length]
   filled run data from upstream. A quantized lane carries `provenance` (`{package, release, recipe, fingerprint,
   source, plan}`): the package release and recipe that wrote it, the recipe's fingerprint (the digest of its plan's
   canonical form; of a code hook, its identity with that release), the source header's id and the plan. No reader
-  needs it to load a lane, a malformed one is ignored, and a writer never carries it over from a base. A writer never records where a
-  file was on its computer, in any field, and leaves out a config's absolute `_name_or_path`.
+  needs it to load a lane, a malformed one is ignored, and a writer never carries it over from a base. Neither a writer nor an
+  upload to the Hub keeps where a file was on the computer that made the checkpoint: `source` and `composed` name it as above, and a
+  config, at any depth, loses each absolute path whose key ends in `path`, `file` or `dir` (`_name_or_path`, `tokenizer_file`, an
+  adapter's `base_model_name_or_path`). What else an author wrote is kept, and may hold a path: a source file's `__metadata__`, assets,
+  repository files.
 - **`family`** (`{name, form, reference, components}`): the model family an ingest verified the checkpoint as, written
   only when verified. Every base component's keys and shapes are one `form` of the family's canonical components
   (`canonical`, or a declared edit such as H3's `curve` and `pruned` DiTs), read from its pinned `reference`. Where a

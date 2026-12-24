@@ -1105,8 +1105,8 @@ impl Header {
     }
 
     /// Takes out what names a place on one computer: it tells who made the checkpoint, and nobody else can open it. A source that was a
-    /// local file (`source`, `composed.components`) keeps its name alone, and a config's absolute `_name_or_path` goes. The rest of
-    /// an author's metadata stands. Whether the header held any. A header passes here when it is written and when it is published.
+    /// local file (`source`, `composed.components`) keeps its name alone, and a config's absolute paths go ([`forget_places`]). The
+    /// rest of an author's metadata stands. Whether the header held any. A header passes here when it is written and when it is published.
     pub fn forget_paths(&mut self) -> bool {
         let mut held = false;
         let listed = match self.metadata.get("source") {
@@ -1151,7 +1151,7 @@ impl Header {
         let configs = (self.pipeline.iter_mut().map(|p| &mut p.config))
             .chain(self.components.iter_mut().map(|c| &mut c.config));
         for config in configs {
-            held |= forget_name_or_path(config);
+            held |= forget_places(config);
         }
         held
     }
@@ -1343,10 +1343,10 @@ pub(super) fn path(s: &str) -> bool {
     s.split('/').all(segment)
 }
 
-/// Whether `text` is an absolute path on any system, not only this one: `/home/…`, `~/…`, `C:\…`, `\\server\…`, `file://…`.
+/// Whether `text` is an absolute path on any system, not only this one: `/home/…`, `~/…`, `C:\…`, `\\server\…`, `file:/…`.
 fn absolute(text: &str) -> bool {
-    text.starts_with(['/', '\\'])
-        || ["~/", "file://"].iter().any(|start| text.starts_with(start))
+    text.starts_with(['/', '\\', '~'])
+        || text.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
         || matches!(text.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
@@ -1360,12 +1360,14 @@ fn without_place(source: &str) -> Option<&str> {
     [".safetensors", ".gguf", ".json"].iter().any(|end| lower.ends_with(end)).then_some(name)
 }
 
-/// Drops an absolute `_name_or_path` from `config` and the configs in it (`text_config`); whether there was one.
-fn forget_name_or_path(config: &mut Config) -> bool {
+/// Drops from `config`, and the configs in it (`text_config`), each absolute path under a key that names a place: `_name_or_path`, an
+/// adapter's `base_model_name_or_path`, a tokenizer's `tokenizer_file`. Whether there was one. The key decides, not where the path is:
+/// training machines keep people's folders under `/raid` or `/cpfs01` too, and a token or a pattern may start with `/` or `\`.
+fn forget_places(config: &mut Config) -> bool {
     let before = config.len();
-    config.retain(|key, value| key != "_name_or_path" || !value.as_str().is_some_and(absolute));
+    config.retain(|key, value| !(["path", "file", "dir"].iter().any(|end| key.ends_with(end)) && value.as_str().is_some_and(absolute)));
     let held = config.len() < before;
-    config.values_mut().filter_map(|value| value.as_object_mut()).fold(held, |held, nested| forget_name_or_path(nested) || held)
+    config.values_mut().filter_map(|value| value.as_object_mut()).fold(held, |held, nested| forget_places(nested) || held)
 }
 
 #[cfg(test)]

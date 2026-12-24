@@ -389,6 +389,21 @@ impl Endpoint {
         }
     }
 
+    /// The commit to record for `tree`, which this endpoint holds, as another model's: itself, or when its header holds paths of the
+    /// computer that wrote it, the same without them ([`Header::forget_paths`]), its header and tree sent here.
+    pub async fn without_paths(&self, tree: &ObjectRef) -> Result<ObjectRef> {
+        let unread = |e: crate::format::Error| Refusal { code: Code::UNKNOWN_FORMAT, detail: format!("{}: {e}", tree.id()) };
+        let parsed = Tree::from_json(&self.document(tree).await?).map_err(unread)?;
+        let header = self.document(parsed.header().map_err(unread)?.1).await?;
+        let mut commit = tree.clone();
+        for document in without_paths(&parsed, &mut Header::from_cbor(&header).map_err(unread)?).map_err(unread)?.into_iter().flatten() {
+            let document = Bytes::from(document);
+            commit = ObjectRef::of(&document);
+            self.upload(&commit, &move || Ok(Payload::Bytes(document.clone()))).await?;
+        }
+        Ok(commit)
+    }
+
     /// Sends `object` unless the endpoint holds it: true when it sent it. `payload` gives its
     /// bytes, only when they are needed (once per attempt).
     pub async fn upload(&self, object: &ObjectRef, payload: &(dyn Fn() -> Result<Payload> + Send + Sync)) -> Result<bool> {
@@ -748,6 +763,18 @@ pub struct UploadControl<'a> {
     pub commit: &'a (dyn Fn() -> bool + Sync),
 }
 
+/// `header` and its commit `tree` without the paths of the computer that wrote them ([`Header::forget_paths`]), as the bytes of the
+/// two documents to send instead. None: they hold none.
+fn without_paths(tree: &Tree, header: &mut Header) -> crate::format::Result<Option<[Vec<u8>; 2]>> {
+    if !header.forget_paths() {
+        return Ok(None);
+    }
+    let bytes = header.to_cbor()?;
+    let mut commit = tree.clone();
+    commit.files.insert(tree.header()?.0.to_owned(), ObjectRef::of(&bytes));
+    Ok(Some([bytes, commit.to_json()?]))
+}
+
 /// Sends what `endpoint` lacks of commit `tree`'s closure in `store` (chunks, assets and repo
 /// files, then the header, then the tree), then records it as model `name`'s
 /// ([`Endpoint::commit`]). A header that holds paths of the computer that wrote it is sent without
@@ -760,16 +787,15 @@ pub async fn upload_checkpoint(endpoint: &Endpoint, name: &str, tree: &ObjectRef
     let refusal = crate::store::Error::refusal;
     let parsed = store.tree(tree).map_err(refusal)?;
     let unread = |e: crate::format::Error| Refusal { code: Code::UNKNOWN_FORMAT, detail: format!("{}: {e}", tree.id()) };
-    let (path, header) = parsed.header().map_err(unread)?;
+    let header = parsed.header().map_err(unread)?.1;
     let mut read = Header::from_cbor(&store.read(header).map_err(refusal)?).map_err(unread)?;
-    let (header, tree, _pins) = if read.forget_paths() {
-        let (header, header_pin) = store.put_bytes_pinned(&read.to_cbor().map_err(unread)?).map_err(refusal)?;
-        let mut commit = parsed.clone();
-        commit.files.insert(path.to_owned(), header.clone());
-        let (tree, tree_pin) = store.put_bytes_pinned(&commit.to_json().map_err(unread)?).map_err(refusal)?;
-        (header, tree, Some((header_pin, tree_pin)))
-    } else {
-        (header.clone(), tree.clone(), None)
+    let (header, tree, _pins) = match without_paths(&parsed, &mut read).map_err(unread)? {
+        Some([header, tree]) => {
+            let (header, header_pin) = store.put_bytes_pinned(&header).map_err(refusal)?;
+            let (tree, tree_pin) = store.put_bytes_pinned(&tree).map_err(refusal)?;
+            (header, tree, Some((header_pin, tree_pin)))
+        }
+        None => (header.clone(), tree.clone(), None),
     };
     let mut leaves: Vec<ObjectRef> = read.objects().cloned().collect();
     // The header, then the tree: a tree present implies its closure was sent.

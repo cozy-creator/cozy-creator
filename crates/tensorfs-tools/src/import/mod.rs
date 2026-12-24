@@ -1232,6 +1232,8 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
 mod tests {
     use std::io::Write as _;
 
+    use serde_json::json;
+
     use super::{convert, Access, Layout, Part, Request, Sink, AS_IS};
     use crate::err::{Code, Result};
     use crate::format::{Dtype, Encoding, Metadata};
@@ -1305,10 +1307,8 @@ mod tests {
         }, sink)
     }
 
-    fn peft_import(keys: &[&str], sink: &mut Collected) -> Result<super::Imported> {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let mut file = std::fs::File::create(dir.path().join("adapter_model.safetensors")).unwrap();
+    fn factors(dir: &std::path::Path, keys: &[&str]) {
+        let mut file = std::fs::File::create(dir.join("adapter_model.safetensors")).unwrap();
         let mut header = serde_json::Map::new();
         let mut payload = Vec::new();
         for (i, key) in keys.iter().enumerate() {
@@ -1323,7 +1323,12 @@ mod tests {
         file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
         file.write_all(&header).unwrap();
         file.write_all(&payload).unwrap();
-        drop(file);
+    }
+
+    fn peft_import(keys: &[&str], sink: &mut Collected) -> Result<super::Imported> {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        factors(dir.path(), keys);
         std::fs::write(
             dir.path().join("adapter_config.json"),
             br#"{"peft_type":"LORA","r":1,"lora_alpha":2}"#,
@@ -1589,21 +1594,33 @@ mod tests {
     fn a_local_source_is_one_checkpoint_from_any_folder() {
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = store(&dir.path().join("store"));
-        let import = |source: std::path::PathBuf| {
-            let request = Request { sources: &[source.display().to_string()], converter: Some(AS_IS), source_variant: None, trained_on: None,
+        let import = |source: std::path::PathBuf, converter| {
+            let request = Request { sources: &[source.display().to_string()], converter, source_variant: None, trained_on: None,
                 access: &Access::default(), tmp: &dir.path().join("staging"), progress: &|_, _, _| {}, stop: None };
             super::into_store(&store, &request, None).unwrap().0
         };
         let [alice, bob] = ["alice", "bob"].map(|home| {
             let home = dir.path().join(home);
+            let at = |path: &str| home.join(path).display().to_string();
             weights(&home.join("face.safetensors"), &["w"], 7);
-            weights(&home.join("toy/model.safetensors"), &["w"], 7);
-            let config = br#"{"width":2,"_name_or_path":"/home/author/toy","text_config":{"_name_or_path":"C:\\toy","depth":3},"vision_config":{"_name_or_path":"author/eye"}}"#;
-            std::fs::write(home.join("toy/config.json"), config).unwrap();
-            [import(home.join("face.safetensors")), import(home.join("toy"))]
+            weights(&home.join("toy/transformer/model.safetensors"), &["w"], 7);
+            for (path, document) in [
+                ("toy/model_index.json", json!({"_class_name":"ToyPipeline", "_name_or_path":at("toy"),
+                    "transformer":["diffusers","Toy"], "tokenizer":["transformers","ToyTokenizer"]})),
+                ("toy/transformer/config.json", json!({"width":2, "_name_or_path":at("toy"),
+                    "text_config":{"_name_or_path":"C:\\toy","depth":3}, "vision_config":{"_name_or_path":"author/eye"}})),
+                ("toy/tokenizer/tokenizer_config.json", json!({"name_or_path":at("toy"), "tokenizer_file":at("toy/tokenizer.json"),
+                    "special_tokens_map_file":"~/toy/special.json", "unk_token":"/", "pattern":"\\p{L}+"})),
+                ("lora/adapter_config.json", json!({"peft_type":"LORA", "r":1, "lora_alpha":2, "base_model_name_or_path":at("models/base")})),
+            ] {
+                std::fs::create_dir_all(home.join(path).parent().unwrap()).unwrap();
+                std::fs::write(home.join(path), document.to_string()).unwrap();
+            }
+            factors(&home.join("lora"), &["proj.lora_A.weight", "proj.lora_B.weight"]);
+            [import(home.join("face.safetensors"), Some(AS_IS)), import(home.join("toy"), Some(AS_IS)), import(home.join("lora"), None)]
         });
         assert_eq!(alice, bob);
-        let [face, toy] = alice.map(|id| {
+        let [face, toy, lora] = alice.map(|id| {
             let bytes = store.read(&id).unwrap();
             let said = String::from_utf8_lossy(&bytes).into_owned();
             for place in ["alice", "bob", dir.path().to_str().unwrap()] {
@@ -1612,13 +1629,17 @@ mod tests {
             crate::format::Header::from_cbor(&bytes).unwrap()
         });
         assert_eq!(face.metadata[super::SOURCE].as_str(), Some("face.safetensors"));
-        assert_eq!(toy.metadata[super::SOURCE].as_str(), Some("model.safetensors"));
+        assert_eq!(toy.metadata[super::SOURCE].as_str(), Some("transformer/model.safetensors"));
         // The author's own absolute paths are left out, and nothing else of theirs is.
-        let config = serde_json::json!({"width":2,"text_config":{"depth":3},"vision_config":{"_name_or_path":"author/eye"}});
-        assert_eq!(serde_json::Value::Object(toy.component("model").unwrap().config.clone()), config);
+        let config = |header: &crate::format::Header, name: &str| serde_json::Value::Object(header.component(name).unwrap().config.clone());
+        assert_eq!(config(&toy, "transformer"), json!({"width":2, "text_config":{"depth":3}, "vision_config":{"_name_or_path":"author/eye"}}));
+        assert_eq!(config(&toy, "tokenizer"), json!({"unk_token":"/", "pattern":"\\p{L}+"}));
+        let adapter = &lora.components()[0].config;
+        assert_eq!((adapter.get("base_model_name_or_path"), &adapter["lora_alpha"]), (None, &json!(2)));
     }
 
-    /// A header an earlier version wrote, with the path of a file in `source` and `composed`, is published without it.
+    /// A header an earlier version wrote, with the path of a file in `source` and `composed`, is published without it, and so is one the
+    /// Hub holds already when it's recorded under another model.
     #[tokio::test]
     async fn an_older_header_is_published_without_its_paths() {
         use crate::format::{Header, Value};
@@ -1638,8 +1659,12 @@ mod tests {
         };
         let old = store.put_bytes(&headed([hub, path], &format!("{hub} {path}")).to_cbor().unwrap()).unwrap();
         let config = crate::Config { cache_dir: store.root().to_path_buf(), ..crate::Config::from_env() };
+        let endpoint = crate::Endpoint::with_config("local", &config).unwrap();
         let client = crate::Client::with_store(config, store.clone()).unwrap();
-        client.publish_checkpoint(&"local/face".parse().unwrap(), &old, "u8").await.unwrap();
+        let commit = client.publish_checkpoint(&"local/face".parse().unwrap(), &old, "u8").await.unwrap();
+        let held = store.put_tree(&crate::format::Tree::of("u8", old, &Default::default()).unwrap()).unwrap();
+        assert_eq!(endpoint.without_paths(&held).await.unwrap(), commit);
+        assert_eq!(endpoint.without_paths(&commit).await.unwrap(), commit);
         let published = client.open("local/face", &crate::Open::default()).await.unwrap();
         let wanted = headed([hub, "face.safetensors"], &format!("{hub} face.safetensors")).to_cbor().unwrap();
         assert_eq!(store.read(published.id()).unwrap(), wanted);

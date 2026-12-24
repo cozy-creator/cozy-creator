@@ -600,7 +600,8 @@ hand), and one a Calcifer stopped under fails `calcifer_stopped`: asking again i
   source's components, a source of one taking the one name (a VAE file as `vae`): its card and installs hold them alone, and a
   slot reads them composed with its other slots' models. A commit, `org/name@sha256:…`, on no `base` or `components` is at the Hub
   already: it's recorded as a commit of `destination` when the caller may read its whole closure,
-  checked against `lane` before anything is recorded. That is Calcifer's own run, its result a `RecordedCommit`, and its quote
+  checked against `lane` before anything is recorded. One whose header holds paths of the computer that made it is recorded without
+  them, as another commit over the same weights, and `warnings` says so. That is Calcifer's own run, its result a `RecordedCommit`, and its quote
   `null`, since nothing rents. Its triggers and strength (the flags, else the source's own: Civitai's trainedWords, a Hugging
   Face card's `instance_prompt`) are set at the Hub once it completes (`result.after.display`). A LoRA keeps what its card has;
   else it has no trigger and strength 1.0, each said in `display.defaulted`.
