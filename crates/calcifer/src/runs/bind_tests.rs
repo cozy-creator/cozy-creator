@@ -48,6 +48,31 @@ async fn xs159_nullable_shape_keeps_the_direct_shapes_scalar_spelling() {
     }
 }
 
+#[tokio::test]
+async fn a_schema_reaches_the_model_in_its_own_order() {
+    let callable: Callable = serde_json::from_value(json!({"name": "ask", "accelerator": false,
+        "request": {"fields": [{"name": "schema", "type": {"map": {"key": "str", "value": "json"}}}, {"name": "prompt", "type": "str"}]}})).unwrap();
+    let interface = Interface { callables: vec![callable], ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let schema = r#"{"type":"object","properties":{"why":{"type":"string"},"answer":{"type":"integer"}}}"#;
+    let terms = Terms {
+        input: None,
+        inputs: vec![format!("schema:={schema}"), "prompt=Hi".into()],
+        input_text: None,
+        assets: vec![],
+        fidelities: vec![],
+        loras: vec![],
+        key: "own-order".into(),
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips { dir: dir.path().join("clips"), home: platform::paths::Home::under(dir.path()) },
+        project: None,
+        artifacts: ArtifactResolver::None,
+    };
+    let bound = bind("fixture/ask", None, "", &interface, &interface.callables[0], &terms).await.unwrap();
+    assert_eq!(bound.json().get(), format!(r#"{{"prompt":"Hi","schema":{schema}}}"#));
+}
+
 #[test]
 fn xs159_shape_union_keeps_json_primitives_and_text_precedence() {
     let ty = Type::Union { branches: vec![Type::Shape, Type::Null, Type::Bool, Type::Int], tag_field: None };

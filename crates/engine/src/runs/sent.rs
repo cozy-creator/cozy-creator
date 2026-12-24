@@ -118,7 +118,7 @@ pub(crate) fn identity_value(mut spec: v1::RunSpec) -> Option<Value> {
 }
 
 /// What run `spec` is, not how it reaches its sources (`hub`, `tensorfs`, taken out of it): a spec re-sent with other access or a
-/// reformatted payload names the same run. A JSON value's objects are sorted maps and its numbers exact: one spelling per spec.
+/// payload with other spacing names the same run. Its keys' order is part of it, as a language model answers in a schema's order.
 fn identified(spec: &v1::RunSpec, input: &Value, hub: Option<&v1::HubAccess>, tensorfs: Option<&v1::TensorFSOptions>,
     local_private: Option<&v1::LocalPrivateStorage>) -> Value {
     let mut identity = spec.clone();
