@@ -860,7 +860,7 @@ fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen4Config) -> AuthorResult<Value
     )?;
 
     if c.shared_expert_intermediate_size > 0 && b.has_weight("ffn_up_shexp.weight") {
-        let mut sh_out = swiglu_named(
+        let shared = swiglu_named(
             b,
             x,
             "ffn_gate_shexp",
@@ -869,12 +869,15 @@ fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen4Config) -> AuthorResult<Value
             c.shared_expert_intermediate_size,
             c.hidden_size,
         )?;
-        if b.has_weight("ffn_gate_inp_shexp.weight") {
-            let sh_scale = b.sigmoid(b.linear("ffn_gate_inp_shexp", x, 1)?)?;
-            let sh_scale_exp = b.expand(sh_scale, &x_shape)?;
-            sh_out = b.mul(sh_out, sh_scale_exp)?;
+        if !b.has_weight("ffn_gate_inp_shexp.weight") {
+            return b.add(routed, shared);
         }
-        b.add(routed, sh_out)
+        // One stream, added to under a gate per token.
+        let (d, gate) = (c.hidden_size, b.linear("ffn_gate_inp_shexp", x, 1)?);
+        let n = x_shape.iter().product::<usize>() / d;
+        let (routed, shared) = (b.reshape(routed, [n, 1, d])?, b.reshape(shared, [n, d])?);
+        let out = b.gated_stream_add(routed, shared, b.reshape(gate, [n, 1])?, 1.0)?;
+        b.reshape(out, x_shape)
     } else {
         Ok(routed)
     }
