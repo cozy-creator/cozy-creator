@@ -1047,6 +1047,7 @@ pub fn draft_forward<'g>(
         let e_norm = rms_norm_qwen(b, "nextn.enorm", e, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
         let e_rep = b.expand(b.reshape(e_norm, [seq_len, 1, d])?, &[seq_len, hc, d])?;
         let h_hc = b.reshape(h_prev_3d, [seq_len, hc, d])?;
+        // llama.cpp and vLLM take one norm over the whole row; one a stream keeps more drafts on the only Qwen4 measured.
         let h_norm = grouped_rms_norm(b, "nextn.hnorm", h_hc, hc, &c)?;
         let eh = b.concat(&[e_rep, h_norm], 2)?; // [seq_len, hc, 2*d]
         let mut cur = b.linear("nextn.eh_proj", eh, d)?; // [seq_len, hc, d]
