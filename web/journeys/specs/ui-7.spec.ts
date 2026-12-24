@@ -96,7 +96,7 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     await shots.snap(page, "rendered")
 
     // 4. It sees what it made: what's asked isn't in any prompt.
-    await ask(page, "Look at the picture shot_2 has now. Is the cabin in its left half, its right half or the middle? One word.")
+    await ask(page, "Look at the picture shot_2 has now. Is the cabin in its left half, its right half or the middle?")
     await done(page)
     await expect(did(page).filter({ hasText: "Looked at shot_2 take 1" })).not.toHaveCount(0)
     await expect(turns(page).last().locator(".chat-answer .md")).toContainText(/left|right|middle|cent/i)
