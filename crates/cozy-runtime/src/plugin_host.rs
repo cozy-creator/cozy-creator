@@ -2477,6 +2477,8 @@ impl PluginHost {
                 authority_scope: run_ctx.authority_scope().map(str::to_owned),
                 operation_package: Some(target_pkg.to_owned()),
                 operation_name: Some(call.hints.canonical_entrypoint.clone()),
+                resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
+                pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
             };
             let work_dir = run_ctx.create_work_dir()?;
             let cancel_token = run_ctx.cancel_token();
