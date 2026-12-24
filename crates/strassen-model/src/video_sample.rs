@@ -7,15 +7,35 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
 use strassen::adapter::SafetensorsArchive;
 use strassen::exec::ulysses::UlyssesRankConfig;
 use strassen::prelude::*;
+use strassen_media::fit::fit_resampled_rgb8_frames;
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, try_decode_wav_stereo_f32,
 };
+use strassen_media::tiling::{
+    CausalTemporalDecodePlan, Rgb8FrameChunk, TemporalSliceFinish, TemporalSliceFrameLayout,
+    TemporalWindowPartition, TemporalWindowSlice, TemporalWindowSliceAssembler, TileGridPlan,
+    blend_temporal_seam_head_to_rgb8, emit_ncthw_f32_to_rgb8_chunk, slice_axis_f32,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+};
 
+use crate::ctx::{BinaryPacketReader, BinaryPacketWriter};
 use crate::error::{ModelError, Result};
+
+#[inline]
+fn video_invalid_op(op: &str, err: impl std::fmt::Display) -> AuthorError {
+    AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: err.to_string(),
+    }
+}
 
 /// Normalize `-0.0` to `+0.0` and return exact IEEE-754 binary32 bits for map lookup keys.
 #[inline]
@@ -509,6 +529,826 @@ pub fn decode_audio_file_stereo_f32(
     Ok((aud.left, aud.right))
 }
 
+/// Decoded, temporally resampled, and spatially cover-fitted RGB8 video clip with optional stereo audio.
+#[derive(Debug, Clone)]
+pub struct DecodedResampledVideo {
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: usize,
+    pub fps: f64,
+    pub rgb_frames: Vec<u8>,
+    pub audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+}
+
+/// Resample and cover-fit an in-memory RGB8 frame buffer onto `target_fps` and `dst_size`,
+/// optionally trimming stereo PCM audio to the resampled frame count.
+#[allow(clippy::too_many_arguments)]
+pub fn resample_inline_video_rgb8(
+    raw_frames: &[u8],
+    num_frames: usize,
+    src_fps: f64,
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    target_fps: f64,
+    max_target_frames: Option<usize>,
+    max_aspect_ratio: Option<u32>,
+    audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+    audio_sample_rate: Option<u32>,
+) -> Result<DecodedResampledVideo> {
+    let mut indices = resample_frame_indices(num_frames, src_fps, target_fps);
+    if let Some(max_f) = max_target_frames {
+        indices.truncate(max_f);
+    }
+    let resampled_frames = indices.len();
+    let rgb_frames = fit_resampled_rgb8_frames(
+        raw_frames,
+        num_frames,
+        &indices,
+        src_size,
+        dst_size,
+        max_aspect_ratio,
+    )
+    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let trimmed_audio = audio_sample_rate.and_then(|sr| {
+        trim_stereo_audio_to_frames(audio_stereo, resampled_frames, target_fps, sr)
+    });
+    Ok(DecodedResampledVideo {
+        width: dst_size.0,
+        height: dst_size.1,
+        num_frames: resampled_frames,
+        fps: target_fps,
+        rgb_frames,
+        audio_stereo: trimmed_audio,
+    })
+}
+
+/// Probe and decode a staged video file, resampling onto `target_fps`, resolving target canvas via
+/// `resolve_dst_size(src_w, src_h)`, cover-fitting every frame, and optionally decoding & trimming
+/// stereo audio at `audio_sample_rate`.
+pub fn decode_video_file_resampled_rgb8(
+    path: &Path,
+    target_fps: f64,
+    max_target_frames: Option<usize>,
+    audio_sample_rate: Option<u32>,
+    max_aspect_ratio: Option<u32>,
+    resolve_dst_size: impl FnOnce(u32, u32) -> Result<(u32, u32)>,
+) -> Result<DecodedResampledVideo> {
+    let probe = Mp4Reader::probe(path).map_err(|e| {
+        ModelError::InvalidInput(format!("Mp4Reader::probe {} failed: {e}", path.display()))
+    })?;
+    let src_fps = probe.fps();
+    let max_src_frames = max_target_frames.map(|max_f| {
+        if !src_fps.is_finite() || src_fps <= 0.0 || (src_fps - target_fps).abs() <= 0.05 {
+            max_f
+        } else {
+            (((max_f as f64) * src_fps / target_fps).ceil() as usize).saturating_add(2)
+        }
+    });
+    let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, max_src_frames).map_err(|e| {
+        ModelError::InvalidInput(format!("Mp4Reader video decode {} failed: {e}", path.display()))
+    })?;
+    let dst_size = resolve_dst_size(decoded.width, decoded.height)?;
+    let mut video = resample_inline_video_rgb8(
+        &decoded.data,
+        decoded.frame_count,
+        src_fps,
+        (decoded.width, decoded.height),
+        dst_size,
+        target_fps,
+        max_target_frames,
+        max_aspect_ratio,
+        None,
+        None,
+    )?;
+    if let Some(sr) = audio_sample_rate
+        && probe.has_audio
+    {
+        let audio_dur =
+            max_target_frames.map(|_| ((video.num_frames as f64) / target_fps) + 0.1);
+        let aud = Mp4Reader::read_audio_stereo_f32(path, sr, None, audio_dur).map_err(|e| {
+            ModelError::InvalidInput(format!("Mp4Reader audio decode failed: {e}"))
+        })?;
+        video.audio_stereo =
+            trim_stereo_audio_to_frames(Some((aud.left, aud.right)), video.num_frames, target_fps, sr);
+    }
+    Ok(video)
+}
+
+// ============================================================================
+// Generic Distributed Temporal-Window Video VAE Stitch, Pipeline & Gather
+// ============================================================================
+
+/// Upper bound on per-transfer host/device staging bytes during multi-GPU temporal Video VAE
+/// gather (`64 MiB`), keeping rank-0 GPU receive buffer and host RAM tightly bounded up to 4K.
+pub const VAE_GATHER_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Stitch a batched `[num_rows * num_cols, ...]` [`HostTensor`] tile grid into `[1, ...]` `f32`,
+/// taking the zero-copy Rayon 16-bit fast path for `BF16`/`FP16` and falling back to `f32`.
+pub fn stitch_host_tiles(
+    out_h: &HostTensor,
+    num_rows: usize,
+    num_cols: usize,
+    y_overlaps: &[usize],
+    x_overlaps: &[usize],
+) -> AuthorResult<(Vec<f32>, Vec<usize>)> {
+    if matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
+        return stitch_batched_tiles_16bit_to_ncthw_f32(
+            out_h.bytes(),
+            out_h.dtype() == DType::Fp16,
+            out_h.shape(),
+            num_rows,
+            num_cols,
+            y_overlaps,
+            x_overlaps,
+        )
+        .map_err(|e| video_invalid_op("stitch_host_tiles", e));
+    }
+    let out_f32 = out_h.to_f32()?;
+    let out_sh = out_h.shape().to_vec();
+    let mut rows = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        let mut row = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            row.push(
+                slice_axis_f32(&out_f32, &out_sh, 0, r * num_cols + c, 1)
+                    .map_err(|e| video_invalid_op("stitch_host_tiles", e))?,
+            );
+        }
+        rows.push(row);
+    }
+    stitch_tiles_f32(&rows, y_overlaps, x_overlaps)
+        .map_err(|e| video_invalid_op("stitch_host_tiles", e))
+}
+
+/// Completed outputs and CPU phase timings returned by [`TemporalSliceStitchPipeline::finish`].
+pub struct TemporalSliceStitchOutput {
+    pub emitted_rgb8_frames: usize,
+    pub head_f32: Option<(Vec<f32>, Vec<usize>)>,
+    pub tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+    pub stitch_ms: f64,
+    pub rgb8_ms: f64,
+}
+
+enum SliceWorkerOut {
+    Window {
+        chunks: Vec<Rgb8FrameChunk>,
+        stitch_ms: f64,
+        rgb8_ms: f64,
+    },
+    Finished {
+        finish: TemporalSliceFinish,
+        rgb8_ms: f64,
+    },
+}
+
+/// Background CPU Rayon tile-stitch + temporal-overlap-blend + RGB8 conversion pipeline for
+/// uniform-tile causal video VAE decoding.
+///
+/// Overlaps CPU stitching of window `w` with GPU decoding of window `w + 1`, and guarantees clean
+/// channel teardown + thread join via [`Drop`] on early OOM or cancellation.
+pub struct TemporalSliceStitchPipeline {
+    tx_in: Option<SyncSender<HostTensor>>,
+    rx_out: Option<Receiver<AuthorResult<SliceWorkerOut>>>,
+    worker: Option<JoinHandle<()>>,
+    emitted_rgb8_frames: usize,
+    head_f32: Option<(Vec<f32>, Vec<usize>)>,
+    tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+    stitch_ms: f64,
+    rgb8_ms: f64,
+}
+
+impl Drop for TemporalSliceStitchPipeline {
+    fn drop(&mut self) {
+        drop(self.tx_in.take());
+        drop(self.rx_out.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl TemporalSliceStitchPipeline {
+    pub fn spawn(
+        plan: CausalTemporalDecodePlan,
+        slice: TemporalWindowSlice,
+        grid: &TileGridPlan,
+        pixel_mean: [f32; 3],
+        pixel_std: [f32; 3],
+    ) -> Self {
+        let (num_rows, num_cols) = (grid.num_rows(), grid.num_cols());
+        let (y_overlaps, x_overlaps) = (grid.y.overlaps.clone(), grid.x.overlaps.clone());
+        let (tx_in, rx_in) = std::sync::mpsc::sync_channel::<HostTensor>(1);
+        let (tx_out, rx_out) = std::sync::mpsc::sync_channel::<AuthorResult<SliceWorkerOut>>(2);
+
+        let worker = std::thread::spawn(move || {
+            let mut assembler =
+                TemporalWindowSliceAssembler::new(plan, slice, pixel_mean, pixel_std);
+            while let Ok(out_h) = rx_in.recv() {
+                let res = (|| -> AuthorResult<SliceWorkerOut> {
+                    let t_st = Instant::now();
+                    let (clip, clip_sh) =
+                        stitch_host_tiles(&out_h, num_rows, num_cols, &y_overlaps, &x_overlaps)?;
+                    let stitch_ms = t_st.elapsed().as_secs_f64() * 1000.0;
+                    let t_rgb = Instant::now();
+                    let chunks = assembler
+                        .push_clip(clip, clip_sh)
+                        .map_err(|e| video_invalid_op("temporal_slice_push_clip", e))?;
+                    Ok(SliceWorkerOut::Window {
+                        chunks,
+                        stitch_ms,
+                        rgb8_ms: t_rgb.elapsed().as_secs_f64() * 1000.0,
+                    })
+                })();
+                let failed = res.is_err();
+                if tx_out.send(res).is_err() || failed {
+                    return;
+                }
+            }
+            let fin_res = (|| -> AuthorResult<SliceWorkerOut> {
+                let t_rgb = Instant::now();
+                let finish = assembler
+                    .finish()
+                    .map_err(|e| video_invalid_op("temporal_slice_finish", e))?;
+                Ok(SliceWorkerOut::Finished {
+                    finish,
+                    rgb8_ms: t_rgb.elapsed().as_secs_f64() * 1000.0,
+                })
+            })();
+            let _ = tx_out.send(fin_res);
+        });
+
+        Self {
+            tx_in: Some(tx_in),
+            rx_out: Some(rx_out),
+            worker: Some(worker),
+            emitted_rgb8_frames: 0,
+            head_f32: None,
+            tail_f32: None,
+            stitch_ms: 0.0,
+            rgb8_ms: 0.0,
+        }
+    }
+
+    fn apply_item(
+        &mut self,
+        item: AuthorResult<SliceWorkerOut>,
+        on_frames: &mut impl FnMut(Rgb8FrameChunk) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        match item? {
+            SliceWorkerOut::Window {
+                chunks,
+                stitch_ms,
+                rgb8_ms,
+            } => {
+                self.stitch_ms += stitch_ms;
+                self.rgb8_ms += rgb8_ms;
+                for ch in chunks {
+                    self.emitted_rgb8_frames += ch.num_frames;
+                    on_frames(ch)?;
+                }
+            }
+            SliceWorkerOut::Finished { finish, rgb8_ms } => {
+                self.rgb8_ms += rgb8_ms;
+                self.head_f32 = finish.head_f32;
+                self.tail_f32 = finish.tail_f32;
+                for ch in finish.tail_chunks {
+                    self.emitted_rgb8_frames += ch.num_frames;
+                    on_frames(ch)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-blockingly drain any completed window outputs into `on_frames`.
+    pub fn drain_ready(
+        &mut self,
+        on_frames: &mut impl FnMut(Rgb8FrameChunk) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        loop {
+            let next = self.rx_out.as_ref().and_then(|rx| rx.try_recv().ok());
+            match next {
+                Some(item) => self.apply_item(item, on_frames)?,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Submit one decoded batched-tile [`HostTensor`] to the background stitch worker.
+    pub fn submit(
+        &mut self,
+        out_h: HostTensor,
+        on_frames: &mut impl FnMut(Rgb8FrameChunk) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        if let Some(ref tx) = self.tx_in
+            && tx.send(out_h).is_ok()
+        {
+            return Ok(());
+        }
+        self.drain_ready(on_frames)?;
+        Err(video_invalid_op(
+            "temporal_slice_stitch",
+            "background tile stitch worker exited unexpectedly",
+        ))
+    }
+
+    /// Close the input channel, flush all remaining chunks into `on_frames`, and join the worker.
+    pub fn finish(
+        mut self,
+        on_frames: &mut impl FnMut(Rgb8FrameChunk) -> AuthorResult<()>,
+    ) -> AuthorResult<TemporalSliceStitchOutput> {
+        drop(self.tx_in.take());
+        let mut first_err: Option<AuthorError> = None;
+        if let Some(rx) = self.rx_out.take() {
+            for item in rx {
+                if first_err.is_some() {
+                    continue;
+                }
+                if let Err(e) = self.apply_item(item, on_frames) {
+                    first_err = Some(e);
+                }
+            }
+        }
+        let join_res = self.worker.take().map(JoinHandle::join);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if matches!(join_res, Some(Err(_))) {
+            return Err(video_invalid_op(
+                "temporal_slice_stitch",
+                "background tile stitch worker panicked",
+            ));
+        }
+        Ok(TemporalSliceStitchOutput {
+            emitted_rgb8_frames: self.emitted_rgb8_frames,
+            head_f32: self.head_f32.take(),
+            tail_f32: self.tail_f32.take(),
+            stitch_ms: self.stitch_ms,
+            rgb8_ms: self.rgb8_ms,
+        })
+    }
+}
+
+/// Decoded payload produced by one follower rank (`rank > 0`) for its contiguous temporal slice.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodedTemporalWindowSlice {
+    pub head_f32: Vec<f32>,
+    pub head_shape: [usize; 5],
+    pub rgb8: Vec<u8>,
+    pub rgb8_frames: usize,
+    pub tail_f32: Vec<f32>,
+    pub tail_shape: [usize; 5],
+}
+
+impl DecodedTemporalWindowSlice {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    fn validate_layout(&self, layout: &TemporalSliceFrameLayout, rank: usize) -> AuthorResult<()> {
+        if self.head_f32.len().saturating_mul(4) != layout.head_f32_bytes
+            || self.rgb8_frames != layout.rgb8_frames
+            || self.rgb8.len() != layout.rgb8_bytes
+            || self.tail_f32.len().saturating_mul(4) != layout.tail_f32_bytes
+        {
+            return Err(video_invalid_op(
+                "temporal_slice_layout",
+                format!(
+                    "follower rank {rank} slice layout mismatch: got ({}B, {}f/{}B, {}B), expected ({}B, {}f/{}B, {}B)",
+                    self.head_f32.len() * 4,
+                    self.rgb8_frames,
+                    self.rgb8.len(),
+                    self.tail_f32.len() * 4,
+                    layout.head_f32_bytes,
+                    layout.rgb8_frames,
+                    layout.rgb8_bytes,
+                    layout.tail_f32_bytes,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate assembled follower slice outputs against [`TemporalSliceFrameLayout`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_assembled(
+        plan: &CausalTemporalDecodePlan,
+        slice: &TemporalWindowSlice,
+        pix_h: usize,
+        pix_w: usize,
+        out_channels: usize,
+        head_f32: Option<(Vec<f32>, Vec<usize>)>,
+        tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+        rgb8: Vec<u8>,
+        rgb8_frames: usize,
+    ) -> AuthorResult<Self> {
+        let layout = TemporalSliceFrameLayout::compute(plan, pix_h, pix_w, out_channels, slice)
+            .map_err(|e| video_invalid_op("temporal_slice_layout", e))?;
+        let to_5d = |opt: Option<(Vec<f32>, Vec<usize>)>, name: &str| -> AuthorResult<(Vec<f32>, [usize; 5])> {
+            match opt {
+                Some((buf, sh)) => {
+                    let arr: [usize; 5] = sh.try_into().map_err(|_| {
+                        video_invalid_op("temporal_slice_layout", format!("follower {name} tensor was not 5D"))
+                    })?;
+                    Ok((buf, arr))
+                }
+                None => Ok((Vec::new(), [0; 5])),
+            }
+        };
+        let (head_f32, head_shape) = to_5d(head_f32, "head_f32")?;
+        let (tail_f32, tail_shape) = to_5d(tail_f32, "tail_f32")?;
+        let out = Self {
+            head_f32,
+            head_shape,
+            rgb8,
+            rgb8_frames,
+            tail_f32,
+            tail_shape,
+        };
+        out.validate_layout(&layout, slice.rank)?;
+        Ok(out)
+    }
+}
+
+/// Phase timing summary returned by [`gather_and_emit_temporal_window_slices`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TemporalGatherTimings {
+    pub gather_ms: f64,
+    pub blend_ms: f64,
+}
+
+fn gather_chunk_from_peer(
+    req: &mut Request<'_>,
+    world_size: usize,
+    peer: usize,
+    local_bytes: &[u8],
+    chunk_bytes: usize,
+) -> AuthorResult<Option<Vec<u8>>> {
+    req.check_cancelled()?;
+    let mut counts = vec![0usize; world_size];
+    counts[peer] = chunk_bytes;
+    req.ulysses_gather_bytes_ragged(local_bytes, &counts)
+}
+
+fn send_f32_chunks(
+    req: &mut Request<'_>,
+    world_size: usize,
+    rank: usize,
+    vals: &[f32],
+    scratch: &mut Vec<u8>,
+) -> AuthorResult<()> {
+    let elems_per_chunk = (VAE_GATHER_CHUNK_BYTES / 4).max(1);
+    let mut sent = 0usize;
+    while sent < vals.len() {
+        let take = (vals.len() - sent).min(elems_per_chunk);
+        scratch.clear();
+        scratch.reserve(take * 4);
+        for &v in &vals[sent..sent + take] {
+            scratch.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = gather_chunk_from_peer(req, world_size, rank, scratch, scratch.len())?;
+        sent += take;
+    }
+    Ok(())
+}
+
+fn recv_f32_chunks(
+    req: &mut Request<'_>,
+    world_size: usize,
+    peer: usize,
+    total_elems: usize,
+    label: &str,
+) -> AuthorResult<Vec<f32>> {
+    let elems_per_chunk = (VAE_GATHER_CHUNK_BYTES / 4).max(1);
+    let mut out = Vec::with_capacity(total_elems);
+    let mut recvd = 0usize;
+    while recvd < total_elems {
+        let take = (total_elems - recvd).min(elems_per_chunk);
+        let chunk_bytes = take * 4;
+        let raw = gather_chunk_from_peer(req, world_size, peer, &[], chunk_bytes)?.ok_or_else(
+            || {
+                video_invalid_op(
+                    "temporal_vae_gather",
+                    format!("rank 0 missing {label} gather payload from peer {peer}"),
+                )
+            },
+        )?;
+        if raw.len() != chunk_bytes {
+            return Err(video_invalid_op(
+                "temporal_vae_gather",
+                format!(
+                    "rank 0 received {} {label} bytes from peer {peer}, expected {chunk_bytes}",
+                    raw.len()
+                ),
+            ));
+        }
+        for b in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*b));
+        }
+        recvd += take;
+    }
+    Ok(out)
+}
+
+/// Send one follower rank's decoded temporal slice to rank 0 in bounded `<= 64 MiB` P2P chunks
+/// via `Request::ulysses_gather_bytes_ragged`. Idle ranks (`slice.is_empty()`) return immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn send_temporal_window_slice(
+    req: &mut Request<'_>,
+    plan: &CausalTemporalDecodePlan,
+    win_plan: &TemporalWindowPartition,
+    pix_h: usize,
+    pix_w: usize,
+    out_channels: usize,
+    payload: &DecodedTemporalWindowSlice,
+) -> AuthorResult<()> {
+    let rank_cfg = req.ulysses_rank();
+    if !rank_cfg.is_distributed() || rank_cfg.rank == 0 {
+        return Ok(());
+    }
+    if win_plan.world_size != rank_cfg.world_size {
+        return Err(video_invalid_op(
+            "send_temporal_window_slice",
+            format!(
+                "TemporalWindowPartition world_size {} != active Ulysses world_size {}",
+                win_plan.world_size, rank_cfg.world_size
+            ),
+        ));
+    }
+    let slice = win_plan.slice_for_rank(rank_cfg.rank);
+    if slice.is_empty() {
+        return Ok(());
+    }
+    let layout = TemporalSliceFrameLayout::compute(plan, pix_h, pix_w, out_channels, &slice)
+        .map_err(|e| video_invalid_op("send_temporal_window_slice", e))?;
+    payload.validate_layout(&layout, rank_cfg.rank)?;
+    let mut scratch = Vec::new();
+    send_f32_chunks(req, rank_cfg.world_size, rank_cfg.rank, &payload.head_f32, &mut scratch)?;
+    let frame_bytes = pix_h.saturating_mul(pix_w).saturating_mul(3).max(1);
+    let frames_per_chunk = (VAE_GATHER_CHUNK_BYTES / frame_bytes).max(1);
+    let mut sent_frames = 0usize;
+    while sent_frames < layout.rgb8_frames {
+        let take_frames = (layout.rgb8_frames - sent_frames).min(frames_per_chunk);
+        let lo = sent_frames * frame_bytes;
+        let hi = lo + take_frames * frame_bytes;
+        let _ = gather_chunk_from_peer(
+            req,
+            rank_cfg.world_size,
+            rank_cfg.rank,
+            &payload.rgb8[lo..hi],
+            hi - lo,
+        )?;
+        sent_frames += take_frames;
+    }
+    send_f32_chunks(req, rank_cfg.world_size, rank_cfg.rank, &payload.tail_f32, &mut scratch)
+}
+
+/// Gather decoded follower temporal slices onto rank 0 in strict chronological order
+/// (`1..win_plan.active_ranks()`), cross-fade inter-rank seams in exact `f32`, and stream every
+/// compact RGB8 chunk straight into `on_frames` with `<= 64 MiB` peak GPU/host gather staging.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_and_emit_temporal_window_slices(
+    req: &mut Request<'_>,
+    plan: &CausalTemporalDecodePlan,
+    win_plan: &TemporalWindowPartition,
+    pix_h: usize,
+    pix_w: usize,
+    out_channels: usize,
+    pixel_mean: [f32; 3],
+    pixel_std: [f32; 3],
+    emitted_so_far: usize,
+    mut prev_overlap: Option<(Vec<f32>, Vec<usize>)>,
+    mut on_frames: impl FnMut(Rgb8FrameChunk) -> AuthorResult<()>,
+) -> AuthorResult<(usize, TemporalGatherTimings)> {
+    let rank_cfg = req.ulysses_rank();
+    if !rank_cfg.is_distributed() || rank_cfg.rank != 0 {
+        return Err(video_invalid_op(
+            "gather_temporal_window_slices",
+            "must be called on distributed rank 0",
+        ));
+    }
+    if win_plan.world_size != rank_cfg.world_size {
+        return Err(video_invalid_op(
+            "gather_temporal_window_slices",
+            format!(
+                "TemporalWindowPartition world_size {} != active Ulysses world_size {}",
+                win_plan.world_size, rank_cfg.world_size
+            ),
+        ));
+    }
+
+    let mut emitted_frames = emitted_so_far;
+    let mut timings = TemporalGatherTimings::default();
+    let frame_bytes = pix_h.saturating_mul(pix_w).saturating_mul(3).max(1);
+    let frames_per_chunk = (VAE_GATHER_CHUNK_BYTES / frame_bytes).max(1);
+
+    for peer in 1..win_plan.active_ranks() {
+        let layout = TemporalSliceFrameLayout::compute(
+            plan,
+            pix_h,
+            pix_w,
+            out_channels,
+            &win_plan.slice_for_rank(peer),
+        )
+        .map_err(|e| video_invalid_op("gather_temporal_window_slices", e))?;
+
+        if layout.head_f32_frames > 0 {
+            let t_g = Instant::now();
+            let head_f32 = recv_f32_chunks(
+                req,
+                rank_cfg.world_size,
+                peer,
+                layout.head_f32_bytes / 4,
+                "head_f32",
+            )?;
+            timings.gather_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+            let t_b = Instant::now();
+            let prev = prev_overlap.take().ok_or_else(|| {
+                video_invalid_op(
+                    "gather_temporal_window_slices",
+                    format!("rank 0 missing preceding temporal overlap before peer {peer}"),
+                )
+            })?;
+            let head_sh = [1, out_channels, layout.head_f32_frames, pix_h, pix_w];
+            if let Some(ch) = blend_temporal_seam_head_to_rgb8(
+                plan,
+                prev,
+                &head_f32,
+                &head_sh,
+                emitted_frames,
+                pixel_mean,
+                pixel_std,
+            )
+            .map_err(|e| video_invalid_op("blend_temporal_seam_head", e))?
+            {
+                emitted_frames += ch.num_frames;
+                on_frames(ch)?;
+            }
+            timings.blend_ms += t_b.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        let mut recvd_frames = 0usize;
+        while recvd_frames < layout.rgb8_frames {
+            let take_frames = (layout.rgb8_frames - recvd_frames).min(frames_per_chunk);
+            let chunk_bytes = take_frames * frame_bytes;
+            let t_g = Instant::now();
+            let raw = gather_chunk_from_peer(req, rank_cfg.world_size, peer, &[], chunk_bytes)?
+                .ok_or_else(|| {
+                    video_invalid_op(
+                        "gather_temporal_window_slices",
+                        format!("rank 0 missing RGB8 gather payload from peer {peer}"),
+                    )
+                })?;
+            timings.gather_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+            if raw.len() != chunk_bytes {
+                return Err(video_invalid_op(
+                    "gather_temporal_window_slices",
+                    format!(
+                        "rank 0 received {} RGB8 bytes from peer {peer}, expected {chunk_bytes}",
+                        raw.len()
+                    ),
+                ));
+            }
+            emitted_frames += take_frames;
+            on_frames(Rgb8FrameChunk {
+                num_frames: take_frames,
+                height: pix_h,
+                width: pix_w,
+                data: raw,
+            })?;
+            recvd_frames += take_frames;
+        }
+
+        if layout.tail_f32_frames > 0 {
+            let t_g = Instant::now();
+            let tail_f32 = recv_f32_chunks(
+                req,
+                rank_cfg.world_size,
+                peer,
+                layout.tail_f32_bytes / 4,
+                "tail_f32",
+            )?;
+            timings.gather_ms += t_g.elapsed().as_secs_f64() * 1000.0;
+            prev_overlap = Some((
+                tail_f32,
+                vec![1, out_channels, layout.tail_f32_frames, pix_h, pix_w],
+            ));
+        }
+    }
+
+    if let Some(ov) = prev_overlap.take() {
+        let rem = plan.output_frames.saturating_sub(emitted_frames);
+        if let Some(ch) = emit_ncthw_f32_to_rgb8_chunk(ov, rem, pixel_mean, pixel_std)
+            .map_err(|e| video_invalid_op("emit_temporal_tail", e))?
+        {
+            emitted_frames += ch.num_frames;
+            on_frames(ch)?;
+        }
+    }
+    Ok((emitted_frames, timings))
+}
+
+/// Control signal broadcast from rank 0 before entering distributed temporal Video VAE decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TemporalVaeControl {
+    Skip,
+    Probe,
+}
+
+impl TemporalVaeControl {
+    pub fn pack(self) -> Result<Vec<u8>> {
+        Ok(BinaryPacketWriter::new(&self)?.finish())
+    }
+
+    pub fn unpack(raw: &[u8]) -> Result<Self> {
+        let (ctrl, r) = BinaryPacketReader::open::<Self>(raw)?;
+        r.finish()?;
+        Ok(ctrl)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct TemporalVaeDecodeMeta {
+    proceed: bool,
+    shape: [usize; 5],
+    act_dtype_tag: u8,
+    spatial_tile: Option<(usize, usize)>,
+}
+
+/// Broadcast payload for distributed multi-GPU temporal Video VAE decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemporalVaeDecodePacket {
+    pub shape: [usize; 5],
+    pub act_dtype: DType,
+    /// `None` = untiled, `Some((tile_size, min_overlap))` = tiled.
+    pub spatial_tile: Option<(usize, usize)>,
+    pub z_denorm_bytes: Vec<u8>,
+}
+
+impl TemporalVaeDecodePacket {
+    pub fn pack_skip() -> Result<Vec<u8>> {
+        Ok(BinaryPacketWriter::new(&TemporalVaeDecodeMeta {
+            proceed: false,
+            shape: [0; 5],
+            act_dtype_tag: 0,
+            spatial_tile: None,
+        })?
+        .finish())
+    }
+
+    pub fn pack(
+        shape: [usize; 5],
+        act_dtype: DType,
+        spatial_tile: Option<(usize, usize)>,
+        z_denorm_bytes: &[u8],
+    ) -> Result<Vec<u8>> {
+        let act_dtype_tag = match act_dtype {
+            DType::F32 => 0,
+            DType::Fp16 => 1,
+            DType::Bf16 => 2,
+            other => {
+                return Err(ModelError::Execution(format!(
+                    "unsupported temporal VAE broadcast dtype {other:?}"
+                )));
+            }
+        };
+        let mut w = BinaryPacketWriter::new(&TemporalVaeDecodeMeta {
+            proceed: true,
+            shape,
+            act_dtype_tag,
+            spatial_tile,
+        })?;
+        w.push_bytes(z_denorm_bytes);
+        Ok(w.finish())
+    }
+
+    pub fn unpack(raw: &[u8]) -> Result<Option<Self>> {
+        let (meta, mut r) = BinaryPacketReader::open::<TemporalVaeDecodeMeta>(raw)?;
+        if !meta.proceed {
+            r.finish()?;
+            return Ok(None);
+        }
+        let act_dtype = match meta.act_dtype_tag {
+            0 => DType::F32,
+            1 => DType::Fp16,
+            2 => DType::Bf16,
+            other => {
+                return Err(ModelError::Execution(format!(
+                    "invalid temporal VAE broadcast dtype tag {other}"
+                )));
+            }
+        };
+        let z_denorm_bytes = r.next_bytes()?.to_vec();
+        r.finish()?;
+        Ok(Some(Self {
+            shape: meta.shape,
+            act_dtype,
+            spatial_tile: meta.spatial_tile,
+            z_denorm_bytes,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -754,5 +1594,33 @@ mod tests {
         let frame: Vec<u8> = (0u8..48).collect(); // 4x4 RGB
         let cropped = center_crop_rgb8_frames(&frame, 1, 4, 4, 2, 2);
         assert_eq!(cropped.len(), 2 * 2 * 3);
+
+        // Temporal VAE control + decode broadcast packets round-trip cleanly.
+        assert_eq!(
+            TemporalVaeControl::unpack(&TemporalVaeControl::Skip.pack().unwrap()).unwrap(),
+            TemporalVaeControl::Skip
+        );
+        assert_eq!(
+            TemporalVaeControl::unpack(&TemporalVaeControl::Probe.pack().unwrap()).unwrap(),
+            TemporalVaeControl::Probe
+        );
+        assert!(
+            TemporalVaeDecodePacket::unpack(&TemporalVaeDecodePacket::pack_skip().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        let shape = [1usize, 4, 7, 2, 2];
+        let vals: Vec<f32> = (0..4 * 7 * 4).map(|i| ((i as f32) * 0.031).sin()).collect();
+        for (dt, tile) in [
+            (DType::Bf16, Some((256, 64))),
+            (DType::Fp16, None),
+            (DType::F32, Some((128, 32))),
+        ] {
+            let wire_ht = HostTensor::from_f32_as(&vals, shape.to_vec(), dt).unwrap();
+            let raw = TemporalVaeDecodePacket::pack(shape, dt, tile, wire_ht.bytes()).unwrap();
+            let dec = TemporalVaeDecodePacket::unpack(&raw).unwrap().expect("proceed packet");
+            assert_eq!((dec.shape, dec.act_dtype, dec.spatial_tile), (shape, dt, tile));
+            assert_eq!(dec.z_denorm_bytes, wire_ht.bytes());
+        }
     }
 }

@@ -83,6 +83,22 @@ impl H3SpatialDecodePlan {
     pub const fn is_tiled(self) -> bool {
         matches!(self, Self::Tiled { .. })
     }
+
+    #[inline]
+    pub const fn to_tile_spec(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Untiled => None,
+            Self::Tiled { tile_size, min_overlap } => Some((tile_size, min_overlap)),
+        }
+    }
+
+    #[inline]
+    pub const fn from_tile_spec(spec: Option<(usize, usize)>) -> Self {
+        match spec {
+            None => Self::Untiled,
+            Some((tile_size, min_overlap)) => Self::Tiled { tile_size, min_overlap },
+        }
+    }
 }
 
 pub fn split_tiles(length: usize, align: usize) -> Result<TilePlan> {
