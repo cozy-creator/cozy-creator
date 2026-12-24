@@ -4570,7 +4570,7 @@ impl Pool {
         mut plan: Plan,
         spec: JobSpec,
         calls: Option<Arc<crate::calls::Calls>>,
-    ) -> io::Result<Option<JobId>> {
+    ) -> io::Result<Option<Submitted>> {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         if record.invocation.parent.is_empty() && record.invocation.gpus > 0 {
             if let Some((why, stderr_tail)) = self.worker_init_failure(record.invocation.gpus as usize) {
@@ -4605,10 +4605,11 @@ impl Pool {
         let run_id = record.id.clone();
         let run_key = RunKey::new(scope.clone(), &run_id);
         let root_key = RootKey::new(scope.clone(), record.root_seq());
-        let job_id = spec.id;
         let retry_spec = spec.clone();
         let pool = Arc::clone(self);
         let engine_cb = Arc::clone(engine);
+        let queued = Arc::new(Queued(Arc::clone(engine)));
+        let submitted = Submitted { job: spec.id, queued: Arc::downgrade(&queued) };
         let calls_cb = calls.clone();
         let meta = JobMeta {
             root_key: Some(root_key),
@@ -4620,7 +4621,7 @@ impl Pool {
         self.scheduler.submit_job(
             spec,
             meta,
-            JobAction::OnDispatch(Box::new(move |grant_res| match grant_res {
+            JobAction::OnDispatch(Box::new(move |grant_res| { let _queued = queued; match grant_res {
                 Ok(grant) => {
                     let width = grant.width();
                     let pool_run = Arc::clone(&pool);
@@ -4658,8 +4659,9 @@ impl Pool {
                         res
                     });
                     if !matches!(claimed, Ok(true)) {
-                        // `dispatch_managed` declined (run was canceled/terminal before claim) or
-                        // errored: `grant` was already dropped (or finishes below), freeing GPUs.
+                        // `dispatch_managed` declined (run was canceled/terminal before claim) or its claim
+                        // wasn't written, and then the next pass sends it again (`Submitted::left`).
+                        // `grant` was already dropped (or finishes below), freeing GPUs.
                         if let Some(g) = grant_slot {
                             g.finish(false, "claim declined");
                         }
@@ -4700,9 +4702,9 @@ impl Pool {
                         }
                     });
                 }
-            })),
+            } })),
         );
-        Ok(Some(job_id))
+        Ok(Some(submitted))
     }
 
     /// Dispatch a deviceless CPU run (`plan.degree == 0`).
@@ -7307,6 +7309,26 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
             engine.defer_completion(id, outcome, vec![birth])
         }
         _ => engine.finish(id, outcome).map(drop),
+    }
+}
+
+/// A run given to the node scheduler (`Pool::submit_gpu_run`).
+#[derive(Clone)]
+pub(crate) struct Submitted {
+    pub(crate) job: JobId,
+    queued: Weak<Queued>,
+}
+impl Submitted {
+    /// Whether it left the scheduler's queue: claimed, failed, or granted when its claim couldn't be written.
+    pub(crate) fn left(&self) -> bool {
+        self.queued.strong_count() == 0
+    }
+}
+/// Held by a submitted run's dispatch callback; as that ends, the dispatch loop looks at the run again.
+struct Queued(Arc<Engine>);
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.0.notify_activity();
     }
 }
 
@@ -9999,7 +10021,7 @@ mod option_b_pool_tests {
         }
         /// Another program's connection to the journal.
         fn journal(&self) -> rusqlite::Connection {
-            rusqlite::Connection::open(self.dir.path().join("exec/executions.sqlite3")).unwrap()
+            rusqlite::Connection::open_with_flags(self.dir.path().join("exec/execution/executions.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap()
         }
         fn comes_to(&self, id: &str, state: State) {
             let until = Instant::now() + std::time::Duration::from_secs(10);
