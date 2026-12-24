@@ -56,6 +56,8 @@ const WHOLE: usize = 8 * 1024;
 const ONE: usize = 24 * 1024;
 /// How much of a box's words a list shows.
 const BEGINS: usize = 80;
+/// How many boxes a question names beside it.
+const NAMED: usize = 100;
 /// The most new takes of each box one call makes.
 const TAKES: u32 = 8;
 const ABOUT: [&str; 2] = ["description", TEXT];
@@ -73,6 +75,8 @@ struct Function {
     asks: bool,
     /// What it does, for a person: `{}` is the box it names.
     does: &'static str,
+    /// What it says of the project beside a person's question, so that a model knows it without a call.
+    tells: Option<fn(&folder::Folder) -> Result<String, Error>>,
     run: Run,
 }
 
@@ -89,6 +93,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"find": {"type": "string", "description": "Only the boxes whose name, kind, tool or words hold this"}}), &[]),
             asks: false,
             does: "list the boxes",
+            tells: Some(names_now),
             run: |at, args| Box::pin(async move { list_boxes(at, args) }),
         },
         Function {
@@ -97,6 +102,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name, "field": {"type": "string", "description": "Only this field, for one a read of the whole box left out"}}), &["name"]),
             asks: false,
             does: "read {}",
+            tells: None,
             run: |at, args| Box::pin(read_box(at, args)),
         },
         Function {
@@ -105,6 +111,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name, "take": {"type": "integer", "minimum": 1, "description": "Which take. Left out: the approved one, else the newest"}}), &["name"]),
             asks: false,
             does: "look at {}",
+            tells: None,
             run: |at, args| Box::pin(async move { look_at(at, args) }),
         },
         Function {
@@ -113,6 +120,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"kind": kinds}), &[]),
             asks: false,
             does: "list the tools",
+            tells: None,
             run: |at, args| Box::pin(list_tools(at, args)),
         },
         Function {
@@ -121,6 +129,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"tool": {"type": "string", "description": "The tool's id, as list_tools says it"}, "field": {"type": "string", "description": "Only this field, for one left out"}}), &["tool"]),
             asks: false,
             does: "read about a tool",
+            tells: None,
             run: |at, args| Box::pin(explain_tool(at, args)),
         },
         Function {
@@ -140,6 +149,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: false,
             does: "change {}",
+            tells: None,
             run: |at, args| Box::pin(write_box(at, args)),
         },
         Function {
@@ -148,6 +158,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             parameters: takes(json!({"name": name}), &["name"]),
             asks: false,
             does: "delete {}",
+            tells: None,
             run: |at, args| Box::pin(async move { delete_box(at, args) }),
         },
         Function {
@@ -162,6 +173,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
             ),
             asks: true,
             does: "render",
+            tells: None,
             run: |at, args| Box::pin(render(at, args)),
         },
     ]
@@ -172,6 +184,12 @@ fn function(name: &str) -> Result<&'static Function, Error> {
         let near = node::near(name, FUNCTIONS.iter().map(|function| function.name)).map_or_else(String::new, |near| format!(" Did you mean {near}?"));
         Error::new(Kind::NotFound, "function_unknown", format!("Cozy has no function called {name}.{near}"))
     })
+}
+
+/// What those of Cozy's functions a chat may call, `chosen`, say of the project beside a question.
+pub(super) fn told(folder: &folder::Folder, chosen: &BTreeSet<String>) -> Result<String, Error> {
+    let tells = FUNCTIONS.iter().filter(|function| chosen.contains(function.name)).filter_map(|function| function.tells);
+    Ok(tells.map(|tells| tells(folder)).collect::<Result<Vec<_>, _>>()?.join("\n"))
 }
 
 /// Those of Cozy's own that `tools`, a chat box's, lists by name.
@@ -689,6 +707,18 @@ fn list_boxes(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         _ => said.to_string(),
     };
     Ok(Doing::read(output, if find.is_empty() { "Listed the boxes".into() } else { "Searched the boxes".into() }))
+}
+
+/// Each box's name and kind.
+fn names_now(folder: &folder::Folder) -> Result<String, Error> {
+    let read = folder.node_snapshot()?;
+    let boxes = &read.written.boxes;
+    let named = boxes.iter().take(NAMED).map(|boxed| format!("{} ({})", boxed.name, nodes::view(boxed, &read.lock, folder).kind)).collect::<Vec<_>>().join(", ");
+    let more = match boxes.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(", and {more} more that list_boxes lists"),
+    };
+    Ok(format!("[The project's boxes now: {named}{more}]"))
 }
 
 /// A box's own words, else its prompt, else its description.

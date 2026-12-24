@@ -7,7 +7,7 @@ use super::{
     Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
     folder::Version, functions, made_new, migrate_tests::build_test_api, plain_tests::rental,
 };
-use crate::api::Api;
+use crate::{api::Api, store::RunJournal as _};
 
 const IMAGE: &str = "qwen-image-2/image";
 
@@ -512,6 +512,42 @@ fn its_model_reads_what_each_call_did() {
         assert!((400..500).contains(&looks().await.0));
         assert_eq!(chat.asks(reqwest::Method::POST, "history/undo", json!({})).await.0, 200);
         assert_eq!((looks().await, chat.boxes()), (before, held));
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A question tells its model which boxes there are, when that's new to the conversation, and the turns after it send the same again: what's
+/// saved of a conversation is only good while its words stay as they were.
+#[test]
+fn a_question_names_the_boxes_there_are() {
+    deep(async {
+        let chat = Chat::new().await;
+        let asks = async |number: u64, question: &str, from: Option<&str>| {
+            let mut asked = json!({"names": ["chat"], "on": ["rental"], "question": question});
+            from.map(|take| asked["pickup"] = json!({"take": take, "out_frame": 0}));
+            let (status, said) = chat.asks(reqwest::Method::POST, "runs", asked).await;
+            assert_eq!(status, 202, "{said}");
+            let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+            let sent = || store.run_by_number(number).unwrap().and_then(|run| run.spec.payload);
+            chat.till(|_| sent().is_some()).await;
+            let key = chat.project.folder.walk_now().unwrap().pending.keys().next().unwrap().clone();
+            Walk::new(&chat.api, &chat.project).land(&key, &ended(RunStatus::Completed, Some("All right."))).unwrap();
+            serde_json::from_str::<Value>(sent().unwrap().get()).unwrap()
+        };
+        let words = |said: &Value| said.get("text").unwrap_or(said).as_str().unwrap().to_owned();
+        let boxes = "[The project's boxes now: chat (text), shot_1 (image), shot_2 (image)]";
+        let first = asks(1, "Which is best?", None).await;
+        assert_eq!(words(&first["prompt"]), format!("{boxes}\n\nWhich is best?"));
+        let second = asks(2, "Why?", Some("<chat.1>")).await;
+        assert_eq!((words(&second["prompt"]).as_str(), &second["messages"][0]["text"]), ("Why?", &first["prompt"]));
+        make(&chat.api, &chat.project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Hm"}})).await;
+        let third = asks(3, "And now?", Some("<chat.2>")).await;
+        assert_eq!(words(&third["prompt"]), format!("{}, note (text)]\n\nAnd now?", boxes.trim_end_matches(']')));
+        let (before, said) = (second["messages"].as_array().unwrap(), third["messages"].as_array().unwrap());
+        assert_eq!((&said[..before.len()], &said[before.len()]), (&before[..], &json!({"role": "user", "text": second["prompt"]})));
+        // The person's own words stay as they wrote them.
+        let lock = chat.project.folder.lock().unwrap();
+        assert_eq!(chat::asked(lock.asset("chat").unwrap().version(1).unwrap()).unwrap().text, "Which is best?");
         chat.api.down().await.unwrap();
     });
 }

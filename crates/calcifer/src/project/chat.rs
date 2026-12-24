@@ -32,6 +32,10 @@ pub(crate) struct Turn {
     pub after: Option<String>,
     /// Its prompt as sent, `{text, references}`, each file by its hash.
     pub prompt: Value,
+    /// What its model was told of the project before that (`functions::told`), when that was new to the conversation. Sent again as it
+    /// was, as all of a conversation is, or what's saved of it would be read again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub told: String,
     /// What the calls of the answer it goes on from returned, said before its prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
@@ -154,6 +158,20 @@ impl Turn {
     /// Its words as its model was sent them.
     fn words(&self) -> &str {
         self.prompt.get("text").or(Some(&self.prompt)).and_then(Value::as_str).unwrap_or_default()
+    }
+
+    /// Its question as its model reads it.
+    fn question(&self) -> Value {
+        if self.told.is_empty() {
+            return self.prompt.clone();
+        }
+        let text = json!(format!("{}\n\n{}", self.told, self.words()));
+        let mut question = self.prompt.clone();
+        match question.as_object_mut() {
+            Some(question) => drop(question.insert("text".into(), text)),
+            None => question = text,
+        }
+        question
     }
 
     /// Whether a person asked it, in words or files.
@@ -311,6 +329,16 @@ pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, paylo
     Ok((turn, cut.then(|| format!("{name}: an earlier answer was deleted, so the model doesn't see what came before it."))))
 }
 
+/// `turn` of box `name`, told `told` before its question unless the conversation says that already.
+pub(crate) fn tells(lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, turn: &mut Turn, told: String) {
+    let held = lock.asset(name);
+    let before = held.zip(turn.after.as_ref()).and_then(|(held, after)| Some(line(held, held.by_id(after)?).0)).unwrap_or_default();
+    if before.iter().find(|(_, turn)| !turn.told.is_empty()).is_none_or(|(_, turn)| turn.told != told) {
+        turn.told = told;
+        payload.insert(prompt.to_owned(), turn.question());
+    }
+}
+
 /// Why `run`'s answer ends before its model was done: someone stopped it, or it reached its longest answer or longest conversation.
 pub(crate) fn cut_short(run: &Run) -> Option<&str> {
     if run.status == Status::Canceled {
@@ -348,7 +376,7 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
             answer["calls"] = calls.collect();
             answer["thinking"] = json!(turn.thinking);
         }
-        let asked = turn.asks().then(|| json!({"role": "user", "text": turn.prompt}));
+        let asked = turn.asks().then(|| json!({"role": "user", "text": turn.question()}));
         let came = line.get(at + 1).map(|(_, before)| tool_turns(before, &turn.returned)).unwrap_or_default();
         turns.push((turn, came.into_iter().chain(asked).chain([answer]).collect::<Vec<_>>()));
     }
