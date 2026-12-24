@@ -150,9 +150,12 @@ impl Trace {
         }
     }
 
-    fn close(&mut self, reads: BTreeSet<ValId>) {
+    /// `left` is what the operation has left to be launched by a later one, which wouldn't be known
+    /// to read an input's address in it.
+    fn close(&mut self, reads: BTreeSet<ValId>, left: Option<PendingActPrologue>) {
         if let Some((op, found)) = self.open.take().filter(|_| self.readable) {
-            self.readable = self.note(op, found, reads).is_some();
+            let hidden = left.is_some() && !reads.is_empty();
+            self.readable = !hidden && self.note(op, found, reads).is_some();
         }
     }
 
@@ -208,7 +211,8 @@ impl LiveExecBackend {
     pub(super) fn trace_next(&mut self, next: Option<usize>) -> bool {
         let Some(state) = self.cuda_state.as_mut() else { return true };
         let Some(mut trace) = state.trace.take() else { return true };
-        trace.close(state.direct_device_input_ptrs.take_reads());
+        let left = *state.pending_act_prologue.lock().unwrap_or_else(|e| e.into_inner());
+        trace.close(state.direct_device_input_ptrs.take_reads(), left);
         let mut launches = true;
         if let Some(op) = next {
             if let Some(only) = &trace.only {

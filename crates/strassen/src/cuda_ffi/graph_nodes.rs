@@ -14,6 +14,9 @@ use super::{
 use crate::graph_nodes::{Edge, Launch, Node, Nodes};
 use crate::{Error, Result};
 
+/// `CUDA_ERROR_INVALID_VALUE`.
+const INVALID_VALUE: CuResult = 1;
+
 /// `CUDA_KERNEL_NODE_PARAMS_v2`.
 #[repr(C)]
 struct KernelParams {
@@ -153,10 +156,12 @@ impl GraphReader {
             let (mut offset, mut size) = (0, 0);
             // SAFETY: `of` is the live function of a captured node; past its last argument the
             // driver returns an error and writes nothing.
-            if unsafe { info(of as *mut c_void, sizes.len(), &mut offset, &mut size) } != 0 {
-                break;
+            match unsafe { info(of as *mut c_void, sizes.len(), &mut offset, &mut size) } {
+                0 => sizes.push(size),
+                INVALID_VALUE => break,
+                // An earlier launch's error, which says nothing about the arguments.
+                _ => return None,
             }
-            sizes.push(size);
         }
         let sizes: Arc<[usize]> = sizes.into();
         known.insert((func, kern), Arc::clone(&sizes));

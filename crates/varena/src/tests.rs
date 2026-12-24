@@ -1396,6 +1396,7 @@ fn var047_external_vram_nccl_comm_debit_reduces_admission_and_credit_restores() 
 
     assert_eq!(mgr.external_vram_bytes(), 10 * MIB);
     assert_eq!(mgr.usable_capacity_bytes(), 6 * MIB);
+    assert_eq!(mgr.usable_capacity_without(ExternalVramKind::GraphExec), 8 * MIB);
     assert_eq!(mgr.free_bytes(), 6 * MIB);
     assert_eq!(mgr.stats().external_vram_bytes, 10 * MIB);
 

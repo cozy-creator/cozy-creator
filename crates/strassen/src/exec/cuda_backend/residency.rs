@@ -322,20 +322,34 @@ impl CapturedGraphCache {
         while self.entries.len() >= self.max_entries
             || self.entries.values().fold(entry.bytes, |sum, e| sum.saturating_add(e.bytes)) > limit
         {
-            let lru_fp = self
-                .entries
-                .iter()
-                .min_by(|(fa, a), (fb, b)| a.last_touch.cmp(&b.last_touch).then_with(|| fa.cmp(fb)))
-                .map(|(fp, _)| *fp);
-            let Some(fp) = lru_fp else { break };
-            if let Some(old) = self.entries.remove(&fp) {
-                evicted.push(old.lease);
-            }
+            let Some(old) = self.take_longest_unused() else { break };
+            evicted.push(old.lease);
         }
         self.touch_seq = self.touch_seq.saturating_add(1);
         entry.last_touch = self.touch_seq;
         self.entries.insert(entry.fingerprint, entry);
         evicted
+    }
+
+    fn take_longest_unused(&mut self) -> Option<CapturedComputeGraph> {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by(|(fa, a), (fb, b)| a.last_touch.cmp(&b.last_touch).then_with(|| fa.cmp(fb)))
+            .map(|(fp, _)| *fp)?;
+        self.entries.remove(&oldest)
+    }
+
+    /// Lets the longest unused go until they held `bytes`, or all. With what they held, at least 1 if any went.
+    pub(super) fn give_back(&mut self, bytes: u64) -> (Vec<GraphSlotLease>, u64) {
+        let (mut left, mut held) = (Vec::new(), 0u64);
+        while held < bytes
+            && let Some(old) = self.take_longest_unused()
+        {
+            left.push(old.lease);
+            held = held.saturating_add(old.bytes.max(1));
+        }
+        (left, held)
     }
 
     pub(super) fn last_touch_of(&self, key: &WeightKey) -> u64 {
@@ -502,6 +516,13 @@ mod tests {
         assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &vb, |l| table.is_lease_live(l)), Some(lb.slot_idx));
         assert_eq!(cache.replayable_slot(fp_b, db, 0x1000, &BTreeMap::from([(wkey("b"), 0xBEEF)]), |l| table.is_lease_live(l)), None);
         assert_eq!(cache.insert(CapturedComputeGraph { fingerprint: fp_c, plan_layout_digest: dc, arena_va: 0x1000, pinned_vas: vc.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease: lc, bytes: 40, #[cfg(feature = "cuda")] _counted: None, last_touch: 0 }, 100), vec![la]);
+        // Room for 40 bytes takes the longest unused one, room for more the other too.
+        assert_eq!(cache.give_back(0), (vec![], 0));
+        assert_eq!(cache.give_back(40), (vec![lb], 40));
+        assert_eq!(cache.give_back(100), (vec![lc], 40));
+        for (fp, digest, vas, lease) in [(fp_b, db, &vb, lb), (fp_c, dc, &vc, lc)] {
+            cache.insert(CapturedComputeGraph { fingerprint: fp, plan_layout_digest: digest, arena_va: 0x1000, pinned_vas: vas.clone(), places: Places::new(), #[cfg(feature = "cuda")] sites: None, lease, bytes: 40, #[cfg(feature = "cuda")] _counted: None, last_touch: 0 }, 100);
+        }
         assert_eq!(cache.retire_referencing_keys(&BTreeSet::from([wkey("b")])), vec![lb]);
         assert_eq!(cache.replayable_slot(fp_c, dc, 0x1000, &vc, |l| table.is_lease_live(l)), Some(lc.slot_idx));
 

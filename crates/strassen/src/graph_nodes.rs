@@ -123,12 +123,19 @@ impl Walk {
         Some(())
     }
 
-    fn unseen(&self, graph: &impl Nodes, nodes: impl Iterator<Item = Node>) -> Vec<Node> {
-        let mut new: Vec<Node> = nodes.filter(|node| !self.seen.contains(node)).collect();
-        if new.len() > 1 {
-            new.sort_by_cached_key(|&node| graph.launch(node));
+    /// `None` if two of them could stand for each other: which is which would hang on their arguments.
+    fn unseen(&self, graph: &impl Nodes, nodes: impl Iterator<Item = Node>) -> Option<Vec<Node>> {
+        let new: Vec<Node> = nodes.filter(|node| !self.seen.contains(node)).collect();
+        if new.len() < 2 {
+            return Some(new);
         }
-        new
+        let mut new: Vec<(Launch, Node)> =
+            new.into_iter().map(|node| Some((graph.launch(node)?, node))).collect::<Option<_>>()?;
+        new.sort();
+        let alike = new
+            .windows(2)
+            .any(|pair| pair[0].0 != Launch::Nothing && pair[0].0.can_become(&pair[1].0));
+        (!alike).then(|| new.into_iter().map(|(_, node)| node).collect())
     }
 
     /// The nodes captured since the last call. Their order follows from what they launch and wait
@@ -141,14 +148,14 @@ impl Walk {
         let mut nodes: Vec<Placed> = Vec::new();
         let mut place = BTreeMap::new();
         for stream in ends {
-            let last = self.unseen(graph, stream.iter().copied());
+            let last = self.unseen(graph, stream.iter().copied())?;
             let mut visits: Vec<Visit> = last.into_iter().map(Visit::Open).collect();
             while let Some(visit) = visits.pop() {
                 match visit {
                     Visit::Open(node) => {
                         if self.seen.insert(node) {
                             let before = graph.before(node)?;
-                            let next = self.unseen(graph, before.iter().map(|(node, _)| *node));
+                            let next = self.unseen(graph, before.iter().map(|(node, _)| *node))?;
                             visits.push(Visit::Close(node, before));
                             visits.extend(next.into_iter().map(Visit::Open));
                         }
@@ -253,6 +260,19 @@ mod tests {
         assert!(fill(1, 0).can_become(&fill(1, 7)));
         assert!(!fill(2, 0).can_become(&fill(2, 7)));
         assert!(!fill(1, 0).can_become(&kernel(1, &[])));
+    }
+
+    #[test]
+    fn nodes_that_could_be_swapped_are_not_matched() {
+        // K and V written side by side by one kernel, and an attention that waits for both.
+        let graph = |state: u64| {
+            Captured(vec![
+                (kernel(30, &[state]), vec![]),
+                (kernel(30, &[state + 1]), vec![]),
+                (kernel(40, &[9, state]), vec![0, 1]),
+            ])
+        };
+        assert!(Walk::default().stretch(&graph(100), &[vec![Node(2)]]).is_none());
     }
 
     #[test]

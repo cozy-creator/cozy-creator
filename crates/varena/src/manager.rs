@@ -1765,6 +1765,13 @@ impl GpuMemoryManager {
             .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire))
     }
 
+    /// [`Self::usable_capacity_bytes`] once what is counted as `kind` has left.
+    pub fn usable_capacity_without(&self, kind: ExternalVramKind) -> usize {
+        let leaves = usize::try_from(self.external_vram_bytes_by_kind(kind)).unwrap_or(usize::MAX);
+        let stays = self.own_external_vram_bytes().saturating_sub(leaves);
+        self.effective_ceiling_bytes().saturating_sub(stays)
+    }
+
     /// Total physical VMM bytes currently mapped or reserved in-flight by this manager
     /// (`weights + scratch + persistent + pending_reservations`).
     pub fn tracked_resident_bytes(&self) -> usize {
@@ -1786,7 +1793,7 @@ impl GpuMemoryManager {
     /// preserving any over-ceiling deficit (`used > usable`) instead of clamping `usable - used`
     /// to `0` when external driver allocations (e.g. `CUgraphExec`) shrink `usable_capacity_bytes()`.
     #[inline]
-    pub(crate) fn cap_shortfall_bytes(&self, bytes: usize) -> usize {
+    pub fn cap_shortfall_bytes(&self, bytes: usize) -> usize {
         self.tracked_resident_bytes()
             .saturating_add(bytes)
             .saturating_sub(self.usable_capacity_bytes())
