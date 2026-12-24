@@ -264,6 +264,12 @@ pub struct TakeNow {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A chat's: its model is summing up older messages first, as the conversation no longer fits it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summing: bool,
+    /// A chat's: the summary it goes on from in place of older messages, made for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
@@ -796,6 +802,9 @@ pub struct VersionPrefix {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A chat's: the summary its question goes on from in place of older messages, made for it. Those stay, and so does going on from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     /// A chat's: the functions its answer calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,
