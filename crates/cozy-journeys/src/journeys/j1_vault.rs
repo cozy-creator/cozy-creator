@@ -298,14 +298,16 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     }
 
     // 12. Its records live in the project's own database, which must be let go before the view can unmount.
-    // `echo` is called through the package's folder and `spin` through its bare module.
-    let package = scratch.support_dir.join("echo");
+    // `echo` is called through a built package's folder, and `spin` through a module with nothing beside it.
+    let wasm = wat::parse_str(include_str!("echo.wat")).map_err(|e| JourneyError::Assertion(e.to_string()))?;
+    let (package, bare) = (scratch.support_dir.join("echo"), scratch.support_dir.join("bare.wasm"));
     std::fs::create_dir(&package)?;
-    std::fs::write(package.join("module.wasm"), wat::parse_str(include_str!("echo.wat")).map_err(|e| JourneyError::Assertion(e.to_string()))?)?;
+    std::fs::write(package.join("module.wasm"), &wasm)?;
+    std::fs::write(&bare, &wasm)?;
     std::fs::write(package.join("cozy.toml"), ECHO_TOML)?;
     let package = package.to_string_lossy();
     runner.run_json("build a package", &["package", "build", &package, "--json"], &scratch.support_dir)?;
-    let (echo, spin) = (format!("{package}/echo"), format!("{package}/module.wasm/spin"));
+    let (echo, spin) = (format!("{package}/echo"), format!("{}/spin", bare.display()));
     let said = format!("COZY_J1_RUN_CANARY_{}", random_hex(8));
     let input = format!("input={said}");
     let unlock = |label: &str| runner.run_json(label, &["unlock", "--passphrase-file", &pass2.to_string_lossy(), "--json"], &scratch.path);
