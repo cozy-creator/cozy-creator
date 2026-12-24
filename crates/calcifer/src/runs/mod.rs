@@ -472,20 +472,21 @@ fn is_auto_run_request(ask: &RunRequest) -> bool {
         .is_some_and(|val| val.trim().eq_ignore_ascii_case("auto"))
 }
 
-/// The fields the routing itself reads; every other one is the chosen tool's.
+/// The fields of an `input` that aren't the chosen tool's.
 const AUTO_FIELDS: &[&str] = &["model", "kind", "capability", "style", "max_vram_gb", "prompt", "negative_prompt"];
 
-/// A request term that names its field: the field, its value and whether that is JSON (`key:=json`). Bare text is `None`,
-/// also when it holds an `=` (`a sign saying E=mc2`).
+/// A request term that names its field: the field (the routing's own in any case, as a tool's are), its value and whether
+/// that is JSON (`key:=json`). Bare text is `None`, also when it holds an `=` (`a sign saying E=mc2`).
 fn named_term(term: &str) -> Option<(&str, &str, bool)> {
     let (key, raw) = term.split_once('=')?;
     let (key, json) = key.strip_suffix(':').map_or((key, false), |key| (key, true));
     let named = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let key = AUTO_FIELDS.iter().copied().find(|field| field.eq_ignore_ascii_case(key)).unwrap_or(key);
     named.then_some((key, raw, json))
 }
 
 /// What the routing reads of `ask`: its `input`, as the page sends it, and its terms, as the CLI does. The chosen tool's
-/// binding types the terms again, as any run's.
+/// binding types the terms again, as any run's. Bare text is the prompt, over a named one; a bare file is refused.
 fn auto_input(ask: &RunRequest) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
     let mut input = ask.input.clone().unwrap_or_default();
     let mut words = Vec::new();
@@ -501,11 +502,22 @@ fn auto_input(ask: &RunRequest) -> Result<serde_json::Map<String, serde_json::Va
                 let scalar = serde_json::from_str(raw).ok().filter(|v: &serde_json::Value| v.is_number() || v.is_boolean());
                 input.insert(key.to_owned(), scalar.filter(|_| key != "prompt").unwrap_or_else(|| raw.into()));
             }
-            None => words.push(term.trim()),
+            None => {
+                let path = api::target::written_as_path(term) && !term.contains(char::is_whitespace);
+                let sent = matches!(ask.paths.get(api::calcifer::path_key(term)), Some(api::calcifer::Sent::File(_)));
+                if path || sent || api::ids::ArtifactRef::parse(term).is_some() {
+                    return Err(Error::new(
+                        Kind::Validation,
+                        "auto_prompt_references",
+                        format!("Auto can't choose a tool for a file yet ({term}). Name the tool to run."),
+                    ));
+                }
+                words.push(term.trim());
+            }
         }
     }
     if !words.is_empty() {
-        input.entry("prompt").or_insert_with(|| words.join(" ").into());
+        input.insert("prompt".into(), words.join(" ").into());
     }
     Ok(input)
 }
@@ -513,7 +525,8 @@ fn auto_input(ask: &RunRequest) -> Result<serde_json::Map<String, serde_json::Va
 /// The prompt of [`auto_input`]: text, or a prompt object's. A plan carries only text, so an object's references are refused.
 fn auto_prompt(input: &serde_json::Map<String, serde_json::Value>) -> Result<String, Error> {
     let prompt = input.get("prompt");
-    if prompt.and_then(|p| p.get("references")).and_then(|r| r.as_object()).is_some_and(|r| !r.is_empty()) {
+    let references = prompt.and_then(|p| p.get("references"));
+    if references.is_some_and(|r| r.as_object().is_some_and(|r| !r.is_empty()) || r.as_array().is_some_and(|r| !r.is_empty())) {
         return Err(Error::new(
             Kind::Validation,
             "auto_prompt_references",
@@ -574,11 +587,9 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
         );
     }
 
-    // The plan has read the prompt and the routing's own fields, so their terms go (do NOT push plan.prompt into ask.terms,
-    // because bind splits terms containing '=' as key=value assignments).
-    ask.terms.retain(|t| {
-        named_term(t).is_some_and(|(key, ..)| !AUTO_FIELDS.contains(&key))
-    });
+    // The plan holds what the routing read, so those terms go; the tool uses or refuses the rest (do NOT push plan.prompt into
+    // ask.terms, because bind splits terms containing '=' as key=value assignments).
+    ask.terms.retain(|t| named_term(t).is_some_and(|(key, ..)| !["model", "kind", "capability", "prompt"].contains(&key)));
 
     if let Some(models_obj) = plan
         .models_override
@@ -2503,22 +2514,37 @@ mod tests {
             },
         };
 
-        // As the CLI sends them, every spelling of one prompt reads the same, and the routing's own fields stay out of the tool's.
-        for prompt in ["prompt=a sign saying E=mc2", "prompt:=\"a sign saying E=mc2\"", "prompt:={\"text\": \"a sign saying E=mc2\"}", "a sign saying E=mc2"] {
+        // As the CLI sends them, every spelling of one prompt reads the same, and only what the routing read is kept from the tool.
+        for prompt in ["prompt=a sign saying E=mc2", "Prompt=a sign saying E=mc2", "prompt:=\"a sign saying E=mc2\"", "prompt:={\"text\": \"a sign saying E=mc2\", \"references\": []}", "a sign saying E=mc2"] {
             let mut ask = RunRequest {
                 target: "auto".into(),
-                terms: [prompt, "style=anime", "max_vram_gb=24", "seed=7", "aspect_ratio=16:9", "model.model=a/b"].map(str::to_owned).into(),
+                input: serde_json::json!({"prompt": "the file's"}).as_object().cloned(),
+                terms: ["kind=image", prompt, "negative_prompt=blur", "seed=7", "aspect_ratio=16:9", "model.model=a/b"].map(str::to_owned).into(),
                 ..Default::default()
             };
             let read = parse_auto_request(&ask).unwrap();
-            assert_eq!((read.original_prompt.as_str(), read.style.as_deref(), read.max_vram_gb), ("a sign saying E=mc2", Some("anime"), Some(24)));
+            assert_eq!((read.original_prompt.as_str(), read.node_kind.as_str()), ("a sign saying E=mc2", "image"));
             assert_eq!(serde_json::Value::Object(read.user_params), serde_json::json!({"seed": 7, "aspect_ratio": "16:9"}));
             apply_auto_plan_to_request(&mut ask, &plan);
-            assert_eq!(ask.terms, ["seed=7", "aspect_ratio=16:9", "model.model=a/b", "model.model=person-a/pony-mix"]);
+            assert_eq!(ask.terms, ["negative_prompt=blur", "seed=7", "aspect_ratio=16:9", "model.model=a/b", "model.model=person-a/pony-mix"]);
         }
-        for (terms, code) in [(vec![], "auto_prompt_empty"), (vec!["prompt= "], "auto_prompt_empty"), (vec!["prompt:={"], "json_malformed"), (vec!["prompt:={\"text\":\"<a>\",\"references\":{\"a\":\"x\"}}"], "auto_prompt_references")] {
-            let ask = RunRequest { target: "auto".into(), terms: terms.into_iter().map(str::to_owned).collect(), ..Default::default() };
-            assert_eq!(parse_auto_request(&ask).err().map(|e| e.code.to_string()).as_deref(), Some(code));
+        for (terms, code) in [
+            (vec![], "auto_prompt_empty"),
+            (vec!["prompt= "], "auto_prompt_empty"),
+            (vec!["prompt:={"], "json_malformed"),
+            (vec!["prompt:={\"text\":\"<a>\",\"references\":{\"a\":\"x\"}}"], "auto_prompt_references"),
+            (vec!["prompt:={\"text\":\"<a>\",\"references\":[{\"key\":\"a\",\"file\":\"x\"}]}"], "auto_prompt_references"),
+            (vec!["a dog in this style", "./cat.png"], "auto_prompt_references"),
+            (vec!["a dog in this style", "cat.png"], "auto_prompt_references"),
+            (vec!["a dog in this style", "run:run-1/image"], "auto_prompt_references"),
+        ] {
+            let ask = RunRequest {
+                target: "auto".into(),
+                terms: terms.into_iter().map(str::to_owned).collect(),
+                paths: BTreeMap::from([("cat.png".to_owned(), api::calcifer::Sent::File(api::ids::Digest::of(b"a cat")))]),
+                ..Default::default()
+            };
+            assert_eq!(parse_auto_request(&ask).err().map(|e| e.code.to_string()).as_deref(), Some(code), "{:?}", ask.terms);
         }
 
         let note = apply_auto_plan_to_request(&mut model_auto, &plan);
@@ -2807,9 +2833,13 @@ mod tests {
         let ask = serde_json::from_value::<RunRequest>(serde_json::json!({
             "target": "auto", "project": id, "terms": ["prompt=a cat"], "on": ["new"], "agreed": {"usd_micros_per_hour": 5_000_000},
         })).unwrap();
-        let tools = crate::router::scoped_candidates_with_api(&api, None, "", "image", "a cat", &[]).await.unwrap();
-        let cannot: Vec<_> = tools.iter().filter(|tool| api::builtins::servable(&tool.id).is_err()).map(|tool| &tool.id).collect();
-        assert!(!tools.is_empty() && cannot.is_empty(), "routing may choose tools this build can't run: {cannot:?}");
+        let quoted = crate::router::scoped_candidates_with_api(&api, None, "", "image", "a cat", &[]).await.unwrap();
+        let input = crate::router::RouteInput { node_kind: "image".into(), original_prompt: "a cat".into(), mentions: vec![], user_params: Default::default(), images: vec![] };
+        let routed = crate::router::prepare_route_with_api(&api, None, "", None, None, None, input, false).await.unwrap().candidates;
+        for tools in [quoted, routed] {
+            let cannot: Vec<_> = tools.iter().filter(|tool| api::builtins::servable(&tool.id).is_err()).map(|tool| &tool.id).collect();
+            assert!(!tools.is_empty() && cannot.is_empty(), "routing may choose tools this build can't run: {cannot:?}");
+        }
         super::request(&api, "size", ask).await.unwrap();
         let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
         let (row, _) = store.recorded(&super::auto_route_run_key("size")).unwrap().expect("no routing run");
