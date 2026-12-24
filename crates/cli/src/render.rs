@@ -168,6 +168,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             hub: ctx.hub().to_string(),
             approve: false,
             pickup,
+            question: None,
             seeds: args.seeds.clone(),
             takes: vec![],
             agreed: None,
@@ -196,6 +197,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             hub: ctx.hub().to_string(),
             approve: false,
             pickup: pickup.clone(),
+            question: None,
             seeds: args.seeds.iter().take(batch_n as usize).copied().collect(),
             takes: vec![],
             agreed: None,
@@ -1119,7 +1121,7 @@ mod tests {
     #[test]
     fn durable_recovery_requires_the_same_take() {
         let mut job = shot("requested", None);
-        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true };
+        let pending = TakeNow { id: job.id.clone(), run: Some(9), queued: true, asked: None, after: None };
         assert!(!recovered(&mut job, &[pending], &[]).unwrap());
         assert_eq!(job.run, Some(9));
         let mut version: VersionPrefix = serde_json::from_value(json!({

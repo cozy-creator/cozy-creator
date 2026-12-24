@@ -32,6 +32,9 @@ function References({ name, view, character }: Props & { character: Character })
   useSignal(store.names)
   const tools = useSignal(store.tools)
   const refs = collectFocusReferences(store, name, view, tools, { fields: { raws: character.raws } }).map((item) => {
+    if (item.kind !== "image" && !item.missing) {
+      return { ...item, unused: "Images only. Remove this reference.", roleLabel: "Images only", clickable: false, sha256: undefined }
+    }
     const raw = `<${item.mention}>`
     const pin = character.rawPins?.[character.raws.indexOf(raw)]
     if (!pin || rawPin(store, name, raw, pin)) return item
@@ -39,20 +42,21 @@ function References({ name, view, character }: Props & { character: Character })
   })
   const sources = projectMediaCandidates({
     names: store.namesLike("", name),
+    accept: "image",
     kindOf: (source) => store.kindOf(source, name),
     fileOf: (source) => store.fileOf(source, name),
   }).flatMap(({ mention }) => {
     const source = store.fileOf(mention, name)
-    if (!source?.number || source.absent) return []
+    if (!source?.number || source.absent || source.field !== "image") return []
     const raw = `<${mention}.${source.number}>`
     return character.raws.includes(raw) ? [] : [raw]
   })
   return (
     <FocusReferences refs={refs} remove={(mention) => removeRaw(store, view.id, `<${mention}>`)}>
       <button type="button" className="tb" onClick={() => pick.current?.click()}>
-        <Icon name="plus" /> Add files
+        <Icon name="plus" /> Add photos
       </button>
-      <input hidden ref={pick} aria-label="Character files" type="file" multiple accept="image/*,video/*,audio/*"
+      <input hidden ref={pick} aria-label="Character files" type="file" multiple accept="image/*"
         onChange={(event) => {
           const files = Array.from(event.currentTarget.files ?? [])
           if (files.length) importRaws(store, view, files)
@@ -221,7 +225,9 @@ function Focus({ name, view, character }: Props & { character: Character }) {
               </>
             ) : (
               <>
-                {isBase && !character.raws.length && <p>Drop photos or videos here to create both sheets.</p>}
+                {isBase && <p>{images.length < character.raws.length
+                  ? "Remove unavailable or non-image references before preparing. Use one clear foreground person per photo."
+                  : "Drop photos here to create both sheets. Use one clear foreground person per photo."}</p>}
                 {(!isBase || character.raws.length > 0) &&
                   <textarea key={look.id} aria-label="Look instructions" rows={3}
                     placeholder={isBase ? "Appearance notes (optional)" : "Describe the new Look…"}
@@ -232,14 +238,14 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                     }} />}
                 {!isBase && !hasSource && <p>Approve a source take in {source?.name ?? "the starting Look"} before generating.</p>}
                 <button type="button" className="tb primary"
-                  disabled={isBase ? !character.raws.length : !hasSource || !look.prompt.trim()}
+                  disabled={isBase ? !images.length || images.length !== character.raws.length : !hasSource || !look.prompt.trim()}
                   onClick={() => void prepare()}>{isBase ? "Prepare Character" : "Generate"}</button>
                 {!!images.length && <details open={manual} onToggle={(e) => setManual(e.currentTarget.open)}>
                   <summary>Use existing sheets</summary>
                   <form key={look.id} onSubmit={async (e) => {
                     e.preventDefault()
                     const data = new FormData(e.currentTarget)
-                    if (["body", "face"].some((key) => !character.raws.some((r, i) =>
+                    if (["body", "face"].some((key) => !images.some((image) => image.sha === data.get(key)) || !character.raws.some((r, i) =>
                       rawPin(store, name, r, character.rawPins?.[i])?.sha256 === data.get(key)))) {
                       return say("A reference changed. Choose the sheets again.")
                     }

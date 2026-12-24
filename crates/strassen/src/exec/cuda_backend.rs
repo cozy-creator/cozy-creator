@@ -10389,7 +10389,7 @@ fn conv3d_cudnn_spans(
 #[cfg(test)]
 mod workspace_query_tests {
     use super::*;
-    use crate::author::{MemoryWeightResolver, Net, compile_plan_for};
+    use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
     use crate::kernels::SmArch;
 
@@ -10422,6 +10422,49 @@ mod workspace_query_tests {
             asked,
             vec![Some("cublasLtMatmulAlgoGetHeuristic".to_owned())]
         );
+    }
+
+    /// An F32 conv2d gets the arena's free bytes for more rows a strip, and the arena stays the size
+    /// that one row each needs.
+    #[test]
+    fn f32_conv2d_takes_free_arena_bytes_without_growing_the_arena() {
+        let x = TensorDesc::new(vec![1, 16, 64, 64], DType::F32, Layout::Nchw);
+        let r = CheckpointWeightStore::new();
+        for (name, out, from) in [("a", 16, 16), ("b", 16, 32), ("c", 1, 16), ("d", 1, 1)] {
+            r.insert_f32("model", format!("{name}.weight"), [out, from, 1, 1], &vec![0.0; out * from]).unwrap();
+            r.insert_f32("model", format!("{name}.bias"), [out], &vec![0.0; out]).unwrap();
+        }
+        let g = Net::record(&[("x", x)], &r, |net, x| {
+            let conv = |name, x, c| net.conv2d(name, x, c, [1, 1], [1, 1], [0, 0]);
+            let a = conv("a", x[0], 16)?;
+            let b = conv("b", net.concat(&[a, a], 1)?, 16)?;
+            conv("d", conv("c", b, 1)?, 1)
+        })
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        // Two halves of one 64-wide output row.
+        let one_row = |node: &OpNode| match node.op {
+            OpKind::Conv2d { in_channels, out_channels, .. } => 2 * 64 * 4 * in_channels.max(out_channels) as u64,
+            _ => 0,
+        };
+        let ladder =
+            compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |node, _| Ok(one_row(node))).unwrap();
+        let plan = ladder.primary().unwrap();
+        crate::exec::check::verify_schedule(&g, plan).unwrap();
+        // The peak is `b`: 512 KiB in, 256 KiB out and its one row.
+        assert_eq!(plan.arena.total_arena_bytes, (512 + 256 + 16) << 10);
+        let rows: Vec<u64> = g
+            .nodes
+            .iter()
+            .filter_map(|n| Some(plan.arena.workspace_slices.get(&n.id)?.len / one_row(n)))
+            .collect();
+        assert_eq!(rows, [32, 1, 62, 64]);
     }
 
     /// The prepare-time size of a BF16 conv2d workspace holds whichever way the arm runs: cuDNN's

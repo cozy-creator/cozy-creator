@@ -1299,7 +1299,7 @@ pub(crate) mod follow_tests {
     use crate::{
         compute_machine::tests::FakeMachine,
         link::Link,
-        store::{MachineRow, NewRun, Task, Trust},
+        store::{MachineRow, NewRun, RunJournal, Task, Trust},
     };
 
     fn delta_ev(delta: &str, sequence: u64, byte_offset: u64) -> Event {
@@ -1320,26 +1320,39 @@ pub(crate) mod follow_tests {
         byte: u8,
         key: &str,
     ) -> RunId {
-        let store = calcifer.maintenance_store();
-        store.put_machine(&MachineRow {
+        accept_run(calcifer, calcifer.maintenance_store(), None, v1::RunSpec::default(), dir, byte, key)
+    }
+
+    /// `accept_test_run` in `project`'s journal, asking `spec`.
+    pub(crate) fn accept_run(
+        calcifer: &Calcifer,
+        store: &impl RunJournal,
+        project: Option<String>,
+        spec: v1::RunSpec,
+        dir: &std::path::Path,
+        byte: u8,
+        key: &str,
+    ) -> RunId {
+        calcifer.maintenance_store().put_machine(&MachineRow {
             name: "pod-test".into(), kind: MachineKind::Rental, trust: Trust::Own,
             hub: String::new(), rental_id: None, endpoint: None, key: dir.join("pod.key"),
             state: MachineState::Ready, served: true, reason: None, tier: None,
         }).unwrap();
         let id = RunId::mint([byte; 12]);
+        // A project's runs land in it.
+        let out_dir = if project.is_some() { crate::project::landing(dir) } else { dir.join(key) };
         store.submit(key, key, NewRun {
-            project: None, id: id.clone(), kind: RunKind::Call, target: "qwen3/write".into(),
-            hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(),
-            out_dir: dir.join(key), warnings: vec![], inputs: vec![], wants: None, agreed: None,
+            project, id: id.clone(), kind: RunKind::Call, target: "qwen3/write".into(),
+            hub: None, machine: None, pinned: false, spec,
+            out_dir, warnings: vec![], inputs: vec![], wants: None, agreed: None,
             stays: vec![], batch: String::new(), job: None, task: Task::None,
         }).unwrap();
-        take(calcifer, &id);
+        take(store, &id);
         id
     }
 
     /// `pod-test` takes run `id`.
-    fn take(calcifer: &Calcifer, id: &RunId) {
-        let store = calcifer.maintenance_store();
+    fn take(store: &impl RunJournal, id: &RunId) {
         assert!(store.place(id.as_str(), "pod-test").unwrap());
         assert!(store.mark_sent(id.as_str(), "pod-test").unwrap());
         store
@@ -1408,8 +1421,27 @@ pub(crate) mod follow_tests {
             panic!("{stop:?}");
         }
         if result.is_none() {
-            store.requeue_machine("pod-test", "it was lost").unwrap();
-            take(calcifer, id);
+            store.requeue_machine("pod-test", "it was lost", &Default::default()).unwrap();
+            take(store, id);
+        }
+    }
+
+    /// A canceled run keeps what it had said when its machine is gone, or never answers how it ended.
+    #[tokio::test]
+    async fn a_canceled_run_keeps_its_words_without_its_machine() {
+        for lost in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let calcifer = Calcifer::open(dir.path()).unwrap();
+            let id = accept_test_run(&calcifer, dir.path(), 6, "k-stopped");
+            attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox"), (false, " is")], None).await;
+            let store = calcifer.maintenance_store();
+            store.request_cancel(id.as_str()).unwrap();
+            match lost {
+                true => drop(calcifer.machine_ended("pod-test", "gone").unwrap()),
+                false => drop(store.cancel_unanswered(id.as_str(), "pod-test", "internal", "no", &calcifer.unfinished()).unwrap()),
+            }
+            let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
+            assert_eq!((run.status, run.result), (Status::Canceled, Some(serde_json::json!({"text": "The fox is"}))));
         }
     }
 

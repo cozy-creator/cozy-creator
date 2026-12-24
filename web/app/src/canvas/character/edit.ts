@@ -2,6 +2,7 @@ import type { Connection } from "../../app/Connection"
 import { say } from "../../ui/notes"
 import { type Signal, signal } from "../../ui/signal"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
+import { landedOf } from "../state"
 import { valueIn } from "../shown"
 import { characterOf, type Character, type CharacterTake, type Look } from "./model"
 import { prepareCharacter } from "./prepare"
@@ -31,11 +32,21 @@ export function editLook(id: string, change: (look: Look) => Look): Change {
   }
 }
 
+// Placer can deliver the new file before its numbered take reaches Canvas.
+function imageRaw(store: CanvasStore, name: string, raw: string) {
+  const mention = raw.slice(1, -1)
+  const file = store.fileOf(mention, name)
+  if (file) return file.field === "image"
+  const ref = store.mentionOf(mention, name)
+  return ref?.number === 1 && landedOf(store.get(ref.name))?.field === "image"
+}
+
 export function addRaw(store: CanvasStore, id: NodeRecord["id"], ref: string) {
   const name = store.getById(id)?.localName
   if (!name) return
   const pin = rawPin(store, name, ref)
   if (!pin) return void say("Reference unavailable. Choose a saved take.")
+  if (!imageRaw(store, name, ref)) return void say("Choose a photo with one clear foreground person.")
   void update(store, id, (c) => {
     if (c.raws.includes(ref)) return c
     const pins = c.raws.map((r, i) => c.rawPins?.[i] ?? rawPin(store, name, r) ?? null)
@@ -53,8 +64,9 @@ export function removeRaw(store: CanvasStore, id: NodeRecord["id"], ref: string)
 }
 
 export function importRaws(store: CanvasStore, view: NodeRecord, files: File[]) {
-  const valid = files.filter((f) => /^(image|video|audio)\//.test(f.type))
-  if (!valid.length) return void say("Choose an image, video or audio file")
+  const valid = files.filter((f) => f.type.startsWith("image/"))
+  if (valid.length !== files.length) say("Only images can be added. Use one clear foreground person per photo.")
+  if (!valid.length) return
   // Placer imports each file as a new project node whose first take is the imported file.
   store.ports.placeFiles(valid, (source) => addRaw(store, view.id, `<${source}.1>`), view.localName)
 }
@@ -93,6 +105,7 @@ function sourceKey(store: CanvasStore, view: NodeRecord, c: Character, look: Loo
   const pins = c.raws.map((raw, i) => {
     const pin = rawPin(store, view.localName, raw, c.rawPins?.[i])
     if (!pin) throw new Error("Reference missing or replaced. Remove and re-add " + raw)
+    if (!imageRaw(store, view.localName, raw)) throw new Error("Remove the non-image reference " + raw + " before preparing this Character.")
     return pin
   })
   return JSON.stringify([look.prompt, pins])

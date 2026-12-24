@@ -947,12 +947,12 @@ function HeldLine({ field, value }: { field: string; value: unknown }) {
 
 /** What a box asks and holds in Focus, under its frame (what it's written in is in the frame, InFrame), the same for a picture and a video
  *  (cl-938): every field at once, nothing under More or Advanced (cl-934). What's only a thing to set is grouped, named. */
-export function AssetEdit({ name, view, editing, children }: { name: string; view: NodeRecord; editing: boolean; children?: ReactNode }) {
+export function AssetEdit({ name, view, editing, asked, children }: { name: string; view: NodeRecord; editing: boolean; /** The field written elsewhere: a chat's composer. */ asked?: ToolField; children?: ReactNode }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   if (!view.asset) return null
   const fields = makes(view) ? fieldsOf(view.asset, tools) : []
-  const inFrame = framedOf(view, fields)
+  const inFrame = asked ? fields.filter((field) => field.field === asked.field) : framedOf(view, fields)
   const first = mainText(fields)
   const values = valuesOf(view)
   // The box's own shape is its shape: its corner sets it; megapixels lives in the Focus model bar when composing.
