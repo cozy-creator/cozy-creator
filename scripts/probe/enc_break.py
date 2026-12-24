@@ -205,6 +205,8 @@ def last_block(f):
     return at, (at - 1) // 4096
 def broken(p, name):
     if not (p.view() / name).is_file(): say(f"  {name} isn't there"); return False
+    try: last_block(p.view() / name)
+    except OSError as e: say(f"  {name} can't be read already: {e}"); return False
     view = p.view() / name; size = view.stat().st_size; end, block = last_block(view); want = 16 + size + 28 * -(-size // 4096)
     found = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]
     if len(found) != 1: say(f"  {name}: {size} bytes, {len(found)} files are as long"); return False
