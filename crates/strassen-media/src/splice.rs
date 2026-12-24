@@ -37,7 +37,7 @@ pub struct Spliced {
 
 /// Write `source` with `part` put into it. What stays of the source keeps its size, frame times and
 /// colours, and the part is fitted to them. Everything is encoded again, at a quality that hides it:
-/// 8-bit H.264 and stereo AAC.
+/// 8-bit H.264 and stereo AAC. The part's sound, if it has any, must last as long as its picture.
 pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> Result<Spliced> {
     reject_if_symlink(output)?;
     let output_key = comparable_path_key(output)?;
@@ -77,6 +77,7 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     args.extend(ffmpeg_input_args(part, false, true)?);
     if resumes.is_some() {
         // Read again for what follows the part: `split` would hold every frame before it in memory.
+        // Its picture and sound both, as FFmpeg counts an MPEG file from the first stream in use.
         args.extend(ffmpeg_input_args(source, false, true)?);
     }
     args.extend(["-filter_complex", &graph, "-map", "[v]"].map(Into::into));
@@ -189,8 +190,9 @@ fn sound(src: &Mp4Probe, new: &Mp4Probe, start: f64, resumes: Option<f64>, total
             join("before", "new", "a")
         ),
         Some(end) => format!(
-            ";{kept}{total:.9},asplit[head][tail];[head]atrim=end={start:.9}[before];\
-             [tail]atrim=start={end:.9},asetpts=PTS-STARTPTS[after]{part}{};{}",
+            ";{kept}{start:.9},atrim=end={start:.9}[before];\
+             {}{total:.9},atrim=start={end:.9},asetpts=PTS-STARTPTS[after]{part}{};{}",
+            track(2, src),
             join("before", "new", "until"),
             join("until", "after", "a")
         ),

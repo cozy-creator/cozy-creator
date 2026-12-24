@@ -49,6 +49,15 @@ fn clip(dir: &Path, name: &str, clip: &Clip) -> PathBuf {
     out
 }
 
+/// `clip` again, its picture starting `by` seconds after its sound.
+fn late_picture(clip: &Path, by: &str, name: &str, coded: &[&str]) -> PathBuf {
+    let (out, clip) = (clip.with_file_name(name), clip.to_str().unwrap());
+    ffmpeg(&[&["-i", clip, "-itsoffset", by, "-i", clip, "-map", "1:v", "-map", "0:a"][..], coded].concat(), &out);
+    let late = Mp4Reader::probe(&out).unwrap().picture_from_s;
+    assert!((late - by.parse::<f64>().unwrap()).abs() < 1e-3, "{name}: {late}");
+    out
+}
+
 /// What a model hands over: red, 24 fps, its own size, and `SOUND` at 32 kHz as it goes from `from_s`.
 fn part(dir: &Path, seconds: f64, from_s: f64) -> PathBuf {
     let out = dir.join("part.mp4");
@@ -128,8 +137,15 @@ fn a_retake_changes_only_its_own_time() {
         ("29.97, to its end", ntsc, true),
         ("24, to its end", full, true),
         ("60 silent, to its end", silent, true),
+        ("30, a picture that starts late in an .mpg", HD, false),
     ] {
-        let source = clip(dir.path(), "source.mp4", &made);
+        let mut source = clip(dir.path(), "source.mp4", &made);
+        if name.ends_with(".mpg") {
+            // Less its encoder's lead-in, the sound is `SOUND` from the file's start on.
+            let sound = ["-af", "atrim=start_sample=481", "-c:a", "mp2", "-b:a", "384k"];
+            let picture = ["-fps_mode", "passthrough", "-c:v", "mpeg2video", "-q:v", "2"];
+            source = late_picture(&source, "0.2", "source.mpg", &[picture, sound].concat());
+        }
         let was = Mp4Reader::probe(&source).unwrap();
         let end_s = if to_the_end { 6.0 + 1.0 / 24.0 } else { 4.5 };
         let at = SpliceAt { start_s: 50.0 / 24.0, end_s: Some(end_s), overlap_s: 1.0 / 24.0 };
@@ -151,7 +167,8 @@ fn a_retake_changes_only_its_own_time() {
             assert!((from..to).contains(&i) || off < most, "{name}: frame {i} is {off} off the source's");
         }
         let heard = Mp4Reader::read_audio_stereo_f32(&out, 48_000, None, None).unwrap().left;
-        assert!((heard.len() as f64 / 48_000.0 - was.duration_secs.unwrap()).abs() < 0.03, "{name}: {} samples", heard.len());
+        let lasts = was.picture_from_s + was.duration_secs.unwrap();
+        assert!((heard.len() as f64 / 48_000.0 - lasts).abs() < 0.03, "{name}: {} samples", heard.len());
         if made.channels > 0 {
             let off = off_sound(&out);
             assert!(off < 0.05, "{name}: its sound is {off} off");
@@ -172,15 +189,11 @@ fn a_pickup_keeps_the_source_up_to_it_and_ends_with_the_new_part() {
         ("29.97 from its end", "source.mp4", "30000/1001", 180),
         // FFmpeg's MKV starts with its sound encoder's lead-in, some 20 ms before the picture.
         ("30, a clock in milliseconds", "source.mkv", "30", 100),
-        ("30, a picture that starts late", "late.mp4", "30", 100),
+        ("30, a picture that starts late", "whole.mp4", "30", 100),
     ] {
         let mut source = clip(dir.path(), file, &Clip { rate, seconds: 6.006, ..HD });
-        if file == "late.mp4" {
-            let (whole, late) = (source, dir.path().join("source.mp4"));
-            let whole = whole.to_str().unwrap();
-            ffmpeg(&["-i", whole, "-itsoffset", "0.4", "-i", whole, "-map", "1:v", "-map", "0:a", "-c", "copy"], &late);
-            assert!((Mp4Reader::probe(&late).unwrap().picture_from_s - 0.4).abs() < 1e-3);
-            source = late;
+        if file == "whole.mp4" {
+            source = late_picture(&source, "0.4", "source.mp4", &["-c", "copy"]);
         }
         let was = Mp4Reader::probe(&source).unwrap();
         let start_s = frame as f64 / was.fps();
