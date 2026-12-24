@@ -5486,7 +5486,8 @@ type TapF32Fn<'a> = Box<dyn FnMut(&str, Option<usize>, Vec<usize>, &[f32]) + 'a>
 
 /// Host-side per-step logit filter & state machine (e.g. `llguidance` constrained JSON Schema
 /// decoding) attached to [`SessionRequestHost::with_logit_filter`] without coupling `strassen`
-/// to external grammar crates (`cr-445`).
+/// to external grammar crates (`cr-445`). It runs before the request's own [`Grammar`](crate::author::llm::Grammar), which picks
+/// from what it leaves.
 pub trait LlmLogitFilter {
     fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()>;
     fn commit_token(&mut self, token_id: u32) -> AuthorResult<()>;

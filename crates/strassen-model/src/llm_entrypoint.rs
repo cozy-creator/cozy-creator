@@ -441,9 +441,9 @@ pub async fn run_llm_plan(
             seed: plan.seed,
         }
     };
-    // Model-published presence penalty targets sampled prose: avoid distorting greedy answers or
-    // structured JSON schemas that must repeat syntax tokens.
-    let default_presence = if greedy || plan.schema.is_some() {
+    // The published penalty is for sampled answers: it would bend a greedy one. An answer under a
+    // schema needs it too, or a list can repeat one item to the token limit.
+    let default_presence = if greedy {
         0.0
     } else {
         published.presence_penalty
@@ -471,6 +471,12 @@ pub async fn run_llm_plan(
         stream: Stream::Parts,
     };
 
+    // Generation keeps to the schema either way, but a model that hasn't read it can't know what its
+    // fields are for. It goes last, so the conversation before it stays reusable.
+    let form = plan
+        .schema
+        .as_ref()
+        .map(|schema| format!("\n\nAnswer with JSON only, in this JSON schema:\n{schema}"));
     let mut texts = Vec::with_capacity(plan.conversations.len());
     let mut item_finishes: Vec<&'static str> = Vec::with_capacity(plan.conversations.len());
     let mut item_usages: Vec<(u32, u32, u32, u32, u32)> =
@@ -505,11 +511,14 @@ pub async fn run_llm_plan(
                 .map(|part| load_media_part(req, arch_id, has_vision, vision_sample_fps, part));
             files.push(loaded.collect::<strassen::prelude::Result<_>>()?);
         }
-        let said: Vec<Said<'_>> = conversation
+        let mut said: Vec<Said<'_>> = conversation
             .iter()
             .zip(&files)
             .map(|(m, files)| Said::of(m, files))
             .collect();
+        if let (Some(form), Some(Said::User(parts))) = (&form, said.last_mut()) {
+            parts.push(UserPart::Text(form));
+        }
         let mut turns: Vec<Turn<'_>> = Vec::with_capacity(said.len() + 1);
         if !system.is_empty() {
             turns.push(Turn::System(&system));
