@@ -205,16 +205,13 @@ unsafe extern "C" fn write(
     }
 }
 
-/// Makes a log reach `end` by whole blocks of zeros, which no reader takes for a commit, or leaves it as it was.
+/// Makes a log reach `end`, and more if there's room, by zeros up to the end of a block, which no reader takes for a commit; or
+/// leaves it as it was. What it held is neither cut nor written again, but for the one block that `put_back` is for.
 unsafe fn grow(file: *mut ffi::sqlite3_file, end: i64) -> c_int {
     // SAFETY: SQLite's own methods, on its own file, with buffers as long as they are told.
     unsafe {
         let log = ours(file);
         let own = &*(*log).own;
-        let (read, write) = (
-            own.xRead.expect("a file reads"),
-            own.xWrite.expect("a file writes"),
-        );
         let mut size = 0;
         let sized = own.xFileSize.expect("a file has a size")(file, &raw mut size);
         if sized != ffi::SQLITE_OK {
@@ -226,32 +223,64 @@ unsafe fn grow(file: *mut ffi::sqlite3_file, end: i64) -> c_int {
         }
         // A log not grown here may end within a block, with the last commit's end in it.
         let block = BLOCK as i64;
-        let held = size % block;
-        let begin = size - held;
-        let room = ((end + block - 1) / block * block).max(begin + STEP);
-        let mut blocks = vec![0u8; (room - begin) as usize];
-        let was = if held > 0 {
-            read(file, blocks.as_mut_ptr().cast(), held as c_int, begin)
-        } else {
-            ffi::SQLITE_OK
+        let begin = size / block * block;
+        let ending = || {
+            let mut bytes = vec![0u8; (size - begin) as usize];
+            let (to, amount) = (bytes.as_mut_ptr().cast(), bytes.len() as c_int);
+            let read = own.xRead.expect("a file reads");
+            match amount {
+                0 => Ok(bytes),
+                _ => match read(file, to, amount, begin) {
+                    ffi::SQLITE_OK => Ok(bytes),
+                    failed => Err(failed),
+                },
+            }
         };
-        if was != ffi::SQLITE_OK {
-            note(file);
-            return was;
-        }
-        let grown = write(file, blocks.as_ptr().cast(), blocks.len() as c_int, begin);
-        if grown == ffi::SQLITE_OK {
-            (*log).room = room;
-            return grown;
-        }
-        let mut undone = own.xTruncate.expect("a file is cut")(file, begin);
-        if undone == ffi::SQLITE_OK && held > 0 {
-            undone = write(file, blocks.as_ptr().cast(), held as c_int, begin);
-        }
-        if undone != ffi::SQLITE_OK {
-            note(file);
+        let held = match ending() {
+            Ok(held) => held,
+            Err(failed) => {
+                note(file);
+                return failed;
+            }
+        };
+        let least = (end + block - 1) / block * block;
+        let mut grown = ffi::SQLITE_FULL;
+        for room in [least.max(begin + STEP), least] {
+            let zeros = vec![0u8; (room - size) as usize];
+            let (from, amount) = (zeros.as_ptr().cast(), zeros.len() as c_int);
+            grown = own.xWrite.expect("a file writes")(file, from, amount, size);
+            if grown == ffi::SQLITE_OK {
+                (*log).room = room;
+                break;
+            }
+            let mut undone = own.xTruncate.expect("a file is cut")(file, size);
+            if ending().as_ref() != Ok(&held) {
+                undone = put_back(file, begin, &held);
+            }
+            if undone != ffi::SQLITE_OK {
+                note(file);
+                break;
+            }
         }
         grown
+    }
+}
+
+/// Writes the log's last block again, which holds `bytes`. An encrypted block is only written whole, so a write after them that was
+/// cut short took them along.
+unsafe fn put_back(file: *mut ffi::sqlite3_file, begin: i64, bytes: &[u8]) -> c_int {
+    // SAFETY: SQLite's own methods, on its own file, with a buffer as long as they are told.
+    unsafe {
+        let own = &*(*ours(file)).own;
+        let mut done = own.xTruncate.expect("a file is cut")(file, begin);
+        if done == ffi::SQLITE_OK {
+            let (from, amount) = (bytes.as_ptr().cast(), bytes.len() as c_int);
+            done = own.xWrite.expect("a file writes")(file, from, amount, begin);
+        }
+        if done == ffi::SQLITE_OK {
+            done = own.xSync.expect("a file is flushed")(file, ffi::SQLITE_SYNC_NORMAL);
+        }
+        done
     }
 }
 
@@ -372,7 +401,10 @@ fn set_aside(alone: &Alone, database: &Path, whole: u64) -> io::Result<PathBuf> 
     let mut beginning = File::create(&mended)?;
     io::copy(&mut File::open(&log)?.take(whole), &mut beginning)?;
     if let Ok(Some(rest)) = rest(alone, &log, whole) {
+        // To the end of a block, as `grow` leaves a log.
+        let end = whole as usize + rest.len();
         beginning.write_all(&rest)?;
+        beginning.write_all(&vec![0; end.next_multiple_of(BLOCK) - end])?;
     }
     beginning.sync_all()?;
     drop(beginning);
@@ -384,6 +416,25 @@ fn set_aside(alone: &Alone, database: &Path, whole: u64) -> io::Result<PathBuf> 
     fs::rename(&mended, &log)?;
     super::sync_dir(database.parent().unwrap_or(Path::new("."))).map_err(io::Error::other)?;
     Ok(aside)
+}
+
+/// Whether `path` is a log `mend` put aside.
+pub fn is_damaged(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().contains(KEPT)
+}
+
+/// The bytes of the damaged log at `path`, with zeros for a block that can't be read.
+pub fn salvaged(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut bytes = vec![0; file.metadata()?.len() as usize];
+    for (at, block) in bytes.chunks_mut(BLOCK).enumerate() {
+        file.seek(SeekFrom::Start((at * BLOCK) as u64))?;
+        if file.read_exact(block).is_err() {
+            block.fill(0);
+        }
+    }
+    Ok(bytes)
 }
 
 /// The damaged logs kept beside `database`.

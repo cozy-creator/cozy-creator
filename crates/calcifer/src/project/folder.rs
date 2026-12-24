@@ -12,7 +12,7 @@ use std::{
 };
 
 use infer::MatcherType;
-use platform::{durable, paths::Home};
+use platform::{durable, durable::sealed, paths::Home};
 use api::{
     calcifer::On,
     error::{Error, Kind},
@@ -1601,19 +1601,9 @@ impl Folder {
     /// network or a worker, and rings as it ends, so this waits for them (up to `until`) rather than tries and refuses; past `until`,
     /// `project_busy`. A use that asks for the project's gate mid-operation is refused behind a closing transition, and ends at an
     /// encrypt's or a rotate's bound, so this never waits in a circle (`vault::Gate`).
+    ///
+    /// A database whose log, or its index, couldn't be read or written, now or before, is mended before anything opens it again (cl-1527).
     pub(crate) fn close_connections(&self, checkpoint: bool, until: Instant) -> Result<(), Error> {
-        self.while_closed(checkpoint, until, || Ok(()))
-    }
-
-    /// The database's log, or its index, couldn't be read or written: closed, mended and opened again, by whoever uses it next (cl-1527).
-    fn mended(&self) -> Result<(), Error> {
-        let database = self.shared.key.1.join(db::DB);
-        if !platform::durable::sealed::failed(&database) { return Ok(()); }
-        self.while_closed(false, Instant::now() + db::WAIT, || super::vault::mend(&self.shared.key.0, &database))
-    }
-
-    /// `close_connections`, and `then` before anything can open it again.
-    fn while_closed(&self, checkpoint: bool, until: Instant, then: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
         let busy = || Error::new(api::error::Kind::Conflict, "project_busy", "Cozy is still working on this project's database. Try again in a moment.");
         // In the one order every path takes them, writing, held, reading, journal (`held()` takes held then reading, a write writing
         // then held), each tried and all let go when one isn't free: none waited on with another held, as a read between its `held`
@@ -1635,31 +1625,44 @@ impl Folder {
         drop(journal);
         let reading = reader.take();
         drop(reading);
+        let database = self.shared.key.1.join(db::DB);
         if checkpoint {
-            let extra;
-            let conn = match writer.as_ref() {
-                Some(conn) => conn,
-                None => {
-                    extra = rusqlite::Connection::open_with_flags(self.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                        .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't open the project to save it: {e}.")))?;
-                    &extra
-                }
+            let checkpointed = || {
+                let extra;
+                let conn = match writer.as_ref() {
+                    Some(conn) => conn,
+                    None => {
+                        extra = db::connect(&database, false)?;
+                        &extra
+                    }
+                };
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))
+                    .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}.")))
             };
-            let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-                .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}.")))?;
-            if occupied != 0 { return Err(busy()); }
+            match checkpointed() {
+                Ok(0) => {}
+                Ok(_) => return Err(busy()),
+                Err(_) if sealed::failed(&database) => {}
+                Err(error) => return Err(error),
+            }
         }
         let writing = writer.take();
         self.shared.durable.reset_dir_sync();
         *held = None;
         drop(writing);
-        let done = then();
+        let mended = if sealed::failed(&database) { super::vault::mend(&self.shared.key.0, &database) } else { Ok(()) };
         drop(reader);
         drop(held);
         drop(writer);
         *self.shared.book.lock().expect("history cache") = None;
         self.shared.films.lock().expect("film cache").clear();
-        done
+        mended
+    }
+
+    /// The database, if its log couldn't be read or written, closed and mended for whoever uses it next (cl-1527).
+    fn mended(&self) -> Result<(), Error> {
+        if !sealed::failed(&self.shared.key.1.join(db::DB)) { return Ok(()); }
+        self.close_connections(false, Instant::now() + db::WAIT)
     }
 
     /// `stamp` of the project in `dir` while anything holds it. Of one nothing does, its transactions' count, read with nothing opened:

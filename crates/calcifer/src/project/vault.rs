@@ -1886,6 +1886,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     let supervisor_birth = mounted.supervisor_birth().clone();
     let canonical_view = platform::durable::canonical(mounted.view()).map_err(provider)?;
     mend(root, &canonical_view.join(super::db::DB))?;
+    mend_records(root, &canonical_view);
     match mounted.ender() {
         Ok(ender) => { ENDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_owned(), ender); }
         Err(e) => tracing::warn!("{}: a stop past its deadline can't end this view: {e}", root.display()),
@@ -2144,6 +2145,7 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 continue;
             };
             if let Err(e) = mend(&record.root, &canonical_view.join(super::db::DB)) { tracing::warn!("{}", e.message); }
+            mend_records(&record.root, &canonical_view);
             let (worker_scope, sync_keys, unlocked_remote_scopes) = match load_remote_scope_full(&canonical_view, &keybag) {
                 Some((scope, sync, unlocked)) => (Some(scope), sync, unlocked),
                 None => (None, None, BTreeMap::new()),
@@ -2372,8 +2374,9 @@ fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, sn
         // A vault may have no retained Project/Folder reader at all. Still checkpoint it before
         // a read-only source mount: immutable SQLite must never ignore committed WAL frames.
         let source = if encrypted(root) { work_view(root)? } else { root.to_owned() };
-        let conn = rusqlite::Connection::open_with_flags(source.join("project.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|e| error("vault_database", format!("open project before storage transition: {e}")))?;
+        let database = source.join(super::db::DB);
+        mend(root, &database)?;
+        let conn = super::db::connect(&database, false)?;
         let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
             .map_err(|e| error("vault_database", format!("checkpoint project before storage transition: {e}")))?;
         // Every reader of Calcifer's has closed: one outside it holds the WAL, and can't be waited for.
@@ -2561,6 +2564,7 @@ fn close_marked(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -
         let mut session = held_session.lock().expect("vault session");
         // Remove derived remote/sync leaf keys from inside the encrypted view before unmounting.
         remove_remote_scope(session.mount.view());
+        if matches!(sealed, crate::private_io::Sealed::Closed) { mend_records(root, session.mount.view()); }
         match &sealed {
             crate::private_io::Sealed::Closed => session.mount.try_unmount().map_err(|why| match why {
                 // Another program's open file can't be waited for: said once, with who holds it.
@@ -4075,11 +4079,19 @@ pub(super) fn mend(root: &FsPath, database: &FsPath) -> Result<(), Error> {
     Ok(())
 }
 
+/// The engine's records of a project's runs, in its area.
+fn records(view: &FsPath) -> PathBuf { view.join(api::machine::project_area::DIR).join("objects.sqlite3") }
+
+/// `mend` for the engine's records, which the engine does too as it opens them: here so that a project no run used since can be copied.
+fn mend_records(root: &FsPath, view: &FsPath) {
+    if let Err(e) = mend(root, &records(view)) { tracing::warn!("{}", e.message); }
+}
+
 /// What to tell the person of each log put aside in the open project at `view` (`mend`, and the engine's own), for as long as it's there.
 pub(super) fn damaged_logs(view: &FsPath) -> Vec<String> {
-    let of = |file: &str, what: &str| platform::durable::sealed::damaged(&view.join(file)).into_iter()
+    let of = |database: PathBuf, what: &str| platform::durable::sealed::damaged(&database).into_iter()
         .map(|path| format!("The end of {what} couldn't be read, after a full disk or a power loss. What was being saved at that moment may be missing. Cozy kept the damaged part: {}. Check the project, then delete that file.", path.display())).collect::<Vec<_>>();
-    [of(super::db::DB, "what this project saved last"), of(&format!("{}/objects.sqlite3", api::machine::project_area::DIR), "this project's records of its runs")].concat()
+    [of(view.join(super::db::DB), "what this project saved last"), of(records(view), "this project's records of its runs")].concat()
 }
 
 /// A killed conversion's target view can outlive its provider as a dead mount inside the
@@ -4542,6 +4554,11 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
                 let copied = rusqlite::Connection::open_with_flags(uri.as_str(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI).map_err(|e| error("vault_database", format!("open copied snapshot for verification: {e}")))?;
                 let okay: String = copied.query_row("PRAGMA quick_check", [], |row| row.get(0)).map_err(|e| error("vault_database", e))?;
                 if okay != "ok" { return Err(error("vault_database", "the copied project database did not verify")); }
+            } else if platform::durable::sealed::is_damaged(&from) {
+                let bytes = platform::durable::sealed::salvaged(&from).map_err(io)?;
+                fs::write(&to, &bytes).map_err(io)?;
+                if fs::read(&to).map_err(io)? != bytes { return Err(error("vault_copy_mismatch", "a copied project file did not verify")); }
+                progress.copied(bytes.len() as u64);
             } else {
                 copy_file(&from, &to, progress)?;
                 if hash(&from)? != hash(&to)? { return Err(error("vault_copy_mismatch", "a copied project file changed or did not verify")); }
@@ -4552,9 +4569,15 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
     Ok(())
 }
 
+/// The file at `path`, to read. An empty one isn't opened: in an encrypted folder, one that a power loss emptied can't be.
+fn readable(path: &FsPath) -> Result<Box<dyn std::io::Read>, Error> {
+    if fs::metadata(path).map_err(io)?.len() == 0 { return Ok(Box::new(std::io::empty())); }
+    Ok(Box::new(fs::File::open(path).map_err(io)?))
+}
+
 fn copy_file(from: &FsPath, to: &FsPath, progress: &mut Progress) -> Result<(), Error> {
     use std::io::Write as _;
-    let mut source = fs::File::open(from).map_err(io)?;
+    let mut source = readable(from)?;
     let mut destination = fs::File::create(to).map_err(io)?;
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -4563,11 +4586,11 @@ fn copy_file(from: &FsPath, to: &FsPath, progress: &mut Progress) -> Result<(), 
         destination.write_all(&buffer[..count]).map_err(io)?;
         progress.copied(count as u64);
     }
-    fs::set_permissions(to, source.metadata().map_err(io)?.permissions()).map_err(io)
+    fs::set_permissions(to, fs::metadata(from).map_err(io)?.permissions()).map_err(io)
 }
 
 fn hash(path: &FsPath) -> Result<[u8;32], Error> {
-    let mut file = fs::File::open(path).map_err(io)?;
+    let mut file = readable(path)?;
     let mut sha = Sha256::new();
     let mut bytes = [0u8; 64 * 1024];
     loop { let n = file.read(&mut bytes).map_err(io)?; if n == 0 { break; } sha.update(&bytes[..n]); }
