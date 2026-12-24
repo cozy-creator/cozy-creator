@@ -47,13 +47,15 @@ use crate::p_h3_image::{
     ph3_image_timesteps, ph3_upscale_first_step, size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
-    H3ImageDecodeSpec, H3ImageHintSpec, H3ImageSampleMode, H3ImageSampleParams,
-    PreparedImageReference, ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
-    apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_hints,
-    build_h3_image_mount_plan, decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op,
-    open_staged_references, parse_megapixels_and_aspect, parse_prompt_references,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageHintSpec, H3ImageSampleInput,
+    H3ImageSampleMode, H3ImageSampleOutcome, H3ImageSampleParams, PreparedImageReference,
+    ResolvedStagedImageRef, TE_SLOT, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
+    build_edit_preserve_source, build_h3_image_hints, build_h3_image_mount_plan,
+    decode_and_finish_h3_image, encode_qwen3_vl_prompt, invalid_op, open_staged_references,
+    pack_h3_image_step_checkpoint, parse_megapixels_and_aspect, parse_prompt_references,
     push_text_tag_segments, resolve_adaln_source, resolve_image_attn_and_seed, sample_h3_image_dit,
-    stage_prepared_image_refs, unpatchify_h3_target_rows, validate_even_latent_grid,
+    stage_prepared_image_refs, unpack_h3_image_step_checkpoint, unpatchify_h3_target_rows,
+    validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{
@@ -353,98 +355,260 @@ async fn run_ph3_entrypoint<'r>(
     }
     let ratio = meta.dec_cfg.patch_size_s as u32;
     let vae_grid = ratio * 2;
-
-    // 1. Open staged reference pictures & resolve canvas / edit_frame.
-    let mut ref_decoded = open_staged_references(req, &layout.references).await?;
-    let (target_width, target_height) =
-        resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?;
-    let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-    let (outpaint_mask, _) = if norm.upscale {
-        (None, None)
-    } else {
-        apply_h3_edit_frame(
-            norm.edit_frame, &mut ref_decoded, target_width, target_height, vae_grid,
-            PH3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
-        )?
-    };
-    let paste_allowed = match (norm.edit_frame, picture1_dims) {
-        (Some(frame), Some((w, h))) if !norm.upscale => {
-            outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, target_width, target_height)
-        }
-        _ => false,
-    };
-    let raw_edit_source = build_edit_preserve_source(paste_allowed, &ref_decoded)?;
-    req.check_cancelled()?;
-
-    let (target_lat_h, target_lat_w) = validate_even_latent_grid(target_width, target_height, ratio, "p_h3_image")?;
-    let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
-    for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
-        let (vw, vh) = resolve_ph3_reference_vae_size(
-            norm.upscale, idx, w, h, target_width, target_height, vae_grid,
-        )?;
-        ref_vae_resized.push((vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?));
-    }
-
-    // 2. Encode Qwen3-VL-4B [12, 18, 24, 30] + FinalNorm -> GPU FP32 `TextConnector` -> `token_refiner`.
-    let mut media_items = Vec::with_capacity(ref_decoded.len());
-    for &(w, h, ref rgb) in &ref_decoded {
-        let (vw, vh) = if w >= PH3_IMAGE_GRID && h >= PH3_IMAGE_GRID {
-            size_at_area(w, h, PH3_IMAGE_VISION_PIXELS).map_err(|e| invalid_op("size_at_area", e))?
-        } else {
-            (w, h)
-        };
-        media_items.push(Media::Image(req.register_image_rgb8(vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?)?));
-    }
-    let formatted_prompt =
-        format_ph3_preformatted_prompt(&norm.prompt, media_items.len(), norm.has_edit_target || norm.upscale);
-    let (hidden, seq_len, text_tags) = encode_qwen3_vl_prompt(
-        req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
-    )
-    .await?;
-    let raw_host = req.readback(&hidden).await?;
-    let raw_bf16 = if raw_host.dtype() == DType::Bf16 {
-        raw_host.bytes().to_vec()
-    } else {
-        HostTensor::from_f32_as(&raw_host.to_f32()?, raw_host.shape().to_vec(), DType::Bf16)?.bytes().to_vec()
-    };
-    let projected_f32 = meta
-        .connector
-        .forward_concat_bf16(req, PH3_TEXT_CONNECTOR_SLOT, &raw_bf16, seq_len)
-        .await
-        .map_err(|e| e.into_author_error("text_connector"))?;
-    if req.tap_enabled() {
-        req.tap_host_f32(TAP_PH3_TEXT_HIDDEN, None, vec![seq_len, dit_cfg.text_dim as usize], &projected_f32);
-    }
-    let text_in = req
-        .import(HostTensor::from_f32_as(&projected_f32, vec![seq_len, dit_cfg.text_dim as usize], DType::Bf16)?)
-        .await?;
-    let refined_text = req.compute(&text_in, |ops, x| forward_h3_token_refiner(ops, dit_cfg, x)).await?;
-
-    // 3. Encode reference / upscale picture(s) via `H3VaeEncoder`.
-    let (mut ref_latents_owned, mut ref_grids) = (Vec::with_capacity(ref_vae_resized.len()), Vec::with_capacity(ref_vae_resized.len()));
-    if !ref_vae_resized.is_empty() {
-        req.stage("encoding reference images");
-        for (vw, vh, rgb) in &ref_vae_resized {
-            let (vals, sh) = encode_ph3_picture_rgb8(
-                req, VAE_ENCODER_SLOT, &meta.enc_cfg, rgb, *vw as usize, *vh as usize, meta.vae_encoder_dtype, true,
-            )
-            .await
-            .map_err(|e| e.into_author_error("ph3_ref_encode"))?;
-            ref_grids.push((sh[3] as u32, sh[4] as u32));
-            ref_latents_owned.push((sh[3] as u32, sh[4] as u32, vals));
-        }
-    }
-
-    // 4. Resolve upscale `first_step`, hoisted AdaLN tables over all 0..PH3_IMAGE_STEPS, and RNG.
     let first_step = if norm.upscale {
         ph3_upscale_first_step(norm.denoise).map_err(|e| invalid_op("ph3_upscale_first_step", e))?
     } else {
         0
     };
-    let upscale_start = (norm.upscale && first_step > 0).then(|| ref_latents_owned[0].2.as_slice());
     let all_timesteps = ph3_image_timesteps();
     let steps_per_img = (PH3_IMAGE_STEPS - first_step).max(1);
+    let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
+        req, meta.dit_lane, norm.seed, PH3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
+    )?;
 
+    // Resume fast path (`cr-497`): skip Qwen3-VL-4B text encoding, TextConnector, token_refiner,
+    // and H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
+    let (
+        target_width,
+        target_height,
+        target_lat_h,
+        target_lat_w,
+        seq_len,
+        text_tags,
+        ref_grids,
+        cond_rows,
+        refined_text,
+        outpaint_mask,
+        raw_edit_source,
+        sample_input,
+    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+        let ckpt = unpack_h3_image_step_checkpoint(&resume_bytes, H3ImageCheckpointKind::PH3Image)?;
+        if ckpt.meta.first_step != first_step
+            || ckpt.meta.total_steps != steps_per_img
+            || ckpt.meta.next_step > steps_per_img
+        {
+            return Err(invalid_op(
+                "p_h3_image::resume_checkpoint",
+                format!(
+                    "checkpoint step {}/{} (first_step={}) incompatible with active steps {steps_per_img} (first_step={first_step})",
+                    ckpt.meta.next_step, ckpt.meta.total_steps, ckpt.meta.first_step
+                ),
+            ));
+        }
+        if ckpt.meta.ref_grids.len() != layout.references.len() {
+            return Err(invalid_op(
+                "p_h3_image::resume_checkpoint",
+                format!(
+                    "checkpoint ref count {} != request ref count {}",
+                    ckpt.meta.ref_grids.len(),
+                    layout.references.len()
+                ),
+            ));
+        }
+        if ckpt.latent_blend.is_some() {
+            return Err(invalid_op(
+                "p_h3_image::resume_checkpoint",
+                "unexpected latent_blend in p-h3-image checkpoint",
+            ));
+        }
+        if !ckpt.meta.target_width.is_multiple_of(ratio)
+            || !ckpt.meta.target_height.is_multiple_of(ratio)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: "p_h3_image::resume_checkpoint".into(),
+                detail: format!(
+                    "checkpoint canvas {}x{} not divisible by VAE ratio {ratio}",
+                    ckpt.meta.target_width, ckpt.meta.target_height
+                ),
+            });
+        }
+        let (lat_h, lat_w) = validate_even_latent_grid(
+            ckpt.meta.target_width,
+            ckpt.meta.target_height,
+            ratio,
+            "p_h3_image::resume_checkpoint",
+        )?;
+        if (lat_h, lat_w) != (ckpt.meta.target_lat_h, ckpt.meta.target_lat_w) {
+            return Err(AuthorError::InvalidShape {
+                op: "p_h3_image::resume_checkpoint".into(),
+                detail: format!(
+                    "checkpoint latent grid {}x{} != derived {}x{}",
+                    ckpt.meta.target_lat_h, ckpt.meta.target_lat_w, lat_h, lat_w
+                ),
+            });
+        }
+        if ckpt.meta.token_tags.len() != ckpt.meta.text_len {
+            return Err(AuthorError::InvalidShape {
+                op: "p_h3_image::resume_checkpoint".into(),
+                detail: format!(
+                    "checkpoint token_tags len {} != text_len {}",
+                    ckpt.meta.token_tags.len(),
+                    ckpt.meta.text_len
+                ),
+            });
+        }
+        if ckpt.refined_text.shape() != [ckpt.meta.text_len, dit_cfg.hidden_size as usize] {
+            return Err(AuthorError::InvalidShape {
+                op: "p_h3_image::resume_checkpoint".into(),
+                detail: format!(
+                    "checkpoint refined_text shape {:?} != [{}, {}]",
+                    ckpt.refined_text.shape(),
+                    ckpt.meta.text_len,
+                    dit_cfg.hidden_size
+                ),
+            });
+        }
+        if let Some(ref mask) = ckpt.outpaint_mask
+            && mask.len() != (ckpt.meta.target_width as usize).saturating_mul(ckpt.meta.target_height as usize)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: "p_h3_image::resume_checkpoint".into(),
+                detail: format!(
+                    "checkpoint outpaint_mask len {} != canvas pixels {}",
+                    mask.len(),
+                    (ckpt.meta.target_width as usize).saturating_mul(ckpt.meta.target_height as usize)
+                ),
+            });
+        }
+        let refined_text = req.import(ckpt.refined_text).await?;
+        (
+            ckpt.meta.target_width,
+            ckpt.meta.target_height,
+            lat_h,
+            lat_w,
+            ckpt.meta.text_len,
+            ckpt.meta.token_tags,
+            ckpt.meta.ref_grids,
+            ckpt.meta.cond_len,
+            refined_text,
+            ckpt.outpaint_mask,
+            ckpt.edit_source,
+            H3ImageSampleInput::Resumed {
+                start_step: ckpt.meta.next_step,
+                state: ckpt.state,
+                cond_rows: ckpt.cond_rows,
+                latent_blend: None,
+            },
+        )
+    } else {
+        // 1. Open staged reference pictures & resolve canvas / edit_frame.
+        let mut ref_decoded = open_staged_references(req, &layout.references).await?;
+        let (target_width, target_height) =
+            resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?;
+        let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
+        let (outpaint_mask, _) = if norm.upscale {
+            (None, None)
+        } else {
+            apply_h3_edit_frame(
+                norm.edit_frame, &mut ref_decoded, target_width, target_height, vae_grid,
+                PH3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+            )?
+        };
+        let paste_allowed = match (norm.edit_frame, picture1_dims) {
+            (Some(frame), Some((w, h))) if !norm.upscale => {
+                outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, target_width, target_height)
+            }
+            _ => false,
+        };
+        let raw_edit_source = build_edit_preserve_source(paste_allowed, &ref_decoded)?;
+        req.check_cancelled()?;
+
+        let (target_lat_h, target_lat_w) = validate_even_latent_grid(target_width, target_height, ratio, "p_h3_image")?;
+        let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
+        for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
+            let (vw, vh) = resolve_ph3_reference_vae_size(
+                norm.upscale, idx, w, h, target_width, target_height, vae_grid,
+            )?;
+            ref_vae_resized.push((vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?));
+        }
+
+        // 2. Encode Qwen3-VL-4B [12, 18, 24, 30] + FinalNorm -> GPU FP32 `TextConnector` -> `token_refiner`.
+        let mut media_items = Vec::with_capacity(ref_decoded.len());
+        for &(w, h, ref rgb) in &ref_decoded {
+            let (vw, vh) = if w >= PH3_IMAGE_GRID && h >= PH3_IMAGE_GRID {
+                size_at_area(w, h, PH3_IMAGE_VISION_PIXELS).map_err(|e| invalid_op("size_at_area", e))?
+            } else {
+                (w, h)
+            };
+            media_items.push(Media::Image(req.register_image_rgb8(vw, vh, cover_crop_if_needed(rgb, w, h, vw, vh)?)?));
+        }
+        let formatted_prompt =
+            format_ph3_preformatted_prompt(&norm.prompt, media_items.len(), norm.has_edit_target || norm.upscale);
+        let (hidden, seq_len, text_tags) = encode_qwen3_vl_prompt(
+            req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
+        )
+        .await?;
+        let raw_host = req.readback(&hidden).await?;
+        let raw_bf16 = if raw_host.dtype() == DType::Bf16 {
+            raw_host.bytes().to_vec()
+        } else {
+            HostTensor::from_f32_as(&raw_host.to_f32()?, raw_host.shape().to_vec(), DType::Bf16)?.bytes().to_vec()
+        };
+        let projected_f32 = meta
+            .connector
+            .forward_concat_bf16(req, PH3_TEXT_CONNECTOR_SLOT, &raw_bf16, seq_len)
+            .await
+            .map_err(|e| e.into_author_error("text_connector"))?;
+        if req.tap_enabled() {
+            req.tap_host_f32(TAP_PH3_TEXT_HIDDEN, None, vec![seq_len, dit_cfg.text_dim as usize], &projected_f32);
+        }
+        let text_in = req
+            .import(HostTensor::from_f32_as(&projected_f32, vec![seq_len, dit_cfg.text_dim as usize], DType::Bf16)?)
+            .await?;
+        let refined_text = req.compute(&text_in, |ops, x| forward_h3_token_refiner(ops, dit_cfg, x)).await?;
+
+        // 3. Encode reference / upscale picture(s) via `H3VaeEncoder`.
+        let (mut ref_latents_owned, mut ref_grids) = (Vec::with_capacity(ref_vae_resized.len()), Vec::with_capacity(ref_vae_resized.len()));
+        if !ref_vae_resized.is_empty() {
+            req.stage("encoding reference images");
+            for (vw, vh, rgb) in &ref_vae_resized {
+                let (vals, sh) = encode_ph3_picture_rgb8(
+                    req, VAE_ENCODER_SLOT, &meta.enc_cfg, rgb, *vw as usize, *vh as usize, meta.vae_encoder_dtype, true,
+                )
+                .await
+                .map_err(|e| e.into_author_error("ph3_ref_encode"))?;
+                ref_grids.push((sh[3] as u32, sh[4] as u32));
+                ref_latents_owned.push((sh[3] as u32, sh[4] as u32, vals));
+            }
+        }
+
+        let upscale_start = (norm.upscale && first_step > 0).then(|| ref_latents_owned[0].2.as_slice());
+        req.check_cancelled()?;
+        let mut rng = DeterministicNormalRng::new(effective_seed);
+        let draws = draw_ph3_image_rng(&mut rng, &ref_grids, target_lat_h, target_lat_w)
+            .map_err(|e| invalid_op("draw_ph3_image_rng", e))?;
+        let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
+        let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
+        let (mut packed_video, cond_rows) = pack_ph3_image_latents(
+            &ref_slices, &ref_noise_slices, &draws.target_noise, upscale_start, first_step, target_lat_h, target_lat_w,
+        )
+        .map_err(|e| invalid_op("pack_ph3_image_latents", e))?;
+        let split_at = cond_rows * dit_cfg.video_patch_dim() as usize;
+        let target_rows_f32 = packed_video.split_off(split_at);
+        let cond_rows_f32 = (cond_rows > 0).then_some(packed_video);
+
+        (
+            target_width,
+            target_height,
+            target_lat_h,
+            target_lat_w,
+            seq_len,
+            text_tags,
+            ref_grids,
+            cond_rows,
+            refined_text,
+            outpaint_mask,
+            raw_edit_source,
+            H3ImageSampleInput::Fresh {
+                cond_rows_f32,
+                target_rows_f32,
+                dummy_audio_f32: Some(draws.dummy_audio_noise),
+                latent_outpaint: None,
+            },
+        )
+    };
+
+    // 4. Resolve hoisted AdaLN tables + rebuild deterministic packed layout & segments.
     let (mut req_t, mut req_pairs) = (Vec::new(), Vec::new());
     for &t in &all_timesteps {
         let ref_t = t.max(PH3_IMAGE_NOISE_AUG);
@@ -454,21 +618,15 @@ async fn run_ph3_entrypoint<'r>(
     let adaln_source = resolve_adaln_source(req, dit_cfg, meta.static_adaln_source.as_ref(), &req_t, &req_pairs).await?;
     let packed_layout = build_ph3_image_packed_layout(&text_tags, &ref_grids, target_lat_h, target_lat_w)
         .map_err(|e| invalid_op("build_ph3_image_packed_layout", e))?;
-    let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, PH3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
-    )?;
-    req.check_cancelled()?;
-
-    let mut rng = DeterministicNormalRng::new(effective_seed);
-    let draws = draw_ph3_image_rng(&mut rng, &ref_grids, target_lat_h, target_lat_w)
-        .map_err(|e| invalid_op("draw_ph3_image_rng", e))?;
-    let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
-    let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
-    let (packed_video, cond_rows) = pack_ph3_image_latents(
-        &ref_slices, &ref_noise_slices, &draws.target_noise, upscale_start, first_step, target_lat_h, target_lat_w,
-    )
-    .map_err(|e| invalid_op("pack_ph3_image_latents", e))?;
-    let (cond_rows_f32, tgt_rows_f32) = packed_video.split_at(cond_rows * dit_cfg.video_patch_dim() as usize);
+    if packed_layout.condition_rows != cond_rows {
+        return Err(AuthorError::InvalidShape {
+            op: "p_h3_image::resume_checkpoint".into(),
+            detail: format!(
+                "checkpoint cond_len {cond_rows} != packed layout condition_rows {}",
+                packed_layout.condition_rows
+            ),
+        });
+    }
 
     let mut segments = Vec::new();
     push_text_tag_segments(&mut segments, &packed_layout.token_tags, seq_len, H3_AUDIO_TAG)?;
@@ -488,17 +646,15 @@ async fn run_ph3_entrypoint<'r>(
         tag: H3_VIDEO_TAG,
     });
 
-    // 5. Run coupled `(target_video, dummy_audio)` denoising strictly through `req.sample(...)`!
+    // 5. Run coupled `(target_video, dummy_audio)` denoising strictly through `req.sample_resumable(...)`!
     let active_ts = &all_timesteps[first_step..PH3_IMAGE_STEPS];
     let step_slot_timesteps: Vec<Vec<f32>> = active_ts.iter().map(|&t| vec![t, t, t.max(PH3_IMAGE_NOISE_AUG)]).collect();
     let step_norm_timesteps: Vec<Vec<f32>> = active_ts.iter().map(|&t| vec![t, t]).collect();
     let sigs = ph3_image_sigmas_f32();
-    let denoised_rows = sample_h3_image_dit(
+    let sample_outcome = sample_h3_image_dit(
         req,
         &refined_text,
-        (cond_rows > 0).then_some(cond_rows_f32),
-        tgt_rows_f32,
-        Some(&draws.dummy_audio_noise),
+        sample_input,
         &H3ImageSampleParams {
             dit_cfg,
             adaln_source: &adaln_source,
@@ -518,10 +674,46 @@ async fn run_ph3_entrypoint<'r>(
                 audio_rows: PH3_IMAGE_DUMMY_AUDIO_ROWS,
                 audio_dim: PH3_IMAGE_AUDIO_DIM,
             },
-            latent_outpaint: None,
         },
     )
     .await?;
+    let denoised_rows = match sample_outcome {
+        H3ImageSampleOutcome::Completed(rows) => rows,
+        H3ImageSampleOutcome::Paused {
+            next_step,
+            total_steps,
+            state,
+            refined_text,
+            cond_rows: paused_cond_rows,
+            latent_blend,
+        } => {
+            let bytes = pack_h3_image_step_checkpoint(
+                H3ImageCheckpointKind::PH3Image,
+                next_step,
+                total_steps,
+                first_step,
+                target_width,
+                target_height,
+                target_lat_h,
+                target_lat_w,
+                seq_len,
+                cond_rows,
+                &text_tags,
+                &ref_grids,
+                &state,
+                &refined_text,
+                paused_cond_rows.as_ref(),
+                latent_blend.as_ref(),
+                outpaint_mask.as_deref(),
+                raw_edit_source.as_ref(),
+            )?;
+            req.finish_paused(&bytes, next_step, total_steps)?;
+            return Err(invalid_op(
+                "p_h3_image::pause",
+                "finish_paused unexpectedly returned Ok",
+            ));
+        }
+    };
 
     let latent_5d = unpatchify_h3_target_rows(&denoised_rows, target_lat_h, target_lat_w)?;
     if req.tap_enabled() {
