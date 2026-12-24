@@ -22,7 +22,7 @@ long = [user(FIRST)] + [m for n in range(4) for m in (dict(role="assistant", con
 done = c.responses.compact(model=TOOL, input=long); check("responses.compact answers", done.object == "response.compaction" and any(i.type == "compaction" for i in done.output), done)
 r = c.responses.create(model=TOOL, input=[*[i.model_dump(exclude_none=True) for i in done.output], user(ASK)]); check("and its output is gone on from", all(f in r.output_text for f in FACTS), r.output_text)
 # 4. Streamed.
-with c.responses.stream(model=TOOL, input=[*long, user("And?")], context_management=managed) as stream: seen = [e.type for e in stream]; r = stream.get_final_response()
+with c.responses.stream(model=TOOL, input=[*long, user("And?")], context_management=[{"type": "compaction", "compact_threshold": 1000}]) as stream: seen = [e.type for e in stream]; r = stream.get_final_response()
 check("a stream says it too", "response.compaction.compacting" in seen and kinds(r)[-1] == "compaction", (seen[-6:], kinds(r)))
 # 5. An app that doesn't ask for it: refused as OpenAI refuses, and nothing summed up behind its back.
 had = len(p.runs()); r = c.responses.create(model=TOOL, input=[user(FIRST)] + [user(page_of_log(n)) for n in range(14)])
