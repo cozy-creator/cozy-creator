@@ -4409,11 +4409,12 @@ mod tests {
                                     _ => break,
                                 }
                             }
+                            let short = short_inv_cmd.lock().unwrap().remove(&g_cmd);
                             if fail_inv_p_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
                             } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
-                            } else if let Some(needs) = short_inv_cmd.lock().unwrap().remove(&g_cmd) {
+                            } else if let Some(needs) = short {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, needs_free_bytes: Some(needs), outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "device_out_of_memory".into(), message: format!("needs {needs}"), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
