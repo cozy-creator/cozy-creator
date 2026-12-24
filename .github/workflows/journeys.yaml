@@ -21,6 +21,10 @@ on:
         description: "Build with marks_patch.py"
         type: string
         default: ""
+      words:
+        description: "Build with words_patch.py"
+        type: string
+        default: ""
       check:
         description: "A SHA to run `commands` on, instead of building and probing"
         type: string
@@ -84,12 +88,16 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           MARKS: ${{ inputs.marks }}
+          WORDS: ${{ inputs.words }}
         run: |
           set -euo pipefail
           # A .wasm run's reply says "completed", which the engine doesn't take: the one word both sides need to finish one.
           sed -i '5080,5110s/terminal: "completed".into()/terminal: "succeeded".into()/' crates/cozy-runtime/src/server.rs; [ "$(grep -c 'terminal: "completed".into()' crates/cozy-runtime/src/server.rs)" = 0 ]
           if [ "$MARKS" = true ]; then
             git fetch -q --depth 1 origin claude/cl-1481-probe && git show FETCH_HEAD:scripts/probe/marks_patch.py > "$RUNNER_TEMP/marks_patch.py" && python3 "$RUNNER_TEMP/marks_patch.py"
+          fi
+          if [ "$WORDS" = true ]; then
+            git fetch -q --depth 1 origin claude/cl-1481-probe && git show FETCH_HEAD:scripts/probe/words_patch.py > "$RUNNER_TEMP/words_patch.py" && python3 "$RUNNER_TEMP/words_patch.py"
           fi
           bash scripts/prepare-securefs.sh --target x86_64-unknown-linux-gnu --out-dir "$GITHUB_WORKSPACE/.vault-helper" --github-env "$GITHUB_ENV"
           set -a; . "$GITHUB_ENV"; set +a
