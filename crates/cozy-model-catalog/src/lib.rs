@@ -345,7 +345,7 @@ mod tests {
             .find(|s| s.name == "face_embedder")
             .expect("face_embedder slot");
         assert!(embedder_slot.required);
-        assert_eq!(embedder_slot.default_ref, Some("fal/auraface@0.1.0"));
+        assert_eq!(embedder_slot.default_ref, Some("fal/auraface@0.1.1"));
         assert_eq!(embedder_slot.needs, None);
 
         let doc = spec.to_package_manifest_json();
@@ -362,7 +362,7 @@ mod tests {
             .find(|m| m["slot"] == "face_embedder")
             .expect("face_embedder model JSON");
         assert_eq!(embedder_json.get("on_demand"), None);
-        assert_eq!(embedder_json["default"], json!("fal/auraface@0.1.0"));
+        assert_eq!(embedder_json["default"], json!("fal/auraface@0.1.1"));
         assert_eq!(embedder_json.get("needs"), None);
     }
 

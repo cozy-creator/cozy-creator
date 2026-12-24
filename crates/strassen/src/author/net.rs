@@ -12,6 +12,8 @@
 
 #[cfg(test)]
 mod broadcast_tests;
+#[cfg(test)]
+mod delta_net_tests;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
