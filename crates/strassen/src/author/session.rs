@@ -24,7 +24,7 @@ use crate::author::pipeline::{
     ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for_with_policy,
 };
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
-use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
+use crate::exec::cuda_backend::attention::{CachedAttention, build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
@@ -1764,21 +1764,35 @@ impl AuthorSession {
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        self.execute_bound_with_parent(graph, inputs, output_bindings, allow_graph_capture, None)
+        self.execute_bound_with_parent(
+            graph,
+            inputs,
+            output_bindings,
+            allow_graph_capture,
+            false,
+            None,
+        )
     }
 
+    /// `goes_on` says that as many tokens follow, which attend to these too: the plans for that are
+    /// built while the GPU computes, so that the next run doesn't wait for them.
     pub(super) fn execute_bound_with_parent(
         &mut self,
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
+        goes_on: bool,
         parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        let attentions = match self.plan_cache.entries.contains_key(&self.executable_key(graph)) {
+        let planned = self.plan_cache.entries.contains_key(&self.executable_key(graph));
+        let mut attentions = match planned && !goes_on {
             true => BTreeSet::new(),
             false => cached_attentions(graph, inputs),
         };
+        if goes_on {
+            attentions.extend(attentions.clone().into_iter().map(CachedAttention::next));
+        }
         if attentions.is_empty() {
             return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent);
         }

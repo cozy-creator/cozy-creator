@@ -1,5 +1,7 @@
 //! Attention over a cached prefix runs at lengths that are a run's inputs, so no planner sees them, and cuDNN wants a plan for each
 //! pair of them. These are built beside the planner; the run finds its plan in cuDNN's cache, or waits there for the build under way.
+//! A prompt read in pieces builds each piece's during the piece before it. They end at multiples of a piece, so every prompt has the
+//! same few, and `cudnn_fe.cpp` keeps them on disk.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +22,13 @@ pub(crate) struct CachedAttention {
     seq_k: i32,
     causal: bool,
     is_f16: bool,
+}
+
+impl CachedAttention {
+    /// That of as many tokens after these.
+    pub(crate) fn next(self) -> Self {
+        Self { seq_k: self.seq_k + self.seq_q, ..self }
+    }
 }
 
 /// Whether `op` decodes a few tokens into its own prefix: `ggml`'s attention runs it, its lengths read on the device.
