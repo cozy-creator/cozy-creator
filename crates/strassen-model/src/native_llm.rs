@@ -263,15 +263,25 @@ pub fn normalize_gguf_kv_json(val: Json) -> Json {
 /// Resolve raw JSON config document (HF `config.json`, component config metadata, or GGUF KV JSON)
 /// from a TensorFS `.cozytensors` checkpoint without reading any weight tensors.
 fn resolve_cozytensors_raw_config(ckpt: &Checkpoint, comp: &CozyComponent) -> Result<Json> {
-    // On `cozytensors/2`, `comp.config` is the authoritative canonical config synthesized by
-    // `tfs migrate-v2` (carrying `cozy_canonical`, `cozy_gguf_canonical`, and Qwen4 QSA/PLE
-    // fields). Read it first so bundled legacy `config.json` / `*.gguf.json` assets cannot shadow
-    // the canonical v2 header config.
+    // On `cozytensors/2`, canonical `comp.config` synthesized by `tfs migrate-v2` (carrying
+    // `cozy_canonical: true`, `cozy_gguf_canonical`, and Qwen4 QSA/PLE fields) or explicit arch
+    // tags takes precedence over legacy `config.json` / `*.gguf.json` assets. Non-canonical v2
+    // components with only auxiliary metadata in `comp.config` fall through to `config.json`.
     if ckpt.header().is_v2() && !comp.config.is_empty() {
         let val = comp
             .config_as::<Json>()
             .map_err(|e| Error::Config(format!("invalid v2 component config: {e}")))?;
-        return Ok(normalize_gguf_kv_json(val));
+        let val = normalize_gguf_kv_json(val);
+        let is_canonical = val
+            .get("cozy_canonical")
+            .and_then(Json::as_bool)
+            == Some(true);
+        let has_arch_tags = config_arch_tags(&val)
+            .into_iter()
+            .any(|tag| !tag.trim().is_empty());
+        if is_canonical || has_arch_tags {
+            return Ok(val);
+        }
     }
 
     let direct_bytes = if let Ok(bytes) = ckpt.asset(&comp.name, "config.json") {
@@ -2111,7 +2121,65 @@ mod tests {
         .unwrap();
         assert_eq!(mounted_v2_gguf.config_json["gguf_values"], json!(true));
 
-        // 3. Unmigrated cozytensors/1 GGUF checkpoint (`.gguf.json` record) reports `gguf_values = true`,
+        // 3. Non-canonical v2 component with only auxiliary metadata in `comp.config` still falls
+        //    back to its `config.json` asset.
+        let cfg_asset = store
+            .put_bytes(
+                &serde_json::to_vec(&json!({
+                    "architectures": ["MockLM"],
+                    "model_type": "mock_lm",
+                    "num_hidden_layers": 1
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let aux_comp = ComponentV2 {
+            component: Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5", "MockLM"),
+                config: Config::from_iter([("custom_note".into(), json!("aux-only"))]),
+                tensors: vec![
+                    make_dummy_tensor("token_embd.weight", 0),
+                    make_dummy_tensor("blk.0.attn_norm.weight", 1),
+                    make_dummy_tensor("output.weight", 2),
+                ],
+                assets: BTreeMap::from([
+                    ("tokenizer.json".into(), tok_ref.clone()),
+                    ("config.json".into(), cfg_asset),
+                ]),
+                config_file: None,
+            },
+            arch: "test.mock_lm/1".into(),
+            groups: BTreeMap::from([(
+                0u32,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk_ref.length,
+                },
+            )]),
+            tensor_groups: vec![0, 0, 0],
+        };
+        let hdr_aux =
+            Header::new_v2(vec![chunk_ref.clone()], None, vec![aux_comp], Metadata::new()).unwrap();
+        let ck_aux = Arc::new(
+            store
+                .checkpoint(&store.put_bytes(&hdr_aux.to_cbor().unwrap()).unwrap())
+                .unwrap(),
+        );
+        let ws_aux = CheckpointWeightStore::new();
+        let mounted_aux = mount_cozytensors_llm_into_store_with_registry(
+            &reg,
+            &ws_aux,
+            "m",
+            &ck_aux,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(mounted_aux.config_json["gguf_values"], json!(false));
+        assert_eq!(mounted_aux.config_json["cozy_canonical"], json!(null));
+
+        // 4. Unmigrated cozytensors/1 GGUF checkpoint (`.gguf.json` record) reports `gguf_values = true`,
         //    while a v1 checkpoint without GGUF metadata reports `false` even with `blk.*` tensor keys
         //    (per cr-526: the checkpoint metadata says which form its values have, never tensor names).
         let gguf_record_ref = store.put_bytes(b"{}").unwrap();

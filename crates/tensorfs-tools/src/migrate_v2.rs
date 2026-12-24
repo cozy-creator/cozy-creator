@@ -2705,7 +2705,11 @@ fn synth_minimax_h3_dit_config(comp: &Component, is_image_only: bool) -> Config 
     if is_image_only {
         out.insert(
             "num_pdd_heads".into(),
-            json!(cfg_u64(&comp.config, &["num_pdd_heads"]).unwrap_or(8)),
+            json!(
+                cfg_u64(&comp.config, &["num_pdd_heads"])
+                    .or_else(|| count_indexed(&shapes, "pdd_proj_out."))
+                    .unwrap_or(6)
+            ),
         );
     }
     out
@@ -3459,7 +3463,7 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
     // `cozy_gguf_canonical` on `comp.config` (e.g. `--base` composition or v2 re-migration)
     // always wins, followed by `comp.gguf_values()` (`.gguf.json` record / GGUF KV in
     // `comp.config`), falling back to `raw` metadata (`!gguf_arch.is_empty()`) without ever
-    // sniffing tensor names (`blk.*`).
+    // sniffing tensor names (`blk.*`) — so pre-#5609 v2 HF headers also stay `false`.
     let is_gguf_canonical = comp
         .config
         .get(GGUF_VALUES)
@@ -3540,14 +3544,20 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
     {
         out.insert("shared_expert_intermediate_size".into(), json!(v));
     }
-    if let Some(v) =
-        cfg_u64(text_cfg, &["hc_count"]).or_else(|| gguf_u64("hyper_connection.count"))
+    if let Some(v) = cfg_u64(
+        text_cfg,
+        &["hc_count", "hyper_connection_count", "num_residual_streams"],
+    )
+    .or_else(|| gguf_u64("hyper_connection.count"))
     {
         out.insert("hc_count".into(), json!(v));
     }
-    if let Some(v) = cfg_u64(text_cfg, &["hc_lowrank", "hyper_connection_lowrank"])
-        .or_else(|| gguf_u64("hyper_connection.low_rank"))
-        .or_else(|| gguf_u64("hyper_connection.lowrank"))
+    if let Some(v) = cfg_u64(
+        text_cfg,
+        &["hc_lowrank", "hyper_connection_lowrank", "hc_bottleneck_dim"],
+    )
+    .or_else(|| gguf_u64("hyper_connection.low_rank"))
+    .or_else(|| gguf_u64("hyper_connection.lowrank"))
     {
         out.insert("hc_lowrank".into(), json!(v));
     }
@@ -3650,8 +3660,28 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
         "mtp_num_hidden_layers",
         "layer_types",
         "layer_is_recurrent",
+        "norm_topk_prob",
         "qsa",
         "ple",
+        "ple_layer_ids",
+        "ple_ngram_size",
+        "ple_heads_per_ngram",
+        "ple_embd_dim",
+        "ple_conv_kernel",
+        "ple_dilation",
+        "ple_layer_multipliers",
+        "ple_head_offsets",
+        "ple_head_vocab_sizes",
+        "qsa_kpool",
+        "indexer_pool_size",
+        "indexer_num_heads",
+        "qsa_indexer_heads",
+        "indexer_head_dim",
+        "qsa_indexer_dim",
+        "sparse_attention_top_k",
+        "qsa_top_k_tokens",
+        "indexer_rotary_dim",
+        "qsa_rotary_dim",
         "rope_parameters",
         "bos_token_id",
         "eos_token_id",
@@ -3776,27 +3806,28 @@ fn synth_autoencoder_kl_config(comp: &Component) -> Config {
             }
         }
     }
-    if !enc_down_ch.is_empty() {
+    let has_enc_blocks = !enc_down_ch.is_empty();
+    if has_enc_blocks {
         let enc: Vec<u64> = enc_down_ch.into_values().collect();
-        out.entry("block_out_channels").or_insert_with(|| json!(enc));
-        if !dec_up_ch.is_empty() {
-            let dec: Vec<u64> = dec_up_ch.into_values().rev().collect();
-            if out.get("block_out_channels") != Some(&json!(dec)) {
-                out.insert("decoder_block_out_channels".into(), json!(dec));
-            }
+        out.insert("block_out_channels".into(), json!(enc));
+    }
+    if !dec_up_ch.is_empty() {
+        let dec: Vec<u64> = dec_up_ch.into_values().rev().collect();
+        if !has_enc_blocks || out.get("block_out_channels") != Some(&json!(dec)) {
+            out.insert("decoder_block_out_channels".into(), json!(dec));
+        } else {
+            out.remove("decoder_block_out_channels");
+        }
+        if !has_enc_blocks && !out.contains_key("block_out_channels") {
+            out.insert("block_out_channels".into(), json!(dec));
         }
     }
-    if shapes.contains_key("bn.running_mean") || shapes.contains_key("bn.running_var") {
-        out.insert("has_batch_norm".into(), json!(true));
-    }
-    if shapes.contains_key("quant_conv.weight") {
-        out.insert("has_quant_conv".into(), json!(true));
-    } else if shapes.keys().any(|k| k.starts_with("encoder.")) {
-        out.entry("has_quant_conv").or_insert_with(|| json!(false));
-    }
-    if shapes.contains_key("post_quant_conv.weight") {
-        out.insert("has_post_quant_conv".into(), json!(true));
-    }
+    let has_bn = shapes.contains_key("bn.running_mean") || shapes.contains_key("bn.running_var");
+    out.insert("has_batch_norm".into(), json!(has_bn));
+    let has_quant_conv = shapes.contains_key("quant_conv.weight");
+    out.insert("has_quant_conv".into(), json!(has_quant_conv));
+    let has_post_quant_conv = shapes.contains_key("post_quant_conv.weight");
+    out.insert("has_post_quant_conv".into(), json!(has_post_quant_conv));
     out
 }
 
@@ -5781,8 +5812,23 @@ mod tests {
         );
         assert_eq!(q4_cfg.get("eos_token_id"), Some(&json!(248044)));
 
-        // 2. HF Qwen3.5 emits `cozy_gguf_canonical: false`, and re-synthesizing after tensor keys
-        //    have been canonicalized to `blk.*` keeps `cozy_gguf_canonical: false` (idempotent).
+        // 1b. Qwen4 GGUF with an MTP head (`block_count = 5`, `nextn_predict_layers = 1`,
+        //     5-entry `compress_ratios`) trims `layer_is_recurrent` to the 4 trunk layers (#5666).
+        let mut raw_qwen4_mtp = raw_qwen4.clone();
+        raw_qwen4_mtp.insert("qwen4exp.block_count".into(), json!(5));
+        raw_qwen4_mtp.insert("qwen4exp.nextn_predict_layers".into(), json!(1));
+        raw_qwen4_mtp.insert("qwen4exp.attention.compress_ratios".into(), json!([0, 0, 0, 16, 16]));
+        let q4_mtp_cfg = synth_qwen_lm_config(COZY_ARCH_QWEN4_LM, &qwen4_comp, &raw_qwen4_mtp);
+        assert_eq!(q4_mtp_cfg.get("num_hidden_layers"), Some(&json!(4)));
+        assert_eq!(q4_mtp_cfg.get("mtp_num_hidden_layers"), Some(&json!(1)));
+        assert_eq!(
+            q4_mtp_cfg.get("layer_is_recurrent"),
+            Some(&json!([true, true, true, false]))
+        );
+
+        // 2. HF Qwen3.5 emits `cozy_gguf_canonical: false`, preserves `rope_parameters.rope_theta`
+        //    (10_000_000.0 per cr-526), and re-synthesizing after tensor keys have been
+        //    canonicalized to `blk.*` keeps `cozy_gguf_canonical: false` (idempotent).
         let raw_hf_qwen35: Config = serde_json::from_value(json!({
             "model_type": "qwen3_5",
             "vocab_size": 248320,
@@ -5791,7 +5837,8 @@ mod tests {
             "num_attention_heads": 32,
             "num_key_value_heads": 8,
             "head_dim": 128,
-            "intermediate_size": 12288
+            "intermediate_size": 12288,
+            "rope_parameters": { "rope_theta": 10000000.0 }
         }))
         .unwrap();
         let hf_comp = Component {
@@ -5807,6 +5854,7 @@ mod tests {
         };
         let q35_cfg = synth_qwen_lm_config(COZY_ARCH_QWEN3_5_LM, &hf_comp, &raw_hf_qwen35);
         assert_eq!(q35_cfg.get("cozy_gguf_canonical"), Some(&json!(false)));
+        assert_eq!(q35_cfg.get("rope_theta"), Some(&json!(10_000_000.0)));
 
         let canonicalized_hf_comp = Component {
             name: "model".into(),
@@ -5825,6 +5873,81 @@ mod tests {
             q35_cfg_resynth.get("cozy_gguf_canonical"),
             Some(&json!(false))
         );
+
+        // 3. Pre-#5609 v2 HF checkpoint (`cozy_canonical: true`, `blk.*` keys, no
+        //    `cozy_gguf_canonical`) must ALSO stay `cozy_gguf_canonical: false`, `--base`
+        //    overrides on `comp.config` always win (cr-526), and flat HF Qwen4 keys
+        //    (`ple_layer_ids`, `qsa_kpool`, etc.) pass through intact.
+        let mut pre5609_v2_cfg = q35_cfg.clone();
+        pre5609_v2_cfg.remove("cozy_gguf_canonical");
+        let pre5609_comp = Component {
+            config: pre5609_v2_cfg.clone(),
+            ..canonicalized_hf_comp.clone()
+        };
+        let pre5609_resynth =
+            synth_qwen_lm_config(COZY_ARCH_QWEN3_5_LM, &pre5609_comp, &pre5609_v2_cfg);
+        assert_eq!(
+            pre5609_resynth.get("cozy_gguf_canonical"),
+            Some(&json!(false))
+        );
+
+        // `--base` composition overrides: HF tensors on GGUF base -> false; GGUF tensors on HF base -> true.
+        let hf_on_gguf_base = Component {
+            config: Config::from_iter([(GGUF_VALUES.into(), json!(false))]),
+            ..qwen4_comp.clone()
+        };
+        assert_eq!(
+            synth_qwen_lm_config(COZY_ARCH_QWEN4_LM, &hf_on_gguf_base, &raw_qwen4)
+                .get(GGUF_VALUES),
+            Some(&json!(false))
+        );
+        let gguf_on_hf_base = Component {
+            config: Config::from_iter([(GGUF_VALUES.into(), json!(true))]),
+            ..hf_comp.clone()
+        };
+        assert_eq!(
+            synth_qwen_lm_config(COZY_ARCH_QWEN3_5_LM, &gguf_on_hf_base, &raw_hf_qwen35)
+                .get(GGUF_VALUES),
+            Some(&json!(true))
+        );
+
+        let flat_hf_qwen4: Config = serde_json::from_str(
+            r#"{
+                "model_type": "qwen4",
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "ple_layer_ids": [1, 3],
+                "ple_layer_multipliers": [101, 203],
+                "ple_head_offsets": [0, 1000],
+                "ple_head_vocab_sizes": [1000, 1000],
+                "qsa_kpool": 16,
+                "indexer_num_heads": 32,
+                "indexer_head_dim": 128,
+                "sparse_attention_top_k": 2048,
+                "indexer_rotary_dim": 64
+            }"#,
+        )
+        .unwrap();
+        let flat_q4_comp = Component {
+            name: "model".into(),
+            class: ClassRef::default(),
+            config: flat_hf_qwen4.clone(),
+            tensors: vec![make_tensor("model.embed_tokens.weight", vec![248320, 2048])],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let flat_q4_out = synth_qwen_lm_config(COZY_ARCH_QWEN4_LM, &flat_q4_comp, &flat_hf_qwen4);
+        assert_eq!(flat_q4_out.get("cozy_gguf_canonical"), Some(&json!(false)));
+        assert_eq!(flat_q4_out.get("ple_layer_ids"), Some(&json!([1, 3])));
+        assert_eq!(flat_q4_out.get("qsa_kpool"), Some(&json!(16)));
+        assert_eq!(flat_q4_out.get("indexer_num_heads"), Some(&json!(32)));
+        assert_eq!(flat_q4_out.get("indexer_head_dim"), Some(&json!(128)));
+        assert_eq!(flat_q4_out.get("sparse_attention_top_k"), Some(&json!(2048)));
+        assert_eq!(flat_q4_out.get("indexer_rotary_dim"), Some(&json!(64)));
     }
 
     #[test]
@@ -5878,6 +6001,24 @@ mod tests {
         assert_eq!(dit_cfg.get("table_keys"), Some(&json!(["t_0", "t_1"])));
         assert_eq!(dit_cfg.get("adaln_tables"), Some(&json!({ "rows": 24 })));
         assert_eq!(dit_cfg.get("final_normalization"), Some(&json!("rms")));
+
+        // MiniMax-H3-Image (`is_image_only = true`): num_pdd_heads defaults to 6 (H3_IMAGE_STEPS),
+        // and infers from `pdd_proj_out.*` when present.
+        let h3_img_default = synth_minimax_h3_dit_config(&dit_comp, true);
+        assert_eq!(h3_img_default.get("audio_in_channels"), Some(&json!(0)));
+        assert_eq!(h3_img_default.get("num_pdd_heads"), Some(&json!(6)));
+        let h3_img_6pdd = Component {
+            name: "transformer".into(),
+            class: ClassRef::default(),
+            config: Config::new(),
+            tensors: (0..6)
+                .map(|i| make_tensor(&format!("pdd_proj_out.{i}.weight"), vec![96, 5376]))
+                .collect(),
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let h3_img_inferred = synth_minimax_h3_dit_config(&h3_img_6pdd, true);
+        assert_eq!(h3_img_inferred.get("num_pdd_heads"), Some(&json!(6)));
 
         // H3 Video VAE 3D (36L, head_dim=64, num_heads=32, rope_theta=100.0, rope_dim_ratio=0.75)
         let vae_3d = Component {
@@ -5965,11 +6106,15 @@ mod tests {
         assert_eq!(biref_plain_cfg.get("out_ref"), Some(&json!(false)));
         assert_eq!(biref_plain_cfg.get("ms_supervision"), Some(&json!(false)));
 
-        // AutoencoderKL: authoritative channel widths, asymmetric decoder blocks, bn & quant flags.
+        // AutoencoderKL: authoritative channel widths (overwriting stale block_out_channels),
+        // asymmetric decoder blocks, and explicit true/false bn & quant flags.
         let aekl = Component {
             name: "vae".into(),
             class: ClassRef::default(),
-            config: Config::from_iter([("in_channels".into(), json!(99))]),
+            config: Config::from_iter([
+                ("in_channels".into(), json!(99)),
+                ("block_out_channels".into(), json!([999])),
+            ]),
             tensors: vec![
                 make_tensor("encoder.conv_in.weight", vec![128, 3, 3, 3]),
                 make_tensor("encoder.down_blocks.0.resnets.0.conv1.weight", vec![128, 128, 3, 3]),
@@ -5996,5 +6141,36 @@ mod tests {
         assert_eq!(aekl_cfg.get("has_batch_norm"), Some(&json!(true)));
         assert_eq!(aekl_cfg.get("has_quant_conv"), Some(&json!(false)));
         assert_eq!(aekl_cfg.get("has_post_quant_conv"), Some(&json!(true)));
+
+        // Decoder-only AutoencoderKL without bn / quant_conv / post_quant_conv must emit
+        // explicit `false` booleans (overwriting stale `true`) and `decoder_block_out_channels`.
+        let dec_only = Component {
+            name: "vae".into(),
+            class: ClassRef::default(),
+            config: Config::from_iter([
+                ("has_batch_norm".into(), json!(true)),
+                ("has_post_quant_conv".into(), json!(true)),
+            ]),
+            tensors: vec![
+                make_tensor("decoder.conv_in.weight", vec![512, 4, 3, 3]),
+                make_tensor("decoder.up_blocks.0.resnets.0.conv1.weight", vec![512, 512, 3, 3]),
+                make_tensor("decoder.up_blocks.1.resnets.0.conv1.weight", vec![128, 512, 3, 3]),
+                make_tensor("decoder.conv_out.weight", vec![3, 128, 3, 3]),
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let dec_only_cfg = synth_autoencoder_kl_config(&dec_only);
+        assert_eq!(
+            dec_only_cfg.get("decoder_block_out_channels"),
+            Some(&json!([128, 512]))
+        );
+        assert_eq!(
+            dec_only_cfg.get("block_out_channels"),
+            Some(&json!([128, 512]))
+        );
+        assert_eq!(dec_only_cfg.get("has_batch_norm"), Some(&json!(false)));
+        assert_eq!(dec_only_cfg.get("has_quant_conv"), Some(&json!(false)));
+        assert_eq!(dec_only_cfg.get("has_post_quant_conv"), Some(&json!(false)));
     }
 }
