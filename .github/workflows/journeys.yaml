@@ -139,6 +139,10 @@ jobs:
           export PROBE_DIR="$RUNNER_TEMP/probe" COZY_MINE="$RUNNER_TEMP/bin/cozy-mine/cozy" COZY_RC="$RUNNER_TEMP/bin/cozy-rc/cozy"
           mkdir -p "$PROBE_DIR"
           "$RUNNER_TEMP/venv/bin/python" "scripts/probe/${{ matrix.script }}.py"
+      - name: Damaged projects (made here, with nobody's work in them)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "damaged-${{ matrix.script }}", path: "${{ runner.temp }}/probe/damaged", if-no-files-found: ignore, retention-days: 5 }
       - name: Logs
         if: always()
         run: |
