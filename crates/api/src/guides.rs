@@ -20,6 +20,7 @@ use crate::{
         hub::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended},
         node,
     },
+    canonical_prompt::resolve_prompt_guide,
     interface::Interface,
     package_manifest::{PromptDialectProfile, dialect_from_tags},
 };
@@ -331,6 +332,21 @@ pub fn find(lineage: &str) -> Option<&'static LineageGuide> {
     all().iter().find(|guide| guide.lineage == canonical)
 }
 
+/// What to write a prompt by for `asked`: a lineage, a built-in model or one of its tools. Its rules are the ones the rewriter on
+/// this computer follows (`resolve_prompt_guide`). A checkpoint's dialect (`sdxl:pony-v6`) keeps its own.
+pub fn for_writing(asked: &str) -> Option<LineageGuide> {
+    let plain = node::plain(asked.trim());
+    let named = plain.strip_prefix("_/").or_else(|| plain.strip_prefix("local/")).unwrap_or(plain);
+    let mut guide = find(named).or_else(|| find(named.split('/').next()?))?.clone();
+    if !guide.lineage.contains(':')
+        && let Some(builtin) = builtins::find(&package_query_for_lineage(&guide.lineage))
+        && let Some(rules) = resolve_prompt_guide(builtin.package, Some(&builtin.interface()))
+    {
+        guide.prompting.rules = rules;
+    }
+    Some(guide)
+}
+
 /// Resolves the canonical official lineage guide for a tool, optional declared family,
 /// and optional default model reference.
 pub fn for_tool(
@@ -621,6 +637,33 @@ mod tests {
         "kandinsky-6",
         "hy-nomas",
     ];
+
+    /// Someone writing the whole prompt has what the rewriter is given, word for word, for a model or one of its tools.
+    #[test]
+    fn a_guide_to_write_by_is_the_rewriters_own() {
+        let h3 = include_str!("../../models/minimax-h3/PROMPT_GUIDE.md");
+        let image = include_str!("../../models/minimax-h3/PROMPT_GUIDE_IMAGE.md");
+        let p_h3 = include_str!("../../models/minimax-h3/PROMPT_GUIDE_PH3.md");
+        for (asked, own) in [
+            ("minimax-h3", h3),
+            ("minimax-h3/generate", h3),
+            ("_/minimax-h3/edit@0.17.0", h3),
+            ("minimax-h3-image", image),
+            ("p-h3-image/image", p_h3),
+            ("flux.3-klein/image", include_str!("../../models/flux-3-klein/PROMPT_GUIDE.md")),
+            ("qwen-image-2", include_str!("../../models/qwen-image-2/PROMPT_GUIDE.md")),
+        ] {
+            assert_eq!(for_writing(asked).unwrap().prompting.rules, own.trim(), "{asked}");
+        }
+        for builtin in builtins::all() {
+            let Some(guide) = for_writing(builtin.package).filter(|guide| !guide.lineage.contains(':')) else { continue };
+            assert_eq!(Some(guide.prompting.rules), resolve_prompt_guide(builtin.package, Some(&builtin.interface())), "{}", builtin.package);
+        }
+        // Auto routing and a workflow's `guide` still read the short rules, and a checkpoint's dialect keeps its own.
+        assert_ne!(find("minimax-h3").unwrap().prompting.rules, h3.trim());
+        assert_eq!(for_writing("sdxl:pony-v6").as_ref(), find("sdxl:pony-v6"));
+        assert_eq!(for_writing("acme/widget"), None);
+    }
 
     #[test]
     fn manifest_derived_registry_contains_all_unique_lineages() {
