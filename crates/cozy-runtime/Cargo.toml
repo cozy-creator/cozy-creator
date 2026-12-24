@@ -61,6 +61,7 @@ birefnet = { path = "../models/birefnet" }
 character-workflow = { path = "../workflows/character" }
 flux-3-klein = { path = "../models/flux-3-klein" }
 minimax-h3 = { path = "../models/minimax-h3" }
+prompt-enhancer = { path = "../models/prompt-enhancer" }
 qwen-image-2 = { path = "../models/qwen-image-2" }
 qwen-lm = { path = "../models/qwen-lm" }
 relayvsr = { path = "../models/relayvsr" }

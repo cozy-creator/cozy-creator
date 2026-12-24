@@ -297,7 +297,12 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
                 "auto" | "default" => Ok(None),
                 "off" | "raw" | "none" => Ok(Some("off".to_owned())),
                 "native" | "official" => Ok(Some(lower)),
-                "qwen4" | "qwen-4" => Ok(Some("qwen4".to_owned())),
+                "qwen4" | "qwen-4" | "_/prompt-enhancer/enhance" | "prompt-enhancer/enhance" => {
+                    Ok(Some("qwen4".to_owned()))
+                }
+                _ if matches!(EnhancerMode::parse_lenient(trimmed), Some(EnhancerMode::Custom(_))) => {
+                    Ok(Some(trimmed.to_owned()))
+                }
                 _ => Err(refused(&json!(raw))),
             }
         }

@@ -72,7 +72,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
                 assert_eq!(payload["prompt"]["references"][0]["key"], json!("Performer"), "{said}: {payload}");
                 assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
             } else {
-                assert!(target.contains("qwen4/ask"), "{said}: {target}");
+                assert!(target.contains("prompt-enhancer/enhance"), "{said}: {target}");
                 assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");
             }
             api.down().await.unwrap();
@@ -152,6 +152,7 @@ fn a_render_asked_again_joins_only_its_own_take() {
         let refused = asked(&api, &project, json!({"rewriter": "qwen/qwen3.5-9b"})).await.unwrap_err();
         assert!(refused.message.starts_with("rewriter is off, qwen4, native or null, not \"qwen/qwen3.5-9b\""), "{}", refused.message);
         assert!(asked(&api, &project, json!({"rewriter": "official"})).await.is_ok());
+        assert!(asked(&api, &project, json!({"rewriter": "acme/my-enhancer/enhance"})).await.is_ok());
         api.down().await.unwrap();
     });
 }

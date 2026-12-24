@@ -409,6 +409,15 @@ impl Drop for CalciferRunGuard {
     }
 }
 
+/// Outcome of an internal JSON package call (`vlm::run_json_call`), preserving the executing
+/// machine and whether this call provisioned a new rental even on terminal run failure so
+/// `--on new` callers can reuse the newly rented pod instead of double-renting (`cl-1496`).
+pub(crate) struct JsonCallOutcome {
+    pub result: Result<Value, Error>,
+    pub executed_machine: Option<String>,
+    pub rented_new: bool,
+}
+
 /// A question put to a VLM: its run, followed to its end. Dropped before that, the run is canceled.
 struct Asked {
     guard: CalciferRunGuard,
@@ -420,8 +429,33 @@ struct Asked {
 }
 
 impl Asked {
-    /// Completed raw response text + `finish_reason` from the settled run result.
-    async fn complete(mut self) -> Result<ChatCompletion, Error> {
+    fn execution_facts(&self) -> (Option<String>, bool) {
+        let (calcifer, id) = (&self.guard.api.calcifer, self.guard.id.as_str());
+        let row = calcifer
+            .run_store(id)
+            .and_then(|store| store.run(id))
+            .ok()
+            .flatten();
+        let machine = self
+            .run
+            .machine
+            .clone()
+            .or_else(|| row.as_ref().and_then(|r| r.machine.clone()));
+        let rented_new = row
+            .as_ref()
+            .is_some_and(|r| r.wants == "new" || r.wants.starts_with("new:"));
+        (machine, rented_new)
+    }
+
+    /// Awaits terminal completion and returns the settled run's JSON result document.
+    async fn result_value(self) -> Result<Value, Error> {
+        self.into_json_call_outcome().await?.result
+    }
+
+    /// Awaits terminal completion and returns [`JsonCallOutcome`], preserving `executed_machine`
+    /// and `rented_new` even when the run ends in `Failed`/`Canceled` so `--on new` callers do not
+    /// double-rent a second GPU pod (`cl-1496`).
+    async fn into_json_call_outcome(mut self) -> Result<JsonCallOutcome, Error> {
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
                 received = self.tail.recv() => received,
@@ -451,20 +485,35 @@ impl Asked {
             }
         }
         self.guard.ended = true;
+        let (executed_machine, rented_new) = self.execution_facts();
         if self.run.status != Status::Completed {
             let said = self
                 .run
                 .reason
                 .as_ref()
                 .map(|reason| reason.message.clone());
-            return Err(Error::new(
-                Kind::Unavailable,
-                "vlm_run_failed",
-                said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
-            ));
+            return Ok(JsonCallOutcome {
+                result: Err(Error::new(
+                    Kind::Unavailable,
+                    "vlm_run_failed",
+                    said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
+                )),
+                executed_machine,
+                rented_new,
+            });
         }
-        let raw_text = extract_qwen_result_text(self.run.result.as_ref()).unwrap_or_default();
-        let finish_reason = extract_qwen_finish_reason(self.run.result.as_ref());
+        Ok(JsonCallOutcome {
+            result: Ok(self.run.result.unwrap_or(Value::Null)),
+            executed_machine,
+            rented_new,
+        })
+    }
+
+    /// Completed raw response text + `finish_reason` from the settled run result.
+    async fn complete(self) -> Result<ChatCompletion, Error> {
+        let result = self.result_value().await?;
+        let raw_text = extract_qwen_result_text(Some(&result)).unwrap_or_default();
+        let finish_reason = extract_qwen_finish_reason(Some(&result));
         Ok(ChatCompletion {
             raw_text,
             finish_reason,
@@ -752,6 +801,57 @@ fn build_vlm_input(
     input
 }
 
+/// Invokes a composable Cozy package target (such as `_/prompt-enhancer/enhance` or a custom
+/// third-party `.wasm` prompt enhancer) through Calcifer's unified placement, speculative idle
+/// gating, `preparing: true` retry loop, and cancel-on-drop guard, returning its settled JSON
+/// result document and executing machine name (`cl-1496`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_json_call(
+    api: &Arc<Api>,
+    project_id: Option<&str>,
+    on: &[On],
+    hub: &str,
+    agreed: Option<&Agreed>,
+    rent_for_jobs: Option<&[crate::rentals::Placing]>,
+    target: &str,
+    input: Map<String, Value>,
+    priority: ::api::machine::RequestPriority,
+    allow_rent: bool,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<JsonCallOutcome, Error> {
+    if is_canceled(cancel.as_ref()) {
+        return Err(Error::new(
+            Kind::Conflict,
+            "canceled",
+            "Request was canceled.",
+        ));
+    }
+    ::api::config::check_retired_vlm_env()?;
+    let hub = if hub.trim().is_empty() {
+        crate::runs::hub(api, "")
+    } else {
+        hub.to_owned()
+    };
+    let asked = submit_internal_run(
+        api,
+        project_id,
+        on,
+        &hub,
+        agreed,
+        rent_for_jobs,
+        target,
+        input,
+        Vec::new(),
+        Vec::new(),
+        true,
+        priority,
+        allow_rent,
+        cancel,
+    )
+    .await?;
+    asked.into_json_call_outcome().await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ask_calcifer_run(
     api: &Arc<Api>,
@@ -791,8 +891,43 @@ async fn ask_calcifer_run(
     }
 
     let input = build_vlm_input(target, image_digests, &req);
+    submit_internal_run(
+        api,
+        project_id,
+        on,
+        hub,
+        agreed,
+        None,
+        target,
+        input,
+        vec![format!("model.model={checkpoint}")],
+        loras.to_vec(),
+        req.plain,
+        req.priority,
+        req.allow_rent,
+        req.cancel,
+    )
+    .await
+}
 
-    let mut effective_on: Vec<On> = if req.allow_rent {
+#[allow(clippy::too_many_arguments)]
+async fn submit_internal_run(
+    api: &Arc<Api>,
+    project_id: Option<&str>,
+    on: &[On],
+    hub: &str,
+    agreed: Option<&Agreed>,
+    rent_for_jobs: Option<&[crate::rentals::Placing]>,
+    target: &str,
+    input: Map<String, Value>,
+    terms: Vec<String>,
+    loras: Vec<String>,
+    plain: bool,
+    priority: ::api::machine::RequestPriority,
+    allow_rent: bool,
+    mut cancel: Option<watch::Receiver<bool>>,
+) -> Result<Asked, Error> {
+    let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
     } else {
         on.iter()
@@ -800,7 +935,7 @@ async fn ask_calcifer_run(
             .cloned()
             .collect()
     };
-    if req.priority.is_speculative() {
+    if priority.is_speculative() {
         // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
         // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
         // placement to already-ready, currently idle machines (running == 0).
@@ -844,17 +979,16 @@ async fn ask_calcifer_run(
         on: effective_on,
         hub: hub.to_owned(),
         input: Some(input),
-        terms: vec![format!("model.model={checkpoint}")],
-        loras: loras.to_vec(),
+        terms,
+        loras,
         project: project_id.map(str::to_owned),
-        agreed: if req.allow_rent { agreed.cloned() } else { None },
+        agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
-        plain: req.plain,
+        plain,
         ..Default::default()
     };
 
     let mut stop = api.stop_signal();
-    let mut cancel = req.cancel;
     let mut prepare_state = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
 
     let (submitted, guard, tail) = loop {
@@ -877,14 +1011,20 @@ async fn ask_calcifer_run(
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
+        if allow_rent
+            && matches!(ask.on.as_slice(), [On::New(_)])
+            && let Some(jobs) = rent_for_jobs.filter(|j| !j.is_empty())
+        {
+            crate::runs::keep_auto_jobs(api, project_id, &key, jobs).await?;
+        }
         // Owner decision (2026-12-17, xs-262; 2026-12-18, cl-1426): live user-blocked VLM requests
         // run at `RequestPriority::Interactive`; speculative drafting prep is gated above to idle
         // ready machines (no rentals, no busy GPUs) and sent on the wire as `Background` so
         // pre-#4909 remote GPU engines accept the batch JSON without serde unknown-variant errors.
-        let wire_priority = if req.priority.is_speculative() {
+        let wire_priority = if priority.is_speculative() {
             ::api::machine::RequestPriority::Background
         } else {
-            req.priority
+            priority
         };
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
         let (owner, ask) = (api.clone(), ask.clone());

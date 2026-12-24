@@ -769,6 +769,7 @@ pub(super) async fn enhance_asset(
                 on: asked.on,
                 hub,
                 agreed: None,
+                rent_for_jobs: Vec::new(),
                 speculative: asked.speculative,
                 force: asked.force,
                 hard_fail: false,
@@ -780,7 +781,7 @@ pub(super) async fn enhance_asset(
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
+        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,
@@ -888,7 +889,7 @@ mod tests {
                 doc: &doc, own: Some(3), lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
             };
             let sent = compile_project_prompt(&call).unwrap().unwrap();
-            let key = sent.cache_key(EDIT, EnhancerMode::Qwen4, "same");
+            let key = sent.cache_key(EDIT, &EnhancerMode::Qwen4, "same");
             (stand[3].basis.clone().unwrap(), key, serde_json::to_value(&sent).unwrap())
         };
         let guided = |plate: &str, mode: &str| ask(json!({"prompt": ASKED, "plate": plate, "edit": mode}));

@@ -135,6 +135,8 @@ impl PluginRegistry {
             .expect("built-in minimax_h3_image EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::p_h3_image_package())
             .expect("built-in p_h3_image EntrypointPackage registration must never collide");
+        reg.register_package(prompt_enhancer::package())
+            .expect("built-in prompt_enhancer EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen3_5_package())
             .expect("built-in qwen3.5 EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen3_package())
@@ -1689,6 +1691,8 @@ impl PluginHost {
         &self,
         id_or_family: &str,
         call: PreparedPluginCall,
+        invoke_inputs: &BTreeMap<String, executor_api::InputFile>,
+        spool_dir: Option<&Path>,
         run_ctx: &mut HostRunCtx<'_>,
     ) -> Result<AppOutputs> {
         let pkg = self.registry.resolve_for_application(id_or_family, &call.prepare_meta.application).ok_or_else(|| {
@@ -1733,6 +1737,18 @@ impl PluginHost {
             Arc::clone(&cancel_token),
         );
         let fallback_te = strassen_model::NullTextEncoder;
+        let staged = staged_inputs_from_invoke(invoke_inputs);
+        let mut extra_resources: BTreeMap<String, Arc<dyn Any + Send + Sync>> = BTreeMap::new();
+        extra_resources.insert(
+            strassen_model::STAGED_INPUTS_RESOURCE_KEY.to_owned(),
+            Arc::new(staged),
+        );
+        if let Some(spool) = spool_dir {
+            extra_resources.insert(
+                strassen_model::SPOOL_DIR_RESOURCE_KEY.to_owned(),
+                Arc::new(spool.to_path_buf()),
+            );
+        }
         let mut env = InvocationEnv::new(
             Arc::clone(&engine),
             &weights,
@@ -1757,7 +1773,7 @@ impl PluginHost {
             env = env.with_wait_permit(permit);
         }
 
-        let run_res = host.run_entrypoint(
+        let run_res = host.run_entrypoint_with_resources(
             &mut env,
             self.registry.operations(),
             target_pkg,
@@ -1765,6 +1781,7 @@ impl PluginHost {
             expected_hash,
             &call.hints,
             Default::default(),
+            &extra_resources,
         );
         drop(env);
 
@@ -1951,7 +1968,8 @@ impl PluginHost {
             .build_mount_plan(&load_weights, &call.hints)
             .map_err(model_error_to_strassen)?
         else {
-            return self.execute_weightless(id_or_family, call, run_ctx);
+            let empty_inputs = BTreeMap::new();
+            return self.execute_weightless(id_or_family, call, &empty_inputs, None, run_ctx);
         };
 
         #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -3988,6 +4006,34 @@ mod tests {
         assert!(
             Arc::ptr_eq(&selected_tok2, &te_tok2),
             "SlotRole::TextEncoder tokenizer_2 must beat lexicographically earlier Companion slot"
+        );
+    }
+
+    #[test]
+    fn prompt_enhancer_is_registered_weightless_and_matches_llm_child_schema_hashes() {
+        let reg = PluginRegistry::default_builtin();
+        let pkg = reg
+            .resolve("_/prompt-enhancer")
+            .expect("_/prompt-enhancer must be registered in PluginRegistry::default_builtin()");
+        assert!(pkg.is_weightless(), "_/prompt-enhancer must be weightless (0 GPU lease)");
+        assert_eq!(pkg.spec().slots.len(), 0);
+        let ep = pkg.spec().entrypoint("enhance").unwrap();
+        assert_eq!(ep.accelerator, Some(false));
+        assert!(ep.ephemeral);
+        assert!(ep.no_enhance);
+        let caps = pkg.spec().entrypoint_capabilities("enhance");
+        assert!(caps.ephemeral_outputs);
+        assert!(caps.is_interactive());
+
+        // Child schema hashes computed by prompt-enhancer MUST match qwen_lm's exact registered
+        // Operation schema hashes bit-for-bit so Engine::calls schema verification never drifts.
+        assert_eq!(
+            prompt_enhancer::qwen4_ask_schema_hash(),
+            qwen_lm::qwen4_ops::ASK.schema_hash()
+        );
+        assert_eq!(
+            prompt_enhancer::qwen3_5_ask_schema_hash(),
+            qwen_lm::qwen3_5_ops::ASK.schema_hash()
         );
     }
 }
