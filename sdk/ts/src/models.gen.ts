@@ -54,6 +54,7 @@ export type ModelTarget =
   | "anima/image"
   | "anima/quantize"
   | "birefnet/remove_background"
+  | "casting/plan"
   | "face-identity/extract_faces"
   | "face-identity/refine_faces"
   | "face-identity/swap_face"
@@ -155,6 +156,9 @@ export const MODEL_TARGETS = {
   },
   birefnet: {
     remove_background: "birefnet/remove_background",
+  },
+  casting: {
+    plan: "casting/plan",
   },
   face_identity: {
     extract_faces: "face-identity/extract_faces",
@@ -341,6 +345,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     summary: "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.",
     runtime: "strassen",
     output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "casting/plan": {
+    target: "casting/plan",
+    package: "casting",
+    function: "plan",
+    title: "Casting",
+    summary: "Find visual cues for two to four performers in an edit plate. Return one observation per source in the given order.",
+    runtime: "strassen",
+    output: "multi",
     internal: false,
     aliases: [],
   },
@@ -1380,6 +1395,14 @@ export interface BirefnetRemoveBackgroundRequest {
   image: ModelMediaInput;
   output_mode?: "rgba" | "white" | "mask";
   output_format?: "webp" | "png";
+}
+
+/** Request payload for `casting/plan`: Find visual cues for two to four performers in an edit plate. Return one observation per source in the given order. */
+export interface CastingPlanRequest {
+  /** The exact clip to edit, already trimmed. */
+  plate: ModelMediaInput;
+  /** Distinct source performer descriptions in the caller's fixed replacement order. */
+  roles: string[];
 }
 
 /** Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits. */
@@ -2471,6 +2494,7 @@ export interface ModelRequestMap {
   "anima/image": AnimaImageRequest;
   "anima/quantize": AnimaQuantizeRequest;
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
+  "casting/plan": CastingPlanRequest;
   "face-identity/extract_faces": FaceIdentityExtractFacesRequest;
   "face-identity/refine_faces": FaceIdentityRefineFacesRequest;
   "face-identity/swap_face": FaceIdentitySwapFaceRequest;
@@ -2609,6 +2633,9 @@ export interface CozyModels {
   };
   readonly birefnet: {
     readonly remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
+  readonly casting: {
+    readonly plan: <TJson = JsonValue>(input: CastingPlanRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly face_identity: {
     readonly extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2762,6 +2789,9 @@ export function createModels(client: CozyClient): CozyModels {
     },
     birefnet: {
       remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("birefnet/remove_background", { ...options, input: toRawInput(input) }),
+    },
+    casting: {
+      plan: <TJson = JsonValue>(input: CastingPlanRequest, options?: ModelCallOptions) => client.run<TJson>("casting/plan", { ...options, input: toRawInput(input) }),
     },
     face_identity: {
       extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/extract_faces", { ...options, input: toRawInput(input) }),

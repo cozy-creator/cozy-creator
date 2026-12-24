@@ -140,6 +140,8 @@ impl PluginRegistry {
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
         reg.register_package(upscale_dat2::package())
             .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
+        reg.register_package(casting_workflow::package())
+            .expect("built-in casting EntrypointPackage registration must never collide");
         reg
     }
 

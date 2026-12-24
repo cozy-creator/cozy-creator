@@ -43,4 +43,6 @@ packages! {
     qwen3_5,
     qwen3_6,
     qwen4,
+    #[path = "../packages/casting.rs"]
+    casting,
 }
