@@ -452,6 +452,16 @@ fn child_choices(
     }).collect()
 }
 
+/// A native child in another package must not inherit an unrelated parent
+/// slot just because both export the same function and parameter names.
+fn external_choices(
+    models: &[stored::ModelChoice], package: &str, interface: &Value, function: &str,
+) -> Vec<stored::ModelChoice> {
+    let scope = format!("{package}/");
+    let targeted: Vec<_> = models.iter().filter(|c| c.parameter.starts_with(&scope)).cloned().collect();
+    child_choices(&targeted, package, interface, function)
+}
+
 /// The root's own go to `Publisher::grants` as sent. For a same-package child, bare choices
 /// belong to the root, except where native promotion explicitly maps a slot to that child.
 fn predicted_choices(
@@ -2570,6 +2580,8 @@ impl Runs {
         let external = !application.is_empty() && generation.application != application;
         let (installed, child_source, child_application) = if parent_is_wasm || external {
             if !parent_is_wasm && (generation.package != caller_run.invocation.package
+                || generation.identity != caller_run.invocation.generation
+                || generation.application != caller_run.invocation.module
                 || !crate::calls::native_children(&generation, Some(&caller_run.invocation.entrypoint))
                     .contains(&(application, entrypoint)))
             {
@@ -2614,7 +2626,11 @@ impl Runs {
             entrypoint: entrypoint.into(),
             input,
             inputs,
-            models: child_choices(&context.models, &installed.package, &callee_interface, entrypoint),
+            models: if external && !parent_is_wasm {
+                external_choices(&context.models, &installed.package, &callee_interface, entrypoint)
+            } else {
+                child_choices(&context.models, &installed.package, &callee_interface, entrypoint)
+            },
             attention_kernel: context.attention_kernel,
             attention_capture: context.attention_capture,
             verify_plan: context.verify_plan,

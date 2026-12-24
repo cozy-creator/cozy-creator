@@ -1391,6 +1391,7 @@ pub(crate) fn native_children(
         Default::default()
     }
 }
+
 fn invocables(
     generation: &crate::catalog::Generation,
     application: &str,
