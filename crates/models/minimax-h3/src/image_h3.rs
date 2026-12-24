@@ -425,26 +425,148 @@ pub fn h3_image_sigmas_f32() -> [f32; H3_IMAGE_STEPS + 1] {
 }
 
 pub fn h3_image_adaln_table_layout() -> Result<AdalnTableLayout> {
-    let (mut timesteps, mut block_keys, mut seen) = (Vec::new(), Vec::new(), Vec::new());
-    let bits_of = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
-    for t in h3_image_timesteps() {
-        for (ts, tag) in [
-            (t, H3_IMAGE_TAG),
-            (t, H3_IMAGE_TEXT_TAG),
-            (H3_IMAGE_NOISE_AUG, H3_IMAGE_TAG),
-        ] {
-            let b = bits_of(ts);
-            let t_row = match timesteps.iter().position(|&x| bits_of(x) == b) {
-                Some(idx) => idx,
-                None => { timesteps.push(ts); timesteps.len() - 1 }
-            };
-            if !seen.contains(&(b, tag)) {
-                seen.push((b, tag));
-                block_keys.push((t_row, tag));
+    Ok(AdalnTableLayout::from_dual_schedule(
+        &h3_image_timesteps(),
+        &[],
+        Some(H3_IMAGE_NOISE_AUG),
+        None,
+    )?)
+}
+
+/// Shared packed-image sequence core produced by [`build_h3_packed_image_layout`] for both
+/// `minimax-h3-image` (no audio tokens) and `p-h3-image` (coupled dummy stereo audio tokens).
+#[derive(Debug, Clone, PartialEq)]
+pub struct H3PackedImageLayoutCore {
+    pub position_ids: Vec<[f64; 3]>,
+    pub token_tags: Vec<u8>,
+    pub text_len: usize,
+    pub ref_rows: usize,
+    pub audio_rows: usize,
+    pub target_rows: usize,
+    pub total_tokens: usize,
+}
+
+/// Unified checked packed-image layout builder shared by `minimax-h3-image` and `p-h3-image`,
+/// supporting optional per-reference `(patch_row_off, patch_col_off)` sub-rectangle RoPE offsets
+/// and optional coupled dummy audio `(channels, latents_per_channel)` tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn build_h3_packed_image_layout(
+    label: &str,
+    text_tags: &[u8],
+    max_text_tag: u8,
+    ref_specs: &[(u32, u32, Option<(u32, u32)>)],
+    max_pictures: usize,
+    patch_hw: (u32, u32),
+    target_latent_h: u32,
+    target_latent_w: u32,
+    dummy_audio: Option<(usize, usize)>,
+) -> Result<H3PackedImageLayoutCore> {
+    if text_tags.is_empty() || text_tags.iter().any(|&t| t > max_text_tag) {
+        return Err(MinimaxH3Error::InvalidRequest(format!("invalid {label} text_tags")));
+    }
+    if ref_specs.len() > max_pictures {
+        return Err(MinimaxH3Error::InvalidRequest(format!(
+            "{label} supports at most {max_pictures} references, got {}",
+            ref_specs.len()
+        )));
+    }
+    let (ph, pw) = patch_hw;
+    if target_latent_h == 0
+        || target_latent_w == 0
+        || !target_latent_h.is_multiple_of(ph)
+        || !target_latent_w.is_multiple_of(pw)
+    {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "{label} target latent grid ({target_latent_h}x{target_latent_w}) must be positive even multiples"
+        )));
+    }
+    let mut ref_rows = 0usize;
+    for &(rh, rw, _) in ref_specs {
+        if rh == 0 || rw == 0 || !rh.is_multiple_of(ph) || !rw.is_multiple_of(pw) {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "{label} reference latent grid ({rh}x{rw}) must be positive even multiples"
+            )));
+        }
+        let r_rows = usize::try_from(rh / ph)
+            .ok()
+            .and_then(|h| usize::try_from(rw / pw).ok().and_then(|w| h.checked_mul(w)))
+            .ok_or_else(|| {
+                MinimaxH3Error::Geometry(format!("{label} reference latent grid ({rh}x{rw}) overflows usize"))
+            })?;
+        ref_rows = ref_rows
+            .checked_add(r_rows)
+            .ok_or_else(|| MinimaxH3Error::Geometry(format!("{label} reference rows overflow usize")))?;
+    }
+    let texts = text_tags.len();
+    let audio_rows = dummy_audio.map_or(0, |(ch, lats)| ch * lats);
+    let target_rows = usize::try_from(target_latent_h / ph)
+        .ok()
+        .and_then(|h| usize::try_from(target_latent_w / pw).ok().and_then(|w| h.checked_mul(w)))
+        .ok_or_else(|| {
+            MinimaxH3Error::Geometry(format!(
+                "{label} target latent grid ({target_latent_h}x{target_latent_w}) overflows usize"
+            ))
+        })?;
+    let total_tokens = texts
+        .checked_add(ref_rows)
+        .and_then(|v| v.checked_add(audio_rows))
+        .and_then(|v| v.checked_add(target_rows))
+        .ok_or_else(|| MinimaxH3Error::Geometry(format!("{label} total_tokens overflows usize")))?;
+    const MAX_H3_IMAGE_PACKED_TOKENS: usize = 4_000_000;
+    if total_tokens > MAX_H3_IMAGE_PACKED_TOKENS {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "{label} total_tokens ({total_tokens}) exceeds bound {MAX_H3_IMAGE_PACKED_TOKENS}"
+        )));
+    }
+    let mut position_ids = vec![[0.0f64; 3]; total_tokens];
+    for (i, slot) in position_ids.iter_mut().enumerate().take(texts) {
+        slot[0] = i as f64;
+    }
+    let (mut cursor, mut time) = (texts, texts as f64);
+    for &(rh, rw, offset) in ref_specs {
+        let grid = match offset {
+            Some((ro, co)) => crate::ref2va::subrect_frame_position_grid(
+                rh, rw, ro, co, target_latent_h, target_latent_w, ph, pw,
+            ),
+            None => frame_position_grid(rh, rw, ph, pw).0,
+        };
+        for &(hv, wv) in &grid {
+            position_ids[cursor] = [time, hv, wv];
+            cursor += 1;
+        }
+        time += 1.0;
+    }
+    let audio_start = cursor;
+    let video_start = audio_start + audio_rows;
+    let (target_grid, width_grid) = frame_position_grid(target_latent_h, target_latent_w, ph, pw);
+    if let Some((audio_channels, audio_latents)) = dummy_audio {
+        let w_left = width_grid.first().copied().unwrap_or(0.0);
+        let w_right = width_grid.last().copied().unwrap_or(w_left);
+        for ch in 0..audio_channels {
+            let w_coord = if ch == 0 { w_left } else { w_right };
+            let base = audio_start + ch * audio_latents;
+            for i in 0..audio_latents {
+                position_ids[base + i] = [time + i as f64, 0.0, w_coord];
             }
         }
     }
-    Ok(AdalnTableLayout::new(timesteps, block_keys)?)
+    for (idx, &(hv, wv)) in target_grid.iter().enumerate() {
+        position_ids[video_start + idx] = [time, hv, wv];
+    }
+    let mut token_tags = vec![H3_IMAGE_TAG; total_tokens];
+    token_tags[..texts].copy_from_slice(text_tags);
+    if audio_rows > 0 {
+        token_tags[audio_start..video_start].fill(crate::H3_AUDIO_TAG);
+    }
+    Ok(H3PackedImageLayoutCore {
+        position_ids,
+        token_tags,
+        text_len: texts,
+        ref_rows,
+        audio_rows,
+        target_rows,
+        total_tokens,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -478,86 +600,26 @@ pub fn build_h3_image_packed_layout_with_offsets(
     target_latent_h: u32,
     target_latent_w: u32,
 ) -> Result<H3ImagePackedLayout> {
-    if text_tags.is_empty() || text_tags.iter().any(|&t| t > H3_IMAGE_TEXT_TAG) {
-        return Err(MinimaxH3Error::InvalidRequest("invalid minimax-h3-image text_tags".into()));
-    }
-    if ref_specs.len() > H3_IMAGE_MAX_PICTURES {
-        return Err(MinimaxH3Error::InvalidRequest(format!(
-            "minimax-h3-image supports at most {H3_IMAGE_MAX_PICTURES} references, got {}",
-            ref_specs.len()
-        )));
-    }
-    let (ph, pw) = (H3_IMAGE_PATCH_SIZE[1], H3_IMAGE_PATCH_SIZE[2]);
-    if target_latent_h == 0 || target_latent_w == 0
-        || !target_latent_h.is_multiple_of(ph) || !target_latent_w.is_multiple_of(pw)
-    {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "target latent grid ({target_latent_h}x{target_latent_w}) must be positive even multiples"
-        )));
-    }
-    let mut reference_rows = 0usize;
-    for &(rh, rw, _) in ref_specs {
-        if rh == 0 || rw == 0 || !rh.is_multiple_of(ph) || !rw.is_multiple_of(pw) {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "reference latent grid ({rh}x{rw}) must be positive even multiples"
-            )));
-        }
-        let r_rows = usize::try_from(rh / ph)
-            .ok()
-            .and_then(|h| usize::try_from(rw / pw).ok().and_then(|w| h.checked_mul(w)))
-            .ok_or_else(|| {
-                MinimaxH3Error::Geometry(format!("reference latent grid ({rh}x{rw}) overflows usize"))
-            })?;
-        reference_rows = reference_rows
-            .checked_add(r_rows)
-            .ok_or_else(|| MinimaxH3Error::Geometry("total reference rows overflow usize".into()))?;
-    }
-    let texts = text_tags.len();
-    let target_rows = usize::try_from(target_latent_h / ph)
-        .ok()
-        .and_then(|h| usize::try_from(target_latent_w / pw).ok().and_then(|w| h.checked_mul(w)))
-        .ok_or_else(|| {
-            MinimaxH3Error::Geometry(format!(
-                "target latent grid ({target_latent_h}x{target_latent_w}) overflows usize"
-            ))
-        })?;
-    let total_tokens = texts
-        .checked_add(reference_rows)
-        .and_then(|v| v.checked_add(target_rows))
-        .ok_or_else(|| MinimaxH3Error::Geometry("packed layout total_tokens overflows usize".into()))?;
-    const MAX_H3_IMAGE_PACKED_TOKENS: usize = 4_000_000;
-    if total_tokens > MAX_H3_IMAGE_PACKED_TOKENS {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "packed layout total_tokens ({total_tokens}) exceeds bound {MAX_H3_IMAGE_PACKED_TOKENS}"
-        )));
-    }
-    let mut position_ids = vec![[0.0f64; 3]; total_tokens];
-    for (i, slot) in position_ids.iter_mut().enumerate().take(texts) { slot[0] = i as f64; }
-    let (mut cursor, mut time) = (texts, texts as f64);
-    for &(rh, rw, offset) in ref_specs {
-        let grid = match offset {
-            Some((ro, co)) => crate::ref2va::subrect_frame_position_grid(
-                rh, rw, ro, co, target_latent_h, target_latent_w, ph, pw,
-            ),
-            None => frame_position_grid(rh, rw, ph, pw).0,
-        };
-        for &(hv, wv) in &grid { position_ids[cursor] = [time, hv, wv]; cursor += 1; }
-        time += 1.0;
-    }
-    let (target_grid, _) = frame_position_grid(target_latent_h, target_latent_w, ph, pw);
-    for &(hv, wv) in &target_grid { position_ids[cursor] = [time, hv, wv]; cursor += 1; }
-    let mut token_tags = Vec::with_capacity(total_tokens);
-    token_tags.extend_from_slice(text_tags);
-    token_tags.resize(total_tokens, H3_IMAGE_TAG);
+    let core = build_h3_packed_image_layout(
+        "minimax-h3-image",
+        text_tags,
+        H3_IMAGE_TEXT_TAG,
+        ref_specs,
+        H3_IMAGE_MAX_PICTURES,
+        (H3_IMAGE_PATCH_SIZE[1], H3_IMAGE_PATCH_SIZE[2]),
+        target_latent_h,
+        target_latent_w,
+        None,
+    )?;
     Ok(H3ImagePackedLayout {
-        position_ids,
-        token_tags,
-        text_indices: 0..texts,
-        image_indices: texts..total_tokens,
-        output_indices: (texts + reference_rows)..total_tokens,
-        reference_rows,
-        target_rows,
-        total_tokens,
+        position_ids: core.position_ids,
+        token_tags: core.token_tags,
+        text_indices: 0..core.text_len,
+        image_indices: core.text_len..core.total_tokens,
+        output_indices: (core.text_len + core.ref_rows)..core.total_tokens,
+        reference_rows: core.ref_rows,
+        target_rows: core.target_rows,
+        total_tokens: core.total_tokens,
     })
 }
 

@@ -48,6 +48,7 @@ pub mod ref2va;
 pub mod regenerate;
 pub mod runner;
 pub mod story;
+pub mod video_io;
 pub mod video_vae;
 
 pub use image_h3::{

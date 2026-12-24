@@ -72,10 +72,10 @@ pub use llm::{
 };
 pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
-    CallId, Canvas, Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels,
-    ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps,
-    SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader,
-    VideoSpec, VideoWriter,
+    CallId, Canvas, EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat,
+    Image, ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec,
+    Prompt, RationalFps, SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo,
+    VideoReader, VideoSpec, VideoWriter,
 };
 pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};
 pub use needs::{
@@ -91,7 +91,10 @@ pub use ops::{
     SeqSegSpec, TimeEmbed, TimeEmbedOrder,
 };
 pub use pending::{Pending, PendingCompleter, PendingFuture};
-pub use facade::{PREPARED_STATE_RESOURCE_KEY, Request, Reusable, SampleOutcome, YieldCheck};
+pub use facade::{
+    AttentionPolicyRequest, Distributed, MemoryPhase, MemorySnapshot, PREPARED_STATE_RESOURCE_KEY,
+    Request, Reusable, SampleOutcome, YieldCheck,
+};
 pub use pipeline::compile_plan_for;
 pub use pipeline::{
     CfgMode, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule, DiffusionOutcome,

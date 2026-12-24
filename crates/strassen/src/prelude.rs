@@ -201,8 +201,8 @@ pub use crate::author::child::{
     CancelToken, Child, ChildByteGrant, ChildEvent, ChildEvents, Children, Operation,
 };
 pub use crate::author::facade::{
-    Bindings, Conditioning, Request, Reusable, SampleOutcome, Seed, State, StateBindings, Steps,
-    Tensor, YieldCheck,
+    AttentionPolicyRequest, Bindings, Conditioning, Distributed, MemoryPhase, MemorySnapshot,
+    Request, Reusable, SampleOutcome, Seed, State, StateBindings, Steps, Tensor, YieldCheck,
 };
 pub use crate::author::host_tensor::HostTensor;
 pub use crate::author::llm::{
@@ -217,9 +217,10 @@ pub use crate::author::llm::{
 pub use crate::author::{Function, ToolChoice, Tools};
 pub use crate::author::media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, Audio, AudioSpec, Bounded, CallId, Canvas,
-    Enhance, ErrorInfo, HostImage, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode,
-    Images, Mask, Outcome, PixelRange, PixelSpec, Prompt, RationalFps, SidecarArtifactSpec,
-    TensorArtifact, TensorSpace, Text, Video, VideoInfo, VideoReader, VideoSpec, VideoWriter,
+    EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat, Image,
+    ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec, Prompt,
+    RationalFps, SidecarArtifactSpec, TensorArtifact, TensorSpace, Text, Video, VideoInfo,
+    VideoReader, VideoSpec, VideoWriter,
 };
 pub use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
 pub use crate::author::needs::{

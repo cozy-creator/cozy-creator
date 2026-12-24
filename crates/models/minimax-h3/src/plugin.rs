@@ -775,4 +775,69 @@ mod tests {
                 if field == "image" && id == "/etc/passwd"
         ));
     }
+
+    #[test]
+    fn h3_image_and_ph3_mount_plans_route_te_through_host_adapter_without_spurious_vae_role() {
+        let weights = WeightSlots::new();
+        let hints = EntrypointPrepareHints::typed("generate");
+
+        let img_plan = crate::image_package()
+            .build_mount_plan(&weights, &hints)
+            .unwrap()
+            .expect("minimax-h3-image mount plan");
+        assert!(
+            img_plan
+                .slots
+                .iter()
+                .all(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. })),
+            "minimax-h3-image must route 32B Qwen3-VL through host NativeTeAdapter, not SlotMountKind::NativeTextEncoder"
+        );
+        let img_tpl = img_plan
+            .text_encode_template
+            .as_ref()
+            .expect("minimax-h3-image must set text_encode_template");
+        assert_eq!(img_tpl.layer_indices, vec![49]);
+        assert_eq!(img_tpl.max_layer, Some(50));
+        assert!(img_tpl.concat_layers);
+        assert!(!img_tpl.add_special_tokens && img_tpl.parse_special);
+        assert!(
+            !img_plan.declared_roles.iter().any(|r| r == "vae")
+                && img_plan.slots.iter().all(|s| s.slot_name != "vae"),
+            "minimax-h3-image mount plan must not declare spurious `vae` role: {:?}",
+            img_plan.declared_roles
+        );
+        assert!(img_plan.declared_roles.iter().any(|r| r == "text_encoder"));
+        assert!(img_plan.declared_roles.iter().any(|r| r == VAE_DECODER_SLOT));
+        assert!(img_plan.declared_roles.iter().any(|r| r == VAE_ENCODER_SLOT));
+
+        let ph3_plan = crate::p_h3_image_package()
+            .build_mount_plan(&weights, &hints)
+            .unwrap()
+            .expect("p-h3-image mount plan");
+        assert!(
+            ph3_plan
+                .slots
+                .iter()
+                .all(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. })),
+            "p-h3-image must route Qwen3-VL through host NativeTeAdapter, not SlotMountKind::NativeTextEncoder"
+        );
+        let ph3_tpl = ph3_plan
+            .text_encode_template
+            .as_ref()
+            .expect("p-h3-image must set text_encode_template");
+        assert_eq!(ph3_tpl.layer_indices, vec![12, 18, 24, 30]);
+        assert!(ph3_tpl.include_final_norm);
+        assert!(ph3_tpl.concat_layers);
+        assert!(!ph3_tpl.add_special_tokens && ph3_tpl.parse_special);
+        assert!(
+            !ph3_plan.declared_roles.iter().any(|r| r == "vae")
+                && ph3_plan.slots.iter().all(|s| s.slot_name != "vae"),
+            "p-h3-image mount plan must not declare spurious `vae` role: {:?}",
+            ph3_plan.declared_roles
+        );
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == "text_encoder"));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == "text_connector"));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == VAE_DECODER_SLOT));
+        assert!(ph3_plan.declared_roles.iter().any(|r| r == VAE_ENCODER_SLOT));
+    }
 }
