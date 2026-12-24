@@ -34,9 +34,9 @@ from playwright.sync_api import sync_playwright
 def installed(h, p):
     """The CLI can't install a .wasm of this computer; the page's own address does."""
     ask = {"package": "journeys/talk", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
-    with sync_playwright() as pw:
-        b = pw.chromium.launch(channel="chrome"); page = b.new_page(); page.goto(p.cozy("open", "--json").json()["url"])
-        o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); b.close()
+    if True:
+        page = CHROME.new_page(); page.goto(p.cozy("open", "--json").json()["url"])
+        o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); page.close()
     check("it installs", o[0] < 300, o)
 
 (T / "projects").mkdir(exist_ok=True); image = T / "disk.ext4"  # Cozy keeps 1 GB of a disk free: on less, no run starts
