@@ -250,7 +250,7 @@ pub(super) struct ScheduleAnalysis<'a> {
 impl<'a> ScheduleAnalysis<'a> {
     pub(super) fn new(graph: &'a OpGraph, schedule: &'a [ScheduleOp]) -> Self {
         #[cfg(test)]
-        tests::ANALYSES.set(tests::ANALYSES.get() + 1);
+        tests::analyzed(graph);
 
         let graph_inputs: BTreeSet<_> = graph.inputs.iter().copied().collect();
         let graph_outputs: BTreeSet<_> = graph.outputs.iter().copied().collect();
@@ -1838,8 +1838,15 @@ mod tests {
         )[0]
     }
 
-    thread_local! {
-        pub(super) static ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Analyses by graph: a ladder's plans are built on several threads.
+    static ANALYSES: std::sync::Mutex<BTreeMap<usize, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+    pub(super) fn analyzed(graph: &OpGraph) {
+        *ANALYSES.lock().unwrap().entry(std::ptr::from_ref(graph).addr()).or_default() += 1;
+    }
+
+    fn take_analyses(graph: &OpGraph) -> usize {
+        ANALYSES.lock().unwrap().remove(&std::ptr::from_ref(graph).addr()).unwrap_or(0)
     }
 
     #[test]
@@ -1862,10 +1869,10 @@ mod tests {
         }
         gb.mark_output(x);
         let graph = gb.finish().unwrap();
-        ANALYSES.set(0);
+        take_analyses(&graph);
         let ladder = compile_cuda_ladder(&graph);
         assert!(ladder.plans.iter().any(|p| p.segment_opts.len() > 1));
-        assert_eq!(ANALYSES.get(), ladder.plans.len());
+        assert_eq!(take_analyses(&graph), ladder.plans.len());
 
         for plan in &ladder.plans {
             verify_schedule(&graph, plan).expect("each fallback must verify");
