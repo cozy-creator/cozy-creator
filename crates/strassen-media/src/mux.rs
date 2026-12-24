@@ -11,6 +11,9 @@
 //!   intermediate mux/splice files.
 //! - Output-path aliasing checks and drained `stderr` threads (zero pipe deadlocks).
 
+#[cfg(feature = "ffmpeg")]
+pub mod composite;
+
 use std::f64::consts::FRAC_PI_2;
 #[cfg(feature = "ffmpeg")]
 use std::collections::BTreeMap;
@@ -755,11 +758,21 @@ pub fn ffmpeg_input_args(
     allow_pipe: bool,
     use_file_prefix: bool,
 ) -> Result<Vec<OsString>> {
+    ffmpeg_input_args_capped(path, allow_pipe, use_file_prefix, crate::image::MAX_IMAGE_PIXELS)
+}
+
+#[cfg(feature = "ffmpeg")]
+fn ffmpeg_input_args_capped(
+    path: &Path,
+    allow_pipe: bool,
+    use_file_prefix: bool,
+    max_pixels: u64,
+) -> Result<Vec<OsString>> {
     validate_local_path_no_nul(path)?;
     let whitelist = if allow_pipe { "file,pipe" } else { "file" };
     let mut args: Vec<OsString> = vec![
         OsString::from("-max_pixels"),
-        OsString::from(crate::image::MAX_IMAGE_PIXELS.to_string()),
+        OsString::from(max_pixels.to_string()),
         OsString::from("-protocol_whitelist"),
         OsString::from(whitelist),
         OsString::from("-format_whitelist"),
@@ -969,7 +982,12 @@ pub fn ffmpeg_supports_fps_mode() -> bool {
 /// Returns `["-fps_mode", "passthrough"]` on FFmpeg `>= 5.1`, else `["-vsync", "0"]`.
 #[cfg(feature = "ffmpeg")]
 pub fn ffmpeg_passthrough_args() -> [&'static str; 2] {
-    if ffmpeg_supports_fps_mode() { ["-fps_mode", "passthrough"] } else { ["-vsync", "0"] }
+    passthrough_args(ffmpeg_supports_fps_mode())
+}
+
+#[cfg(feature = "ffmpeg")]
+fn passthrough_args(fps_mode: bool) -> [&'static str; 2] {
+    if fps_mode { ["-fps_mode", "passthrough"] } else { ["-vsync", "0"] }
 }
 
 /// Returns `["-fps_mode", "vfr"]` on FFmpeg `>= 5.1`, else `["-vsync", "vfr"]`.

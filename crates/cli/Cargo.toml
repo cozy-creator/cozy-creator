@@ -30,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 sha2.workspace = true
+strassen-media.workspace = true
 tempfile.workspace = true
 tensorfs = { workspace = true, features = ["net"] }
 tokio = { workspace = true, features = ["signal"] }
