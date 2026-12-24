@@ -9562,6 +9562,42 @@ fn write_plugin_spool_outputs(
     out: &AppOutputs,
 ) -> io::Result<(ResultRef, Vec<Output>)> {
     match out {
+        AppOutputs::NamedImages { images, document, .. } => {
+            validate_spool_dir(&invoke.spool)?;
+            let total = images.iter().fold(0u64, |sum, (_, image)| {
+                sum.saturating_add(image.bytes.len() as u64)
+            });
+            if invoke.max_output_bytes > 0 && total > invoke.max_output_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("output bytes ({total}) exceed max_output_bytes ({})", invoke.max_output_bytes)));
+            }
+            let mut doc = document.clone();
+            let mut outputs = Vec::with_capacity(images.len());
+            for (idx, (name, image)) in images.iter().enumerate() {
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"));
+                }
+                let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
+                let media_type = image.artifact.format.media_type();
+                let size = image.bytes.len() as u64;
+                write_spool_file_checked(&invoke.spool.join(format!("image-{idx}")), &image.bytes)?;
+                doc[name.as_str()] = json!({
+                    "asset_ref": asset_ref, "kind": "image", "media_type": media_type,
+                    "width": image.artifact.width, "height": image.artifact.height,
+                    "digest": format!("sha256:{}", hex_digest(&image.bytes)), "length": size,
+                });
+                outputs.push(Output {
+                    output_id: name.clone(), asset_ref, kind: "image".into(),
+                    media_type: media_type.into(), size_bytes: Some(size),
+                });
+            }
+            let bytes = serde_json::to_vec(&doc)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &bytes)?;
+            Ok((ResultRef {
+                digest: format!("sha256:{}", hex_digest(&bytes)), length: bytes.len() as u64,
+            }, outputs))
+        }
         AppOutputs::SingleImage {
             bytes,
             media_type,

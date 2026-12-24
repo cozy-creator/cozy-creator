@@ -449,6 +449,12 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
+    /// A typed output record with top-level image fields and ordinary JSON metadata.
+    NamedImages {
+        images: Vec<(String, strassen_model::EmittedImage)>,
+        document: Value,
+        peak_vram_bytes: u64,
+    },
     /// Zero or more image artifacts with per-image metadata and extra top-level result document
     /// fields.
     ImageCollection {
@@ -513,6 +519,7 @@ impl AppOutputs {
             Self::Cancelled { peak_vram_bytes }
             | Self::FollowerCompleted { peak_vram_bytes }
             | Self::SingleImage { peak_vram_bytes, .. }
+            | Self::NamedImages { peak_vram_bytes, .. }
             | Self::ImageCollection { peak_vram_bytes, .. }
             | Self::GeneratedImages { peak_vram_bytes, .. }
             | Self::Video { peak_vram_bytes, .. }
