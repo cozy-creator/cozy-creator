@@ -40,7 +40,7 @@ fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
         inputs: format!("inputs-{question}"),
         tool: Some(TOOL.into()),
         fields: Some(Map::from_iter([("prompt".to_owned(), json!(question))])),
-        turn: Some(chat::Turn { after: after.map(id_of), prompt: json!({"text": question}) }),
+        turn: Some(chat::Turn { after: after.map(id_of), prompt: json!({"text": question}), ..Default::default() }),
         ..Default::default()
     }
 }
@@ -77,7 +77,7 @@ fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> {
 fn said(project: &Project, name: &str, after: &str) -> Vec<String> {
     let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": "Go on"}))]);
     let lock = project.folder.lock().unwrap();
-    chat::turn(&project.folder, &lock, name, "prompt", &mut payload, Some(after)).unwrap();
+    chat::turn(&project.folder, &lock, name, "prompt", &mut payload, Some(after), &[]).unwrap();
     let words = |message: &Value| message["text"]["text"].as_str().or(message["text"].as_str()).unwrap().to_owned();
     payload["messages"].as_array().unwrap().iter().map(words).collect()
 }
@@ -367,6 +367,103 @@ async fn app_at_its_address() {
         assert_eq!(answer(get()).await, (401, "unauthenticated".into()), "{path}");
         assert_eq!(answer(get().bearer_auth("sk-anything")).await, (401, "unauthenticated".into()), "{path}");
     }
+    api.down().await.unwrap();
+}
+
+/// What a function returned goes to the model after its call, from a response's run or as an app sends the conversation again.
+#[test]
+fn a_called_functions_answer_goes_on_with_the_conversation() {
+    deep(called_and_returned());
+}
+
+async fn called_and_returned() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let store = api.projects.store(&api, &project.id).await.unwrap();
+    let payload = v1::Json::parse(r#"{"system": "Be brief.", "prompt": {"text": "My goal?"}}"#).unwrap();
+    let spec = v1::RunSpec { payload: Some(payload), ..Default::default() };
+    let id = accept_run(&api.calcifer, &store, Some(project.id.clone()), spec, &root.path().join("project"), 5, "k-called");
+    let result = json!({"text": "", "items": [{"calls": [{"id": "call_1", "name": "goals.get_goal", "arguments": "{}"}], "thinking": "I'll look."}]});
+    let result = v1::Json::parse(&result.to_string()).unwrap();
+    store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), result: Some(result), ..Default::default() }, 1).unwrap();
+    let (response, call) = (format!("resp_{id}"), format!("call_{id}_1"));
+
+    let tools = json!([{"type": "namespace", "name": "goals", "description": "", "tools": [{"type": "function", "name": "get_goal", "parameters": {"type": "object"}, "strict": null}]}]);
+    let ask = async |mut body: Value| {
+        body.as_object_mut().unwrap().extend([("model".into(), json!(TOOL)), ("tools".into(), tools.clone()), ("stream".into(), json!(true))]);
+        let reply = crate::responses::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body.to_string()))).await.into_response();
+        let went = reply.status().is_success();
+        drop(reply);
+        went
+    };
+    let returned = json!({"type": "function_call_output", "call_id": call, "output": [{"type": "input_text", "text": "A nap."}]});
+    assert!(ask(json!({"previous_response_id": response, "input": [returned]})).await);
+    let again = json!([
+        {"role": "developer", "content": "Be brief."}, {"role": "user", "content": "My goal?"},
+        {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "I'll look."}]},
+        {"type": "function_call", "call_id": call, "namespace": "goals", "name": "get_goal", "arguments": "{}"}, returned,
+    ]);
+    assert!(ask(json!({"input": again})).await);
+    assert!(!ask(json!({"input": [{"role": "user", "content": "Hi"}, returned]})).await);
+    let asked = |number: u32| -> Value {
+        let payload = store.run_by_number(number.into()).unwrap().unwrap().spec.payload.unwrap();
+        serde_json::from_str(payload.get()).unwrap()
+    };
+    let (went_on, again) = (asked(2), asked(3));
+    for asked in [&went_on, &again] {
+        assert_eq!(asked["messages"], went_on["messages"]);
+        assert_eq!((&asked["system"], &asked["tools"]["functions"][0]["name"]), (&json!("Be brief."), &json!("goals.get_goal")));
+        assert!(asked.get("prompt").is_none_or(|prompt| prompt["text"].as_str().is_none_or(str::is_empty)), "{asked}");
+    }
+    let turns = went_on["messages"].as_array().unwrap();
+    assert_eq!(turns.iter().map(|turn| turn["role"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "assistant", "tool"]);
+    assert_eq!((&turns[1]["calls"][0]["id"], &turns[1]["thinking"]), (&json!(call), &json!("I'll look.")));
+    assert_eq!((&turns[2]["call"], &turns[2]["text"]["text"]), (&json!(call), &json!("A nap.")));
+    api.down().await.unwrap();
+}
+
+/// An answer that only calls a function lands, and goes on with what it returned and nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_goes_on_with_what_its_answers_calls_returned() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({"prompt": "half a thought"})).await;
+    let walk = Walk::new(&api, &project);
+    let key = sent(&project, turn(1, 1, None, "Weather in Oslo?"), false);
+    let mut run = ended(RunStatus::Completed, Some(""));
+    let call = json!({"id": "call_1", "name": "weather", "arguments": "{\"city\":\"Oslo\"}"});
+    run.result.as_mut().unwrap()["items"] = json!([{"calls": [call], "thinking": "Oslo it is."}]);
+    walk.land(&key, &run).unwrap();
+    let Json(read) = state(State(api.clone()), Path(project.id.clone()), Query(Read { assets: true })).await.unwrap();
+    let version = &read.assets.iter().find(|row| row.name == "chat").unwrap().prefixes[0];
+    assert_eq!((json!(version.calls), version.main.as_ref().unwrap().text.as_deref()), (json!([call]), Some("")));
+
+    let going_on = |calls: &[&str]| {
+        let mut asked = asks(None, Some("<chat.1>"));
+        asked.returned = calls.iter().map(|call| serde_json::from_value(json!({"call": call, "output": "Rain, 4 C"})).unwrap()).collect();
+        asked
+    };
+    for wrong in [&["call_2"][..], &["call_1", "call_1"]] {
+        assert_eq!(planned(&api, &project.id, going_on(wrong), false).await.map(drop).unwrap_err().0.code, "chat_returned");
+    }
+    let ask = queued(&api, &project, going_on(&["call_1"])).await;
+    let next = ask.takes[0].chat.clone().unwrap();
+    assert!(next.waited);
+    let doc = project.read_for(&ask).unwrap();
+    let mut payload = Map::from_iter([("prompt".to_owned(), doc.authoring_fields(doc.find("chat").unwrap())["prompt"].clone())]);
+    let lock = project.folder.lock().unwrap();
+    let (went, _) = chat::turn(&project.folder, &lock, "chat", "prompt", &mut payload, next.after.as_deref(), &next.returned).unwrap();
+    assert_eq!(payload["messages"], json!([
+        {"role": "user", "text": {"text": "Weather in Oslo?"}},
+        {"role": "assistant", "text": "", "calls": [call], "thinking": "Oslo it is."},
+        {"role": "tool", "call": "call_1", "text": "Rain, 4 C"},
+    ]));
+    // The turn after sends it all again.
+    land(&walk, &project, Version { turn: Some(went), ..turn(2, 2, Some(1), "") }, "Take a coat.");
+    let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": "Thanks"}))]);
+    let lock = project.folder.lock().unwrap();
+    chat::turn(&project.folder, &lock, "chat", "prompt", &mut payload, Some(&id_of(2)), &[]).unwrap();
+    let roles: Vec<&str> = payload["messages"].as_array().unwrap().iter().map(|said| said["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
 }
 
 /// Retry asks a failed follow-up's own question after the answer it was asked after, whatever the composer holds now.

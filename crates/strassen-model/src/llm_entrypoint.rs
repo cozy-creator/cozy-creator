@@ -1396,6 +1396,7 @@ mod tests {
         #[cozy(default)]
         stop: Vec<String>,
         schema: Option<Value>,
+        tools: Option<Value>,
         draft_policy: Option<String>,
     }
 
@@ -1404,6 +1405,8 @@ mod tests {
     struct TestWriteInput {
         #[cozy(staged_media(image, video), default)]
         prompt: PromptInput,
+        #[cozy(default)]
+        messages: Vec<Value>,
         #[cozy(default = false)]
         thinking: bool,
         #[cozy(default = "")]
@@ -1461,6 +1464,7 @@ mod tests {
             stop: &i.stop,
             video: VideoSamplingParams::default(),
             schema: i.schema.as_ref(),
+            tools: i.tools.as_ref(),
             draft_policy: i.draft_policy.as_deref(),
             batch_output: true,
         }
@@ -1469,8 +1473,9 @@ mod tests {
     fn test_write_req(i: &TestWriteInput) -> LlmPromptTurnRequest<'_> {
         LlmPromptTurnRequest {
             prompt: &i.prompt,
-            messages: &[],
+            messages: &i.messages,
             schema: None,
+            tools: None,
             system: &i.system,
             thinking: i.thinking,
             reasoning_effort: None,
@@ -1704,6 +1709,8 @@ mod tests {
             role: PlanRole::Assistant,
             thinking: String::new(),
             parts: vec![txt("A barn.")],
+            calls: Vec::new(),
+            call: String::new(),
         });
         going_on.extend(user_message(vec![txt("make it night")]));
         let (sys, read) = opened("", None, Some(&MockFormatter), &going_on, |_| {
@@ -1746,13 +1753,51 @@ mod tests {
             user("Again"),
         ];
         held_to(&mut said, "FORM");
-        let asked: Vec<usize> = (said.iter())
-            .filter_map(|said| match said {
+        let asked = |said: &[Said<'_>]| -> Vec<usize> {
+            let parts = said.iter().filter_map(|said| match said {
                 Said::User(parts) => Some(parts.len()),
-                Said::Assistant(_) => None,
-            })
-            .collect();
-        assert_eq!(asked, [1, 2, 2, 2]);
+                _ => None,
+            });
+            parts.collect()
+        };
+        assert_eq!(asked(&said), [1, 2, 2, 2]);
+        let mut called = [user("Two foxes"), answer(""), Said::Tool("a", vec![UserPart::Text("2")])];
+        held_to(&mut called, "FORM");
+        assert_eq!(asked(&called), [2]);
+    }
+
+    #[test]
+    fn a_conversation_goes_on_with_what_calls_returned() {
+        let pkg = test_pkg();
+        let prepare = |op: &str, input: Value| pkg.prepare_invocation(op, input, &PrepareMeta::default(), None);
+        let calls = json!([{ "id": "a", "name": "now", "arguments": "{}" }]);
+        let messages = json!([
+            { "role": "user", "text": "What time is it?" },
+            { "role": "assistant", "calls": calls },
+            { "role": "tool", "call": "a", "text": "12:00" }
+        ]);
+        let tools = json!({ "functions": [{ "name": "now" }], "choice": "none" });
+        let hints = prepare("ask", json!({ "messages": messages, "tools": tools })).unwrap();
+        let plan = hints.prepared_state::<LlmResolvedPlan>().unwrap();
+        let tools = plan.tools.as_ref().unwrap();
+        assert_eq!((tools.functions[0].name.as_str(), tools.choice, tools.parallel), ("now", ToolChoice::None, true));
+        let turns = &plan.conversations[0];
+        assert_eq!((turns[1].calls[0].name.as_str(), turns[2].role, turns[2].call.as_str()), ("now", PlanRole::Tool, "a"));
+
+        // A prompt may say nothing after them, but not after an answer.
+        let hints = prepare("write", json!({ "messages": messages })).unwrap();
+        assert_eq!(hints.prepared_state::<LlmResolvedPlan>().unwrap().conversations[0].len(), 3);
+        assert!(prepare("write", json!({ "messages": messages.as_array().unwrap()[..2] })).is_err());
+
+        for (refused, why) in [
+            (json!([{ "role": "user", "text": "Hi" }, { "role": "tool", "call": "a", "text": "1" }]), "made no such call"),
+            (json!([{ "role": "user", "text": "Hi", "calls": calls }]), "only an `assistant` turn"),
+            (json!([{ "role": "user", "text": "Hi" }, { "role": "assistant", "calls": calls }]), "must end with"),
+        ] {
+            let refusal = prepare("ask", json!({ "messages": refused })).unwrap_err().to_string();
+            assert!(refusal.contains(why), "{refusal}");
+        }
+        assert!(prepare("ask", json!({ "prompt": "Hi", "tools": { "functions": [], "chioce": "auto" } })).is_err());
     }
 
     #[test]
@@ -1814,7 +1859,7 @@ mod tests {
         assert!(
             bad_media_role
                 .to_string()
-                .contains("only a `user` turn takes files")
+                .contains("only a `user` or `tool` turn takes files")
         );
 
         // Retired field refused loudly.

@@ -273,6 +273,26 @@ pub struct Question {
     pub cut: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What the calls of the answer it goes on from returned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
+}
+
+/// A function a chat's answer calls, its `arguments` as JSON. Cozy runs none: who asked does, and says what it returned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Called {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// What the call of id `call` returned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Returned {
+    pub call: String,
+    pub output: String,
 }
 
 /// What a cancel did: the names dropped from the queue, and the runs asked to stop.
@@ -654,6 +674,9 @@ pub struct VersionPrefix {
     /// A chat's: the id of the answer it goes on from. None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// A chat's: the functions its answer calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Called>,
     /// The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latents: Option<String>,
@@ -1204,6 +1227,9 @@ pub struct Runs {
     /// What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
     /// Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seeds: Vec<u64>,

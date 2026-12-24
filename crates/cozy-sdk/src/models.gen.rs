@@ -2311,6 +2311,14 @@ pub struct Qwen3AskPromptsItem {
     pub videos: Option<Vec<MediaInput>>,
 }
 
+/// Structured field payload for `Qwen3AskMessagesItemCallsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen3AskMessagesItemCallsItem {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 /// Structured field payload for `Qwen3AskMessagesItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3AskMessagesItem {
@@ -2319,6 +2327,10 @@ pub struct Qwen3AskMessagesItem {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<Qwen3AskMessagesItemCallsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2336,7 +2348,7 @@ pub struct Qwen3AskRequest {
     pub videos: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<Qwen3AskPromptsItem>>,
-    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    /// The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Qwen3AskMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2372,6 +2384,9 @@ pub struct Qwen3AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -2426,6 +2441,14 @@ impl ModelRequest for Qwen3QuantizeRequest {
     const TARGET: &'static str = "qwen3/quantize";
 }
 
+/// Structured field payload for `Qwen3WriteMessagesItemCallsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen3WriteMessagesItemCallsItem {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 /// Structured field payload for `Qwen3WriteMessagesItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen3WriteMessagesItem {
@@ -2434,6 +2457,10 @@ pub struct Qwen3WriteMessagesItem {
     pub text: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<Qwen3WriteMessagesItemCallsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 /// Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.
@@ -2441,7 +2468,7 @@ pub struct Qwen3WriteMessagesItem {
 pub struct Qwen3WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
-    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Qwen3WriteMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2465,6 +2492,9 @@ pub struct Qwen3WriteRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -2483,6 +2513,14 @@ pub struct Qwen35AskPromptsItem {
     pub videos: Option<Vec<MediaInput>>,
 }
 
+/// Structured field payload for `Qwen35AskMessagesItemCallsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen35AskMessagesItemCallsItem {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 /// Structured field payload for `Qwen35AskMessagesItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen35AskMessagesItem {
@@ -2491,6 +2529,10 @@ pub struct Qwen35AskMessagesItem {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<Qwen35AskMessagesItemCallsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2508,7 +2550,7 @@ pub struct Qwen35AskRequest {
     pub videos: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<Qwen35AskPromptsItem>>,
-    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    /// The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Qwen35AskMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2544,6 +2586,9 @@ pub struct Qwen35AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -2624,6 +2669,14 @@ impl ModelRequest for Qwen35QuantizeRequest {
     const TARGET: &'static str = "qwen3.5/quantize";
 }
 
+/// Structured field payload for `Qwen35WriteMessagesItemCallsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen35WriteMessagesItemCallsItem {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 /// Structured field payload for `Qwen35WriteMessagesItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen35WriteMessagesItem {
@@ -2632,6 +2685,10 @@ pub struct Qwen35WriteMessagesItem {
     pub text: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<Qwen35WriteMessagesItemCallsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 /// Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.
@@ -2639,7 +2696,7 @@ pub struct Qwen35WriteMessagesItem {
 pub struct Qwen35WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
-    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Qwen35WriteMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2661,6 +2718,9 @@ pub struct Qwen35WriteRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -2826,6 +2886,14 @@ pub struct Qwen4AskPromptsItem {
     pub videos: Option<Vec<MediaInput>>,
 }
 
+/// Structured field payload for `Qwen4AskMessagesItemCallsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen4AskMessagesItemCallsItem {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 /// Structured field payload for `Qwen4AskMessagesItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen4AskMessagesItem {
@@ -2834,6 +2902,10 @@ pub struct Qwen4AskMessagesItem {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<Qwen4AskMessagesItemCallsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2851,7 +2923,7 @@ pub struct Qwen4AskRequest {
     pub videos: Option<Vec<MediaInput>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<Vec<Qwen4AskPromptsItem>>,
-    /// The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does.
+    /// The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Qwen4AskMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2887,6 +2959,9 @@ pub struct Qwen4AskRequest {
     pub video_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -2967,6 +3042,14 @@ impl ModelRequest for Qwen4QuantizeRequest {
     const TARGET: &'static str = "qwen4/quantize";
 }
 
+/// Structured field payload for `Qwen4WriteMessagesItemCallsItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Qwen4WriteMessagesItemCallsItem {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 /// Structured field payload for `Qwen4WriteMessagesItem`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Qwen4WriteMessagesItem {
@@ -2975,6 +3058,10 @@ pub struct Qwen4WriteMessagesItem {
     pub text: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<Vec<Qwen4WriteMessagesItemCallsItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 /// Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.
@@ -2982,7 +3069,7 @@ pub struct Qwen4WriteMessagesItem {
 pub struct Qwen4WriteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptInput>,
-    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one.
+    /// What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Qwen4WriteMessagesItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3004,6 +3091,9 @@ pub struct Qwen4WriteRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<BTreeMap<String, Value>>,
+    /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
