@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::HostTensor;
 use crate::author::llm::{
-    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, ModelState, RecordedLmGraph,
+    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, LmRoomKey, ModelState,
+    RecordedLmGraph,
 };
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
@@ -611,6 +612,8 @@ pub struct AuthorSession {
     pub(super) llm_prefix_cache: LlmPrefixCache,
     recorded_lm_graphs: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) expert_fit: ExpertFit,
+    /// How many tokens a conversation can have here, by the model that reads it (`llm::room_of`).
+    lm_rooms: HashMap<LmRoomKey, usize>,
     executed_kernels: BTreeSet<String>,
     recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,
     peak_plan_vram_bytes: u64,
@@ -936,6 +939,7 @@ impl AuthorSession {
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
             recorded_lm_graphs: HashMap::new(),
             expert_fit: ExpertFit::default(),
+            lm_rooms: HashMap::new(),
             executed_kernels: BTreeSet::new(),
             recorded_telemetry_plans: HashSet::new(),
             peak_plan_vram_bytes: 0,
@@ -1159,6 +1163,24 @@ impl AuthorSession {
             self.recorded_lm_graphs.clear();
         }
         self.recorded_lm_graphs.insert(key, graph);
+    }
+
+    pub(crate) fn lm_rooms(&mut self) -> &mut HashMap<LmRoomKey, usize> {
+        &mut self.lm_rooms
+    }
+
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there, and with as few at a time as it can
+    /// run with.
+    pub(crate) fn step_bytes(&self, graph: &OpGraph) -> AuthorResult<(u64, u64)> {
+        let open = HardwareBudget {
+            usable_vram_bytes: 1 << 50,
+            vram_cap_bytes: None,
+            ..self.spec.hw_budget
+        };
+        let first = PlanSearchPolicy { max_candidates: 1, ..PlanSearchPolicy::default() };
+        let ladder = compile_plan_for_with_policy(graph, &self.backend, &open, first)?;
+        let whole = ladder.primary().map_or(ladder.min_floor_bytes, |plan| plan.peak_total_vram_bytes);
+        Ok((whole, ladder.min_floor_bytes))
     }
 
     /// Unique non-marker kernel IDs executed across plans in this session (host telemetry only).
