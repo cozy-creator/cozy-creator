@@ -1,0 +1,594 @@
+//! What a chat's answer calls for, done (cl-1486): Calcifer does the calls of Cozy's functions its box lists (`functions`), one after
+//! another, and asks its model on with what they did, until an answer calls none. One whose row says a person agrees first waits for them.
+//! A call of any other function waits for whoever offered it to say what it returned. No page need be open.
+//!
+//! What's owed is in the walk's record (`Owed::works`), put there as the answer lands; what a call did is on its answer (`Did`), written
+//! with what it changed; and the answer's row goes as its model is asked on, in the write that asks. So a restart finds each call done
+//! or not, never half, and goes on from there.
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+
+use api::{
+    calcifer::{
+        On, Run,
+        project::{Called, Pickup, Runs, WorkAsks, WorkNow, WorkSay},
+        tool::FieldType,
+    },
+    error::{Error, Kind},
+};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State, rejection::BytesRejection},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tracing::warn;
+
+use super::{
+    Terms, Project, Walk,
+    apply::RACED,
+    begin,
+    chat::{self, Did, Looked, Turn},
+    folder::{Ask, Folder, Lock, Pending, Target, WalkFile},
+    format::canonical,
+    functions::{self, At, By, Came, Goes, Kept, Known, Started, Wants},
+    graph::name_key,
+    history, planned, vault,
+};
+use crate::{
+    api::{Api, Refusal, parse},
+    toolbox,
+};
+
+/// The most calls one question may take before a person says to go on.
+const MOST: usize = 50;
+/// An answer whose calls are being done.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Work {
+    /// The chat's box.
+    pub name: String,
+    /// Where its next answer is made: where this one was.
+    pub target: Target,
+    /// The call it waits at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<Waits>,
+}
+
+/// A call that waits, and for what.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Waits {
+    pub call: String,
+    #[serde(rename = "for")]
+    pub what: Waited,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Waited {
+    /// A person's yes to what it wants, and what it's given for that, its boxes under the names they have now.
+    Yes { wants: Wants, given: Value },
+    /// The end of what it started.
+    End(Started),
+}
+
+impl Work {
+    /// What the answer `pending` lands with calls for, made by `run`.
+    pub(super) fn of(pending: &Pending, run: &Run) -> Self {
+        let mut target = pending.target.clone();
+        if target.any {
+            target.on.clear();
+        } else if target.on.iter().any(|on| matches!(on, On::New(_))) {
+            // The machine rented for it: going on rents no other.
+            target.on = run.machine.iter().map(|machine| On::Machine(machine.to_string())).collect();
+        }
+        Self { name: pending.asset.clone(), target, waits: None }
+    }
+
+    pub(super) fn renamed(&mut self, from: &str, to: &str) {
+        let renamed = |name: &mut String| if name_key(name) == name_key(from) { to.clone_into(name) };
+        renamed(&mut self.name);
+        match self.waits.as_mut().map(|waits| &mut waits.what) {
+            Some(Waited::End(started)) => started.jobs.iter_mut().for_each(|(_, name)| renamed(name)),
+            // Asked again by what it would do now, once they say yes.
+            Some(Waited::Yes { wants, given }) => {
+                functions::renamed(given, from, to);
+                wants.boxes.iter_mut().for_each(renamed);
+                wants.takes = std::mem::take(&mut wants.takes).into_iter().map(|(mut name, n)| { renamed(&mut name); (name, n) }).collect();
+            }
+            None => {}
+        }
+    }
+
+    fn now(&self, answer: &str) -> WorkNow {
+        let asks = self.waits.as_ref().and_then(|waits| match &waits.what {
+            Waited::Yes { wants: Wants { what, takes, .. }, .. } => Some(WorkAsks { call: waits.call.clone(), what: what.clone(), takes: takes.clone() }),
+            Waited::End(_) => None,
+        });
+        WorkNow { answer: answer.to_owned(), renders: self.waits.is_some() && asks.is_none(), asks }
+    }
+}
+
+/// What each chat is doing now, by name key.
+pub(super) fn works_now(walk: &WalkFile) -> HashMap<String, Vec<WorkNow>> {
+    let mut now: HashMap<String, Vec<WorkNow>> = HashMap::new();
+    walk.walk.works.iter().for_each(|(answer, work)| now.entry(name_key(&work.name)).or_default().push(work.now(answer)));
+    now
+}
+
+/// Goes on with every answer `project` owes calls of, each in a task of its own: one going already looks again before it ends.
+pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
+    let Ok(walk) = project.folder.walk_now() else { return };
+    for answer in walk.walk.works.into_keys() {
+        {
+            let mut working = project.working.lock().expect("working lock");
+            if let Some(again) = working.get_mut(&answer) {
+                *again = true;
+                continue;
+            }
+            working.insert(answer.clone(), false);
+        }
+        let (api, working) = (api.clone(), Working { project: project.clone(), answer, over: false });
+        tokio::spawn(drive(api, working));
+    }
+}
+
+/// An answer being gone on with, by one task at a time.
+struct Working {
+    project: Arc<Project>,
+    answer: String,
+    over: bool,
+}
+
+impl Working {
+    /// Whether it's done here, with nothing said since that it should look at.
+    fn over(&mut self) -> bool {
+        let mut working = self.project.working.lock().expect("working lock");
+        if let Some(again) = working.get_mut(&self.answer).filter(|again| **again) {
+            *again = false;
+            return false;
+        }
+        working.remove(&self.answer);
+        self.over = true;
+        true
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        if !self.over {
+            self.project.working.lock().expect("working lock").remove(&self.answer);
+        }
+    }
+}
+
+async fn drive(api: Arc<Api>, mut working: Working) {
+    let project = working.project.clone();
+    let walk = Walk::new(&api, &project);
+    loop {
+        match step(&api, &project, &working.answer).await {
+            Ok(true) => {
+                crate::events::project_settled(&project.folder.dir);
+                walk.taken();
+                continue;
+            }
+            Ok(false) => {}
+            // Worked out on what has changed since: again, on what there is now.
+            Err(error) if error.code == RACED => continue,
+            Err(error) if walk.held_up(&error) => {
+                walk.until_free().await;
+                continue;
+            }
+            Err(error) => warn!("a chat's work on its project: {}", error.message),
+        }
+        if working.over() {
+            return;
+        }
+    }
+}
+
+/// Whether `error` says nothing of the call it ended: it's tried again.
+fn passes(error: &Error) -> bool {
+    matches!(error.code.as_str(), RACED | "file_held" | "project_io")
+}
+
+/// An answer's work as its project has it.
+struct Now {
+    work: Work,
+    /// The answer's number, and its turn.
+    number: u32,
+    turn: Turn,
+    /// Those of Cozy's functions its box still lists.
+    chosen: BTreeSet<String>,
+    /// Each call done since a person last spoke: its name, what it was given and what it said.
+    done: Vec<(String, Value, String)>,
+    /// Neither this answer nor the one before did anything new.
+    stuck: bool,
+}
+
+fn given(call: &Called) -> Value {
+    serde_json::from_str(&call.arguments).map_or_else(|_| Value::String(call.arguments.clone()), |given| canonical(&given))
+}
+
+/// None: it's owed no more.
+fn now(project: &Project, answer: &str) -> Result<Option<Now>, Error> {
+    let lock = project.folder.lock()?;
+    let Some(work) = lock.walk.works.get(answer).cloned() else { return Ok(None) };
+    let found = lock.asset(&work.name).and_then(|held| Some((held, held.by_id(answer)?)));
+    let Some((held, version, turn)) = found.and_then(|(held, version)| Some((held, version, version.turn.as_ref()?))) else {
+        // Its answer was deleted, and its work with it.
+        halted(&project.folder, answer, "", "")?;
+        return Ok(None);
+    };
+    let (mut line, _) = chat::line(held, version);
+    let spoke = line.iter().position(|(_, turn)| turn.asks() || turn.again).map_or(line.len(), |at| at + 1);
+    line.truncate(spoke);
+    let idle = |turn: &Turn| turn.own().next().is_some() && turn.own().all(|call| turn.did.get(&call.id).is_some_and(|did| did.again));
+    let done = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call.name.clone(), given(call), turn.did.get(&call.id)?.output.clone())))).collect();
+    Ok(Some(Now {
+        number: version.number,
+        chosen: chosen(&project.folder, &work.name)?,
+        done,
+        stuck: line.len() > 1 && line[..2].iter().all(|(_, turn)| idle(turn)),
+        turn: turn.clone(),
+        work,
+    }))
+}
+
+/// Those of Cozy's functions box `name` lists now.
+fn chosen(folder: &Folder, name: &str) -> Result<BTreeSet<String>, Error> {
+    folder.reading_boxes(|written| written.get(name).and_then(|held| functions::chosen(held.get(functions::FIELD)?).ok()).unwrap_or_default())
+}
+
+/// The turn of answer `answer` of box `name`, to say what its calls did.
+fn turn_of<'a>(lock: &'a mut Lock, name: &str, answer: &str) -> Option<&'a mut Turn> {
+    lock.assets.get_mut(&name_key(name))?.versions.iter_mut().find(|version| version.id == answer)?.turn.as_mut()
+}
+
+/// One step of answer `answer`'s work. False: nothing more goes on from here till someone says so, or something lands.
+pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -> Result<bool, Error> {
+    // One locked keeps what it owes for when it's opened again.
+    if vault::admit_work(project).await.is_err() {
+        return Ok(false);
+    }
+    let Some(now) = now(project, answer)? else { return Ok(false) };
+    let undone = now.turn.undone();
+    let at_hand = now.work.waits.as_ref().map_or(undone, |waits| now.turn.own().find(|call| call.id == waits.call));
+    if !at_hand.map_or(!now.chosen.is_empty(), |call| now.chosen.contains(&call.name)) {
+        return ended(project, answer, "the person took that function away", "You took away the functions it was using, so it stopped.");
+    }
+    if let Some(Waits { call, what }) = &now.work.waits {
+        let Waited::End(started) = what else { return Ok(false) };
+        let Some(did) = functions::over(project, started)? else { return Ok(false) };
+        project.folder.act(|| {
+            functions::forgets(&project.folder, started)?;
+            keep(project, answer, call, did)
+        })?;
+        return Ok(true);
+    }
+    if now.done.len() >= MOST {
+        return ended(project, answer, &format!("you had done {MOST} things for one question"), &format!("It did {MOST} things for this, so it stopped."));
+    }
+    match undone {
+        Some(call) => call_done(api, project, answer, &now, call).await,
+        None => asked_on(api, project, answer, &now).await,
+    }
+}
+
+/// Does `call`, and says so on its answer, in one transaction; or asks its person, when it's one they agree to first.
+async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, call: &Called) -> Result<bool, Error> {
+    let name = &now.work.name;
+    let arguments = Value::String(call.arguments.clone());
+    let (known, refused) = learned(project, name, answer)?;
+    let at = At { api, project, by: By::Chat(name, &known) };
+    let did = |did: Did| {
+        let again = now.done.iter().any(|(name, was, output)| *name == call.name && *output == did.output && *was == given(call));
+        Did { again, ..did }
+    };
+    let failed = |error: &Error| {
+        let said = format!("Couldn't {}", functions::meant(&call.name, &arguments));
+        keep(project, answer, &call.id, did(Did::failed(&*error.message, said))).map(|_| true)
+    };
+    let doing = match functions::doing(&at, &call.name, &arguments).await {
+        Err(error) if passes(&error) => return Err(error),
+        // Not the call's fault: the project was locked under it.
+        Err(_) if vault::admit_work(project).await.is_err() => return Ok(false),
+        Err(error) => return failed(&error),
+        Ok(doing) => doing,
+    };
+    if let Some(shows) = doing.shows()
+        && !sees(api, project, name, shows).await?
+    {
+        let said = format!("{} is {} {}, which your model can't take.", shows.name, if matches!(&*shows.kind, "image" | "audio") { "an" } else { "a" }, shows.kind);
+        return failed(&Error::new(Kind::Validation, "function_call", said));
+    }
+    if functions::asks(&call.name) {
+        let wants = doing.asks.unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
+        // Their no stands until they write again.
+        if wants.boxes.iter().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
+            let output = format!("The person said no to this: {}. They weren't asked again.", wants.what);
+            return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
+        }
+        project.folder.act(|| match owed(project, answer, call, false)? {
+            true => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::Yes { wants, given: given(call) } })),
+            false => Ok(()),
+        })?;
+        return Ok(true);
+    }
+    match done(api, project, name, answer, call, doing, None, &did).await {
+        Err(error) if error.code == GONE => {}
+        Err(error) if passes(&error) => return Err(error),
+        Err(error) => return failed(&error),
+        Ok(()) => {}
+    }
+    Ok(true)
+}
+
+/// `doing` done, for call `call` of answer `answer`, under its chat's name, and what it came to kept with it. `goes`: its person agreed.
+async fn done(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, call: &Called, doing: functions::Doing, goes: Option<Goes>, did: &(dyn Fn(Did) -> Did + Send + Sync)) -> Result<(), Error> {
+    let agreed = goes.is_some();
+    let wanted = || if owed(project, answer, call, agreed)? { Ok(()) } else { Err(gone()) };
+    let came = |came: Came| match came {
+        Came::Did(done) => keep(project, answer, &call.id, did(done)).map(drop),
+        Came::Started(started) => waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::End(started) })),
+    };
+    let kept = Kept { wanted: &wanted, came: &came, asked: None };
+    history::as_chat(name, format!("chat:{answer}:{}", call.id), doing.done(api, project, goes.unwrap_or_default(), kept)).await
+}
+
+/// Answer `answer` waits at this call, or no more.
+fn waiting(folder: &Folder, answer: &str, waits: Option<Waits>) -> Result<(), Error> {
+    folder.update_walk(|walk| {
+        if let Some(work) = walk.walk.works.get_mut(answer) {
+            work.waits = waits;
+        }
+    })
+}
+
+/// What the calls since a person last spoke, in the answers `answer` goes on from, left its model knowing, and what they said no to: each
+/// function, with a box by its key.
+fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeSet<(String, String)>), Error> {
+    project.folder.reading_lock(|lock| {
+        let (mut known, mut refused) = (Known::default(), BTreeSet::new());
+        let Some((held, last)) = lock.asset(name).and_then(|held| Some((held, held.by_id(answer)?))) else { return (known, refused) };
+        for (_, turn) in chat::line(held, last).0.iter().rev() {
+            if turn.asks() {
+                refused.clear();
+            }
+            for (call, did) in turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))) {
+                known.learns(did);
+                refused.extend(did.refused.iter().map(|name| (call.name.clone(), name_key(name))));
+            }
+        }
+        (known, refused)
+    })
+}
+
+/// Whether the model of chat `name` can be given `file`.
+async fn sees(api: &Arc<Api>, project: &Arc<Project>, name: &str, file: &Looked) -> Result<bool, Error> {
+    let tool = project.folder.reading_boxes(|written| written.get(name).and_then(|held| held.get("tool")?.as_str().map(str::to_owned)))?;
+    let tool = toolbox::tool_of(api, &tool.unwrap_or_default(), &project.folder.dir).await?;
+    let prompt = tool.fields.iter().find(|field| field.ty == FieldType::Prompt && !field.hidden);
+    Ok(prompt.is_some_and(|prompt| prompt.takes.as_ref().is_none_or(|takes| takes.iter().any(|takes| *takes == file.kind || takes == "file"))))
+}
+
+/// Whether answer `answer` still owes `call`, with a function its box still lists, as the write it's asked in finds it. `asked`: it
+/// waits for its person's yes, else for nothing.
+fn owed(project: &Project, answer: &str, call: &Called, asked: bool) -> Result<bool, Error> {
+    let Some(work) = project.folder.walk_now()?.walk.works.remove(answer) else { return Ok(false) };
+    let asks = matches!(&work.waits, Some(Waits { call: waits, what: Waited::Yes { .. } }) if *waits == call.id);
+    if asked != asks || (work.waits.is_some() && !asks) {
+        return Ok(false);
+    }
+    let undone = project.folder.reading_lock(|lock| {
+        let turn = lock.asset(&work.name).and_then(|held| held.by_id(answer)?.turn.as_ref());
+        turn.is_some_and(|turn| !turn.did.contains_key(&call.id))
+    })?;
+    Ok(undone && chosen(&project.folder, &work.name)?.contains(&call.name))
+}
+
+/// `did` kept as what call `call` of answer `answer` did, if that's still owed.
+fn keep(project: &Project, answer: &str, call: &str, did: Did) -> Result<bool, Error> {
+    project.folder.act(|| {
+        let Some(name) = project.folder.walk_now()?.walk.works.remove(answer).map(|work| work.name) else { return Ok(false) };
+        waiting(&project.folder, answer, None)?;
+        let mut kept = false;
+        project.folder.update_lock(|lock| {
+            if let Some(turn) = turn_of(lock, &name, answer).filter(|turn| !turn.did.contains_key(call)) {
+                turn.did.insert(call.to_owned(), did);
+                kept = true;
+            }
+        })?;
+        Ok(kept)
+    })
+}
+
+/// Asks the model on from answer `answer`, all its calls done; one that isn't Cozy's is whose app offered it to say.
+async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now) -> Result<bool, Error> {
+    if now.turn.calls.iter().any(|call| !call.own) {
+        project.folder.update_walk(|walk| drop(walk.walk.works.remove(answer)))?;
+        crate::events::project_settled(&project.folder.dir);
+        return Ok(false);
+    }
+    if now.stuck {
+        return ended(project, answer, "you did the same again", "It kept doing the same thing and nothing changed, so it stopped.");
+    }
+    match on(api, project, answer, now, false).await {
+        Ok(()) => Ok(false),
+        Err(error) if passes(&error) => Err(error),
+        Err(_) if vault::admit_work(project).await.is_err() || self::now(project, answer)?.is_none() => Ok(false),
+        Err(error) => ended(project, answer, "it couldn't go on", &error.message),
+    }
+}
+
+/// The model asked on from answer `answer` with what its calls did. The write that asks it ends the answer's own row, so it's asked once.
+async fn on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now, again: bool) -> Result<(), Error> {
+    let name = &now.work.name;
+    let target = &now.work.target;
+    let mut asked = runs(vec![name.clone()], 1, target.on.clone());
+    asked.hub.clone_from(&target.hub);
+    asked.pickup = Some(Pickup { take: format!("<{name}.{}>", now.number), out_frame: 0 });
+    let with = |_: &Ask| {
+        let walk = project.folder.walk_now()?;
+        let going = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.chat.as_ref().is_some_and(|next| next.after.as_deref() == Some(answer)))
+            || walk.pending.values().any(|pending| pending.version.turn.as_ref().is_some_and(|turn| turn.after.as_deref() == Some(answer)));
+        // Its row goes with the answer it goes on from: one a person lets go on has none by then.
+        if going || walk.walk.works.contains_key(answer) == again { Err(gone()) } else { Ok(()) }
+    };
+    let how = Terms { goes_on: Some(again), with: Some(&with), ..Terms::default() };
+    let plan = planned(api, &project.id, asked, &how).await.map_err(|Refusal(why)| why)?;
+    begin(api, plan, &how).map(drop).map_err(|Refusal(why)| why)
+}
+
+/// `Runs` of `names`, `n` takes each, on `on`, and nothing else said.
+pub(super) fn runs(names: Vec<String>, n: u32, on: Vec<On>) -> Runs {
+    Runs { names, n, on, hub: String::new(), approve: false, join: false, pickup: None, question: None, returned: vec![], seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false }
+}
+
+/// Answer `answer`'s work ends here: what's undone isn't done, as its model reads by `why`, and a person reads `said`.
+fn ended(project: &Project, answer: &str, why: &str, said: &str) -> Result<bool, Error> {
+    halted(&project.folder, answer, why, said)?;
+    crate::events::project_settled(&project.folder.dir);
+    Ok(false)
+}
+
+/// No more is done of what answer `answer` calls for, as its model reads by `why` and a person by `said`, if there's anything to say to
+/// them. A render they agreed to goes on, as any they ask for does.
+pub(super) fn halted(folder: &Folder, answer: &str, why: &str, said: &str) -> Result<(), Error> {
+    folder.act(|| {
+        let Some(work) = folder.walk_now()?.walk.works.remove(answer) else { return Ok(()) };
+        if let Some(Waits { what: Waited::End(started), .. }) = &work.waits {
+            functions::forgets(folder, started)?;
+        }
+        folder.update_lock(|lock| {
+            lock.walk.works.remove(answer);
+            let Some(turn) = turn_of(lock, &work.name, answer) else { return };
+            if let Some(Waits { call, what: Waited::End(_) }) = &work.waits {
+                turn.did.entry(call.clone()).or_insert_with(|| Did { output: "Still rendering.".into(), said: "Left rendering".into(), ..Did::default() });
+            }
+            turn.halted(why, said);
+        })
+    })
+}
+
+/// What the model and the person read of an answer that person stopped.
+pub(super) const STOPPED: (&str, &str) = ("the person stopped it", "You stopped it.");
+
+/// What `wanted` names, by its box and id, was stopped by a person: the answers at work, and those still being made, which do nothing
+/// they call for if they land all the same. `before` their jobs were stopped, some of those were going on from another answer, which offers
+/// that again.
+pub(super) fn stopped(folder: &Folder, before: &Lock, wanted: &dyn Fn(&str, &str) -> bool) -> Result<(), Error> {
+    let walk = folder.walk_now()?;
+    for (answer, _) in walk.walk.works.iter().filter(|(answer, work)| wanted(&work.name, answer)) {
+        halted(folder, answer, STOPPED.0, STOPPED.1)?;
+    }
+    let making = |key: &str, pending: &Pending| pending.version.turn.is_some() && wanted(&pending.asset, pending.job_of(key));
+    if walk.pending.iter().any(|(key, pending)| making(key, pending)) {
+        folder.update_walk(|walk| walk.pending.iter_mut().filter(|(key, pending)| making(key, pending)).for_each(|(_, pending)| pending.stopped = true))?;
+    }
+    let asked = before.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| wanted(&take.asset, &take.key)).filter_map(|take| Some((&take.asset, take.chat.as_ref()?.after.as_ref()?)));
+    let sent = before.pending.iter().filter(|(key, pending)| making(key, pending)).filter_map(|(_, pending)| Some((&pending.asset, pending.version.turn.as_ref()?.after.as_ref()?)));
+    let from: Vec<_> = asked.chain(sent).collect();
+    if from.is_empty() {
+        return Ok(());
+    }
+    folder.update_lock(|lock| {
+        from.into_iter().for_each(|(name, answer)| stopped_after(lock, name, answer));
+    })
+}
+
+/// One going on from answer `answer` of chat `name` was stopped before it said anything: `answer` offers that again.
+pub(super) fn stopped_after(lock: &mut Lock, name: &str, answer: &str) {
+    if let Some(turn) = turn_of(lock, name, answer).filter(|turn| turn.own().next().is_some()) {
+        STOPPED.1.clone_into(&mut turn.ended);
+    }
+}
+
+/// `takes`, and what goes on from any of them by now: a chat stopped at an answer it has just gone on from stops there too.
+pub(super) fn with_next(lock: &Lock, takes: &[String]) -> Vec<String> {
+    let after = |id: Option<&String>| id.is_some_and(|id| takes.contains(id));
+    let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| after(take.chat.as_ref().and_then(|next| next.after.as_ref()))).map(|take| take.key.clone());
+    let sent = lock.pending.iter().filter(|(_, pending)| after(pending.version.turn.as_ref().and_then(|turn| turn.after.as_ref()))).map(|(key, pending)| pending.job_of(key).to_owned());
+    takes.iter().cloned().chain(asked).chain(sent).collect()
+}
+
+const GONE: &str = "chat_work_gone";
+
+fn gone() -> Error {
+    Error::new(Kind::Conflict, GONE, "The chat has gone on, or was stopped, since this was shown.")
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/work`.
+pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>, body: Result<Bytes, BytesRejection>) -> Result<Json<Vec<WorkNow>>, Refusal> {
+    let said: WorkSay = parse(&body?)?;
+    let project = api.projects.get(&api, &id)?;
+    match said {
+        WorkSay::Agree { answer, asked, on, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, agreed, receipt: false }).await.map_err(Refusal)?,
+        WorkSay::Refuse { answer, call } => {
+            let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
+            let output = format!("The person said no to this: {}. Don't ask for it again unless they do.", wants.what);
+            let did = Did { refused: wants.boxes, ..Did::failed(output, "You said no") };
+            if !keep(&project, &answer, &call, did).map_err(Refusal)? {
+                return Err(Refusal(gone()));
+            }
+        }
+        WorkSay::GoOn { answer, on } => again(&api, &project, &name, &answer, on).await.map_err(Refusal)?,
+    }
+    crate::events::project_settled(&project.folder.dir);
+    go_on(&api, &project);
+    let walk = project.folder.walk_now().map_err(Refusal)?;
+    Ok(Json(works_now(&walk).remove(&name_key(&name)).unwrap_or_default()))
+}
+
+/// Call `call` of answer `answer` of chat `name`, which waits for a person's yes, what it wants, and what it's given.
+fn asking(project: &Project, name: &str, answer: &str, call: &str) -> Result<(Called, Wants, Value), Error> {
+    let work = project.folder.walk_now()?.walk.works.remove(answer).filter(|work| name_key(&work.name) == name_key(name));
+    let Some(Waits { call: waits, what: Waited::Yes { wants, given } }) = work.and_then(|work| work.waits) else { return Err(gone()) };
+    let called = project.folder.reading_lock(|lock| {
+        lock.asset(name).and_then(|held| held.by_id(answer)?.turn.as_ref()?.own().find(|own| own.id == call).cloned())
+    })?;
+    Ok((called.filter(|_| waits == call).ok_or_else(gone)?, wants, given))
+}
+
+/// A person's yes to what a call `asked`, as they were shown it. What it would do by now is worked out again, and if that's anything else
+/// they're asked again: nothing is done that they weren't shown.
+async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, asked: &WorkAsks, goes: Goes) -> Result<(), Error> {
+    let mut goes = Some(goes);
+    loop {
+        let (call, was, given) = asking(project, name, answer, &asked.call)?;
+        let (known, _) = learned(project, name, answer)?;
+        let couldnt = |error: &Error| keep(project, answer, &call.id, Did::failed(&*error.message, format!("Couldn't {}", functions::meant(&call.name, &given)))).map(drop);
+        let doing = match functions::doing(&At { api, project, by: By::Chat(name, &known) }, &call.name, &given).await {
+            Ok(doing) => doing,
+            Err(error) if passes(&error) || vault::admit_work(project).await.is_err() => return Err(error),
+            // It can't be done any more, as a box of it that was deleted can't be rendered: its model hears why.
+            Err(error) => return couldnt(&error),
+        };
+        let wants = doing.asks.clone().unwrap_or_else(|| Wants { what: functions::meant(&call.name, &given), ..Wants::default() });
+        let shown = wants == was && (&wants.what, &wants.takes) == (&asked.what, &asked.takes);
+        let Some(goes) = goes.take().filter(|_| shown) else {
+            return project.folder.act(|| {
+                // Renamed since, it's asked again of what it's called by now.
+                let (_, _, given) = asking(project, name, answer, &asked.call)?;
+                waiting(&project.folder, answer, Some(Waits { call: call.id.clone(), what: Waited::Yes { wants, given } }))
+            });
+        };
+        match done(api, project, name, answer, &call, doing, Some(goes), &|did| did).await {
+            Err(error) if error.code == functions::CHANGED => {}
+            done => return done,
+        }
+    }
+}
+
+/// A person lets chat `name` go on from answer `answer`, where its work had stopped.
+async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str, on: Vec<On>) -> Result<(), Error> {
+    let lock = project.folder.lock()?;
+    let version = lock.asset(name).and_then(|held| held.by_id(answer)).ok_or_else(|| chat::deleted(name))?;
+    let turn = version.turn.clone().filter(|turn| turn.own().next().is_some()).ok_or_else(gone)?;
+    let target = Target { any: on.is_empty(), on, hub: String::new() };
+    let now = Now { work: Work { name: name.to_owned(), target, waits: None }, number: version.number, turn, chosen: BTreeSet::new(), done: vec![], stuck: false };
+    drop(lock);
+    self::on(api, project, answer, &now, true).await
+}

@@ -9,7 +9,8 @@ import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
-import { answered, beside, branch, type ChatUi, endOf, newestFrom, type Turn, turnsOf } from "./chat"
+import { answered, beside, branch, type ChatUi, endOf, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
+import { Asks, canWork, Did, LetsWork } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords } from "./Media"
 import { MentionText } from "./MentionText"
@@ -95,7 +96,7 @@ function Returns({ calls, returned }: { calls: readonly Called[] | undefined; re
   ))
 }
 
-/** The functions an answer calls. With `onReturn`, what each returned can be written. */
+/** The functions an answer calls that its app does. With `onReturn`, what each returned can be written. */
 function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?: (returned: Returned[]) => void }) {
   const [typed, setTyped] = useState<Record<string, string>>({})
   const ready = calls.every((call) => typed[call.id]?.trim())
@@ -122,7 +123,7 @@ function Calls({ calls, onReturn }: { calls: readonly Called[]; onReturn?: (retu
       ))}
       {onReturn && (
         <p className="chat-return">
-          <span>Cozy doesn't run functions. Write what {calls.length > 1 ? "each" : "it"} returned to go on.</span>
+          <span>Cozy doesn't run your functions. Write what {calls.length > 1 ? "each" : "it"} returned to go on.</span>
           <button type="submit" className="run" disabled={!ready}>Send</button>
         </p>
       )}
@@ -195,6 +196,9 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const last = said.at(-1)
   const live = last?.live ? last : undefined
   const stopping = Boolean(live && suppressedTakesOf(view).has(live.id))
+  // Between two of its answers, Calcifer does what the last one calls for, or waits for a word on what it asks (cl-1486).
+  const work = view.asset?.work?.find((one) => said.some((turn) => turn.id === one.answer))
+  const [ending, setEnding] = useState<string>()
 
   const now = useWords(view, live?.run)
   // Stopped, its run says nothing more; what it said stays until its version lands with it.
@@ -215,7 +219,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     return typeof value === "string" ? value : ""
   }
   const typed = written()
-  const ready = Boolean(typed.trim()) && !live
+  const busy = Boolean(live) || Boolean(work && (!work.asks || !typed.trim()))
+  const ready = Boolean(typed.trim()) && !busy
 
   const focusComposer = () => element.current?.querySelector<HTMLElement>(".chat-composer [contenteditable]")?.focus({ preventScroll: true })
   // Hidden while it enters, it can't take the caret: once shown, it does.
@@ -225,7 +230,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     if (look.current !== undefined) held?.querySelector(`[data-turn="${look.current}"]`)?.scrollIntoView({ block: "nearest" })
     else if (held && atEnd.current) held.scrollTop = held.scrollHeight
     look.current = undefined
-  }, [said, words, thinking, status])
+  }, [said, words, thinking, status, work])
 
   const compose = (text: string) => store.setDraft(name, field.field, text)
   const send = () => {
@@ -253,6 +258,14 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     compose(words)
     focusComposer()
   }
+  /** Lets it go on from `answer`, where its work stopped. */
+  const goOn = (answer: string) => (
+    <button type="button" className="tb canvas-control" onClick={() => {
+      doing.current++
+      atEnd.current = true
+      void store.sayToChat(name, { say: "go_on", answer, on: [] })
+    }}>Go on</button>
+  )
   const leaveEdit = () => {
     doing.current++
     if (editing) compose(editing.typed)
@@ -278,7 +291,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           focusComposer()
         }}><Icon name="plus" />New conversation</button>
       </div>
-      {settings && <div className="chat-settings canvas-control"><AssetEdit name={name} view={view} editing asked={field} /></div>}
+      {settings && <div className="chat-settings canvas-control">{canWork(store.toolFieldsOf(name)) && <LetsWork name={name} view={view} />}<AssetEdit name={name} view={view} editing asked={field} /></div>}
       <div
         className="chat-said"
         ref={list}
@@ -296,7 +309,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
         {!said.length && <p className="chat-empty">Ask anything. Type &lt; to mention a picture or video from the canvas.</p>}
         {!said.length && turns.length > 0 && <button type="button" className="tb canvas-control" onClick={() => show({})}><Icon name="back" />Back to the last conversation</button>}
         {cut && <p className="chat-note">Earlier messages were deleted, so the model doesn't see them.</p>}
-        {said.map((turn) => {
+        {said.map((turn, index) => {
           const among = beside(turns, turn)
           const at = among.findIndex((other) => other.id === turn.id)
           const what = turn.after === undefined ? "Conversation" : "Answer"
@@ -306,14 +319,22 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           }
           const answer = turn === live ? words : turn.answer
           const thought = turn === live ? thinking : store.thoughtOf(turn.id)
+          const own = turn.calls?.filter((call) => call.own) ?? []
+          const theirs = turn.calls?.filter((call) => !call.own) ?? []
+          const working = work?.answer === turn.id ? work : undefined
+          let question = index
+          while (question > 0 && wentOn(said[question]!)) question--
+          const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
           return (
-            <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-writing={turn === live || undefined}>
+            <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-went-on={wentOn(turn) || undefined} data-writing={turn === live || undefined}>
               {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
               {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
               <div className="chat-answer">
                 {thought && <Thoughts text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
-                {turn.calls && <Calls calls={turn.calls} onReturn={turn === last && answered(turn) ? (returned) => {
+                {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
+                {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} />}
+                {theirs.length > 0 && <Calls calls={theirs} onReturn={turn === last && answered(turn) && !work ? (returned) => {
                   doing.current++
                   atEnd.current = true
                   if (editing) leaveEdit()
@@ -323,9 +344,10 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
-                {turn.cut && <p className="chat-note">{CUT[turn.cut]}</p>}
+                {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
+                {turn.ended && !goesOn && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
               </div>
-              {turn !== live && (
+              {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (
                 <div className="chat-actions">
                   {among.length > 1 && (
                     <span className="chat-beside" role="group" aria-label={`${what} ${at + 1} of ${among.length}`}>
@@ -337,12 +359,13 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   {turn.answer && <CopyButton text={turn.answer} title="Copy answer" />}
                   {turn.asked && (
                     <>
-                      {turn.asked.text.trim() && <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={Boolean(live)} onClick={() => void edit(turn)}><Icon name="edit" /></button>}
-                      <button type="button" className="iconb" aria-label="Answer again" title="Answer again" disabled={Boolean(live)} onClick={() => {
+                      {said[question]!.asked?.text.trim() && <button type="button" className="iconb" aria-label="Edit question" title="Edit question" disabled={busy} onClick={() => void edit(said[question]!)}><Icon name="edit" /></button>}
+                      <button type="button" className="iconb" aria-label="Answer again" title="Answer again" disabled={busy} onClick={() => {
                         doing.current++
                         if (editing) leaveEdit()
                         atEnd.current = true
-                        void store.askAgain(name, turn)
+                        if (wentOn(turn)) void store.sayToChat(name, { say: "go_on", answer: turn.after!, on: [] })
+                        else void store.askAgain(name, turn)
                       }}><Icon name="redo" /></button>
                     </>
                   )}
@@ -374,8 +397,12 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
             onSave={() => void store.save(name)}
             onSubmit={send}
           />
-          {live
-            ? <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={stopping} onClick={() => store.stopAsking(name, live)}><Icon name="stop" />Stop</button>
+          {busy
+            ? <button type="button" className="run chat-send" aria-label="Stop" title="Stop" disabled={live ? stopping : ending === work?.answer} onClick={() => {
+                if (live) return store.stopAsking(name, live)
+                setEnding(work!.answer)
+                void store.stopWork(work!.answer).finally(() => setEnding(undefined))
+              }}><Icon name="stop" />Stop</button>
             : <button type="button" className="run chat-send" aria-label="Send" title="Send (Enter)" disabled={!ready} onClick={send}><Icon name="play" />Send</button>}
         </div>
       </div>

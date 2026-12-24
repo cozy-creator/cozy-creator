@@ -295,11 +295,11 @@ impl Drop for Within<'_> {
 pub(crate) type Failure = (&'static str, String);
 
 /// What a model is made from: a source a run names, or a file written to this machine
-/// (`object://`), the only way a local file reaches it.
+/// (`object://sha256:<hex>/<name>`), the only way a local file reaches it.
 #[derive(Clone, Copy)]
 pub(crate) enum ModelSource<'a> {
     Named(&'a str),
-    Written(&'a Path),
+    Written { file: &'a Path, object: &'a str },
 }
 
 /// A source a run names: `hf://`, `civitai://`, an https URL, or a file written to this machine
@@ -606,12 +606,12 @@ impl Publisher {
         stop: Option<&Stop>, progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Failure> {
         let _inventory = crate::held_models::ModelChange;
-        let source = match source {
+        let (source, written) = match source {
             ModelSource::Named(named) if named.starts_with("object://") || named.starts_with("input://") => {
                 return Err(("invalid_request", format!("{named} is a written file, which only a model upload makes into a model")));
             }
-            ModelSource::Named(named) => named_source(named).map(|()| named.to_owned())?,
-            ModelSource::Written(file) => file.display().to_string(),
+            ModelSource::Named(named) => named_source(named).map(|()| (named.to_owned(), None))?,
+            ModelSource::Written { file, object } => (file.display().to_string(), Some(object)),
         };
         let source = source.as_str();
         crate::private_io::check_model_source(source).map_err(|error| ("private_model_import_unsupported", error.to_string()))?;
@@ -621,7 +621,7 @@ impl Publisher {
         let gate = self.making.lock().unwrap().entry(key.clone()).or_default().clone();
         let made = {
             let _one = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            make_source(&self.store, source, profiles, trained_on, providers, stop.cloned(), progress)
+            make_source(&self.store, (source, written), profiles, trained_on, providers, stop.cloned(), progress)
         };
         let mut making = self.making.lock().unwrap();
         if Arc::strong_count(&gate) == 2 {
@@ -2378,7 +2378,7 @@ pub(crate) struct Made {
     /// `local/source-<hash>`, named by the source's pinned spelling and converter.
     pub model: String,
     pub header: ObjectRef,
-    /// The pinned source the provider resolved.
+    /// The pinned source the provider resolved, or a written file's object.
     pub resolved: String,
     pub profiles: Vec<String>,
     /// How TensorFS read the source's layout, and what it verified it as: `detected h3.lora
@@ -2425,10 +2425,11 @@ pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result
 
 /// `source` imported into a local model (normalized at ingest, design §6), or the one already
 /// made from its pinned spelling by the same converter tables: a moving revision is read again,
-/// a pinned one is reused.
+/// a pinned one is reused. A `written` file is pinned by its object, its digest and name: its path
+/// is this machine's alone.
 fn make_source(
     store: &Store,
-    source: &str,
+    (source, written): (&str, Option<&str>),
     profiles: &[String],
     trained_on: &str,
     providers: &Providers,
@@ -2444,9 +2445,10 @@ fn make_source(
     let listed = tensorfs_tools::import::remote::parse(source)
         .and_then(|spec| tensorfs_tools::import::remote::list(&spec, &access))
         .map_err(|e| refused("model_source_failed", e))?;
+    let pinned = written.unwrap_or(&listed.pinned);
     let tables = tensorfs_tools::import::tables_digest();
     let families = tensorfs_tools::family::families_digest();
-    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", listed.pinned, converter, tables, families, trained_on]))
+    let identity = serde_json_canonicalizer::to_vec(&json!(["cozy.machine-source-model/1", pinned, converter, tables, families, trained_on]))
         .map_err(|e| io_failure(io::Error::other(e)))?;
     let name = format!("source-{}", &sha256::hex_digest(&identity)[..40]);
     let made = |header: ObjectRef| {
@@ -2457,7 +2459,7 @@ fn make_source(
             model: format!("local/{name}"),
             format: family.map_or(format.clone(), |f| format!("{format}; {f}")),
             header,
-            resolved: listed.pinned.clone(),
+            resolved: pinned.to_owned(),
             profiles: profiles.to_vec(),
             trigger: listed.trigger.clone(),
         }
