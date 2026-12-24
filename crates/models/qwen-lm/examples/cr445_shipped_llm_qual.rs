@@ -13,7 +13,8 @@
 //! - Optional 32-step per-token F32 logits dump (`--dump-logits-32 <dir>`) via `LlmLogitFilter`
 //!   for exact top-1 agreement & KL divergence against stock `llama.cpp b13235`.
 //! - Instead of all that, a mixture's speed, words and copies with only some experts of each layer on the card
-//!   (`--experts 26 --prompts <JSON list of texts>`, `cr-517`).
+//!   (`--experts 26 --prompts <JSON list of texts>`, `cr-517`). `--once` asks each text once and nothing before it,
+//!   `--together` asks them two at a time, a token each in turn.
 
 #![forbid(unsafe_code)]
 
@@ -25,7 +26,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
 use serde::Serialize;
-use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
+use strassen::author::facade::{LlmLogitFilter, SessionRequestHost, with_request, with_request_pool};
 use strassen::author::{
     AuthorResult, AuthorSession, CheckpointWeightStore, OperationId, RequestSpec, WeightResolver,
 };
@@ -93,6 +94,8 @@ struct CliArgs {
     out_json: Option<PathBuf>,
     experts: Option<usize>,
     draft: bool,
+    once: bool,
+    together: bool,
     prompts: Vec<String>,
 }
 
@@ -110,6 +113,8 @@ fn parse_cli() -> Result<CliArgs, String> {
         out_json: None,
         experts: None,
         draft: false,
+        once: false,
+        together: false,
         prompts: Vec::new(),
     };
     let mut i = 0;
@@ -145,6 +150,8 @@ fn parse_cli() -> Result<CliArgs, String> {
                 args.experts = Some(count.map_err(|e| format!("invalid --experts: {e}"))?);
             }
             "--draft" => args.draft = true,
+            "--once" => args.once = true,
+            "--together" => args.together = true,
             "--prompts" => {
                 let text = std::fs::read(next(&raw, &mut i, "--prompts")?).map_err(|e| e.to_string())?;
                 args.prompts = serde_json::from_slice(&text).map_err(|e| format!("invalid --prompts: {e}"))?;
@@ -401,6 +408,37 @@ fn expert_copies(session: &AuthorSession) -> Vec<(u32, u32, u64)> {
     }
 }
 
+type Answer = (Vec<u32>, Generated, f64, f64);
+
+/// Two questions at the same moment, a token each in turn, as the worker does it.
+fn ask_together(
+    host: &mut SessionRequestHost<'_>,
+    model: &'static Lm,
+    prompts: [&str; 2],
+    opts: &GenerateOptions,
+) -> Vec<Answer> {
+    with_request_pool(host, |pool| {
+        let mut chats = Vec::new();
+        for (id, prompt) in (1u64..).zip(prompts) {
+            let mut req = pool.mint_request(id);
+            let turn = async move { run_chat_turn(&mut req, model, "You are helpful.", &[], prompt, opts, false).await };
+            chats.push((id, Box::pin(turn), None::<Answer>));
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        while chats.iter().any(|(.., answer)| answer.is_none()) {
+            for (id, turn, answer) in &mut chats {
+                if answer.is_none() {
+                    pool.with_host_mut(|h| h.set_lane_request_id(Some(*id)));
+                    if let Poll::Ready(done) = turn.as_mut().poll(&mut cx) {
+                        *answer = Some(done.unwrap());
+                    }
+                }
+            }
+        }
+        chats.into_iter().filter_map(|(.., answer)| answer).collect()
+    })
+}
+
 /// `cr-517`: some questions with `experts` of each layer on the card.
 fn ask_with_experts(
     engine: &Arc<Engine>,
@@ -419,7 +457,7 @@ fn ask_with_experts(
         .with_slot_config("llm", &mounted.config_json)
         .unwrap()
         .with_tokenizer("llm", mounted.tokenizer.clone());
-    let mut ask = |prompt: &str, max_tokens: u32| {
+    let mut ask = |prompts: &[String], max_tokens: u32| {
         let opts = GenerateOptions {
             sampling: Sampling::Greedy,
             max_tokens,
@@ -427,9 +465,12 @@ fn ask_with_experts(
             ..GenerateOptions::default()
         };
         let before = expert_copies(host.session());
-        let answer = with_request(&mut host, |req| {
-            block_on(run_chat_turn(req, mounted.model, "You are helpful.", &[], prompt, &opts, false))
-        });
+        let answers = match prompts {
+            [one, two] => ask_together(&mut host, mounted.model, [one, two], &opts),
+            one => vec![with_request(&mut host, |req| {
+                block_on(run_chat_turn(req, mounted.model, "You are helpful.", &[], &one[0], &opts, false)).unwrap()
+            })],
+        };
         host.session_mut().backend_mut().settle_request_keep_warm();
         let mut moved = [0u64; 3];
         for (i, (copied, picked, bytes)) in expert_copies(host.session()).into_iter().enumerate() {
@@ -437,28 +478,35 @@ fn ask_with_experts(
             let copied = u64::from(copied.wrapping_sub(c));
             moved = [moved[0] + copied, moved[1] + u64::from(picked.wrapping_sub(p)), moved[2] + copied * bytes];
         }
-        (answer.unwrap(), moved)
+        (answers, moved)
     };
-    ask("Say hello.", 8);
+    if !args.once {
+        ask(&["Say hello.".to_owned()], 8);
+    }
     let load_s = t_load.elapsed().as_secs_f64();
-    let asked = args.prompts.iter().enumerate().map(|(i, prompt)| {
+    let mut rows = Vec::new();
+    for prompts in args.prompts.chunks_exact(if args.together { 2 } else { 1 }) {
         // The prompt alone first, so that what it copies can be told from the answer's.
-        let (_, prompt_moved) = ask(prompt, 1);
-        let ((ids, out, first_ms, decode_s), moved) = ask(prompt, args.decode_tokens);
-        let tok_s = out.tokens.len().saturating_sub(1).max(1) as f64 / decode_s;
-        eprintln!(
-            "{experts} experts, prompt {i} of {} tokens: first word {first_ms:.0} ms, {tok_s:.1} tokens/s, {} of {} picks copied",
-            ids.len(),
-            moved[0],
-            moved[1],
-        );
-        serde_json::json!({
-            "experts": experts, "proposed": out.usage.drafted, "kept": out.usage.accepted, "prompt": i, "prompt_tokens": ids.len(), "tokens": out.tokens, "text": out.text,
-            "first_ms": first_ms, "tok_s": tok_s, "load_s": load_s, "gpu_bytes": sample_nvml_process_bytes(engine),
-            "copied_picked_bytes": moved, "prompt_copied_picked_bytes": prompt_moved,
-        })
-    });
-    asked.collect()
+        let prompt_moved = if args.once { [0; 3] } else { ask(prompts, 1).1 };
+        let (answers, moved) = ask(prompts, args.decode_tokens);
+        for (ids, out, first_ms, decode_s) in answers {
+            let tok_s = out.tokens.len().saturating_sub(1).max(1) as f64 / decode_s;
+            eprintln!(
+                "{experts} experts, prompt {} of {} tokens: first word {first_ms:.0} ms, {tok_s:.1} tokens/s, {} of {} picks copied",
+                rows.len(),
+                ids.len(),
+                moved[0],
+                moved[1],
+            );
+            rows.push(serde_json::json!({
+                "experts": experts, "proposed": out.usage.drafted, "kept": out.usage.accepted, "prompt": rows.len(),
+                "prompt_tokens": ids.len(), "tokens": out.tokens, "text": out.text,
+                "first_ms": first_ms, "tok_s": tok_s, "load_s": load_s, "gpu_bytes": sample_nvml_process_bytes(engine),
+                "copied_picked_bytes": moved, "prompt_copied_picked_bytes": prompt_moved,
+            }));
+        }
+    }
+    rows
 }
 
 #[derive(Debug, Serialize)]
@@ -485,7 +533,8 @@ fn main() {
     let (engine, is_cuda) = if args.cuda {
         #[cfg(feature = "cuda")]
         {
-            match Engine::cuda(EngineConfig::default()) {
+            let cap = args.vram_cap_gib.map(|gib| (gib * 1024.0 * 1024.0 * 1024.0) as u64);
+            match Engine::cuda(EngineConfig::default().with_optional_vram_budget_bytes(cap)) {
                 Ok(e) => (e, true),
                 Err(err) => {
                     eprintln!("Engine::cuda failed: {err}");
