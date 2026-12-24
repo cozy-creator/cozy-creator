@@ -93,6 +93,7 @@ const fn krea_model_slot(
     required: bool,
     default_ref: &'static str,
     needs: Option<&'static str>,
+    label: Option<&'static str>,
 ) -> SlotSpec {
     SlotSpec {
         name,
@@ -106,6 +107,8 @@ const fn krea_model_slot(
         loras: Some(&["transformer"]),
         needs,
         encoded_leaves: Some("accept"),
+        label,
+        primary: Some(true),
         ..SlotSpec::EMPTY
     }
 }
@@ -170,7 +173,7 @@ const LINEART_SLOT: SlotSpec = krea_adapter_slot("lineart", SlotKind::ControlNet
 const INPAINT_SLOT: SlotSpec = krea_adapter_slot("inpaint", SlotKind::ControlNet, "cierpliwy/inpaint-edit@0.1.0", "request.control.exists(c, c.strength > 0 && c.kind == \"inpaint\")");
 
 const GENERATE_SLOTS: &[SlotSpec] = &[
-    krea_model_slot("model", true, RAW_REF, None),
+    krea_model_slot("model", true, RAW_REF, None, None),
     TEXT_ENCODER_SLOT,
     krea_vae_slot(RAW_REF),
     EDIT_SLOT,
@@ -181,7 +184,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
 ];
 
 const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    krea_model_slot("model", true, TURBO_REF, None),
+    krea_model_slot("model", true, TURBO_REF, None, None),
     TEXT_ENCODER_SLOT,
     krea_vae_slot(TURBO_REF),
     EDIT_SLOT,
@@ -192,8 +195,8 @@ const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
 ];
 
 const IMAGE_SLOTS: &[SlotSpec] = &[
-    krea_model_slot("full", false, RAW_REF, Some("!request.turbo")),
-    krea_model_slot("model", false, TURBO_REF, Some("request.turbo")),
+    krea_model_slot("full", false, RAW_REF, Some("!request.turbo"), Some("Full model")),
+    krea_model_slot("model", false, TURBO_REF, Some("request.turbo"), Some("Fast model")),
     TEXT_ENCODER_SLOT,
     krea_vae_slot(TURBO_REF),
     EDIT_SLOT,

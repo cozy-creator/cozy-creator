@@ -763,6 +763,155 @@ fn an_answer_canceled_by_its_run_is_stopped() {
     });
 }
 
+/// Its box is renamed once what to ask its model next is worked out, as that waits its turn: it's asked under the name the box has now.
+#[test]
+fn a_rename_as_it_goes_on_is_followed() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let project = chat.project.clone();
+        let answer = tokio::task::block_in_place(|| {
+            let walking = project.walking.lock().unwrap();
+            // Gone once it's worked out and waits for `walking`.
+            project.unsent.lock().unwrap().push(Error::internal("waits", "It's still being worked out."));
+            let answer = chat.answers("List them", &[("list_boxes", json!({}))]);
+            assert!((0..6000).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                project.unsent.lock().unwrap().is_empty()
+            }));
+            super::renamed_under(&project, &project.id, super::Rename { from: "chat".into(), to: "lead".into() }, *walking).map_err(|refused| refused.0).unwrap();
+            answer
+        });
+        chat.till(|chat| {
+            let walk = chat.project.folder.walk_now().unwrap();
+            let asked = walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|take| take.asset == "lead" && take.chat.as_ref().is_some_and(|next| next.after.as_ref() == Some(&answer)));
+            asked || walk.pending.values().any(|pending| pending.asset == "lead" && pending.version.turn.as_ref().is_some_and(|turn| turn.after.as_ref() == Some(&answer)))
+        }).await;
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// Only a rename has it worked out again how to go on: what stays in its way stops it, and it says what. A box it reads whose name is from
+/// before names couldn't hold a `.` is no rename.
+#[test]
+fn what_keeps_it_from_going_on_stops_it() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        chat.edits("chat", json!({"fields": {"system": "You know <shot_2>."}})).await;
+        chat.project.folder.edit(|written| written.renamed("shot_2", "shot.v1")).unwrap();
+        let answer = chat.answers("List them", &[("list_boxes", json!({}))]);
+        chat.till(|chat| chat.went_on(&answer) || !chat.turn(&answer).ended.is_empty()).await;
+        assert_eq!((chat.went_on(&answer), chat.turn(&answer).ended.as_str()), (true, ""));
+        chat.api.down().await.unwrap();
+
+        let mut chat = Chat::new().await;
+        chat.project.folder.edit(|written| { written.boxes.iter_mut().find(|held| held.name == "chat").unwrap().set("tool", json!(IMAGE)); Ok(()) }).unwrap();
+        let answer = chat.answers("List them", &[("list_boxes", json!({}))]);
+        chat.till(|chat| !chat.turn(&answer).ended.is_empty()).await;
+        assert!(chat.turn(&answer).ended.contains("isn't a chat") && chat.work().is_empty() && !chat.went_on(&answer), "{:?}", chat.turn(&answer));
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A yes is to the box it was asked of. Its name another's by then, as its render is worked out or as that waits its turn, nothing renders
+/// and they're asked again.
+#[test]
+fn a_yes_is_to_the_box_it_was_asked_of() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let project = chat.project.clone();
+        let another = json!({"name": "shot_2", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "Another box"}});
+        let asks = |chat: &Chat| json!(chat.work()[0].asks);
+        let agrees = |asked: Value| json!({"say": "agree", "answer": id_of(1), "asked": asked});
+        let renders = |chat: &Chat| chat.project.folder.walk_now().unwrap().walk.asks.iter().flat_map(|ask| ask.takes.iter().map(|take| take.asset.clone())).filter(|name| name != "chat").collect::<Vec<_>>();
+        chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+        chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
+
+        let shown = asks(&chat);
+        assert_eq!(chat.asks(reqwest::Method::DELETE, "assets/shot_2", json!({})).await.0 / 100, 2);
+        make(&chat.api, &project, another.clone()).await;
+        let (status, now) = chat.says(agrees(shown.clone())).await;
+        assert_eq!((status, &now[0]["asks"], renders(&chat)), (200, &shown, vec![]), "{now}");
+
+        let known = functions::Known::default();
+        let at = functions::At { api: &chat.api, project: &project, by: functions::By::Chat("chat", &known) };
+        let doing = functions::doing(&at, "render", &json!({"names": ["shot_2"]})).await.unwrap();
+        assert_eq!(chat.asks(reqwest::Method::POST, "rename", json!({"from": "shot_2", "to": "shot_9"})).await.0, 200);
+        make(&chat.api, &project, another).await;
+        let kept = functions::Kept { wanted: &|| Ok(()), came: &|_| Ok(()), asked: None };
+        assert_eq!(doing.done(&chat.api, &project, functions::Goes::default(), kept).await.unwrap_err().code, functions::CHANGED);
+        assert_eq!(renders(&chat), Vec::<String>::new());
+
+        let (_, now) = chat.says(agrees(asks(&chat))).await;
+        assert_eq!((&now[0]["asks"]["what"], renders(&chat)), (&json!("render shot_9"), vec![]));
+        project.unsent.lock().unwrap().push(Error::internal("waits", "It's still being worked out."));
+        let yes = chat.http.post(format!("{}/assets/chat/work", chat.at)).header("cozy-client", "page tab").json(&agrees(asks(&chat)));
+        let yes = tokio::task::block_in_place(|| {
+            let walking = project.walking.lock().unwrap();
+            let yes = tokio::spawn(async move { yes.send().await.unwrap().json::<Value>().await.unwrap() });
+            assert!((0..6000).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                project.unsent.lock().unwrap().is_empty()
+            }));
+            super::renamed_under(&project, &project.id, super::Rename { from: "shot_9".into(), to: "shot_10".into() }, *walking).map_err(|refused| refused.0).unwrap();
+            yes
+        });
+        let now = yes.await.unwrap();
+        assert_eq!((&now[0]["asks"]["takes"], renders(&chat)), (&json!({"shot_10": 1}), vec![]), "{now}");
+        let (status, now) = chat.says(agrees(asks(&chat))).await;
+        assert_eq!((status, renders(&chat)), (200, vec!["shot_10".to_owned()]), "{now}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A question that waits as #5633 wrote it, before it kept its boxes' ids: what's queued and on its way beside it goes on, and the first
+/// yes is asked again.
+#[test]
+fn a_question_kept_without_ids_is_asked_again() {
+    deep(async {
+        let written = r#"{"project-01010101010101010101010101010101":{"name":"chat","target":{"on":[],"hub":""},"waits":{"call":"call_0","for":{"yes":{"wants":{"what":"render shot_2","takes":{"shot_2":1},"boxes":["shot_2"]},"given":{"names":["shot_2"]}}}}}}"#;
+        let mut chat = Chat::new().await;
+        make(&chat.api, &chat.project, json!({"name": "shot_3", "exact": true, "kind": "image", "tool": IMAGE, "fields": {"prompt": "<shot_1> at night"}})).await;
+        chat.answers("Render it", &[("render", json!({"names": ["shot_2"]}))]);
+        chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
+        let asks = |chat: &Chat| json!(chat.work()[0].asks);
+        let shown = asks(&chat);
+        let both = serde_json::from_value(json!({"names": ["shot_1", "shot_3"], "on": ["rental"], "no_enhance": true})).unwrap();
+        super::render(&chat.api, &chat.project.id, both).await.map_err(|refused| refused.0).unwrap();
+        chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)).await;
+        let goes = |project: &Project| {
+            let walk = project.folder.walk_now().unwrap();
+            let queued: Vec<_> = walk.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.asset.clone()).collect();
+            (walk.pending.values().map(|pending| (pending.asset.clone(), pending.run)).collect::<Vec<_>>(), queued)
+        };
+        let going = goes(&chat.project);
+        assert_eq!((going.0.len(), &going.1[..]), (1, &["shot_3".to_owned()][..]));
+
+        chat.api.down().await.unwrap();
+        let Chat { root, api, project, http, n, .. } = chat;
+        drop((api, project));
+        let dir = root.path().join("project");
+        {
+            let db = super::db::open(&dir.join(super::db::DB)).unwrap();
+            let record: String = db.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).unwrap();
+            let mut record: Value = serde_json::from_str(&record).unwrap();
+            record["walk"]["works"] = serde_json::from_str(written).unwrap();
+            assert_eq!(db.execute("UPDATE walk SET record = ?1 WHERE id = 1", [record.to_string()]).unwrap(), 1);
+        }
+        let api = build_test_api(root.path());
+        let project = api.projects.open(&api, &dir).unwrap();
+        assert_eq!(goes(&project), going);
+        let at = serve(&api, &project).await;
+        let chat = Chat { root, api, project, at, http, n };
+        assert_eq!(asks(&chat), shown);
+        let renders = |chat: &Chat| goes(&chat.project).1.iter().filter(|name| *name == "shot_2").count();
+        for rendered in [0, 1] {
+            let (status, now) = chat.says(json!({"say": "agree", "answer": id_of(1), "asked": shown})).await;
+            assert_eq!((status, renders(&chat), now[0]["asks"].is_null()), (200, rendered, rendered == 1), "{now}");
+        }
+        chat.api.down().await.unwrap();
+    });
+}
+
 /// One that gets nowhere, or on and on, stops and says so, and goes on when its person says.
 #[test]
 fn it_stops_when_it_gets_nowhere() {
