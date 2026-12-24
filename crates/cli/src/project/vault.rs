@@ -2,7 +2,7 @@
 use std::{io::{IsTerminal as _, Read as _, Write as _}, path::{Path, PathBuf}, process::ExitCode};
 use api::{
     calcifer::project::{
-        VaultAsk, VaultChanged, VaultCloneRequest, VaultCloneResult, VaultStatus,
+        VaultAsk, VaultChanged, VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultStatus,
         VaultSyncRequest, VaultSyncResult, VaultSyncStatus,
     },
     error::{Error, Kind},
@@ -393,10 +393,39 @@ async fn change(ctx: &Context, path: &str, request: VaultAsk, recovery_out: Opti
     }
     show(ctx, &changed.vault);
     if request.action == "encrypt" { output::say(ctx, "The unencrypted project was removed."); }
+    for line in keys_changed(&request.action, &changed.stale_copies) { output::say(ctx, &line); }
     if let Some(secret) = changed.recovery_secret {
         show_recovery(ctx, &secret);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What a changed passphrase, recovery secret or key leaves to do: the synced copies the old one still opens, and what a leak calls for.
+fn keys_changed(action: &str, stale_copies: &[String]) -> Vec<String> {
+    let old = match action {
+        "passphrase" | "rotate" => "passphrase",
+        "recovery" => "recovery secret",
+        _ => return vec![],
+    };
+    let mut lines: Vec<String> = stale_copies.iter()
+        .map(|machine| format!("The old {old} still opens the copy on {machine} until you sync it: cozy vault sync {machine}"))
+        .collect();
+    if action != "rotate" {
+        lines.push(format!("If the old {old} leaked, also run cozy vault rotate. Someone may already have used it to get the project's key, which this change keeps."));
+    }
+    lines
+}
+
+/// What a synced copy that doesn't open with this project's passphrase or recovery secret calls for.
+fn copy_differs(machine: &str, keys: Option<VaultCopyKeys>) -> Vec<String> {
+    let Some(keys) = keys else { return vec![] };
+    [(keys.passphrase, "passphrase", "passphrase"), (keys.recovery, "recovery secret", "recovery")].into_iter()
+        .filter_map(|(key, name, command)| match key {
+            VaultCopyKey::Current => None,
+            VaultCopyKey::Outdated => Some(format!("The copy on {machine} still opens with the old {name} until you sync it: cozy vault sync {machine}")),
+            VaultCopyKey::Different => Some(format!("The copy on {machine} has a different {name}, and Cozy can't tell whether it's newer, so syncing leaves it. To replace it, set a new one here (cozy vault {command}), then sync.")),
+        })
+        .collect()
 }
 
 /// Prompted unlocks allow three credential attempts; explicit files/stdin and other errors never repeat.
@@ -586,6 +615,7 @@ fn show_sync_status(ctx: &Context, sync: &VaultSyncStatus) {
             details.push(format!("peer error: {err}"));
         }
         output::say(ctx, &format!("peer {}: {}", peer.machine, details.join(", ")));
+        for line in copy_differs(&peer.machine, peer.keys) { output::say(ctx, &line); }
     }
 }
 
@@ -659,6 +689,7 @@ async fn sync_cmd(
             output::byte_progress(result.remote_bytes, result.remote_quota_bytes, " / "),
         )
         .print(ctx);
+    for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1053,5 +1084,20 @@ mod tests {
                 command: super::Command::Lock,
             }))
         ));
+    }
+
+    #[test]
+    fn a_changed_passphrase_names_the_copies_the_old_one_opens() {
+        let lines = super::keys_changed("passphrase", &["nas".into()]);
+        assert!(lines[0].contains("cozy vault sync nas") && lines[1].contains("cozy vault rotate"), "{lines:?}");
+        assert_eq!(super::keys_changed("rotate", &["nas".into()]).len(), 1);
+        assert!(super::keys_changed("unlock", &[]).is_empty());
+    }
+
+    #[test]
+    fn a_copy_s_line_names_the_one_that_differs() {
+        use api::calcifer::project::{VaultCopyKey::{Current, Different}, VaultCopyKeys};
+        let lines = super::copy_differs("nas", Some(VaultCopyKeys { passphrase: Current, recovery: Different }));
+        assert!(lines.len() == 1 && lines[0].contains("cozy vault recovery") && !lines[0].contains("passphrase"), "{lines:?}");
     }
 }

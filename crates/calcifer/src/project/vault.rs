@@ -15,7 +15,7 @@ mod decrypt_tests;
 
 #[cfg(test)]
 #[path = "vault_locking_tests.rs"]
-mod locking_tests;
+pub(super) mod locking_tests;
 
 pub(super) const BACKING: &str = "project.vault.data";
 const RUNTIME_DIR: &str = ".vault-runtime";
@@ -3080,7 +3080,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
                 say(root, "activity op", || "its idle clock restarts on a page's activity".into());
             }
         }
-        return Ok(VaultChanged { vault: status(root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None });
+        return Ok(VaultChanged { vault: status(root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
     }
     if ask.action == "lock" && !encrypted(root) {
         return Err(Error::new(Kind::Usage, "project_plain", "unencrypted projects cannot be locked"));
@@ -3130,7 +3130,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
             if ended.is_empty() { return Err(busy); }
             holds(root, RUNS);
             progress.readable = readable_token(root);
-            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None });
+            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
         }
     }
     // A lock or a decrypt waits its turn on the project, up to `LOCK_DRAIN`: for the reads held now, for the tools and the walk it
@@ -3153,7 +3153,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         Err(busy) if settling && busy.code == "project_busy" => {
             holds(root, RUNS);
             progress.readable = readable_token(root);
-            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None });
+            return Ok(VaultChanged { vault: status(&root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] });
         }
         Err(error) => return Err(error),
     };
@@ -3162,7 +3162,7 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     let failed = |error: Error| if decrypting { decrypt_failed(root, error) } else { error };
     let mut changed = match change(api, root, ask, progress, &transition) {
         // What it ended is still settling: the session is closing, and the sweeper locks it once it has.
-        Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None } },
+        Err(busy) if settling && busy.code == "project_busy" => { holds(root, RUNS); VaultChanged { vault: status(&root), recovery_secret: None, ended: vec![], skipped_files: vec![], unsaved: vec![], deferred: vec![], owed: None, index: None, stale_copies: vec![] } },
         changed => changed.map_err(failed)?,
     };
     changed.ended = ended;
@@ -3346,6 +3346,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         progress.prepared = true;
     }
     let mut recovery_secret = None;
+    let mut stale_copies = vec![];
     match ask.action.as_str() {
         "encrypt" => {
             if encrypted(root) { return Err(Error::new(Kind::Conflict, "project_encrypted", "the project is already encrypted")); }
@@ -3439,6 +3440,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let mut keybag = session.keybag.clone();
             if ask.action == "passphrase" { keybag.change_passphrase(secret, new_passphrase(ask)?).map_err(key)?; }
             else { recovery_secret = Some(keybag.replace_recovery(secret).map_err(key)?.expose().to_owned()); }
+            // First, so no crash leaves a new keybag that a sync can't tell from another device's.
+            stale_copies = super::vault_sync::keybag_replaced(session.mount.view(), &session.keybag, &keybag)?;
             keybag.save(&root.join(KEYBAG_FILE)).map_err(key)?;
             session.keybag = keybag;
             if session.timer.activity() {
@@ -3452,6 +3455,8 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let created = session.lock().expect("vault session").keybag.new_generation(new_passphrase(ask)?).map_err(key)?;
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
             convert(api, root, created.keybag, created.secret, ask, progress, transition)?;
+            // Best effort: the reply holds the new recovery secret.
+            stale_copies = work_view(root).map(|view| super::vault_sync::copies(&view)).unwrap_or_default();
         }
         _ => return Err(Error::new(Kind::Usage, "vault_action", "unknown local vault action")),
     }
@@ -3462,7 +3467,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         let store = api.projects.transition_store(api, &id, transition)?;
         progress.finish_receipt(&store, "completed")?;
     }
-    Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), index: index_said(root) })
+    Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), index: index_said(root), stale_copies })
 }
 
 /// What holds an unlocked vault open: why, whether its end stirs the vault clock (one that doesn't is looked at again shortly), and how

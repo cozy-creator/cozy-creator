@@ -1312,6 +1312,11 @@ pub(super) fn read_sync_snapshot(path: &Path) -> Result<SyncDbSnapshot, Error> {
     })
 }
 
+/// The `vault_sync:v1` JSON metadata alone.
+pub(super) fn sync_meta(path: &Path) -> Result<Option<String>, Error> {
+    Ok(meta(&open(path)?, "vault_sync:v1"))
+}
+
 /// Atomically reads and updates `vault_sync:v1` JSON metadata in `project.db` inside an
 /// `Immediate` transaction without changing `seq` or CRDT heads, preserving other peers' cursors.
 pub(super) fn update_sync_meta(

@@ -14,8 +14,8 @@ use std::{
 
 use api::{
     calcifer::project::{
-        VaultCloneRequest, VaultCloneResult, VaultPeerSyncState, VaultSyncRequest, VaultSyncResult,
-        VaultSyncStatus,
+        VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultPeerSyncState, VaultSyncRequest,
+        VaultSyncResult, VaultSyncStatus,
     },
     error::{Error, Kind},
     machine as v1,
@@ -31,7 +31,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt as _;
 use project_vault::{
-    Credential, KEYBAG_FILE, Keybag, ProjectSecret, SecretString,
+    Credential, KEYBAG_FILE, Keybag, KeybagSlots, ProjectSecret, SecretString,
     sync::{EnvelopeKind, SealedEnvelope, SyncKeys, opaque_vault_id},
 };
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,11 @@ struct SyncMetaStore {
     last_sync_at_ms: Option<i64>,
     #[serde(default)]
     peers: BTreeMap<String, PeerSyncCursor>,
+    /// For each passphrase or recovery slot this project made ([`KeybagSlots`]), the ones it came after: those it replaced, and
+    /// those a copy was known to hold when it did. A slot doesn't say when it was made, so a sync overwrites only what the
+    /// project's own came after. A change that was recorded and never saved is no slot of the project's, so it overwrites nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    came_after: CameAfter,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -131,6 +136,9 @@ pub(super) struct PeerSyncCursor {
     last_remote_bytes: Option<u64>,
     #[serde(default)]
     last_remote_quota_bytes: Option<u64>,
+    /// What the copy's keybag held then. None: not looked at yet, or for another key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keybag: Option<KeybagSlots>,
 }
 
 impl PeerSyncCursor {
@@ -138,6 +146,105 @@ impl PeerSyncCursor {
         let local: BTreeSet<_> = doc.heads().into_iter().collect();
         local != self.synced_heads.iter().cloned().collect()
     }
+}
+
+fn slots(keybag: &Keybag) -> Result<KeybagSlots, Error> {
+    keybag.slots().map_err(|e| Error::unavailable("vault_key", e.to_string()))
+}
+
+/// Records what the project in `view_dir` is about to replace in its keybag `old`, before it saves `new`. Answers the machines
+/// whose copies that leaves out of date.
+pub(super) fn keybag_replaced(view_dir: &FsPath, old: &Keybag, new: &Keybag) -> Result<Vec<String>, Error> {
+    let (old, new) = (slots(old)?, slots(new)?);
+    let mut copies = vec![];
+    db::update_sync_meta(&view_dir.join(db::DB), |existing| {
+        let mut store = parse_sync_meta(existing);
+        let slot: [fn(&KeybagSlots) -> &String; 2] = [|slots| &slots.passphrase, |slots| &slots.recovery];
+        for of in slot {
+            if of(&old) == of(&new) {
+                continue;
+            }
+            let mut before = store.came_after.get(of(&old)).cloned().unwrap_or_default();
+            before.insert(of(&old).clone());
+            before.extend(store.peers.values().filter_map(|cursor| cursor.keybag.as_ref()).map(|held| of(held).clone()));
+            store.came_after.insert(of(&new).clone(), before);
+        }
+        // `old`'s stay: it is still the project's if `new` is never saved.
+        store.came_after.retain(|kept, _| slot.iter().any(|of| kept == of(&old) || kept == of(&new)));
+        copies = store.peers.keys().cloned().collect();
+        serde_json::to_string(&store).map_err(|e| Error::internal("vault_sync_meta", e.to_string()))
+    })?;
+    Ok(copies)
+}
+
+/// The machines the project in `view_dir` has synced a copy to.
+pub(super) fn copies(view_dir: &FsPath) -> Vec<String> {
+    let meta = db::sync_meta(&view_dir.join(db::DB)).ok().flatten();
+    parse_sync_meta(meta.as_deref()).peers.into_keys().collect()
+}
+
+/// The keybag a copy holds, if this build can read it and it is for the same key as `ours`. Any other may be all that opens the
+/// copy's content.
+fn same_key(raw: &[u8], ours: &Keybag) -> Option<Keybag> {
+    Keybag::from_bytes(raw).ok().filter(|held| held.info().key_id == ours.info().key_id)
+}
+
+type CameAfter = BTreeMap<String, BTreeSet<String>>;
+
+/// How the slots a copy holds stand to the project's. `held` is none for a keybag that isn't [`same_key`].
+fn copy_keys(ours: &KeybagSlots, held: Option<&KeybagSlots>, came_after: &CameAfter) -> VaultCopyKeys {
+    let slot = |ours: &String, held: Option<&String>| match held {
+        Some(held) if held == ours => VaultCopyKey::Current,
+        Some(held) if came_after.get(ours).is_some_and(|before| before.contains(held)) => VaultCopyKey::Outdated,
+        _ => VaultCopyKey::Different,
+    };
+    VaultCopyKeys {
+        passphrase: slot(&ours.passphrase, held.map(|held| &held.passphrase)),
+        recovery: slot(&ours.recovery, held.map(|held| &held.recovery)),
+    }
+}
+
+const CURRENT: VaultCopyKeys = VaultCopyKeys { passphrase: VaultCopyKey::Current, recovery: VaultCopyKey::Current };
+
+/// Gives the copy this project's keybag when it holds none, and otherwise only the slots that came after the copy's: the other
+/// stays as the copy has it. The project's key is the same in both, so none of its content is sent again. Answers what the copy
+/// opens with then, and its slots.
+async fn publish_keybag(
+    client: &Machine,
+    machine_name: &str,
+    vault_id: &str,
+    raw: &[u8],
+    came_after: &CameAfter,
+) -> Result<(VaultCopyKeys, Option<KeybagSlots>), Error> {
+    let unreadable = |e: project_vault::Error| Error::unavailable("vault_key", e.to_string());
+    let ours = Keybag::from_bytes(raw).map_err(unreadable)?;
+    let mut keys = CURRENT;
+    let publish = match client.get_vault_keybag(vault_id).await {
+        Ok(held) => {
+            let held = same_key(&held, &ours);
+            let theirs = held.as_ref().map(slots).transpose()?;
+            keys = copy_keys(&slots(&ours)?, theirs.as_ref(), came_after);
+            let replaces = |key: &mut VaultCopyKey| {
+                let outdated = *key == VaultCopyKey::Outdated;
+                if outdated {
+                    *key = VaultCopyKey::Current;
+                }
+                outdated
+            };
+            let (passphrase, recovery) = (replaces(&mut keys.passphrase), replaces(&mut keys.recovery));
+            match held {
+                Some(held) if passphrase || recovery => ours.with_slots_of(&held, !passphrase, !recovery).map_err(unreadable)?,
+                _ => return Ok((keys, theirs)),
+            }
+        }
+        Err(machine_client::Error::Refused { status: 404, error }) if error.code == "vault_keybag_not_found" => ours,
+        Err(err) => return Err(translate_peer_error(machine_name, err)),
+    };
+    client
+        .put_vault_keybag(vault_id, publish.to_bytes().map_err(unreadable)?)
+        .await
+        .map_err(|err| translate_peer_error(machine_name, err))?;
+    Ok((keys, Some(slots(&publish)?)))
 }
 
 /// Within one generation, only a contiguous log may advance the cursor. After
@@ -221,10 +328,9 @@ pub(super) async fn sync(
     let (row, client) = api.machines.vault_peer(&machine).await.map_err(Refusal)?;
     let keys = Arc::new(ctx.keys);
     let result = sync_project_dir_with_gate(
-        Some(&root),
+        Project::Vault(&root),
         &ctx.view,
         keys,
-        &ctx.keybag_bytes,
         &row.name,
         &client,
     )
@@ -272,6 +378,7 @@ pub(super) async fn status(
     let project_id = info.project_id;
     let generation = info.generation;
     let vault_id = opaque_vault_id(&project_id);
+    let ours = slots(&keybag).map_err(Refusal)?;
 
     // Release vault admission as soon as local DB/media inspection finishes, before network probes.
     let (local_deltas, local_blobs, meta) = if let Some(view_dir) = local.view.clone() {
@@ -315,7 +422,9 @@ pub(super) async fn status(
             remote_bytes: cached.last_remote_bytes,
             remote_quota_bytes: cached.last_remote_quota_bytes,
             remote_error: None,
+            keys: None,
         };
+        let mut held = cached.keybag.map(|held| (cached.generation, Some(held)));
         match api.machines.vault_peer(&peer_name).await {
             Ok((row, client)) => {
                 state.machine = row.name.clone();
@@ -325,6 +434,14 @@ pub(super) async fn status(
                         state.remote_latest_seq = Some(summary.map_or(0, |v| v.latest_seq));
                         state.remote_bytes = Some(summary.map_or(0, |v| v.bytes));
                         state.remote_quota_bytes = Some(list.quota_bytes);
+                        match summary {
+                            Some(summary) => {
+                                if let Ok(raw) = client.get_vault_keybag(&vault_id).await {
+                                    held = Some((summary.generation, same_key(&raw, &keybag).and_then(|held| held.slots().ok())));
+                                }
+                            }
+                            None => held = None,
+                        }
                     }
                     Err(err) => {
                         let translated = translate_peer_error(&row.name, err);
@@ -336,6 +453,17 @@ pub(super) async fn status(
                 state.remote_error = Some(err.into_message());
             }
         }
+        state.keys = held.map(|(held_generation, held)| {
+            // The next sync gives a copy of an earlier generation this one's keybag whole.
+            if held_generation < generation {
+                return VaultCopyKeys { passphrase: VaultCopyKey::Outdated, recovery: VaultCopyKey::Outdated };
+            }
+            copy_keys(&ours, held.as_ref().filter(|_| held_generation == generation), &meta.came_after)
+        });
+        // Locked, the project can't say what its own came after.
+        state.keys = state.keys.filter(|keys| {
+            local.view.is_some() || ![keys.passphrase, keys.recovery].contains(&VaultCopyKey::Different)
+        });
         peers.push(state);
     }
 
@@ -575,20 +703,34 @@ pub(crate) async fn sync_project_dir(
     machine_name: &str,
     client: &Machine,
 ) -> Result<VaultSyncResult, Error> {
-    sync_project_dir_with_gate(None, view_dir, keys, keybag_bytes, machine_name, client).await
+    sync_project_dir_with_gate(Project::Open(keybag_bytes), view_dir, keys, machine_name, client).await
 }
 
-/// Core bidirectional encrypted vault sync engine. When `gate_root` is `Some`, acquires
+/// What a sync reads its project's keybag from.
+#[derive(Clone, Copy)]
+enum Project<'a> {
+    /// The unlocked vault at this root, admitted for each local step.
+    Vault(&'a FsPath),
+    /// A readable directory, with its keybag's bytes.
+    #[cfg(test)]
+    Open(&'a [u8]),
+}
+
+/// Core bidirectional encrypted vault sync engine. For a [`Project::Vault`], acquires
 /// `vault::admit_root` ONLY around bounded local filesystem/SQLite steps and releases it before
 /// every remote peer HTTP call.
 async fn sync_project_dir_with_gate(
-    gate_root: Option<&FsPath>,
+    project: Project<'_>,
     view_dir: &FsPath,
     keys: Arc<SyncKeys>,
-    keybag_bytes: &[u8],
     machine_name: &str,
     client: &Machine,
 ) -> Result<VaultSyncResult, Error> {
+    let gate_root = match project {
+        Project::Vault(root) => Some(root),
+        #[cfg(test)]
+        Project::Open(_) => None,
+    };
     let vault_id = keys.vault_id();
     let generation = keys.generation();
     let project_id = keys.project_id().to_owned();
@@ -627,15 +769,26 @@ async fn sync_project_dir_with_gate(
         ));
     }
 
-    // 2. Snapshot local project state before pulling (bounded local admission).
-    let (mut snapshot, pre_pull_media) = {
+    #[cfg(test)]
+    tests::checkpoint(view_dir, tests::Step::Asked).await;
+    // 2. Snapshot local project state before pulling (bounded local admission): the keybag with the record of what it came after,
+    // which one change to the passphrase or recovery secret writes together.
+    let (mut snapshot, pre_pull_media, keybag) = {
         let _read = admit_opt(gate_root).await?;
+        let keybag = match project {
+            Project::Vault(root) => vault::sync_context(root)?.keybag_bytes,
+            #[cfg(test)]
+            Project::Open(keybag) => keybag.to_vec(),
+        };
+        if Keybag::from_bytes(&keybag).map_err(|e| Error::unavailable("vault_key", e.to_string()))?.info().generation != generation {
+            return Err(Error::conflict("vault_generation_mismatch", "The project's keys changed as this sync began. Sync again."));
+        }
         let db_for_read = db_path.clone();
         let view_for_scan = view_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let snapshot = db::read_sync_snapshot(&db_for_read)?;
             let media = scan_local_media(&view_for_scan)?;
-            Ok::<_, Error>((snapshot, media))
+            Ok::<_, Error>((snapshot, media, keybag))
         })
         .await
         .map_err(|_| Error::internal("vault_sync_join", "vault sync read task stopped"))??
@@ -661,6 +814,15 @@ async fn sync_project_dir_with_gate(
             "vault_rotation_pending",
             "This backup has unread edits under the previous keys. Restore and reconcile that generation before rotating.",
         ));
+    }
+    // A changed passphrase or recovery secret goes first: nothing that stops the rest of this sync holds it back. During a
+    // rotation the old keybag and log stay active until every upload has been verified, and the new ones replace both at once.
+    let mut copy_opens_with = None;
+    if !rotating {
+        let (keys, held) =
+            publish_keybag(client, machine_name, &vault_id, &keybag, &meta_store.came_after).await?;
+        cursor.keybag = held;
+        copy_opens_with = Some(keys);
     }
     // Lazy one-time migration for a pre-`ROOT["assets"]` local `project.db` when there are
     // no newer remote envelopes to pull (when pulling, `apply_synced_merge` migrates atomically).
@@ -765,16 +927,7 @@ async fn sync_project_dir_with_gate(
             .map_err(|_| Error::internal("vault_sync_join", "vault sync merge task stopped"))??;
     }
 
-    // 6. Only an initial upload can publish its keybag separately. During rotation
-    // the old keybag and log remain active until every upload has been verified.
-    if remote_gen == 0 {
-        client
-            .put_vault_keybag(&vault_id, keybag_bytes.to_vec())
-            .await
-            .map_err(|err| translate_peer_error(machine_name, err))?;
-    }
-
-    // 7. Scan local `files/`, dedupe against remote `POST /blobs/held`, and stream-upload missing blobs.
+    // 6. Scan local `files/`, dedupe against remote `POST /blobs/held`, and stream-upload missing blobs.
     let (local_media, local_media_lengths) = {
         let _read = admit_opt(gate_root).await?;
         let view_for_rescan = view_dir.to_path_buf();
@@ -868,7 +1021,7 @@ async fn sync_project_dir_with_gate(
         }
     }
 
-    // 8. Push a new encrypted Automerge snapshot or delta envelope if local state advanced.
+    // 7. Push a new encrypted Automerge snapshot or delta envelope if local state advanced.
     let mut pushed_deltas = 0u64;
     let need_push = remote_latest_seq == 0
         || rotating
@@ -927,7 +1080,7 @@ async fn sync_project_dir_with_gate(
         let ans = if rotating {
             let rotation = v1::VaultRotation {
                 expected_seq: remote_latest_seq,
-                keybag: String::from_utf8(keybag_bytes.to_vec()).map_err(|_| {
+                keybag: String::from_utf8(keybag.clone()).map_err(|_| {
                     Error::validation("vault_keybag_invalid", "Invalid portable keybag.")
                 })?,
                 snapshot: wire_env,
@@ -954,9 +1107,13 @@ async fn sync_project_dir_with_gate(
         if ans.created {
             pushed_deltas += 1;
         }
+        if rotating {
+            cursor.keybag = Keybag::from_bytes(&keybag).and_then(|keybag| keybag.slots()).ok();
+            copy_opens_with = Some(CURRENT);
+        }
     }
 
-    // 9. Refresh remote usage and atomically merge this peer's sync cursor into `project.db`.
+    // 8. Refresh remote usage and atomically merge this peer's sync cursor into `project.db`.
     let final_list = client
         .list_vaults()
         .await
@@ -1020,6 +1177,7 @@ async fn sync_project_dir_with_gate(
         remote_bytes,
         remote_quota_bytes,
         synced_at_ms,
+        keys: copy_opens_with,
     })
 }
 
@@ -1330,12 +1488,14 @@ pub(crate) async fn materialize_cloned_view(
                 last_sync_at_ms: synced_at_ms,
                 last_remote_bytes: remote_bytes,
                 last_remote_quota_bytes: remote_quota_bytes,
+                keybag: None,
             },
         );
         let meta = SyncMetaStore {
             last_sync_machine: Some(machine_owned),
             last_sync_at_ms: Some(synced_at_ms),
             peers,
+            came_after: CameAfter::new(),
         };
         let meta_json = serde_json::to_string(&meta)
             .map_err(|e| Error::internal("vault_sync_meta", e.to_string()))?;

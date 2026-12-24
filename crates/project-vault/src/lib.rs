@@ -265,6 +265,13 @@ impl RecoverySecret {
     }
 }
 
+/// A digest of each slot of a [`Keybag`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybagSlots {
+    pub passphrase: String,
+    pub recovery: String,
+}
+
 /// Initialization returns the recovery secret exactly once; callers decide its local UI.
 pub struct CreatedKeybag {
     pub keybag: Keybag,
@@ -357,6 +364,35 @@ impl Keybag {
             key_id: self.key_id.clone(),
             code: self.code.clone(),
         }
+    }
+
+    /// Names each of its two wrapped copies of the project's key: a new passphrase changes one, a new recovery secret the other.
+    pub fn slots(&self) -> Result<KeybagSlots> {
+        let digest = |slot: &str, envelope: &Envelope| {
+            serde_json::to_vec(&(&self.project_id, self.generation, &self.key_id, slot, envelope))
+                .map(|bytes| hex::encode(Sha256::digest(bytes)))
+                .map_err(|_| Error::Format("cannot serialize keybag"))
+        };
+        Ok(KeybagSlots {
+            passphrase: digest("passphrase", &self.passphrase_envelope)?,
+            recovery: digest("recovery", &self.recovery_envelope)?,
+        })
+    }
+
+    /// This keybag with the slots asked for as `other`, a keybag of the same project key, has them. Neither slot is sealed to
+    /// the other (`aad`), so any two for one key make a keybag.
+    pub fn with_slots_of(mut self, other: &Self, passphrase: bool, recovery: bool) -> Result<Self> {
+        if (&self.project_id, self.generation, &self.key_id) != (&other.project_id, other.generation, &other.key_id) {
+            return Err(Error::WrongProject);
+        }
+        if passphrase {
+            self.passphrase_envelope = other.passphrase_envelope.clone();
+        }
+        if recovery {
+            self.recovery_envelope = other.recovery_envelope.clone();
+        }
+        self.validate()?;
+        Ok(self)
     }
 
     /// Keep `code` as the project's public route code.
@@ -481,7 +517,8 @@ impl Keybag {
     }
 
     /// Replace only the passphrase slot. This does not re-encrypt files or revoke copied
-    /// older keybags/credentials; actual key compromise requires a fresh generation.
+    /// older keybags/credentials; actual key compromise requires a fresh generation. A synced
+    /// copy takes the replacement at its next sync.
     pub fn change_passphrase(
         &mut self,
         secret: &ProjectSecret,
@@ -990,7 +1027,7 @@ impl SessionTimer {
 #[cfg(feature = "keybag")]
 pub use keybag_impl::{
     CreatedKeybag, Credential, ENVELOPE_SUITE, FORMAT_VERSION, Hold, KEYBAG_FILE, Keybag,
-    KeybagInfo, MAX_KEYBAG_BYTES, ProjectSecret, RecoverySecret, SecretString, SessionPolicy,
+    KeybagInfo, KeybagSlots, MAX_KEYBAG_BYTES, ProjectSecret, RecoverySecret, SecretString, SessionPolicy,
     SessionTimer,
 };
 #[cfg(feature = "keybag")]
@@ -1078,5 +1115,29 @@ mod restore_tests {
             Keybag::from_bytes(&serde_json::to_vec(&legacy_v1).unwrap()),
             Err(Error::Unsupported)
         ));
+    }
+
+    #[test]
+    fn a_keybag_with_another_s_slot_opens_with_both() {
+        let pass = |text: &str| Credential::Passphrase(SecretString::from(text.to_owned()));
+        let recover = |secret: &RecoverySecret| Credential::Recovery(SecretString::from(secret.expose().to_owned()));
+        let created = Keybag::create("proj", SecretString::from("one".to_owned())).unwrap();
+        let (mut here, mut there) = (created.keybag.clone(), created.keybag.clone());
+        here.change_passphrase(&created.secret, SecretString::from("two".to_owned())).unwrap();
+        let second = there.replace_recovery(&created.secret).unwrap();
+        let (was, passphrase, recovery) = (created.keybag.slots().unwrap(), here.slots().unwrap(), there.slots().unwrap());
+        assert!(passphrase.passphrase != was.passphrase && passphrase.recovery == was.recovery);
+        assert!(recovery.passphrase == was.passphrase && recovery.recovery != was.recovery);
+
+        let both = Keybag::from_bytes(&here.with_slots_of(&there, false, true).unwrap().to_bytes().unwrap()).unwrap();
+        assert_eq!(both.slots().unwrap(), KeybagSlots { passphrase: passphrase.passphrase, recovery: recovery.recovery });
+        for opens in [pass("two"), recover(&second)] {
+            assert_eq!(both.unlock(opens).unwrap().project_id(), "proj");
+        }
+        for refused in [pass("one"), recover(&created.recovery_secret)] {
+            assert!(both.unlock(refused).is_err());
+        }
+        let other = Keybag::create("proj", SecretString::from("one".to_owned())).unwrap().keybag;
+        assert!(matches!(other.with_slots_of(&both, true, false), Err(Error::WrongProject)));
     }
 }
