@@ -870,13 +870,20 @@ pub fn p_h3_image_package() -> TypedEntrypointPackage {
         }),
         MinimaxH3Config::from_component,
         None,
-        Some(ph3_image_text_encode_template),
+        None,
         false,
     )
     .with_entrypoint(&GENERATE_REGISTRATION, prepare_ph3_generate)
     .with_entrypoint(&UPSCALE_REGISTRATION, prepare_ph3_upscale)
     .with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
-    .map_mount_plan(|weights, _, mut plan| {
+    .map_mount_plan(|weights, _, plan| {
+        let mut plan = plan.with_host_text_encoder_template(ph3_image_text_encode_template());
+        for slot in &mut plan.slots {
+            if slot.slot_name == "vae" {
+                slot.slot_name = VAE_DECODER_SLOT.into();
+            }
+        }
+        plan.declared_roles.retain(|r| r != "vae");
         plan.declared_roles.extend([
             PH3_TEXT_CONNECTOR_SLOT.into(),
             VAE_ENCODER_SLOT.into(),

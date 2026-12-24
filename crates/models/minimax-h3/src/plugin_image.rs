@@ -782,13 +782,20 @@ pub fn image_package() -> TypedEntrypointPackage {
             mount_h3_image_vae_and_meta(engine, store, w, resources)
         }),
         MinimaxH3ImageConfig::from_component,
-        Some(H3_IMAGE_QWEN3_VL_MAX_LAYER),
-        Some(h3_image_text_encode_template),
+        None,
+        None,
         false,
     )
     .with_entrypoint(&GENERATE_REGISTRATION, prepare_h3_image_generate)
     .with_resolve_alias(|_, ep, _| ep.trim().eq_ignore_ascii_case("image").then_some("generate"))
-    .map_mount_plan(|weights, _, mut plan| {
+    .map_mount_plan(|weights, _, plan| {
+        let mut plan = plan.with_host_text_encoder_template(h3_image_text_encode_template());
+        for slot in &mut plan.slots {
+            if slot.slot_name == "vae" {
+                slot.slot_name = VAE_DECODER_SLOT.into();
+            }
+        }
+        plan.declared_roles.retain(|r| r != "vae");
         plan.declared_roles.extend([VAE_DECODER_SLOT.into(), VAE_ENCODER_SLOT.into()]);
         plan.warm_key = h3_image_warm_key(weights);
         Ok(plan)

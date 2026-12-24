@@ -270,6 +270,20 @@ impl EntrypointMountPlan {
         self
     }
 
+    /// Route the `"text_encoder"` role through the host-managed `NativeTeAdapter` bridge using
+    /// `template` instead of mounting an in-session [`SlotMountKind::NativeTextEncoder`]
+    /// (preserving host-side large-TE streaming, post-encode VRAM hygiene under tight VRAM caps,
+    /// and `StageMemoHandle` reuse).
+    pub fn with_host_text_encoder_template(mut self, template: TextEncodeRequest) -> Self {
+        self.slots
+            .retain(|s| !matches!(s.kind, SlotMountKind::NativeTextEncoder { .. }));
+        self.text_encode_template = Some(template);
+        if !self.declared_roles.iter().any(|r| r == "text_encoder") {
+            self.declared_roles.push("text_encoder".into());
+        }
+        self
+    }
+
     /// Declarative single-slot `"model"` mount plan with fallback slots (`primary`, `transformer`)
     /// and automatic warm-session primary SHA key for single-component vision/utility packages.
     pub fn single_slot_custom(weights: &WeightSlots, mount: CustomSlotMountFn) -> Self {
