@@ -108,6 +108,8 @@ def installed(p):
 def chatted(p):
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: text\n  {TOOL}:\n    prompt: ""\n', text=True, capture_output=True); check(f"{p.dir.name}: its chat box", o.returncode == 0, o)
 
+def at_first(kind): return not any(ok for what, ok, _ in RESULTS if kind.name in what and 'no hole' in what) or not trial.said
+
 def ends(r, wait=60):
     r.t.join(wait); return not r.t.is_alive()
 
@@ -118,7 +120,7 @@ def trial(p, kind, how, at):
     tag = f"{how} at {at} ({kind.name}, {p.dir.name})"; had = {r["id"] for r in p.runs()}; r = kind(p).begin(); t = time.time()
     want = {"5%": N * 7 // 20, "50%": N * 7 // 2, "95%": N * 7 * 19 // 20, "the last word": N * 7 - 1, "never": 1 << 30}[at]
     while len(r.text) < want and r.t.is_alive() and time.time() - t < 90: time.sleep(0.001)
-    seen = r.text; out = None
+    seen = r.text; out = None; trial.said = bool(seen)
     if at != "never" and r.t.is_alive():
         if how == "restart": out = h.cozy("restart", "--json")
         else: h.kill(); out = h.start()
@@ -138,7 +140,7 @@ def trial(p, kind, how, at):
     else: check(f"{tag}: {end}, so the run keeps at least what was read", squash(kept).startswith(squash(got)) and kept, (len(kept), len(got)))
     if end == "completed": check(f"{tag}: completed, so the reader has all of it or is told it hasn't", squash(got) == squash(full) or "exit 0" not in str(r.ended) and "completed" not in str(r.ended), (len(got), r.ended))
     if kind is Chat: check(f"{tag}: the screen ends with all that was read", not r.shrank or len(r.final) >= len(r.text), (r.shrank[:4], r.ended))
-    if r.shrank or not over: say(json.dumps(r.log[-12:]))
+    if r.shrank or not over or not r.text: say(json.dumps(r.log[-12:]))
 
 for plain in (True, False):
     p = Project(h, "plain" if plain else "encrypted", plain); p.id = p.info.get("id") or p.info["project"]["id"]; say(p.info)
@@ -146,7 +148,7 @@ for plain in (True, False):
     chatted(p)
     for kind in (Run, Endpoint, Chat):
         trial(p, kind, "nothing", "never")
-        if FAILS and plain and kind is Run: finish()
+        if FAILS and plain and at_first(kind): continue
         for how in ("restart", "kill"):
             for at in ("5%", "50%", "95%", "the last word"): trial(p, kind, how, at)
 finish()
