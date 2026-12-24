@@ -10570,7 +10570,7 @@ impl LiveExecBackend {
                     .checked_mul(*in_features as u64)
                     .and_then(|v| v.checked_mul(x.dtype.byte_size() as u64))
                     .and_then(|v| v.checked_next_multiple_of(256)))
-                .ok_or_else(|| refuse("swiglu_linear workspace overflow".to_owned()))
+                .ok_or_else(|| Error::Config("swiglu_linear workspace overflow".into()))
             }
             (
                 "cublasLtMatmulAlgoGetHeuristic",
