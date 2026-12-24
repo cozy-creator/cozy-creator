@@ -639,9 +639,7 @@ fn its_model_reads_what_each_call_did() {
         }).unwrap();
         chat_work::go_on(&chat.api, &chat.project);
         chat.till(|chat| chat.went_on(&id)).await;
-        let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": ""}))]);
-        chat::turn(&chat.project.folder, &chat.project.folder.lock().unwrap(), "chat", "prompt", &mut payload, Some(&id), &[]).unwrap();
-        let said = payload["messages"].as_array().unwrap();
+        let said = chat::view(&chat.project.folder, &chat.project.folder.lock().unwrap(), "chat", &id, &[], None).unwrap().messages;
         let roles: Vec<_> = said.iter().map(|said| said["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "assistant", "tool", "tool", "tool"]);
         let (looked, rendered, listed) = (&said[6], &said[7], &said[8]);

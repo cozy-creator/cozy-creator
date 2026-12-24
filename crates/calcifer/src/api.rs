@@ -301,6 +301,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         // A project's address for apps that speak OpenAI's API (cl-1485). Outside the project router: an SDK sends an `Idempotency-Key`
         // with every request, and `project::keyed` holds a whole answer back to keep it, so none would stream.
         .route("/v1/projects/{id}/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
+        .route("/v1/projects/{id}/openai/responses/compact", post(crate::responses::compact).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
         .route("/v1/projects/{id}/openai/models", get(crate::responses::models))
         .route("/v1/prompts/route", post(crate::prompts_route::route))
         .route("/v1/down", post(down))
