@@ -91,6 +91,8 @@ ModelTarget: TypeAlias = Literal[
     "qwen4/quantize",
     "qwen4/write",
     "relayvsr/upscale",
+    "seedvr2/upscale",
+    "seedvr2/upscale_image",
     "upscale-models/upscale_image",
 ]
 
@@ -132,6 +134,8 @@ QWEN4_CAPTION: Final[Literal["qwen4/caption"]] = "qwen4/caption"
 QWEN4_QUANTIZE: Final[Literal["qwen4/quantize"]] = "qwen4/quantize"
 QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
+SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
+SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
 UPSCALE_MODELS_UPSCALE_IMAGE: Final[Literal["upscale-models/upscale_image"]] = "upscale-models/upscale_image"
 
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
@@ -173,6 +177,8 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     QWEN4_QUANTIZE,
     QWEN4_WRITE,
     RELAYVSR_UPSCALE,
+    SEEDVR2_UPSCALE,
+    SEEDVR2_UPSCALE_IMAGE,
     UPSCALE_MODELS_UPSCALE_IMAGE,
 )
 
@@ -594,6 +600,28 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "video",
         "internal": False,
         "aliases": ("relay-vsr",),
+    },
+    SEEDVR2_UPSCALE: {
+        "target": SEEDVR2_UPSCALE,
+        "package": "seedvr2",
+        "function": "upscale",
+        "title": "SeedVR2 7B",
+        "summary": "A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.",
+        "runtime": "strassen",
+        "output": "video",
+        "internal": False,
+        "aliases": ("seedvr2-7b", "seed-vr2"),
+    },
+    SEEDVR2_UPSCALE_IMAGE: {
+        "target": SEEDVR2_UPSCALE_IMAGE,
+        "package": "seedvr2",
+        "function": "upscale_image",
+        "title": "SeedVR2 7B",
+        "summary": "A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": ("seedvr2-7b", "seed-vr2"),
     },
     UPSCALE_MODELS_UPSCALE_IMAGE: {
         "target": UPSCALE_MODELS_UPSCALE_IMAGE,
@@ -1386,6 +1414,33 @@ class RelayvsrUpscaleRequest(TypedDict, total=False):
     seed: int
     aspect_ratio: str | None
     window_size: int
+
+
+class Seedvr2UpscaleRequest(TypedDict, total=False):
+    """Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio."""
+
+    video: MediaInput
+    resolution: Literal["1080p", "1440p", "2160p"]
+    seed: int
+    aspect_ratio: str | None
+    batch_size: int | None
+    uniform_batch_size: bool
+    temporal_overlap: int
+    prepend_frames: int
+    color_correction: Literal["lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"]
+    input_noise_scale: float
+    latent_noise_scale: float
+
+
+class Seedvr2UpscaleImageRequest(TypedDict, total=False):
+    """Request payload for `seedvr2/upscale_image`: A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside."""
+
+    image: MediaInput
+    resolution: Literal["1080p", "1440p", "2160p"]
+    seed: int
+    color_correction: Literal["lab", "wavelet", "wavelet_adaptive", "hsv", "adain", "none"]
+    input_noise_scale: float
+    latent_noise_scale: float
 
 
 class UpscaleModelsUpscaleImageRequest(TypedDict, total=False):
@@ -2726,6 +2781,79 @@ class RelayvsrModels:
         )
 
 
+class Seedvr2Models:
+    """Typed endpoint helpers for `_/seedvr2`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def upscale(
+        self,
+        request: Seedvr2UpscaleRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `seedvr2/upscale`."""
+        return self._client.run(
+            SEEDVR2_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def upscale_image(
+        self,
+        request: Seedvr2UpscaleImageRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `seedvr2/upscale_image`."""
+        return self._client.run(
+            SEEDVR2_UPSCALE_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
 class UpscaleModelsModels:
     """Typed endpoint helpers for `_/upscale-models`."""
 
@@ -2781,6 +2909,7 @@ class CozyModels:
         self.qwen3_5: Final[Qwen35Models] = Qwen35Models(client)
         self.qwen4: Final[Qwen4Models] = Qwen4Models(client)
         self.relayvsr: Final[RelayvsrModels] = RelayvsrModels(client)
+        self.seedvr2: Final[Seedvr2Models] = Seedvr2Models(client)
         self.upscale_models: Final[UpscaleModelsModels] = UpscaleModelsModels(client)
 
 
@@ -2925,6 +3054,11 @@ __all__: list[str] = [
     "RELAYVSR_UPSCALE",
     "RelayvsrModels",
     "RelayvsrUpscaleRequest",
+    "SEEDVR2_UPSCALE",
+    "SEEDVR2_UPSCALE_IMAGE",
+    "Seedvr2Models",
+    "Seedvr2UpscaleImageRequest",
+    "Seedvr2UpscaleRequest",
     "UPSCALE_MODELS_UPSCALE_IMAGE",
     "UpscaleModelsModels",
     "UpscaleModelsUpscaleImageRequest",

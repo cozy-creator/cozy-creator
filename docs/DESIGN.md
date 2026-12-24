@@ -239,12 +239,14 @@ A model's `forward()` is recorded into an `OpGraph`, and everything after that w
 | `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit |
 | `_/minimax-h3-image` | `minimax-h3` | Still images from H3 |
 | `_/p-h3-image` | `minimax-h3` | P-H3 image generation and adapter stack |
-| `_/upscale-models` | `upscale-dat2` | Tiled 4× upscaling that keeps RGBA |
+| `_/upscale-models` | `upscale-dat2` | Tiled 4× image upscaling that keeps RGBA |
+| `_/relayvsr` | `relayvsr` | 4× video upscaling via Wan 2.1 + FlashVSR NA3D decoder (`kopper/relayvsr`) |
+| `_/seedvr2` | `seedvr2` | One-step 7B NaDiT + 3D Causal VAE video & RGBA image restoration (`bytedance-seed/seedvr2-7b`) |
 | `_/qwen3`, `_/qwen3.5`, `_/qwen4` | `qwen-lm` | LLM and VLM chat, prompt rewriting |
 
-*(Note: On `rc/0.30.0`, **11 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
+*(Note: On `rc/0.30.0`, **13 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), `_/relayvsr` (`#5689`), `_/seedvr2`, and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
 
-**Parked:** the crates `anima`, `fibo-2` (and its companion `_/rmbg-3`), `flux-2`, `hidream-o1`, `hunyuan-image-3`, `hy-nomas`, `ideogram-4-6`, `kandinsky-6`, `krea-2`, `ltx-2.5`, `moss-image`, `relayvsr` and `sdxl` are outside the workspace. They were written for the engine that has been removed, so they don't build until they are ported to `Net` and `#[entrypoint]`.
+**Parked:** the crates `anima`, `fibo-2` (and its companion `_/rmbg-3`), `flux-2`, `hidream-o1`, `hunyuan-image-3`, `hy-nomas`, `ideogram-4-6`, `kandinsky-6`, `krea-2`, `ltx-2.5`, `moss-image` and `sdxl` are outside the workspace. They were written for the engine that has been removed, so they don't build until they are ported to `Net` and `#[entrypoint]`.
 
 `face-detailer` and `face-swap` build and run on the current engine, and `cozy-eval` uses them for face identity, but `_/face-identity` isn't registered. The catalog ([`crates/cozy-model-catalog`](../crates/cozy-model-catalog/), `ALL_SPECS`) still lists it, the parked packages and `_/qwen3.6`.
 

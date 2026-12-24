@@ -141,6 +141,8 @@ impl PluginRegistry {
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
         reg.register_package(relayvsr::package())
             .expect("built-in relayvsr EntrypointPackage registration must never collide");
+        reg.register_package(seedvr2::package())
+            .expect("built-in seedvr2 EntrypointPackage registration must never collide");
         reg.register_package(upscale_dat2::package())
             .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
@@ -853,6 +855,14 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedChec
         return Ok(Some(ResolvedCheckpoint::non_dit(
             "relay-vsr",
             "relayvsr-wan5b-flash-s",
+            comp.name.clone(),
+        )));
+    }
+    if seedvr2::config::looks_like_seedvr2_dit_component(comp) {
+        let _ = seedvr2::SeedVr2DitConfig::from_component(comp, None)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "seedvr2",
+            "seedvr2-7b",
             comp.name.clone(),
         )));
     }

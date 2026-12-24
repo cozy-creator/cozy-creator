@@ -56,6 +56,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/minimax-h3-image",
     "_/p-h3-image",
     "_/relayvsr",
+    "_/seedvr2",
     "_/upscale-models",
 ];
 
@@ -576,7 +577,7 @@ mod tests {
 
     #[test]
     fn all_builtin_manifests_parse_and_produce_tools() {
-        assert_eq!(BUILTINS.len(), 12);
+        assert_eq!(BUILTINS.len(), 13);
         let mut packages = HashSet::new();
         let mut apps = HashSet::new();
         for builtin in BUILTINS {
@@ -818,7 +819,6 @@ mod tests {
         for legacy in [
             "ideogram-4",
             "qwen-image",
-            "seedvr2",
             "pan2",
             "minimax-h3-tools",
         ] {
@@ -1167,7 +1167,7 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 12);
+        assert_eq!(actual_servable.len(), 13);
 
         for target in [
             "_/birefnet",
@@ -1175,6 +1175,10 @@ mod tests {
             "_/relayvsr",
             "relayvsr/upscale",
             "relay-vsr/upscale",
+            "_/seedvr2",
+            "seedvr2/upscale",
+            "seedvr2/upscale_image",
+            "seedvr2-7b/upscale",
             "_/upscale-models",
             "upscale-dat2/upscale",
             "upscale-models/upscale_image",

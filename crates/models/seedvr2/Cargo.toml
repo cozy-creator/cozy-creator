@@ -1,0 +1,32 @@
+[package]
+name = "seedvr2"
+description = "SeedVR2 7B one-step diffusion video & image restoration package (1128-tensor NaDiT + 250-tensor Causal VideoAutoencoderKL) on pure #[entrypoint] + TypedEntrypointPackage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "seedvr2"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Real CUDA Driver / cuBLASLt / Strassen kernel sidecar GPU execution.
+cuda = ["strassen/cuda", "strassen-model/cuda"]
+
+[dependencies]
+cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
+rayon = "1.12.0"
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
+tempfile.workspace = true
+tensorfs = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

@@ -88,6 +88,8 @@ export type ModelTarget =
   | "qwen4/quantize"
   | "qwen4/write"
   | "relayvsr/upscale"
+  | "seedvr2/upscale"
+  | "seedvr2/upscale_image"
   | "upscale-models/upscale_image"
 ;
 
@@ -152,6 +154,10 @@ export const MODEL_TARGETS = {
   },
   relayvsr: {
     upscale: "relayvsr/upscale",
+  },
+  seedvr2: {
+    upscale: "seedvr2/upscale",
+    upscale_image: "seedvr2/upscale_image",
   },
   upscale_models: {
     upscale_image: "upscale-models/upscale_image",
@@ -577,6 +583,28 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "video",
     internal: false,
     aliases: ["relay-vsr"],
+  },
+  "seedvr2/upscale": {
+    target: "seedvr2/upscale",
+    package: "seedvr2",
+    function: "upscale",
+    title: "SeedVR2 7B",
+    summary: "A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.",
+    runtime: "strassen",
+    output: "video",
+    internal: false,
+    aliases: ["seedvr2-7b", "seed-vr2"],
+  },
+  "seedvr2/upscale_image": {
+    target: "seedvr2/upscale_image",
+    package: "seedvr2",
+    function: "upscale_image",
+    title: "SeedVR2 7B",
+    summary: "A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: ["seedvr2-7b", "seed-vr2"],
   },
   "upscale-models/upscale_image": {
     target: "upscale-models/upscale_image",
@@ -1111,6 +1139,31 @@ export interface RelayvsrUpscaleRequest {
   window_size?: number;
 }
 
+/** Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio. */
+export interface Seedvr2UpscaleRequest {
+  video: ModelMediaInput;
+  resolution?: "1080p" | "1440p" | "2160p";
+  seed?: number;
+  aspect_ratio?: string | null;
+  batch_size?: number | null;
+  uniform_batch_size?: boolean;
+  temporal_overlap?: number;
+  prepend_frames?: number;
+  color_correction?: "lab" | "wavelet" | "wavelet_adaptive" | "hsv" | "adain" | "none";
+  input_noise_scale?: number;
+  latent_noise_scale?: number;
+}
+
+/** Request payload for `seedvr2/upscale_image`: A picture restored and upscaled by SeedVR2 7B as an RGBA PNG/WebP, enlarging transparency alongside. */
+export interface Seedvr2UpscaleImageRequest {
+  image: ModelMediaInput;
+  resolution?: "1080p" | "1440p" | "2160p";
+  seed?: number;
+  color_correction?: "lab" | "wavelet" | "wavelet_adaptive" | "hsv" | "adain" | "none";
+  input_noise_scale?: number;
+  latent_noise_scale?: number;
+}
+
 /** Request payload for `upscale-models/upscale_image`: A picture enlarged by a dedicated upscale network, as a PNG: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it. */
 export interface UpscaleModelsUpscaleImageRequest {
   image: ModelMediaInput;
@@ -1157,6 +1210,8 @@ export interface ModelRequestMap {
   "qwen4/quantize": Qwen4QuantizeRequest;
   "qwen4/write": Qwen4WriteRequest;
   "relayvsr/upscale": RelayvsrUpscaleRequest;
+  "seedvr2/upscale": Seedvr2UpscaleRequest;
+  "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
   "upscale-models/upscale_image": UpscaleModelsUpscaleImageRequest;
 }
 
@@ -1259,6 +1314,10 @@ export interface CozyModels {
   readonly relayvsr: {
     readonly upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly seedvr2: {
+    readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly upscale_models: {
     readonly upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
@@ -1326,6 +1385,10 @@ export function createModels(client: CozyClient): CozyModels {
     },
     relayvsr: {
       upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/upscale", { ...options, input: toRawInput(input) }),
+    },
+    seedvr2: {
+      upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale", { ...options, input: toRawInput(input) }),
+      upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale_image", { ...options, input: toRawInput(input) }),
     },
     upscale_models: {
       upscale_image: <TJson = JsonValue>(input: UpscaleModelsUpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("upscale-models/upscale_image", { ...options, input: toRawInput(input) }),
