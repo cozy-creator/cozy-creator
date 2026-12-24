@@ -12,7 +12,7 @@ pub use cozytensors::format::{
     Encoding, Error, GlobalScale, GroupDescriptor, GroupKind, GroupMeta, Header, HeaderVersion,
     Location, Metadata, Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline, Provenance,
     Release, ReleaseVisibility, Result, ScaleLayout, Span, TableEntry, TableIndex, Tensor, Tree,
-    Value, ALIGN, CHUNKS_DIR, CONFIG_FILE, GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE,
+    Value, ALIGN, CHUNKS_DIR, CONFIG_FILE, GGUF_VALUES, GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE,
     HEADER_FORMAT, HEADER_FORMAT_V2, HEADER_PATH, LEGACY_MODEL_FORMAT, MODEL_FORMAT, ROOT_ORG,
     SCHEMES, SLAB_ALIGN, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH, TREE_FORMAT,
 };

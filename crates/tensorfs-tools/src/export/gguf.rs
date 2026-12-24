@@ -10,7 +10,7 @@ use std::path::Path;
 use super::io;
 use crate::failure::{fail, Kind, Result};
 use crate::format::decode::ggml::Type;
-use crate::format::Body;
+use crate::format::{is_gguf_record, Body, Component};
 use crate::import::gguf::{self, Meta};
 use crate::import::ROOT_COMPONENT;
 use crate::store::Checkpoint;
@@ -18,7 +18,8 @@ use crate::store::Checkpoint;
 /// Writes each GGUF of `ck` into `dir`; the paths written, relative.
 pub fn gguf(ck: &Checkpoint, dir: &Path) -> Result<Vec<String>> {
     let records: Vec<(&str, &str, String)> = (ck.header().assets())
-        .filter(|(_, name, _)| crate::format::is_gguf_record(name))
+        // Of a component whose tensors were replaced (`--base`), the record describes a file it no longer holds.
+        .filter(|(c, name, _)| is_gguf_record(name) && ck.header().component(c).is_some_and(Component::gguf_values))
         .map(|(c, name, _)| match (ck.header().pipeline(), c) {
             (None, ROOT_COMPONENT) => (c, name, name.to_owned()),
             _ => (c, name, format!("{c}/{name}")),

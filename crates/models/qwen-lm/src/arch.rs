@@ -396,6 +396,18 @@ fn cozytensors_hf_cfg_bytes(raw_cfg: &Json, enrich_qwen4: bool) -> Result<Vec<u8
         .map_err(|e| Error::Config(format!("serialize LLM config json: {e}")))
 }
 
+/// A LoRA's rows for the delta net follow Hugging Face's order of the value heads; a GGUF has another.
+fn delta_net_refuses_lora(config: &Json, stem: &str) -> Option<&'static str> {
+    let part = stem.rsplit('.').next().unwrap_or(stem);
+    let by_value_head = matches!(part, "attn_qkv" | "attn_gate" | "attn_qkv_gate")
+        || (part.starts_with("ssm_") && part != "ssm_norm");
+    let reordered = config["gdn_repeat_interleave"] == false && config["delta_net_v_heads"] != config["delta_net_k_heads"];
+    (by_value_head && reordered).then_some(
+        "this model comes from a GGUF, which keeps the heads of that layer in another order than the LoRA was trained \
+         on, so it would change the wrong ones. Use it with the model's original weights instead of the GGUF",
+    )
+}
+
 fn gguf_hf_cfg_bytes(ctx: &GgufConfigCtx<'_>, enrich_qwen4: bool) -> Result<Vec<u8>> {
     if let Some(bytes) = ctx.sibling_config_json {
         let mut config: serde_json::Map<String, Json> = serde_json::from_slice(bytes)
@@ -778,6 +790,10 @@ impl LlmArchSpec for Qwen35ArchSpec {
         ) || ((c.contains("qwen35") || c.contains("qwen36")) && !c.contains("moe"))
     }
 
+    fn refuses_lora(&self, config_json: &Json, stem: &str) -> Option<&'static str> {
+        delta_net_refuses_lora(config_json, stem)
+    }
+
     fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {
         Some(crate::hf_llm_to_gguf_key)
     }
@@ -865,6 +881,10 @@ impl LlmArchSpec for Qwen4ArchSpec {
     fn matches_tag(&self, raw_tag: &str) -> bool {
         let c = compact_arch_tag(raw_tag);
         matches!(c.as_str(), "qwen4" | "qwen4exp") || c.contains("qwen4")
+    }
+
+    fn refuses_lora(&self, config_json: &Json, stem: &str) -> Option<&'static str> {
+        delta_net_refuses_lora(config_json, stem)
     }
 
     fn weight_key_map(&self) -> Option<strassen_model::LlmWeightKeyMap> {

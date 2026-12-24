@@ -35,9 +35,9 @@ pub use crate::llm_arch::{
     register_global_prompt_asset_loader, with_global_llm_arch_registry,
 };
 
-/// The key by which every config handed to an [`LlmArchSpec`] says which form the weights' values have: true for
-/// llama.cpp's converter's (`tensorfs::format::Component::gguf_values`), false for Hugging Face's.
-pub const GGUF_VALUES: &str = "cozy_gguf_canonical";
+/// In every config handed to an [`LlmArchSpec`]: whether the weights hold llama.cpp's converter's values
+/// (`tensorfs::format::Component::gguf_values`) or Hugging Face's.
+pub use tensorfs::format::GGUF_VALUES;
 
 /// Summary returned after mounting a native LLM / text-encoder checkpoint into a
 /// [`CheckpointWeightStore`] slot.
@@ -474,7 +474,8 @@ pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
         obj.get(&format!("{arch}.{suffix}")).and_then(Json::as_f64)
     };
     let mut out = serde_json::Map::new();
-    out.insert(GGUF_VALUES.into(), Json::Bool(true));
+    // The checkpoint may say otherwise: its tensors can be another file's than its GGUF metadata (`--base`).
+    out.insert(GGUF_VALUES.into(), obj.get(GGUF_VALUES).cloned().unwrap_or(Json::Bool(true)));
     out.insert("model_type".into(), Json::String(arch.to_owned()));
     // `block_count` counts the MTP head's layers too.
     let mtp_layers = get_u64("nextn_predict_layers").unwrap_or(0);

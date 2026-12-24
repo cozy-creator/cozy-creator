@@ -16,7 +16,7 @@ pub use decode::{check, decode, PartBytes, SCHEMES};
 pub use doc::{
     is_digest, is_gguf_record, is_valid_arch, segment, Body, ClassRef, Component, ComponentV2, Encoding,
     GlobalScale, GroupDescriptor, GroupKind, GroupMeta, Header, HeaderVersion, Location, Metadata,
-    NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span, Tensor, CONFIG_FILE,
+    NibbleOrder, ObjectRef, Part, Pipeline, Provenance, ScaleLayout, Span, Tensor, CONFIG_FILE, GGUF_VALUES,
 };
 pub use dtype::Dtype;
 pub use model::{

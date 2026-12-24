@@ -334,6 +334,12 @@ pub(crate) fn canonicalize_llm_lora_set(
                 continue;
             };
             if let Some(stem) = resolve_stem(&delta.target_module) {
+                if let Some(why) = mounted.spec.refuses_lora(&mounted.config_json, &stem) {
+                    return Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+                        "LLM LoRA `{}` changes `{}`: {why}",
+                        adapter.name, delta.target_module
+                    ))));
+                }
                 let mut d = delta.clone();
                 d.target_module = stem;
                 mapped_layers.push(d);

@@ -24,7 +24,7 @@ use crate::format::layout::{
 use crate::format::{
     self, is_header, is_valid_arch, Body, Component, Config, Dtype, Encoding, GlobalScale,
     GroupKind, Header, HeaderVersion, Location, Metadata, Model, NibbleOrder, ObjectRef, PartBytes,
-    Provenance, ScaleLayout, Tensor, Tree, Value, GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE,
+    Provenance, ScaleLayout, Tensor, Tree, Value, GGUF_VALUES, GROUP_PINNED_SHARED, GROUP_STAGE_ONLY_BASE,
     HEADER_FORMAT, HEADER_FORMAT_V2,
 };
 use crate::store::{Checkpoint, Error, ReadOnlyStore, Result, Store, StoreWriter};
@@ -1905,7 +1905,7 @@ fn classify_and_synthesize_config_with_source(
 /// into a flat `{ key: value }` [`Config`] map when a component stores GGUF metadata in an asset
 /// (such as `openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1`'s `*.gguf.json`).
 fn load_effective_component_config(src: &dyn V1Source, comp: &Component) -> Config {
-    if !comp.config.is_empty() {
+    if comp.config.keys().any(|key| key != GGUF_VALUES) {
         return flatten_gguf_kv_config(comp.config.clone());
     }
     for asset_name in comp.assets.keys() {
@@ -3315,7 +3315,7 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
 
     let mut out = Config::new();
     out.insert("cozy_canonical".into(), json!(true));
-    out.insert("cozy_gguf_canonical".into(), json!(comp.gguf_values()));
+    out.insert(GGUF_VALUES.into(), json!(comp.gguf_values()));
     out.insert("model_type".into(), json!(model_type));
     if let Some(arches) = raw.get("architectures") {
         out.insert("architectures".into(), arches.clone());

@@ -227,6 +227,11 @@ pub trait LlmArchSpec: Send + Sync + 'static {
         None
     }
 
+    /// Why a LoRA's delta can't be added to the weight `stem` as this checkpoint holds it, given its slot config.
+    fn refuses_lora(&self, _config_json: &Json, _stem: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Parse a TensorFS `.cozytensors` checkpoint's config (+ optional sibling vision component
     /// metadata) into serialized slot config JSON + generic [`MountedArchFacts`].
     fn parse_cozytensors_config(&self, ctx: &CozytensorsConfigCtx<'_>) -> Result<ParsedLlmConfig>;

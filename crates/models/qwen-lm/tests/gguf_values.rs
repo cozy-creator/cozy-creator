@@ -10,12 +10,13 @@ use std::task::{Context, Poll, Wake, Waker};
 use serde_json::{Value, json};
 use strassen::author::facade::{SessionRequestHost, with_request};
 use strassen::author::{AuthorSession, CheckpointWeightStore, OperationId, RequestSpec};
-use strassen::{Engine, HardwareBudget, Result, SmArch};
+use strassen::{Engine, HardwareBudget, Result, SmArch, WeightResolver};
 use strassen_model::native_llm::{
     LlmArchRegistry, MountedNativeLlm, mount_cozytensors_llm_into_store_with_registry,
     mount_gguf_llm_into_store_with_registry,
 };
 use tensorfs::store::{Checkpoint, Store, StoreWriter};
+use tensorfs_tools::import::base::{Base, on_base};
 use tensorfs_tools::import::{self, Access, Request};
 use tensorfs_tools::migrate_v2::{MigrateOptions, migrate_checkpoint};
 
@@ -447,6 +448,18 @@ fn one_model_gives_the_same_logits_from_either_form() {
         found.push((format!("{name}, imported, v2"), mounted(&migrated(&ck), vocab.len())));
     }
 
+    // `cozy model upload <one> --base <the other>`: one's tensors under the other's config, tokenizer and record.
+    let gguf = imported(&at("old"));
+    for (name, base, source) in
+        [("a GGUF on Hugging Face's base", &original, &gguf), ("Hugging Face's on a GGUF base", &gguf, &original)]
+    {
+        let component = base.header().components()[0].name.clone();
+        let composed = on_base(&v1, base.id(), source.id(), &[component], &Base::default()).unwrap();
+        let ck = Arc::new(v1.checkpoint(&composed.header).unwrap());
+        found.push((name.into(), mounted(&ck, vocab.len())));
+        found.push((format!("{name}, v2"), mounted(&migrated(&ck), vocab.len())));
+    }
+
     let largest = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
     assert!(largest > 0.1 && expected.iter().all(|v| v.is_finite()), "{largest}");
     let wrong: Vec<String> = (found.into_iter())
@@ -478,4 +491,27 @@ fn values_that_contradict_the_names_are_refused() {
     let ck = import(&store, &dir.path().join("hf"), &dir.path().join("tmp"));
     let refused = mounted(&ck, vocab.len()).unwrap_err().to_string();
     assert!(refused.contains("blk.1.attn_q_norm.weight averages 1.") && refused.contains("import the original"), "{refused}");
+}
+
+/// Its rows are in the order of Hugging Face's value heads: on a GGUF's they would change the wrong ones.
+#[test]
+fn a_lora_for_the_delta_net_is_refused_on_a_gguf() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let vocab = vocabulary();
+    let tensors = hugging_face(vocab.len());
+    write_hugging_face(&at("hf"), &tensors, &vocab);
+    write_gguf(&at("gguf/model.gguf"), &llama_cpp(&tensors, false), &vocab);
+    let (_writer, store) = open_store(&at("store"));
+    let refused = |source: &str, stem: &str| {
+        let (weights, ck) = (CheckpointWeightStore::new(), import(&store, &at(source), &at("tmp")));
+        let lm = mount_cozytensors_llm_into_store_with_registry(&registry(), &weights, "lm", &ck, None, false).unwrap();
+        assert!(weights.contains("lm", &format!("{stem}.weight")), "{source} has no {stem}");
+        lm.spec.refuses_lora(&lm.config_json, stem).is_some()
+    };
+    for part in ["attn_qkv", "attn_gate", "ssm_alpha", "ssm_out"] {
+        let stem = format!("blk.0.{part}");
+        assert!(refused("gguf", &stem) && !refused("hf", &stem), "{stem}");
+    }
+    assert!(!refused("gguf", "blk.0.ffn_up") && !refused("gguf", "blk.1.attn_q"));
 }
