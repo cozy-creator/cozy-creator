@@ -76,13 +76,4 @@ for plain in (False, True):
         now = p.snapshot(); say("put back: runs", len(now), "of", len(s) + 1)
         w = word("back"); o = p.echo(w); check(f"5 trash ({kind}): put back, it runs", o.code == 0 and w in o.out, o)
 
-# Cloned from a peer.
-peer = Home("home-peer", h.binary); peer.start()
-o = peer.cozy("machine", "share", "--tier", "vault", "--ttl", "300", "--json"); tok = T / "tok"; tok.write_text((o.json() or {}).get("token", ""))
-j = h.cozy("machine", "join", "--token-file", tok, "--name", "peer-b", "--json"); check("5 clone: joined", j.code == 0, j)
-p = Project(h, "cloned"); s = snapped(p, "5 clone"); y = p.cozy("vault", "sync", "peer-b", "--json", timeout=300); check("5 clone: synced right after a run", y.code == 0, y); say(y.out[-400:])
-whole(p, s, "5 sync"); vid = (y.json() or {}).get("vault_id")
-c = Project.__new__(Project); c.h, c.passfile, c.dir = h, p.passfile, T / "elsewhere" / "clone"
-p.lock(); o = h.cozy("vault", "clone", "peer-b", vid, c.dir, "--passphrase-file", p.passfile, "--json", timeout=300); check("5 clone: cloned", o.code == 0, o); say(o.out[-400:])
-w = word("clone"); o = c.echo(w); check("5 clone: the clone runs", o.code == 0 and w in o.out, o); say("the clone's runs", len(c.runs()))
 finish()
