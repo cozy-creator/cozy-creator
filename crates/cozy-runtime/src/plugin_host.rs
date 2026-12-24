@@ -1416,6 +1416,7 @@ pub fn staged_inputs_from_invoke(
 /// `#[entrypoint]` package.
 pub struct PreparedPluginCall {
     pub plugin_id: &'static str,
+    staged: PluginStagedInputs,
     pub entrypoint: String,
     /// Retained ONLY for legacy raw-JSON packages (`minimax-h3` until Track C); `Value::Null`
     /// for typed `cr-455` packages whose decoded `ModelInputs` lives in `boundary_state`.
@@ -1612,6 +1613,7 @@ impl PluginHost {
 
         Ok(PreparedPluginCall {
             plugin_id: spec.id,
+            staged: PluginStagedInputs::new(),
             entrypoint: effective_entrypoint.to_owned(),
             raw_payload,
             boundary_state,
@@ -1661,6 +1663,7 @@ impl PluginHost {
         };
         call.geometry = resolved_hints.geometry;
         call.hints = resolved_hints;
+        call.staged = staged;
         Ok(())
     }
 
@@ -1713,12 +1716,11 @@ impl PluginHost {
             Arc::clone(&cancel_token),
         );
         let fallback_te = strassen_model::NullTextEncoder;
-        let empty_staged = PluginStagedInputs::new();
         let mut plugin_ctx = PluginRunCtx::new(
             Arc::clone(&engine),
             &weights,
             &fallback_te,
-            &empty_staged,
+            &call.staged,
             &mut progress_sink,
             yield_gate,
             Arc::clone(&cancel_token),

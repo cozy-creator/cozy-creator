@@ -560,6 +560,12 @@ impl Image {
     pub fn content_digest(&self) -> [u8; 32] {
         self.content_digest
     }
+    /// Digest reference for a staged source or an Engine-granted child output.
+    /// A locally created image must be returned by its producing call before
+    /// Engine can grant it to another child.
+    pub fn staged_ref(&self) -> String {
+        format!("sha256:{}", sha256_hex(&self.content_digest))
+    }
     #[inline]
     pub fn byte_len(&self) -> u64 {
         self.byte_len
