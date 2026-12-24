@@ -29,7 +29,7 @@ fn lost() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "private journal payload is missing: lost with the power, or its earlier file couldn't be read")
 }
 fn failed(error: rusqlite::Error) -> io::Error {
-    io::Error::other(format!("private journal: {error}"))
+    crate::journal::said_of("private journal", &crate::journal::db_error(error))
 }
 
 fn reference(value: &[u8]) -> io::Result<Option<Reference>> {
