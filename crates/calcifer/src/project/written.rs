@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed},
+    format::{ASSET_TYPE, ENHANCED, NODE_KIND, REWRITER, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, WORKS_ON_PROJECT, canonical, end_trimmed},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 13] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const BOX: [&str; 14] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, WORKS_ON_PROJECT, ENHANCED, REWRITER];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

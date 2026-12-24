@@ -670,7 +670,7 @@ async fn takes_and_queued_renders_keep_what_ran() {
             words: None,
             target: Default::default(),
             waited: false,
-            verify_plan: false,
+            verify_plan: false, stopped: false,
         });
     }).unwrap();
 

@@ -1138,6 +1138,7 @@ fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {
             | "description"
             | "approved"
             | "starred"
+            | "works_on_project"
             | "selected_version"
             | "selected_version_id"
     ) {

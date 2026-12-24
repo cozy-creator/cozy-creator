@@ -59,6 +59,7 @@ const NON_REFERENCE_TAKE_KEYS = new Set([
   "megapixels",
   "face_identity",
   "starred",
+  "works_on_project",
   "node_kind",
   "asset_type",
 ])

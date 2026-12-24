@@ -216,6 +216,14 @@ pinned?: boolean,
  */
 starred?: boolean,
 /**
+ * A chat box a person lets look at the project and edit it (cl-1486): `works_on_project: true` in its fields. Never part of its key.
+ */
+works_on_project?: boolean,
+/**
+ * The answers of it whose calls Calcifer is doing there now.
+ */
+work?: Array<WorkNow>,
+/**
  * Its memo key's inputs now; None while something it reads has no state.
  */
 inputs?: string | null,
@@ -543,9 +551,21 @@ export type Call = { run: string, index: number, function: string, label?: strin
 memo_basis?: string, };
 
 /**
- * A function a chat's answer calls, its `arguments` as JSON. Cozy runs none: who asked does, and says what it returned.
+ * A function a chat's answer calls, its `arguments` as JSON. Calcifer does Cozy's own; who asked does any other, and says what it returned.
  */
-export type Called = { id: string, name: string, arguments: string, };
+export type Called = { id: string, name: string, arguments: string,
+/**
+ * One of Cozy's own, which a box that `works_on_project` can call (cl-1486).
+ */
+own?: boolean,
+/**
+ * What it did, in a few words, once it has: `Changed shot_2`.
+ */
+did?: string,
+/**
+ * It did nothing: `did` says so.
+ */
+failed?: boolean, };
 
 /**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.
@@ -4180,6 +4200,10 @@ after?: string | null,
  */
 calls?: Array<Called>,
 /**
+ * A chat's that worked on the project: why it stopped here. It goes on if a person says so (`WorkSay::GoOn`).
+ */
+ended?: string,
+/**
  * The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
  */
 latents?: string | null,
@@ -4266,6 +4290,42 @@ export type Warning = { code: string, message: string, };
  * `When(field, *values)`: a field that applies only while its sibling `field` is truthy, or is one of `values`.
  */
 export type When = { field: string, values?: Array<JsonValue>, };
+
+/**
+ * A chat working on its project (cl-1486): the answer whose calls Calcifer is doing.
+ */
+export type WorkNow = {
+/**
+ * The answer's id (`VersionPrefix::id`).
+ */
+answer: string,
+/**
+ * The render one of them asks a person for. Nothing goes on until they say (`WorkSay`).
+ */
+asks?: WorkRender | null,
+/**
+ * It waits for a render they agreed to.
+ */
+renders?: boolean, };
+
+/**
+ * A render a chat asks a person for, as Render of those boxes would make it.
+ */
+export type WorkRender = {
+/**
+ * The call that asks (`Called::id`).
+ */
+call: string,
+/**
+ * Each box it makes new takes of, and how many.
+ */
+takes: { [key in string]: number }, };
+
+/**
+ * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as it works on the project, answered with what it's
+ * doing then (`Asset::work`).
+ */
+export type WorkSay = { "say": "render", asked: WorkRender, on: Array<On>, agreed?: Agreed | null, } | { "say": "refuse", call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

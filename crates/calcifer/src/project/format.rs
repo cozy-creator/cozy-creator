@@ -22,7 +22,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 12] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+const PLATFORM: [&str; 13] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, WORKS_ON_PROJECT, ENHANCED, REWRITER];
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -39,6 +39,8 @@ pub(super) const SELECTED_VERSION: &str = "selected_version";
 pub(super) const SELECTED_VERSION_ID: &str = "selected_version_id";
 /// A person's star on an asset, to find it again (cl-892): no input, so it's in no key.
 pub(super) const STARRED: &str = "starred";
+/// A chat box a person lets work on its project (cl-1486): no input, so it's in no key.
+pub(super) const WORKS_ON_PROJECT: &str = "works_on_project";
 /// Per-model enhanced prompt map (`enhanced[model_key] -> { prompt, negative_prompt }`).
 pub(super) const ENHANCED: &str = "enhanced";
 /// Optional prompt rewriter override (`"native"` or explicit model ref; absent/null means default Qwen-4).
@@ -492,6 +494,8 @@ pub(crate) struct Asset {
     pub pin: Option<String>,
     /// `starred: true`.
     pub starred: bool,
+    /// `works_on_project: true`.
+    pub works_on_project: bool,
     /// It has no operation: no `tool` that can make it, or its box says nothing.
     pub hollow: bool,
     /// What it reads, in the order its text mentions them.
@@ -764,9 +768,10 @@ impl Doc {
         let hollow = body.is_empty() || tool.as_deref().is_none_or(|tool| made_here(tool) && kind_made_here(tool).is_none());
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
+        let works_on_project = body.get(WORKS_ON_PROJECT).and_then(Value::as_bool).unwrap_or(false);
         let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
         let rewriter = rewriter_choice(body.get(REWRITER)).expect("rewriter was validated");
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, works_on_project, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and

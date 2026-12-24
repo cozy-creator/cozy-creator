@@ -184,7 +184,10 @@ impl Projects {
         })?;
         if fresh {
             tokio::spawn(crate::hub::jobs::resume_project(api.clone(),store.project_id().into()));
-            if store.resume_allowed().map_err(|_|Error::new(api::error::Kind::Conflict,"project_journal","the project journal is unavailable"))? && store.project.folder.lock()?.owes() { super::walk(api,&store.project); }
+            if store.resume_allowed().map_err(|_|Error::new(api::error::Kind::Conflict,"project_journal","the project journal is unavailable"))? {
+                if store.project.folder.lock()?.owes() { super::walk(api,&store.project); }
+                super::chat_work::go_on(api,&store.project);
+            }
         }
         Ok(store)
     }

@@ -411,6 +411,9 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::format::STARRED)?))) {
         return format!("{} {name}", if after.as_bool() == Some(true) { "Starred" } else { "Unstarred" });
     }
+    if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::format::WORKS_ON_PROJECT)?))) {
+        return format!("{} {name} work on this project", if after.as_bool() == Some(true) { "Let" } else { "No longer let" });
+    }
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get("approved")?))) {
         let Some(prefix) = after.as_str() else { return format!("Unapproved {name}") };
         let held = lock.and_then(|lock| lock.asset(name));
@@ -470,6 +473,12 @@ struct Editing {
     edits: Vec<String>,
     /// The page arranging its own boxes: nothing to undo.
     quiet: bool,
+}
+
+/// `edit` done as chat `name`'s, not a request's: its entry says so, and `tag` names it.
+pub(super) fn as_chat<R>(name: &str, tag: String, edit: impl FnOnce() -> R) -> R {
+    let by = By { via: "chat".to_owned(), client: Some(name.to_owned()) };
+    EDITING.sync_scope(RefCell::new(Editing { by, edits: vec![tag], quiet: false }), edit)
 }
 
 /// Rows this request's write set: each as it was and is now.
@@ -882,6 +891,7 @@ fn said_by(by: &By) -> String {
     match (by.via.as_str(), &by.client) {
         ("page", _) => "the page".to_owned(),
         ("cli", _) => "the CLI".to_owned(),
+        ("chat", Some(name)) => format!("the chat {name}"),
         (_, Some(client)) => client.clone(),
         _ => "the API".to_owned(),
     }

@@ -37,7 +37,7 @@ pub(super) async fn submit(
     }
     Ok((
         StatusCode::ACCEPTED,
-        Json(render_scoped(&api, &id, request, true).await?),
+        Json(render_scoped(&api, &id, request, Terms { receipt: true, ..Terms::default() }).await?),
     ))
 }
 

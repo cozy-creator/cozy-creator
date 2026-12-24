@@ -6,7 +6,7 @@ use axum::{Json, body::Bytes, extract::{Path, Query, State}, response::IntoRespo
 use serde_json::{Map, Value, json};
 
 use super::{
-    Ask, Doc, Error, Kind, Project, Read, Run, RunStatus, Runs, Walk, assets, audit_tests::sample_run, chat, folder::{self, Pending, Version},
+    Ask, Doc, Error, Kind, Project, Read, Run, RunStatus, Runs, Terms, Walk, assets, audit_tests::sample_run, chat, folder::{self, Pending, Version},
     made_new, migrate_tests::build_test_api, planned, state, takes_now,
 };
 use crate::{api::{Api, follow_tests::accept_run}, store::RunJournal as _};
@@ -14,7 +14,7 @@ use crate::{api::{Api, follow_tests::accept_run}, store::RunJournal as _};
 const TOOL: &str = "qwen3/write";
 
 /// A project with a chat box, its composer holding `fields`' prompt.
-async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Project>) {
+pub(super) async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Project>) {
     let api = build_test_api(root);
     let dir = root.join("project");
     std::fs::create_dir(&dir).unwrap();
@@ -24,16 +24,16 @@ async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Projec
     (api, project)
 }
 
-async fn make(api: &Arc<Api>, project: &Project, value: Value) {
+pub(super) async fn make(api: &Arc<Api>, project: &Project, value: Value) {
     let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(value.to_string()))).await.unwrap();
 }
 
-fn id_of(n: u8) -> String {
+pub(super) fn id_of(n: u8) -> String {
     format!("project-{}", format!("{n:02x}").repeat(16))
 }
 
 /// The turn answered as version `id`, not landed yet.
-fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
+pub(super) fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
     Version {
         id: id_of(id),
         number,
@@ -46,17 +46,17 @@ fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
 }
 
 /// `version`, sent under its id as run 42.
-fn sent(project: &Project, version: Version, approve: bool) -> String {
+pub(super) fn sent(project: &Project, version: Version, approve: bool) -> String {
     let key = version.id.clone();
     let pending = Pending {
         kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42, approve,
-        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false,
+        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false, stopped: false,
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending.clone()))).unwrap();
     key
 }
 
-fn ended(status: RunStatus, words: Option<&str>) -> Run {
+pub(super) fn ended(status: RunStatus, words: Option<&str>) -> Run {
     let mut run = sample_run(status, None);
     run.result = words.map(|words| json!({"text": words}));
     run
@@ -68,7 +68,7 @@ fn land(walk: &Walk, project: &Project, version: Version, words: &str) {
 }
 
 /// The box's versions: number, id and whether it failed.
-fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> {
+pub(super) fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> {
     let lock = project.folder.lock().unwrap();
     lock.asset(name).unwrap().versions.iter().map(|version| (version.number, version.id.clone(), version.is_failed())).collect()
 }
@@ -91,7 +91,7 @@ fn asks(question: Option<&str>, after: Option<&str>) -> Runs {
 
 /// `asked`, planned and kept as `begin` keeps it, for no walk to send.
 async fn queued(api: &Arc<Api>, project: &Project, asked: Runs) -> Ask {
-    let plan = planned(api, &project.id, asked, false).await.map_err(|refusal| refusal.0).unwrap();
+    let plan = planned(api, &project.id, asked, &Terms::default()).await.map_err(|refusal| refusal.0).unwrap();
     project.folder.keep_snapshot(&plan.ask.digest, &plan.snapshot).unwrap();
     project.folder.update_walk(|walk| walk.walk.asks.push(plan.ask.clone())).unwrap();
     plan.ask
@@ -165,7 +165,7 @@ async fn a_question_keeps_its_words_and_the_answer_it_goes_on_from() {
     land(&walk, &project, turn(1, 1, None, "Hi"), "Hello.");
     make(&api, &project, json!({"name": "other", "exact": true, "kind": "text", "tool": TOOL, "fields": {}})).await;
     make(&api, &project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Words."}})).await;
-    let refused = async |asked: Runs| planned(&api, &project.id, asked, false).await.err().expect("refused").0.code.clone();
+    let refused = async |asked: Runs| planned(&api, &project.id, asked, &Terms::default()).await.err().expect("refused").0.code.clone();
     assert_eq!(refused(asks(Some("  \n"), None)).await, "chat_empty");
     assert_eq!(refused(Runs { names: vec!["chat".into(), "other".into()], ..asks(Some("Both?"), None) }).await, "chat_one");
     assert_eq!(refused(Runs { names: vec!["note".into()], ..asks(Some("Hm?"), None) }).await, "chat_unknown");
@@ -267,7 +267,7 @@ async fn plain_words_name_no_box() {
 }
 
 /// Runs `test` on Calcifer's own stack size, which submitting a run and a walk need in a debug build (`serve::runtime`, cl-1069).
-fn deep(test: impl Future<Output = ()> + Send + 'static) {
+pub(super) fn deep(test: impl Future<Output = ()> + Send + 'static) {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
     runtime.block_on(async { tokio::spawn(test).await.unwrap() });
 }
@@ -443,7 +443,7 @@ async fn a_box_goes_on_with_what_its_answers_calls_returned() {
         asked
     };
     for wrong in [&["call_2"][..], &["call_1", "call_1"]] {
-        assert_eq!(planned(&api, &project.id, going_on(wrong), false).await.map(drop).unwrap_err().0.code, "chat_returned");
+        assert_eq!(planned(&api, &project.id, going_on(wrong), &Terms::default()).await.map(drop).unwrap_err().0.code, "chat_returned");
     }
     let ask = queued(&api, &project, going_on(&["call_1"])).await;
     let next = ask.takes[0].chat.clone().unwrap();
