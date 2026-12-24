@@ -238,12 +238,12 @@ fn write_guide_request(json: bool, guide: &str, out: &mut impl std::io::Write) -
     if asked.eq_ignore_ascii_case("video-editing") {
         return write_guide(json, "video-editing", node::EDITING_GUIDE, out);
     }
-    if let Some(found) = api::guides::find(asked) {
+    if let Some(found) = api::guides::for_writing(asked) {
         let written = if json {
-            let document = output::format_json(found);
+            let document = output::format_json(&found);
             writeln!(out, "{document}")
         } else {
-            let markdown = node::render_lineage_guide_markdown(found);
+            let markdown = node::render_lineage_guide_markdown(&found);
             write!(out, "{markdown}")
         };
         return finish_guide_write(written, out);
@@ -503,6 +503,13 @@ mod guide_tests {
         assert_eq!(parsed_pony["lineage"], "sdxl:pony-v6");
         assert_eq!(parsed_pony["family"], "sdxl");
         assert_eq!(parsed_pony["prompting"]["dialect"], "pony");
+
+        // A tool's guide is its model's, and says what the rewriter is told.
+        for asked in ["minimax-h3", "minimax-h3/generate"] {
+            let mut h3_md = Vec::new();
+            assert_eq!(write_guide_request(false, asked, &mut h3_md), ExitCode::SUCCESS);
+            assert!(String::from_utf8(h3_md).unwrap().contains(include_str!("../../models/minimax-h3/PROMPT_GUIDE.md").trim()));
+        }
 
         // Unknown guide returns NOT_FOUND (exit 4).
         let mut unknown_out = Vec::new();
