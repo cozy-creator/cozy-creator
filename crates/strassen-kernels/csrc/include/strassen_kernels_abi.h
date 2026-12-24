@@ -461,7 +461,7 @@ typedef struct StrassenGgmlTopkMoeDesc {
 } StrassenGgmlTopkMoeDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (250 slots)
+ * C-ABI kernel prototypes (252 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -1155,6 +1155,12 @@ STRASSEN_EXPORT CuResult strassen_ggml_topk_moe(const StrassenGgmlTopkMoeDesc* d
 STRASSEN_KERNEL(fn_type = "FnStrassenMoeWeightedSumF32", unit = "custom/elementwise.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_moe_weighted_sum_f32(const float* expert_out, const float* weights, float* dst, int32_t m, int32_t top_k, int32_t hidden, int32_t accumulate, cudaStream_t stream);
 
+STRASSEN_KERNEL(fn_type = "FnStrassenMoeExpertAssign", unit = "custom/moe_expert_slots.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "i32", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_moe_expert_assign(int32_t* ids, int32_t* table, int32_t* without_slot, int32_t tokens, int32_t top_k, int32_t ids_stride, int32_t experts, cudaStream_t stream);
+
+STRASSEN_KERNEL(fn_type = "FnStrassenMoeExpertFill", unit = "custom/moe_expert_slots.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "i32", required_symbol = true)
+STRASSEN_EXPORT CuResult strassen_moe_expert_fill(const void* host, void* slots, const int32_t* table, int64_t slot_bytes, int32_t experts, int32_t blocks, cudaStream_t stream);
+
 STRASSEN_KERNEL(fn_type = "FnStrassenPleGateValueF32", unit = "custom/elementwise.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "f32", required_symbol = true)
 STRASSEN_EXPORT CuResult strassen_ple_gate_value_f32(const float* key, const float* query, const float* value, float* gated_out, int32_t n_tokens, int32_t hc, int32_t d, cudaStream_t stream);
 
@@ -1357,6 +1363,8 @@ STRASSEN_BUNDLE_FIELD(zero_center_rms_norm_f16, rms_norm_zero_centered_f16, fals
 STRASSEN_BUNDLE_FIELD(row_softmax_f16, softmax_f16, false)
 STRASSEN_BUNDLE_FIELD(gdn_decay_gate, strassen_gdn_decay_gate, false)
 STRASSEN_BUNDLE_FIELD(moe_weighted_sum_f32, strassen_moe_weighted_sum_f32, false)
+STRASSEN_BUNDLE_FIELD(moe_expert_assign, strassen_moe_expert_assign, false)
+STRASSEN_BUNDLE_FIELD(moe_expert_fill, strassen_moe_expert_fill, false)
 STRASSEN_BUNDLE_FIELD(ple_gather_conv_f32, strassen_ple_gather_conv_f32, false)
 STRASSEN_BUNDLE_FIELD(ple_gate_value_f32, strassen_ple_gate_value_f32, false)
 STRASSEN_BUNDLE_FIELD(dilated_causal_conv1d_silu_f32, strassen_dilated_causal_conv1d_silu_f32, false)

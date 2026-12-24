@@ -255,8 +255,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 250);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 250);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 252);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 252);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -1648,7 +1648,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 250);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 252);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()
@@ -1888,7 +1888,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             kernels: entries.as_ptr(),
         };
 
-        // 1. Valid in-memory sm89 table with all 250 manifest entries and sm100+ NVFP4 inactive:
+        // 1. Valid in-memory sm89 table with all 252 manifest entries and sm100+ NVFP4 inactive:
         let valid_table =
             make_table_for_arch(crate::SmArch::Sm89, SIDECAR_TARGET_OS_LINUX, &manifest);
         // SAFETY: `valid_table`, `manifest`, `entries`, and `strings` stay alive for this call.
@@ -2127,7 +2127,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
             bad_manifest_count.kernel_count = wrong_count;
             bad_manifest_table.manifest = &bad_manifest_count;
             // SAFETY: `bad_manifest_table` and `bad_manifest_count` live on the stack;
-            // `read_and_validate_manifest` rejects `kernel_count != 250` before reading `kernels`.
+            // `read_and_validate_manifest` rejects `kernel_count != 252` before reading `kernels`.
             let err = unsafe {
                 validate_and_load_kernel_table(
                     &bad_manifest_table,

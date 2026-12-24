@@ -906,6 +906,8 @@ pub struct RequestSpec {
     /// Optional block-weight byte ceiling above which 1-step multi-block graphs prefer
     /// `FullDoubleBuffered` streaming instead of pinning & immediately unpinning weights.
     pub streaming_block_threshold_bytes: Option<u64>,
+    /// How many experts of each mixture layer are on the card, the others in page-locked RAM; `None` for all.
+    pub expert_slots: Option<usize>,
     cancel_token: CancelToken,
 }
 
@@ -918,12 +920,18 @@ impl RequestSpec {
             engine_request_id: None,
             operation_label: None,
             streaming_block_threshold_bytes: None,
+            expert_slots: None,
             cancel_token: CancelToken::new(),
         }
     }
 
     pub fn with_streaming_block_threshold_bytes(mut self, bytes: u64) -> Self {
         self.streaming_block_threshold_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_expert_slots(mut self, count: usize) -> Self {
+        self.expert_slots = Some(count);
         self
     }
 
@@ -982,6 +990,7 @@ impl RequestSpec {
             engine_request_id: self.engine_request_id.clone(),
             operation_label: None,
             streaming_block_threshold_bytes: self.streaming_block_threshold_bytes,
+            expert_slots: self.expert_slots,
             cancel_token: self.cancel_token.child(),
         }
     }

@@ -303,8 +303,8 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
         .filter(|l| l.starts_with("static_assert(std::is_same_v<decltype(&::"))
         .count();
     assert_eq!(
-        sig_assert_count, 250,
-        "generated kernel_table.hpp must emit 250 per-kernel signature static_asserts"
+        sig_assert_count, 252,
+        "generated kernel_table.hpp must emit 252 per-kernel signature static_asserts"
     );
 
     let mock_cuda = concat!(
@@ -342,7 +342,7 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
 
     // 2. C++20 compile of generated `kernel_table.cu` + `kernel_table.hpp` + `strassen_kernels_abi.h`
     //    across representative SM targets (sm89, sm90, sm100, sm120), evaluating all 12 struct layout
-    //    `static_assert`s, all 250 per-kernel signature `static_assert`s, and `strassen_kernel_manifest()`.
+    //    `static_assert`s, all 252 per-kernel signature `static_assert`s, and `strassen_kernel_manifest()`.
     std::fs::write(dir.path().join("cuda_runtime.h"), mock_cuda).expect("write mock cuda_runtime.h");
     for (sm_label, sm_num) in [("sm89", 89u32), ("sm90", 90u32), ("sm100", 100u32), ("sm120", 120u32)] {
         let cu = strassen_kernels_codegen::generate_cpp_source(&spec, sm_label, "linux")

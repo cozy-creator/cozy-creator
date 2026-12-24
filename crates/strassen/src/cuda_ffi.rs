@@ -2408,6 +2408,21 @@ pub struct PinnedHostBuf {
     budget_reservation: Option<crate::raw_weights::PinnedHostReservation>,
 }
 
+/// A number in page-locked memory that kernels raise and the host reads.
+pub(crate) struct PinnedCounter(PinnedHostBuf);
+
+impl PinnedCounter {
+    pub(crate) fn new(driver: Arc<CudaDriver>) -> Result<Self> {
+        PinnedHostBuf::alloc_zeroed(driver, 4).map(Self)
+    }
+
+    /// What it was when the stream was last waited for, or later.
+    pub(crate) fn get(&self) -> u32 {
+        // SAFETY: four live bytes, aligned as every page-locked allocation is, and never written by the host again.
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.ptr.cast()) }.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 // SAFETY: Page-locked host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` is safely accessible
 // from any host thread and any CUDA stream. `owner_context` is an opaque driver handle only used
 // via balanced `cuCtxPushCurrent_v2`/`cuCtxPopCurrent_v2` fallback if `Drop` runs off-thread.
@@ -9768,6 +9783,29 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })
+    }
+
+    /// Gives the experts in `ids` (rows of `top_k`, `ids_stride` apart) slots in `table`, and writes the slots in their
+    /// place. If there are too few, adds one to `without_slot`, and the ids are no use. That buffer must outlive the
+    /// launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_expert_assign(&self, ids: CuDevicePtr, table: CuDevicePtr, without_slot: &PinnedCounter, tokens: i32, top_k: i32, ids_stride: i32, experts: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_assign.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_assign".into()))?;
+        // SAFETY: Caller supplies live device buffers of `tokens * ids_stride` ids and one slot table for `experts`; the
+        // counter is page-locked and the host only reads it, atomically.
+        check_cu("strassen_moe_expert_assign", unsafe { func(ids as _, table as _, without_slot.0.ptr.cast(), tokens, top_k, ids_stride, experts, stream.raw()) })
+    }
+
+    /// Copies the experts `table` lacks from `host`, where every expert lies `slot_bytes` after the one before it, into
+    /// their slots. `host` must outlive the launch, and every replay if it is captured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_expert_fill(&self, host: &PinnedHostBuf, slots: CuDevicePtr, table: CuDevicePtr, slot_bytes: u64, experts: i32, blocks: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().moe_expert_fill.ok_or_else(|| Error::Kernel("sidecar missing strassen_moe_expert_fill".into()))?;
+        if (host.len() as u64) < slot_bytes * experts as u64 {
+            return Err(Error::Kernel("moe_expert_fill: the experts' RAM is too small".into()));
+        }
+        // SAFETY: `host` is page-locked and long enough; the caller supplies the live slots and table that go with it.
+        check_cu("strassen_moe_expert_fill", unsafe { func(host.as_ptr().cast(), slots as _, table as _, slot_bytes as i64, experts, blocks, stream.raw()) })
     }
 
     #[allow(clippy::too_many_arguments)]
