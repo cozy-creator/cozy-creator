@@ -4024,6 +4024,11 @@ impl Held<'_> {
     }
 }
 
+/// Whether `bytes` go on with the character `begun`: any others are kept as U+FFFD, which isn't what was held to the rules.
+fn spells(begun: &[u8], bytes: &[u8]) -> bool {
+    (begun.is_empty() && bytes.is_ascii()) || std::str::from_utf8(&[begun, bytes].concat()).map_or_else(|e| e.error_len().is_none(), |_| true)
+}
+
 /// Leaves the `most` likeliest tokens (0: all) after which an answer that fits is still possible.
 fn keep_to(
     logits: &mut [f32],
@@ -4044,9 +4049,10 @@ fn keep_to(
     let ends = end_token_ids(tok);
     // The newlines after a thought aren't kept, so they make no room for more blanks.
     let skips = stream.skip_newlines && written.is_empty();
+    let begun = std::str::from_utf8(&written).err().map_or(&[][..], |e| &written[e.valid_up_to()..]);
     let fits = |bytes: &[u8], tags: bool| {
         let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
-        read.with(&bytes[skipped..], tags).is_some()
+        spells(begun, bytes) && read.with(&bytes[skipped..], tags).is_some()
     };
     // Qwen3's template leaves it to the model to begin its thought.
     let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
@@ -10316,7 +10322,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         matches!(self.opts.stream, Stream::Parts),
                     );
                     let stream_acc = StreamAccumulator {
-                        calls: self.prompt.calls.clone().map(CallReader::new),
+                        calls: self.prompt.calls.clone().map(|calls| CallReader::new(calls, matches!(self.opts.grammar, Some(Grammar::Calls(Some(_)))))),
                         ..stream_acc
                     };
                     // About half of the tokens there is room for are kept for ending the thought and the answer.
@@ -12940,6 +12946,13 @@ Reasoning effort is set to xhigh. Please think carefully through the task
 
     /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
     #[test]
+    fn a_held_answer_goes_on_only_with_whole_characters() {
+        let e = "é".as_bytes();
+        assert!(spells(&[], b"a") && spells(&[], &e[..1]) && spells(&e[..1], &e[1..]) && spells(&e[..1], &[e[1], b'"']));
+        assert!(!spells(&[], &e[1..]) && !spells(&[], &[b'a', e[1]]) && !spells(&e[..1], b"\""));
+    }
+
+    #[test]
     fn a_calls_tags_may_come_only_where_it_begins_and_ends() {
         let tok = Tokenizer::from_whitespace_vocab(&["<unk>", "</s>", CALL, CALL_END, "a", "\n", "<"]);
         let parameters = serde_json::json!({"type": "object", "properties": {"s": {"type": "string"}}});
@@ -12947,7 +12960,7 @@ Reasoning effort is set to xhigh. Please think carefully through the task
             let function = Function { name: "f".into(), description: String::new(), parameters: parameters.clone(), strict: None };
             let tools = Tools { functions: vec![function], choice, allowed: Vec::new(), parallel: true };
             let mut stream = StreamAccumulator::new(0, "<think>\n", Vec::new(), false);
-            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap())));
+            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap()), answer.is_some()));
             stream.push_bytes(format!("{thought}{written}").as_bytes(), None);
             let mut logits = vec![0.0; tok.vocab_size()];
             let grammar = Grammar::Calls(answer.map(ToString::to_string));

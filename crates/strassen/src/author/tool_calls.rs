@@ -350,8 +350,14 @@ impl Calls {
         self.tools.allowed.is_empty() || self.tools.allowed.iter().any(|one| one == name)
     }
 
-    /// The name and arguments of the call `body` is, or `None` if it isn't one.
-    fn read(&self, body: &str) -> Option<(String, String)> {
+    /// The name and arguments of the call `body` is.
+    fn read(&self, body: &str) -> Result<(String, String), Unread> {
+        let call = self.parts(body)?;
+        let offered = self.callable() && self.allows(&call.0) && self.tools.functions.iter().any(|function| function.name == call.0);
+        if offered { Ok(call) } else { Err(Unread::NoCall) }
+    }
+
+    fn parts(&self, body: &str) -> Result<(String, String), Unread> {
         match self.form {
             CallForm::Json => {
                 #[derive(Deserialize)]
@@ -360,15 +366,16 @@ impl Calls {
                     #[serde(borrow)]
                     arguments: Option<&'a RawValue>,
                 }
-                let call: Call<'_> = serde_json::from_str(body.trim()).ok()?;
+                let call: Call<'_> = serde_json::from_str(body.trim())
+                    .map_err(|_| if in_string(body) { Unread::Within } else { Unread::NoCall })?;
                 let arguments = call.arguments.map_or(Cow::Borrowed("{}"), |arguments| {
                     serde_json::from_str::<String>(arguments.get()).map_or(arguments.get().into(), Cow::from)
                 });
-                serde_json::from_str::<Map<String, Value>>(&arguments).ok()?;
-                Some((call.name, arguments.into_owned()))
+                serde_json::from_str::<Map<String, Value>>(&arguments).map_err(|_| Unread::NoCall)?;
+                Ok((call.name, arguments.into_owned()))
             }
             CallForm::Xml { .. } | CallForm::Qwen4 => {
-                let (name, mut rest) = body.trim_start().strip_prefix("<function=")?.split_once('>')?;
+                let (name, mut rest) = body.trim_start().strip_prefix("<function=").and_then(|rest| rest.split_once('>')).ok_or(Unread::NoCall)?;
                 let function = self.tools.functions.iter().find(|function| function.name == name.trim());
                 let schema = function.map_or(&Value::Null, |function| &function.parameters);
                 let mut given = Map::new();
@@ -378,13 +385,14 @@ impl Calls {
                 loop {
                     rest = rest.trim_start();
                     if let Some(after) = rest.strip_prefix("</function>") {
-                        return after.trim().is_empty().then(|| (name.trim().to_owned(), python_json(&Value::Object(given))));
+                        let whole = after.trim().is_empty().then(|| (name.trim().to_owned(), python_json(&Value::Object(given))));
+                        return whole.ok_or(Unread::NoCall);
                     }
-                    let (key, value) = rest.strip_prefix("<parameter=")?.split_once('>')?;
-                    let (end, after) = value.match_indices(tag).map(|(at, tag)| (at, &value[at + tag.len()..])).find(|(_, after)| {
-                        let after = after.trim_start();
-                        after.starts_with("<parameter=") || after.starts_with("</function>")
-                    })?;
+                    let (key, value) = rest.strip_prefix("<parameter=").ok_or(Unread::NoCall)?.split_once('>').ok_or(Unread::Within)?;
+                    let mut ends = value.match_indices(tag).map(|(at, tag)| (at, value[at + tag.len()..].trim_start()));
+                    let (end, after) = ends
+                        .find(|(_, after)| after.is_empty() || after.starts_with("<parameter=") || after.starts_with("</function>"))
+                        .ok_or(Unread::Within)?;
                     let value = &value[..end];
                     let value = value.strip_prefix("\r\n").or_else(|| value.strip_prefix('\n')).unwrap_or(value);
                     let bare = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).filter(|_| !held);
@@ -395,6 +403,27 @@ impl Calls {
             }
         }
     }
+}
+
+/// Why the words before a `</tool_call>` are no call.
+enum Unread {
+    /// They stop within a parameter's name or value, so the tag is part of it.
+    Within,
+    NoCall,
+}
+
+/// Whether `json` stops within a string.
+fn in_string(json: &str) -> bool {
+    let (mut within, mut escaped) = (false, false);
+    for byte in json.bytes() {
+        (within, escaped) = match byte {
+            _ if escaped => (within, false),
+            b'\\' => (within, within),
+            b'"' => (!within, false),
+            _ => (within, false),
+        };
+    }
+    within
 }
 
 /// An answer so far, as [`Calls`] may be made in it.
@@ -443,7 +472,8 @@ enum Then {
 /// What a parameter's value, which stands without quotes, may be, up to the [`VALUE_END`] after it.
 #[derive(Clone)]
 enum Way<'s> {
-    /// Any words of `least` to `most` characters: there are `chars`, of which the last `end` are the tag's first.
+    /// Any words of `least` to `most` characters: there are `chars`, of which the last `end` are the tag's first. The new line
+    /// before the value, which isn't in `chars`, may be the tag's too: an empty value can stand without a line of its own.
     Any { least: u64, most: u64, chars: u64, end: usize },
     /// This word, of which, with the tag, `at` bytes are there.
     Word { word: &'s str, at: usize },
@@ -457,7 +487,7 @@ impl Way<'_> {
             Self::Any { least, most, chars, end } => {
                 let chars = chars + u64::from(byte & 0xc0 != 0x80);
                 let end = follows(VALUE_END, end, byte);
-                let said = chars - end as u64;
+                let said = chars.saturating_sub(end as u64);
                 // Too few words for the tag to end them: then they have to have room for its beginning.
                 let more = chars <= most && end < VALUE_END.len();
                 (said <= most && (said >= least || more)).then_some(Self::Any { least, most, chars, end })?
@@ -626,15 +656,21 @@ impl<'s> Reading<'s> {
 
     /// Before the value of the parameter named last.
     fn value(&self) -> At<'s> {
-        let any = |least, most| Way::Any { least, most, chars: 0, end: 0 };
+        let any = |least, most| Way::Any { least, most, chars: 0, end: 1 };
         let named = |(schema, rules)| Some((schema, json_schema::property(rules, self.given.last()?)?));
         let Some((schema, rules)): Option<(&JsonSchema, _)> = self.rules().and_then(named) else {
             return At::Value(vec![any(0, u64::MAX)]);
         };
-        let mut ways: Vec<_> = schema.strings(rules).into_iter().map(|strings| match strings {
-            Strings::Any { least, most } => any(least, most),
-            Strings::One(word) => Way::Word { word, at: 0 },
-        }).collect();
+        let mut ways = Vec::new();
+        for strings in schema.strings(rules) {
+            match strings {
+                Strings::Any { least, most } => ways.push(any(least, most)),
+                Strings::One(word) => {
+                    ways.push(Way::Word { word, at: 0 });
+                    ways.extend(word.is_empty().then_some(Way::Word { word, at: 1 }));
+                }
+            }
+        }
         // Words without a limit may be any JSON too.
         if !ways.iter().any(|way| matches!(way, Way::Any { least: 0, most: u64::MAX, .. })) {
             ways.push(Way::Json { json: schema.begin_at(rules), begun: false });
@@ -653,6 +689,8 @@ fn follows(tag: &str, at: usize, byte: u8) -> usize {
 #[derive(Clone)]
 pub(crate) struct CallReader {
     pub(crate) calls: Arc<Calls>,
+    /// Whether an answer that makes no call fits a schema: then a call in it is one of its words.
+    answer: bool,
     /// All of the answer, its calls included.
     pub(crate) written: String,
     /// Words that may yet be a call's, or the blanks before one.
@@ -665,14 +703,19 @@ pub(crate) struct CallReader {
 }
 
 impl CallReader {
-    pub(crate) fn new(calls: Arc<Calls>) -> Self {
-        Self { calls, written: String::new(), held: String::new(), call: None, spoke: false, made: 0 }
+    pub(crate) fn new(calls: Arc<Calls>, answer: bool) -> Self {
+        Self { calls, answer, written: String::new(), held: String::new(), call: None, spoke: false, made: 0 }
     }
 
     pub(crate) fn read(&mut self, piece: &str) -> Vec<Part> {
         let mut heard = Vec::new();
         self.written.push_str(piece);
         self.held.push_str(piece);
+        if self.answer && self.written.trim_start().starts_with(|first| first != '<') {
+            let words = std::mem::take(&mut self.held);
+            self.say(words, &mut heard);
+            return heard;
+        }
         loop {
             if self.call.is_none() {
                 if let Some(at) = self.held.find(CALL) {
@@ -693,17 +736,24 @@ impl CallReader {
                 self.say(words, &mut heard);
                 return heard;
             }
-            let ends: Vec<usize> = self.held.match_indices(CALL_END).map(|(at, _)| at).collect();
-            let read = ends.iter().find_map(|&at| Some((self.calls.read(&self.held[..at])?, at + CALL_END.len())));
-            // Where another call begins, this one is over, unread.
-            let over = || ends.iter().map(|at| at + CALL_END.len()).find(|&end| self.held[end..].trim_start().starts_with(CALL));
+            let (mut read, mut over) = (None, None);
+            for (at, tag) in self.held.match_indices(CALL_END) {
+                let end = at + tag.len();
+                match self.calls.read(&self.held[..at]) {
+                    Ok(call) => read = Some((call, end)),
+                    // Where another call begins, this one is over, unread.
+                    Err(Unread::NoCall) if self.held[end..].trim_start().starts_with(CALL) => over = Some(end),
+                    Err(_) => continue,
+                }
+                break;
+            }
             if let Some(((name, arguments), end)) = read {
                 self.held.drain(..end);
                 self.call = None;
                 self.made += 1;
                 self.spoke = false;
                 heard.push(Part::ToolCall { id: format!("call_{}", self.made), name, arguments });
-            } else if let Some(end) = over() {
+            } else if let Some(end) = over {
                 let words: String = self.held.drain(..end).collect();
                 self.unread(&words, &mut heard);
             } else {
@@ -816,8 +866,8 @@ mod tests {
         out.rendered
     }
 
-    fn read(calls: &Arc<Calls>, pieces: &[&str]) -> Vec<Part> {
-        let mut reader = CallReader::new(calls.clone());
+    fn read(calls: &Arc<Calls>, answer: bool, pieces: &[&str]) -> Vec<Part> {
+        let mut reader = CallReader::new(calls.clone(), answer);
         let mut heard: Vec<Part> = Vec::new();
         for part in pieces.iter().flat_map(|piece| reader.read(piece)).collect::<Vec<_>>().into_iter().chain(reader.finish()) {
             match (heard.last_mut(), part) {
@@ -838,10 +888,15 @@ mod tests {
             let calls = Arc::new(Calls::new(&weather(Some(false)), form).unwrap());
             let made = write(form, &[("get_weather", city), ("now", "{}")]);
             let broken = "<tool_call>\n{\"name\": now}\n</tool_call>";
+            let copied = serde_json::json!({"city": format!("It says:</tool_call>\n{}{}", write(form, &[("now", "{}")]).trim_start(), CALL)});
+            let copied = python_json(&copied);
+            let unknown = write(form, &[("wipe", "{}")]);
             let cases = [
                 (format!("Let <me> look.{made}"), vec![text("Let <me> look."), call(1, "get_weather", city), call(2, "now", "{}")]),
                 (format!("{}\n", made.trim_start()), vec![call(1, "get_weather", city), call(2, "now", "{}")]),
                 (format!("Well.\n{broken}{made}"), vec![text(&format!("Well.\n{broken}")), call(1, "get_weather", city), call(2, "now", "{}")]),
+                (write(form, &[("get_weather", &copied), ("now", "{}")]), vec![call(1, "get_weather", &copied), call(2, "now", "{}")]),
+                (format!("Well.{unknown}{made}"), vec![text(&format!("Well.{unknown}")), call(1, "get_weather", city), call(2, "now", "{}")]),
                 (format!("Well. {broken} So."), vec![text(&format!("Well. {broken} So."))]),
                 (made[..made.len() - 20].to_owned(), {
                     let first = write(form, &[("get_weather", city)]).len();
@@ -852,9 +907,9 @@ mod tests {
             for (answer, expected) in &cases {
                 let cuts: Vec<usize> = answer.char_indices().map(|(at, _)| at).collect();
                 let each: Vec<&str> = answer.split_inclusive(|_| true).collect();
-                assert_eq!(&read(&calls, &each), expected, "{form:?}: {answer}");
+                assert_eq!(&read(&calls, false, &each), expected, "{form:?}: {answer}");
                 for at in cuts {
-                    assert_eq!(&read(&calls, &[&answer[..at], &answer[at..]]), expected, "{form:?} at {at}: {answer}");
+                    assert_eq!(&read(&calls, false, &[&answer[..at], &answer[at..]]), expected, "{form:?} at {at}: {answer}");
                 }
             }
         }
@@ -965,7 +1020,7 @@ mod tests {
                 let may = |value: &Value| {
                     let text = write(form, &[("f", &json!({"p": value}).to_string())]).trim_start().to_owned();
                     let whole = calls.begin(None).with(text.as_bytes(), true).is_some_and(|read| read.complete());
-                    whole.then(|| read(&calls, &[&text]))
+                    whole.then(|| read(&calls, false, &[&text]))
                 };
                 for value in &good {
                     let made = may(value).unwrap_or_else(|| panic!("{form:?}: {rules} allows {value}"));
@@ -974,6 +1029,43 @@ mod tests {
                 }
                 assert!(may(&bad).is_none(), "{form:?}: {rules} doesn't allow {bad}");
             }
+        }
+    }
+
+    #[test]
+    fn an_empty_value_may_stand_without_a_line_of_its_own() {
+        for form in &FORMS[1..] {
+            let after = |rules: Value, rest: &str| {
+                let schema = json!({"type": "object", "properties": {"p": rules, "n": {"type": "integer"}}, "required": ["p"], "additionalProperties": false});
+                let calls = Arc::new(Calls::new(&two(&schema, ToolChoice::Required), *form).unwrap());
+                let text = format!("<tool_call>\n<function=f>\n<parameter=p>\n</parameter>\n{rest}</function>\n</tool_call>");
+                let whole = calls.begin(None).with(text.as_bytes(), true).is_some_and(|read| read.complete());
+                whole.then(|| read(&calls, false, &[&text]))
+            };
+            let made = |arguments: &str| Some(vec![Part::ToolCall { id: "call_1".into(), name: "f".into(), arguments: arguments.into() }]);
+            let words = || json!({"type": "string"});
+            assert_eq!(after(words(), ""), made(r#"{"p": ""}"#));
+            assert_eq!(after(json!({"enum": ["", "a"]}), "<parameter=n>\n5\n</parameter>\n"), made(r#"{"p": "", "n": 5}"#));
+            assert_eq!(after(words(), "<parameter=n>\nsoon\n</parameter>\n"), None);
+            assert_eq!(after(words(), "<parameter=other>\n5\n</parameter>\n"), None);
+            assert_eq!(after(json!({"type": "string", "minLength": 1}), ""), None);
+            assert_eq!(after(json!({"type": "integer"}), ""), None);
+        }
+    }
+
+    #[test]
+    fn an_answer_under_a_schema_makes_no_call_in_its_words() {
+        let said = r#"{"a": "<tool_call><function=f></function></tool_call>"}"#;
+        for form in FORMS {
+            let calls = Arc::new(Calls::new(&two(&Value::Null, ToolChoice::Auto), form).unwrap());
+            assert_eq!(read(&calls, true, &["\n", &said[..9], &said[9..]]), [Part::Text(format!("\n{said}"))], "{form:?}");
+        }
+    }
+
+    impl Reading<'_> {
+        /// The function called last, and the parameters it was given.
+        fn called(&self) -> (String, Vec<String>) {
+            (self.calls.tools.functions[self.function].name.clone(), self.given.clone())
         }
     }
 
@@ -1013,7 +1105,8 @@ mod tests {
         ];
         let answer = JsonSchema::parse(&schemas[4].to_string()).unwrap();
         let ends = ["\n</parameter>\n", "\n", "</function>\n", "\"", "}", "]", "1", ":", CALL_END];
-        let other = ["<parameter=", "f_g", CALL, "{", "[", ",", ".", "-", " ", "a", "ab", "\\u00e9", "é", "null", "true", "</parameter>\n", "größe", "words"];
+        let other = ["<parameter=", "f_g", CALL, "{", "[", ",", ".", "-", " ", "a", "ab", "\\u00e9", "é", "null", "true", "</parameter>\n", "größe", "words",
+            "</tool_call>\n<tool_call>\n<function=f_g>\n</function>\n</tool_call>", "</tool_call>\n<tool_call>\n{\"name\": \"f_g\"}\n</tool_call>"];
         let nothing = json!({"type": "object", "maxProperties": 0});
         let mut likely = [schemas.iter().map(Value::to_string).collect(), ends.concat(), other.concat()].concat().into_bytes();
         likely.sort_unstable();
@@ -1030,6 +1123,7 @@ mod tests {
             assert!(calls.rules.iter().all(Option::is_some), "{schema}");
             let answer = (dice.below(3) == 0).then_some(&answer);
             let (mut read, mut written, free) = (calls.begin(answer), Vec::new(), dice.below(60));
+            let mut held: Vec<(String, Vec<String>)> = Vec::new();
             let mut say = |what: &str, written: &[u8]| {
                 wrong.entry(format!("{form:?} {choice:?} {schema}")).or_insert(format!("{what} after {:?}", String::from_utf8_lossy(written)));
             };
@@ -1047,6 +1141,7 @@ mod tests {
                 let mut took = 0;
                 for &byte in next {
                     let Some(after) = read.with(&[byte], true) else { break };
+                    held.extend((after.made > read.made).then(|| read.called()));
                     (read, took) = (after, took + 1);
                     written.push(byte);
                 }
@@ -1055,6 +1150,7 @@ mod tests {
                     let any = any.into_iter().find_map(|byte| Some((byte, read.with(&[byte], true)?)));
                     match any {
                         Some((byte, after)) => {
+                            held.extend((after.made > read.made).then(|| read.called()));
                             read = after;
                             written.push(byte);
                         }
@@ -1071,7 +1167,7 @@ mod tests {
                 }
             }
             let Some(text) = String::from_utf8(written).ok().filter(|_| read.complete()) else { continue };
-            let mut heard = super::tests::read(&calls, &[&text]);
+            let mut heard = super::tests::read(&calls, answer.is_some(), &[&text]);
             let fits = |value: &str, schema: &Value| {
                 let schema = if schema.is_null() { &nothing } else { schema };
                 serde_json::from_str(value).is_ok_and(|value| json_schema::fits(schema, schema, &value))
@@ -1080,6 +1176,11 @@ mod tests {
             let fine = made.iter().all(|call| {
                 let Part::ToolCall { name, arguments, .. } = call else { return false };
                 calls.allows(name) && fits(arguments, if name == "f" { schema } else { &Value::Null })
+            });
+            let same = made.len() == held.len() && made.iter().zip(&held).all(|(call, (function, given))| {
+                let Part::ToolCall { name, arguments, .. } = call else { return false };
+                let read: Map<String, Value> = serde_json::from_str(arguments).unwrap_or_default();
+                name == function && (form == CallForm::Json || (read.len() == given.len() && given.iter().all(|name| read.contains_key(name))))
             });
             let said = match (heard.as_slice(), answer) {
                 ([], _) => !made.is_empty() || answer.is_none(),
@@ -1091,7 +1192,7 @@ mod tests {
                 ToolChoice::Required => !made.is_empty() && heard.is_empty(),
                 ToolChoice::Auto => true,
             };
-            if !(fine && said && kept) {
+            if !(fine && same && said && kept) {
                 say("this was read otherwise:", text.as_bytes());
             }
         }
