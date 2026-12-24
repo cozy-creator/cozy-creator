@@ -32,12 +32,13 @@ use strassen_media::mux::{
 };
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY,
-    ModelError, ResolvedRequestAdapters, Result as ModelResult, TextEncodeRefMedia,
-    TextEncodeRgbImage, TextEncodeVideoClip, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
-    center_crop_rgb8_frames, decode_audio_file_stereo_f32, decode_video_file_resampled_rgb8,
-    extract_stereo_audio_window, load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32,
-    prefetch_checkpoint_needs, readback_tensor_bf16_bytes, recover_streaming_mp4_writer_on_oom,
-    resample_inline_video_rgb8, resolve_work_dir_on_request, verify_mp4_mux_summary,
+    ModelError, PeftParseOptions, ResolvedRequestAdapters, Result as ModelResult,
+    TextEncodeRefMedia, TextEncodeRgbImage, TextEncodeVideoClip, VARIANT_NAME_RESOURCE_KEY,
+    WeightSlots, center_crop_rgb8_frames, decode_audio_file_stereo_f32,
+    decode_video_file_resampled_rgb8, extract_stereo_audio_window,
+    load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora, prefetch_checkpoint_needs,
+    readback_tensor_bf16_bytes, recover_streaming_mp4_writer_on_oom, resample_inline_video_rgb8,
+    resolve_work_dir_on_request, verify_mp4_mux_summary,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -65,7 +66,7 @@ use crate::orbit::{
     plan_pinned_loop,
 };
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, Pdd8TurboOverlay, PddOutputHeads};
-use crate::plates::{H3AdapterKind, H3AdapterStack, PlateMode};
+use crate::plates::{H3_PLATE_STRIP_PREFIXES, H3AdapterKind, H3AdapterStack, PlateMode};
 use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
 };
@@ -358,10 +359,15 @@ impl BoundH3Plate<'_> {
 
     fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
         let adapter_name = self.name();
-        let adapter = load_peft_lora_from_checkpoint(
+        let adapter = parse_checkpoint_peft_lora(
             &adapter_name,
             self.checkpoint,
             self.mode.default_strength(),
+            &PeftParseOptions {
+                strip_prefixes: H3_PLATE_STRIP_PREFIXES,
+                label: "H3 edit LoRA",
+                ..Default::default()
+            },
             str::to_owned,
         )?
         .ok_or_else(|| {
@@ -5082,5 +5088,82 @@ mod tests {
             unpack_h3_broadcast_packet_with_step(&raw_fresh).unwrap();
         assert_eq!(fresh_start, 0);
         assert_eq!(fresh_post, None);
+    }
+
+    #[test]
+    fn bound_h3_plate_push_strips_plate_prefixes_for_tensors_and_module_alphas() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+
+        let mut base_bytes = vec![0u8; 4096 * 2];
+        let base_chunk = store.put_bytes(&base_bytes).unwrap();
+        let make_t = |key: &str, dtype: Dtype, shape: Vec<u64>, offset: u64, length: u64| Tensor {
+            key: key.into(),
+            dtype,
+            shape,
+            body: Body::Data(Location { chunk: 0, offset, length }),
+        };
+        let primary_comp = Component {
+            name: "transformer_ref".into(),
+            class: ClassRef::new("cozy", "1", "MiniMaxH3Transformer3DModel"),
+            config: Config::new(),
+            tensors: vec![
+                make_t("transformer_blocks.0.attn.to_q.weight", Dtype::BF16, vec![2, 2], 0, 8),
+                make_t("transformer_blocks.0.attn.to_k.weight", Dtype::BF16, vec![2, 2], 4096, 8),
+            ],
+            ..Default::default()
+        };
+        let primary_hdr = Header::new(vec![base_chunk], None, vec![primary_comp], Metadata::new()).unwrap();
+        let primary_id = store.put_bytes(&primary_hdr.to_cbor().unwrap()).unwrap();
+        let primary_ck = store.checkpoint_by_digest(&primary_id.sha256).unwrap();
+
+        base_bytes.fill(0);
+        for (i, v) in [1.0f32, 2.0].into_iter().enumerate() {
+            base_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [3.0f32, 4.0].into_iter().enumerate() {
+            base_bytes[4096 + i * 4..4096 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let plate_chunk = store.put_bytes(&base_bytes).unwrap();
+        let mut plate_cfg = Config::new();
+        plate_cfg.insert(
+            "modules".into(),
+            json!({
+                "plates.minimax_h3.transformer_blocks.0.attn.to_q": { "alpha": 4.0 },
+                "h3_plate.transformer_blocks.0.attn.to_k": { "alpha": 6.0 }
+            }),
+        );
+        let plate_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("peft", "1", "Adapter"),
+            config: plate_cfg,
+            tensors: vec![
+                make_t("plates.minimax_h3.transformer_blocks.0.attn.to_q.lora_A.weight", Dtype::F32, vec![1, 2], 0, 8),
+                make_t("plates.minimax_h3.transformer_blocks.0.attn.to_q.lora_B.weight", Dtype::F32, vec![2, 1], 4096, 8),
+                make_t("h3_plate.transformer_blocks.0.attn.to_k.lora_A.weight", Dtype::F32, vec![1, 2], 0, 8),
+                make_t("h3_plate.transformer_blocks.0.attn.to_k.lora_B.weight", Dtype::F32, vec![2, 1], 4096, 8),
+            ],
+            ..Default::default()
+        };
+        let plate_hdr = Header::new(vec![plate_chunk], None, vec![plate_comp], Metadata::new()).unwrap();
+        let plate_id = store.put_bytes(&plate_hdr.to_cbor().unwrap()).unwrap();
+        let plate_ck = store.checkpoint_by_digest(&plate_id.sha256).unwrap();
+
+        let bound = BoundH3Plate {
+            mode: PlateMode::VfxEdit,
+            checkpoint: &plate_ck,
+            primary: &primary_ck,
+        };
+        let mut stack = H3AdapterStack::new();
+        bound.push(&mut stack).expect("plate prefixes must strip cleanly and match transformer_ref");
+        let set = stack.into_lora_set();
+        let dq = set.deltas_for("transformer_blocks.0.attn.to_q");
+        let dk = set.deltas_for("transformer_blocks.0.attn.to_k");
+        assert_eq!(dq.len(), 1);
+        assert_eq!(dk.len(), 1);
+        assert_eq!(dq[0].effective_scale, PlateMode::VfxEdit.default_strength() * 4.0);
+        assert_eq!(dk[0].effective_scale, PlateMode::VfxEdit.default_strength() * 6.0);
     }
 }

@@ -435,49 +435,60 @@ fn run(cli: Cli) -> strassen::Result<()> {
             })?;
         }
     }
-    let _ = (&cli.tensorfs_store, &cli.home);
+    let _ = &cli.home;
 
     let sidecar_override = cli.sidecar.or(cli.metallib);
+    let isolated_custom_gpu_kernel_worker = cli.isolated_custom_gpu_worker;
+    let verify_plan = cli.verify_plan;
+    let build_cfg = |challenge: String,
+                     root: Option<PathBuf>,
+                     tensorfs_store: Option<PathBuf>,
+                     kernel_cache: Option<PathBuf>,
+                     sidecar_path: Option<PathBuf>,
+                     wasm_module: Option<PathBuf>,
+                     wasm_sha256: Option<String>| ServerConfig {
+        default_vram_bytes: vram_bytes,
+        explicit_vram_cap_bytes: explicit_vram_bytes,
+        target_arch: arch,
+        target_arch_explicit: explicit_arch.is_some(),
+        transport_challenge: challenge,
+        root,
+        tensorfs_store,
+        kernel_cache,
+        sidecar_path,
+        host_ram_budget_bytes: None,
+        wasm_module,
+        wasm_sha256,
+        isolated_custom_gpu_kernel_worker,
+        verify_plan,
+        ..ServerConfig::default()
+    };
 
     if let Some(endpoint) = cli.connect {
         apply_worker_incarnation(cli.worker_incarnation)?;
-        let cfg = ServerConfig {
-            default_vram_bytes: vram_bytes,
-            explicit_vram_cap_bytes: explicit_vram_bytes,
-            target_arch: arch,
-            target_arch_explicit: explicit_arch.is_some(),
-            transport_challenge: cli.challenge,
-            root: cli.root,
-            kernel_cache: cli.kernel_cache,
-            sidecar_path: sidecar_override,
-            host_ram_budget_bytes: None,
-            wasm_module: cli.wasm,
-            wasm_sha256: cli.wasm_sha256,
-            isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
-            verify_plan: cli.verify_plan,
-            ..ServerConfig::default()
-        };
+        let cfg = build_cfg(
+            cli.challenge,
+            cli.root,
+            cli.tensorfs_store,
+            cli.kernel_cache,
+            sidecar_override,
+            cli.wasm,
+            cli.wasm_sha256,
+        );
         return serve_connect(&endpoint, cfg);
     }
 
     if let Some(socket) = cli.socket {
         apply_worker_incarnation(cli.worker_incarnation)?;
-        let cfg = ServerConfig {
-            default_vram_bytes: vram_bytes,
-            explicit_vram_cap_bytes: explicit_vram_bytes,
-            target_arch: arch,
-            target_arch_explicit: explicit_arch.is_some(),
-            transport_challenge: cli.challenge,
-            root: cli.root,
-            kernel_cache: cli.kernel_cache,
-            sidecar_path: sidecar_override,
-            host_ram_budget_bytes: None,
-            wasm_module: cli.wasm,
-            wasm_sha256: cli.wasm_sha256,
-            isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
-            verify_plan: cli.verify_plan,
-            ..ServerConfig::default()
-        };
+        let cfg = build_cfg(
+            cli.challenge,
+            cli.root,
+            cli.tensorfs_store,
+            cli.kernel_cache,
+            sidecar_override,
+            cli.wasm,
+            cli.wasm_sha256,
+        );
         return serve_listen(&socket, cfg);
     }
 
@@ -567,5 +578,21 @@ mod tests {
             .expect_err("non-dev build must refuse --allow-unpinned-kernels");
         assert!(err.to_string().contains("--allow-unpinned-kernels"));
         assert!(err.to_string().contains("dev builds"));
+    }
+
+    #[test]
+    fn tensorfs_store_flag_parses_for_worker_store_propagation() {
+        let cli = Cli::try_parse_from([
+            "cozy-runtime",
+            "--connect",
+            "127.0.0.1:1234",
+            "--tensorfs-store",
+            "/var/lib/tensorfs",
+        ])
+        .expect("parse --tensorfs-store");
+        assert_eq!(
+            cli.tensorfs_store.as_deref(),
+            Some(std::path::Path::new("/var/lib/tensorfs"))
+        );
     }
 }

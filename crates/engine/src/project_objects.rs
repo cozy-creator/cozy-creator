@@ -2,8 +2,8 @@
 //! machine journal keeps an unscoped run's; a project's own are in `objects.sqlite3` in its machine area, opened only
 //! under its verified scope, so no digest of a project's inputs, sources or outputs is the machine's.
 use api::machine::LocalPrivateStorage;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use platform::durable::Durable;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use platform::durable::{sealed, Durable};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
@@ -37,7 +37,7 @@ pub(crate) struct Records {
 impl Records {
     pub(crate) fn open(area: &Path) -> io::Result<Self> {
         let path = area.join("objects.sqlite3");
-        let mut connection = Connection::open(&path).map_err(failed)?;
+        let mut connection = sealed::open(&path, OpenFlags::default()).map_err(failed)?;
         let durable = Durable::on_disk(path);
         connection
             .busy_timeout(std::time::Duration::from_secs(30))

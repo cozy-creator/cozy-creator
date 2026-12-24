@@ -1050,7 +1050,7 @@ mod tests {
             ..Default::default()
         });
 
-        // Standalone LoRA matching `banyenbkk/h3-image-reference-fidelity@0.1.0` keys + per-tensor alpha.
+        // Standalone LoRA matching `banyenbkk/h3-image-reference-fidelity@0.1.1` keys + per-tensor alpha.
         let mut h3_cfg = Config::new();
         h3_cfg.insert("lora_alpha".into(), json!(16));
         let h3_lora_ck = make_ck(Component {
@@ -1081,7 +1081,7 @@ mod tests {
             ..Default::default()
         });
 
-        // Standalone LoRA matching `anwoj/flux3-klein-identity-v1@0.1.0` keys (config `lora_alpha` only).
+        // Standalone LoRA matching `anwoj/flux3-klein-identity-v1@0.1.1` keys (config `lora_alpha` only).
         let mut f3_cfg = Config::new();
         f3_cfg.insert("lora_alpha".into(), json!(16));
         let flux3_lora_ck = make_ck(Component {
@@ -1131,7 +1131,7 @@ mod tests {
 
         // Composed adapter view (`transformer/model_adapters.json` created by UI/CLI `--lora`).
         let graph = json!({
-            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "strength": 0.85, "component": "transformer"}],
+            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.1", "strength": 0.85, "component": "transformer"}],
             "layers": [{
                 "component": "transformer",
                 "target": "mode_blocks.image.0.ff.linear_in",
@@ -1334,7 +1334,7 @@ mod tests {
         // Regression test: zero-strength composed view (`--lora foo:0.0` -> `layers: []`,
         // `strength: 0.0`) must load cleanly as an empty `LoraSet` instead of failing.
         let zero_graph = json!({
-            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "strength": 0.0, "component": "transformer"}],
+            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.1", "strength": 0.0, "component": "transformer"}],
             "layers": []
         });
         let zero_graph_obj = store
