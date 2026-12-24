@@ -2302,6 +2302,28 @@ mod tests {
         assert!(matches!(err2, CheckError::InvalidScheduleOpt { .. }), "got {err2:?}");
     }
 
+    /// `cr-529`: a prompt paid for the merged output of a one-token step, once for each of its rows.
+    #[test]
+    fn only_a_one_token_step_has_room_for_merged_outputs() {
+        const D: usize = 256;
+        let scratch = |rows: usize| {
+            let mut gb = GraphBuilder::new();
+            let x = gb.input("x", TensorDesc::contiguous(vec![rows, D], DType::Bf16));
+            let w = ggml_q8_0_weight("llm", "ffn_up.weight", D, D);
+            let encoding = PrecisionReq::for_weight_encoding(WeightEncoding::GgmlQ8_0);
+            let y = gb.linear("ffn_up", x, D, D, w, None, encoding);
+            gb.mark_output(y);
+            let graph = gb.finish().unwrap();
+            let plan = compile_cuda_plan(&graph);
+            verify_schedule(&graph, &plan).unwrap();
+            full_resident_decode_scratch(&graph, &plan.arena)
+        };
+        assert_eq!(scratch(1).fused_out_bytes, 4 * D as u64);
+        let prompt = scratch(4096);
+        assert_eq!(prompt.fused_out_bytes, 0);
+        assert!(prompt.ggml_quant_bytes > 0);
+    }
+
     /// `GEMINI-NEXT-11` §2 #2: Planner plans decode fusions (Pass F1 sibling Linear, Pass F3/F3b
     /// GGML SwiGLU, Pass F0 Linear->Argmax, Pass F5 BF16 Add+RmsNorm, Pass F_SIGMOID_GATE)
     /// BEFORE `verify_schedule`, and `check.rs::verify_schedule` explicitly rejects tampered

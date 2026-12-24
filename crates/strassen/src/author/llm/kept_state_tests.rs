@@ -645,10 +645,9 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
             (kept.sum::<u64>(), plan.arena.total_arena_bytes)
         };
         let ((few, small), (many, large)) = (sizes(256), sizes(8192));
-        // What still grows is the sparse attention's mask: a number for each row.
-        assert!(
-            large - small < (many - few) / 20,
-            "{small} {large}, of {few} {many}"
-        );
+        // The model writes its own rows out (`Kv::rows`) and pads them. Nothing else grows.
+        let own = 2 * (8192 - 256) * (D * 4) as u64;
+        assert!(own < many - few);
+        assert!(large - small <= own, "{small} {large}, of {few} {many}");
     });
 }
