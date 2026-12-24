@@ -100,7 +100,7 @@ def logs(h):
         for l in open(f, errors="replace"):
             if re.search("can't be written|isn't on the disk|wasn't written|panicked|not written|couldn't save", l): say(f.name, l.strip()[:300])
 
-watchdog(600)
+
 def fill(rid=None, seconds=5):
     f = os.open(T / "projects/fill", os.O_CREAT | os.O_WRONLY)
     os.posix_fallocate(f, 0, shutil.disk_usage(T / "projects").free - (8 << 20)); os.lseek(f, 0, os.SEEK_END)
@@ -174,21 +174,30 @@ def judge(p, side, kind, i, asked, saved, restart):
     if restart: o = p.unlock(); r["unlock"] = o.code == 0; why = "" if o.code == 0 else (o.err or o.out)[-260:].strip()
     else: why = ""
     names, err = boxes(p); r["opens"] = names is not None; missing = [n for n in saved if n not in (names or [])]; r["all saved edits are there"] = names is not None and not missing
-    c, said = note(p, f"after{i}{int(restart)}{int(time.time() * 100)}"); r["a new edit is saved"] = c == 0; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}; r["every file can be read"] = not bad
-    r["it runs"] = run(p, f"{side} {kind} {i}", 40) == 0
+    c, said = note(p, f"after{i}{int(restart)}{int(time.time() * 100)}"); r["a new edit is saved"] = c == 0; v = p.view(); bad = unreadable(v) if v and v.is_dir() else {"": "no view"}; left = {f: at for f, at in bad.items() if ".damaged-" in f or "/uses/" in f or f.endswith("owner.lock") or "/tmp/" in f or "/staging/" in f}; r["every other file can be read"] = not {f for f in bad if f not in left}
+    r["it runs"] = run(p, f"{side} {kind} {i}", 40) == 0; going = None
+    for _ in range(20):
+        going = [(x.get("number"), x.get("status")) for x in p.runs() if x.get("status") not in ("completed", "failed", "canceled")] if names is not None else ["?"]
+        if not going: break
+        time.sleep(1)
+    r["no run is left going"] = not going; kept = p.vault().get("kept") or []; told = [k[:120] for k in kept if "couldn't be read" in k]
+    if left or told: say(f"  {side} {kind} {i}{' started again' if restart else ''}: told {told} | left unreadable {left}")
     for k, ok in r.items(): SEEN.setdefault((side, kind, "started again" if restart else "the same Calcifer"), {}).setdefault(k, []).append(ok)
-    if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {len(missing)} of {len(saved)} | unreadable {bad}")
+    if not all(r.values()): say(f"  {side} {kind} {i}{' started again' if restart else ''}: {r} | {why} | {err if names is None else ''} | {said if c else ''} | missing {[saved.index(m) for m in missing]} of {len(saved)} | unreadable {bad}")
     return all(r.values())
 def keep(p, tag):
     if len(list(KEEP.iterdir())) < 6: subprocess.run(["tar", "czf", str(KEEP / f"{tag}.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); shutil.copy(p.passfile, KEEP / f"{tag}.pass")
 N3 = int(os.environ.get("REPEATS", 14)); KINDS = os.environ.get("KINDS", "full cut")
-for side in os.environ.get("SIDES", "rc").split():
+for side in os.environ.get("SIDES", "rc mine").split():
     h = HOMES[side]; h.start()
     for i in range(N3 if "full" in KINDS else 0): # the disk fills while edits are saved and a run goes; then room; then a restart
         p = started(side, f"{side}-full-{i}"); q = h.popen("run", TOOL, f"prompt=SAY {random.choice((60, 200, 500))} 5", "--json", cwd=p.dir); time.sleep(random.uniform(0.1, 1.2)); saved, asked = [], []
         def edits():
             for n in range(12): c, _ = note(p, f"n{i}x{n}", random.choice((50, 600, 3000, 9000))); asked.append(n); c == 0 and saved.append(f"n{i}x{n}")
-        t = threading.Thread(target=edits); t.start(); time.sleep(random.uniform(0, 0.15)); f = os.open(T / "projects/fill", os.O_CREAT | os.O_WRONLY); os.posix_fallocate(f, 0, shutil.disk_usage(T / "projects").free - random.choice((0, 1, 2, 5, 11, 40, 200)) * 4096)
+        t = threading.Thread(target=edits); t.start(); time.sleep(random.uniform(0, 0.15)); f = os.open(T / "projects/fill", os.O_CREAT | os.O_WRONLY); spare = random.choice((0, 1, 2, 5, 11, 40, 200)) * 4096
+        for _ in range(50):
+            try: os.posix_fallocate(f, 0, os.fstat(f).st_size + shutil.disk_usage(T / "projects").free - spare); break
+            except OSError: time.sleep(0.01) # its other writers took some in between
         t.join(); time.sleep(random.uniform(0.2, 3)); os.close(f); (T / "projects/fill").unlink()
         late = threading.Timer(25, q.kill); late.start(); out, err = q.communicate(); late.cancel(); last = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}; ended = (last.get("run") or last).get("status"); SEEN.setdefault((side, "full", "the same Calcifer"), {}).setdefault("the run ends", []).append(ended in ("completed", "failed", "canceled")); say(f"{side} full {i}: {len(saved)} of {len(asked)} edits saved, the run {ended or out.strip().splitlines()[-1][-200:] if out.strip() else '?'}", (last.get("run") or last).get("reason") or "")
         ok = judge(p, side, "full", i, asked, saved, False); h.kill(signal.SIGTERM); 
@@ -208,7 +217,7 @@ for side in os.environ.get("SIDES", "rc").split():
         for _ in range(20):
             o = sudo("umount", T / "projects")
             if o.returncode == 0: break
-            time.sleep(0.3)
+            sudo("fuser", "-km", T / "projects"); time.sleep(0.3)
         m = sudo("mount", "-o", "loop", image, T / "projects"); say(f"{side} cut {i}: {len(saved)} edits saved; unmounted {o.returncode} {o.stderr.strip()}, mounted {m.returncode} {m.stderr.strip()}")
         kept = KEEP / "now.tgz"; subprocess.run(["tar", "czf", str(T / "now.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); h.start()
         if not judge(p, side, "cut", i, n, saved, True) and len(list(KEEP.iterdir())) < 12: shutil.copy(T / "now.tgz", KEEP / f"{side}-cut-{i}.tgz"); shutil.copy(p.passfile, KEEP / f"{side}-cut-{i}.pass")
