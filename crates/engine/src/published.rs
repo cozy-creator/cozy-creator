@@ -34,11 +34,16 @@ use tensorfs::{
     store::retention::Hold,
 };
 
+/// Headers made from a request's own sources, each with the source it named.
+pub(crate) type Imported = BTreeMap<String, String>;
+
 pub(crate) struct Prepared {
     pub installation: Installation,
     pub plan: Option<Plan>,
     /// Why the Hub passed over a better lane for the run, held with its resolution.
     pub warnings: Vec<String>,
+    /// The checkpoints made from the sources its request names (`hf://`, `civitai://`), each header's source.
+    pub imported: Imported,
     /// Its plan's checkpoints, open from the moment each resolved: the store keeps them until whoever takes these (the run's
     /// fetch, then its executor) holds them (tfs-302: a model resolved for a run was evicted before its fetch held it).
     pub held: Vec<tensorfs::store::Checkpoint>,
@@ -1299,6 +1304,7 @@ impl Publisher {
                 installation,
                 plan: None,
                 warnings: vec![],
+                imported: Imported::new(),
                 held: vec![],
                 holds: vec![],
             }));
@@ -1373,7 +1379,7 @@ impl Publisher {
             None if request.source.is_none() => Some(Said::default()),
             _ => None,
         };
-        let Some(Said { warnings, needs }) = said else {
+        let Some(Said { warnings, needs, imported }) = said else {
             return Ok(None);
         };
         // Free memory lowered a lane, or no longer holds the one it picked: `resolve_by` says which serves now.
@@ -1385,6 +1391,7 @@ impl Publisher {
             installation,
             plan: Some(plan),
             warnings,
+            imported,
             held,
             holds,
         }))
@@ -1426,6 +1433,7 @@ impl Publisher {
                 installation,
                 plan: None,
                 warnings: vec![],
+                imported: Imported::new(),
                 held: vec![],
                 holds: vec![],
             });
@@ -1434,11 +1442,12 @@ impl Publisher {
             "capability_unavailable",
             "This machine is not configured to run models.".to_string(),
         ))?;
-        let (plan, warnings) = self.model(service, &gpu, actor, &installation, request, job)?;
+        let (plan, warnings, imported) = self.model(service, &gpu, actor, &installation, request, job)?;
         Ok(Prepared {
             installation,
             plan: Some(plan),
             warnings,
+            imported,
             held: vec![],
             holds: vec![],
         })
@@ -1905,10 +1914,10 @@ impl Publisher {
         installation: &Installation,
         request: &Request,
         job: &Job,
-    ) -> Result<(Plan, Vec<String>), Failure> {
+    ) -> Result<(Plan, Vec<String>, Imported), Failure> {
         // Read before its names: one read anew meanwhile moves it, and this plan stays under the old.
         let catalog = service.engine.read_journal(|j| j.catalog()).map_err(io_failure)?;
-        let Granted { grants, warnings: said, needs, unbound, choices } = self.grants(service, gpu, installation, request, job)?;
+        let Granted { grants, warnings: said, needs, unbound, choices, imported } = self.grants(service, gpu, installation, request, job)?;
         let warnings: Vec<String> = gpu.problems().into_iter().chain(said).collect();
         job.stage(match request.package.is_empty() {
             true => "preparing the plan".to_owned(),
@@ -1949,7 +1958,7 @@ impl Publisher {
         // `resolution_key` and may be cached.
         if plan.unbound.values().all(|(code, _)| code == ON_DEMAND_UNNEEDED_CODE) {
             let key = Self::resolution_key(installation, request, &machine_row(gpu, multi_gpu_group), catalog).map_err(io_failure)?;
-            let said = json!(Said { warnings: warnings.clone(), needs }).to_string();
+            let said = json!(Said { warnings: warnings.clone(), needs, imported: imported.clone() }).to_string();
             service
                 .engine
                 .with_journal(|j| {
@@ -1958,7 +1967,7 @@ impl Publisher {
                 })
                 .map_err(io_failure)?;
         }
-        Ok((plan, warnings))
+        Ok((plan, warnings, imported))
     }
 
     /// The plan of a call of `request`'s function, from its installation's interface alone: each slot resolved and its structure
@@ -2115,8 +2124,10 @@ impl Publisher {
         };
         // One slot bound: its grant, its checkpoint's structure landed (what of it comes, and when,
         // its calls direct), its components and its adapters; and its warnings.
-        let bind = |slot: &Value| -> Result<(ModelGrant, Vec<String>, Option<u64>), Failure> {
+        let bind = |slot: &Value| -> Result<(ModelGrant, Vec<String>, Option<u64>, Imported), Failure> {
             let (mut grant, named, mut warnings, free_vram) = pick(slot)?;
+            let mut imported: Imported = slot_choice(slot, &choices).filter(|choice| !choice.source.is_empty())
+                .map(|choice| (grant.manifest.clone(), choice.source)).into_iter().collect();
             // Only a Hub names a checkpoint here (`pick` refused it without the run's access).
             if let Some((named, granted)) = named {
                 let began = std::time::Instant::now();
@@ -2146,10 +2157,12 @@ impl Publisher {
                 if !installation.generation.is_empty() {
                     // Native Strassen/LLM executors always support composed adapter views.
                 }
-                warnings.extend(apply_adapters(self, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?);
+                let (said, made) = apply_adapters(self, request.source.as_ref(), &resolve, choice, &mut grant, &runs, &request.providers, job)?;
+                warnings.extend(said);
+                imported.extend(made);
             }
             let needs = free_vram.and_then(|_| gpu_bytes(&self.store, &grant.manifest));
-            Ok((grant, warnings, needs))
+            Ok((grant, warnings, needs, imported))
         };
         // Each slot on a thread of its own: a cold call's names and headers come in one round, not one after another.
         // Each thread works in the run's project, as this one does.
@@ -2165,8 +2178,9 @@ impl Publisher {
         });
         for (slot, bound) in slots.iter().zip(bound) {
             match bound {
-                Ok((grant, said, needs)) => {
+                Ok((grant, said, needs, imported)) => {
                     granted.grants.push(grant);
+                    granted.imported.extend(imported);
                     granted.warnings.extend(said);
                     granted.needs = granted.needs.max(needs);
                 }
@@ -2235,7 +2249,7 @@ pub(crate) fn bound_slots(slots: &[Value], unneeded: &BTreeSet<String>) -> Vec<V
 }
 
 /// A function's model slots resolved (`Publisher::grants`): each bound one's grant, the on-demand ones that did not bind by
-/// parameter with why, their warnings, and the most VRAM one whose lane free VRAM picked needs.
+/// parameter with why, their warnings, the most VRAM one whose lane free VRAM picked needs, and what was imported for them.
 #[derive(Default)]
 struct Granted {
     choices: Vec<stored::ModelChoice>,
@@ -2243,6 +2257,7 @@ struct Granted {
     warnings: Vec<String>,
     needs: Option<u64>,
     unbound: BTreeMap<String, (String, String)>,
+    imported: Imported,
 }
 
 /// A named release as the newest of its series (xs-183): a model republished complete as a patch
@@ -2294,6 +2309,8 @@ fn slot_components(slot: &Value) -> Vec<String> {
 struct Said {
     warnings: Vec<String>,
     needs: Option<u64>,
+    #[serde(default)]
+    imported: Imported,
 }
 
 /// What a checkpoint held here keeps on the GPU, by its header or tree.
@@ -2371,6 +2388,41 @@ pub(crate) struct Made {
     pub trigger: Vec<String>,
 }
 
+/// The providers as `providers`' tokens open them, until `stop`.
+fn provider_access(providers: &Providers, stop: Option<&Stop>) -> tensorfs_tools::import::Access {
+    let bearer = |token: &str| if token.is_empty() { String::new() } else { format!("bearer {token}") };
+    let (cancelled, cancel_notify) = stop.map(Stop::flag).unzip();
+    tensorfs_tools::import::Access {
+        huggingface_token: bearer(&providers.huggingface),
+        civitai_token: bearer(&providers.civitai),
+        cancelled,
+        cancel_notify,
+        ..Default::default()
+    }
+}
+
+/// Refuses a caller whose `providers` don't open `source`'s weights: it reads their first byte. An import held here says nothing
+/// of who may have it, and a listing little: Civitai lists what it won't serve, and a URL isn't asked at all.
+pub(crate) fn served(source: &str, providers: &Providers, stop: &Stop) -> Result<(), Failure> {
+    use tensorfs_tools::import::remote;
+    let access = provider_access(providers, Some(stop));
+    let read = || {
+        let spec = remote::parse(source)?;
+        if matches!(spec, remote::Spec::Local(_)) {
+            return Ok(()); // a file its caller wrote here (`Runs::written`)
+        }
+        let listed = remote::list(&spec, &access)?;
+        // A provider opens a model as a whole, and its largest file is its weights.
+        let weights = listed.members.iter().filter(|m| !listed.exact || listed.root.is_empty() || m.path == listed.root).max_by_key(|m| m.length);
+        let weights = weights.ok_or_else(|| Refusal { code: Code::MISSING_TENSOR, detail: format!("{} holds no file", tensorfs::fetch::shown(source)) })?;
+        remote::read_range(weights, 0, 1, &access).map(drop)
+    };
+    read().map_err(|error| match stop.is_cancelled() {
+        true => canceled(),
+        false => refused("model_source_failed", error),
+    })
+}
+
 /// `source` imported into a local model (normalized at ingest, design §6), or the one already
 /// made from its pinned spelling by the same converter tables: a moving revision is read again,
 /// a pinned one is reused.
@@ -2383,15 +2435,7 @@ fn make_source(
     cancellation: Option<Stop>,
     progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> Result<Made, Failure> {
-    let bearer = |token: &str| if token.is_empty() { String::new() } else { format!("bearer {token}") };
-    let (cancelled, cancel_notify) = cancellation.as_ref().map(Stop::flag).unzip();
-    let access = tensorfs_tools::import::Access {
-        huggingface_token: bearer(&providers.huggingface),
-        civitai_token: bearer(&providers.civitai),
-        cancelled,
-        cancel_notify,
-        ..Default::default()
-    };
+    let access = provider_access(providers, cancellation.as_ref());
     let [converter] = match profiles {
         [] => [None],
         [one] => [Some(one.as_str())],
@@ -3217,16 +3261,16 @@ fn apply_adapters(
     runs: &[String],
     providers: &Providers,
     job: &Job,
-) -> Result<Vec<String>, Failure> {
+) -> Result<(Vec<String>, Imported), Failure> {
     if choice.adapters.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], Imported::new()));
     }
     let store = &publisher.store;
     job.stage(format!("preparing model adapters for {}", grant.slot));
     let object = |header: &str| {
         storage::held(store, header).map_err(|e| ("model_download_failed", format!("checkpoint {header} is not held: {e}")))
     };
-    let (mut selections, mut names, mut unread) = (vec![], vec![], vec![]);
+    let (mut selections, mut names, mut unread, mut imported) = (vec![], vec![], vec![], Imported::new());
     for adapter in &choice.adapters {
         adapter.refuse_retired_scale()?;
         let mut name = if adapter.source.is_empty() { adapter.model.clone() } else { adapter.source.clone() };
@@ -3273,6 +3317,7 @@ fn apply_adapters(
             })?;
             drop(import);
             job.stage(format!("{} for an adapter of {}", made.format, grant.slot));
+            imported.insert(made.header.id(), adapter.source.clone());
             made.header.id()
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
@@ -3325,7 +3370,7 @@ fn apply_adapters(
     let base = std::mem::replace(&mut grant.model, composed.name);
     grant.adapted = Some(crate::gpu_service::Adapted { model: base, adapters });
     grant.manifest = composed.checkpoint.id().id();
-    Ok(warnings)
+    Ok((warnings, imported))
 }
 
 /// A LoRA's recommended strength, as its Hub card says (none: unread, or none set), kept 10 minutes: its owner can change it.

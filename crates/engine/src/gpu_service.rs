@@ -1580,6 +1580,11 @@ pub(crate) fn effective_memory_limit(limit: Option<u64>, capacity: u64) -> Optio
 }
 
 impl Pool {
+    /// The `PATH` its model processes start with.
+    pub(crate) fn process_path(&self) -> Option<Vec<PathBuf>> {
+        self.config.environment.get("PATH").map(|path| std::env::split_paths(path).collect())
+    }
+
     pub(crate) fn new(root: &Path, config: GpuConfig, store: Arc<Store>) -> io::Result<Arc<Self>> {
         Self::new_with_spawner(root, config, store, None)
     }

@@ -274,7 +274,17 @@ pub(super) async fn copy(
                 if lock.bury(&key) {
                     buried.set(true);
                 }
-                let versions = held.versions.into_iter().map(|version| folder::Version { id: String::new(), ..version }).collect();
+                // Versions of its own, a chat's still going on from each other.
+                let mut versions = held.versions;
+                let ids: BTreeMap<String, String> = versions.iter_mut().map(|version| {
+                    let id = super::new_key();
+                    (std::mem::replace(&mut version.id, id.clone()), id)
+                }).collect();
+                for after in versions.iter_mut().filter_map(|version| version.turn.as_mut()?.after.as_mut()) {
+                    if let Some(id) = ids.get(after) {
+                        after.clone_from(id);
+                    }
+                }
                 lock.assets.insert(key, folder::Asset { id: String::new(), name: name.clone(), versions, discarded: vec![], tried: None, failed: None, ..held });
             }
         })?;

@@ -116,7 +116,7 @@ function usdPerHour(micros: number): string {
 }
 
 /** What it says under its media: how far an import or a run is, and what's wrong and what to do about it. Never a hash. */
-function Status({ view, name }: { view: NodeRecord; name: string }) {
+export function Status({ view, name }: { view: NodeRecord; name: string }) {
   const store = useCanvasStore()
   const will = store.nameWillBe(name)
   if (will) return <div className="status">Will be {will}</div>

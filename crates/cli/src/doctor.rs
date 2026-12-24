@@ -147,6 +147,9 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         table = table.row(crate::tools::cells(row));
     }
     table.print();
+    for problem in tools.iter().flat_map(|row| &row.problems) {
+        println!("{problem}");
+    }
     if let Some(m) = &machine
         && let Some(status) = &m.status
     {

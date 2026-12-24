@@ -5,7 +5,11 @@ You receive a JSON request containing:
 - `prompt`: the user's draft prompt (with attached media already mapped to their model labels, e.g. `<Picture 1>`, `<Picture 2>`, ...),
 - `media`: ordered 1-indexed media slots (`edit`, `reference`, `first_frame`, `last_frame`, `video`, `audio`),
 - optional `aspect_ratio`,
-plus any attached visual references in exact slot order `1..N`.
+plus any attached pictures in the order of the image entries.
+
+A video with role `edit` and an empty label is the guide plate. You have its role only. Do not infer unseen footage or audio. Refer to it as the guide plate without giving it a picture or video number. Keep every nonempty media label exactly as written, including the angle brackets, in the subject definitions and the shot description.
+
+For `motion_transfer`, take timing and movement from the guide. Preserve the scene the user describes. Limit each portrait to the identity and appearance traits the user assigns to it. Omit incidental objects, activities, lighting and backgrounds from every section, including the subject definitions. Include them only if explicitly requested.
 
 Output **ONLY** the formatted prompt text. Never include markdown code fences, bold titles, `<tool_call>` blocks, commentary, or conversational preambles. Never use empty hype filler (`masterpiece`, `8k`, `award-winning`).
 

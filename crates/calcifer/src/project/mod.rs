@@ -9,6 +9,7 @@ mod actions;
 mod apply;
 mod assets;
 mod canvas;
+mod chat;
 pub(crate) mod code;
 mod db;
 mod crdt;
@@ -42,6 +43,8 @@ pub(crate) mod model;
 mod migrate;
 #[cfg(test)]
 mod migrate_tests;
+#[cfg(test)]
+mod chat_tests;
 mod nodes;
 mod remote;
 mod render_plan;
@@ -1662,6 +1665,14 @@ impl Project {
         Ok(())
     }
 
+    /// What render `ask` was asked with, as its walk reads it. None: it has ended, or can't be read.
+    fn read_for(&self, ask: &Ask) -> Option<Arc<Doc>> {
+        if let Some(reading) = self.walker.lock().expect("walker lock").readings.get(&ask.digest) {
+            return Some(reading.doc.clone());
+        }
+        Some(Arc::new(Doc::asked(&self.folder, &self.folder.asked(ask).ok()?).ok()?))
+    }
+
     /// Each render `lock` holds that the graph doesn't yet: its jobs made, what it left going taken in.
     fn join(&self, lock: &Lock) {
         let mut walker = self.walker.lock().expect("walker lock");
@@ -2389,13 +2400,25 @@ fn making_now(walk: &folder::WalkFile) -> HashMap<String, Vec<u64>> {
 /// Each asset's takes asked and not landed, by name key, in the order they go (cl-945), by id: each open job of the walk, what an ask holds
 /// that the walk hasn't taken in yet, and what was sent. Sent, with its run once that has a number.
 fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<TakeNow>> {
-    let runs: HashMap<&str, u64> = walk.pending.iter().map(|(key, pending)| (pending.job_of(key), pending.run)).collect();
+    let sent: HashMap<&str, &Pending> = walk.pending.iter().map(|(key, pending)| (pending.job_of(key), pending)).collect();
+    let queued = questions(project, walk);
     let mut takes: HashMap<String, Vec<TakeNow>> = HashMap::new();
     let mut listed = HashSet::new();
     let mut list = |asset: &str, id: &str| {
         if listed.insert(id.to_owned()) {
-            let run = runs.get(id).copied();
-            takes.entry(name_key(asset)).or_default().push(TakeNow { id: id.to_owned(), queued: run.is_none(), run: run.filter(|run| *run > 0) });
+            let pending = sent.get(id);
+            let turn = match pending {
+                Some(pending) => chat::asked(&pending.version).map(|asked| (asked, pending.version.turn.as_ref().and_then(|turn| turn.after.clone()))),
+                None => queued.get(id).cloned(),
+            };
+            let (asked, after) = turn.map_or((None, None), |(asked, after)| (Some(asked), after));
+            takes.entry(name_key(asset)).or_default().push(TakeNow {
+                id: id.to_owned(),
+                queued: pending.is_none(),
+                run: pending.map(|pending| pending.run).filter(|run| *run > 0),
+                asked: asked.map(chat::shown),
+                after,
+            });
         }
     };
     {
@@ -2406,6 +2429,23 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
     walk.walk.asks.iter().flat_map(|ask| &ask.takes).for_each(|take| list(&take.asset, &take.key));
     walk.pending.iter().for_each(|(key, pending)| list(&pending.asset, pending.job_of(key)));
     takes
+}
+
+/// What each take of a chat not sent yet asks, by its id, as its render's snapshot says it, and the answer it goes on from.
+fn questions(project: &Project, walk: &folder::WalkFile) -> HashMap<String, (api::calcifer::project::Question, Option<String>)> {
+    let mut asked = HashMap::new();
+    let takes: Vec<(&Ask, &Take)> = walk.walk.asks.iter().flat_map(|ask| ask.takes.iter().filter(|take| take.chat.is_some()).map(move |take| (ask, take))).collect();
+    if takes.is_empty() {
+        return asked;
+    }
+    let Ok(lock) = project.folder.lock() else { return asked };
+    for (ask, take) in takes {
+        let (Some(next), Some(doc)) = (&take.chat, project.read_for(ask)) else { continue };
+        let Some(i) = doc.find(&take.asset) else { continue };
+        let words = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
+        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words), next.after.clone()));
+    }
+    asked
 }
 
 /// Asset `i` as `GET /v1/projects/{id}` lists it.
@@ -2458,6 +2498,8 @@ fn row(reading: &Reading, i: usize) -> Row {
                     id: version.id.clone(),
                     prefix,
                     pickup: version.pickup.clone(),
+                    asked: chat::asked(version).map(chat::shown),
+                    after: version.turn.as_ref().and_then(|turn| turn.after.clone()),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
@@ -2556,7 +2598,7 @@ fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     kept.extend(clips.filter_map(|clip| clip.sha256.clone()));
     for (key, numbers) in doc.versions_named() {
         let read = lock.rows_of(&key).flat_map(|(_, held)| held.on_record()).filter(|version| numbers.contains(&version.number));
-        kept.extend(read.flat_map(|version| version.files.values().cloned()));
+        kept.extend(read.flat_map(folder::Version::kept).cloned());
     }
     kept
 }
@@ -3077,6 +3119,8 @@ struct Plan {
     doc: Arc<Doc>,
     lock: Lock,
     snapshot: String,
+    /// The digest of the project it was planned on: its ask's, but for a question of its own.
+    stood: String,
     ask: Ask,
     /// How many takes it adds.
     added: u32,
@@ -3245,9 +3289,17 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
     let on = placed.machines;
     let placement_warnings = placed.warnings;
     // What this render uses: the project as it is now, its snapshot kept by digest until the render ends.
-    let written = project.folder.written().map_err(Refusal)?;
+    let mut written = project.folder.written().map_err(Refusal)?;
+    let (stood, snapshot) = written.snapshot();
+    let (digest, snapshot, asks) = match &asked.question {
+        Some(question) => {
+            let field = put_question(&api, &project.folder, &asked.names, question, &mut written).await.map_err(Refusal)?;
+            let (digest, snapshot) = written.snapshot();
+            (digest, snapshot, Some(field))
+        }
+        None => (stood.clone(), snapshot, None),
+    };
     let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
-    let (digest, snapshot) = written.snapshot();
     let target = Target { on, hub, any };
     let lock = project.folder.lock().map_err(Refusal)?;
     let stand = doc.stand(&lock);
@@ -3324,7 +3376,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
         }
         if doc.tool(i).is_some() {
             said(&name, format!("{name} is made on this computer, for free"));
-            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, seed: None, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan });
+            takes.push(Take { key: new_key(), asset: name.clone(), target: target.clone(), approve, pickup: None, chat: None, seed: None, rewriter: asked.rewriter.clone(), no_enhance: asked.no_enhance, verify_plan: asked.verify_plan });
             continue;
         }
         if asset.hollow {
@@ -3339,12 +3391,23 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
             ));
         }
         let pickup = asked.pickup.clone().filter(|_| one);
+        // A chat by its question, its tool as this computer knows it, or the answers it has.
+        let field = asks.clone().or_else(|| Some(chat::field_of(&crate::toolbox::installed_tool(&api, &doc.target(i))?.fields)?.to_owned()))
+            .or_else(|| lock.asset(&name)?.versions.iter().any(folder::Version::answers).then(|| "prompt".to_owned()));
+        let chat = match field {
+            Some(field) => {
+                let after = pickup.as_ref().map(|pickup| Ok(chat::answer(&lock, &name, &pickup.take)?.id.clone())).transpose().map_err(Refusal)?;
+                Some(chat::Next { field, after, waited: asked.question.is_some() })
+            }
+            None => None,
+        };
         let take = |idx: u32| Take {
             key: new_key(),
             asset: name.clone(),
             target: target.clone(),
             approve,
             pickup: pickup.clone(),
+            chat: chat.clone(),
             seed: asked.seeds.get(idx as usize).copied(),
             rewriter: asked.rewriter.clone(),
             no_enhance: asked.no_enhance,
@@ -3371,12 +3434,35 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
     };
     let added = if resent { 0 } else { takes.len() as u32 };
     let ask = Ask { id: new_key(), digest, target, sent: BTreeSet::new(), takes, order: None };
-    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, ask, added, resent, lines: lines.into_inner() })
+    Ok(Plan { project, doc: Arc::new(doc), lock, snapshot, stood, ask, added, resent, lines: lines.into_inner() })
+}
+
+/// `question` as the words of the one chat box in `names`, in `written`, a render's own copy of the project (`Runs::question`): what it
+/// mentions, reads and keeps then follows as from words its prompt field held. That field.
+async fn put_question(api: &Arc<Api>, folder: &Folder, names: &[String], question: &str, written: &mut written::Written) -> Result<String, Error> {
+    if question.trim().is_empty() {
+        return Err(Error::new(Kind::Validation, "chat_empty", "Write a message first."));
+    }
+    let [name] = names else {
+        return Err(Error::new(Kind::Usage, "chat_one", "A question goes to one chat box, so name one."));
+    };
+    let doc = Doc::asked(folder, written)?;
+    let i = find(&doc, name)?;
+    let (name, with) = (&doc.assets[i].name, doc.target(i));
+    let tool = match with.is_empty() {
+        true => None,
+        false => Some(crate::toolbox::tool_of(api, &with, &folder.dir).await?),
+    };
+    let Some(prompt) = tool.as_ref().and_then(|tool| chat::field_of(&tool.fields)) else {
+        return Err(Error::new(Kind::Usage, "chat_unknown", format!("{name} isn't a chat, so it can't be asked a question.")));
+    };
+    written.set(name, &Map::from_iter([(prompt.to_owned(), question.into())]))?;
+    Ok(prompt.to_owned())
 }
 
 /// `plan` added to its project's walk, which takes it from here.
 fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
-    let Plan { project, doc, lock, snapshot, mut ask, mut added, resent, mut lines } = plan;
+    let Plan { project, doc, lock, snapshot, stood, mut ask, mut added, resent, mut lines } = plan;
     let (id, digest) = (project.id.clone(), ask.digest.clone());
     project.unsent.lock().expect("unsent lock").clear();
     // Hold admission through the commit and its board. The previous walk
@@ -3402,7 +3488,7 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
     let lost = std::cell::Cell::new(false);
     let begun = ((!joined || added > 0) && !resent).then(|| ask.id.clone());
     (project.folder.act(|| {
-        if receipt && project.folder.written()?.snapshot().0 != digest {
+        if receipt && project.folder.written()?.snapshot().0 != stood {
             return Err(Error::new(Kind::Conflict, "render_plan_changed", "The project changed during planning. Review it and retry.").next("cozy get"));
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
@@ -3452,7 +3538,8 @@ fn begin(api: &Arc<Api>, plan: Plan, receipt: bool) -> Result<Asked, Refusal> {
 
 /// `POST /v1/projects/{id}/runs/{run}/retry` (cl-1085): a run that ended without its result asked again, placed as a run naming no machine
 /// is (the project's machines, else where it finishes soonest), so never on one that ended. A box's take renders again, on its inputs and
-/// the seed it failed with (`tried`), answered as a render is; any other call is sent again with its own input and seed.
+/// the seed it failed with (`tried`), answered as a render is, and a chat's asks its own question again after the same answer; any other
+/// call is sent again with its own input and seed.
 async fn retry(
     State(api): State<Arc<Api>>,
     Path((id, run)): Path<(String, String)>,
@@ -3467,12 +3554,19 @@ async fn retry(
         return Err(Refusal(Error::new(Kind::Conflict, "run_completed", format!("{name} completed: nothing to retry"))));
     }
     let project = api.projects.get(&api, &id)?;
-    let made = project.folder.lock().map_err(Refusal)?.assets.values().find(|held| {
-        held.failed.as_ref().and_then(|failed| failed.run) == Some(row.number)
-            || held.versions.iter().any(|version| version.is_failed() && version.run == Some(row.number))
-    }).map(|held| held.name.clone());
-    if let Some(made) = made {
-        let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+    let lock = project.folder.lock().map_err(Refusal)?;
+    let made = lock.assets.values().find_map(|held| {
+        let version = held.versions.iter().find(|version| (version.is_failed() || version.stopped()) && version.run == Some(row.number));
+        (version.is_some() || held.failed.as_ref().and_then(|failed| failed.run) == Some(row.number)).then_some((held, version))
+    });
+    if let Some((held, version)) = made {
+        let turn = version.and_then(|version| version.turn.as_ref());
+        let after = turn.and_then(|turn| turn.after.as_ref()).map(|after| {
+            held.by_id(after).ok_or_else(|| chat::deleted(&held.name))
+        }).transpose().map_err(Refusal)?;
+        let pickup = after.map(|after| api::calcifer::project::Pickup { take: format!("<{}.{}>", held.name, after.number), out_frame: 0 });
+        let question = version.and_then(chat::asked).map(|asked| asked.text);
+        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, pickup, question, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -3482,7 +3576,8 @@ async fn retry(
         let said = format!("{name} ran local code, which goes from its folder");
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
     };
-    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), ..Default::default() };
+    // Its input as it was bound: what its words named is in it already.
+    let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
         let submitted = crate::runs::request(&api, &key, ask).await.map_err(Refusal)?;
         let status = if submitted.replay { StatusCode::OK } else { StatusCode::ACCEPTED };
@@ -4211,6 +4306,15 @@ impl Asking {
         Some(Self { doc, lock, stand })
     }
 
+    /// `folder` as render `ask` was asked with it. None: it can't be read, or has ended.
+    fn asked(folder: &Folder, ask: &str) -> Option<Self> {
+        let lock = folder.lock().ok()?;
+        let written = folder.asked(lock.walk.asks.iter().find(|held| held.id == ask)?).ok()?;
+        let doc = Doc::of(folder, &written, &lock).ok()?;
+        let stand = doc.stand(&lock);
+        Some(Self { doc, lock, stand })
+    }
+
     /// What a render of box `name` would send `function` of `package` (`binder::foreseen`): its fields bound, a mention of a box not
     /// rendered yet as its kind, and no pickup (only a gesture makes one). None: it has no such box, or `package` no such function.
     pub(super) fn request(&self, name: &str, package: &Package, function: &str) -> Option<Value> {
@@ -4377,7 +4481,8 @@ struct Wanted {
     with: String,
     kind: String,
     made: Map<String, Value>,
-    /// Its box, whose render's request its function's needs rules read (cl-1103).
+    /// Its render, and its box, whose request there its function's needs rules read (cl-1103).
+    ask: String,
     asset: String,
 }
 
@@ -4401,14 +4506,14 @@ impl Drop for OnTheWay<'_> {
 /// What a job's turn came to, done once the graph is let go.
 enum Act {
     Stands { id: usize, ask: String, key: String, asset: String, noun: &'static str, number: Option<u32> },
-    Unread { id: usize, ask: String, on: Vec<On>, key: String, asset: String, kind: String, inputs: Option<String>, message: String },
+    Unread { id: usize, ask: Arc<Ask>, key: String, asset: String, kind: String, inputs: Option<String>, message: String },
     Send { id: usize, key: String, ask: Arc<Ask>, doc: Arc<Doc>, stand: Arc<Vec<Standing>>, lock: Arc<Lock>, next: Next },
     /// Its machines are all busy: it waits here for one.
     Held { id: usize },
     /// Its quote is being read: it has its turn once that is in (`Done::Quoted`).
     Quoting { id: usize },
     /// Its quote's reads didn't answer after every attempt: it fails, in one line, and never waits on them (xs-199).
-    Unquoted { id: usize, ask: String, on: Vec<On>, key: String, asset: String, kind: String, inputs: Option<String>, message: String, silent: Vec<String> },
+    Unquoted { id: usize, ask: Arc<Ask>, key: String, asset: String, kind: String, inputs: Option<String>, message: String, silent: Vec<String> },
     Tool { id: usize, ask: Arc<Ask>, doc: Arc<Doc>, stand: Arc<Vec<Standing>>, lock: Arc<Lock>, i: usize },
 }
 
@@ -5050,7 +5155,7 @@ impl Walk {
             if api::calcifer::tool::is_auto(&with) {
                 continue;
             }
-            let wanted = Wanted { machine, hub: target.hub.clone(), with, kind: asset.kind.clone(), made: asset.made.clone(), asset: asset.name.clone() };
+            let wanted = Wanted { machine, hub: target.hub.clone(), with, kind: asset.kind.clone(), made: asset.made.clone(), ask: ask.id.clone(), asset: asset.name.clone() };
             jobs.push((job.key.clone(), job.asset.clone(), wanted));
         }
         jobs
@@ -5090,11 +5195,11 @@ impl Walk {
     /// Local code is installed there first, as a call's is. A project's published code and its models are the machine's, as every
     /// project's are (Paul, 11-13); an encrypted project's local code goes with the run that calls it.
     async fn item(&self, key: &str, wanted: &Wanted) -> Result<Option<(v1::Predicted, String)>, Error> {
-        let Wanted { machine, hub, with, kind, made, asset } = wanted;
+        let Wanted { machine, hub, with, kind, made, ask, asset } = wanted;
         let package = self.host.package(hub, with, &self.folder().dir, std::slice::from_ref(machine), key, None).await?;
         let Some(renderer) = package.first_making(kind) else { return Ok(None) };
         let source = v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(hub, &renderer)?, ..Default::default() });
-        let asking = Asking::of(self.folder());
+        let asking = Asking::asked(self.folder(), ask);
         let request = asking.as_ref().and_then(|asking| asking.request(asset, &package, &renderer.function));
         let mut spec = predicted(&renderer, made, request, self.project.draft_seed(asset), source)?;
         // Its LoRAs at the strengths its render's record gives them (cl-1281).
@@ -5533,15 +5638,16 @@ impl Walk {
     /// box installed its local code on this computer though its project renders on a rental alone). The plan after each places it, and
     /// its call makes its code ready where it goes.
     fn quote_later<'a>(&'a self, unquoted: Vec<Unsent>, work: &mut FuturesUnordered<BoxFuture<'a, Done>>) {
-        // What each box's render would send, which its function's needs rules read (cl-1103): the project as it stands, read once.
-        let asking = (!unquoted.is_empty()).then(|| Asking::of(self.folder())).flatten().map(Arc::new);
+        // What each box's render would send, which its function's needs rules read (cl-1103): the project as each render was asked
+        // with it, read once.
+        let mut read: HashMap<String, Option<Arc<Asking>>> = HashMap::new();
         for unsent in unquoted {
             {
                 let mut walker = self.project.walker.lock().expect("walker lock");
                 let going = if unsent.ready { &mut walker.quoting } else { &mut walker.foreseeing };
                 going.insert(unsent.key.clone());
             }
-            let asking = asking.clone();
+            let asking = read.entry(unsent.ask.clone()).or_insert_with(|| Asking::asked(self.folder(), &unsent.ask).map(Arc::new)).clone();
             work.push(async move {
                 let (key, hub, with) = (&unsent.key, &unsent.target.hub, &unsent.with);
                 let asked = asking.as_deref().map(|asking| (asking, unsent.asset.as_str()));
@@ -5749,7 +5855,7 @@ impl Walk {
                         };
                         let message = format!("{asset}: {}.", inner(&why));
                         let kind = doc.assets[node].kind.clone();
-                        acts.push(Act::Unread { id, ask: ask_id, on: ask.target.on.clone(), key, asset, kind, inputs: standing.inputs, message });
+                        acts.push(Act::Unread { id, ask, key, asset, kind, inputs: standing.inputs, message });
                     }
                     Turn::Go => {
                         graph.go(id);
@@ -5761,7 +5867,7 @@ impl Walk {
                             JobKind::Free if standing.inputs.is_none() => {
                                 let message = format!("{asset}: {}.", unread(&doc, &stand, &ask, node));
                                 let kind = doc.assets[node].kind.clone();
-                                acts.push(Act::Unread { id, ask: ask_id, on: ask.target.on.clone(), key, asset, kind, inputs: None, message });
+                                acts.push(Act::Unread { id, ask, key, asset, kind, inputs: None, message });
                             }
                             JobKind::Free if doc.makes(node) => acts.push(Act::Tool { id, ask, doc, stand, lock: lock.clone(), i: node }),
                             JobKind::Free => {
@@ -5800,8 +5906,7 @@ impl Walk {
                     let message = format!("{asset}: {}.", inner(why));
                     *act = Act::Unquoted {
                         id: *id,
-                        ask: ask.id.clone(),
-                        on: ask.target.on.clone(),
+                        ask: ask.clone(),
                         key: key.clone(),
                         kind: doc.assets[next.i].kind.clone(),
                         inputs: stand[next.i].inputs.clone(),
@@ -5856,21 +5961,24 @@ impl Walk {
                 }
                 end(id, End::Stands);
             }
-            Act::Unread { id, ask, on, key, asset, kind, inputs, message } => {
-                self.settled(&ask, &asset, &key)?;
-                match self.sending(&ask, &on).is_empty() {
+            Act::Unread { id, ask, key, asset, kind, inputs, message } => {
+                let error = Error::new(Kind::NotFound, "file_missing", message);
+                self.keep_question(&ask, &key, &asset, inputs.as_deref(), &error)?;
+                self.settled(&ask.id, &asset, &key)?;
+                match self.sending(&ask.id, &ask.target.on).is_empty() {
                     true => self.not_sent(&asset),
-                    false => self.failed_of(&asset, &kind, inputs, None, Error::new(Kind::NotFound, "file_missing", message), first),
+                    false => self.failed_of(&asset, &kind, inputs, None, error, first),
                 }
                 end(id, End::Failed);
             }
-            Act::Unquoted { id, ask, on, key, asset, kind, inputs, message, silent } => {
-                self.settled(&ask, &asset, &key)?;
+            Act::Unquoted { id, ask, key, asset, kind, inputs, message, silent } => {
                 let mut error = Error::new(Kind::Unavailable, "quote_unavailable", message);
                 if let Some(first) = silent.first() {
                     error = error.remedy(format!("Check what {first} is doing, end it and rent another machine, or render on other machines.")).next(format!("cozy machine show {first}"));
                 }
-                match self.sending(&ask, &on).is_empty() {
+                self.keep_question(&ask, &key, &asset, inputs.as_deref(), &error)?;
+                self.settled(&ask.id, &asset, &key)?;
+                match self.sending(&ask.id, &ask.target.on).is_empty() {
                     true => self.not_sent(&asset),
                     false => self.failed_of(&asset, &kind, inputs, None, error, first),
                 }
@@ -5953,9 +6061,19 @@ impl Walk {
                     // Its machine went as it was sent (a pod releasing itself that second, cl-920): placed again, never failed.
                     Err(error) if GONE.contains(&error.code.as_str()) && self.place_again(&key) => {
                         self.say(Told::Said { message: format!("{name}: {}. Cozy is sending it to another machine.", inner(&error.message)), name: Some(name.clone()) });
+                        // Asked again as it was: what it picks up from, and its seed.
+                        let take = ask.takes.iter().find(|take| take.key == key).map(|take| Take { asset: name.clone(), ..take.clone() });
+                        self.folder().update_walk(|walk| {
+                            if let (Some(mine), Some(take)) = (walk.walk.asks.iter_mut().find(|mine| mine.id == ask.id), &take)
+                                && !mine.takes.iter().any(|held| held.key == key)
+                            {
+                                mine.takes.push(take.clone());
+                            }
+                        })?;
                         self.project.walker.lock().expect("walker lock").graph.put_back(id);
                     }
                     Err(error) => {
+                        self.keep_question(&ask, &key, &name, inputs.as_deref(), &error)?;
                         self.send_failed(&ask, &name, &error)?;
                         self.failed_of(&name, &kind, inputs, None, error, first);
                         ended(id, End::Failed, &name);
@@ -6128,13 +6246,54 @@ impl Walk {
         }
         if error.code != CANCELED {
             let failed = Failed { inputs, error: error.clone(), run };
-            let kept = self.folder().update_lock(|lock| lock.asset_mut(name, kind).failed = Some(failed.clone()));
+            // A box deleted meanwhile gets no new row, which would stand in the way of its undo.
+            let kept = self.folder().act(|| match self.gone(name) {
+                true => Ok(()),
+                false => self.folder().update_lock(|lock| lock.asset_mut(name, kind).failed = Some(failed.clone())),
+            });
             if let Err(error) = kept {
                 warn!("{name}: {error}");
             }
         }
         self.say(Told::Failed { error: error.clone(), name: Some(name.to_owned()), run });
         first.get_or_insert(error);
+    }
+
+    /// Take `key` of render `ask` ended with `error` before it had a run: a chat's is listed as a failed run's is, so its question stays
+    /// and can be asked again.
+    fn keep_question(&self, ask: &Ask, key: &str, name: &str, inputs: Option<&str>, error: &Error) -> Result<(), Error> {
+        let Some(take) = ask.takes.iter().find(|take| take.key == key) else { return Ok(()) };
+        let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
+        let Some(i) = doc.find(&take.asset) else { return Ok(()) };
+        let fields = doc.authoring_fields(i);
+        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default() };
+        let version = Version {
+            id: key.to_owned(),
+            inputs: inputs.unwrap_or_default().to_owned(),
+            tool: Some(doc.target(i)),
+            turn: Some(turn),
+            text: doc.text(i, false),
+            fields: Some(fields),
+            failure: Some(error.clone()),
+            ..Default::default()
+        };
+        self.folder().act(|| match self.gone(name) {
+            true => Ok(()),
+            false => self.folder().update_lock(|lock| {
+                let number = lock.next_number(name);
+                let held = lock.asset_mut(name, &doc.assets[i].kind);
+                held.numbered = held.numbered.max(number);
+                held.list(Version { number, ..version.clone() });
+            }),
+        })
+    }
+
+    /// Take `key` of render `ask` isn't sent, as every machine it could go to stopped.
+    fn unsent(&self, ask: &Ask, key: &str, name: &str) -> Result<(), Error> {
+        let said = format!("{name}: Cozy stopped sending to its machine, because its last runs there failed the same way.");
+        self.keep_question(ask, key, name, None, &Error::new(Kind::Unavailable, "not_sent", said))?;
+        self.not_sent(name);
+        Ok(())
     }
 
     /// Each current cut at the walk's end, what a render ends on, its film back at the root if someone moved it.
@@ -6210,7 +6369,7 @@ impl Walk {
         }
         target.on = self.sending(&ask.id, &self.wider(&target));
         if target.on.is_empty() {
-            self.not_sent(&name);
+            self.unsent(ask, &key, &name)?;
             return self.folder().update_walk(|walk| settle(&mut walk.walk));
         }
         let standing = &stand[i];
@@ -6464,10 +6623,33 @@ impl Walk {
                 }
             }
             let inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
+            let chat = chat::prompt_of(&callable.request);
+            let picks_up = pickup.is_some();
+            // A chat goes on from an answer by its words, no frame of it.
+            let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
+            let turn = match chat {
+                Some(prompt) => {
+                    let asked = next.take.as_ref().and_then(|take| take.chat.as_ref());
+                    let after = match (&answered, asked.and_then(|asked| asked.after.as_deref())) {
+                        // Its tool wasn't known here to be a chat's when it was asked.
+                        (Some(answered), None) => Some(chat::answer(&now, &name, &answered.take)?.id.as_str()),
+                        (_, after) => after,
+                    };
+                    let (turn, gone) = chat::turn(self.folder(), &now, &name, prompt, &mut input, after)?;
+                    // A range cut for this question is a file of the project's from here, as later turns send it again.
+                    for file in turn.files().filter(|file| !now.files.contains_key(*file)) {
+                        let clip = self.clips.lock().expect("clips lock").get(file).cloned();
+                        clip.map(|clip| self.folder().keep(&clip)).transpose()?;
+                    }
+                    warnings.extend(gone);
+                    Some(turn)
+                }
+                None => None,
+            };
             if let Some(seed) = explicit_seed {
                 if maker.accepts.contains("seed") {
                     input.insert("seed".into(), json!(seed));
@@ -6485,13 +6667,13 @@ impl Walk {
             };
             let holds = now
                 .asset(&name)
-                .and_then(|held| held.succeeded_versions().rev().find(|version| version.inputs == inputs && seed_matches(version.seed)))
+                .and_then(|held| held.made_of(&inputs, explicit_seed))
                 .map(|version| version.number);
             let going = now
                 .pending
                 .values()
-                .any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs && seed_matches(pending.version.seed));
-            if !seeded && pickup.is_none() && (holds.is_some() || going) {
+                .any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs && seed_matches(pending.version.seed) && !pending.version.goes_on());
+            if !seeded && !picks_up && (holds.is_some() || going) {
                 // A fixed seed is the box's (or its tool's), never the package's.
                 let why = if fixed { "its seed is fixed".to_owned() } else { format!("{} takes no seed", package.name) };
                 match holds {
@@ -6538,7 +6720,7 @@ impl Walk {
             let mut send_target = target.clone();
             send_target.on = self.sending(&ask.id, &self.wider(&send_target));
             if send_target.on.is_empty() {
-                self.not_sent(&name);
+                self.unsent(ask, &key, &name)?;
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             }
             warnings.iter().for_each(|message| self.say(Told::Warning { message: message.clone(), name: None }));
@@ -6600,9 +6782,11 @@ impl Walk {
                 }));
             }
             version.pickup = pickup;
+            version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
             let take_verify_plan = next.take.as_ref().is_some_and(|t| t.verify_plan);
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, verify_plan: take_verify_plan };
+            let waited = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited);
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, waited, verify_plan: take_verify_plan };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -6817,6 +7001,8 @@ impl Walk {
             inputs,
             models,
             verify_plan: pending.verify_plan,
+            // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
+            priority: if pending.waited { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
@@ -7039,18 +7225,20 @@ impl Walk {
             lock.runs.retain(|row| row.run != run.number);
             lock.walk.runs.remove(&run.number);
             lock.walk.landing.retain(|row| row.run != run.number);
-            if let (Some(coming), Some(err)) = (&version, &lost_err) {
+            if let (Some(coming), Some(err)) = (&version, &lost_err)
+                && lock.asset(&coming.name).is_some()
+            {
                 let held = lock.asset_mut(&coming.name, "");
-                if let Some(existing) = held.versions.iter_mut().find(|v| v.number == coming.number) {
+                if let Some(existing) = held.versions.iter_mut().find(|version| version.id == coming.id) {
                     existing.files.clear();
                     existing.metadata.clear();
                     existing.failure = Some(err.clone());
                 } else {
-                    held.discarded.retain(|version| version.number != coming.number);
+                    held.discarded.retain(|version| version.id != coming.id);
                 }
             }
         })?;
-        let Some(Coming { name, number, take }) = version else { return Ok(()) };
+        let Some(Coming { name, number, take, .. }) = version else { return Ok(()) };
         self.project.walker.lock().expect("walker lock").arrived.insert(run.number);
         let jobs = self.project.jobs.arrived(&name, number, lost.is_none());
         let Some(err) = lost_err else {
@@ -7092,7 +7280,9 @@ impl Walk {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         }
-        if run.status != RunStatus::Completed {
+        // A chat's answer stopped partway stays as far as it got, so the chat can go on from it.
+        let stopped = run.status == RunStatus::Canceled && pending.version.turn.is_some() && pending.words.as_deref().zip(run.result.as_ref()).is_some_and(|(field, result)| api::calcifer::tool::text_in(result, field).is_some());
+        if run.status != RunStatus::Completed && !stopped {
             // Canceled because its machine stopped: not sent, as far as anyone paid for it.
             if run.status == RunStatus::Canceled && run.started_at_ms.is_none() && run.machine.as_deref().is_some_and(|machine| self.stopped.lock().expect("stopped lock").contains_key(machine)) {
                 self.not_sent(&name);
@@ -7123,13 +7313,14 @@ impl Walk {
                     return Ok(false);
                 }
                 folder.update_lock(|lock| {
+                    let number = failed_version.as_ref().map_or(pending.version.number, |version| lock.number_for(&name, version));
                     let held = lock.asset_mut(&name, &pending.kind);
-                    held.numbered = held.numbered.max(pending.version.number);
+                    held.numbered = held.numbered.max(number);
                     if tried.is_some() {
                         held.tried.clone_from(&tried);
                     }
                     if let Some(version) = failed_version.clone() {
-                        held.list(version);
+                        held.list(Version { number, ..version });
                     }
                 })?;
                 Ok(true)
@@ -7201,6 +7392,9 @@ impl Walk {
         // A box of words keeps what its tool answered as its version's file, as a picture is kept (xs-204).
         if let Some(words) = pending.words.as_deref().zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field)) {
             saved.insert(format::TEXT.to_owned(), folder.keep_words(&words)?);
+            if let Some(why) = pending.version.turn.as_ref().and_then(|_| chat::cut_short(run)) {
+                metadata.insert(format::TEXT.to_owned(), Map::from_iter([(chat::CUT_SHORT.to_owned(), why.into())]));
+            }
         }
         if saved.is_empty() && version.files.is_empty() {
             let said = format!("{name}: run {} finished without saving a file.", run.number);
@@ -7215,9 +7409,10 @@ impl Walk {
                         return Ok(());
                     }
                     folder.update_lock(|lock| {
+                        let number = lock.number_for(&name, &failed_version);
                         let held = lock.asset_mut(&name, &pending.kind);
-                        held.numbered = held.numbered.max(failed_version.number);
-                        held.list(failed_version.clone());
+                        held.numbered = held.numbered.max(number);
+                        held.list(Version { number, ..failed_version.clone() });
                     })
                 });
             }
@@ -7228,26 +7423,29 @@ impl Walk {
         metadata.retain(|file, _| saved.contains_key(file));
         version.metadata.extend(metadata);
         // On its way, its version is listed: a restart follows it from here.
-        let on_its_way = coming.then(|| Coming { name: name.clone(), number: version.number, take: version.files.contains_key("video") });
-        let list_away = |lock: &mut Lock| {
+        let (id, take) = (version.id.clone(), version.files.contains_key("video"));
+        let on_its_way = |number| coming.then(|| Coming { name: name.clone(), id: id.clone(), number, take });
+        let list_away = |lock: &mut Lock, number: u32| {
             away.iter().for_each(|(sha256, machine, length, name)| lock.away(sha256, machine, *length, name.as_deref()));
-            if let (Some(row), Some(coming)) = (lock.walk.runs.get_mut(&run.number), &on_its_way) {
-                *row = Some(coming.clone());
+            if let (Some(row), Some(coming)) = (lock.walk.runs.get_mut(&run.number), on_its_way(number)) {
+                *row = Some(coming);
             }
         };
         let kind = pending.kind.clone();
-        let noun = if version.files.contains_key("video") { "take" } else { "version" };
-        let key = key.to_owned();
-        let number = version.number;
-        let selected = format::KINDS.contains(&kind.as_str()).then(|| version.main().cloned()).flatten();
-        self.record(Some(&key), &name, &kind, version, noun, pending.approve, list_away)?;
+        let noun = if take { "take" } else { "version" };
+        // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads.
+        let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
+        let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve && !stopped, list_away)? else {
+            self.deleted(pending.job_of(key), &name);
+            return Ok(None);
+        };
         if coming {
             keep_job(self.folder(), self.project.jobs.why(&name, number, "its file is on its way here".into()));
         }
         if let Some(sha256) = selected {
             self.select_asked(&pending.ask, &name, number, &sha256)?;
         }
-        Ok(coming.then_some(Coming { name, number, take: noun == "take" }))
+        Ok(on_its_way(number))
     }
 
     /// An initially empty source gains the media this render made. A completed
@@ -7592,18 +7790,23 @@ impl Walk {
     }
 
     /// Lists `version` as its asset's newest (dropping the pending run under `key` in the same write), and says it landed. Only
-    /// `approve` (`--approve`) approves it: a new take never changes what's approved, and a box with none approved stays so (cl-908).
+    /// `approve` (`--approve`) approves it: a new take never changes what's approved, and a box with none approved stays so (cl-908). The
+    /// number it took. None: its box was deleted, which a new row would keep from being undone.
     #[allow(clippy::too_many_arguments)]
-    fn record(&self, key: Option<&str>, name: &str, kind: &str, mut version: Version, noun: &str, approve: bool, settle: impl Fn(&mut Lock)) -> Result<(), Error> {
+    fn record(&self, key: Option<&str>, name: &str, kind: &str, mut version: Version, noun: &str, approve: bool, settle: impl Fn(&mut Lock, u32)) -> Result<Option<u32>, Error> {
         let number = std::cell::Cell::new(version.number);
         let version_id = std::cell::RefCell::new(None::<String>);
-        self.folder().act(|| {
+        let listed = self.folder().act(|| {
+            // Under the transaction a delete commits in, as `land` checks a failed run's.
+            if self.gone(name) {
+                return Ok(false);
+            }
             self.folder().update_lock(|lock| {
                 if let Some(key) = key {
                     lock.pending.remove(key);
                 }
-                settle(lock);
-                let given = if version.number == 0 { lock.number(name, kind) } else { version.number };
+                let given = if version.number == 0 { lock.number(name, kind) } else { lock.number_for(name, &version) };
+                settle(lock, given);
                 number.set(given);
                 let held = lock.asset_mut(name, kind);
                 held.numbered = held.numbered.max(given);
@@ -7617,8 +7820,11 @@ impl Walk {
             if approve && let Some(sha256) = version.main() {
                 self.folder().edit(|written| written.selected_version(name, number.get(), version_id.borrow().as_deref(), sha256))?;
             }
-            Ok(())
+            Ok(true)
         })?;
+        if !listed {
+            return Ok(None);
+        }
         version.number = number.get();
         {
             let mut tally = self.tally.lock().expect("tally lock");
@@ -7629,7 +7835,8 @@ impl Walk {
             tally.execution_ms += version.execution_ms;
         }
         unseen::landed(&self.project, name, number.get());
-        self.say_landed(name, &version, noun, number.get())
+        self.say_landed(name, &version, noun, number.get())?;
+        Ok(Some(number.get()))
     }
 
     fn say_landed(&self, name: &str, version: &Version, noun: &str, number: u32) -> Result<(), Error> {
@@ -8055,7 +8262,7 @@ fn failed_run_error(name: &str, run: &Run, lost: bool) -> Error {
 mod audit_tests {
     use super::*;
 
-    fn sample_run(status: RunStatus, reason: Option<v1::Reason>) -> Run {
+    pub(super) fn sample_run(status: RunStatus, reason: Option<v1::Reason>) -> Run {
         let mut run: Run = serde_json::from_value(json!({
             "id": "run_00000000000000000000000001",
             "number": 42,

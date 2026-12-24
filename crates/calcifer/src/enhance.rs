@@ -621,6 +621,31 @@ pub(crate) fn compile_project_prompt(
         _ => return Ok(None),
     };
 
+    // An edit plate is bound separately from prompt mentions. Give the rewriter
+    // its role and identity without inventing a numbered video reference or
+    // changing any image labels. Only images are attached to the vision model.
+    // A trimmed plate isn't cut yet, so its clip and range say which it is.
+    let mut edit_mode = None;
+    let plate = bound.payload.get("plate").and_then(|plate| plate.as_str().or_else(|| plate.get("file")?.as_str()));
+    let plate = plate.and_then(|file| match file.strip_prefix(binder::CUT) {
+        Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),
+        None => file.starts_with("sha256:").then(|| file.to_owned()),
+    });
+    if let Some(asset) = plate {
+        edit_mode = request_ctx.get("edit").and_then(Value::as_str).map(str::to_owned);
+        for m in &mut media {
+            m.slot += 1;
+        }
+        media.insert(0, CanonicalMedia {
+            slot: 1,
+            role: "edit".into(),
+            kind: "video".into(),
+            label: String::new(),
+            asset,
+            description: None,
+        });
+    }
+
     // Include explicit first_frame / last_frame image slots when present (e.g. I2V/FL2V)
     // with an empty label so Qwen-4 sees the conditioning frames without inventing fake tags.
     for slot_role in ["first_frame", "last_frame"] {
@@ -663,6 +688,7 @@ pub(crate) fn compile_project_prompt(
     Ok(Some(CanonicalPrompt {
         prompt: prompt_text,
         media,
+        edit_mode,
         negative_prompt,
         aspect_ratio,
     }))
@@ -964,6 +990,7 @@ mod tests {
                 },
             ],
             negative_prompt: None,
+            edit_mode: None,
             aspect_ratio: Some("16:9".into()),
         }
     }

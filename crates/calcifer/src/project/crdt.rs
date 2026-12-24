@@ -1407,6 +1407,7 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "execution_ms": version.execution_ms,
         "tool": version.tool,
         "pickup": version.pickup,
+        "turn": version.turn,
         "clips": version.clips,
         "fps": version.fps.to_bits(),
         "without": version.without,
@@ -1518,7 +1519,7 @@ fn version_doc_value(
         .and_then(|old| old.get("file_exts").and_then(Value::as_object))
         .cloned()
         .unwrap_or_default();
-    for sha in version.files.values() {
+    for sha in version.kept() {
         if let Some(file) = lock_files.get(sha)
             && let Some(ext) = bare_ext_of(file)
         {
@@ -1548,6 +1549,9 @@ fn version_doc_value(
     map.insert("execution_ms".into(), json!(version.execution_ms));
     map.insert("tool".into(), encoded(&version.tool));
     map.insert("pickup".into(), encoded(&version.pickup));
+    if let Some(turn) = &version.turn {
+        map.insert("turn".into(), encoded(turn));
+    }
     map.insert("clips".into(), encoded(&version.clips));
     map.insert("fps".into(), json!(version.fps));
     map.insert("without".into(), encoded(&version.without));
@@ -2078,6 +2082,7 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
         execution_ms: raw.get("execution_ms").and_then(Value::as_u64).unwrap_or(0),
         tool: raw.get("tool").and_then(Value::as_str).map(str::to_owned),
         pickup: raw.get("pickup").filter(|v| !v.is_null()).map(decode).transpose()?,
+        turn: raw.get("turn").filter(|v| !v.is_null()).map(decode).transpose()?,
         clips: raw.get("clips").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
         fps: raw.get("fps").and_then(Value::as_f64).unwrap_or(0.0),
         without: raw.get("without").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),

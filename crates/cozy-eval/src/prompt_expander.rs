@@ -321,6 +321,7 @@ pub fn build_arm_calcifer_runs_request(
         hub: String::new(),
         approve: false,
         pickup: None,
+        question: None,
         seeds: Vec::new(),
         takes: Vec::new(),
         agreed: None,

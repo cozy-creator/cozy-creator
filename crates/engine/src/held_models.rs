@@ -34,11 +34,14 @@ pub(crate) struct Pulled {
 
 impl Pulled {
     /// Names the pull in the store: `model`'s ref, a cache TensorFS may expire. The tree
-    /// must be here. One the ref already names writes nothing.
+    /// must be here. One the ref already names writes nothing. A `local/` name is its owner's to give, never a pull's.
     pub(crate) fn record(&self, store: &Store) -> io::Result<()> {
         let held = store.get_ref(&self.model).map_err(storage::io_error)?;
         if held.as_ref().is_some_and(|model| entries(model).any(|(release, _, tree)| release == self.release && *tree == self.tree)) {
             return Ok(());
+        }
+        if storage::is_local(&self.model) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} names a model of this machine's own, not one of a Hub's", self.model)));
         }
         store
             .update_ref(&self.model, |old| {
@@ -283,5 +286,25 @@ mod tests {
         let complete = listing(root.path(), None);
         assert_eq!(complete.models[0].checkpoints[0].complete, Some(true));
         assert_eq!(complete.bytes, header.length + first.length + second.length);
+    }
+
+    /// A `local/` name is its owner's to give: no Hub's commit takes it, however the name is cased.
+    #[test]
+    fn a_pull_never_takes_a_local_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(root.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
+        let header = store.put_bytes(&Header::new(vec![], None, vec![], Default::default()).unwrap().to_cbor().unwrap()).unwrap();
+        let mine = storage::set_local(&store, "mine", &header, &Default::default(), "").unwrap();
+        let theirs = store.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+        let pulled = |model: &str, tree: &ObjectRef| Pulled { model: model.into(), release: String::new(), lane: String::new(), tree: tree.clone() };
+        for name in ["local/mine", "Local/mine"] {
+            assert!(pulled(name, &theirs).record(&store).is_err(), "{name}");
+        }
+        assert_eq!(storage::local(&store, "local/mine").unwrap().unwrap().tree, mine);
+        // One naming what the owner already holds there changes nothing.
+        pulled("local/mine", &mine).record(&store).unwrap();
+        pulled("author/model", &theirs).record(&store).unwrap();
     }
 }
