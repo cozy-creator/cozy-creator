@@ -291,9 +291,25 @@ fn canonical_schema_package(raw: &str) -> String {
         .unwrap_or_else(|| normalize_package(raw))
 }
 
-fn runtime_schema_hashes() -> &'static RwLock<BTreeMap<(String, String), String>> {
-    static HASHES: OnceLock<RwLock<BTreeMap<(String, String), String>>> = OnceLock::new();
-    HASHES.get_or_init(|| RwLock::new(BTreeMap::new()))
+type SchemaHashes = BTreeMap<(String, String), String>;
+
+static BUILT_IN: OnceLock<fn() -> Vec<(String, String, String)>> = OnceLock::new();
+
+/// Where the hashes of the runtime built into this program come from: read at the first look-up, since building its registry takes
+/// tens of milliseconds and most commands look none up.
+pub fn schema_hashes_from(built_in: fn() -> Vec<(String, String, String)>) {
+    let _ = BUILT_IN.set(built_in);
+}
+
+fn runtime_schema_hashes() -> &'static RwLock<SchemaHashes> {
+    static HASHES: OnceLock<RwLock<SchemaHashes>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let mut hashes = SchemaHashes::new();
+        if let Some(built_in) = BUILT_IN.get() {
+            insert_schema_hashes(&mut hashes, built_in());
+        }
+        RwLock::new(hashes)
+    })
 }
 
 /// Register verified runtime `OperationDescriptor::schema_hash` values (`(package, entrypoint,
@@ -303,9 +319,10 @@ pub fn register_schema_hashes<I>(entries: I) -> usize
 where
     I: IntoIterator<Item = (String, String, String)>,
 {
-    let mut map = runtime_schema_hashes()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    insert_schema_hashes(&mut runtime_schema_hashes().write().unwrap_or_else(|e| e.into_inner()), entries)
+}
+
+fn insert_schema_hashes(map: &mut SchemaHashes, entries: impl IntoIterator<Item = (String, String, String)>) -> usize {
     let mut inserted = 0usize;
     for (pkg, ep, hash) in entries {
         let canonical = canonical_schema_package(&pkg);

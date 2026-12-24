@@ -834,9 +834,12 @@ impl Calcifer {
     /// A run of `project` that still writes into it (cl-1060, cl-1374): its driver going
     /// (settling, its log and journal rows, what stays on its machine) or its exporter active.
     pub(crate) fn writing_into(&self, project: &str) -> Option<RunId> {
-        self.routed(project)
-            .into_iter()
-            .find(|id| (lock(&self.driving).contains(id) && !lock(&self.let_go).contains(id)) || self.exporting(id))
+        self.settling_into(project).or_else(|| self.exporting_into(project))
+    }
+
+    /// A run of `project` whose driver still writes into it (`writing_into` without the exporters).
+    pub(crate) fn settling_into(&self, project: &str) -> Option<RunId> {
+        self.routed(project).into_iter().find(|id| lock(&self.driving).contains(id) && !lock(&self.let_go).contains(id))
     }
 
     /// A run of `project` whose exporter is active (`writing_into` without the drivers, cl-1082, cl-1374).

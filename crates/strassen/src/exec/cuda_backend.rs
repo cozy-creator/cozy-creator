@@ -29,8 +29,6 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-#[cfg(any(feature = "cuda", test))]
-use crate::exec::check::verify_schedule;
 use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
@@ -106,6 +104,7 @@ use crate::exec::ggml_types::{
     GgmlGluOp, GgmlRopeMode, GgmlType,
 };
 
+pub(crate) mod attention;
 mod residency;
 #[cfg(any(feature = "cuda", test))]
 use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
@@ -951,7 +950,6 @@ struct CudaExecState {
     prepared_exec_generation: u64,
     captured_plans: CapturedGraphCache,
     warm_graph_fast_paths: BTreeMap<GraphFingerprint, WarmGraphFastEntry>,
-    verified_plans: BTreeMap<(GraphFingerprint, u64), crate::exec::check::CheckReceipt>,
     graphlets: GraphletCache,
     last_residency_mode: Option<ResidencyMode>,
     cached_i64_scalars: std::sync::Mutex<BTreeMap<ValId, i64>>,
@@ -1077,7 +1075,6 @@ impl CudaExecState {
             prepared_exec_generation: 1,
             captured_plans: CapturedGraphCache::new(DEFAULT_MAX_CAPTURED_PLANS),
             warm_graph_fast_paths: BTreeMap::new(),
-            verified_plans: BTreeMap::new(),
             graphlets: GraphletCache::default(),
             last_residency_mode: None,
             cached_i64_scalars: std::sync::Mutex::new(BTreeMap::new()),
@@ -1108,7 +1105,6 @@ impl CudaExecState {
 #[cfg(feature = "cuda")]
 fn retire_graphs(engine: &Engine, state: &mut CudaExecState, include_whole_plan: bool) {
     let mut leases = state.graphlets.invalidate_all();
-    state.verified_plans.clear();
     if include_whole_plan {
         leases.extend(state.captured_plans.retire_all());
         state.warm_graph_fast_paths.clear();
@@ -2420,7 +2416,7 @@ impl LiveExecBackend {
             // partitioned at NCCL collective boundaries (`graphlets::partition_schedule_into_segments`)
             // so EVERY inter-attention ComputeRun gets full planner-verified `ScheduleOptPlan`
             // fusions (Pass B fused Modulate+INT8 quant, Pass E segmented broadcast / gate_residual,
-            // SwiGLU fusion), `verified_plans` caching, and CUDA Graphlet replay (`cr-469`), while
+            // SwiGLU fusion), the plan's kept receipt, and CUDA Graphlet replay (`cr-469`), while
             // NCCL All-to-All executes cleanly between graphlets on `comm_stream`.
             if has_distributed_ulysses {
                 let capture_enabled = allow_graph_capture && self.config.enable_cuda_graphs;
@@ -2979,23 +2975,7 @@ impl LiveExecBackend {
             }
         }
 
-        let check_receipt = if let Some(cached) = self.cuda_state.as_ref().and_then(|s| {
-            s.verified_plans
-                .get(&(plan.graph_fingerprint, s.prepared_exec_generation))
-                .cloned()
-        }) {
-            cached
-        } else {
-            let r = verify_schedule(graph, plan)?;
-            if let Some(s) = self.cuda_state.as_mut() {
-                if s.verified_plans.len() >= 32 {
-                    s.verified_plans.clear();
-                }
-                s.verified_plans
-                    .insert((plan.graph_fingerprint, s.prepared_exec_generation), r.clone());
-            }
-            r
-        };
+        let check_receipt = plan.verify(graph)?;
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
         self.prepare(graph, plan)?;
@@ -3331,23 +3311,7 @@ impl LiveExecBackend {
     ) -> Result<BoundExecOutput, ExecError> {
         let t_total = Instant::now();
         let t_verify = Instant::now();
-        let check_receipt = if let Some(cached) = self.cuda_state.as_ref().and_then(|s| {
-            s.verified_plans
-                .get(&(plan.graph_fingerprint, s.prepared_exec_generation))
-                .cloned()
-        }) {
-            cached
-        } else {
-            let r = verify_schedule(graph, plan)?;
-            if let Some(s) = self.cuda_state.as_mut() {
-                if s.verified_plans.len() >= 32 {
-                    s.verified_plans.clear();
-                }
-                s.verified_plans
-                    .insert((plan.graph_fingerprint, s.prepared_exec_generation), r.clone());
-            }
-            r
-        };
+        let check_receipt = plan.verify(graph)?;
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
@@ -11035,15 +10999,7 @@ impl LiveExecBackend {
                         return Err(refuse("kv_attention has no kv inputs".to_owned()));
                     }
                 };
-                let direct_decode = *scatter_into_prefix
-                    && *has_prefix
-                    && *has_new_kv
-                    && *has_kv_len
-                    && batch == 1
-                    && (seq_q == 1 || (*has_scatter_pos && (1..=8).contains(&seq_q)))
-                    && prefix_cap.is_multiple_of(128)
-                    && matches!(*head_dim, 64 | 128 | 256)
-                    && matches!(q.dtype, DType::Bf16 | DType::Fp16);
+                let direct_decode = attention::is_short_decode(&node.op, q, prefix_cap);
                 let direct_scatter = *scatter_into_prefix
                     && *has_prefix
                     && *has_new_kv
@@ -11132,10 +11088,18 @@ impl LiveExecBackend {
                 if direct_decode {
                     return Ok(fattn_decode_ws.max(256));
                 }
+                // After a cached prefix, attention runs at a length only known then, with a cuDNN
+                // plan of its own. This one is built just for its size, so one serves 128 lengths.
+                // Never fewer queries than there are: without new keys they can outnumber the keys.
+                let (plan_sq, plan_sk) = if *has_prefix && seq_q > 1 {
+                    (seq_q.next_multiple_of(128).min(max_sk_128).max(seq_q), max_sk_128)
+                } else {
+                    (seq_q, max_sk)
+                };
                 let sdpa_ws = if heads != kv_heads {
                     let b_i = as_i32(batch)?;
-                    let sq_i = as_i32(seq_q)?;
-                    let sk_i = as_i32(max_sk)?;
+                    let sq_i = as_i32(plan_sq)?;
+                    let sk_i = as_i32(plan_sk)?;
                     let h_q = as_i32(*heads)?;
                     let h_kv = as_i32(*kv_heads)?;
                     let hd = as_i32(*head_dim)?;
@@ -11170,8 +11134,8 @@ impl LiveExecBackend {
                             is_f16,
                             as_i32(batch)?,
                             as_i32(*heads)?,
-                            as_i32(seq_q)?,
-                            as_i32(max_sk)?,
+                            as_i32(plan_sq)?,
+                            as_i32(plan_sk)?,
                             as_i32(*head_dim)?,
                             q_stride,
                             kv_stride,
@@ -18475,15 +18439,8 @@ impl LiveExecBackend {
                 // Scatters `(k_new, v_new)` directly into `(k_pre, v_pre)` at device-side `d_pos`,
                 // updates `kv_max` + causal (or external QSA) `mask_f16` on device from `d_kv_len`,
                 // and runs `ggml_fattn_vec`.
-                if batch == 1
-                    && (seq_q == 1 || (*has_scatter_pos && (1..=8).contains(&seq_q)))
-                    && *has_prefix
-                    && *has_new_kv
-                    && *has_kv_len
-                    && *scatter_into_prefix
-                    && matches!(*head_dim, 64 | 128 | 256)
-                    && matches!(q_desc.dtype, DType::Bf16 | DType::Fp16)
-                    && input_descs[3].shape[1].is_multiple_of(128)
+                let prefix_cap = input_descs.get(3).and_then(|keys| keys.shape.get(1)).copied();
+                if attention::is_short_decode(&node.op, q_desc, prefix_cap.unwrap_or(0))
                     && let Some(kv_gt) = GgmlType::from_dtype(q_desc.dtype)
                 {
                     let p_cap = input_descs[3].shape[1];
@@ -28457,6 +28414,7 @@ mod compound_ops_tests {
 #[cfg(test)]
 mod cr444_runtime_safety_tests {
     use super::*;
+    use crate::exec::check::verify_schedule;
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
     use crate::exec::graph::{GraphBuilder, PrecisionReq};
