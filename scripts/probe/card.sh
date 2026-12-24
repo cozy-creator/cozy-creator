@@ -22,6 +22,9 @@ if [ -n "$store" ]; then
   else say "no room for a copy; it's downloaded"; fi
 else say "the model isn't in a store here; it's downloaded"; fi
 install -d -o $who -g $who -m700 "$home/.cozy"; printf 'dev = true\n' > "$home/.cozy/config.toml"; chown $who: "$home/.cozy/config.toml"; chmod 600 "$home/.cozy/config.toml"
+# The kernels made for these builds (`kernel-blobs-27816cff3283`), where a build looks first: the machine's own are of another commit. The NVIDIA libraries are the machine's.
+kernels="$home/.cozy/sidecars/v0.30.0-dev"; install -d -o $who -g $who -m700 "$home/.cozy/sidecars" "$kernels"; cp "$here"/kernels/*.so "$kernels/"
+for f in /usr/local/lib/cozy/strassen/*; do [ ! -e "$f" ] || [ -e "$kernels/${f##*/}" ] || ln -s "$f" "$kernels/"; done; chown -hR $who: "$home/.cozy/sidecars"; say "its kernels: $(ls "$kernels" | wc -l) files, $(find "$kernels" -type f | wc -l) of them for these builds"
 cp -r "$here/bins" "$here/card.py" "$home/"; chown -R $who: "$home/bins" "$home/card.py"; chmod 755 "$home"/bins/*
 say "the machine: $(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader), load $(cut -d' ' -f1 /proc/loadavg)"
 su - $who -c "timeout 2700 python3 -u ~/card.py ~/bins ~/out $*" || say "card.py ended with $?"

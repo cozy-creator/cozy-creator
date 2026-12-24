@@ -166,10 +166,12 @@ def main():
     if mine(): raise SystemExit(f"this user already runs cozy, and it isn't ours to stop: {mine()}")
     if os.environ.get("COZY_HOME"): raise SystemExit("COZY_HOME is set; it must not be")
     say(*[f"{b} {subprocess.run([BINS / b, '--version'], capture_output=True, text=True).stdout.strip()}" for b in need], *smi("--query-gpu=name,driver_version,memory.total"), "cores", os.cpu_count())
-    if not A.stand_in: build("rc"); p = project("rc", "plain"); r = p.run(short(), 60, bound=1500); check("the model is there and answers", r["status"] == "completed", r); say(f"the first answer took {r['took']:.0f} s, with whatever had to be downloaded")
     t = time.time()
     try:
-        [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [cut(b) for b in ("rc", "words")]; [held(b) for b in ("rc", "records") if "records" in need]
+        for b in need if not A.stand_in else ():
+            build(b); r = project(b, "plain").run(short(), 60, bound=1500); check(f"{b}: the model is there and answers", r["status"] == "completed", r); say(f"{b}: its first answer took {r['took']:.0f} s, with whatever had to be downloaded")
+        if BAD: raise SystemExit("so nothing was measured")
+        t = time.time(); [speed(b, i) for i, b in enumerate(A.rounds.split(), 1)]; [cut(b) for b in ("rc", "words")]; [held(b) for b in ("rc", "records") if "records" in need]
     finally:
         say(f"the measuring took {(time.time() - t) / 60:.1f} min"); told(); [p.gone() for p in P.values()]; stop(); left = mine(); say("left running:", left or "nothing", "| on the card:", smi("--query-compute-apps=pid") or "nothing")
     raise SystemExit(1 if BAD else 0)
