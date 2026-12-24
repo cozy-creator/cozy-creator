@@ -43,9 +43,11 @@ use crate::host_binding::{
 };
 use crate::media_io::ImageFormat;
 use crate::plugin_host::{
-    PluginRegistry, ResolvedCheckpoint, TeBinding, check_te_binding_servable, resolve_checkpoint,
+    PluginRegistry, ResolvedCheckpoint, TeBinding, check_te_binding_servable,
     resolve_checkpoint_for_binding,
 };
+#[cfg(test)]
+use crate::plugin_host::resolve_checkpoint;
 use crate::model_need::{
     AnswerDemux, FrameSink, FrameSinkWriter, IpcObjectFetcher, SharedWriter,
     SwappableObjectFetcher,
@@ -6890,10 +6892,10 @@ struct PreparedPluginExecution {
     adjustments: Vec<Value>,
     output_schema: OutputSchema,
     cancel_flag: Arc<AtomicBool>,
-    cancelled_ids: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    cancelled_ids: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     active_fetcher: Arc<SwappableObjectFetcher>,
     worker_state: Arc<WorkerState>,
-    authority_scope: strassen::author::AuthorityScope,
+    authority_scope: Option<String>,
     policies: RunPolicies,
     quant_policy: strassen::adapter::QuantPolicy,
     te_binding: Option<TeBinding>,

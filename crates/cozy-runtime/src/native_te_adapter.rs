@@ -1692,7 +1692,7 @@ impl<'a> NativeTeAdapter<'a> {
             Ok((svc, hit)) => {
                 tracing::debug!(
                     label = %self.label,
-                    arch = svc.arch().as_str(),
+                    arch = svc.arch_id(),
                     cache_hit = hit,
                     approx_weight_bytes = svc.total_device_bytes(),
                     "NativeTeAdapter resolved native in-process strassen-llm TE"
@@ -1724,7 +1724,7 @@ impl<'a> NativeTeAdapter<'a> {
                     "multimodal request ({} images, {} refs) has no native vision tower on `{}`",
                     req.images.len(),
                     req.references.len(),
-                    svc.arch().as_str()
+                    svc.arch_id()
                 ),
             });
         }

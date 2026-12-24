@@ -3449,11 +3449,14 @@ impl Pool {
             }
             if let Some(calls) = e.get("calls").and_then(serde_json::Value::as_array) {
                 for call in calls {
-                    if let Some(callee_pkg) = call.get("package").and_then(serde_json::Value::as_str)
-                        && api::builtins::find(callee_pkg)
-                            .is_some_and(|b| b.spec.parallel_degrees.iter().any(|&d| d > 1))
+                    if let Some(callee_pkg) =
+                        call.get("package").and_then(serde_json::Value::as_str)
                     {
-                        return true;
+                        if api::builtins::find(callee_pkg)
+                            .is_some_and(|b| b.spec.parallel_degrees.iter().any(|&d| d > 1))
+                        {
+                            return true;
+                        }
                     }
                 }
             }
