@@ -15,6 +15,7 @@ mod cuda_bind;
 pub mod delta_net;
 pub mod dma_stage;
 pub mod executor;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub mod expert_slots;
 pub mod ggml_types;
 pub mod graph;

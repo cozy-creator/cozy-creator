@@ -6561,7 +6561,8 @@ fn record_step<'r>(
     let n = step.ids.len();
     let argmax = direct && step.logits && step.argmax;
     let (weights_revision, adapter_digest) = host.weights_revision();
-    let expert_slots = host.expert_slots();
+    // A draft head keeps all its experts on the card.
+    let expert_slots = host.expert_slots().filter(|_| step.carry.is_none());
     let key = LmBucketKey {
         role: session.role.clone(),
         model_ptr: model.semantic_id(),

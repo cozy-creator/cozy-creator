@@ -45,23 +45,30 @@ fn input(tokens: usize, seed: &mut u64) -> Vec<f32> {
 }
 
 #[test]
-fn eight_slots_give_what_all_experts_on_the_card_give() {
+fn slots_give_what_all_experts_on_the_card_give() {
     let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(engine) = gpu("eight_slots_give_what_all_experts_on_the_card_give") else { return };
+    let Some(engine) = gpu("slots_give_what_all_experts_on_the_card_give") else { return };
+    // Few slots, and nearly one for each expert.
+    for slots in [SLOTS, EXPERTS - 4] {
+        slots_give_the_same(&engine, slots);
+    }
+}
+
+fn slots_give_the_same(engine: &Arc<Engine>, slots: usize) {
     let (store, mut seed) = (mixture(), 7);
-    let (mut all, mut some) = (backend(&engine, &store, true), backend(&engine, &store, true));
+    let (mut all, mut some) = (backend(engine, &store, true), backend(engine, &store, true));
     for tokens in [40, 1, 3, 8, 200, 1] {
         let whole = graph(&store, tokens);
-        let slots = whole.clone().with_expert_slots(SLOTS).unwrap();
+        let part = whole.clone().with_expert_slots(slots).unwrap();
         for step in 0..12 {
             let x = input(tokens, &mut seed);
-            let (want, got) = (run(&mut all, &whole, &x).unwrap(), run(&mut some, &slots, &x).unwrap());
-            if tokens == 8 {
+            let (want, got) = (run(&mut all, &whole, &x).unwrap(), run(&mut some, &part, &x).unwrap());
+            if tokens == 8 && tokens * TOP_K > slots {
                 // Done as twice four tokens, and the kernel rounds by how many it does at once.
                 let largest = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 assert!(want.iter().zip(&got).all(|(a, b)| (a - b).abs() <= largest * 1e-5), "step {step}");
             } else {
-                assert_eq!(want, got, "{tokens} tokens, step {step}");
+                assert_eq!(want, got, "{slots} slots, {tokens} tokens, step {step}");
             }
         }
     }
@@ -69,7 +76,8 @@ fn eight_slots_give_what_all_experts_on_the_card_give() {
     let (_, copied, picked, _) = some.expert_copies().unwrap().remove(0);
     let picks = 12 * TOP_K * (40 + 1 + 3 + 8 + 200 + 1);
     assert_eq!(picked as usize, picks);
-    assert!(copied > 100 && copied < picked, "{copied} copied of {picked}");
+    let least = if slots == SLOTS { 100 } else { slots as u32 };
+    assert!(copied >= least && copied < picked, "{copied} copied of {picked}");
 }
 
 /// Fails without the emptying in `begin_run`.
@@ -210,6 +218,12 @@ fn measure_the_copy_kernel() {
             let each = start.elapsed().as_secs_f64() / times as f64;
             println!("{expert} B an expert, {what}: {:.1} us, {:.1} GB/s", each * 1e6, bytes as f64 / each / 1e9);
         };
+        let ids = card(experts * 4);
+        ids.upload_at_sync(0, &(0..8i32).flat_map(|e| e.to_le_bytes()).collect::<Vec<_>>(), stream).unwrap();
+        table.upload_at_sync(0, &SlotTable::empty(experts, experts).to_bytes(), stream).unwrap();
+        let (at, plan, all) = (ids.ptr(), table.ptr(), experts as i32);
+        let assign = || cuda.ops().moe_expert_assign(at, plan, 1, 8, all, all, stream).unwrap();
+        timed("8 picked by the assign kernel".into(), 0, &assign);
         for copies in [0usize, 1, 2, 8, 51] {
             table.upload_at_sync(0, &plan_copies(copies, experts), stream).unwrap();
             for blocks in [32, 64, 128, 256, 512, 1024] {
