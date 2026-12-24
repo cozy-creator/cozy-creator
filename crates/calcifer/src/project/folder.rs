@@ -441,6 +441,9 @@ pub(crate) struct Pending {
     /// Strict live StepVerifier qualification mode (`--verify-plan`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_plan: bool,
+    /// The take it is sent for, owed again if its run was never recorded (`WalkFile::owe_again`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<Take>,
 }
 
 /// An asset's versions by number, the last number given (numbers are never given again), and the seed of a run that failed,
@@ -751,6 +754,19 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
 impl WalkFile {
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.walk.is_empty()
+    }
+
+    /// What was noted as sent under `key` never was: its render owes it again, under the same key and number.
+    pub(crate) fn owe_again(&mut self, key: &str) {
+        let Some(pending) = self.pending.remove(key) else { return };
+        let name = name_key(&pending.asset);
+        if let Some(last) = self.walk.numbered.get_mut(&name).filter(|last| **last == pending.version.number) {
+            *last -= 1;
+        }
+        if let (Some(take), Some(ask)) = (pending.take, self.walk.asks.iter_mut().find(|ask| ask.id == pending.ask)) {
+            ask.sent.remove(&name);
+            ask.takes.push(Take { asset: pending.asset, ..take });
+        }
     }
 }
 
