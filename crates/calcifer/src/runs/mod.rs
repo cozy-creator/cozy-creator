@@ -472,23 +472,63 @@ fn is_auto_run_request(ask: &RunRequest) -> bool {
         .is_some_and(|val| val.trim().eq_ignore_ascii_case("auto"))
 }
 
-fn extract_auto_prompt(ask: &RunRequest) -> Option<String> {
-    if let Some(map) = ask.input.as_ref()
-        && let Some(text) = map
-            .get("prompt")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Some(text.to_owned());
-    }
+/// The fields the routing itself reads; every other one is the chosen tool's.
+const AUTO_FIELDS: &[&str] = &["model", "kind", "capability", "style", "max_vram_gb", "prompt", "negative_prompt"];
+
+/// A request term that names its field: the field, its value and whether that is JSON (`key:=json`). Bare text is `None`,
+/// also when it holds an `=` (`a sign saying E=mc2`).
+fn named_term(term: &str) -> Option<(&str, &str, bool)> {
+    let (key, raw) = term.split_once('=')?;
+    let (key, json) = key.strip_suffix(':').map_or((key, false), |key| (key, true));
+    let named = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    named.then_some((key, raw, json))
+}
+
+/// What the routing reads of `ask`: its `input`, as the page sends it, and its terms, as the CLI does. The chosen tool's
+/// binding types the terms again, as any run's.
+fn auto_input(ask: &RunRequest) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
+    let mut input = ask.input.clone().unwrap_or_default();
+    let mut words = Vec::new();
     for term in &ask.terms {
-        let trimmed = term.trim();
-        if !trimmed.is_empty() && !trimmed.contains('=') {
-            return Some(trimmed.to_owned());
+        match named_term(term) {
+            Some((key, ..)) if key.starts_with("model.") => {}
+            Some((key, raw, true)) => {
+                let value = serde_json::from_str(raw)
+                    .map_err(|_| Error::new(Kind::Usage, "json_malformed", format!("{key}:=… is not JSON: {raw}")))?;
+                input.insert(key.to_owned(), value);
+            }
+            Some((key, raw, false)) => {
+                let scalar = serde_json::from_str(raw).ok().filter(|v: &serde_json::Value| v.is_number() || v.is_boolean());
+                input.insert(key.to_owned(), scalar.filter(|_| key != "prompt").unwrap_or_else(|| raw.into()));
+            }
+            None => words.push(term.trim()),
         }
     }
-    None
+    if !words.is_empty() {
+        input.entry("prompt").or_insert_with(|| words.join(" ").into());
+    }
+    Ok(input)
+}
+
+/// The prompt of [`auto_input`]: text, or a prompt object's. A plan carries only text, so an object's references are refused.
+fn auto_prompt(input: &serde_json::Map<String, serde_json::Value>) -> Result<String, Error> {
+    let prompt = input.get("prompt");
+    if prompt.and_then(|p| p.get("references")).and_then(|r| r.as_object()).is_some_and(|r| !r.is_empty()) {
+        return Err(Error::new(
+            Kind::Validation,
+            "auto_prompt_references",
+            "Auto can't choose a tool for a prompt with references yet. Name the tool to run.",
+        ));
+    }
+    prompt
+        .map(|p| p.get("text").unwrap_or(p))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Error::new(Kind::Validation, "auto_prompt_empty", "Provide a prompt when running with model=\"auto\".")
+        })
 }
 
 /// Applies a validated [`crate::router::AutoRoutePlan`] onto `ask`, setting the concrete tool,
@@ -507,11 +547,8 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
     {
         input.remove("model");
     }
-    for routing_hint in ["kind", "capability", "style", "max_vram_gb"] {
-        input.remove(routing_hint);
-    }
-    for prompt_field in ["prompt", "negative_prompt"] {
-        input.remove(prompt_field);
+    for field in AUTO_FIELDS.iter().filter(|field| **field != "model") {
+        input.remove(*field);
     }
     for (k, v) in &plan.params {
         input.insert(k.clone(), v.clone());
@@ -537,9 +574,11 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
         );
     }
 
-    // Strip any positional prompt term (do NOT push plan.prompt into ask.terms, because bind splits
-    // terms containing '=' as key=value assignments).
-    ask.terms.retain(|t| t.contains('='));
+    // The plan has read the prompt and the routing's own fields, so their terms go (do NOT push plan.prompt into ask.terms,
+    // because bind splits terms containing '=' as key=value assignments).
+    ask.terms.retain(|t| {
+        named_term(t).is_some_and(|(key, ..)| !AUTO_FIELDS.contains(&key))
+    });
 
     if let Some(models_obj) = plan
         .models_override
@@ -632,50 +671,13 @@ struct ParsedAutoAsk {
 }
 
 fn parse_auto_request(ask: &RunRequest) -> Result<ParsedAutoAsk, Error> {
-    let original_prompt = extract_auto_prompt(ask).ok_or_else(|| {
-        Error::new(
-            Kind::Validation,
-            "auto_prompt_empty",
-            "Provide a prompt when running with model=\"auto\".",
-        )
-    })?;
-    let input_map = ask.input.as_ref();
-    let capability = input_map
-        .and_then(|m| m.get("capability"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let style = input_map
-        .and_then(|m| m.get("style"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let max_vram_gb = input_map
-        .and_then(|m| m.get("max_vram_gb"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
-    let explicit_kind = input_map
-        .and_then(|m| m.get("kind"))
-        .and_then(serde_json::Value::as_str);
-    let node_kind = crate::prompts_route::infer_kind(explicit_kind, capability.as_deref())?;
-
-    let mut user_params = serde_json::Map::new();
-    if let Some(map) = input_map {
-        for (k, v) in map {
-            if !v.is_null()
-                && !matches!(
-                    k.as_str(),
-                    "model"
-                        | "kind"
-                        | "capability"
-                        | "style"
-                        | "max_vram_gb"
-                        | "prompt"
-                        | "negative_prompt"
-                )
-            {
-                user_params.insert(k.clone(), v.clone());
-            }
-        }
-    }
+    let input = auto_input(ask)?;
+    let original_prompt = auto_prompt(&input)?;
+    let word = |field: &str| input.get(field).and_then(serde_json::Value::as_str).map(str::to_owned);
+    let (capability, style) = (word("capability"), word("style"));
+    let max_vram_gb = input.get("max_vram_gb").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok());
+    let node_kind = crate::prompts_route::infer_kind(word("kind").as_deref(), capability.as_deref())?;
+    let user_params = input.into_iter().filter(|(k, v)| !v.is_null() && !AUTO_FIELDS.contains(&k.as_str())).collect();
     Ok(ParsedAutoAsk {
         original_prompt,
         capability,
@@ -2296,7 +2298,7 @@ mod tests {
 
     use super::{
         apply_auto_plan_to_request, apply_builtin_default_overrides, builtin_override_for,
-        extract_auto_prompt, is_auto_run_request, merge_builtin_callable_fields,
+        is_auto_run_request, merge_builtin_callable_fields, parse_auto_request,
         merge_builtin_interface_fields,
     };
     use crate::store::RunJournal as _;
@@ -2464,15 +2466,12 @@ mod tests {
             ..Default::default()
         };
         assert!(is_auto_run_request(&model_auto));
-        assert_eq!(
-            extract_auto_prompt(&model_auto).as_deref(),
-            Some("wushu fighter in rain")
-        );
+        assert_eq!(parse_auto_request(&model_auto).unwrap().original_prompt, "wushu fighter in rain");
 
         explicit.target = "auto".into();
         explicit.terms = vec!["neon skyline".into()];
         assert!(is_auto_run_request(&explicit));
-        assert_eq!(extract_auto_prompt(&explicit).as_deref(), Some("neon skyline"));
+        assert_eq!(parse_auto_request(&explicit).unwrap().original_prompt, "neon skyline");
 
         let plan = crate::router::AutoRoutePlan {
             model_key: "sdxl/image@person-a/pony-mix".into(),
@@ -2503,6 +2502,24 @@ mod tests {
                 warnings: Vec::new(),
             },
         };
+
+        // As the CLI sends them, every spelling of one prompt reads the same, and the routing's own fields stay out of the tool's.
+        for prompt in ["prompt=a sign saying E=mc2", "prompt:=\"a sign saying E=mc2\"", "prompt:={\"text\": \"a sign saying E=mc2\"}", "a sign saying E=mc2"] {
+            let mut ask = RunRequest {
+                target: "auto".into(),
+                terms: [prompt, "style=anime", "max_vram_gb=24", "seed=7", "aspect_ratio=16:9", "model.model=a/b"].map(str::to_owned).into(),
+                ..Default::default()
+            };
+            let read = parse_auto_request(&ask).unwrap();
+            assert_eq!((read.original_prompt.as_str(), read.style.as_deref(), read.max_vram_gb), ("a sign saying E=mc2", Some("anime"), Some(24)));
+            assert_eq!(serde_json::Value::Object(read.user_params), serde_json::json!({"seed": 7, "aspect_ratio": "16:9"}));
+            apply_auto_plan_to_request(&mut ask, &plan);
+            assert_eq!(ask.terms, ["seed=7", "aspect_ratio=16:9", "model.model=a/b", "model.model=person-a/pony-mix"]);
+        }
+        for (terms, code) in [(vec![], "auto_prompt_empty"), (vec!["prompt= "], "auto_prompt_empty"), (vec!["prompt:={"], "json_malformed"), (vec!["prompt:={\"text\":\"<a>\",\"references\":{\"a\":\"x\"}}"], "auto_prompt_references")] {
+            let ask = RunRequest { target: "auto".into(), terms: terms.into_iter().map(str::to_owned).collect(), ..Default::default() };
+            assert_eq!(parse_auto_request(&ask).err().map(|e| e.code.to_string()).as_deref(), Some(code));
+        }
 
         let note = apply_auto_plan_to_request(&mut model_auto, &plan);
         assert_eq!(model_auto.target, "sdxl/image");
@@ -2788,8 +2805,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (api, _, id) = film_at(dir.path(), origin).await;
         let ask = serde_json::from_value::<RunRequest>(serde_json::json!({
-            "target": "auto", "project": id, "input": {"prompt": "a cat"}, "on": ["new"], "agreed": {"usd_micros_per_hour": 5_000_000},
+            "target": "auto", "project": id, "terms": ["prompt=a cat"], "on": ["new"], "agreed": {"usd_micros_per_hour": 5_000_000},
         })).unwrap();
+        let tools = crate::router::scoped_candidates_with_api(&api, None, "", "image", "a cat", &[]).await.unwrap();
+        let cannot: Vec<_> = tools.iter().filter(|tool| api::builtins::servable(&tool.id).is_err()).map(|tool| &tool.id).collect();
+        assert!(!tools.is_empty() && cannot.is_empty(), "routing may choose tools this build can't run: {cannot:?}");
         super::request(&api, "size", ask).await.unwrap();
         let store = crate::store::RunStore::Project(api.projects.store(&api, &id).await.unwrap());
         let (row, _) = store.recorded(&super::auto_route_run_key("size")).unwrap().expect("no routing run");
