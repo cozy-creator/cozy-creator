@@ -825,6 +825,24 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_starts_late_comes_with_the_sound_of_its_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("late.mp4");
+        // Silent until its picture starts, 0.4 s in.
+        let sound = "aevalsrc=0.5*sin(2764.6*t)*gte(t\\,0.4):s=48000:d=2";
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", sound, "-itsoffset", "0.4", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=30:d=1.6"])
+            .args(["-map", "1:v", "-map", "0:a", "-fps_mode", "passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&clip)
+            .status();
+        assert!(made.unwrap().success());
+        let decoded = decode_video_file_resampled_rgb8(&clip, 24, 0.0, 24, Some(48_000), FrameFit::Stretch, |w, h| Ok((w, h))).unwrap();
+        let heard = &decoded.audio_stereo.unwrap().0[..4_800];
+        let level = (heard.iter().map(|v| v * v).sum::<f32>() / 4_800.0).sqrt();
+        assert!((level - 0.354).abs() < 0.03, "{level}");
+    }
+
+    #[test]
     fn ulysses_row_shard_plan_ragged_degrees_and_5d_safetensors_roundtrip() {
         let global_seq = 137usize;
         let indices: Vec<usize> = (19..112).collect();
