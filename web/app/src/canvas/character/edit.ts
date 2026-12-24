@@ -1,4 +1,4 @@
-import type { Client } from "../../api/client"
+import type { Connection } from "../../app/Connection"
 import { say } from "../../ui/notes"
 import { type Signal, signal } from "../../ui/signal"
 import type { CanvasStore, NodeRecord } from "../CanvasStore"
@@ -63,7 +63,7 @@ export function pending(store: CanvasStore) {
 
 export const jobKey = (view: NodeRecord, look: Look) => JSON.stringify([view.id, look.id])
 
-export async function generate(store: CanvasStore, view: NodeRecord, character: Character, look: Look, client: Client) {
+export async function generate(store: CanvasStore, view: NodeRecord, character: Character, look: Look, connection: Connection) {
   const jobs = pending(store)
   const key = jobKey(view, look)
   if (jobs.get().has(key)) return
@@ -74,7 +74,7 @@ export async function generate(store: CanvasStore, view: NodeRecord, character: 
   try {
     if (!(await store.save(view.localName))) return
     cancel.throwIfAborted()
-    const result = await prepareCharacter(store, view.localName, character, look, status, cancel, client)
+    const result = await prepareCharacter(store, view.localName, character, look, status, cancel, connection)
     cancel.throwIfAborted()
     const current = characterOf(valueIn(store.getById(view.id), "character"))
     const target = current?.looks.find((item) => item.id === look.id)
