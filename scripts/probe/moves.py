@@ -1,7 +1,8 @@
 """Item 5: re-encryption, decryption, clone, move, copy, trash, each right after a run. SIDE=rc runs the RC's build, to compare."""
 import http.client, os
 from lib import *
-side = os.environ.get("SIDE", "mine"); h = Home("home", os.environ["COZY_MINE" if side == "mine" else "COZY_RC"])
+side = os.environ.get("SIDE", "mine")
+h = Home("home", os.environ["COZY_MINE" if side == "mine" else "COZY_RC"])
 say(side, h.cozy("--version").out.strip()); h.start()
 package(h)
 word = lambda tag: f"CANARY-{tag}-{os.urandom(12).hex()}"
