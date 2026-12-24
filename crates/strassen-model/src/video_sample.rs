@@ -564,7 +564,7 @@ pub fn decode_video_file_resampled_rgb8(
     .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let audio_stereo = match audio_sample_rate.filter(|_| probe.has_audio) {
         Some(rate) => {
-            let from = (from_s > 0.0).then_some(from_s);
+            let from = Some(from_s + probe.picture_from_s).filter(|from| *from > 0.0);
             let seconds = shown.len() as f64 / fps + 0.1;
             let sound = Mp4Reader::read_audio_stereo_f32(path, rate, from, Some(seconds)).map_err(unreadable)?;
             trim_stereo_audio_to_frames(Some((sound.left, sound.right)), shown.len(), fps, rate)

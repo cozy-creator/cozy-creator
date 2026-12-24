@@ -16,7 +16,7 @@ const TIE_S: f64 = 2e-5;
 
 const SCALE: &str = "flags=lanczos+accurate_rnd+full_chroma_int";
 
-/// Where a new part goes, in seconds of the source's own clock.
+/// Where a new part goes, in seconds from the source's first picture.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpliceAt {
     pub start_s: f64,
@@ -65,14 +65,20 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     let resumes = end_s.filter(|end| end + overlap_s < duration);
     let total = if end_s.is_some() { duration } else { start + part_s - overlap_s };
 
+    let on_file = |time: f64| time + src.picture_from_s;
+    let (from, to) = (on_file(start), resumes.map(on_file));
     let graph = [
-        picture(&src, start, end_s.is_none().then_some(part_s), resumes, overlap_s),
-        sound(&src, &new, start, resumes, total, overlap_s).unwrap_or_default(),
+        picture(&src, from, end_s.is_none().then_some(part_s), to, overlap_s),
+        sound(&src, &new, from, to, on_file(total), overlap_s).unwrap_or_default(),
     ]
     .concat();
     let mut args: Vec<OsString> = ["-y", "-loglevel", "error", "-nostdin"].map(Into::into).into();
     args.extend(ffmpeg_input_args(source, false, true)?);
     args.extend(ffmpeg_input_args(part, false, true)?);
+    if resumes.is_some() {
+        // Read again for what follows the part: `split` would hold every frame before it in memory.
+        args.extend(ffmpeg_input_args(source, false, true)?);
+    }
     args.extend(["-filter_complex", &graph, "-map", "[v]"].map(Into::into));
     args.extend(ffmpeg_passthrough_args().map(Into::into));
     let clock = format!("{}:{}", src.time_base.0, src.time_base.1);
@@ -100,8 +106,9 @@ fn seconds(probe: &Mp4Probe, path: &Path) -> Result<f64> {
         .ok_or_else(|| MediaError::Runtime(format!("{} has no length", path.display())))
 }
 
-/// The source, the part laid over it from `start` on, and the source again over that where it resumes. A
-/// source the video ends without stops at `start`, and holds its last frame under the part for `part_s`.
+/// The source, the part laid over it from `start` on, and the source again over that where it resumes. The
+/// source has every frame there is, the part's last one held under any left over. One the video ends without
+/// stops at `start`, and holds its own last frame under the part for `part_s`.
 fn picture(src: &Mp4Probe, start: f64, part_s: Option<f64>, resumes: Option<f64>, overlap: f64) -> String {
     let early = 0.5 / src.fps() - TIE_S;
     let (w, h) = (src.width & !1, src.height & !1);
@@ -129,26 +136,28 @@ fn picture(src: &Mp4Probe, start: f64, part_s: Option<f64>, resumes: Option<f64>
     let ends = part_s.map_or(String::new(), |part_s| {
         format!(",trim=end={from:.9},tpad=stop_mode=clone:stop_duration={:.9}", part_s - overlap)
     });
-    let (split, under, over) = match resumes {
+    // A finer clock than the file's, so that `tpad`'s frames come evenly where that one ticks in milliseconds.
+    let clean = format!(
+        "settb=intb/90,{tags}scale=w={}:h={}:{SCALE}:in_range={range}:out_range={range},setsar=1,\
+         crop=w={w}:h={h}:x=0:y=0,format=yuv420p",
+        src.width, src.height
+    );
+    let (under, over) = match resumes {
         Some(end) => (
-            "split[source][again]",
             "under",
             format!(
-                ";[again]trim=start={:.9},scale=in_range={range}:out_range={range},format=yuva420p[after];\
+                ";[2:v]{clean},trim=start={:.9},scale=in_range={range}:out_range={range},format=yuva420p[after];\
                  [under][after]overlay=format=yuv420[v]",
                 end - early
             ),
         ),
-        None => ("null[source]", "v", String::new()),
+        None => ("v", String::new()),
     };
     format!(
-        "[0:v]{tags}scale=w={}:h={}:{SCALE}:in_range={range}:out_range={range},setsar=1,\
-         crop=w={w}:h={h}:x=0:y=0,format=yuv420p{ends},settb=AVTB,{split};\
+        "[0:v]{clean}{ends}[source];\
          [1:v]scale=w={w}:h={h}:{SCALE}:out_color_matrix={matrix}:out_range={range},setsar=1,\
-         format=yuva420p,settb=AVTB,setpts=PTS-STARTPTS+{:.9}/TB,trim=start={:.9}[part];\
-         [source][part]overlay=format=yuv420[{under}]{over}",
-        src.width,
-        src.height,
+         format=yuva420p,settb=AVTB,setpts=PTS-STARTPTS+{:.9}/TB,trim=start={:.9},tpad=stop=-1:stop_mode=clone[part];\
+         [source][part]overlay=format=yuv420:shortest=1[{under}]{over}",
         from - overlap,
         from - 1e-3,
     )

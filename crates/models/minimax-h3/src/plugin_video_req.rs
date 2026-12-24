@@ -1793,19 +1793,31 @@ mod tests {
         let held = context.carry().frames;
         assert_ne!(held, RETAKE_PREFIX_FRAMES);
         std::fs::write(&latents, context.encode_safetensors().unwrap()).unwrap();
-        let pickup = |out_frame| {
+        let pickup = |take: &PathBuf, out_frame| {
             let carry = Carry::new(RETAKE_PREFIX_FRAMES, true).unwrap();
             let staged = |path: &PathBuf| Some(MediaSource::Staged(path.clone()));
-            PickupRequest::new(staged(&take), staged(&latents), out_frame, carry, true).unwrap()
+            PickupRequest::new(staged(take), staged(&latents), out_frame, carry, true).unwrap()
         };
 
-        let (at_the_end, context) = pickup(90);
+        let (at_the_end, context) = pickup(&take, 90);
         assert!(context.is_some());
         assert_eq!((at_the_end.start_s, at_the_end.carry_frames), (3.0, held));
         // H3's own count of them is not their end: the saved latents belong 0.6 s later.
-        let (inside, context) = pickup(72);
+        let (inside, context) = pickup(&take, 72);
         assert_eq!(context, None);
         assert_eq!((inside.start_s, inside.carry_frames), (2.4, RETAKE_PREFIX_FRAMES));
+
+        // Played at 30 fps, then at 15: Calcifer counts it at its average rate, some 20 a second.
+        let phone = dir.path().join("phone.mp4");
+        let slower = "settb=1/90000,setpts='if(lt(N,45),N/30,1.5+(N-45)/15)/TB'";
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"]).arg(&take)
+            .args(["-vf", slower, "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-c:v", "libx264"])
+            .arg(&phone).status().unwrap();
+        assert!(made.success());
+        let counted = (3.0 * Mp4Reader::probe(&phone).unwrap().fps()).round() as u32;
+        let (inside, _) = pickup(&phone, counted);
+        assert!(counted < 65 && (inside.start_s - 3.0).abs() < 0.03, "frame {counted} is at {}", inside.start_s);
     }
 
     #[test]

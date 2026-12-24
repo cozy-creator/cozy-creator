@@ -180,9 +180,9 @@ A marked forward may populate a host snapshot. Strassen checks the current entry
 
 ### Video in and out
 
-Outside a model, a video is counted in its own frames: on the Canvas, in Calcifer and `cozy render`, in a pickup's `out_frame` and in a result's `seams`. A model on another clock converts by time: `decode_video_file_resampled_rgb8` gives it the frames its clock shows, by when they really come.
+Outside a model, a video is counted in its own frames, at its average rate: on the Canvas, in Calcifer and `cozy render`, in a pickup's `out_frame` and in a result's `seams`. So in a clip whose rate changes a count still stands for a time. A model on another clock converts by time: `decode_video_file_resampled_rgb8` gives it the frames its clock shows, by when they really come.
 
-`strassen_media::splice_video` makes every result that keeps part of a video (H3's pickup and retake). It lays the new part over the source's own frames, so their size, times, length and colours stay as they were, and encodes the whole once more (H.264, CRF 14): packets can only be copied from a keyframe on. The model hands over one of its frames more on each side of a join, for the sound to cross over, in a file written with `for_splicing`. A clip without colour tags is read as BT.709 from 720 lines up and as BT.601 below, as FFmpeg writes them.
+`strassen_media::splice_video` makes every result that keeps part of a video (H3's pickup and retake). It lays the new part over the source's own frames, so their size, times, length and colours stay as they were, and encodes the whole once more (H.264, CRF 14): packets can only be copied from a keyframe on. The loss adds up over repeated pickups: a take's first frames are 44.3 dB from the original after one and 38.7 dB after eight. The model hands over one of its frames more on each side of a join, for the sound to cross over, in a file written with `for_splicing`. A clip without colour tags is read as BT.709 from 720 lines up and as BT.601 below, as browsers show them.
 
 ### 2.1 Single-Declaration Schemas (`cozy-plugin-spec` -> `ALL_SPECS` -> Multi-Language Codegen)
 

@@ -1887,6 +1887,9 @@ pub struct Mp4Probe {
     pub fps_den: u32,
     pub frame_count: Option<u64>,
     pub duration_secs: Option<f64>,
+    /// How long after the file's start its picture does: some start with a little sound.
+    #[serde(default)]
+    pub picture_from_s: f64,
     pub has_audio: bool,
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u16>,
@@ -1912,8 +1915,7 @@ impl Mp4Probe {
         }
     }
 
-    /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers
-    /// and FFmpeg's own SD default do.
+    /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers do.
     pub(crate) fn untagged_colors(&self) -> &'static str {
         let lines = if matches!(self.rotation_deg, 90 | 270) { self.width } else { self.height };
         if lines >= 720 { "bt709" } else { "smpte170m" }
@@ -2063,6 +2065,9 @@ impl Mp4Reader {
                     .and_then(|s| s.parse::<f64>().ok())
             });
 
+        let starts = |of: &serde_json::Value| of["start_time"].as_str()?.parse::<f64>().ok();
+        let picture_from_s = starts(video).zip(starts(&json["format"])).map_or(0.0, |(picture, file)| (picture - file).max(0.0));
+
         let frame_count = video["nb_frames"]
             .as_str()
             .and_then(|s| s.parse::<u64>().ok())
@@ -2104,6 +2109,7 @@ impl Mp4Reader {
                 fps_den,
                 frame_count,
                 duration_secs,
+                picture_from_s,
                 has_audio: audio.is_some(),
                 audio_sample_rate,
                 audio_channels,

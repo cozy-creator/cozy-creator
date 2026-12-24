@@ -15,6 +15,7 @@ fn ffmpeg(args: &[&str], out: &Path) {
     assert!(run.status.success(), "{args:?}: {}", String::from_utf8_lossy(&run.stderr));
 }
 
+#[derive(Clone, Copy)]
 struct Clip<'a> {
     rate: &'a str,
     size: &'a str,
@@ -101,7 +102,8 @@ fn off_sound(video: &Path) -> f64 {
 }
 
 fn splice(dir: &Path, source: &Path, seconds: f64, at: SpliceAt) -> (PathBuf, Spliced) {
-    let (part, out) = (part(dir, seconds, at.start_s - at.overlap_s), dir.join("out.mp4"));
+    let from_s = Mp4Reader::probe(source).unwrap().picture_from_s + at.start_s - at.overlap_s;
+    let (part, out) = (part(dir, seconds, from_s), dir.join("out.mp4"));
     let spliced = splice_video(source, &part, &out, at).unwrap();
     (out, spliced)
 }
@@ -110,19 +112,28 @@ fn splice(dir: &Path, source: &Path, seconds: f64, at: SpliceAt) -> (PathBuf, Sp
 fn a_retake_changes_only_its_own_time() {
     let dir = tempfile::tempdir().unwrap();
     let sd = Clip { size: "720x576", rate: "25", tags: None, channels: 1, ..HD };
-    for (name, made) in [
-        ("30", HD),
-        ("30 untagged", Clip { tags: None, ..HD }),
-        ("29.97", Clip { rate: "30000/1001", ..HD }),
-        ("23.976", Clip { rate: "24000/1001", ..HD }),
-        ("25 untagged SD, mono", sd),
-        ("60 silent", Clip { rate: "60", channels: 0, ..HD }),
-        ("24, full range as H3 writes", Clip { rate: "24", tags: Some("colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=pc"), ..HD }),
-        ("odd size", Clip { size: "853x479", tags: None, ..HD }),
+    let (ntsc, silent) = (Clip { rate: "30000/1001", ..HD }, Clip { rate: "60", channels: 0, ..HD });
+    let full = Clip { rate: "24", tags: Some("colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=pc"), ..HD };
+    // Up to 4.5 s, or to the end: past it, as H3 asks, whose last frame may start later than the source's.
+    for (name, made, to_the_end) in [
+        ("30", HD, false),
+        ("30 untagged", Clip { tags: None, ..HD }, false),
+        ("29.97", ntsc, false),
+        ("23.976", Clip { rate: "24000/1001", ..HD }, false),
+        ("25 untagged SD, mono", sd, false),
+        ("60 silent", silent, false),
+        ("24, full range as H3 writes", full, false),
+        ("odd size", Clip { size: "853x479", tags: None, ..HD }, false),
+        ("30, to its end", HD, true),
+        ("29.97, to its end", ntsc, true),
+        ("24, to its end", full, true),
+        ("60 silent, to its end", silent, true),
     ] {
         let source = clip(dir.path(), "source.mp4", &made);
         let was = Mp4Reader::probe(&source).unwrap();
-        let (out, spliced) = splice(dir.path(), &source, 2.5, SpliceAt { start_s: 2.0 + 2.0 / 24.0, end_s: Some(4.5), overlap_s: 1.0 / 24.0 });
+        let end_s = if to_the_end { 6.0 + 1.0 / 24.0 } else { 4.5 };
+        let at = SpliceAt { start_s: 50.0 / 24.0, end_s: Some(end_s), overlap_s: 1.0 / 24.0 };
+        let (out, spliced) = splice(dir.path(), &source, end_s - at.start_s + 2.0 / 24.0, at);
         let now = &spliced.video;
         assert_eq!((now.width, now.height), (was.width & !1, was.height & !1), "{name}");
         assert_eq!((now.fps_num, now.fps_den), (was.fps_num, was.fps_den), "{name}");
@@ -130,8 +141,10 @@ fn a_retake_changes_only_its_own_time() {
         assert_eq!(now.color_space.as_deref().is_some_and(|space| space == "bt709"), was.height >= 720, "{name}: {now:?}");
         assert_eq!(now.color_range.as_deref(), was.color_range.as_deref().or(Some("tv")), "{name}");
 
-        let (from, to) = ((50.0 / 24.0 * was.fps()).round() as usize, (4.5 * was.fps()).round() as usize);
-        assert_eq!(spliced.seams, [from as u32, to as u32], "{name}");
+        let from = (50.0 / 24.0 * was.fps()).round() as usize;
+        let to = if to_the_end { was.frame_count.unwrap() as usize } else { (4.5 * was.fps()).round() as usize };
+        let seams = [from as u32, to as u32];
+        assert_eq!(spliced.seams, seams[..if to_the_end { 1 } else { 2 }], "{name}");
         let most = if made.size.ends_with('9') { 3.0 } else { 1.5 }; // Its chroma is halved.
         for (i, (off, mean)) in frames(&source, &out).into_iter().enumerate() {
             assert_eq!(red(mean), (from..to).contains(&i), "{name}: frame {i} is {mean:?}");
@@ -143,7 +156,8 @@ fn a_retake_changes_only_its_own_time() {
             let off = off_sound(&out);
             assert!(off < 0.05, "{name}: its sound is {off} off");
         } else {
-            assert!(heard[..97_000].iter().chain(&heard[219_000..]).all(|v| v.abs() < 0.01), "{name}");
+            let after = if to_the_end { heard.len() } else { 219_000 };
+            assert!(heard[..97_000].iter().chain(&heard[after..]).all(|v| v.abs() < 0.01), "{name}");
             assert!(heard[100_000..210_000].iter().any(|v| v.abs() > 0.3), "{name}");
         }
     }
@@ -152,25 +166,82 @@ fn a_retake_changes_only_its_own_time() {
 #[test]
 fn a_pickup_keeps_the_source_up_to_it_and_ends_with_the_new_part() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, rate, frame) in [("30", "30", 100), ("23.976", "24000/1001", 80), ("29.97 from its end", "30000/1001", 180)] {
-        let source = clip(dir.path(), "source.mp4", &Clip { rate, seconds: 6.006, ..HD });
+    for (name, file, rate, frame) in [
+        ("30", "source.mp4", "30", 100),
+        ("23.976", "source.mp4", "24000/1001", 80),
+        ("29.97 from its end", "source.mp4", "30000/1001", 180),
+        // FFmpeg's MKV starts with its sound encoder's lead-in, some 20 ms before the picture.
+        ("30, a clock in milliseconds", "source.mkv", "30", 100),
+        ("30, a picture that starts late", "late.mp4", "30", 100),
+    ] {
+        let mut source = clip(dir.path(), file, &Clip { rate, seconds: 6.006, ..HD });
+        if file == "late.mp4" {
+            let (whole, late) = (source, dir.path().join("source.mp4"));
+            let whole = whole.to_str().unwrap();
+            ffmpeg(&["-i", whole, "-itsoffset", "0.4", "-i", whole, "-map", "1:v", "-map", "0:a", "-c", "copy"], &late);
+            assert!((Mp4Reader::probe(&late).unwrap().picture_from_s - 0.4).abs() < 1e-3);
+            source = late;
+        }
         let was = Mp4Reader::probe(&source).unwrap();
         let start_s = frame as f64 / was.fps();
         let overlap_s = 1.0 / 24.0;
         let (out, spliced) = splice(dir.path(), &source, 2.0 + overlap_s, SpliceAt { start_s, end_s: None, overlap_s });
         assert_eq!(spliced.seams, [frame as u32], "{name}");
-        assert_eq!((spliced.video.fps_num, spliced.video.fps_den), (was.fps_num, was.fps_den), "{name}");
+        let (now, exact) = (&spliced.video, file.ends_with("mp4"));
+        assert!(!exact || (now.fps_num, now.fps_den) == (was.fps_num, was.fps_den), "{name}: {now:?}");
+        assert!((now.fps() - was.fps()).abs() < 0.01, "{name}: {} fps", now.fps());
         let end = spliced.video.duration_secs.unwrap();
         assert!((end - start_s - 2.0).abs() < 0.05, "{name}: {end} s");
         let made = frames(&source, &out);
-        assert!((made.len() as f64 - (start_s + 2.0) * was.fps()).abs() <= 1.0, "{name}: {} frames", made.len());
+        assert!(made.len().abs_diff(((start_s + 2.0) * was.fps()).round() as usize) <= 1, "{name}: {} frames", made.len());
         for (i, (off, mean)) in made.into_iter().enumerate() {
             assert_eq!(red(mean), i >= frame, "{name}: frame {i} is {mean:?}");
             assert!(i >= frame || off < 1.5, "{name}: frame {i} is {off} off the source's");
         }
-        let off = off_sound(&out);
+        // Milliseconds are too coarse to place a sound by.
+        let off = if exact { off_sound(&out) } else { 0.0 };
         assert!(off < 0.05, "{name}: its sound is {off} off");
     }
+}
+
+/// The most memory an FFmpeg that `work` starts holds, in KB: the kernel's own high-water mark.
+#[cfg(target_os = "linux")]
+fn peak_kb(work: impl FnOnce() + Send) -> u64 {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let working = scope.spawn(move || {
+            tell.send(std::fs::canonicalize("/proc/thread-self").unwrap().join("children")).unwrap();
+            work();
+        });
+        let (children, mut peak) = (told.recv().unwrap(), 0);
+        while !working.is_finished() {
+            for child in std::fs::read_to_string(&children).unwrap().split_whitespace() {
+                let status = std::fs::read_to_string(format!("/proc/{child}/status")).unwrap_or_default();
+                // Until it is FFmpeg, a child has this process's memory.
+                let Some(status) = status.strip_prefix("Name:\tffmpeg\n") else { continue };
+                let held = status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.parse().ok());
+                peak = peak.max(held.unwrap_or(0));
+            }
+            std::thread::yield_now();
+        }
+        working.join().unwrap();
+        peak
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_retake_late_in_a_long_clip_holds_no_more_frames_than_an_early_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = clip(dir.path(), "source.mp4", &Clip { size: "640x360", seconds: 40.0, channels: 0, ..HD });
+    let peak = |start_s: f64| {
+        let part = part(dir.path(), 2.0, start_s);
+        let at = SpliceAt { start_s, end_s: Some(start_s + 2.0), overlap_s: 0.0 };
+        peak_kb(|| drop(splice_video(&source, &part, &dir.path().join("out.mp4"), at).unwrap()))
+    };
+    let (early, late) = (peak(2.0), peak(36.0));
+    let frame = 640 * 360 * 3 / 2 / 1024;
+    assert!(early > 0 && late < early + 100 * frame, "{early} KB, then {late} KB: {} frames more", late.saturating_sub(early) / frame);
 }
 
 /// A phone's clip: its frames come unevenly, and slow down in the dark.
