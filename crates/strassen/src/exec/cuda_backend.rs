@@ -804,9 +804,15 @@ mod graph_lease_tests {
             plan_layout_digest: layout_a,
             arena_va: 0x1000,
             pinned_vas: BTreeMap::new(),
+            places: Places::new(),
+            #[cfg(feature = "cuda")]
+            sites: None,
             lease,
+            bytes: 0,
+            #[cfg(feature = "cuda")]
+            _counted: None,
             last_touch: 0,
-        });
+        }, u64::MAX);
         let empty = BTreeMap::new();
         assert_eq!(
             cache.replayable_slot(fp, layout_a, 0x1000, &empty, |l| table.is_lease_live(l)),
@@ -3293,9 +3299,6 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err("cuda_graph_replay_sync", 0, e))?;
                 }
                 if let Some(state) = self.cuda_state.as_mut() {
-                    if state.warm_graph_fast_paths.len() >= DEFAULT_MAX_CAPTURED_PLANS {
-                        state.warm_graph_fast_paths.clear();
-                    }
                     let entry = Self::build_warm_graph_fast_entry(
                         graph,
                         plan,
@@ -3382,7 +3385,8 @@ impl LiveExecBackend {
                                     )
                                 };
                                 match end_res {
-                                    Ok(source) => {
+                                    Ok((source, counted)) => {
+                                        let limit = self.memory_limit().unwrap_or(u64::MAX);
                                         let cuda = self.engine.cuda_inner().map_err(|e| {
                                             map_strassen_err("cuda_graph_sync", 0, e)
                                         })?;
@@ -3400,17 +3404,18 @@ impl LiveExecBackend {
                                                     places,
                                                     sites: trace.map(|t| t.into_sites(source)),
                                                     lease: slot_lease,
+                                                    bytes: counted.bytes(),
+                                                    _counted: Some(counted),
                                                     last_touch: 0,
                                                 },
+                                                limit / GRAPHS_PART_OF_MEMORY,
                                             );
                                             if !evicted.is_empty() {
                                                 self.engine.destroy_graph_slots(&evicted);
                                             }
-                                            if state.warm_graph_fast_paths.len()
-                                                >= DEFAULT_MAX_CAPTURED_PLANS
-                                            {
-                                                state.warm_graph_fast_paths.clear();
-                                            }
+                                            state.warm_graph_fast_paths.retain(|&of, _| {
+                                                state.captured_plans.is_fingerprint_live(of, |_| true)
+                                            });
                                             let entry = Self::build_warm_graph_fast_entry(
                                                 graph,
                                                 plan,
@@ -10261,7 +10266,7 @@ impl LiveExecBackend {
     pub fn alloc_zeroed_tensor_to_grow(
         &mut self,
         desc: TensorDesc,
-        reserve: u64,
+        #[allow(unused_variables)] reserve: u64,
     ) -> Result<DeviceTensorId, ExecError> {
         self.check_cuda_required("alloc_zeroed_tensor")?;
         let declared = desc

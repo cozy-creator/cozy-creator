@@ -3626,7 +3626,7 @@ impl CudaEngineInner {
         &self,
         slot: usize,
         cap_guard: Option<varena::CaptureGuard>,
-    ) -> std::result::Result<CapturedBlockGraph, CaptureSegmentError> {
+    ) -> std::result::Result<(CapturedBlockGraph, varena::CountedVram), CaptureSegmentError> {
         self.capturing.store(false, Ordering::Release);
         let graph_res = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -3636,42 +3636,28 @@ impl CudaEngineInner {
         // `cuGraphInstantiateWithParams` so `acquire_with_reclaim` can evict idle
         // stable-VA weight blocks if graph instantiation hits transient VRAM pressure.
         drop(cap_guard);
-        let graph = match graph_res {
-            Ok(g) => g,
-            Err((err, recoverable)) => {
-                return Err(
-                    if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
-                        CaptureSegmentError::RecoverableCapture(err)
-                    } else {
-                        CaptureSegmentError::Fatal(err)
-                    },
-                );
+        let classify = |(err, recoverable): (Error, bool)| {
+            if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
+                CaptureSegmentError::RecoverableCapture(err)
+            } else {
+                CaptureSegmentError::Fatal(err)
             }
         };
-        let exec = match graph.instantiate_with_reclaim() {
-            Ok(e) => e,
-            Err((err, recoverable)) => {
-                return Err(
-                    if recoverable && !err.is_device_fault() && !matches!(err, Error::Cancelled) {
-                        CaptureSegmentError::RecoverableCapture(err)
-                    } else {
-                        CaptureSegmentError::Fatal(err)
-                    },
-                );
-            }
+        let graph = graph_res.map_err(classify)?;
+        // The driver may take a graph's memory only when it is launched.
+        let make = || {
+            let exec = graph.instantiate_with_reclaim().map_err(classify)?;
+            let runtime = || self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            runtime().store_block_graph_exec(slot, exec);
+            let _replay_guard = self
+                .varena_device
+                .enter_replay(self.compute_stream.as_u64())
+                .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?;
+            runtime().launch_block_graph(slot).map_err(CaptureSegmentError::Fatal)
         };
-        {
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt.store_block_graph_exec(slot, exec);
-        }
-        let _replay_guard = self
-            .varena_device
-            .enter_replay(self.compute_stream.as_u64())
-            .map_err(|e| CaptureSegmentError::Fatal(map_varena_err(e)))?;
-        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        rt.launch_block_graph(slot)
-            .map_err(CaptureSegmentError::Fatal)?;
-        Ok(graph)
+        let (made, counted) =
+            self.varena_device.count_external_vram(varena::ExternalVramKind::GraphExec, make);
+        made.map(|()| (graph, counted))
     }
 
     /// Reads the nodes of what is captured on this engine's streams, if the driver can say.

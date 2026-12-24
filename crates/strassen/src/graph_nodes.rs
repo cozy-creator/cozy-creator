@@ -249,7 +249,7 @@ mod tests {
         for other in [other_kernel, other_order, one_less] {
             assert!(!old.can_become(&stretch(&other, &[0], 4)));
         }
-        let fill = |height, value| Launch::Fill([1, 0, value | 4 << 32, 16, height]);
+        let fill = |height, value: u64| Launch::Fill([1, 0, value | 4 << 32, 16, height]);
         assert!(fill(1, 0).can_become(&fill(1, 7)));
         assert!(!fill(2, 0).can_become(&fill(2, 7)));
         assert!(!fill(1, 0).can_become(&kernel(1, &[])));

@@ -287,7 +287,7 @@ impl LiveExecBackend {
         let left = match kept {
             Some(state) => {
                 captured.places = places;
-                state.captured_plans.insert(captured)
+                state.captured_plans.insert(captured, u64::MAX)
             }
             None => vec![captured.lease],
         };

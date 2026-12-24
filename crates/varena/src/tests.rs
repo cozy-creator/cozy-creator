@@ -1830,6 +1830,20 @@ fn var048_per_stream_capture_isolation_lookahead_join_and_toctou_close() {
 }
 
 #[test]
+fn what_the_driver_takes_counts_until_it_is_given_back() {
+    let backend = Arc::new(MockBackend::new(0, 24 * GIB, 250 * MIB));
+    let mgr = GpuMemoryManager::with_backend(backend.clone());
+    mgr.set_vram_cap(Some(6 * GIB));
+    let usable = mgr.usable_capacity_bytes();
+    let make = || backend.set_extra_driver_used_bytes(6 * MIB);
+    let ((), counted) = mgr.count_external_vram(ExternalVramKind::GraphExec, make);
+    assert_eq!(counted.bytes(), (6 * MIB) as u64);
+    assert_eq!(mgr.usable_capacity_bytes(), usable - 6 * MIB);
+    drop(counted);
+    assert_eq!(mgr.usable_capacity_bytes(), usable);
+}
+
+#[test]
 fn var048_ensure_free_vram_obeys_vram_cap_and_measured_baseline_replaces_fallback() {
     // 1. Measured baseline overhead replaces hardcoded 384 MiB fallback with measured + 192 MiB slack!
     {

@@ -78,7 +78,7 @@ pub use weights::{
 pub mod manager;
 #[cfg(feature = "cuda")]
 pub use manager::{
-    AdaptiveOp, CaptureGuard, ExternalVramKind, GpuMemoryManager, NcclPinnedRangeGuard,
+    AdaptiveOp, CaptureGuard, CountedVram, ExternalVramKind, GpuMemoryManager, NcclPinnedRangeGuard,
     OwnerHandle, ProtectedRegionsGuard, ReclaimProtect, ReclaimProtectGuard, ReclaimReport,
     ReclaimRung, RegionId, ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats,
     nvml_process_used_bytes, protect_reclaim_regions, run_adaptive,
