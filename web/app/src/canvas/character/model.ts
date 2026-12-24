@@ -5,7 +5,7 @@ export interface CharacterTake {
   /** Project image digests. A take pins both sheets together. */
   body: string
   face: string
-  evidence?: import("./references").ViewEvidence[]
+  evidence?: unknown[]
   sources?: string[]
   runIds?: string[]
   description: string
