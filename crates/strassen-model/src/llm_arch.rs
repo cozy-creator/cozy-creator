@@ -515,6 +515,7 @@ mod tests {
         forward: dummy_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     struct FakeArchSpec;

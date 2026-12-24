@@ -13,9 +13,9 @@
 //! `1q`/`llm`) with zero multi-GB checkpoint dependencies.
 //!
 //! Usage:
-//!   `cargo run --release -p strassen --features cuda --example cr434_gpu_conformance -- --require-cuda`
-//!   `cargo run -p strassen --example cr434_gpu_conformance -- --cpu --out /tmp/smoke.json`
-//!   `cargo run --release -p strassen --features cuda --example cr434_gpu_conformance -- --require-cuda --case lanes,capture_replay --ranks 1`
+//!   `cargo run --release -p strassen --features cuda,test-hooks --example cr434_gpu_conformance -- --require-cuda`
+//!   `cargo run -p strassen --features test-hooks --example cr434_gpu_conformance -- --cpu --out /tmp/smoke.json`
+//!   `cargo run --release -p strassen --features cuda,test-hooks --example cr434_gpu_conformance -- --require-cuda --case lanes,capture_replay --ranks 1`
 
 #![forbid(unsafe_code)]
 
@@ -7201,6 +7201,7 @@ mod author_prelude_pkg {
         forward: mini_lm_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     pub(super) fn mini_lm_forward<'g>(
