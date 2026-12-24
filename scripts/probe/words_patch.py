@@ -13,6 +13,12 @@ sub("                    HostBridgeMsg::Event(WasmHostEvent::Log { level, msg })
                         static FAULTED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
                         let mark = std::path::PathBuf::from(format!("/tmp/faulted-{fault}"));
                         let first = { let mut had = FAULTED.lock().unwrap(); let first = !had.contains(&fault) && !mark.exists(); had.push(fault); first };
+                        // "THINK <k>": it thinks k marked words first.
+                        let thoughts = msg.rfind("THINK ").and_then(|at| msg[at + 6..].split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).unwrap_or(0);
+                        for i in 0..thoughts {
+                            if let Err(err) = send_committed_text_delta(&mut *writer, &request_id, "text", 0, 0, "thinking", i + 1, i * 8, &format!("zq{i:05} ")) { io_err = Some(err); break; }
+                            std::thread::sleep(Duration::from_millis(ms));
+                        }
                         for i in 0..pieces {
                             if i == fault && first { let _ = std::fs::write(&mark, ""); faulted = true; break; }
                             if cancel_flag.load(Ordering::Acquire) { break; }
