@@ -100,7 +100,7 @@ pub trait WarmCacheValue {
         None
     }
 
-    /// Whether it keeps weights in the computer's RAM while its model is on the GPU (cr-514).
+    /// Whether it keeps anything in the computer's RAM while its model is on the GPU (cr-514).
     fn keeps_host_ram(&self) -> bool {
         false
     }
@@ -1199,9 +1199,9 @@ impl WarmCacheValue for WarmRunner {
     }
 
     fn keeps_host_ram(&self) -> bool {
-        let lora_bytes = match self {
-            Self::Entrypoint(s) => s.lora_host_bytes(),
-            Self::LlmWorker(w) => w.lora_host_bytes(),
+        let keeps = match self {
+            Self::Entrypoint(s) => s.keeps_host_ram(),
+            Self::LlmWorker(w) => w.keeps_host_ram(),
         };
         #[cfg(feature = "cuda")]
         let shares = |gpu: i32| {
@@ -1211,7 +1211,7 @@ impl WarmCacheValue for WarmRunner {
         // Metal: always.
         #[cfg(not(feature = "cuda"))]
         let shares = |_: i32| true;
-        lora_bytes > 0
+        keeps
             || self
                 .engines()
                 .iter()

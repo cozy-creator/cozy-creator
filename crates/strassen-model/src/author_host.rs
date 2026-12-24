@@ -1346,9 +1346,13 @@ impl HostAuthorSession {
         self.resident_pinned_bytes_atomic.load(Ordering::Acquire)
     }
 
-    /// What the weights a LoRA was worked into take of the computer's RAM.
-    pub fn lora_host_bytes(&self) -> usize {
-        self.baked_cache.stats().current_bytes
+    /// Whether it keeps anything in the computer's RAM besides the GPU (cr-514): the state of earlier
+    /// chats moved off a full card, a LoRA, or the weights one was worked into.
+    pub fn keeps_host_ram(&self) -> bool {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.tensor_store().host_ram_tier_bytes() > 0
+            || !self.store.adapter_names().is_empty()
+            || self.baked_cache.stats().current_bytes > 0
     }
 
     /// True if this session currently holds resident pinned weights on the GPU.
@@ -3269,6 +3273,18 @@ mod tests {
         );
         assert_eq!(host.resident_pinned_weight_count(), pinned_count_before - 1);
         assert!(host.resident_pinned_bytes() > 0 && host.resident_pinned_bytes() < pinned_before);
+
+        // A full card moves the chat's state into the computer's RAM, and the model says so (cr-514).
+        run_reusable_turn(&mut host, &mut ctx);
+        assert!(!host.keeps_host_ram());
+        {
+            let mut session = host.session.lock().unwrap();
+            let full = session.tensor_store().resident_tensor_bytes();
+            session.backend_mut().config_mut().oom_limit_bytes = Some(full);
+            let one = TensorDesc::contiguous([1], DType::F32);
+            session.import_tensor(one, &[0; 4]).unwrap();
+        }
+        assert!(host.keeps_host_ram());
     }
 
     #[test]
@@ -3466,7 +3482,9 @@ mod tests {
             1.0,
             vec![layer],
         )));
+        assert!(!host.keeps_host_ram());
         host.push_adapter("boost", loras).unwrap();
+        assert!(host.keeps_host_ram());
         let boosted = host
             .run_request(&mut ctx, 4, |req| {
                 Box::pin(async move {

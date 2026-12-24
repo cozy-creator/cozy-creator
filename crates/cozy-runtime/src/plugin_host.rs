@@ -1111,10 +1111,10 @@ impl WarmEntrypointSession {
         Some(self.host.has_mapped_gpu_weights())
     }
 
-    /// What the weights a LoRA was worked into take of the computer's RAM.
+    /// Whether it keeps anything in the computer's RAM besides the GPU.
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    pub(crate) fn lora_host_bytes(&self) -> usize {
-        self.host.lora_host_bytes()
+    pub(crate) fn keeps_host_ram(&self) -> bool {
+        self.host.keeps_host_ram()
     }
 
     /// Resident GPU weight bytes currently held by this session on `dev` (covering both
