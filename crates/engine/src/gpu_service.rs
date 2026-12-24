@@ -5014,6 +5014,7 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: record.invocation.verify_plan,
+            resume_checkpoint: None,
         };
 
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
@@ -5284,6 +5285,7 @@ impl Pool {
                 &device_executor::Outcome {
                     terminal: terminal.into(), origin: reply.origin.clone(),
                     code: reply.code.clone(), message: reply.detail.clone(), traceback: reply.traceback.clone(),
+                    paused_checkpoint: None,
                 },
                 &stderr_tail(), "",
             );
@@ -5986,6 +5988,7 @@ impl Pool {
                     code: prepared.code.clone(),
                     message: prepared.detail.clone(),
                     traceback: prepared.traceback.clone(),
+                    paused_checkpoint: None,
                 },
                 "",
             );
@@ -6130,6 +6133,7 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
             verify_plan: record.invocation.verify_plan,
+            resume_checkpoint: None,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
@@ -6341,6 +6345,7 @@ impl Pool {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
+                    resume_checkpoint: None,
                 },
                 slab_lease: None,
                 load_only: true,
@@ -8506,6 +8511,7 @@ mod option_b_pool_tests {
                 code: CUDA_CONTEXT_POISONED_CODE.into(),
                 message: "verbatim fault".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8521,6 +8527,7 @@ mod option_b_pool_tests {
                 code: "execution_failed".into(),
                 message: "flux-2 execution failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8536,6 +8543,7 @@ mod option_b_pool_tests {
                 code: "device_out_of_memory".into(),
                 message: "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY (CUresult 2)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8551,6 +8559,7 @@ mod option_b_pool_tests {
                 code: "text_encoder_failed".into(),
                 message: "text encoder failed: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -8568,6 +8577,7 @@ mod option_b_pool_tests {
                 code: "invalid_input".into(),
                 message: "bad prompt: CUDA_ERROR_ILLEGAL_ADDRESS (CUresult 700)".into(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             ..Frame::default()
         };
@@ -9269,7 +9279,7 @@ mod option_b_pool_tests {
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                                 let _ = send(&executor_api::Frame {
                                     reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
-                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
                                     result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
                                     ..Default::default()
                                 });
@@ -9411,10 +9421,10 @@ mod option_b_pool_tests {
                                 append(ALPHA_CANARY);
                                 let body = br#"{"outputs":{}}"#;
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
-                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default() });
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default() });
                             }
                             executor_api::Command::Invoke(inv) if inv.construction == "c-klein-silent-refusal" => {
-                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "unresolved_plan_unknowns".into(), message: "klein admission refused: 2 unknowns".into(), traceback: String::new() }), ..Default::default() });
+                                let _ = send(&executor_api::Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(executor_api::Outcome { terminal: "refused".into(), origin: "runtime".into(), code: "unresolved_plan_unknowns".into(), message: "klein admission refused: 2 unknowns".into(), traceback: String::new(), paused_checkpoint: None }), ..Default::default() });
                             }
                             _ => {}
                         }
@@ -9535,7 +9545,7 @@ mod option_b_pool_tests {
                                 let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                                 let _ = send(&executor_api::Frame {
                                     reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true,
-                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                    outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
                                     result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }),
                                     ..Default::default()
                                 });
@@ -9785,7 +9795,7 @@ mod option_b_pool_tests {
                             let _ = fs::write(inv.spool.join(device_executor::RESULT_DOCUMENT), body);
                             let _ = send(&executor_api::Frame {
                                 reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, resident_models: Some(res),
-                                outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+                                outcome: Some(executor_api::Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
                                 result_ref: Some(executor_api::ResultRef { digest: format!("sha256:{}", tensorfs::sha256::hex_digest(body)), length: body.len() as u64 }), ..Default::default()
                             });
                         }

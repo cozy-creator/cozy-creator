@@ -154,6 +154,7 @@ struct YieldState {
 pub struct StepYieldGate {
     world_size: AtomicUsize,
     yield_requested: AtomicBool,
+    clean_yield_requested: AtomicBool,
     state: Mutex<YieldState>,
     cv: Condvar,
 }
@@ -188,6 +189,7 @@ impl StepYieldGate {
         Self {
             world_size: AtomicUsize::new(world_size.max(1)),
             yield_requested: AtomicBool::new(false),
+            clean_yield_requested: AtomicBool::new(false),
             state: Mutex::new(YieldState {
                 phase: WorkerPhase::Running,
                 pending_requests: 0,
@@ -508,6 +510,20 @@ impl StepYieldGate {
         self.yield_requested.load(Ordering::Acquire)
     }
 
+    /// Lock-free cooperative request to pause the active invocation at its next natural step
+    /// boundary and exit cleanly with `Outcome.terminal == "paused"` (`cr-497`).
+    #[inline]
+    pub fn request_clean_yield(&self) {
+        self.clean_yield_requested.store(true, Ordering::Release);
+    }
+
+    /// Lock-free check (`1` atomic load) whether a clean step-boundary pause has been requested
+    /// (`cr-497`).
+    #[inline]
+    pub fn is_clean_yield_requested(&self) -> bool {
+        self.clean_yield_requested.load(Ordering::Acquire)
+    }
+
     /// Snapshot current coordination & telemetry counters.
     pub fn stats(&self) -> StepYieldStats {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -531,6 +547,7 @@ impl StepYieldGate {
         }
         self.yield_requested
             .store(state.pending_requests > 0, Ordering::Release);
+        self.clean_yield_requested.store(false, Ordering::Release);
         self.cv.notify_all();
     }
 
@@ -542,6 +559,7 @@ impl StepYieldGate {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = true;
         self.yield_requested.store(false, Ordering::Release);
+        self.clean_yield_requested.store(false, Ordering::Release);
         self.cv.notify_all();
     }
 
@@ -1739,5 +1757,27 @@ mod tests {
                 eta_ms: 1800,
             }
         );
+    }
+
+    #[test]
+    fn clean_yield_flag_is_independent_of_legacy_parking_and_resets_cleanly() {
+        let gate = StepYieldGate::new_arc();
+        assert!(!gate.is_clean_yield_requested());
+        assert!(!gate.is_yield_requested());
+
+        gate.request_clean_yield();
+        assert!(gate.is_clean_yield_requested());
+        assert!(
+            !gate.is_yield_requested(),
+            "clean yield must not trigger legacy parking path"
+        );
+
+        gate.reset();
+        assert!(!gate.is_clean_yield_requested());
+
+        gate.request_clean_yield();
+        assert!(gate.is_clean_yield_requested());
+        gate.cancel();
+        assert!(!gate.is_clean_yield_requested());
     }
 }

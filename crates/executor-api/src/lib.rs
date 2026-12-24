@@ -251,6 +251,9 @@ pub enum Command {
     PrepareRequest(PrepareRequest),
     /// Discard a queued preparation; consumed out of band, without a reply.
     Cancel(Cancel),
+    /// Cooperative request to pause an active invocation at its next natural step boundary
+    /// and exit cleanly with `Outcome.terminal == "paused"` (`cr-497`).
+    Yield(Yield),
     Invoke(Box<Invoke>),
     /// Warming: the loaded construction's models at `level`, nothing run.
     Map(Map),
@@ -308,12 +311,13 @@ pub enum Command {
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 23] = [
+    pub const NAMES: [&'static str; 24] = [
         "hello",
         "start",
         "load",
         "prepare_request",
         "cancel",
+        "yield",
         "invoke",
         "map",
         "preview",
@@ -348,6 +352,7 @@ impl Command {
             "load" => Command::Load(Box::new(one(fields)?)),
             "prepare_request" => Command::PrepareRequest(one(fields)?),
             "cancel" => Command::Cancel(one(fields)?),
+            "yield" => Command::Yield(one(fields)?),
             "invoke" => Command::Invoke(Box::new(one(fields)?)),
             "map" => Command::Map(one(fields)?),
             "preview" => Command::Preview(one(fields)?),
@@ -378,6 +383,7 @@ impl Command {
             Self::Load(_) => "load",
             Self::PrepareRequest(_) => "prepare_request",
             Self::Cancel(_) => "cancel",
+            Self::Yield(_) => "yield",
             Self::Invoke(_) => "invoke",
             Self::Map(_) => "map",
             Self::Preview(_) => "preview",
@@ -568,6 +574,18 @@ pub struct Prewarm {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cancel {
     pub request_id: String,
+}
+
+/// Cooperative request to pause an active invocation at its next natural step boundary
+/// and exit cleanly with `Outcome.terminal == "paused"` (`cr-497`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Yield {
+    pub request_id: String,
+    /// Optional monotonic attempt fencing ID matching [`Invoke::attempt_id`].
+    /// When present, prevents a late `Yield` from attempt `N` from falsely pausing a resumed
+    /// attempt `N + 1` that reuses the same `request_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<AttemptId>,
 }
 
 /// Request the gang's rank-0 worker to mint an NCCL unique ID (`cl-1444`, Owner decision D2).
@@ -826,6 +844,10 @@ pub struct Invoke {
     /// plan drift or verifier build error instead of logging in `ObserveOnly` mode.
     #[serde(default, skip_serializing_if = "is_false")]
     pub verify_plan: bool,
+    /// Optional host checkpoint file produced by a prior paused invocation (`cr-497`).
+    /// When `Some(path)`, rank 0 skips front-end encoding and resumes from `next_step`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_checkpoint: Option<PathBuf>,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -1218,8 +1240,16 @@ pub struct ResultRef {
     pub length: u64,
 }
 
-/// An invocation's typed outcome: its terminal, origin, code and message.
+/// Compact step-boundary checkpoint emitted when `Outcome.terminal == "paused"` (`cr-497`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PausedCheckpoint {
+    pub path: PathBuf,
+    pub next_step: u32,
+    pub total_steps: u32,
+}
+
+/// An invocation's typed outcome: its terminal, origin, code and message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     pub terminal: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1231,6 +1261,9 @@ pub struct Outcome {
     /// The raising traceback of a failed invocation (diagnostics, never a terminal field).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub traceback: String,
+    /// Compact step-boundary checkpoint emitted when `terminal == "paused"` (`cr-497`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_checkpoint: Option<PausedCheckpoint>,
 }
 
 /// One file of the invoke's result, by field path (`output_id`): its spool handle, kind and size.
@@ -2000,6 +2033,7 @@ mod tests {
                 code: String::new(),
                 message: String::new(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             result_ref: Some(ResultRef {
                 digest: "sha256:abcd".into(),
@@ -2182,14 +2216,102 @@ mod tests {
 
     #[test]
     fn option_b_nccl_preemption_commands_and_legacy_removals_roundtrip() {
-        // Legacy multi-lane / yield / external_gpus commands are retired and decode as unknown.
-        for legacy_cmd in ["open_lane", "external_gpus", "yield", "resume"] {
+        // Legacy multi-lane / external_gpus / resume commands are retired and decode as unknown.
+        for legacy_cmd in ["open_lane", "external_gpus", "resume"] {
             let wire = format!(r#"{{"cmd":"{legacy_cmd}"}}"#);
             assert!(
                 Command::decode(wire.as_bytes()).is_err(),
                 "retired command `{legacy_cmd}` must be refused"
             );
         }
+
+        // `Command::Yield` (`cr-497`) round-trips cleanly with and without `attempt_id`.
+        let y = Command::Yield(Yield {
+            request_id: "req-pause-1".into(),
+            attempt_id: Some(AttemptId(2)),
+        });
+        assert_eq!(y.name(), "yield");
+        assert!(Command::NAMES.contains(&"yield"));
+        let y_wire = serde_json::to_vec(&y).unwrap();
+        assert!(matches!(
+            Command::decode(&y_wire).unwrap(),
+            Command::Yield(Yield {
+                ref request_id,
+                attempt_id: Some(AttemptId(2)),
+            }) if request_id == "req-pause-1"
+        ));
+        let y_unscoped = Command::Yield(Yield {
+            request_id: "req-pause-legacy".into(),
+            attempt_id: None,
+        });
+        let y_unscoped_str = serde_json::to_string(&y_unscoped).unwrap();
+        assert!(!y_unscoped_str.contains("attempt_id"));
+        assert!(matches!(
+            Command::decode(y_unscoped_str.as_bytes()).unwrap(),
+            Command::Yield(Yield {
+                ref request_id,
+                attempt_id: None,
+            }) if request_id == "req-pause-legacy"
+        ));
+
+        // `Invoke.resume_checkpoint` defaults to `None` (omitted on wire) and round-trips `Some(path)`.
+        let inv_no_ckpt = Command::decode(
+            br#"{"cmd":"invoke","request_id":"r-fresh","construction":"c","entrypoint":"e","spool":"/tmp/s"}"#,
+        )
+        .unwrap();
+        match &inv_no_ckpt {
+            Command::Invoke(inv) => {
+                assert_eq!(inv.resume_checkpoint, None);
+                assert!(!serde_json::to_string(&inv_no_ckpt).unwrap().contains("resume_checkpoint"));
+            }
+            other => panic!("expected Invoke, got {other:?}"),
+        }
+        let inv_with_ckpt = Command::decode(
+            br#"{"cmd":"invoke","request_id":"r-res","construction":"c","entrypoint":"e","spool":"/tmp/s","resume_checkpoint":"/tmp/s/step_checkpoint.bin"}"#,
+        )
+        .unwrap();
+        match &inv_with_ckpt {
+            Command::Invoke(inv) => {
+                assert_eq!(
+                    inv.resume_checkpoint,
+                    Some(PathBuf::from("/tmp/s/step_checkpoint.bin"))
+                );
+                let reencoded = serde_json::to_vec(&inv_with_ckpt).unwrap();
+                assert!(matches!(
+                    Command::decode(&reencoded).unwrap(),
+                    Command::Invoke(d) if d.resume_checkpoint == Some(PathBuf::from("/tmp/s/step_checkpoint.bin"))
+                ));
+            }
+            other => panic!("expected Invoke, got {other:?}"),
+        }
+
+        // `Outcome` paused checkpoint round-trips inside `Frame` via wire helpers and omits when `None`.
+        let paused_frame = Frame {
+            reply: "invoke".into(),
+            ok: true,
+            request_id: "req-pause-1".into(),
+            quiescent: true,
+            outcome: Some(Outcome {
+                terminal: "paused".into(),
+                paused_checkpoint: Some(PausedCheckpoint {
+                    path: PathBuf::from("/tmp/spool/step_checkpoint.bin"),
+                    next_step: 3,
+                    total_steps: 20,
+                }),
+                ..Outcome::default()
+            }),
+            ..Frame::default()
+        };
+        let mut wire_buf = Vec::new();
+        write_frame(&mut wire_buf, &paused_frame).unwrap();
+        let raw_paused = read_frame(Cursor::new(wire_buf)).unwrap().unwrap();
+        let dec_paused: Frame = serde_json::from_slice(&raw_paused).unwrap();
+        assert_eq!(dec_paused.outcome, paused_frame.outcome);
+        let follower_paused = Outcome {
+            terminal: "paused".into(),
+            ..Outcome::default()
+        };
+        assert!(!serde_json::to_string(&follower_paused).unwrap().contains("paused_checkpoint"));
 
         let gang = vec![PhysicalGpuId::new("GPU-1"), PhysicalGpuId::new("GPU-2")];
         let mint = Command::MintNcclUniqueId(MintNcclUniqueId { comm_id: 91, gang_gpus: gang.clone(), comm_generation: 7, worker_incarnation: 3 });

@@ -96,6 +96,15 @@ pub(crate) fn map_author_error(err: AuthorError) -> ModelError {
         AuthorError::Cancelled
         | AuthorError::Exec(ExecError::Cancelled)
         | AuthorError::Strassen(strassen::Error::Cancelled) => ModelError::Cancelled,
+        AuthorError::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+        } => ModelError::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+        },
         // Child-local cancel MUST NOT be conflated with parent request cancellation (R-A S9).
         AuthorError::ChildCancelled { call_index } => {
             ModelError::Execution(format!("child operation {call_index} cancelled"))
@@ -2448,6 +2457,8 @@ impl HostAuthorSession {
         let process_group = ctx.process_group().cloned();
         let raw_request_id = ctx.invoke_meta().request_id.clone();
         let authority_scope = ctx.invoke_meta().authority_scope.clone();
+        let resume_checkpoint = ctx.invoke_meta().resume_checkpoint.clone();
+        let pause_checkpoint_path = ctx.invoke_meta().pause_checkpoint_path.clone();
         let text_output_field = ctx
             .run_meta()
             .text_output_field
@@ -2624,6 +2635,12 @@ impl HostAuthorSession {
             if let Some(gate) = yield_gate {
                 host = host.with_yield_gate(gate);
             }
+            if let Some(ckpt) = resume_checkpoint {
+                host = host.with_resume_checkpoint(ckpt);
+            }
+            if let Some(path) = pause_checkpoint_path {
+                host = host.with_pause_checkpoint_path(path);
+            }
 
             if wants_previews {
                 host = host.with_preview_sink(move |artifact, store| {
@@ -2695,7 +2712,9 @@ impl HostAuthorSession {
             };
             drop(host);
 
-            if out.is_ok() {
+            let clean_exit =
+                out.is_ok() || matches!(out, Err(AuthorError::Paused { .. }));
+            if clean_exit {
                 sess_guard.settle_request_keep_warm();
             } else {
                 sess_guard.drain_ephemeral_keep_pinned();
@@ -2704,7 +2723,7 @@ impl HostAuthorSession {
             let kernels = sess_guard.executed_kernels().clone();
             let pinned_end = sess_guard.backend().resident_pinned_bytes();
             self.sync_residency_atomics_locked(&sess_guard);
-            if adapter_switched && out.is_err() {
+            if adapter_switched && !clean_exit {
                 let _ = self.store.remove_adapter(CTX_LORA_ADAPTER_NAME);
                 sess_guard.rebind_weights(Arc::clone(&self.store));
                 self.sync_residency_atomics_locked(&sess_guard);
@@ -2712,7 +2731,7 @@ impl HostAuthorSession {
             (out, collected, plan_peak, kernels, pinned_end)
         };
 
-        if adapter_switched && res.is_err() {
+        if adapter_switched && res.is_err() && !matches!(res, Err(AuthorError::Paused { .. })) {
             self.active_adapter_fingerprint = Some([0u8; 32]);
         }
         self.last_executed_kernels = executed_kernels;
@@ -3287,6 +3306,8 @@ mod tests {
             operation_package: Some("_/probe".into()),
             operation_name: Some("generate".into()),
             authority_scope: None,
+            resume_checkpoint: None,
+            pause_checkpoint_path: None,
         });
         let mut host = HostAuthorSession::open_inner(&ctx, Arc::clone(&store), false).unwrap();
 
