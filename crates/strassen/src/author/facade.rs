@@ -1368,6 +1368,21 @@ pub trait RequestHost {
     fn may_have_room_now(&self) -> bool {
         true
     }
+    /// What one model and its conversation could have of the card at most, whatever holds it now.
+    /// `None`: this host has none.
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there,
+    /// and with as few at a time as it can run with.
+    fn step_bytes(&self, _graph: &OpGraph) -> AuthorResult<(u64, u64)> {
+        Ok((0, 0))
+    }
+    /// How many tokens a conversation can have here, by the model that reads it: worked out once.
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        None
+    }
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
     fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
@@ -3271,6 +3286,14 @@ impl<'r> Request<'r> {
             model,
             opts,
         )
+    }
+
+    /// How many tokens the conversation in `s`, which `model` just answered, can grow to on this
+    /// machine: what the model can read, or less where the card would run out first. Counted is all
+    /// the card could give it, since what other models and conversations hold makes room. A longer
+    /// one may still be read with the weights streamed, which is many times slower.
+    pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<usize>> {
+        crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model)
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
@@ -7147,6 +7170,19 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let eff = hw.effective_cap_bytes();
         (eff > 0).then(|| eff.saturating_sub(pinned))
+    }
+
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        self.session.backend().engine().model_ceiling_bytes()
+    }
+
+    fn step_bytes(&self, graph: &OpGraph) -> AuthorResult<(u64, u64)> {
+        self.session.step_bytes(graph)
+    }
+
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        Some(self.session.lm_rooms())
     }
 
     fn is_handle_host_spilled(&self, handle_id: u64) -> bool {
