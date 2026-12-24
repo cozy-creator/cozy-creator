@@ -8077,7 +8077,7 @@ mod step_sync_tests {
     use crate::exec::HardwareBudget;
 
     fn test_session() -> AuthorSession {
-        let engine = Arc::new(crate::Engine::cpu(4));
+        let engine = crate::Engine::cpu(crate::SmArch::Sm120);
         let spec = RequestSpec::new(
             1,
             OperationId::new("test", "step_sync"),

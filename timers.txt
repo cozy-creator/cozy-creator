@@ -106,6 +106,7 @@ crates/cli/src/calcifer_client.rs | Client::wait_while_live | elapsed_cmp | dyn 
 crates/cli/src/calcifer_client.rs | Client::wait_while_live#2 | elapsed_cmp | dyn | n | progress report cadence while waiting for live Calcifer process
 crates/cli/src/calcifer_client.rs | Events::next | tokio::timeout | dyn | b | caller-specified wait bound on CLI event stream
 crates/cli/src/calcifer_client.rs | LogFollow::next | tokio::timeout | dyn | b | caller-specified wait bound on CLI log follow stream
+crates/cli/src/calcifer_client.rs | WorkflowEvents::next | tokio::timeout | dyn | b | SSE keepalive silence bound on CLI workflow event stream reconnect
 crates/cli/src/doctor.rs | silence | elapsed_cmp | dyn | n | doctor diagnostic silence measurement
 crates/cli/src/machine/end.rs | ended | tokio::sleep_until | dyn | n | poll cadence waiting for machine shutdown confirmation
 crates/cli/src/node/mod.rs | fetch_tool_expert | tokio::timeout | 2s | a | single-call best-effort tool expert fetch with fallback
