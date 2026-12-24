@@ -48,7 +48,7 @@ export function Did({ calls, working }: { calls: readonly Called[]; working: boo
   return (
     <ul className="chat-did">
       {calls.filter((call) => call.did).map((call) => <li key={call.id} data-failed={call.failed || undefined}>{call.did}</li>)}
-      {working && <li>Working…</li>}
+      {working && <li data-working>Working…</li>}
     </ul>
   )
 }
