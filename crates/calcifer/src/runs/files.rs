@@ -232,12 +232,43 @@ type Ranges = Vec<(u64, u64)>;
 static UPLOADS: LazyLock<Mutex<HashMap<(PathBuf, Digest), Begun>>> = LazyLock::new(Mutex::default);
 type Begun = (u64, Weak<Upload>);
 
+/// This computer's TensorFS store.
+#[cfg(not(test))]
+fn store_root() -> tensorfs::err::Result<PathBuf> {
+    tensorfs::home::resolve(None)
+}
+/// This computer's store is the user's, and one process has it at a time. So a test process uses the one in its own home if it was given
+/// one, else an empty one beside its binary, kept from other test processes by a lock.
+#[cfg(test)]
+fn store_root() -> tensorfs::err::Result<PathBuf> {
+    static OWN: LazyLock<(std::fs::File, PathBuf)> = LazyLock::new(|| {
+        let binary = std::env::current_exe().unwrap();
+        (0..).find_map(|n| {
+            let dir = binary.with_extension(format!("store-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let lock = std::fs::File::create(dir.join("lock")).unwrap();
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return None,
+                Err(std::fs::TryLockError::Error(error)) => panic!("{}: {error}", dir.display()),
+            }
+            let store = dir.join("store");
+            if store.exists() {
+                std::fs::remove_dir_all(&store).unwrap();
+            }
+            Some((lock, store))
+        }).unwrap()
+    });
+    let root = tensorfs::home::resolve(None)?;
+    Ok(if root.starts_with(std::env::temp_dir()) { root } else { OWN.1.clone() })
+}
+
 /// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active,
 /// or a standalone active [`StoreWriter`] kept alive for the lifetime of the returned handle. Waits while a machine
 /// that starts or stops takes the store or gives it back.
 pub(crate) fn store() -> Result<StoreHandle, Error> {
     if let Some(w) = shared_writer() { return Ok(StoreHandle::from_shared(w)); }
-    let root = tensorfs::home::resolve(None).map_err(|e| {
+    let root = store_root().map_err(|e| {
         Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {e}."))
     })?;
     let threaded = tokio::runtime::Handle::try_current()
@@ -360,7 +391,7 @@ pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
         if let Some(path) = held_in(&store, digest) {
             return Some(path);
         }
-        let default_root = tensorfs::home::resolve(None).ok()?;
+        let default_root = store_root().ok()?;
         let same_root = platform::durable::canonical(&default_root)
             .map_or_else(|_| store.root() == default_root.as_path(), |canon| store.root() == canon.as_path());
         if !same_root {
@@ -368,7 +399,7 @@ pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
         }
         return None;
     }
-    read_only_held(&tensorfs::home::resolve(None).ok()?, digest)
+    read_only_held(&store_root().ok()?, digest)
 }
 
 fn hold_with(handle: &StoreHandle, bytes: &[u8]) -> Result<Digest, Error> {

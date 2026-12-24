@@ -1297,18 +1297,25 @@ pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(
     Ok(())
 }
 
-/// A take is noted as sent just before its run is recorded: one without a run, when no walk is going, never was, and is owed again.
+/// A take is noted as sent just before its run is recorded, and the run's number is noted after. When no walk is going, one without a
+/// number has it written if its run was recorded, so that a cancel finds the run; else it was never sent, and is owed again.
 fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
     let folder = &store.project().folder;
-    let mut unsent = vec![];
+    let mut unnumbered = vec![];
     for (key, _) in folder.walk_now()?.pending.into_iter().filter(|(_, pending)| pending.run == 0) {
-        if store.keyed(&key).map_err(|e| Error::new(Kind::Unavailable, "project_journal", e.to_string()))?.is_none() {
-            unsent.push(key);
-        }
+        let run = store.keyed(&key).map_err(|e| Error::new(Kind::Unavailable, "project_journal", e.to_string()))?;
+        unnumbered.push((key, run.map(|run| run.number)));
     }
-    match unsent.is_empty() {
+    match unnumbered.is_empty() {
         true => Ok(()),
-        false => folder.update_walk(|walk| unsent.iter().for_each(|key| walk.owe_again(key))),
+        false => folder.update_walk(|walk| {
+            for (key, run) in &unnumbered {
+                match run {
+                    Some(number) => walk.sent_as(key, *number),
+                    None => walk.owe_again(key),
+                }
+            }
+        }),
     }
 }
 
@@ -7106,14 +7113,11 @@ impl Walk {
             }
         };
         crate::private_io::diagnose(&self.folder().dir, || format!("{key} ({name}) sent to {}: run {}", run.machine.as_deref().unwrap_or("-"), run.number));
-        // Lost with this computer's power, it is made again: the run is found under its key.
-        self.folder().note_walk(|walk| match walk.pending.get_mut(key) {
-            Some(pending) => {
-                pending.run = run.number;
-                walk.walk.runs.insert(run.number, None);
-            }
+        // Lost with this computer's power, it is noted again at the next start (`owe_unsent`).
+        self.folder().note_walk(|walk| match walk.pending.contains_key(key) {
+            true => walk.sent_as(key, run.number),
             // Canceled while its run was being made (`stop_jobs`): it ends at its machine, and nothing of it lands.
-            None => stopped = true,
+            false => stopped = true,
         })?;
         if stopped {
             self.host.api().calcifer.cancel(&run.id).map_err(|e| Error::new(Kind::Internal, "run_cancel", e.to_string()))?;
