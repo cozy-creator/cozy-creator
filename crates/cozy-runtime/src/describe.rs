@@ -400,10 +400,10 @@ mod tests {
 
         // Verify catalog parity for every built-in package registered in this runtime (ignoring
         // the newly stamped `schema_hash` field on registered `#[entrypoint]` functions), AND
-        // verify `publish_builtin_schema_hashes()` publishes the exact same `schema_hash`es onto
+        // verify `builtin_schema_hashes()` publishes the exact same `schema_hash`es onto
         // `api::builtins::BuiltinPackage::interface_value()` (`GEMINI-NEXT-11` §4 #6).
-        let published = crate::publish_builtin_schema_hashes();
-        assert!(published > 0, "publish_builtin_schema_hashes must register built-in ops");
+        let published = api::builtins::register_schema_hashes(crate::builtin_schema_hashes());
+        assert!(published > 0, "builtin_schema_hashes must register built-in ops");
         for got in packages {
             let pkg_id = got["interface"]["package"].as_str().expect("package id");
             let builtin = api::builtins::find(pkg_id)

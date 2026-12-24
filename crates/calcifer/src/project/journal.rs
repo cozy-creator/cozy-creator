@@ -366,7 +366,7 @@ impl ProjectStore {
         self.project.folder.journal_write(write)
     }
 
-    /// Non-fsync WAL commit for reconstructible UI metadata (`Folder::journal_write_ephemeral`).
+    /// Non-fsync WAL commit (`Folder::journal_write_ephemeral`).
     pub(crate) fn write_ephemeral<T>(&self, write: impl FnOnce(&Transaction<'_>) -> store::Result<T>) -> store::Result<T> {
         self.validate()?;
         self.project.folder.journal_write_ephemeral(write)

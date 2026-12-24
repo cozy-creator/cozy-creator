@@ -12,6 +12,9 @@ use std::{
 
 // Status observation cursor allocation, not a duration or liveness policy.
 const REVISION_WINDOW: u64 = 1 << 32;
+/// How far past its last kept revision a run goes on once its journal is opened again: a power loss may have cost it routine
+/// revisions its observers had read, each a window (`Engine::with_journal_coalesced`).
+const REOPENED: u64 = REVISION_WINDOW << 16;
 /// A root run's log keeps package log lines while it holds fewer lines than this and its
 /// records fit in the bytes (`Journal::append_package_log`).
 pub(crate) const PACKAGE_LOG_LINES: u64 = 512;
@@ -743,6 +746,7 @@ fn decoded_execution(value: &str) -> io::Result<Execution> {
         if record.id != id || record.invocation.local_private.is_none() || record.invocation.local_private != indexed {
             return Err(db_error("private execution scope or identity differs from its index"));
         }
+        record.revision_ceiling = record.revision_ceiling.max(projection["revision_ceiling"].as_u64().unwrap_or(0));
         if !named { restore(&mut record, &projection)?; }
         return Ok(record);
     }
@@ -753,8 +757,8 @@ fn decoded_execution(value: &str) -> io::Result<Execution> {
     Ok(record)
 }
 
-/// A power loss took `record`'s last routine revisions but not the row they were indexed in: where the run stood is the row's, and
-/// its next revision passes every cursor they published. A revision that ends, prepares or starts a run is never lost this way.
+/// A power loss took `record`'s last routine revisions but not the row they were indexed in: where the run stood is the row's. A
+/// revision that accepts, prepares, starts or ends a run is never lost this way.
 fn restore(record: &mut Execution, row: &Value) -> io::Result<()> {
     let of = |field: &str| row.get(field).cloned().unwrap_or(Value::Null);
     if of("accepted_at_ms") != record.accepted_at_ms {
@@ -763,7 +767,6 @@ fn restore(record: &mut Execution, row: &Value) -> io::Result<()> {
     record.state = serde_json::from_value(of("state")).map_err(db_error)?;
     record.waiting_reason = serde_json::from_value(of("waiting_reason")).map_err(db_error)?;
     record.process = serde_json::from_value(of("process")).map_err(db_error)?;
-    record.revision_ceiling = record.revision_ceiling.max(of("revision_ceiling").as_u64().unwrap_or(0));
     Ok(())
 }
 
@@ -932,6 +935,18 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
         .map_err(db_error)
 }
 
+/// Every unfinished run's next revision passes each cursor an observer may hold (`REOPENED`): its end is never one already read.
+fn reopened(connection: &Connection) -> io::Result<()> {
+    connection
+        .execute(
+            "UPDATE executions SET record=json_set(record,'$.revision_ceiling',COALESCE(json_extract(record,'$.revision_ceiling'),0)+?1)
+             WHERE state NOT IN ('completed','failed','canceled')",
+            [REOPENED],
+        )
+        .map(drop)
+        .map_err(db_error)
+}
+
 /// A journal in memory, or one only read, whose commits need no flush.
 fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
     std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
@@ -952,6 +967,7 @@ impl Journal {
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
             .map_err(db_error)?;
         let workspace_id = init_schema(&connection)?;
+        reopened(&connection)?;
         platform::durable::sync_dir(root)?;
         let durable = platform::durable::Durable::on_disk(root.join(FILE));
         connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(db_error)?;
@@ -1025,6 +1041,7 @@ impl Journal {
             )
             .map_err(db_error)?;
         let workspace_id = init_schema(&connection)?;
+        reopened(&connection)?;
         Ok(Self {
             connection,
             workspace_id,
@@ -4365,3 +4382,395 @@ fn ensure_root_times_memory_limit_column(conn: &Connection) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A power loss keeps a prefix of each database, not the same one: whichever fell behind, the run stands where its last flushed
+    /// revision or its row says, and its next revision passes every one its observers had read.
+    #[test]
+    fn a_power_loss_costs_a_run_only_its_routine_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let view = platform::durable::canonical(dir.path()).unwrap();
+        let scope = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: scope.clone(), token: "a".repeat(64) };
+        fs::write(view.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        crate::private_io::register(&scope, &marker.token, "actor").unwrap();
+        let project = |sql: &str| crate::project_objects::on(&scope, |project| project.query_row(sql, [], |row| row.get::<_, i64>(0)).map_err(db_error)).unwrap();
+
+        let (root, behind) = (view.join("engine"), view.join("behind"));
+        fs::create_dir_all(&behind).unwrap();
+        let mut journal = Journal::open(&root).unwrap();
+        let invocation = || Invocation { local_private: Some(scope.clone()), ..Default::default() };
+        let run = Accepting { id: "run-1", digest: "sha256:a", invocation: invocation(), objects: &[], spec: b"spec" };
+        let id = journal.accept_runs("actor", vec![run]).unwrap().remove(0).unwrap().0.id;
+        journal.bind_prepared(&id, invocation(), "prepared", CallMemo::default(), None).unwrap();
+        let flushed = project("SELECT MAX(sequence) FROM payloads");
+        journal.connection.execute("VACUUM INTO ?1", [behind.join(FILE).to_str().unwrap()]).unwrap();
+        assert!(journal.claim(&id, 1).unwrap());
+        let told = journal.append_log(&id, None, b"{}").unwrap();
+        drop(journal);
+
+        // The machine journal behind its observers.
+        let mut journal = Journal::open(&behind).unwrap();
+        assert_eq!(journal.get(&id).unwrap().state, State::Queued);
+        assert!(journal.cancel_observed(&id, "actor", None).unwrap().revision > told);
+        drop(journal);
+
+        // The project behind the machine journal.
+        project(&format!("DELETE FROM payloads WHERE sequence>{flushed} RETURNING 0"));
+        let mut journal = Journal::open(&root).unwrap();
+        let kept = journal.get(&id).unwrap();
+        assert_eq!((kept.state, kept.submission.unwrap().preparation_id.as_str()), (State::Starting, "prepared"));
+        assert!(journal.logs(&id).unwrap().is_empty());
+        let again = journal.requeue_unstarted(&id).unwrap();
+        assert_eq!(again.state, State::Queued);
+        assert!(again.revision > told);
+    }
+
+    #[test]
+    fn bind_preparation_upserts_cleanly_across_upgrades() {
+        use crate::gpu_service::{Plan, PlanSlot, PlanSource};
+        use executor_api::Binding;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(&dir.path().join("executions.sqlite3")).unwrap();
+        let installation = Installation {
+            actor: "actor-1".into(),
+            alias: "birefnet".into(),
+            generation: "gen-birefnet-1".into(),
+            package: "birefnet".into(),
+            release: "0.1.0".into(),
+            interface: b"{}".to_vec(),
+            ..Installation::default()
+        };
+        journal.bind_installation(installation).unwrap();
+
+        let make_plan = |executor: &str, executor_binary: Option<&str>, entrypoint: &str, snapshot: &str| Plan {
+            id: "plan-birefnet-remove-bg".into(),
+            construction: "gpu-birefnet-c1".into(),
+            executor: executor.into(),
+            executor_binary: executor_binary.map(str::to_owned),
+            installation: "birefnet".into(),
+            generation: "gen-birefnet-1".into(),
+            entrypoint: entrypoint.into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "birefnet:app".into(),
+                    snapshot: snapshot.into(),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 2048,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![PlanSource {
+                parameter: "weights".into(),
+                manifest: "sha256:source-weights".into(),
+                length: 1024,
+                model: "org/model".into(),
+                release: "1.0.0".into(),
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                components: vec!["transformer".into()],
+            }],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+
+        // 1. Bind an initial unified Strassen preparation (`executor_binary: Some(...)`).
+        let initial_plan = make_plan(
+            "env-strassen-unified-1",
+            Some("/usr/local/bin/cozy-runtime"),
+            "remove_background",
+            "sha256:birefnet-weights",
+        );
+        let initial_prep = Preparation {
+            actor: "actor-1".into(),
+            id: initial_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&initial_plan).unwrap(),
+        };
+        journal.bind_preparation(initial_prep).unwrap();
+
+        // 2. Subsequent `cozy machine update --strassen` binary swap succeeds cleanly.
+        let swapped_plan = make_plan(
+            "env-strassen-unified-2",
+            Some("/opt/cozy/bin/cozy-runtime"),
+            "remove_background",
+            "sha256:birefnet-weights",
+        );
+        let swapped_prep = Preparation {
+            actor: "actor-1".into(),
+            id: swapped_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&swapped_plan).unwrap(),
+        };
+        let bound_swapped = journal
+            .bind_preparation(swapped_prep)
+            .expect("strassen binary path swap must not trigger BindingConflict");
+        let restored_swapped = Plan::of(&bound_swapped).unwrap();
+        assert_eq!(
+            restored_swapped.executor_binary.as_deref(),
+            Some("/opt/cozy/bin/cozy-runtime")
+        );
+
+        // 3. Switching between `executor_binary: Some(...)` and `None` (and updating host/resolution
+        //    metadata such as expanded source components, selected_encoded_bytes, and unbound)
+        //    succeeds cleanly across Engine upgrades.
+        let mut upgraded_plan = make_plan(
+            "env-birefnet",
+            None,
+            "remove_background",
+            "sha256:birefnet-weights",
+        );
+        upgraded_plan.slots[0].selected_encoded_bytes = 4096;
+        upgraded_plan.sources[0].components.push("tokenizer".into());
+        upgraded_plan
+            .unbound
+            .insert("optional".into(), ("on_demand_unneeded".into(), "not needed".into()));
+        let upgraded_prep = Preparation {
+            actor: "actor-1".into(),
+            id: upgraded_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&upgraded_plan).unwrap(),
+        };
+        let bound_none = journal
+            .bind_preparation(upgraded_prep)
+            .expect("executor_binary and runtime-field upgrade must not trigger BindingConflict");
+        assert_eq!(Plan::of(&bound_none).unwrap().executor_binary, None);
+
+        // And upgrading back from `None` -> `Some(...)` also succeeds cleanly.
+        let back_to_some = make_plan(
+            "env-strassen-unified-3",
+            Some("/usr/local/bin/cozy:multi_call"),
+            "remove_background",
+            "sha256:birefnet-weights",
+        );
+        let back_prep = Preparation {
+            actor: "actor-1".into(),
+            id: back_to_some.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&back_to_some).unwrap(),
+        };
+        let bound_back = journal
+            .bind_preparation(back_prep)
+            .expect("None -> Some executor_binary upgrade must not trigger BindingConflict");
+        assert_eq!(
+            Plan::of(&bound_back).unwrap().executor_binary.as_deref(),
+            Some("/usr/local/bin/cozy:multi_call")
+        );
+
+        // 4. Rebinding an updated preparation under the same `id` upserts cleanly (never bricks a
+        //    run with BindingConflict after upgrades or card/schema changes).
+        let updated_plan = make_plan(
+            "env-strassen-unified-3",
+            Some("/usr/local/bin/cozy:multi_call"),
+            "different_entrypoint",
+            "sha256:different-weights",
+        );
+        let updated_prep = Preparation {
+            actor: "actor-1".into(),
+            id: updated_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&updated_plan).unwrap(),
+        };
+        let bound_updated = journal
+            .bind_preparation(updated_prep)
+            .expect("bind_preparation must upsert cleanly instead of failing with BindingConflict");
+        let restored_updated = Plan::of(&bound_updated).unwrap();
+        assert_eq!(restored_updated.entrypoint, "different_entrypoint");
+        assert_eq!(restored_updated.slots[0].binding.snapshot, "sha256:different-weights");
+    }
+
+    #[test]
+    fn bind_installation_updates_same_package_interface_and_clears_stale_preparations() {
+        use crate::gpu_service::{Plan, PlanSlot};
+        use executor_api::Binding;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(&dir.path().join("executions.sqlite3")).unwrap();
+
+        let alias = "native-v1:strassen:/usr/local/bin/cozy:multi_call";
+        let initial = Installation {
+            actor: "actor-1".into(),
+            alias: alias.into(),
+            generation: "gen-fir-v1".into(),
+            package: "_/fire-red".into(),
+            release: "0.29.0".into(),
+            interface: br#"{"version":1}"#.to_vec(),
+            hub: "https://tensorhub.com".into(),
+            manifest: String::new(),
+        };
+        journal.bind_installation(initial).unwrap();
+
+        let old_plan = Plan {
+            id: "plan-fir-v1".into(),
+            construction: "gpu-fir-c1".into(),
+            executor: "env-fir-1".into(),
+            executor_binary: Some("/usr/local/bin/cozy:multi_call".into()),
+            installation: alias.into(),
+            generation: "gen-fir-v1".into(),
+            entrypoint: "edit".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "fire_red:app".into(),
+                    snapshot: "sha256:fir-weights".into(),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 1024,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+        journal
+            .bind_preparation(Preparation {
+                actor: "actor-1".into(),
+                id: old_plan.id.clone(),
+                installation: alias.into(),
+                document: serde_json::to_vec(&old_plan).unwrap(),
+            })
+            .unwrap();
+        journal
+            .bind_resolution("actor-1", "res-key-fir", "_/fire-red", &old_plan.id)
+            .unwrap();
+
+        // Engine upgrade updates the embedded built-in card interface & generation under the same alias.
+        let upgraded = Installation {
+            actor: "actor-1".into(),
+            alias: alias.into(),
+            generation: "gen-fir-v2".into(),
+            package: "_/fire-red".into(),
+            release: "0.29.0".into(),
+            interface: br#"{"version":2,"added_slot":true}"#.to_vec(),
+            hub: "https://tensorhub.com".into(),
+            manifest: String::new(),
+        };
+        let bound = journal
+            .bind_installation(upgraded.clone())
+            .expect("same-package interface/generation refresh must succeed cleanly");
+        assert_eq!(bound, upgraded);
+        assert_eq!(
+            journal.installation("actor-1", alias).unwrap(),
+            Some(upgraded)
+        );
+        // Stale preparation and cached resolution for the superseded generation must be cleared.
+        assert!(journal.preparation("actor-1", "plan-fir-v1").unwrap().is_none());
+        assert!(journal.resolution("actor-1", "res-key-fir").unwrap().is_none());
+
+        // Rebinding the alias (e.g. after a rename/upgrade) also upserts cleanly and clears stale rows.
+        let replaced = Installation {
+            actor: "actor-1".into(),
+            alias: alias.into(),
+            generation: "gen-other-v1".into(),
+            package: "_/other-package".into(),
+            release: "0.29.0".into(),
+            interface: br#"{"version":1}"#.to_vec(),
+            hub: "https://tensorhub.com".into(),
+            manifest: String::new(),
+        };
+        let bound_replaced = journal
+            .bind_installation(replaced.clone())
+            .expect("bind_installation must upsert cleanly instead of failing with BindingConflict");
+        assert_eq!(bound_replaced, replaced);
+        assert_eq!(
+            journal.installation("actor-1", alias).unwrap(),
+            Some(replaced)
+        );
+    }
+
+    #[test]
+    fn root_times_isolates_uncapped_and_gpu_memory_limit_regimes() {
+        const CAP_6G: u64 = 6 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(&dir.path().join("journal")).unwrap();
+        let make_exec = |id: &str, key: &str, ms: u64, cap: u64| Execution {
+            id: id.into(),
+            idempotency_key: key.into(),
+            invocation: Invocation {
+                package: "_/qwen-image-2".into(),
+                entrypoint: "edit".into(),
+                degree: 1,
+                ..Invocation::default()
+            },
+            submission: None,
+            state: State::Completed,
+            revision: 1,
+            accepted_at_ms: 1_000,
+            finished_at_ms: 1_000 + ms,
+            acceptance_boot_id: String::new(),
+            revision_ceiling: 1,
+            attempt: 1,
+            waiting_reason: None,
+            waiting: None,
+            place: None,
+            process: None,
+            cancel_actor: None,
+            canceled_before_acceptance: false,
+            completed_units: 40,
+            progress: None,
+            progress_at_ms: 0,
+            running_revision: 1,
+            starting_at_ms: 1_000,
+            started_at_ms: 1_000,
+            executed_ms: ms,
+            width: 1,
+            fetched: None,
+            needs: None,
+            size: None,
+            executor: Some(ExecutorFacts::observed(1, "1".into(), "1".into()).with_memory_limit(cap)),
+            result: None,
+            pending_completion: None,
+            failure: None,
+            memo: CallMemo::default(),
+        };
+
+        // 1. Uncapped run finishes in 12s -> visible for uncapped (0), invisible under 6 GiB cap.
+        let uncapped = make_exec("1", "k-uncapped", 12_000, 0);
+        {
+            let tx = journal.connection.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO executions(id,idempotency_key,invocation,record,state,updated_ms) VALUES(1,'k-uncapped','{}','{}','completed',0)",
+                [],
+            ).unwrap();
+            Journal::timed(&tx, &uncapped).unwrap();
+            tx.commit().unwrap();
+        }
+        let fn_key = function_key("_/qwen-image-2", "edit");
+        assert_eq!(journal.run_times(&fn_key, 5, 0).unwrap().len(), 1);
+        assert!(journal.run_times(&fn_key, 5, CAP_6G).unwrap().is_empty());
+        assert!(journal.all_run_times(5, CAP_6G).unwrap().is_empty());
+
+        // 2. Capped 6 GiB run finishes in 200s -> recorded as cold for 6 GiB and isolated from uncapped.
+        let capped = make_exec("2", "k-capped-6g", 200_000, CAP_6G);
+        {
+            let tx = journal.connection.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO executions(id,idempotency_key,invocation,record,state,updated_ms) VALUES(2,'k-capped-6g','{}','{}','completed',0)",
+                [],
+            ).unwrap();
+            Journal::timed(&tx, &capped).unwrap();
+            tx.commit().unwrap();
+        }
+        let times_6g = journal.run_times(&fn_key, 5, CAP_6G).unwrap();
+        assert_eq!(times_6g.len(), 1);
+        assert_eq!(times_6g[0].ms, 200_000.0);
+        assert!(times_6g[0].cold);
+        let times_uncapped = journal.run_times(&fn_key, 5, 0).unwrap();
+        assert_eq!(times_uncapped.len(), 1);
+        assert_eq!(times_uncapped[0].ms, 12_000.0);
+    }
+}

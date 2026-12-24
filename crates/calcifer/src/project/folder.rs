@@ -2323,7 +2323,7 @@ impl Folder {
     /// checkpointing. The commit is still ACID and immediately visible to all readers in WAL
     /// mode, and will be flushed by the next durable write or WAL checkpoint. Use ONLY for
     /// reconstructible UI state such as viewport preferences (`project_view`) and unseen marks
-    /// (`project_unseen`).
+    /// (`project_unseen`), or what a run's machine tells again (`RunJournal::journal_observe`).
     pub(crate) fn journal_write_ephemeral<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
         self.journal_write_with_sync(write, false)
     }
