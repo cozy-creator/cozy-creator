@@ -22,8 +22,8 @@ pub use executor_api::{
 };
 use executor_api::{
     Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts, Metrics, Outcome,
-    Output, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef, StagePhase,
-    SubstepProgress, SEALED_ENV_NAMES,
+    Output, PausedCheckpoint, RESULT_DOCUMENT, Residency, ResidencyTier, ResidentModel, ResultRef,
+    StagePhase, SubstepProgress, SEALED_ENV_NAMES,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use platform::process::{Birth, Exact};
@@ -1967,6 +1967,7 @@ impl ExecutorSession {
                         code: code.into(),
                         message,
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -2000,6 +2001,7 @@ impl ExecutorSession {
                     code: CUDA_CONTEXT_POISONED_CODE.into(),
                     message: reason,
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 ..Frame::default()
             });
@@ -2420,6 +2422,23 @@ impl ExecutorSession {
                 Ok(app_out) if app_out.is_cancelled() => {
                     cancelled_invoke_frame(&thread_req_id, t0)
                 }
+                Ok(AppOutputs::Paused {
+                    checkpoint_path,
+                    next_step,
+                    total_steps,
+                    peak_vram_bytes,
+                }) => attach_frame_adjustments(
+                    paused_invoke_frame(
+                        &thread_req_id,
+                        checkpoint_path,
+                        next_step,
+                        total_steps,
+                        peak_vram_bytes.max(verified_peak_vram),
+                        !devices.is_empty(),
+                        t0,
+                    ),
+                    &adjustments,
+                ),
                 Ok(app_out) => {
                     let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
                     attach_frame_adjustments(
@@ -2956,6 +2975,10 @@ impl ExecutorSession {
             }
             Command::Cancel(cancel) => {
                 self.on_cancel(&cancel.request_id);
+                Ok(None)
+            }
+            Command::Yield(yield_cmd) => {
+                self.yield_registry.request_clean_yield(&yield_cmd.request_id);
                 Ok(None)
             }
             Command::Preview(preview) => {
@@ -4470,6 +4493,7 @@ impl ExecutorSession {
                     code: String::new(),
                     message: String::new(),
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 ..Frame::default()
             };
@@ -4550,6 +4574,7 @@ impl ExecutorSession {
                     code: String::new(),
                     message: String::new(),
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 features,
                 ..Frame::default()
@@ -4575,6 +4600,7 @@ impl ExecutorSession {
                 code: String::new(),
                 message: String::new(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             features,
             ..Frame::default()
@@ -5027,6 +5053,7 @@ impl ExecutorSession {
                                 outcome.response_json.len()
                             ),
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -5057,6 +5084,7 @@ impl ExecutorSession {
                                 doc_bytes.len()
                             ),
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -5078,6 +5106,7 @@ impl ExecutorSession {
                             code: "output_write_failed".into(),
                             message: err.to_string(),
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -5101,6 +5130,7 @@ impl ExecutorSession {
                         code: String::new(),
                         message: String::new(),
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     result_ref: Some(result_ref),
                     outputs: outcome.outputs,
@@ -5132,6 +5162,7 @@ impl ExecutorSession {
                         code: err.code().into(),
                         message: err.to_string(),
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -6160,6 +6191,7 @@ impl ExecutorSession {
                     code: CUDA_CONTEXT_POISONED_CODE.into(),
                     message: reason,
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 ..Frame::default()
             });
@@ -6224,6 +6256,7 @@ impl ExecutorSession {
                         code: code.into(),
                         message,
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -6271,6 +6304,7 @@ impl ExecutorSession {
                     code: CUDA_CONTEXT_POISONED_CODE.into(),
                     message: reason,
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 ..Frame::default()
             });
@@ -6367,6 +6401,7 @@ impl ExecutorSession {
                             code: "quantize_failed".into(),
                             message: detail,
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -6398,6 +6433,7 @@ impl ExecutorSession {
                         code: "checkpoint_publish_failed".into(),
                         message: detail,
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -6700,6 +6736,42 @@ impl ExecutorSession {
             None
         };
 
+        // Load optional step-boundary resume checkpoint once on rank 0 BEFORE VRAM eviction or
+        // kernel probing (`cr-497`); distributed followers skip disk reads and receive the buffer
+        // from rank 0 over Ulysses NCCL broadcast.
+        let is_follower = active_pg
+            .as_ref()
+            .is_some_and(|pg| pg.is_distributed() && pg.rank() > 0)
+            || invoke
+                .nccl_bootstrap
+                .as_ref()
+                .is_some_and(|b| b.world_size > 1 && b.rank > 0);
+        let resume_checkpoint_bytes: Option<Arc<[u8]>> = if !is_follower {
+            if let Some(ref ckpt_path) = invoke.resume_checkpoint {
+                match fs::read(ckpt_path) {
+                    Ok(bytes) => Some(Arc::from(bytes)),
+                    Err(err) => {
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        return Ok(typed_invoke_refusal(
+                            invoke.request_id,
+                            "invalid_resume_checkpoint",
+                            format!(
+                                "failed to read resume checkpoint {}: {err}",
+                                ckpt_path.display()
+                            ),
+                            t0,
+                        ));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pause_checkpoint_path =
+            (!is_follower).then(|| invoke.spool.join("step_checkpoint.bin"));
+
         // Ensure every participating GPU has its own immutable physical capacity, hardware UUID,
         // and software cap registered before Stage-2 admission and VRAM reservation (`cr-415`).
         self.ensure_external_vram_donor_registered();
@@ -6839,6 +6911,7 @@ impl ExecutorSession {
                                 code: code.into(),
                                 message: msg,
                                 traceback: String::new(),
+                                paused_checkpoint: None,
                             }),
                             metrics: Some(Metrics {
                                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -6876,6 +6949,7 @@ impl ExecutorSession {
                                 insuff.gpu_id, insuff.needed_bytes, available_bytes, insuff.shortfall_bytes
                             ),
                             traceback: String::new(),
+                            paused_checkpoint: None,
                         }),
                         metrics: Some(Metrics {
                             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7206,6 +7280,8 @@ impl ExecutorSession {
         .with_target_devices(&target_devs)
         .with_scratch_base(work_base)
         .with_authority_scope(authority_scope)
+        .with_resume_checkpoint(resume_checkpoint_bytes)
+        .with_pause_checkpoint_path(pause_checkpoint_path)
         .with_te_binding(te_binding.as_ref());
         if let Some(ref pg) = active_pg {
             run_ctx = run_ctx.with_process_group(Arc::clone(pg));
@@ -7266,6 +7342,26 @@ impl ExecutorSession {
             g.succeeded = true;
         }
         drop(nccl_guard);
+        if let AppOutputs::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+            peak_vram_bytes,
+        } = app_out
+        {
+            return Ok(attach_frame_adjustments(
+                paused_invoke_frame(
+                    &invoke.request_id,
+                    checkpoint_path,
+                    next_step,
+                    total_steps,
+                    peak_vram_bytes,
+                    !devices.is_empty(),
+                    t0,
+                ),
+                &adjustments,
+            ));
+        }
         if let AppOutputs::FollowerCompleted { peak_vram_bytes } = app_out {
             let peak_vram = peak_vram_bytes;
             return Ok(attach_frame_adjustments(
@@ -7280,6 +7376,7 @@ impl ExecutorSession {
                         code: String::new(),
                         message: String::new(),
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7313,7 +7410,12 @@ impl ExecutorSession {
         })();
         if let Ok(ref mut frame) = result
             && let Some(reason) = frame_cuda_poisoned_reason(frame).or_else(|| {
-                (!frame.ok || !frame.quiescent || frame.outcome.as_ref().is_none_or(|o| o.terminal != "succeeded"))
+                (!frame.ok
+                    || !frame.quiescent
+                    || frame
+                        .outcome
+                        .as_ref()
+                        .is_none_or(|o| !matches!(o.terminal.as_str(), "succeeded" | "paused")))
                     .then(|| self.check_cuda_context_health(&target_devs, false))
                     .flatten()
             })
@@ -7809,6 +7911,7 @@ fn invoke_error_to_frame(
                 code: "cuda_kernels_unavailable".into(),
                 message: detail,
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             metrics: Some(Metrics {
                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7834,6 +7937,7 @@ fn invoke_error_to_frame(
                         code: code.into(),
                         message,
                         traceback: String::new(),
+                        paused_checkpoint: None,
                     }),
                     metrics: Some(Metrics {
                         handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7860,6 +7964,7 @@ fn invoke_error_to_frame(
                     code: code.into(),
                     message: formatted,
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 metrics: Some(Metrics {
                     handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7892,6 +7997,7 @@ fn invoke_error_to_frame(
                     code: code.into(),
                     message: formatted,
                     traceback: String::new(),
+                    paused_checkpoint: None,
                 }),
                 metrics: Some(Metrics {
                     handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -7929,6 +8035,7 @@ fn finalize_spool_result(
                 code: String::new(),
                 message: String::new(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             result_ref: Some(result_ref),
             outputs,
@@ -7952,6 +8059,7 @@ fn finalize_spool_result(
                 code: "output_write_failed".into(),
                 message: err.to_string(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             }),
             metrics: Some(Metrics {
                 handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -9822,6 +9930,10 @@ fn write_plugin_spool_outputs(
             io::ErrorKind::Interrupted,
             "cannot spool cancelled plugin output",
         )),
+        AppOutputs::Paused { .. } => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "cannot spool paused plugin output",
+        )),
         AppOutputs::FollowerCompleted { .. } => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "cannot spool Option B follower rank output",
@@ -9851,6 +9963,7 @@ fn typed_invoke_refusal(request_id: String, code: &str, message: String, t0: Ins
             code: code.into(),
             message,
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -9880,9 +9993,46 @@ fn cancelled_invoke_frame(request_id: &str, t0: Instant) -> Frame {
             code: "canceled".into(),
             message: "canceled cleanly".into(),
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+            ..Default::default()
+        }),
+        ..Frame::default()
+    }
+}
+
+fn paused_invoke_frame(
+    request_id: &str,
+    checkpoint_path: Option<PathBuf>,
+    next_step: u32,
+    total_steps: u32,
+    peak_vram_bytes: u64,
+    has_gpu: bool,
+    t0: Instant,
+) -> Frame {
+    Frame {
+        reply: "invoke".into(),
+        ok: true,
+        request_id: request_id.to_owned(),
+        quiescent: true,
+        outcome: Some(Outcome {
+            terminal: "paused".into(),
+            origin: String::new(),
+            code: String::new(),
+            message: String::new(),
+            traceback: String::new(),
+            paused_checkpoint: checkpoint_path.map(|path| PausedCheckpoint {
+                path,
+                next_step,
+                total_steps,
+            }),
+        }),
+        metrics: Some(Metrics {
+            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+            peak_vram_bytes: Some(peak_vram_bytes as i64),
+            gpu_count: Some(u32::from(has_gpu)),
             ..Default::default()
         }),
         ..Frame::default()
@@ -10264,11 +10414,17 @@ fn drain_rank_streams_for_suspend(
     Ok(())
 }
 
-/// Out-of-band Option B 8-step cross-process gang preemption coordinator shared between the IPC
-/// reader thread and active `on_invoke` calls (`cl-1445`, Owner decision D2 2026-12-18).
+/// Out-of-band Option B 8-step cross-process gang preemption & `cr-497` clean step-boundary
+/// yield coordinator shared between the IPC reader thread and active `on_invoke` calls.
+#[derive(Default)]
+struct ActiveYieldRegistryState {
+    entries: BTreeMap<String, ActiveYieldEntry>,
+    pending_clean_yields: BTreeSet<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct ActiveYieldRegistry {
-    entries: Mutex<BTreeMap<String, ActiveYieldEntry>>,
+    state: Mutex<ActiveYieldRegistryState>,
 }
 
 thread_local! {
@@ -10297,8 +10453,11 @@ pub(crate) fn active_yield_gate(
 impl ActiveYieldRegistry {
     fn register(&self, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Arc<strassen::yield_gate::StepYieldGate> {
         let gate = strassen::yield_gate::StepYieldGate::new_arc();
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pending_clean_yields.remove(request_id) {
+            gate.request_clean_yield();
+        }
+        guard.entries.insert(
             request_id.to_owned(),
             ActiveYieldEntry { gate: Arc::clone(&gate), active_comm_key, warm_runner, local_device },
         );
@@ -10306,18 +10465,36 @@ impl ActiveYieldRegistry {
     }
 
     fn unregister(&self, request_id: &str) {
-        let removed = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id);
+        let removed = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_clean_yields.remove(request_id);
+            guard.entries.remove(request_id)
+        };
         if let Some(entry) = removed {
             entry.gate.cancel();
         }
     }
 
+    /// Out-of-band nonblocking clean step-boundary pause trigger (`Command::Yield`, `cr-497`).
+    pub(crate) fn request_clean_yield(&self, request_id: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get(request_id) {
+            entry.gate.request_clean_yield();
+        } else {
+            guard.pending_clean_yields.insert(request_id.to_owned());
+        }
+    }
+
     fn entry_for(&self, request_id: &str) -> Option<ActiveYieldEntry> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(request_id).cloned()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(request_id)
+            .cloned()
     }
 
     fn gate_for(&self, request_id: &str) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
@@ -10497,15 +10674,21 @@ impl ActiveYieldRegistry {
     }
 
     pub(crate) fn cancel(&self, request_id: &str) {
-        if let Some(gate) = self.gate_for(request_id) {
+        let gate = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_clean_yields.remove(request_id);
+            guard.entries.get(request_id).map(|e| Arc::clone(&e.gate))
+        };
+        if let Some(gate) = gate {
             gate.cancel();
         }
     }
 
     pub(crate) fn cancel_all(&self) {
         let drained: Vec<ActiveYieldEntry> = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *map).into_values().collect()
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_clean_yields.clear();
+            std::mem::take(&mut guard.entries).into_values().collect()
         };
         for entry in drained {
             entry.gate.cancel();
@@ -10610,6 +10793,9 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
                                     break;
                                 }
+                            }
+                            Ok(Command::Yield(yield_cmd)) => {
+                                yield_reg.request_clean_yield(&yield_cmd.request_id);
                             }
                             Ok(Command::Prewarm(prewarm)) => {
                                 if !reader_worker_state.is_process_cuda_poisoned() {
@@ -11633,6 +11819,7 @@ fn input_not_staged_invoke_frame(
             code: executor_api::INPUT_NOT_STAGED_CODE.into(),
             message: err.to_string(),
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         metrics: Some(Metrics {
             handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
@@ -11914,6 +12101,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         }))
     }
 
@@ -12534,6 +12722,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         }))
     }
 
@@ -13611,6 +13800,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14124,6 +14314,7 @@ mod tests {
                 nccl_bootstrap: None,
                 store_leases: Vec::new(),
                 verify_plan: false,
+                resume_checkpoint: None,
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -14920,6 +15111,7 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_checkpoint: None,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -17473,7 +17665,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     fn invoke_settled_failed_or_cancelled_classifies_terminal_outcomes() {
         let mk = |t: &str| Frame {
             reply: "invoke".into(), ok: true, quiescent: true,
-            outcome: Some(Outcome { terminal: t.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
+            outcome: Some(Outcome { terminal: t.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }),
             ..Frame::default()
         };
         assert!(invoke_settled_failed_or_cancelled(&mk("failed")) && invoke_settled_failed_or_cancelled(&mk("canceled")));
@@ -18432,6 +18624,106 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             encode_only.detail.contains("encode-only"),
             "unexpected detail: {}",
             encode_only.detail
+        );
+    }
+
+    #[test]
+    fn command_yield_and_paused_invoke_frame_preserve_warm_worker_and_validate_resume_path() {
+        // 1. Early `request_clean_yield` (before Invoke registers its gate) latches cleanly and
+        //    never trips legacy parking `is_yield_requested`.
+        let reg = ActiveYieldRegistry::default();
+        reg.request_clean_yield("req-early");
+        let g_early = reg.register("req-early", 0, None, 0);
+        assert!(g_early.is_clean_yield_requested());
+        assert!(!g_early.is_yield_requested());
+        reg.unregister("req-early");
+
+        // 2. Live `Command::Yield` via `ExecutorSession` sets the active gate's clean yield flag
+        //    with zero reply frame.
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let g_live = session.yield_registry().register("req-live", 0, None, 0);
+        assert!(!g_live.is_clean_yield_requested());
+        let mut sink = Vec::new();
+        let reply = session
+            .handle_command_with_writer(
+                Command::Yield(executor_api::Yield {
+                    request_id: "req-live".into(),
+                }),
+                &mut sink,
+            )
+            .unwrap();
+        assert!(reply.is_none());
+        assert!(g_live.is_clean_yield_requested());
+        assert!(!g_live.is_yield_requested());
+        session.yield_registry().unregister("req-live");
+
+        // 3. `paused_invoke_frame` reports `terminal == "paused"`, `quiescent == true`, carries
+        //    `PausedCheckpoint` on rank 0 (None on followers), and is NOT classified as failed/canceled.
+        let ckpt_path = PathBuf::from("/tmp/spool/step_checkpoint.bin");
+        let r0_frame = paused_invoke_frame(
+            "req-pause-r0",
+            Some(ckpt_path.clone()),
+            3,
+            20,
+            128 << 20,
+            true,
+            Instant::now(),
+        );
+        assert!(r0_frame.ok && r0_frame.quiescent);
+        assert!(!invoke_settled_failed_or_cancelled(&r0_frame));
+        let r0_out = r0_frame.outcome.as_ref().expect("outcome");
+        assert_eq!(r0_out.terminal, "paused");
+        assert_eq!(
+            r0_out.paused_checkpoint,
+            Some(PausedCheckpoint {
+                path: ckpt_path,
+                next_step: 3,
+                total_steps: 20,
+            })
+        );
+        let follower_frame =
+            paused_invoke_frame("req-pause-f", None, 3, 20, 64 << 20, true, Instant::now());
+        assert_eq!(
+            follower_frame.outcome.as_ref().and_then(|o| o.paused_checkpoint.as_ref()),
+            None
+        );
+
+        // 4. `Invoke.resume_checkpoint` pointing to a missing file fails closed with
+        //    `invalid_resume_checkpoint` before GPU kernel probing.
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let spool = dir.path().join("spool-resume-missing");
+        fs::create_dir_all(&spool).unwrap();
+        let mut inv = match sample_invoke_command("req-missing-ckpt", &spool) {
+            Command::Invoke(i) => *i,
+            _ => unreachable!(),
+        };
+        inv.resume_checkpoint = Some(dir.path().join("does-not-exist.bin"));
+        let frames = round_trip_commands(
+            vec![
+                sample_start_command(),
+                sample_load_command(&header_path),
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-missing-ckpt".into(),
+                    construction: "c1".into(),
+                    entrypoint: "generate_turbo".into(),
+                    payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                    project_scope: None,
+                }),
+                Command::Invoke(Box::new(inv)),
+            ],
+            ServerConfig::default(),
+        );
+        let inv_reply = frames.last().expect("invoke reply");
+        assert_eq!(inv_reply.reply, "invoke");
+        assert!(inv_reply.ok && inv_reply.quiescent);
+        assert_eq!(
+            inv_reply.outcome.as_ref().map(|o| (o.terminal.as_str(), o.code.as_str())),
+            Some(("refused", "invalid_resume_checkpoint"))
         );
     }
 }

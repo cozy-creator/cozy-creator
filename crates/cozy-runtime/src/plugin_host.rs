@@ -1435,6 +1435,13 @@ pub struct PreparedPluginCall {
 pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
     match err {
         ModelError::Cancelled => Error::Cancelled,
+        ModelError::Paused {
+            next_step,
+            total_steps,
+            ..
+        } => Error::Config(format!(
+            "unhandled step-boundary pause at step {next_step}/{total_steps}"
+        )),
         ModelError::Strassen(inner) => inner,
         ModelError::Weights(msg) => Error::Weights(msg),
         ModelError::TextEncoder(msg) => Error::TextEncoder(msg),
@@ -1695,6 +1702,8 @@ impl PluginHost {
             authority_scope: run_ctx.authority_scope().map(str::to_owned),
             operation_package: Some(target_pkg.to_owned()),
             operation_name: Some(call.hints.canonical_entrypoint.clone()),
+            resume_checkpoint: run_ctx.resume_checkpoint().cloned(),
+            pause_checkpoint_path: run_ctx.pause_checkpoint_path().map(Path::to_path_buf),
         };
         let work_dir = run_ctx.create_work_dir()?;
         let cancel_token = run_ctx.cancel_token();
@@ -1762,6 +1771,19 @@ impl PluginHost {
         }
         if cancel_token.load(Ordering::Acquire) || matches!(run_res, Err(ModelError::Cancelled)) {
             return Ok(AppOutputs::Cancelled { peak_vram_bytes: 0 });
+        }
+        if let Err(ModelError::Paused {
+            checkpoint_path,
+            next_step,
+            total_steps,
+        }) = run_res
+        {
+            return Ok(AppOutputs::Paused {
+                checkpoint_path,
+                next_step: next_step as u32,
+                total_steps: total_steps as u32,
+                peak_vram_bytes: 0,
+            });
         }
         match run_res {
             Ok((raw_output, peak_vram_bytes)) => convert_entrypoint_output(
@@ -2601,6 +2623,18 @@ impl PluginHost {
                     Err(Error::Io(io_err))
                 } else if cancelled {
                     Ok(AppOutputs::Cancelled { peak_vram_bytes })
+                } else if let Err(ModelError::Paused {
+                    checkpoint_path,
+                    next_step,
+                    total_steps,
+                }) = run_res
+                {
+                    Ok(AppOutputs::Paused {
+                        checkpoint_path,
+                        next_step: next_step as u32,
+                        total_steps: total_steps as u32,
+                        peak_vram_bytes,
+                    })
                 } else {
                     match run_res {
                         Ok((raw_output, req_peak)) => convert_entrypoint_output(

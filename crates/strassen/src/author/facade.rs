@@ -1222,6 +1222,32 @@ impl_bindings_tuple!(
 // Host Seam (`RequestHost`) & Branded `Request<'r>`
 // ============================================================================
 
+/// Decision returned by [`Request::check_yield_at_step`] at a natural step boundary (`cr-497`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldCheck {
+    /// Continue executing subsequent denoising steps.
+    Continue,
+    /// All gang ranks agreed in lockstep to stop after this step. Rank 0 should persist its
+    /// compact step checkpoint via [`Request::finish_paused`]; followers call
+    /// `finish_paused(&[], next_step, total_steps)`.
+    YieldNow,
+}
+
+/// Outcome of a resumable denoising loop ([`Request::sample_resumable`] /
+/// [`Request::sample_streams_resumable`], `cr-497`).
+#[derive(Debug)]
+pub enum SampleOutcome<'r, T> {
+    /// All remaining denoising steps completed cleanly.
+    Completed(T),
+    /// Cooperative step-boundary pause triggered before the final step; `state_tensors` holds the
+    /// live post-step committed latent(s) (and sampler state, if any) ready for checkpointing.
+    Paused {
+        state_tensors: Vec<Tensor<'r>>,
+        next_step: usize,
+        total_steps: usize,
+    },
+}
+
 /// Host runtime seam backing [`Request<'r>`] (NEVER exported in `strassen::prelude`).
 pub trait RequestHost {
     fn request_id(&self) -> u64;
@@ -1646,6 +1672,23 @@ pub trait RequestHost {
         None
     }
 
+    /// Optional host checkpoint bytes loaded from `Invoke.resume_checkpoint` (`cr-497`).
+    fn resume_checkpoint(&self) -> Option<Arc<[u8]>> {
+        None
+    }
+
+    /// Target file path inside the active invocation's spool dir where rank 0 atomically writes
+    /// its step-boundary checkpoint on [`Request::finish_paused`] (`cr-497`).
+    fn pause_checkpoint_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Lock-free check whether a clean step-boundary pause was requested (`cr-497`).
+    fn is_clean_yield_requested(&self) -> bool {
+        self.yield_gate()
+            .is_some_and(|gate| gate.is_clean_yield_requested())
+    }
+
     fn preview_available(&self) -> bool {
         false
     }
@@ -1763,6 +1806,7 @@ pub struct Request<'r> {
     request_nonce: u64,
     drop_queue: Arc<Mutex<Vec<u64>>>,
     state_drop_queue: Arc<Mutex<Vec<u64>>>,
+    resume_checkpoint: Option<Arc<[u8]>>,
     _brand: Brand<'r>,
 }
 
@@ -1780,9 +1824,9 @@ impl<'r> RequestPool<'r> {
     /// unique `request_nonce`.
     pub fn mint_request(&self, request_id: u64) -> Request<'r> {
         let request_nonce = NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed);
-        let (drop_queue, state_drop_queue) = {
+        let (drop_queue, state_drop_queue, resume_checkpoint) = {
             let h = self.host.borrow();
-            (h.drop_queue(), h.state_drop_queue())
+            (h.drop_queue(), h.state_drop_queue(), h.resume_checkpoint())
         };
         Request {
             host: Rc::clone(&self.host),
@@ -1790,6 +1834,7 @@ impl<'r> RequestPool<'r> {
             request_nonce,
             drop_queue,
             state_drop_queue,
+            resume_checkpoint,
             _brand: PhantomData,
         }
     }
@@ -1824,12 +1869,14 @@ where
     let request_nonce = NEXT_REQUEST_NONCE.fetch_add(1, Ordering::Relaxed);
     let drop_queue = host.drop_queue();
     let state_drop_queue = host.state_drop_queue();
+    let resume_checkpoint = host.resume_checkpoint();
     let mut req = Request {
         host: Rc::new(RefCell::new(host)),
         request_id,
         request_nonce,
         drop_queue,
         state_drop_queue,
+        resume_checkpoint,
         _brand: PhantomData,
     };
     let out = f(&mut req);
@@ -2392,6 +2439,116 @@ impl<'r> Request<'r> {
     #[inline]
     pub fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
         self.host.borrow().yield_gate()
+    }
+
+    /// Returns the compact step-boundary checkpoint bytes loaded from `Invoke.resume_checkpoint`,
+    /// or `None` for a fresh invocation (`cr-497`).
+    #[inline]
+    pub fn resume_checkpoint(&self) -> Option<&[u8]> {
+        self.resume_checkpoint.as_deref()
+    }
+
+    /// Coordinated step-boundary pause check (`cr-497`).
+    ///
+    /// - Checks cancellation first (`Err(AuthorError::Cancelled)` takes strict precedence).
+    /// - Never pauses after the final step (`completed_step + 1 >= total_steps` always returns
+    ///   `Ok(YieldCheck::Continue)`).
+    /// - Single-GPU (`world_size <= 1`): one lock-free `AtomicBool::load(Ordering::Acquire)`.
+    /// - Multi-GPU gang (`world_size > 1`): rank 0 reads its local `AtomicBool` into `[u8; 1]`
+    ///   and broadcasts that 1 byte over the existing Ulysses NCCL comm so EVERY rank stops at
+    ///   the exact same `completed_step` with zero skew.
+    pub fn check_yield_at_step(
+        &mut self,
+        completed_step: usize,
+        total_steps: usize,
+    ) -> AuthorResult<YieldCheck> {
+        self.check_cancelled()?;
+        if completed_step.saturating_add(1) >= total_steps {
+            return Ok(YieldCheck::Continue);
+        }
+        let rank_cfg = self.ulysses_rank();
+        if rank_cfg.world_size <= 1 {
+            return if self.host.borrow().is_clean_yield_requested() {
+                Ok(YieldCheck::YieldNow)
+            } else {
+                Ok(YieldCheck::Continue)
+            };
+        }
+        let flag = [u8::from(self.host.borrow().is_clean_yield_requested())];
+        let payload = (rank_cfg.rank == 0).then_some(flag.as_slice());
+        let agreed = self.ulysses_broadcast_bytes(payload)?;
+        if agreed.first().copied().unwrap_or(0) != 0 {
+            Ok(YieldCheck::YieldNow)
+        } else {
+            Ok(YieldCheck::Continue)
+        }
+    }
+
+    /// Atomically persist rank 0's compact step-boundary checkpoint (`!checkpoint.is_empty()`)
+    /// into the invocation spool directory and exit cleanly with `Err(AuthorError::Paused { .. })`
+    /// (`cr-497`). Followers pass `&[]`, writing nothing and returning `checkpoint_path: None`.
+    pub fn finish_paused(
+        &mut self,
+        checkpoint: &[u8],
+        next_step: usize,
+        total_steps: usize,
+    ) -> AuthorResult<()> {
+        if checkpoint.is_empty() {
+            return Err(AuthorError::Paused {
+                checkpoint_path: None,
+                next_step,
+                total_steps,
+            });
+        }
+        let path = self
+            .host
+            .borrow()
+            .pause_checkpoint_path()
+            .or_else(|| self.work_dir().map(|d| d.join("step_checkpoint.bin")))
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::finish_paused".into(),
+                detail: "host has no pause_checkpoint_path or work_dir configured".into(),
+            })?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| AuthorError::InvalidOp {
+                op: "Request::finish_paused".into(),
+                detail: format!("create checkpoint dir {}: {e}", parent.display()),
+            })?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("step_checkpoint.bin");
+        let tmp_path = path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            self.request_nonce
+        ));
+        std::fs::write(&tmp_path, checkpoint).map_err(|e| AuthorError::InvalidOp {
+            op: "Request::finish_paused".into(),
+            detail: format!("write temp checkpoint {}: {e}", tmp_path.display()),
+        })?;
+        if let Err(e) = std::fs::rename(&tmp_path, &path) {
+            let _ = std::fs::remove_file(&path);
+            if let Err(e2) = std::fs::rename(&tmp_path, &path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(AuthorError::InvalidOp {
+                    op: "Request::finish_paused".into(),
+                    detail: format!(
+                        "rename checkpoint {} -> {}: {e} (retry: {e2})",
+                        tmp_path.display(),
+                        path.display()
+                    ),
+                });
+            }
+        }
+        Err(AuthorError::Paused {
+            checkpoint_path: Some(path),
+            next_step,
+            total_steps,
+        })
     }
 
     /// Opt-in named activation probe for `cozy-eval` parity (`review-5400-delta` §4 #10).
@@ -4122,17 +4279,48 @@ impl<'r> Request<'r> {
         C: Conditioning<'r>,
         F: for<'g> Fn(&Ops<'g>, Value<'g>, &Step<'g>, C::Values<'g>) -> AuthorResult<C::Pred<'g>>,
     {
-        let res = self.sample_inner(x, sampler, cond, predict);
+        let res = self
+            .sample_inner(x, 0, false, sampler, cond, predict)
+            .and_then(|outcome| match outcome {
+                SampleOutcome::Completed(t) => Ok(t),
+                SampleOutcome::Paused { .. } => Err(AuthorError::InvalidOp {
+                    op: "Request::sample".into(),
+                    detail: "non-resumable sample unexpectedly paused".into(),
+                }),
+            });
+        Pending::ready(res)
+    }
+
+    /// Resumable variant of [`Request::sample`] starting at `start_step` (`0..sampler.num_steps()`)
+    /// and checking [`Request::check_yield_at_step`] after each step's handle reclamation (`cr-497`).
+    ///
+    /// On [`YieldCheck::YieldNow`], cleans up temporary writer slots and caches while keeping the
+    /// committed `state_tensors` alive in [`SampleOutcome::Paused`].
+    pub fn sample_resumable<C, F>(
+        &mut self,
+        x: Tensor<'r>,
+        start_step: usize,
+        sampler: &Sampler,
+        cond: &C,
+        predict: F,
+    ) -> Pending<'r, SampleOutcome<'r, Tensor<'r>>>
+    where
+        C: Conditioning<'r>,
+        F: for<'g> Fn(&Ops<'g>, Value<'g>, &Step<'g>, C::Values<'g>) -> AuthorResult<C::Pred<'g>>,
+    {
+        let res = self.sample_inner(x, start_step, true, sampler, cond, predict);
         Pending::ready(res)
     }
 
     fn sample_inner<C, F>(
         &mut self,
         initial: Tensor<'r>,
+        start_step: usize,
+        resumable: bool,
         sampler: &Sampler,
         cond: &C,
         predict: F,
-    ) -> AuthorResult<Tensor<'r>>
+    ) -> AuthorResult<SampleOutcome<'r, Tensor<'r>>>
     where
         C: Conditioning<'r>,
         F: for<'g> Fn(&Ops<'g>, Value<'g>, &Step<'g>, C::Values<'g>) -> AuthorResult<C::Pred<'g>>,
@@ -4146,6 +4334,15 @@ impl<'r> Request<'r> {
                 op: "Request::sample".into(),
                 detail: "sampler has 0 steps".into(),
             });
+        }
+        if start_step > total {
+            return Err(AuthorError::InvalidOp {
+                op: "Request::sample_resumable".into(),
+                detail: format!("start_step {start_step} exceeds total steps {total}"),
+            });
+        }
+        if start_step == total {
+            return Ok(SampleOutcome::Completed(initial));
         }
         if sampler.requires_noise() && sampler.noise_stream().is_none() {
             return Err(AuthorError::InvalidOp {
@@ -4256,12 +4453,16 @@ impl<'r> Request<'r> {
         })();
 
         let mut recorded_cases: Vec<SampleRecordedCase> = Vec::new();
-        let mut apg_seen_guided = false;
+        let mut apg_seen_guided = has_apg_mom
+            && steps[..start_step]
+                .iter()
+                .any(|s| guidance_spec.as_ref().is_some_and(|(_, interval)| interval.contains(s)));
+        let mut paused_at: Option<(usize, usize)> = None;
 
         let mut loop_res: AuthorResult<()> = pre_res;
         if loop_res.is_ok() {
             loop_res = (|| -> AuthorResult<()> {
-                for (step_pos, step_info) in steps.iter().enumerate() {
+                for (step_pos, step_info) in steps.iter().enumerate().skip(start_step) {
                     self.check_cancelled()?;
 
                     let is_guided = guidance_spec
@@ -4687,6 +4888,13 @@ impl<'r> Request<'r> {
                             stage,
                         );
                     }
+                    if resumable
+                        && self.check_yield_at_step(global_step, global_total)?
+                            == YieldCheck::YieldNow
+                    {
+                        paused_at = Some((global_step.saturating_add(1), global_total));
+                        break;
+                    }
                     let _ = self
                         .host
                         .borrow_mut()
@@ -4697,7 +4905,7 @@ impl<'r> Request<'r> {
         }
 
         // Retire temporary writer slots, cached scalars/tensor rows, conditioning ephemerals,
-        // and history/APG tensors while keeping the final committed latent alive!
+        // and history/APG tensors while keeping the committed state tensor(s) alive!
         {
             let mut h = self.host.borrow_mut();
             for sid in state_slot_ids {
@@ -4715,14 +4923,28 @@ impl<'r> Request<'r> {
         }
         self.release_ephemeral(&cond_ephemeral);
 
+        if let Err(err) = loop_res {
+            drop(cur_state_tensors);
+            self.host.borrow_mut().reclaim_dropped_handles();
+            return Err(err);
+        }
+        if let Some((next_step, total_steps)) = paused_at {
+            self.host.borrow_mut().reclaim_dropped_handles();
+            return Ok(SampleOutcome::Paused {
+                state_tensors: cur_state_tensors,
+                next_step,
+                total_steps,
+            });
+        }
+
         let final_latent = cur_state_tensors.into_iter().next();
         self.host.borrow_mut().reclaim_dropped_handles();
 
-        loop_res?;
-        final_latent.ok_or_else(|| AuthorError::InvalidOp {
+        let final_latent = final_latent.ok_or_else(|| AuthorError::InvalidOp {
             op: "Request::sample".into(),
             detail: "missing final denoised latent".into(),
-        })
+        })?;
+        Ok(SampleOutcome::Completed(final_latent))
     }
 
     /// Execute a coupled multi-stream denoising loop strictly on device (`cr-475`).
@@ -4750,17 +4972,50 @@ impl<'r> Request<'r> {
             C::Values<'g>,
         ) -> AuthorResult<Vec<Option<Value<'g>>>>,
     {
-        let res = self.sample_streams_inner(streams, sampler, cond, predict);
+        let res = self
+            .sample_streams_inner(streams, false, sampler, cond, predict)
+            .and_then(|outcome| match outcome {
+                SampleOutcome::Completed(ts) => Ok(ts),
+                SampleOutcome::Paused { .. } => Err(AuthorError::InvalidOp {
+                    op: "Request::sample_streams".into(),
+                    detail: "non-resumable sample_streams unexpectedly paused".into(),
+                }),
+            });
+        Pending::ready(res)
+    }
+
+    /// Resumable variant of [`Request::sample_streams`] that checks [`Request::check_yield_at_step`]
+    /// at each step boundary (`global_step`, `global_total` from [`MultiStreamSampler::with_step_window`])
+    /// and returns [`SampleOutcome::Paused`] with all live stream tensors when a clean pause is
+    /// requested (`cr-497`).
+    pub fn sample_streams_resumable<C, F>(
+        &mut self,
+        streams: Vec<Tensor<'r>>,
+        sampler: &MultiStreamSampler,
+        cond: &C,
+        predict: F,
+    ) -> Pending<'r, SampleOutcome<'r, Vec<Tensor<'r>>>>
+    where
+        C: Bindings<'r>,
+        F: for<'g> Fn(
+            &Ops<'g>,
+            &[Value<'g>],
+            &Step<'g>,
+            C::Values<'g>,
+        ) -> AuthorResult<Vec<Option<Value<'g>>>>,
+    {
+        let res = self.sample_streams_inner(streams, true, sampler, cond, predict);
         Pending::ready(res)
     }
 
     fn sample_streams_inner<C, F>(
         &mut self,
         streams: Vec<Tensor<'r>>,
+        resumable: bool,
         sampler: &MultiStreamSampler,
         cond: &C,
         predict: F,
-    ) -> AuthorResult<Vec<Tensor<'r>>>
+    ) -> AuthorResult<SampleOutcome<'r, Vec<Tensor<'r>>>>
     where
         C: Bindings<'r>,
         F: for<'g> Fn(
@@ -4872,6 +5127,7 @@ impl<'r> Request<'r> {
         })();
 
         let mut recorded_cases: Vec<SampleRecordedCase> = Vec::new();
+        let mut paused_at: Option<(usize, usize)> = None;
         let mut loop_res: AuthorResult<()> = pre_res;
         if loop_res.is_ok() {
             loop_res = (|| -> AuthorResult<()> {
@@ -5227,6 +5483,13 @@ impl<'r> Request<'r> {
                             stage,
                         );
                     }
+                    if resumable
+                        && self.check_yield_at_step(global_step, global_total)?
+                            == YieldCheck::YieldNow
+                    {
+                        paused_at = Some((global_step.saturating_add(1), global_total));
+                        break;
+                    }
                     let _ = self
                         .host
                         .borrow_mut()
@@ -5252,10 +5515,23 @@ impl<'r> Request<'r> {
             }
         }
         self.release_ephemeral(&cond_ephemeral);
+
+        if let Err(err) = loop_res {
+            drop(cur_state_tensors);
+            self.host.borrow_mut().reclaim_dropped_handles();
+            return Err(err);
+        }
         self.host.borrow_mut().reclaim_dropped_handles();
 
-        loop_res?;
-        Ok(cur_state_tensors)
+        if let Some((next_step, total_steps)) = paused_at {
+            Ok(SampleOutcome::Paused {
+                state_tensors: cur_state_tensors,
+                next_step,
+                total_steps,
+            })
+        } else {
+            Ok(SampleOutcome::Completed(cur_state_tensors))
+        }
     }
 
     /// Eagerly submit a typed child operation onto the host [`ChildDispatcher`] (`cr-434` §8).
@@ -5526,6 +5802,8 @@ pub struct SessionRequestHost<'a> {
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     yield_gate: Option<Arc<StepYieldGate>>,
+    resume_checkpoint: Option<Arc<[u8]>>,
+    pause_checkpoint_path: Option<PathBuf>,
     artifacts: Arc<Mutex<ArtifactStore>>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
@@ -5596,6 +5874,8 @@ impl<'a> SessionRequestHost<'a> {
             child_dispatcher: None,
             wait_permit: None,
             yield_gate: None,
+            resume_checkpoint: None,
+            pause_checkpoint_path: None,
             artifacts: Arc::new(Mutex::new(ArtifactStore::new())),
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
@@ -5985,6 +6265,16 @@ impl<'a> SessionRequestHost<'a> {
 
     pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
         self.yield_gate = Some(gate);
+        self
+    }
+
+    pub fn with_resume_checkpoint(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
+        self.resume_checkpoint = Some(bytes.into());
+        self
+    }
+
+    pub fn with_pause_checkpoint_path(mut self, path: PathBuf) -> Self {
+        self.pause_checkpoint_path = Some(path);
         self
     }
 
@@ -7794,6 +8084,14 @@ impl RequestHost for SessionRequestHost<'_> {
 
     fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
         self.yield_gate.as_ref().map(Arc::clone)
+    }
+
+    fn resume_checkpoint(&self) -> Option<Arc<[u8]>> {
+        self.resume_checkpoint.as_ref().map(Arc::clone)
+    }
+
+    fn pause_checkpoint_path(&self) -> Option<PathBuf> {
+        self.pause_checkpoint_path.clone()
     }
 
     fn preview_available(&self) -> bool {

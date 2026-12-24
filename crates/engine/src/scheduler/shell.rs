@@ -3148,6 +3148,7 @@ fn run_single_rank(
             code: String::new(),
             message: String::new(),
             traceback: String::new(),
+            paused_checkpoint: None,
         }),
         ..Default::default()
     };
@@ -3219,6 +3220,7 @@ fn run_single_rank(
                 code: String::new(),
                 message: String::new(),
                 traceback: String::new(),
+                paused_checkpoint: None,
             });
         }
         record_rank0_stderr_end(r, stderr_end_out, true);
@@ -4025,9 +4027,9 @@ mod tests {
                             if fail_inv_p_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
                             } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new() }), ..Frame::default() })
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else if cancel_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new() }), ..Frame::default() })
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "canceled".into(), origin: "request".into(), code: "canceled".into(), message: "canceled cleanly".into(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() })
                             } else {
                                 let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| serial_loop && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
                                     { let mut st = gate_cmd.0.lock().unwrap(); st.0 = false; st.1 = false; }
@@ -4055,7 +4057,7 @@ mod tests {
                                     (true, "succeeded")
                                 };
                                 let result_ref = (ok && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
                             }
                         }
                         _ => None,
@@ -4199,6 +4201,7 @@ mod tests {
                 nccl_bootstrap: None,
                 store_leases: vec![],
                 verify_plan: false,
+                resume_checkpoint: None,
             },
             slab_lease: None,
             on_progress: None,
@@ -5376,7 +5379,7 @@ mod tests {
                                 _ => { let _ = send(&Frame { reply: "load".into(), ok: true, quiescent: true, ..Frame::default() }); }
                             },
                             WireCommand::PrepareRequest(p) => { let _ = send(&Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Frame::default() }); }
-                            WireCommand::Invoke(inv) => { let _ = send(&Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), ..Frame::default() }); }
+                            WireCommand::Invoke(inv) => { let _ = send(&Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new(), paused_checkpoint: None }), ..Frame::default() }); }
                             _ => {}
                         }
                     }
