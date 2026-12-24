@@ -10,8 +10,8 @@
 //      codes instead of ever reaching `__trap()`, `NO_DEVICE_CODE`, or `GGML_ABORT`).
 //   2. Wraps execution in a C++ exception firewall catching `GgmlAbortError`,
 //      `GgmlCudaError`, and `std::exception` so zero exceptions can cross into Rust.
-//   3. Never allocates GPU memory via `cudaMalloc` or `ggml_cuda_pool` — all scratch
-//      buffers are supplied by Strassen's `varena`.
+//   3. Never allocates GPU memory: all scratch buffers are supplied by Strassen's `varena`,
+//      also where upstream asks a `ggml_cuda_pool` for them (`ScratchPool`).
 
 #include "kernel_table.hpp"
 #include "common.cuh"
@@ -19,7 +19,6 @@
 #include "mmid.cuh"
 #include "quantize.cuh"
 #include "getrows.cuh"
-#include "argsort.cuh"
 #include "dsv4-hc.cuh"
 #include "lightning-indexer.cuh"
 #include "ggml/exceptions.hpp"
@@ -133,30 +132,39 @@ bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
 
 namespace {
 
-struct StrassenDisabledGgmlPool final : ggml_cuda_pool {
+// Hands out the caller's scratch in order. Upstream frees in the reverse order.
+struct ScratchPool final : ggml_cuda_pool {
+    uint8_t * base;
+    size_t left;
+
+    ScratchPool(void * scratch, size_t bytes) : base(static_cast<uint8_t *>(scratch)), left(bytes) {}
+
     void * alloc(size_t size, size_t * actual_size) override {
-        (void) size;
-        if (actual_size) {
-            *actual_size = 0;
+        const size_t bytes = GGML_PAD(size, 256);
+        if (bytes > left) {
+            throw strassen_ggml::GgmlCudaError(static_cast<int>(cudaErrorInvalidValue), "scratch is too small");
         }
-        throw strassen_ggml::GgmlCudaError(
-            static_cast<int>(cudaErrorNotSupported),
-            "ggml_cuda_pool::alloc is disabled inside Strassen; all scratch must come from varena");
+        void * ptr = base;
+        base += bytes;
+        left -= bytes;
+        *actual_size = bytes;
+        return ptr;
     }
     void free(void * ptr, size_t size) override {
-        (void) ptr;
-        (void) size;
+        base = static_cast<uint8_t *>(ptr);
+        left += size;
     }
 };
 
 } // namespace
 
+// Upstream's operations that take their pool from the context get none.
 std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(
         ggml_backend_cuda_context & ctx, int device, int stream_no) {
     (void) ctx;
     (void) device;
     (void) stream_no;
-    return std::unique_ptr<ggml_cuda_pool>(new StrassenDisabledGgmlPool());
+    return std::unique_ptr<ggml_cuda_pool>(new ScratchPool(nullptr, 0));
 }
 
 struct ggml_cuda_stream_context {};
@@ -1140,14 +1148,6 @@ static inline bool is_supported_topk_moe_experts(int32_t n) {
     }
 }
 
-static inline int next_pow2_int(int x) {
-    int n = 1;
-    while (n < x && n < (1 << 30)) {
-        n <<= 1;
-    }
-    return n;
-}
-
 static int validate_fattn_vec_desc(
         const StrassenGgmlFattnVecDesc & d,
         int & out_ncols,
@@ -1884,21 +1884,15 @@ STRASSEN_EXPORT int strassen_ggml_topk_moe(const StrassenGgmlTopkMoeDesc * desc,
     });
 }
 
-STRASSEN_EXPORT int strassen_ggml_argsort_f32(
-        const float * x, int32_t * dst, int32_t ncols, int32_t nrows,
-        int32_t descending, cudaStream_t stream) {
+STRASSEN_EXPORT int strassen_ggml_top_k_f32(
+        const float * x, int32_t * ids, int32_t ncols, int32_t nrows, int32_t k,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream) {
     return guard_ffi([&]() -> int {
-        if (!x || !dst || ncols <= 0 || nrows <= 0) {
+        if (!x || !ids || !scratch || nrows <= 0 || k <= 0 || k > ncols) {
             return static_cast<int>(cudaErrorInvalidValue);
         }
-        const int id = ggml_cuda_get_device();
-        const size_t smpb = ggml_cuda_info().devices[id].smpb;
-        const int ncols_pad = next_pow2_int(ncols);
-        if (static_cast<size_t>(ncols_pad) * sizeof(int32_t) > smpb) {
-            return static_cast<int>(cudaErrorNotSupported);
-        }
-        const ggml_sort_order order = (descending != 0) ? GGML_SORT_ORDER_DESC : GGML_SORT_ORDER_ASC;
-        argsort_f32_i32_cuda_bitonic(x, dst, ncols, nrows, order, stream);
+        ScratchPool pool(scratch, scratch_bytes);
+        strassen_ggml::launch_top_k(pool, x, ids, ncols, nrows, k, stream);
         return static_cast<int>(cudaGetLastError());
     });
 }
