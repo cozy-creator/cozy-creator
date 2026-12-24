@@ -1,4 +1,4 @@
-//! `wasm32-wasip2` Component Model bindings against `crates/cozy-wasm-host/wit/`
+//! `wasm32-unknown-unknown` Component Model bindings against `crates/cozy-wasm-host/wit/`
 //! (`cozy:workflow/workflow@0.2.0` + `cozy:media/ops@0.2.0`).
 
 use std::future::Future;

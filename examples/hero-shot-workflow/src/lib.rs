@@ -2,7 +2,7 @@
 //!
 //! The exact same `run_hero_shot` function compiles and runs:
 //! - **Natively** over HTTP/2 via `cargo run -p hero-shot-workflow -- "<concept>"`
-//! - **Sandboxed on Engine** via `wasm32-wasip2` (`cozy:workflow@0.2.0`)
+//! - **Sandboxed on Engine** as a `cozy:workflow@0.2.0` component built from `wasm32-unknown-unknown`.
 //!
 //! Demonstrates:
 //! - `ctx.memo(...)` caching the rewritten prompt from `ctx.rewrite(...)`
