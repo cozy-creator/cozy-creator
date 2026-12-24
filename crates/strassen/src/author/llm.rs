@@ -4554,12 +4554,9 @@ impl StreamAccumulator {
     /// The answer's bytes so far, those held back and its calls included, as they'll be kept.
     fn written(&self) -> Vec<u8> {
         let said = self.calls.as_ref().map_or(&self.visible_text, |calls| &calls.written);
-        let mut written = [said.as_bytes(), self.holdback.as_bytes(), &self.utf8_pending].concat();
-        if self.skip_newlines {
-            let skipped = written.iter().take_while(|&&byte| byte == b'\n').count();
-            written.drain(..skipped);
-        }
-        written
+        let left = [self.holdback.as_bytes(), &self.utf8_pending].concat();
+        let skipped = if self.skip_newlines { left.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
+        [said.as_bytes(), &left[skipped..]].concat()
     }
 
     fn drain_new_events(&mut self, dst: &mut VecDeque<TextDelta>) {
@@ -4682,28 +4679,15 @@ impl StreamAccumulator {
         host: Option<&mut (dyn RequestHost + '_)>,
     ) -> Option<String> {
         self.utf8_pending.extend_from_slice(raw);
-        let valid_prefix_len = match std::str::from_utf8(&self.utf8_pending) {
-            Ok(_) => self.utf8_pending.len(),
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if e.error_len().is_some() {
-                    // Truly invalid byte sequence: flush lossily up through the bad sequence.
-                    let bad_end = valid + e.error_len().unwrap_or(1);
-                    let chunk = String::from_utf8_lossy(&self.utf8_pending[..bad_end]).into_owned();
-                    self.utf8_pending.drain(..bad_end);
-                    self.holdback.push_str(&chunk);
-                    0
-                } else {
-                    // Incomplete multi-byte UTF-8 sequence at tail: hold trailing 1..3 bytes.
-                    valid
-                }
+        loop {
+            let error = std::str::from_utf8(&self.utf8_pending).err();
+            // What can't be a character is U+FFFD; the bytes of one that isn't whole yet stay.
+            let end = error.map_or(self.utf8_pending.len(), |e| e.valid_up_to() + e.error_len().unwrap_or(0));
+            self.holdback.push_str(&String::from_utf8_lossy(&self.utf8_pending[..end]));
+            self.utf8_pending.drain(..end);
+            if error.is_none_or(|e| e.error_len().is_none()) {
+                break;
             }
-        };
-        if valid_prefix_len > 0 {
-            let valid_str =
-                std::str::from_utf8(&self.utf8_pending[..valid_prefix_len]).unwrap_or("");
-            self.holdback.push_str(valid_str);
-            self.utf8_pending.drain(..valid_prefix_len);
         }
 
         // Check earliest stop string occurrence in `self.holdback`.
@@ -12939,6 +12923,14 @@ Reasoning effort is set to xhigh. Please think carefully through the task
             assert_eq!(made(&[1, 9, 4, 2, 7, 3, 4, 2, 7, 3]), 2);
             assert_eq!(made(&[1, 9, 5, 6, 7, 8, 6]), 0, "spelled by other tokens");
             assert_eq!(made(&[1, 10, 5, 6, 4, 2, 7, 3]), 1);
+        }
+        // A thought the model began itself, after a new line, and one that ends within a character.
+        for thought in [&[&b"\n"[..], b"<think>", b"a", b"</think>"][..], &[b"<think>", b"a\xc3", b"</think>"], &[b"<think>", b"\xc3\xff\xc3", b"</think>", b"\n\n"]] {
+            let mut stream = StreamAccumulator::new(0, "", Vec::new(), false);
+            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, CallForm::Json).unwrap()), false, true));
+            thought.iter().for_each(|bytes| assert_eq!(stream.push_bytes(bytes, None), None));
+            [2, 7, 3].iter().for_each(|&id| assert_eq!(stream.push_token(id, &tok, None), None));
+            assert_eq!(stream.parts.iter().filter(|part| matches!(part, Part::ToolCall { .. })).count(), 1, "{thought:?}");
         }
     }
 
