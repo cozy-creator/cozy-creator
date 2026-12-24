@@ -95,7 +95,7 @@ def talk(pw, p):
         g.page.wait_for_timeout(300); g.shot("no-summary-comes"); check(f"{tag}: without a summary it goes on while it can, then says why it can't", k > 9 and "couldn't sum up the older messages" in note, (k, text[:80], note))
         check(f"{tag}: no console error, no broken page and no 5xx answer", not g.bad, g.bad)
         if tag == "encrypted":
-            view = p.view(); hit, seen = leaks(T, "Marigold", "a week at sea and pastes"); out = [f for f in hit if not f.startswith(str(view)) and "/small/" not in f]
+            view = p.view(); hit, seen = leaks(T, "Marigold", "a week at sea and pastes"); out = [f for f in hit if not f.startswith(str(view)) and "/projects/plain/" not in f] # The plain project was told the same.
             inside, _ = leaks(view, "a week at sea and pastes"); check(f"{tag}: its summary is in the project", inside, view); check(f"{tag}: and nowhere else on the disk", not out, (out[:5], seen))
     except Exception as e: g.shot("broke"); check(f"{tag}: got to the end", False, f"{type(e).__name__}: {e} {g.page.inner_text('body')[:1200]} {g.bad}")
     finally: g.b.close()
