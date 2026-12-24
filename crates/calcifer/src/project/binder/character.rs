@@ -57,7 +57,7 @@ impl Binder<'_> {
             }));
             Ok(key)
         };
-        let face = add("face", &take.face, &take.description)?;
+        let face = add(take.face_source, &take.face, &take.description)?;
         let body = (take.face != take.body)
             .then(|| add("body", &take.body, ""))
             .transpose()?;

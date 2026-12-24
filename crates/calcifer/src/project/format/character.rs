@@ -9,7 +9,9 @@ use std::collections::HashSet;
 pub(in crate::project) struct Selected<'a> {
     pub look: &'a str,
     pub take: &'a str,
+    /// The original-pixel identity anchor, or the face sheet of a legacy take.
     pub face: String,
+    pub face_source: &'static str,
     pub body: String,
     pub description: String,
 }
@@ -45,8 +47,15 @@ struct Look<'a> {
 struct Take<'a> {
     id: &'a str,
     face: Option<&'a str>,
+    // An explicit null is a broken pin. Only a missing key enables the legacy fallback.
+    #[serde(default, deserialize_with = "identity")]
+    identity: Option<Value>,
     body: Option<&'a str>,
     description: Option<&'a str>,
+}
+
+fn identity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 fn image(value: Option<&str>) -> Result<String, &'static str> {
@@ -106,11 +115,15 @@ impl Asset {
             return Err("a Character needs a plain reference or a named Look");
         }
         let selected = self.select_look(mention.part)?;
-        for hash in [&selected.face, &selected.body] {
+        for (hash, source) in [(&selected.face, selected.face_source), (&selected.body, "body")] {
             if !lock.files.get(hash).is_some_and(|file| {
                 (file.here || file.stays()) && file.media() == Some("image")
             }) {
-                return Err("an approved sheet is missing or is not a project image");
+                return Err(if source == "identity" {
+                    "the approved identity crop is missing or is not a project image"
+                } else {
+                    "an approved sheet is missing or is not a project image"
+                });
             }
         }
         Ok(selected)
@@ -166,10 +179,15 @@ impl Asset {
         if matches.next().is_some() {
             return Err("the approved take ID is ambiguous");
         }
+        let (face, face_source) = match &take.identity {
+            Some(value) => (image(value.as_str()).map_err(|_| "invalid identity image digest")?, "identity"),
+            None => (image(take.face)?, "face"),
+        };
         Ok(Selected {
             look: look.id,
             take: id,
-            face: image(take.face)?,
+            face,
+            face_source,
             body: image(take.body)?,
             description: description(take.description)?,
         })
