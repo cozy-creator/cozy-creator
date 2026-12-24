@@ -124,6 +124,11 @@ export class PageHistory<S> {
     this.tell()
   }
 
+  /** A write of it changed nothing, which Calcifer doesn't list: there's nothing to undo, unless another of its writes is an entry. */
+  unmade(edit: string) {
+    if (this.stepOf({ edit })?.entry === undefined) this.forget(edit)
+  }
+
   /** The newest of this page's own, if its last write is still on its way. */
   latest(): Step<S> | undefined {
     return this.steps.at(-1)

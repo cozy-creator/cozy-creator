@@ -3360,6 +3360,7 @@ pub(super) fn status_of(root: &FsPath) -> VaultStatus {
 /// Short-lived writer for a private clone stage, like encrypted project creation.
 /// A staged view must never be registered as the project's live location.
 pub(super) struct StagedClone {
+    backing: PathBuf,
     runtime: PathBuf,
     mount: Mounted,
 }
@@ -3370,8 +3371,7 @@ impl StagedClone {
     }
 
     pub(super) fn close(mut self) -> Result<(), Error> {
-        sync_tree(self.mount.view())?;
-        self.mount.finish().map_err(provider)?;
+        finish_written(&mut self.mount, &self.backing)?;
         retire_runtime(&self.runtime)
     }
 }
@@ -3388,7 +3388,7 @@ pub(super) fn stage_cloned_mount(
     let view = project_mount::view_path(&runtime).map_err(provider)?;
     let mount = secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes,
         MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
-    Ok(StagedClone { runtime, mount })
+    Ok(StagedClone { backing: root.join(BACKING), runtime, mount })
 }
 
 pub(super) fn open_cloned_mount(
@@ -3430,9 +3430,9 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
             MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
         drop(took);
         let took = crate::took::Took::new("vault project database");
-        let initialized = super::new_database(target.view(), id, name, written).and_then(|made| sync_tree(target.view()).map(|()| made));
+        let initialized = super::new_database(target.view(), id, name, written);
         drop(took);
-        target.finish().map_err(provider)?;
+        finish_written(&mut target, &root.join(BACKING))?;
         retire_runtime(&runtime)?;
         initialized?;
         platform::durable::sync_dir(root).map_err(provider)?;
@@ -4367,6 +4367,15 @@ fn finish_plain(record: &Conversion) -> Result<(), Error> {
     clear_conversion(record)
 }
 
+/// Unmounts a new project's view with all of it on the disk. Through the view only its files' bytes get there: securefs flushes no
+/// folder, nor the configuration it wrote as it made the backing, and without that one a power loss leaves nothing that opens (cl-1531).
+fn finish_written(mount: &mut Mounted, backing: &FsPath) -> Result<(), Error> {
+    let flushed = sync_tree(mount.view());
+    mount.finish().map_err(provider)?;
+    flushed?;
+    sync_tree(backing)
+}
+
 fn sync_tree(path: &FsPath) -> Result<(), Error> {
     for entry in fs::read_dir(path).map_err(io)? {
         let entry = entry.map_err(io)?;
@@ -4572,8 +4581,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     walk_tree(&source, Some(target.view()), FsPath::new(""), managed, source_mount.is_some() && !cfg!(windows), progress)?;
     progress.phase("verifying");
     save_snapshot(target.view())?;
-    sync_tree(target.view())?;
-    target.finish().map_err(provider)?;
+    finish_written(&mut target, &staged.join(BACKING))?;
     retire_runtime(&runtime)?;
     if let Some(mut source) = source_mount.take() { source.finish().map_err(provider)?; }
     if let Some(runtime) = source_runtime { retire_runtime(&runtime)?; }

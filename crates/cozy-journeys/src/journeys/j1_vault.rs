@@ -3,7 +3,7 @@
 //! Exercises 100% real encrypted `project.db` + FUSE/view mount + Calcifer vault endpoints:
 //! 1. Non-interactive `cozy new` without credential refuses with `vault_credential`.
 //! 2. `--recovery-out` inside the project directory is refused.
-//! 3. `cozy new` encrypted creates project + `cozy1...` recovery secret file outside project.
+//! 3. `cozy new` encrypted creates project + `cozy1...` recovery secret file outside project, its vault's configuration on the disk.
 //! 4. `cozy status --json` and `cozy vault status --json` confirm unlocked encrypted vault.
 //! 5. Applies a plaintext canary text node into the encrypted project.
 //! 6. `cozy lock` unmounts view, enforces `project_locked` on reads, and leaves zero canary plaintext on disk.
@@ -34,6 +34,30 @@ fields = [{ name = "input", type = "string", required = true }]
 [functions.result]
 fields = [{ name = "input", type = "string" }]
 "#;
+
+/// Without securefs's configuration nothing opens a project, and securefs never flushes it (cl-1531). The kernel says whether it has
+/// given a file its place on the disk yet; None where nothing can ask it.
+fn config_on_disk(project: &std::path::Path) -> Result<Option<bool>, JourneyError> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let config = project.join("project.vault.data/.config.pb");
+    std::fs::metadata(&config)?;
+    let Ok(asked) = std::process::Command::new("filefrag")
+        .arg("-v")
+        .arg(&config)
+        .output()
+    else {
+        return Ok(None);
+    };
+    let said = String::from_utf8_lossy(&asked.stdout);
+    if said.contains("delalloc") {
+        return Err(JourneyError::Assertion(format!(
+            "`cozy new` was done before the vault's configuration was on the disk: {said}"
+        )));
+    }
+    Ok(asked.status.success().then_some(true))
+}
 
 pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, JourneyError> {
     let mut scratch = ScratchProject::allocate("j1_vault", runner.env().clone(), config.keep_on_failure)?;
@@ -105,6 +129,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             "expected created=true, got {created}"
         )));
     }
+    let on_disk = config_on_disk(&scratch.path)?;
     let code = created
         .get("code")
         .and_then(Value::as_str)
@@ -351,5 +376,6 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         "open_url": url,
         "open_http_status": resp.status().as_u16(),
         "plaintext_leaks_on_disk": 0,
+        "vault_config_on_disk": on_disk,
     }))
 }

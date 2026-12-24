@@ -155,4 +155,5 @@ upgrades or backs up an old `project.yaml`, `project.lock` or `project.canvas.ya
 
 1. Identity is canonical `identity.id` (also projected in `meta`, cl-819): 128 random bits for a new project, the path hash it had for one from before. Calcifer's index
    (`state.db`) maps it to its name and where it last was; a moved folder is the same project, and a copy of one another folder still
-   holds takes a new id when it opens, so its walk's paid work doesn't go on there.
+   holds takes a new id when it opens, so its walk's paid work doesn't go on there. Nor does it in a copy on another computer, which
+   keeps the id: `meta.runs_calcifer` says which Calcifer sent the runs, and the unended ones end in the copy. It is written when the project opens, so a project from an earlier build, copied before its first open in this one, has none, and its unended runs aren't ended elsewhere.
