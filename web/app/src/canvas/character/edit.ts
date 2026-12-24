@@ -100,7 +100,7 @@ function sourceKey(store: CanvasStore, view: NodeRecord, c: Character, look: Loo
     const parent = c.looks.find((item) => item.id === look.sourceLookId)
     const from = parent?.takes.find((take) => take.id === (look.fromTakeId ?? parent.approved))
     if (!from) throw new Error("Approve a source Look first.")
-    return JSON.stringify([look.prompt, parent?.id, from.id, from.face, from.body, from.sources, from.evidence])
+    return JSON.stringify([look.prompt, parent?.id, from.id, from.face, from.identity, from.body, from.sources, from.evidence])
   }
   const pins = c.raws.map((raw, i) => {
     const pin = rawPin(store, view.localName, raw, c.rawPins?.[i])

@@ -51,11 +51,14 @@
   min-width: 0;
 }
 .character-sheet h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin: 0 0 8px;
   font: 600 var(--body) / 1.4 var(--sans);
   color: var(--mute);
 }
-.character-sheet button {
+.character-sheet > button {
   display: block;
   min-width: 0;
   min-height: 0;
@@ -80,12 +83,12 @@
 .character-sheets:has([aria-pressed=true]) .character-sheet:has([aria-pressed=false]) {
   display: none;
 }
-.character-sheet button[aria-pressed=true] {
+.character-sheet > button[aria-pressed=true] {
   min-width: 100%;
   width: max-content;
   cursor: zoom-out;
 }
-.character-sheet button[aria-pressed=true] img {
+.character-sheet > button[aria-pressed=true] img {
   margin-inline: auto;
   width: auto;
   height: auto;
@@ -142,7 +145,7 @@
   max-height: 25vh;
   width: 100%;
 }
-.character-sheet button img[hidden],
-.character-sheet button:has(.sheet-original:not([hidden])) img:not(.sheet-original) {
+.character-sheet > button img[hidden],
+.character-sheet > button:has(.sheet-original:not([hidden])) img:not(.sheet-original) {
   display: none;
 }
