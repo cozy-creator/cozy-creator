@@ -4181,7 +4181,6 @@ pub struct PromptExpanderConfig {
     pub results_dir: PathBuf,
     pub out_dir: PathBuf,
     pub machine: Option<String>,
-    pub lane: Option<String>,
     pub seed_override: Option<u64>,
     pub megapixels_override: Option<f32>,
     pub timeout_secs: u64,
@@ -4212,7 +4211,6 @@ impl Default for PromptExpanderConfig {
             results_dir: PathBuf::from("eval_prompt_expander_results"),
             out_dir: PathBuf::from("eval_prompt_expander_report"),
             machine: None,
-            lane: None,
             seed_override: None,
             megapixels_override: None,
             timeout_secs: 600,
@@ -4314,7 +4312,6 @@ struct CanonicalArmRenderInput<'a> {
     arm: PromptExpanderArm,
     seed: u64,
     megapixels_override: Option<f32>,
-    lane: Option<&'a str>,
 }
 
 pub(crate) fn arm_key(
@@ -4347,7 +4344,6 @@ pub(crate) fn arm_key(
         arm,
         seed,
         megapixels_override: cfg.megapixels_override,
-        lane: cfg.lane.as_deref(),
     })?;
     let rewriter = cfg
         .calcifer_client
@@ -4513,7 +4509,7 @@ fn execute_raw_arm(
         &abs_req,
         tmp_export.path(),
         cfg.machine.as_deref(),
-        cfg.lane.as_deref(),
+        None,
         &BTreeMap::new(),
         &[],
     );

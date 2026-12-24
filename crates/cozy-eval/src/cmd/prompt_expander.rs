@@ -37,9 +37,6 @@ pub(crate) struct PromptExpanderArgs {
     /// Target Cozy machine (`cozy run --on <machine>`) for rendering (and default for the rewriter).
     #[arg(long)]
     machine: Option<String>,
-    /// Optional target model precision lane (`bf16`, `fp8`, `int8`).
-    #[arg(long)]
-    lane: Option<String>,
     /// Optional global seed override (by default each corpus item uses its deterministic fixed seed).
     #[arg(long)]
     seed_override: Option<u64>,
@@ -284,7 +281,6 @@ impl PromptExpanderArgs {
             results_dir: self.results_dir,
             out_dir: self.out_dir.clone(),
             machine: self.machine,
-            lane: self.lane,
             seed_override: self.seed_override,
             megapixels_override: self.megapixels,
             timeout_secs: self.timeout,

@@ -6157,7 +6157,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         git_sha: "aaaa1111".to_owned(),
         machine: Some("pod-a".to_owned()),
         cozy_bin: "/opt/pod-a/cozy".to_owned(),
-        lane: Some("bf16".to_owned()),
         score_only: false,
         calcifer_client: Some(CalciferRewriteHttpClient::new("http://127.0.0.1:4100", "p1")),
         ..Default::default()
@@ -6223,7 +6222,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
         git_sha: "bbbb2222".to_owned(),
         machine: Some("pod-b".to_owned()),
         cozy_bin: "/usr/local/bin/cozy".to_owned(),
-        lane: Some("bf16".to_owned()),
         score_only: true,
         ..Default::default()
     };
@@ -6282,7 +6280,7 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
             .is_none()
     );
 
-    // `--score-only` must still reject prompt, seed, lane, or output byte changes!
+    // `--score-only` must still reject prompt, seed or output byte changes!
     let mut prompt_changed = item.clone();
     prompt_changed.draft_prompt.push_str(" extra");
     let bad_prompt_key = arm_key(
@@ -6304,20 +6302,6 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
     )
     .unwrap();
     assert!(cached_arm(&media, &meta, &bad_seed_key, false, &score_cfg).is_err());
-
-    let bad_lane_cfg = PromptExpanderConfig {
-        lane: Some("fp8".to_owned()),
-        ..score_cfg.clone()
-    };
-    let bad_lane_key = arm_key(
-        &model,
-        &item,
-        PromptExpanderArm::UniversalQwen4,
-        item.seed,
-        &bad_lane_cfg,
-    )
-    .unwrap();
-    assert!(cached_arm(&media, &meta, &bad_lane_key, false, &bad_lane_cfg).is_err());
 
     // Tamper output bytes -> `--score-only` and `verify_cached_output_digest` must reject!
     write_image_rgb(&media, &gradient_image(64, 64, 99).data, 64, 64).unwrap();
