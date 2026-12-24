@@ -19,6 +19,12 @@ def files(at):
 say("the RC's area", sorted(os.listdir(area(p))), "journal files", files(area(p)), "plain", files(area(q)))
 before, plain = p.snapshot(), q.snapshot()
 again = p.snapshot(); check("4 the RC itself reads its runs the same twice", not differ(before, again), differ(before, again)[:5])
+def held(at):
+    """What the engine holds of its runs, by context: from the RC's files, or from a copy of the database (its owner keeps it locked)."""
+    if (at / "journal").is_dir() and files(at): return sorted((j["context"], hashlib.sha256(base64.b64decode(j["payload"])).hexdigest()) for f in (at / "journal").iterdir() for j in [json.loads(f.read_text())])
+    copy = T / "copy"; shutil.rmtree(copy, ignore_errors=True); copy.mkdir()
+    for f in at.glob("objects.sqlite3*"): shutil.copy(f, copy)
+    db = sqlite3.connect(copy / "objects.sqlite3"); return sorted((c, hashlib.sha256(b).hexdigest()) for c, b in db.execute("select context, body from payloads"))
 old_p, old_q = held(area(p)), held(area(q)); say("payloads", len(old_p), len(old_q), old_p[:3])
 p.lock(); h.kill(signal.SIGTERM)
 kept = T / "kept"; kept.mkdir(); 
@@ -28,12 +34,6 @@ def put(src, dst):
 put(h.dir, kept / "home"); put(T / "projects", kept / "projects")
 h.binary = mine
 
-def held(at):
-    """What the engine holds of its runs, by context: from the RC's files, or from a copy of the database (its owner keeps it locked)."""
-    if (at / "journal").is_dir() and files(at): return sorted((j["context"], hashlib.sha256(base64.b64decode(j["payload"])).hexdigest()) for f in (at / "journal").iterdir() for j in [json.loads(f.read_text())])
-    copy = T / "copy"; shutil.rmtree(copy, ignore_errors=True); copy.mkdir()
-    for f in at.glob("objects.sqlite3*"): shutil.copy(f, copy)
-    db = sqlite3.connect(copy / "objects.sqlite3"); return sorted((c, hashlib.sha256(b).hexdigest()) for c, b in db.execute("select context, body from payloads"))
 def opened(tag, proj=p, was=before, had=None):
     if proj is p: u = p.unlock(); check(f"{tag}: it unlocks", u.code == 0, u)
     now = proj.snapshot(); d = differ(was, now); check(f"{tag}: every record of {len(was)} runs reads the same before a run", not d, d[:8]); say("files still there", files(area(proj)))
