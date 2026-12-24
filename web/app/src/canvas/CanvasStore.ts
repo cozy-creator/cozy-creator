@@ -4593,6 +4593,7 @@ export class CanvasStore {
         edit,
         done: (answer) => {
           this.typedAnswered(id, answer, fields, Boolean(opts.typed))
+          if (asked && !Object.keys({ ...asked.fields, ...asked.typed?.fields }).length) this.history.unmade(edit)
           const ackSeq = nextProjectOrder()
           this.applyOverlayEvent(id, { type: "server_ack", op: "write", ackSeq, etag: answer.etag })
           for (const warning of answer.warnings ?? []) this.note(warning)
