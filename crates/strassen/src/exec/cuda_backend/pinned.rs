@@ -22,7 +22,7 @@ pub(super) fn stage_missing<Host: AsRef<[u8]>, Device>(
 }
 
 /// Generic single-weight-at-a-time staging that supports zero-alloc payloads (e.g.
-/// `LoadedWeightBytes::FileSlice` streamed directly via `pread` into `PinnedDmaRing`).
+/// `LoadedWeightBytes::FileSlices` read straight into the pinned pieces of a `PinnedDmaRing`).
 pub(super) fn stage_missing_payloads<Host, Device>(
     missing: &[(Key, u64)],
     mut load: impl FnMut(&Key) -> Result<Host, ExecError>,
@@ -44,7 +44,7 @@ pub(super) fn stage_missing_payloads<Host, Device>(
         }
         let buf = upload_sync(key, &data)?;
         pending.push((key.clone(), buf));
-        // The synchronous upload completed. Drop this payload before loading the next.
+        // Drop this payload before loading the next. The upload keeps what it still reads.
     }
     Ok(pending)
 }
