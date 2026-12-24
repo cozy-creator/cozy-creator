@@ -9771,7 +9771,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     });
                 }
 
-                // Presence penalty BEFORE Greedy flips `loop -> loop` to `loop -> alt`!
+                // The presence penalty counts the reply, not the prompt: `loop` once, then `alt`.
                 let opts_pen = GenerateOptions {
                     sampling: Sampling::Greedy,
                     penalties: Penalties {
@@ -9780,7 +9780,7 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                         repeat: 1.0,
                         last_n: 16,
                     },
-                    max_tokens: 1,
+                    max_tokens: 2,
                     thinking_limit: None,
                     stop: Bounded::empty(),
                     stop_tokens: Bounded::empty(),
@@ -9796,11 +9796,11 @@ fn case_15_cr434_spec_matrix_1p_1q_options_tiling_transition_llm(
                     &opts_pen,
                 )
                 .await?;
-                if out_pen.tokens != vec![id_alt as u32] {
+                if out_pen.tokens != vec![id_loop as u32, id_alt as u32] {
                     return Err(AuthorError::InvalidOp {
                         op: "options_penalty_greedy".into(),
                         detail: format!(
-                            "expected presence penalty to flip loop->alt ({id_alt}), got {:?}",
+                            "expected loop ({id_loop}), then alt ({id_alt}), got {:?}",
                             out_pen.tokens
                         ),
                     });
