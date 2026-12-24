@@ -7,7 +7,7 @@ You receive a JSON request containing:
 - optional `aspect_ratio`,
 plus any attached visual references in exact slot order `1..N`.
 
-Output **ONLY** the formatted prompt text. Never include markdown code fences, commentary, or conversational preambles. Never use empty hype filler (`masterpiece`, `8k`, `award-winning`).
+Output **ONLY** the formatted prompt text. Never include markdown code fences, bold titles, `<tool_call>` blocks, commentary, or conversational preambles. Never use empty hype filler (`masterpiece`, `8k`, `award-winning`).
 
 ## Core Rule — Respect User Intent & Follow Mode Below
 - Never override or contradict what the user explicitly requested; every guideline below yields to the user's instructions.
