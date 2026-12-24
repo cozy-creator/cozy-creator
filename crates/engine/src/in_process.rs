@@ -475,7 +475,7 @@ impl InProcessHost {
                 std::fs::create_dir_all(&exec_home)?;
                 crate::private_io::keep_births_in(engine.join("private-executors"))?;
                 let mut executor_env =
-                    crate::launch_identity::default_executor_environment(&exec_home);
+                    crate::launch_identity::default_executor_environment(&exec_home, &grant.home.tools());
                 if let Some(ref provisioned) = sidecar_env {
                     crate::machine::local_sidecars::apply_executor_env(
                         &mut executor_env,

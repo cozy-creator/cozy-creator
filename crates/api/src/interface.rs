@@ -521,6 +521,12 @@ pub fn result(entry: &Value) -> Option<&Value> {
     entry.get("result")
 }
 
+/// Whether its result holds a video.
+pub fn makes_video(entry: &Value) -> bool {
+    let fields = result(entry).and_then(|result| result["fields"].as_array());
+    fields.into_iter().flatten().any(|field| Type::read(&field["type"]).media().is_some_and(|(kind, _)| kind == "video"))
+}
+
 /// Its weights outputs: each output's id and the most new bytes it may write, when declared.
 pub fn weights_outputs(entry: &Value) -> impl Iterator<Item = (&str, Option<u64>)> {
     entry["weights_outputs"]

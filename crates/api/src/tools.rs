@@ -36,10 +36,6 @@ pub fn path() -> Vec<PathBuf> {
 /// what it fetched (cl-911: a second local code was refused `uv_unavailable` while the first fetched uv).
 static FETCHING_FFMPEG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The ffmpeg found usable, by the tools folder it was looked for in: finding it runs it twice (`-version`, `-encoders`), seconds on a
-/// Mac, so it's found once, not on every thumbnail and measure (cl-1054: that held up every request while 100 pictures were imported).
-static USABLE: std::sync::Mutex<Option<(PathBuf, Ffmpeg)>> = std::sync::Mutex::new(None);
-
 /// ffmpeg for an install that didn't fetch it (Homebrew, a copied binary, CI): fetched once, as Calcifer starts, off every request and
 /// every drawing. The fetch's lock is taken here, before anything can want ffmpeg, so what wants it meanwhile waits for this fetch
 /// (`ready_ffmpeg`) holding no turn, and nothing fetches ffmpeg on its first need (projectvault red 44170838119: two thumbnail
@@ -57,8 +53,8 @@ pub fn install_at_start(home: Home) {
     });
 }
 
-/// ffmpeg for work that needs it now (thumbnails, measures, cuts, clips): the pinned build, else PATH's when it encodes libx264,
-/// never fetched here. While Calcifer's start fetches it this waits for that, so it's found before any turn is taken; with none, a
+/// ffmpeg for work that needs it now (renders, thumbnails, measures, cuts, clips): the one `platform::tools::ffmpeg` answers, never
+/// fetched here. While Calcifer's start fetches it this waits for that, so it's found before any turn is taken; with none, a
 /// refusal that names the install.
 pub async fn ready_ffmpeg(home: &Home) -> Result<Ffmpeg, Error> {
     if let Some(found) = usable_ffmpeg(home).await {
@@ -77,24 +73,33 @@ pub fn installing_ffmpeg() -> bool {
     FETCHING_FFMPEG.try_lock().is_err()
 }
 
-/// An ffmpeg that encodes libx264 here, the pinned build first: the one found before while its files are there, else found now, from
-/// the blocking pool.
-async fn usable_ffmpeg(home: &Home) -> Option<Ffmpeg> {
-    let tools = home.tools();
-    let kept = USABLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some((_, found)) = kept.filter(|(at, found)| *at == tools && found.ffmpeg.is_file() && found.ffprobe.is_file()) {
-        return Some(found);
+/// Whether a process whose `PATH` is `folders` starts an ffmpeg that works, by its name: a model process, before a video run. While
+/// Calcifer's start fetches one this waits for that.
+pub async fn starts_ffmpeg(folders: Vec<PathBuf>) -> bool {
+    let folders = std::sync::Arc::new(folders);
+    let starts = || {
+        let folders = folders.clone();
+        tokio::task::spawn_blocking(move || {
+            let first = tools::on_path("ffmpeg", &folders).and_then(|found| found.path.parent().map(PathBuf::from));
+            first.is_some_and(|folder| tools::working_ffmpeg(&[folder]).is_some())
+        })
+    };
+    if starts().await.unwrap_or(false) {
+        return true;
     }
-    let found = tokio::task::spawn_blocking(move || {
-        let (found, ffprobe) = tools::ffmpeg(&tools, &path())?;
-        let usable = tools::ffmpeg_encodes(&found.path, "libx264").then_some(Ffmpeg { ffmpeg: found.path, ffprobe, build: found.version })?;
-        *USABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((tools, usable.clone()));
-        Some(usable)
-    });
-    found.await.ok().flatten()
+    drop(FETCHING_FFMPEG.lock().await);
+    starts().await.unwrap_or(false)
 }
 
-/// ffmpeg installed now (`cozy doctor --fix`): the pinned build, else PATH's when it encodes libx264, else the pinned build fetched.
+/// The ffmpeg cozy uses here (`platform::tools::ffmpeg`), looked for in the blocking pool: the first look at each runs it, seconds on a
+/// Mac (cl-1054).
+async fn usable_ffmpeg(home: &Home) -> Option<Ffmpeg> {
+    let tools = home.tools();
+    let found = tokio::task::spawn_blocking(move || tools::ffmpeg(&tools, &path())).await.ok().flatten();
+    found.map(|(found, ffprobe)| Ffmpeg { ffmpeg: found.path, ffprobe, build: found.version })
+}
+
+/// ffmpeg installed now (`cozy doctor --fix`): the one cozy uses here, else the pinned build fetched.
 pub async fn ffmpeg(home: &Home, say: Say<'_>) -> Result<Ffmpeg, Error> {
     if let Some(found) = usable_ffmpeg(home).await {
         return Ok(found);
@@ -115,7 +120,10 @@ async fn fetch_ffmpeg(home: &Home, say: Say<'_>) -> Result<Ffmpeg, Error> {
     let dir = tools::ffmpeg_dir(&home.tools());
     fetch(say, "ffmpeg", archives, &dir).await?;
     usable_ffmpeg(home).await.ok_or_else(|| {
-        Error::new(Kind::Internal, "ffmpeg_unavailable", format!("The ffmpeg Cozy installed in {} doesn't run.", dir.display()))
+        let why = tools::failing_ffmpegs(std::slice::from_ref(&dir)).pop().map(|(_, why)| why).unwrap_or_default();
+        let system = install_hint(&Tool { install: Install::System("ffmpeg"), ..*tools::tool("ffmpeg") }, &path());
+        let message = format!("The ffmpeg Cozy installed in {} doesn't work on this computer: {why}. For your system's own: {system}", dir.display());
+        Error::new(Kind::Unavailable, "ffmpeg_unavailable", message)
     })
 }
 
@@ -163,17 +171,36 @@ async fn fetch(say: Say<'_>, name: &str, archives: &[Archive], dir: &Path) -> Re
         say(&format!("fetched {name} in {:.1} s", ms as f64 / 1000.0));
         tracing::info!(target: "cozy.service_health", tool = name, url = archive.url, ms, "fetched a tool");
     }
+    place(staging, dir).map_err(|e| failed(format!("{}: {e}", dir.display())))
+}
+
+/// Puts `staging` at `dir`. A copy already there is moved aside and dropped: it doesn't work, or it's this same build, which another
+/// command installed meanwhile.
+fn place(staging: tempfile::TempDir, dir: &Path) -> std::io::Result<()> {
+    let aside = tempfile::tempdir_in(dir.parent().expect("a tool's directory has a parent"))?;
+    let _ = std::fs::rename(dir, aside.path().join("old"));
     let staged = staging.keep();
-    match std::fs::rename(&staged, dir) {
-        Ok(()) => Ok(()),
-        // Another command installed it meanwhile: theirs is as good.
-        Err(_) if dir.is_dir() => {
-            let _ = std::fs::remove_dir_all(&staged);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staged);
-            Err(failed(format!("{}: {e}", dir.display())))
-        }
+    std::fs::rename(&staged, dir).or_else(|error| {
+        let _ = std::fs::remove_dir_all(&staged);
+        // The one there couldn't be moved, as Windows holds a program that's running.
+        if dir.is_dir() { Ok(()) } else { Err(error) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fetched_copy_replaces_the_damaged_one_there() {
+        let tools = tempfile::tempdir().unwrap();
+        let dir = tools.path().join("9.0.2");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("ffmpeg"), "damaged").unwrap();
+        let staging = tempfile::tempdir_in(tools.path()).unwrap();
+        std::fs::write(staging.path().join("ffmpeg"), "whole").unwrap();
+        place(staging, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("ffmpeg")).unwrap(), "whole");
+        assert_eq!(std::fs::read_dir(tools.path()).unwrap().count(), 1, "nothing is left beside it");
     }
 }
