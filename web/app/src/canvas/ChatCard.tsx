@@ -23,7 +23,7 @@ import "./ChatCard.css"
 const CUT: Record<string, string> = {
   stopped: "You stopped this answer here.",
   length: "This answer reached its length limit. You can raise the limit in Settings, or ask it to go on.",
-  capacity: "This conversation is as long as the model can read. Start a new one to keep talking.",
+  capacity: "This answer stops here because the conversation is as long as the model can read. Ask it to go on, and it sums up the older messages first.",
 }
 
 /** What turn `id`'s run thinks before it answers, as it comes. Heard to the run's end: its answer comes on another stream, which can be ahead. */
@@ -149,14 +149,15 @@ function Asked({ name, asked }: { name: string; asked: Question }) {
   )
 }
 
-function Thoughts({ text, live }: { text: string; live: boolean }) {
+/** A line that opens to `text`: what was thought, open while it's `live`, or what older messages were summed up to. */
+function Aside({ line, text, live, summary }: { line: string; text: string; live?: boolean; summary?: boolean }) {
   const [open, setOpen] = useState<boolean>()
-  const shown = open ?? live
+  const shown = open ?? Boolean(live)
   return (
-    <div className="chat-thoughts" data-live={live || undefined}>
+    <div className="chat-thoughts" data-live={live || undefined} data-summary={summary || undefined}>
       <button type="button" aria-expanded={shown} onClick={() => setOpen(!shown)}>
         <Icon name="forward" />
-        {live ? "Thinking…" : "Thoughts"}
+        {line}
       </button>
       {shown && <div className="chat-thought"><Markdown text={text.trim()} /></div>}
     </div>
@@ -329,10 +330,11 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-went-on={wentOn(turn) || undefined} data-writing={turn === live || undefined}>
+              {turn.summary && <Aside line="From here the model reads a summary of the older messages" text={turn.summary} summary />}
               {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
               {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
               <div className="chat-answer">
-                {thought && <Thoughts text={thought} live={turn === live && !answer} />}
+                {thought && <Aside line={turn === live && !answer ? "Thinking…" : "Thoughts"} text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
                 {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
                 {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} saying={saying === working.answer} changed={view.ui.asksAgain === working.asks.call} />}
@@ -342,7 +344,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   if (editing) leaveEdit()
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
-                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <p className="chat-note">Summing up older messages, so the conversation fits the model…</p> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
