@@ -1417,17 +1417,19 @@ fn an_answer_goes_on_while_its_state_grows() {
 
 #[test]
 fn chats_that_take_turns_share_a_graph() {
-    const TURNS: usize = 12;
+    const TOKENS: usize = 24;
     everywhere(|host, model| {
         // Without the check, which captures.
         host.session_mut().backend_mut().check_followed_graphs = false;
-        let answer = |host: &mut SessionRequestHost<'_>, prompts: [&[u32]; 2], tokens: usize| {
+        // The second one has room for 512 tokens.
+        let prompts = [5, 300].map(|len| (0..len).map(|i| i * 7 % 29 + 2).collect::<Vec<u32>>());
+        let answer = |host: &mut SessionRequestHost<'_>, draft: DraftPolicy, tokens: usize| {
             let before = host.session().backend().stats().clone();
             let said = with_request(host, |req| {
-                let mut chats = prompts.map(|ids| (req.session("m"), ids.to_vec()));
-                for _ in 0..TURNS / tokens {
+                let mut chats = prompts.clone().map(|ids| (req.session("m"), ids));
+                for _ in 0..TOKENS / tokens {
                     for (s, ids) in &mut chats {
-                        let got = say(model, req, s, &*ids, tokens as u32, DraftPolicy::Off);
+                        let got = say(model, req, s, &*ids, tokens as u32, draft);
                         ids.extend(got.unwrap().tokens);
                     }
                 }
@@ -1437,13 +1439,13 @@ fn chats_that_take_turns_share_a_graph() {
             let captured = now.cuda_graph_captures - before.cuda_graph_captures;
             (said, captured, now.cuda_graph_follows - before.cuda_graph_follows)
         };
-        let prompts: [&[u32]; 2] = [&[2, 9, 4, 11, 6], &[7, 3, 12, 5, 20, 8, 17]];
-        let (alone, ..) = answer(host, prompts, TURNS);
-        let (in_turns, captured, followed) = answer(host, prompts, 1);
-        assert_eq!(in_turns, alone);
-        if host.is_cuda_host() {
-            assert!(captured < TURNS as u64, "{captured} captures, {followed} changes");
-            assert!(followed >= TURNS as u64, "{captured} captures, {followed} changes");
+        let (alone, ..) = answer(host, DraftPolicy::Off, TOKENS);
+        for (draft, tokens) in [(DraftPolicy::Off, 1), (DraftPolicy::Auto, 4)] {
+            let (in_turns, captured, followed) = answer(host, draft, tokens);
+            assert_eq!(in_turns, alone);
+            if host.is_cuda_host() {
+                assert!(followed > captured, "{captured} captures, {followed} changes");
+            }
         }
     });
 }

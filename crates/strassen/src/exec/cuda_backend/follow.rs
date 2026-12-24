@@ -64,15 +64,6 @@ impl DirectInputs {
     }
 }
 
-/// The hash of no [`Places`].
-pub(super) const NO_PLACES: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// Takes one more input into a hash of [`Places`].
-pub(super) fn hash_place(hash: u64, val: ValId, ptr: CuDevicePtr, bytes: u64) -> u64 {
-    let words = [u64::from(val.0), ptr, bytes];
-    words.into_iter().fold(hash, |hash, word| (hash ^ word).wrapping_mul(0x100_0000_01b3))
-}
-
 /// What an operation leaves for the ones after it, such as an activation it has quantized.
 #[derive(Clone, Copy)]
 struct Left {
@@ -247,20 +238,15 @@ impl LiveExecBackend {
     }
 
     /// Lets the graph captured as `of` work in `places` where it has been before, as it does when
-    /// chats take turns. `hash` is theirs. `false` if it hasn't been there: then nothing changes.
+    /// chats take turns. `false` if it hasn't.
     pub(super) fn follow_back(
         &mut self,
         of: GraphFingerprint,
         places: Places,
-        hash: u64,
     ) -> Result<bool, ExecError> {
         let Some(state) = self.cuda_state.as_ref() else { return Ok(false) };
         let known = state.captured_plans.sites(of).is_some_and(|s| s.earlier.contains_key(&places));
-        if self.check_followed_graphs || !known || !self.go_to(of, places, None)? {
-            return Ok(false);
-        }
-        let warm = self.cuda_state.as_mut().and_then(|s| s.warm_graph_fast_paths.get_mut(&of));
-        Ok(warm.map(|warm| warm.direct_va_hash = hash).is_some())
+        Ok(known && !self.check_followed_graphs && self.go_to(of, places, None)?)
     }
 
     /// Without `run`, `places` must be known.

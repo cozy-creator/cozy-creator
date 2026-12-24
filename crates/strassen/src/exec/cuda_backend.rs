@@ -119,9 +119,9 @@ mod experts;
 mod follow;
 mod residency;
 #[cfg(feature = "cuda")]
-use follow::{DirectInputs, NO_PLACES, Trace, hash_place};
+use follow::{DirectInputs, Trace};
 #[cfg(feature = "cuda")]
-use residency::GRAPHS_PART_OF_MEMORY;
+use residency::{GRAPHS_PART_OF_MEMORY, Places};
 #[cfg(any(feature = "cuda", test))]
 use residency::{CapturedComputeGraph, CapturedGraphCache, DEFAULT_MAX_CAPTURED_PLANS};
 use residency::{PinnedWeightCache, WeightKey};
@@ -1017,7 +1017,6 @@ struct WarmGraphFastEntry {
     prepared_exec_generation: u64,
     pinned_epoch: u64,
     arena_va: CuDevicePtr,
-    direct_va_hash: u64,
     slot_idx: usize,
     check_receipt: crate::exec::check::CheckReceipt,
     host_input_slices: Vec<(ValId, ArenaSlice)>,
@@ -2911,17 +2910,15 @@ impl LiveExecBackend {
                     Some((val, (ptr, bytes)))
                 };
                 let places = direct_handles.iter().zip(&entry.direct_input_vals).map(place);
-                let Some(places) = places.collect::<Option<Vec<_>>>() else {
+                let Some(places) = places.collect::<Option<Places>>() else {
                     return Ok(None);
                 };
-                let hash = places.iter().fold(NO_PLACES, |hash, &(val, (ptr, bytes))| {
-                    hash_place(hash, val, ptr, bytes)
-                });
-                let moved = (hash != entry.direct_va_hash).then_some((places, hash));
+                let moved = s.captured_plans.places(fingerprint) != Some(&places);
+                let moved = moved.then_some(places);
                 (entry.slot_idx, out_slice, moved)
             };
-            if let Some((places, hash)) = moved
-                && !self.follow_back(fingerprint, places.into_iter().collect(), hash)?
+            if let Some(places) = moved
+                && !self.follow_back(fingerprint, places)?
             {
                 return Ok(None);
             }
@@ -3022,7 +3019,6 @@ impl LiveExecBackend {
         check_receipt: crate::exec::check::CheckReceipt,
     ) -> WarmGraphFastEntry {
         let places = state.direct_device_input_ptrs.places();
-        let mut d_hash = NO_PLACES;
         let mut host_input_slices = Vec::new();
         let mut direct_input_vals = Vec::new();
         let mut others = false;
@@ -3036,11 +3032,7 @@ impl LiveExecBackend {
                     host_input_slices.push((v, slice));
                 }
                 Some(ExecInput::DeviceDirect(_)) => {
-                    let Some(&(ptr, bytes)) = places.get(&v) else {
-                        others = true;
-                        continue;
-                    };
-                    d_hash = hash_place(d_hash, v, ptr, bytes);
+                    others |= !places.contains_key(&v);
                     direct_input_vals.push(v);
                 }
                 Some(ExecInput::Device(_)) | None => others = true,
@@ -3059,7 +3051,6 @@ impl LiveExecBackend {
             prepared_exec_generation: exec_gen,
             pinned_epoch: state.pinned_epoch,
             arena_va,
-            direct_va_hash: d_hash,
             slot_idx,
             check_receipt,
             host_input_slices,
@@ -3079,11 +3070,11 @@ impl LiveExecBackend {
         capture_enabled: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         // Zero-overhead warm CUDA Graph replay fast path: when the exact graph fingerprint,
-        // prepared generation, pinned-weight epoch, arena VA, and direct-VA buffer pointers match
-        // the last verified captured graph, skip redundant `verify_schedule` + `prepare` + SHA-256
+        // prepared generation, pinned-weight epoch and arena VA match the last verified captured
+        // graph, and it can work where the direct inputs are, skip redundant `verify_schedule` + `prepare` + SHA-256
         // layout hashing + 300-entry pinned VA map reconstruction (supporting both LLM host I/O
         // and device-bound diffusion loops with stream-ordered DtoD I/O!).
-        let mut fast_direct_va_hash = NO_PLACES;
+        let mut fast_places = Places::new();
         let mut fast_inputs_ok = capture_enabled && !self.cost_tracker.is_enabled();
         if fast_inputs_ok {
             for &inp_val in &graph.inputs {
@@ -3095,8 +3086,7 @@ impl LiveExecBackend {
                             && let Ok(ptr) =
                                 self.tensor_store.cuda_device_ptr(handle, desc, bytes as usize)
                         {
-                            fast_direct_va_hash =
-                                hash_place(fast_direct_va_hash, inp_val, ptr, bytes);
+                            fast_places.insert(inp_val, (ptr, bytes));
                         } else {
                             fast_inputs_ok = false;
                             break;
@@ -3122,7 +3112,7 @@ impl LiveExecBackend {
                             self.engine.is_graph_slot_live(lease)
                         })
                 {
-                    let moved = entry.direct_va_hash != fast_direct_va_hash;
+                    let moved = s.captured_plans.places(plan.graph_fingerprint) != Some(&fast_places);
                     Some((entry.slot_idx, entry.check_receipt.clone(), moved))
                 } else {
                     None

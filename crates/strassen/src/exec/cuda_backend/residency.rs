@@ -289,6 +289,12 @@ impl CapturedGraphCache {
         }
     }
 
+    /// Where the in-place inputs of the graph captured for this are now.
+    #[cfg(feature = "cuda")]
+    pub(super) fn places(&self, fingerprint: GraphFingerprint) -> Option<&Places> {
+        self.entries.get(&fingerprint).map(|entry| &entry.places)
+    }
+
     #[cfg(feature = "cuda")]
     pub(super) fn sites(&self, fingerprint: GraphFingerprint) -> Option<&super::follow::Sites> {
         self.entries.get(&fingerprint)?.sites.as_ref()
