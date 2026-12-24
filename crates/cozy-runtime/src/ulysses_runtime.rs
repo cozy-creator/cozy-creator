@@ -258,8 +258,8 @@ mod tests {
     #[test]
     fn custom_entrypoint_ranks_advertise_automatically_without_runtime_allowlist() {
         use cozy_plugin_spec::{
-            EntrypointCapabilities, EntrypointSpec, ModelInputs, ModelSpec, OutputKind,
-            PromptingSpec, RuntimeKind, entrypoint_spec,
+            EntrypointCapabilities, EntrypointSpec, ModelSpec, OutputKind, PromptingSpec,
+            RuntimeKind, entrypoint_spec,
         };
         use strassen::prelude::*;
         use strassen_model::{EntrypointPrepareHints, TypedEntrypointPackage};
