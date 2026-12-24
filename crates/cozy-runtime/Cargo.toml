@@ -59,6 +59,7 @@ strassen-media.workspace = true
 strassen-model.workspace = true
 executor-api.workspace = true
 birefnet = { path = "../models/birefnet" }
+character-workflow = { path = "../workflows/character" }
 flux-3-klein = { path = "../models/flux-3-klein" }
 minimax-h3 = { path = "../models/minimax-h3" }
 qwen-image-2 = { path = "../models/qwen-image-2" }

@@ -1,0 +1,23 @@
+[package]
+name = "character-workflow"
+description = "Prepare and restyle a character from reference images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
+qwen-image-2 = { path = "../../models/qwen-image-2" }
+qwen-lm = { path = "../../models/qwen-lm" }
+upscale-dat2 = { path = "../../models/upscale-dat2" }
+serde.workspace = true
+serde_json.workspace = true
+strassen = { path = "../../strassen" }
+strassen-media.workspace = true
+strassen-model.workspace = true
+
+[lints]
+workspace = true

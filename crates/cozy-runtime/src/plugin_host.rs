@@ -120,6 +120,8 @@ impl PluginRegistry {
     pub fn default_builtin() -> Self {
         crate::ensure_builtin_llm_architectures_registered();
         let mut reg = Self::new();
+        reg.register_package(character_workflow::package())
+            .expect("character workflow entrypoints must be unique");
         reg.register_package(birefnet::package())
             .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())

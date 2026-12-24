@@ -17,6 +17,8 @@ macro_rules! packages {
 packages! {
     anima,
     birefnet,
+    #[path = "../packages/character.rs"]
+    character,
     face_identity,
     fibo_2,
     flux_2,

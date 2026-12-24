@@ -555,6 +555,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "character-workflow"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "qwen-image-2",
+ "qwen-lm",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-media",
+ "strassen-model",
+ "upscale-dat2",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -891,6 +907,7 @@ dependencies = [
  "api",
  "base64",
  "birefnet",
+ "character-workflow",
  "clap",
  "cozy-model-catalog",
  "cozy-plugin-spec",
