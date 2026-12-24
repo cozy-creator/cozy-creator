@@ -6,10 +6,9 @@
 //!   PyTorch-style developer surface at the crate root ([`author`], [`exec`], [`engine`],
 //!   [`adapter`], [`diffusion`], and [`prelude`]).
 //!   It has ZERO `executor-api`, ZERO CLI binary, and ZERO hardcoded Cozy model families.
-//! - **Internal FFI & v0 compatibility (`strassen::internal`)**: Low-level CUDA Driver / cuBLASLt
-//!   / NCCL / Metal FFI, per-SM C-ABI kernel
-//!   sidecar loader (`internal::kernels`), raw v0 tensor/weight/graph plumbing, and tokenizer
-//!   live behind `#[doc(hidden)] pub mod internal`.
+//! - **Internals (`strassen::internal`)**: Low-level CUDA Driver / cuBLASLt / NCCL / Metal FFI,
+//!   the per-SM C-ABI kernel sidecar loader (`internal::kernels`), checkpoint header parsing and
+//!   the tokenizer live behind `#[doc(hidden)] pub mod internal`.
 //! - **Model separation**: Flagship model topologies & GPU runners live under `crates/models/*`
 //!   and depend only on `strassen` (plus `strassen-components` / `strassen-media`).
 //! - **Worker separation**: The persistent `executor-api` GPU worker process lives in
@@ -22,10 +21,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-#[cfg(feature = "metal")]
-pub(crate) mod metal_ggml;
 mod tokenizer_regex;
-mod v1;
 
 pub mod adapter;
 pub mod author;
@@ -46,7 +42,7 @@ pub use author::{
     Buckets, Cache, CancelToken, Causal, Chat, CheckpointMount, CheckpointWeightStore, Child,
     ChildByteGrant, ChildDispatcher, ChildWaitPermit, Children, CompiledForward, ComputeHost,
     ContractBuilder, ContractWeight, DeltaNet, DetokenizeOpts, DiffusionRunConfig, Draft, DraftFn,
-    DraftMode, DraftPolicy, ExecReceipt, FfnAct, FitMismatch, FitReport, ForwardFn, GateMode,
+    DraftMode, DraftPolicy, ExecReceipt, FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode,
     GenerateOptions, Generated, Generating, Grammar, Grid, Guidance, Guided, HostTensor, Index,
     Interval, Kv, KvRows, KvView, LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,
@@ -58,7 +54,7 @@ pub use author::{
     SafetensorsMountOptions, Sampler, SamplerKind, Sampling, SegKind, Seq, SeqLayout, SeqSegSpec,
     Session, SharedChildWaitPermit, SigmaSpace, SlotFacts, SourceRange, Step, StepInfo,
     StopReason, Stream, StreamUpdateSchedule, Tap, Taps, TargetInfo, TextDelta, Tiled2dConfig,
-    TimeEmbed, TimeEmbedOrder, Tokens, Toks, Truncation, Turn, Usage, UserPart, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightKeyFilterFn,
+    TimeEmbed, TimeEmbedOrder, Tokens, Toks, ToolChoice, Tools, Truncation, Turn, Usage, UserPart, Value, WEIGHT_CONTRACT_SCHEMA_VERSION, WeightContract, WeightKeyFilterFn,
     WeightKeyMapFn, WeightMeta, WeightResolver, WeightSlot, check_header_fit, check_lora_fit,
     checked_max_abs_diff_f32, checked_max_abs_diff_tensors, default_quantizable,
     derive_weight_contract_from_graphs, hf_llm_to_gguf_key, is_lm_head_key, run_diffusion_loop,
@@ -94,25 +90,21 @@ pub use exec::{
     SliceUndoRegion, StateSlot, StateSlotId, TapSink, execute_plan_with_bindings,
 };
 pub use toolkit::{
-    VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
+    VMM_PAGE_GRANULARITY_BYTES, diffusion, noise, round_up_vmm_page,
 };
-pub use v1::{ctx, graph, nn, tensor, weights};
 
-pub use crate::ctx::StepCtx;
 pub use crate::engine::{Engine, EngineConfig};
-pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
 pub use crate::author::facade::Tensor;
 pub use crate::internal::tensor::DType;
 pub use crate::shape::Layout;
 pub use crate::manifest::{SideFileTable, TensorNeedSet, WeightManifest};
-pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 pub use crate::yield_gate::{
     StepYieldGate, StepYieldLoopGuard, StepYieldStats, YieldHandle, YieldWaitOutcome,
 };
 
-/// Internal low-level runtime, FFI, and v0 compatibility modules.
+/// Internal low-level runtime and FFI modules.
 ///
 /// Not part of the stable public `strassen` API; subject to change without notice.
 #[doc(hidden)]
@@ -129,21 +121,18 @@ pub mod internal {
     pub mod models;
     #[cfg(feature = "cuda")]
     pub mod nccl_ffi;
-    pub mod ops;
     pub mod tensor;
     pub mod tokenizer;
     pub mod weights;
 }
 
-// Crate-internal aliases so existing submodules continue addressing `crate::{kernels,models,...}`
-// and `crate::{raw_graph,raw_tensor,raw_weights}` cleanly while only exposing the flipped v1
-// surface at the public crate root.
+// Crate-internal short paths to the modules above.
 #[cfg(feature = "metal")]
 pub(crate) use crate::internal::metal_ffi;
 #[cfg(feature = "cuda")]
 pub(crate) use crate::internal::{cuda_errors, cuda_ffi, nccl_ffi};
 pub(crate) use crate::internal::{
-    graph as raw_graph, ops, tensor as raw_tensor, weights as raw_weights,
+    graph as raw_graph, weights as raw_weights,
 };
 
 /// Model declarations, shape metadata and lightweight diagnostics.
@@ -160,7 +149,14 @@ pub mod models {
 pub mod kernels {
     pub(crate) use crate::internal::kernels::*;
     pub use crate::internal::kernels::{BlockKernelOp, QuantLane, SmArch};
-    pub use crate::internal::ops::{AttnBackend, BenchWeightLane};
+}
+
+/// Checkpoint component keys and read errors shared by model declarations and loaders.
+pub mod weights {
+    pub use crate::internal::weights::{
+        COMPOSED_ADAPTER_GRAPH_ASSET, CheckpointResolver, base_layer_alias_key,
+        canonical_component_tensor_key, describe_checkpoint_read_error, resolve_component_tensor,
+    };
 }
 
 /// Tokenization shared by model loaders and text encoders.
@@ -174,7 +170,6 @@ pub mod tokenizer {
 pub mod dist {
     pub use crate::internal::dist::UlyssesPlan;
     pub(crate) use crate::internal::dist::*;
-    pub use crate::v1::dist::*;
 }
 
 use serde::{Deserialize, Serialize};

@@ -59,18 +59,17 @@ export function RenderOnNew({ name, sku, waiting, onDone }: { name: string; sku?
   const { data: skus } = useQuery({ ...rentalSkusQuery(client), enabled: !sku })
   const [quoted, setQuoted] = useState<{ on: string; answer: RunQuote | null } | null>(null)
   const [failed, setFailed] = useState<{ on: string; error: unknown } | null>(null)
-  const question = waiting?.question
   // Asked as it opens and again for another product; an answer for one no longer chosen is dropped.
   useEffect(() => {
     let live = true
-    store.renderQuote(name, on, question).then(
+    store.renderQuote(name, on, waiting).then(
       (answer) => live && setQuoted({ on, answer }),
       (error) => live && setFailed({ on, error }),
     )
     return () => {
       live = false
     }
-  }, [store, name, on, question])
+  }, [store, name, on, waiting])
   const current = quoted?.on === on ? quoted : null
   const answer = current?.answer
   const error = failed?.on === on && !current ? failed.error : null

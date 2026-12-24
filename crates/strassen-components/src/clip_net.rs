@@ -1,9 +1,6 @@
 //! Pure, stateless [`Net`] forward for shared CLIP text encoders (`cr-436` Phase 1):
 //! OpenAI CLIP-L/14 (`QuickGELU`), OpenCLIP-G/14 (`GELU(erf)` + `text_projection`), and
 //! Kandinsky CLIP-L (empty key prefix).
-//!
-//! Zero weight structs, zero `WeightLoader`, zero `StepCtx`. Every recorded op binds cleanly on
-//! CUDA (`Sm120`) and participates in the unified `strassen::exec` arena & 4-regime planner.
 
 #![forbid(unsafe_code)]
 

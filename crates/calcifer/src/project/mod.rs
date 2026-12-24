@@ -2444,7 +2444,7 @@ fn questions(project: &Project, walk: &folder::WalkFile) -> HashMap<String, (api
         let (Some(next), Some(doc)) = (&take.chat, project.read_for(ask)) else { continue };
         let Some(i) = doc.find(&take.asset) else { continue };
         let words = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words), next.after.clone()));
+        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next.returned.clone()), next.after.clone()));
     }
     asked
 }
@@ -2501,6 +2501,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     pickup: version.pickup.clone(),
                     asked: chat::asked(version).map(chat::shown),
                     after: version.turn.as_ref().and_then(|turn| turn.after.clone()),
+                    calls: version.turn.as_ref().map(|turn| turn.calls.clone()).unwrap_or_default(),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
@@ -3292,8 +3293,11 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
     // What this render uses: the project as it is now, its snapshot kept by digest until the render ends.
     let mut written = project.folder.written().map_err(Refusal)?;
     let (stood, snapshot) = written.snapshot();
-    let (digest, snapshot, asks) = match &asked.question {
+    let (digest, snapshot, asks) = match asked.question.as_deref().or((!asked.returned.is_empty()).then_some("")) {
         Some(question) => {
+            if question.trim().is_empty() && asked.returned.is_empty() {
+                return Err(Refusal(Error::new(Kind::Validation, "chat_empty", "Write a message first.")));
+            }
             let field = put_question(&api, &project.folder, &asked.names, question, &mut written).await.map_err(Refusal)?;
             let (digest, snapshot) = written.snapshot();
             (digest, snapshot, Some(field))
@@ -3397,8 +3401,9 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
             .or_else(|| lock.asset(&name)?.versions.iter().any(folder::Version::answers).then(|| "prompt".to_owned()));
         let chat = match field {
             Some(field) => {
-                let after = pickup.as_ref().map(|pickup| Ok(chat::answer(&lock, &name, &pickup.take)?.id.clone())).transpose().map_err(Refusal)?;
-                Some(chat::Next { field, after, waited: asked.question.is_some() })
+                let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
+                chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), waited: asks.is_some(), returned: asked.returned.clone() })
             }
             None => None,
         };
@@ -3440,9 +3445,6 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result
 /// `question` as the words of the one chat box in `names`, in `written`, a render's own copy of the project (`Runs::question`): what it
 /// mentions, reads and keeps then follows as from words its prompt field held. That field.
 async fn put_question(api: &Arc<Api>, folder: &Folder, names: &[String], question: &str, written: &mut written::Written) -> Result<String, Error> {
-    if question.trim().is_empty() {
-        return Err(Error::new(Kind::Validation, "chat_empty", "Write a message first."));
-    }
     let [name] = names else {
         return Err(Error::new(Kind::Usage, "chat_one", "A question goes to one chat box, so name one."));
     };
@@ -3566,8 +3568,8 @@ async fn retry(
             held.by_id(after).ok_or_else(|| chat::deleted(&held.name))
         }).transpose().map_err(Refusal)?;
         let pickup = after.map(|after| api::calcifer::project::Pickup { take: format!("<{}.{}>", held.name, after.number), out_frame: 0 });
-        let question = version.and_then(chat::asked).map(|asked| asked.text);
-        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
+        let (question, returned) = version.and_then(chat::asked).map(|asked| (asked.text, asked.returned)).unzip();
+        let asked = Runs { names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds: vec![], takes: vec![], agreed: None, rewriter: None, no_enhance: false, verify_plan: false };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -6267,7 +6269,7 @@ impl Walk {
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
-        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default() };
+        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), returned: next.returned.clone(), ..Default::default() };
         let version = Version {
             id: key.to_owned(),
             inputs: inputs.unwrap_or_default().to_owned(),
@@ -6639,7 +6641,8 @@ impl Walk {
                         (Some(answered), None) => Some(chat::answer(&now, &name, &answered.take)?.id.as_str()),
                         (_, after) => after,
                     };
-                    let (turn, gone) = chat::turn(self.folder(), &now, &name, prompt, &mut input, after)?;
+                    let returned = asked.map_or(&[][..], |asked| &asked.returned);
+                    let (turn, gone) = chat::turn(self.folder(), &now, &name, prompt, &mut input, after, returned)?;
                     // A range cut for this question is a file of the project's from here, as later turns send it again.
                     for file in turn.files().filter(|file| !now.files.contains_key(*file)) {
                         let clip = self.clips.lock().expect("clips lock").get(file).cloned();
@@ -7337,6 +7340,8 @@ impl Walk {
         let mut version = pending.version.clone();
         version.run = Some(run.number);
         version.run_id = Some(run.id.clone());
+        version.turn.iter_mut().for_each(|turn| turn.answered(run));
+        let calls = version.turn.as_ref().is_some_and(|turn| !turn.calls.is_empty());
         version.seams = run.result.as_ref().and_then(|result| result.get("seams")?.as_array())
             .filter(|rows| !rows.is_empty())
             .and_then(|rows| rows.iter().map(|row| u32::try_from(row.as_u64()?).ok()).collect());
@@ -7390,7 +7395,9 @@ impl Walk {
             saved.insert(file, sha256);
         }
         // A box of words keeps what its tool answered as its version's file, as a picture is kept (xs-204).
-        if let Some(words) = pending.words.as_deref().zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field)) {
+        let words = pending.words.as_deref().zip(run.result.as_ref()).and_then(|(field, result)| api::calcifer::tool::text_in(result, field));
+        // An answer that only calls functions says nothing, and is one all the same.
+        if let Some(words) = words.or_else(|| calls.then(String::new)) {
             saved.insert(format::TEXT.to_owned(), folder.keep_words(&words)?);
             if let Some(why) = pending.version.turn.as_ref().and_then(|_| chat::cut_short(run)) {
                 metadata.insert(format::TEXT.to_owned(), Map::from_iter([(chat::CUT_SHORT.to_owned(), why.into())]));

@@ -2111,8 +2111,8 @@ export interface Qwen3AskRequest {
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: string; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
@@ -2130,6 +2130,8 @@ export interface Qwen3AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2160,8 +2162,8 @@ export interface Qwen3QuantizeRequest {
 /** Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen3WriteRequest {
   prompt?: ModelPromptInput;
-  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: ModelPromptInput; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string }>;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
@@ -2173,6 +2175,8 @@ export interface Qwen3WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2182,8 +2186,8 @@ export interface Qwen35AskRequest {
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: string; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
@@ -2201,6 +2205,8 @@ export interface Qwen35AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2239,8 +2245,8 @@ export interface Qwen35QuantizeRequest {
 /** Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen35WriteRequest {
   prompt?: ModelPromptInput;
-  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: ModelPromptInput; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string }>;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
@@ -2251,6 +2257,8 @@ export interface Qwen35WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2323,8 +2331,8 @@ export interface Qwen4AskRequest {
   images?: ModelMediaInput[];
   videos?: ModelMediaInput[];
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
-  /** The whole conversation so far, oldest first, ending with a `user` turn. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
+  /** The whole conversation so far, oldest first, ending with a `user` turn, or with a `tool` turn for each function the turn before called. Send it again with each new turn. An `assistant` turn's `thinking` is what it thought before `text`; each model keeps or drops it as its own template does. Its `calls` are those in the result's `items`; a `tool` turn's `text` is what the one whose id is `call` returned. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: string; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
@@ -2342,6 +2350,8 @@ export interface Qwen4AskRequest {
   max_edge?: number | null;
   video_end?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2380,8 +2390,8 @@ export interface Qwen4QuantizeRequest {
 /** Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen4WriteRequest {
   prompt?: ModelPromptInput;
-  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
-  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. `calls` and `tool` turns are as in `ask`; where one is the last, `prompt` may say nothing. */
+  messages?: Array<{ role: "system" | "user" | "assistant" | "tool"; text?: ModelPromptInput; thinking?: string; calls?: Array<{ id: string; name: string; arguments: string }>; call?: string }>;
   thinking?: boolean;
   /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
@@ -2392,6 +2402,8 @@ export interface Qwen4WriteRequest {
   presence_penalty?: number | null;
   seed?: number | null;
   schema?: Record<string, JsonValue> | null;
+  /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required", "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
+  tools?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 

@@ -1,7 +1,7 @@
 //! Unified, memory-safe warm GPU runner cache for `cozy-runtime` (`LoadedConstruction`).
 //!
 //! Keeps loaded Strassen GPU pipelines (DiT/UNet weights, companion VAEs, connectors, and
-//! captured `StepGraph`s) resident across consecutive `Invoke` calls on the same construction
+//! captured CUDA graphs) resident across consecutive `Invoke` calls on the same construction
 //! whenever every caching invariant matches exactly:
 //! - GPU device ordinal & VRAM budget
 //! - Primary checkpoint SHA-256 + companion checkpoint SHA-256s (VAE, text connector, audio VAE,
@@ -126,7 +126,7 @@ pub enum WarmResidency {
     Gpu,
     /// Runner has been demoted to host RAM via `Command::Map(Level::Ram)`: all idle GPU physical
     /// pages were reclaimed through `varena::reclaim_idle`, while pre-packed host-RAM weight
-    /// buffers (`CheckpointRegionSource`) and stable-VA `StepGraph`s remain resident in host RAM
+    /// buffers (`CheckpointRegionSource`) and stable-VA CUDA graphs remain resident in host RAM
     /// for fast PCIe H2D reload on the next `Invoke` or `Map(Level::Gpu)`.
     HostRam,
 }
@@ -523,7 +523,7 @@ impl<T> WarmRunnerCache<T> {
 
     /// Demote the cached runner from GPU residency to host-RAM residency (`WarmResidency::HostRam`)
     /// WITHOUT dropping the underlying runner (preserving pre-packed `CheckpointRegionSource` host
-    /// buffers and stable-VA `StepGraph`s). Returns the runner's GPU device ordinal so the caller
+    /// buffers and stable-VA CUDA graphs). Returns the runner's GPU device ordinal so the caller
     /// can reclaim 100% of its idle GPU physical pages via `varena::reclaim_idle`.
     pub fn demote_to_ram(&self) -> Option<i32> {
         self.demote_to_ram_with(|_| {})

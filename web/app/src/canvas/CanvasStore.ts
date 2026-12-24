@@ -22,6 +22,7 @@ import type {
   NoGpu,
   NoRoom,
   RentFor,
+  Returned,
   Run,
   RunQuote,
   Splice,
@@ -3098,16 +3099,17 @@ export class CanvasStore {
     }
   }
 
-  /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again. */
-  ask(name: string, words: string, answer: Turn | undefined, instead?: Turn) {
+  /** Asks chat `name` `words` after `answer`, or, with none, as a conversation of its own. `instead`: the unanswered turn it asks again.
+   *  `returned`: what the functions `answer` called returned, with or without words. */
+  ask(name: string, words: string, answer: Turn | undefined, instead?: Turn, returned?: Returned[]) {
     const rec = this.get(name)
     if (!rec) return
     const take = newTakeId()
     const at = Math.max(0, ...(rec.asset?.prefixes ?? []).map((version) => version.number))
     const sent = (rec.ui.chat?.sent ?? []).filter((one) => one.take !== instead?.id)
-    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words }, after: answer?.id, at }], editing: rec.ui.chat?.editing } })
+    this.patchUi(name, { chat: { end: take, sent: [...sent, { take, asked: { text: words, returned }, after: answer?.id, at }], editing: rec.ui.chat?.editing } })
     const pickup = answer?.number === undefined ? undefined : { take: `<${rec.localName}.${answer.number}>`, out_frame: 0 }
-    this.run(name, { take, pickup, question: words })
+    this.run(name, { take, pickup, question: words, returned })
   }
 
   /** Asks chat `name`'s `turn` again, where it was asked. */
@@ -3115,7 +3117,7 @@ export class CanvasStore {
     const said = words ?? (turn.asked?.cut ? await this.wordsOf(name, turn) : turn.asked?.text)
     const rec = this.get(name)
     if (!rec || said === undefined) return
-    this.ask(name, said, turnsOf(rec).find((held) => held.id === turn.after), turn)
+    this.ask(name, said, turnsOf(rec).find((held) => held.id === turn.after), turn, turn.asked?.returned)
   }
 
   /** All of what `turn` asked: a read of the project holds only how a long question begins. */
@@ -3239,6 +3241,7 @@ export class CanvasStore {
                 takes: [take],
                 ...(also.agreed ? { agreed: also.agreed } : {}),
                 question: also.question,
+                returned: also.returned,
               },
               write.once,
             )
@@ -3256,10 +3259,10 @@ export class CanvasStore {
     })
   }
 
-  async renderQuote(name: string, on: string, question?: string): Promise<RunQuote | null> {
+  async renderQuote(name: string, on: string, also: Also = {}): Promise<RunQuote | null> {
     const rec = this.get(name)
     if (!rec || !this.projectId || !(await this.save(rec.localName))) throw new Error(`${name} isn't saved yet`)
-    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, question)
+    return this.client.renderQuote(this.projectId, [this.servedName(rec.localName)], on, { question: also.question, ...(also.returned && { pickup: also.pickup, returned: also.returned }) })
   }
 
   private seedNotifiedFailures(id: NodeId, asset?: Asset) {

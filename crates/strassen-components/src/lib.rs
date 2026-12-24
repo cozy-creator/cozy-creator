@@ -8,19 +8,19 @@
 //!   `f16`/`bf16`/`f32` byte converters, and rectified-flow start-latent noising helpers.
 //! - Diffusion schedules, sinusoidal timestep embeddings, and masked ancestral Euler live in
 //!   [`strassen::diffusion`] (canonical single source of truth).
-//! - [`rope`]: Shared 3D `(t, h, w)` RoPE grid builders, named 4D position builders (FLUX.2,
-//!   FLUX.3 Klein, MOSS-Image), persistent [`strassen::nn::RopeTable`] cloning, and aliasing checks.
+//! - [`rope`]: Named 4D RoPE position builders (FLUX.2,
+//!   FLUX.3 Klein, MOSS-Image).
 //! - [`hires`]: Native high-resolution (2–4 MP) hires-fix & tiled MultiDiffusion primitives:
 //!   inverse-shift Pass-2 sub-schedules, NTK-by-parts 2D RoPE frequency ramps, HiFlow-Lite
 //!   low-frequency velocity anchoring / HF acceleration, and raised-cosine tile weights.
-//! - [`vae`]: Shared Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` ([`vae::autoencoder_kl`]),
-//!   `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage` ([`vae::qwen_image`]), unified 3D
-//!   Hunyuan VAEs ([`vae::hunyuan3d`]), and `DC-AE-V` 3D video VAE ([`vae::dcae`]).
-//! - [`bigvgan`]: Shared strict-FP32 BigVGAN v1/v2 audio vocoder blocks (`SnakeBeta`, `AmpBlock1`,
-//!   `BigVganVocoder`).
-//! - [`clip`]: Shared CLIP BPE tokenizer, `ClipTextEncoder` (CLIP-L/14, OpenCLIP-G/14, Kandinsky
-//!   CLIP-L), and `ClipVisionEncoder` (ViT-H/14, ViT-L/14).
-//! - [`vision`]: Shared `SigLIP2-NaFlex` vision encoder tower (`Siglip2VisionTower`).
+//! - [`vae`]: Shared Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` ([`vae::autoencoder_kl_net`]),
+//!   `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage` ([`vae::qwen_image_net`]), 3D Hunyuan
+//!   ([`vae::video_3d_net`]) and audio ([`vae::audio_net`]) VAEs.
+//! - [`bigvgan`]: BigVGAN v1/v2 audio vocoder configuration.
+//! - [`clip`]: CLIP BPE tokenizer, encoder configuration and image preprocessing; [`clip_net`] is
+//!   the network.
+//! - [`vision`]: `SigLIP2-NaFlex` configuration and image preprocessing; [`vision_net`] is the
+//!   network.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

@@ -7,7 +7,8 @@
 //!   `libloading`, following the exact pattern proven in `crates/platform/src/gpu/apple.rs`.
 //! - **Localized `unsafe`**: all `objc_msgSend` and raw pointer operations are strictly confined
 //!   to this module with explicit `// SAFETY:` comments (`#![deny(clippy::undocumented_unsafe_blocks)]`),
-//!   exposing a 100% safe [`MetalContext`] API to `strassen::v1`.
+//!   exposing a safe [`MetalContext`] API to [`crate::engine`]. `strassen::exec` has no Metal
+//!   backend yet, so the engine uses it only to open the device, size memory and sync.
 //! - **Unified Memory (UMA)**: allocates `MTLResourceStorageModeShared` buffers through
 //!   [`varena::metal::MetalBufferPool`] with working-set budgeting and content-addressed SHA-256
 //!   deduplication (0 PCIe H2D copies).
@@ -2876,9 +2877,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_live_device_smoke_if_available() {
-        use crate::v1::ctx::StepCtx;
         use crate::engine::{Engine, EngineConfig};
-        use crate::v1::nn;
 
         let engine = match Engine::metal(EngineConfig::new()) {
             Ok(e) => e,
@@ -2890,17 +2889,6 @@ mod tests {
             Err(err) => panic!("unexpected Engine::metal initialization error: {err}"),
         };
         assert!(engine.is_metal());
-        let ctx = StepCtx::with_engine(engine, 1024 * 1024).expect("metal StepCtx");
-        let input = [0.0f32, 1.0, -1.0, 2.0];
-        let x = ctx.from_host_f32(&input, [1, 4]).expect("upload f32");
-        let y = nn::silu(&ctx, &x).expect("metal silu");
-        let out = ctx.to_host_f32(&y).expect("readback f32");
-        for (&xi, &yi) in input.iter().zip(out.iter()) {
-            let expected = xi / (1.0 + (-xi).exp());
-            assert!(
-                (yi - expected).abs() < 1e-4,
-                "metal silu mismatch for {xi}: got {yi}, expected {expected}"
-            );
-        }
+        engine.sync_compute().expect("metal sync");
     }
 }

@@ -1,10 +1,11 @@
 //! A chat (cl-1462): a box whose function reads `messages`. Each of its versions is one turn: the question as its model was sent it,
 //! and its answer. A take picked up from a version goes on from it: the turns up to there are sent again as they were, so the model
-//! reads only what's new. A take picked up from nothing opens a conversation of its own.
+//! reads only what's new. A take picked up from nothing opens a conversation of its own. An answer that calls functions is gone on from
+//! with what each returned.
 use std::collections::BTreeSet;
 
 use api::{
-    calcifer::{Run, Status, project::Question, tool::{FieldType, ToolField}},
+    calcifer::{Run, Status, project::{Called, Question, Returned}, tool::{FieldType, ToolField}},
     error::{Error, Kind},
     interface::{Struct, Type},
 };
@@ -24,13 +25,21 @@ pub(crate) const CUT_SHORT: &str = "cut_short";
 pub(crate) const STOPPED: &str = "stopped";
 
 /// A version's question, which the turns after it send again.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Turn {
     /// The id of the version it goes on from. None: it opens its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
     /// Its prompt as sent, `{text, references}`, each file by its hash.
     pub prompt: Value,
+    /// What the calls of the answer it goes on from returned, said before its prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
+    /// The functions its own answer calls, and what the model thought before them, which it reads again with what they return.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Called>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
 }
 
 /// How a take of a chat was asked. Its words are in its render's snapshot.
@@ -44,6 +53,8 @@ pub(crate) struct Next {
     /// Asked as a message (`Runs::question`), so someone waits for the answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waited: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
 }
 
 impl Turn {
@@ -64,13 +75,22 @@ impl Turn {
     fn asks(&self) -> bool {
         !self.words().trim().is_empty() || self.files().next().is_some()
     }
+
+    /// What its answer's `run` called.
+    pub(crate) fn answered(&mut self, run: &Run) {
+        let Some(item) = run.result.as_ref().and_then(|result| result.pointer("/items/0")) else { return };
+        self.calls = item.get("calls").and_then(|calls| serde_json::from_value(calls.clone()).ok()).unwrap_or_default();
+        if !self.calls.is_empty() {
+            self.thinking = item["thinking"].as_str().unwrap_or_default().to_owned();
+        }
+    }
 }
 
 /// The question `version` answers, as its box said it, else as it was sent. None: no chat's.
 pub(crate) fn asked(version: &folder::Version) -> Option<Question> {
     let turn = version.turn.as_ref()?;
     let said = version.fields.as_ref().and_then(|fields| fields.get("prompt")?.as_str());
-    Some(Question { text: said.unwrap_or_else(|| turn.words()).to_owned(), cut: false, files: turn.files().cloned().collect() })
+    Some(Question { text: said.unwrap_or_else(|| turn.words()).to_owned(), cut: false, files: turn.files().cloned().collect(), returned: turn.returned.clone() })
 }
 
 /// `asked` as a read of the project says it: no more of its text than an answer's.
@@ -82,7 +102,7 @@ pub(crate) fn shown(mut asked: Question) -> Question {
 }
 
 /// The question `text` asks as `doc` is read: the files it will be sent, as far as they stand now.
-pub(crate) fn question(doc: &Doc, lock: &Lock, text: String) -> Question {
+pub(crate) fn question(doc: &Doc, lock: &Lock, text: String, returned: Vec<Returned>) -> Question {
     let mentions: Vec<_> = graph::mentions(&text).into_iter().filter_map(graph::mention).collect();
     let stand = if mentions.is_empty() { vec![] } else { doc.stand(lock) };
     let mut files = vec![];
@@ -90,7 +110,7 @@ pub(crate) fn question(doc: &Doc, lock: &Lock, text: String) -> Question {
         let held = version.map_or_else(|| stand[i].files.clone(), |number| doc.version_files(i, number, lock)).unwrap_or_default();
         files.extend(["video", "image", "audio"].iter().find_map(|kind| held.get(*kind)).filter(|file| !files.contains(*file)).cloned());
     }
-    Question { text, cut: false, files }
+    Question { text, cut: false, files, returned }
 }
 
 /// The prompt a function with `request` answers in a conversation. None: it holds none.
@@ -116,16 +136,37 @@ pub(crate) fn answer<'a>(lock: &'a Lock, name: &str, from: &str) -> Result<&'a f
     })
 }
 
+/// Whether `returned` says what each call of `answer` returned, once, and no more than a read of the project says.
+pub(crate) fn returns(name: &str, answer: Option<&folder::Version>, returned: &[Returned]) -> Result<(), Error> {
+    if returned.is_empty() {
+        return Ok(());
+    }
+    let calls = answer.and_then(|answer| answer.turn.as_ref()).map_or(&[][..], |turn| &turn.calls);
+    let each = calls.iter().all(|call| returned.iter().filter(|one| one.call == call.id).count() == 1);
+    if calls.is_empty() || !each || returned.len() != calls.len() {
+        let said = format!("{name}: say what each function the answer called returned, once, going on from that answer.");
+        return Err(Error::new(Kind::Validation, "chat_returned", said));
+    }
+    if returned.iter().map(|one| one.output.len()).sum::<usize>() > super::WORDS_MAX {
+        return Err(Error::new(Kind::Validation, "chat_returned", format!("{name}: what the functions returned can be {} KB at most.", super::WORDS_MAX / 1024)));
+    }
+    Ok(())
+}
+
 /// The answer a question of box `name` goes on from is gone.
 pub(crate) fn deleted(name: &str) -> Error {
     Error::new(Kind::NotFound, "chat_no_answer", format!("{name}: the answer this question goes on from was deleted."))
 }
 
-/// `payload`, box `name`'s call bound, as the turn after answer `after`, by its id: its `messages` filled with what was said up to there,
-/// and the turn its version keeps. With it, a line for what of the conversation is gone.
-pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, after: Option<&str>) -> Result<(Turn, Option<String>), Error> {
-    let mut turn = Turn { after: None, prompt: payload.get(prompt).cloned().unwrap_or_default() };
-    if !turn.asks() {
+fn tool_turns(returned: &[Returned]) -> impl Iterator<Item = Value> {
+    returned.iter().map(|one| json!({"role": "tool", "call": one.call, "text": one.output}))
+}
+
+/// `payload`, box `name`'s call bound, as the turn after answer `after`, by its id: its `messages` filled with what was said up to there
+/// and what that answer's calls `returned`, and the turn its version keeps. With it, a line for what of the conversation is gone.
+pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, after: Option<&str>, returned: &[Returned]) -> Result<(Turn, Option<String>), Error> {
+    let mut turn = Turn { prompt: payload.get(prompt).cloned().unwrap_or_default(), returned: returned.to_vec(), ..Default::default() };
+    if !turn.asks() && returned.is_empty() {
         return Err(Error::new(Kind::Validation, "chat_empty", format!("{name}: write a message first.")));
     }
     let Some(after) = after else { return Ok((turn, None)) };
@@ -133,7 +174,11 @@ pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, paylo
     let (Some(held), Some(version)) = (held, held.and_then(|held| held.by_id(after)).filter(|version| version.answers())) else {
         return Err(deleted(name));
     };
-    let (said, cut) = said(folder, lock, name, held, version)?;
+    let (mut said, cut) = said(folder, lock, name, held, version)?;
+    if said.is_empty() && !returned.is_empty() {
+        return Err(deleted(name));
+    }
+    said.extend(tool_turns(returned));
     turn.after = Some(version.id.clone());
     payload.insert(MESSAGES.into(), Value::Array(said));
     Ok((turn, cut.then(|| format!("{name}: an earlier answer was deleted, so the model doesn't see what came before it."))))
@@ -159,10 +204,20 @@ fn said(folder: &Folder, lock: &Lock, name: &str, held: &Asset, last: &folder::V
             let said = format!("{name}: answer {} isn't on this computer. Open the project in the browser to download it.", version.number);
             Error::new(Kind::NotFound, "file_missing", said)
         })?;
-        turns.push([json!({"role": "user", "text": turn.prompt}), json!({"role": "assistant", "text": answer})]);
+        let mut answer = json!({"role": "assistant", "text": answer});
+        if !turn.calls.is_empty() {
+            answer["calls"] = json!(turn.calls);
+            answer["thinking"] = json!(turn.thinking);
+        }
+        let asked = turn.asks().then(|| json!({"role": "user", "text": turn.prompt}));
+        turns.push((turn, tool_turns(&turn.returned).chain(asked).chain([answer]).collect::<Vec<_>>()));
         next = turn.after.as_ref().and_then(|id| held.by_id(id));
         cut = turn.after.is_some() && next.is_none();
     }
+    // What was returned to an answer that's gone means nothing without its calls.
+    while cut && turns.last().is_some_and(|(turn, _)| !turn.returned.is_empty()) {
+        turns.pop();
+    }
     turns.reverse();
-    Ok((turns.into_iter().flatten().collect(), cut))
+    Ok((turns.into_iter().flat_map(|(_, said)| said).collect(), cut))
 }

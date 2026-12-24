@@ -67,10 +67,6 @@ impl HostNet {
         Self::with_source(engine, Arc::clone(&self.resolver), Arc::clone(&self.source), self.operation)
     }
 
-    pub fn engine(&self) -> &Arc<Engine> {
-        &self.engine
-    }
-
     pub fn resolver(&self) -> &dyn WeightResolver {
         self.resolver.as_ref()
     }

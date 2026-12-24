@@ -69,7 +69,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
                    ▼
 ┌──────────────────────────────────────────────┐
 │ Permanent Per-GPU Worker (Option B, 1/GPU)   │
-│  • cozy-runtime PluginHost (23 ModelPlugins) │
+│  • cozy-runtime PluginHost (model packages)  │
 │  • Pure-Rust qwen-lm LLM & Native TE Service │
 │  • cozy-wasm-host (`cozy:plugin@0.2.0`)      │
 │  • ONE varena::GpuMemoryManager per GPU      │
@@ -82,7 +82,7 @@ Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 | # | Subsystem | Single Authority | Non-Negotiable Invariant & CI Guard |
 |---|---|---|---|
 | **1** | **Model Schemas & Catalog** | [`crates/cozy-plugin-spec`](../crates/cozy-plugin-spec/) + [`crates/cozy-model-catalog`](../crates/cozy-model-catalog/) (`ALL_SPECS`) | Each package declares typed Rust inputs once. The generated catalog exports static `ModelSpec` values without GPU dependencies. |
-| **2** | **Model Execution** | [`crates/strassen-model`](../crates/strassen-model/) (`ModelPlugin`) + [`PluginHost`](../crates/cozy-runtime/src/plugin_host.rs) | Acyclic `#![forbid(unsafe_code)]` trait with zero `cozy-runtime` dependency; all 23 diffusion/video/vision models live on `ModelPlugin`; zero `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`. |
+| **2** | **Model Execution** | [`crates/strassen-model`](../crates/strassen-model/) (`TypedEntrypointPackage`) + [`PluginHost`](../crates/cozy-runtime/src/plugin_host.rs) | Acyclic `#![forbid(unsafe_code)]` package contract with zero `cozy-runtime` dependency (§2.2); every servable model is a registered package (§2.5) and runs on `strassen`'s one engine. |
 | **3** | **GPU Kernel ABI & Delivery** | [`crates/strassen-kernels`](../crates/strassen-kernels/) (`csrc/include/strassen_kernels_abi.h` -> `abi.rs`/`kernel_table.hpp` + `KERNEL_PINS`) | 253 typed ops codegen-locked by 64-bit `SIDECAR_SCHEMA_HASH` + `(built_sm, built_os)` + embedded `StrassenKernelManifest` via sole `kernel_table` export (ABI v4); 6 precision-isolated CMake/Ninja OBJECT targets; isolated `csrc/ptx/`; Sigstore-attested `kernel-blobs-<hash12>`. |
 | **4** | **Per-GPU VRAM Management** | [`crates/varena`](../crates/varena/) (`GpuMemoryManager`) + [`gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) | One VMM allocator per physical GPU UUID; zero `cudaMalloc`/`cuMemAlloc` outside `varena` (`check-no-raw-cuda-alloc.sh`); 4-rung cost-ordered `reclaim()`; never OOM under a 6 GiB VRAM cap. |
 | **5** | **Checkpoint Storage** | [`crates/cozytensors`](../crates/cozytensors/) + [`crates/tensorfs`](../crates/tensorfs/) (`StoreWriter`) | Pure-Rust zero-`faer`/zero-`pulp` format with closed canonical `ExecLayout` at ingest; single-writer daemon store with crash-safe read-only worker leases and one machine `HostMemoryBudget`. |
@@ -97,14 +97,14 @@ The Rust workspace (`Cargo.toml`, Rust `1.99.1`, edition `2024`, `mimalloc` with
 Layer 0 (Pure Metadata, Zero GPU/Net):  cozy-plugin-spec ── cozy-inputs-derive ── cozy-model-catalog ── cozy-codegen
 Layer 1 (Pure Storage & OS Seams):      cozytensors ── platform ── project-vault / project-mount ── api ── executor-api
 Layer 2 (GPU Core & Kernel ABI):        varena ── strassen-kernels (unsafe ABI) ── strassen ── strassen-media ── strassen-components
-Layer 3 (Acyclic Model Authoring):      strassen-model  ──▶  crates/models/* (22 crates, 100% #![forbid(unsafe_code)])
+Layer 3 (Acyclic Model Authoring):      strassen-model  ──▶  crates/models/* (100% #![forbid(unsafe_code)])
 Layer 4 (Execution Hosts & Daemons):    cozy-wasm-host ── tensorfs ── cozy-runtime (PluginHost)
 Layer 5 (Control Plane & Product):      engine (zero CUDA) ── calcifer (+ web/app dist) ── cli ── cozy (unified binary)
 Layer 6 (Verification & Tooling):       cozy-journeys ── cozy-eval ── tensorfs-tools ── cozy-sdk
 ```
 
 Every safety invariant is mechanically gated in [`.github/workflows/ci.yaml`](../.github/workflows/ci.yaml):
-- **`#![forbid(unsafe_code)]` Safe Core:** Enforced by [`scripts/ci/check-strassen-invariants.sh`](../scripts/ci/check-strassen-invariants.sh) across **100% of all 23 `ModelPlugin` crates/modules**, `crates/models/qwen-lm`, `crates/cozytensors`, `crates/strassen-model`, `crates/cozy-plugin-spec`, `crates/cozy-model-catalog`, `crates/cozy-wasm-host`, `crates/cozy-eval`, `crates/cozy-journeys`, and `strassen::custom_kernel`.
+- **`#![forbid(unsafe_code)]` Safe Core:** Enforced by [`scripts/ci/check-strassen-invariants.sh`](../scripts/ci/check-strassen-invariants.sh) in every model crate's `lib.rs` and `plugin*.rs`, `crates/cozytensors`, `crates/strassen-model`, `crates/cozy-plugin-spec`, `crates/cozy-model-catalog`, `crates/cozy-wasm-host`, `crates/cozy-eval`, `crates/cozy-journeys`, and `strassen::custom_kernel`.
 - **Audited FFI Boundaries ([`unsafe-boundaries.txt`](../unsafe-boundaries.txt)):** [`scripts/memory-safety.sh`](../scripts/memory-safety.sh) diffs every Rust file containing `unsafe` against the exact allowlist (`strassen-kernels/src/abi.rs`, `strassen/src/{cuda,metal,nccl}_ffi.rs`, `varena/src/{backend,metal,weights,ledger/table}.rs`, `tensorfs/src/{fetch,store}/mod.rs`, and `platform/src/*` OS seams). Any new `unsafe` file fails CI until explicitly reviewed and registered.
 - **Zero-Python Shipping & CI Policy:** Neither `cozy`, nor GPU inference, nor `ci.yaml`, `cozy-publish.yaml`, `dev-build.yaml`, `journeys.yaml`, `rc-dev.yaml`, `scripts/dev-local.sh`, nor `scripts/dev-remote.sh` executes Python. `scripts/ci/check-strassen-invariants.sh` enforces a shrink-only allowlist of 1 ad-hoc external fal.ai benchmark script (`scripts/oracle-parity.py`) outside `sdk/python/`.
 - **Allocator, PTX, Process & Supply-Chain Guards:** `scripts/ci/check-no-raw-cuda-alloc.sh` blocks raw CUDA allocations outside `varena`; `scripts/memory-safety.sh` forbids model crates and runtime code from calling raw `varena::reclaim_idle` or `reclaim_driver_room` directly; `scripts/check-ptx-isolation.sh` blocks inline `asm` outside `csrc/ptx/`; `scripts/ci/pinned-actions.sh` requires 40-hex SHAs on all GitHub Actions and `@sha256:` digests on all container images; `ci.yaml` enforces `PR_SET_PDEATHSIG` isolation to `crates/platform/src/process/linux.rs`; and `scripts/ci/errexit-lint.sh` prevents silent `set -e` bugs across repository shell scripts.
@@ -144,7 +144,7 @@ The smallest model crate contains `Cargo.toml` and `src/lib.rs`. Its ordinary au
 
 During CUDA teardown the executor releases its buffers while the engine still owns the compute and copy streams. Persistent releases record final events on those streams. Opening a fresh engine on the same device must work after the last host is dropped.
 
-The synchronous worker call binds its existing request flag for the duration of `ErasedModelPlugin::run_prepared`. Strassen checks it during planning, around each host weight read and between dispatches. Nested calls restore the previous flag even on unwind. A separate thread needs its own binding. The active graph can stop only at a safe boundary, and the scheduler keeps the GPU occupied until the worker settles.
+The synchronous worker call binds its existing request flag for the duration of the operation (`strassen::exec::with_request_cancellation`). Strassen checks it during planning, around each host weight read and between dispatches. Nested calls restore the previous flag even on unwind. A separate thread needs its own binding. The active graph can stop only at a safe boundary, and the scheduler keeps the GPU occupied until the worker settles.
 
 An entrypoint can run a host loop and call shared stages. Planning must never re-execute media reads, sample randomness, mutate a shared state cache or emit a result. Plan each reachable execution regime or enforce a checked bound with re-admission at a safe transition. Execute the selected list eagerly or by capture and replay of that list. Changing a layout, precision, adapter, state capacity or device must invalidate any incompatible binding.
 
@@ -198,117 +198,55 @@ The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) i
 
 `cozy __cozy_runtime --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application, revision, 16-hex `schema_hash`, and update time. Step A+B (`#5526`) landed `api::registry::Registry`, `engine::registry::Builtins`, and `GET /v1/packages` fed by `--describe` (replacing `native_executor`'s duplicate describe cache) and moved `crates/cozy-runtime/src/server.rs` off `api::builtins` across all 11 migrated built-in packages (`#5524`). The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) tracks Step C (moving Calcifer & CLI consumers onto `GET /v1/packages`) and deleting `CATALOG`.
 
-### 2.2 Acyclic `strassen-model` Plugin & Session Contract
+### 2.2 `strassen-model` Package Contract
 
-[`crates/strassen-model`](../crates/strassen-model/) defines the host/model boundary with **zero `cozy-runtime` dependency**. Every built-in model implements [`ModelPlugin`](../crates/strassen-model/src/plugin.rs) and (if it keeps GPU weights resident across invokes) [`ModelSession`](../crates/strassen-model/src/plugin.rs):
+[`crates/strassen-model`](../crates/strassen-model/) defines the host/model boundary with **zero `cozy-runtime` dependency**. A model crate hands the host one [`TypedEntrypointPackage`](../crates/strassen-model/src/entrypoint_pkg.rs): its `ModelSpec`, its `#[entrypoint]` operations and the callbacks it needs.
 
-```rust
-pub trait ModelPlugin: Send + Sync + 'static {
-    type Inputs: ModelInputs;
-    fn spec(&self) -> &'static ModelSpec;
-    fn companion_specs(&self) -> &'static [&'static ModelSpec] { &[] }
+1. **Prepare, before anything loads:** the [boundary](../crates/strassen-model/src/boundary.rs) parses the request once into the operation's typed inputs and resolves staged media. The operation's prepare callback returns `EntrypointPrepareHints` (geometry, LoRA activations, prepared resources), and `validate_before_load` can refuse the request. Use [canvas and edit geometry](../crates/strassen-model/src/geometry.rs) for bounded image sizes.
+2. **Mount:** `mount_plan` names the weight slots to read and the warm-session key. The host mounts them into one [`HostAuthorSession`](../crates/strassen-model/src/author_host.rs).
+3. **Run:** the `#[entrypoint]` records its networks with `Net`. Between requests the host keeps the session warm, and on reclaim it can release the session's scratch or demote its weights to host RAM.
 
-    // Phase 1: Pure wire parsing & planning before staged media or GPU loads.
-    fn prepare(&self, entrypoint: &str, payload: Value, meta: &PrepareMeta) -> Result<PreparedInvocation>;
-    fn validate_before_load(&self, prepared: &PreparedInvocation, weights: &WeightSlots) -> Result<()> { Ok(()) }
+[`RunCtx`](../crates/strassen-model/src/ctx.rs) carries what the host supplies to a run: weights (`WeightSlots`), text encoding (`TextEncoderService`), progress (`RunProgressSink`), VRAM relief (`VramReliever`) and the multi-GPU group (`UlyssesContext`).
 
-    // Phase 2: Warm session identity & resident weight construction.
-    fn warm_session_key(&self, prepared: &PreparedInvocation, weights: &WeightSlots, profile: InferenceProfile)
-        -> Option<WarmSessionKeySpec> { None }
-    fn load_session_for(&self, engine: Arc<Engine>, weights: &WeightSlots, key: Option<&WarmSessionKeySpec>)
-        -> Result<Box<dyn ModelSession>>;
+### 2.3 `strassen::toolkit` & CUDA graph replay
 
-    // Phase 3: Safe-Rust execution against host-supplied RunCtx.
-    fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput>;
-}
-```
-
-For typed preparation, use [`NormalizedModelPlugin`](../crates/strassen-model/src/prepare.rs) to check retired fields and sort named reference maps before parsing catalog inputs. [Staged media](../crates/strassen-model/src/media.rs) resolves only at invocation. Use [canvas and edit geometry](../crates/strassen-model/src/geometry.rs) for bounded image sizes, and [output helpers](../crates/strassen-model/src/output.rs) to emit PNG, WebP or rational-rate MP4 through the host byte budget.
-
-Key guarantees of the `ModelSession` / `RunCtx` lifecycle:
-- **Host-Controlled Residency:** `ModelSession` exposes `engines()`, `supports_host_ram_demotion()`, `set_loras()` (in-place LoRA hot-swap without reloading base weights), `release_scratch()`, and `demote()` so `PluginHost` and `gpu_residency.rs` orchestrate warm cache eviction and host-RAM demotion uniformly across all 23 models.
-- **Decoupled Host Services (`RunCtx`):** Plugins call `TextEncoderService::encode` (in-process `NativeTextEncoderService`; LLM text encoders fail before GPU work until `cr-445` lands), `WeightSlots` (resolved TensorFS weight handles + companion LoRA/adapter slots), `RunProgressSink`, `LatentRgbPreviewer`, `VramReliever`, `UlyssesDriver` (multi-GPU sequence parallelism), and typed artifact emitters (`EmittedImage`, `EmittedVideo`, `EmittedSidecar`).
-- **Reusable Diffusion Harness (`DenoiseLoop`, `SlotPool`):** Drives step loops with fixed-VA ping-pong buffers (`SlotPool`), cooperative preemption polling (`StepYieldGate`), step telemetry, and latent RGB preview frames.
-- **Pre-Rewrite Parity Oracle (`cr-420`):** `TapRecorder`, `TapSample`, `OracleReport`, and `compare_against_oracle` capture deterministic tensor sketches at named checkpoints (text embeddings, step-0/mid/final predictions, decoded output) so model rewrites verify numerical parity prior to cutover.
-
-### 2.3 `strassen::toolkit` & VA-Safe CUDA Graph Replay
-
-[`crates/strassen/src/toolkit/`](../crates/strassen/src/toolkit/) consolidates shared diffusion math, caching, and graph capture so model plugins stay concise and bug-free:
+[`crates/strassen/src/toolkit/`](../crates/strassen/src/toolkit/) holds shared diffusion math and noise:
 
 - **PyTorch CPU RNG port (`toolkit/noise.rs`):** `Noise::torch_cpu`, Strassen's only noise generator, ports PyTorch's CPU MT19937 + Box-Muller `torch.randn`. Bit-for-bit parity is tested only on `torch.randn(5)` at seeds 0 and 42 (the scalar path); the 16-wide block and tail paths are tested for determinism and moments, not against PyTorch output.
 - **Schedulers, Named CFG, RoPE & VAE Tiling (`toolkit/diffusion.rs`):** Unified `TimestepSchedule` (flow-matching shifts, Karras/EDM, Euler/UniPC, ascending and descending schedules), named **`CfgArgs`** (preventing silent positive/negative conditioning swaps), cached RoPE frequencies, and blended spatial/temporal VAE tiling.
-- **Shared Activation Quantization Cache (`toolkit/quant_cache.rs`):** `QuantActCache` quantizes shared block inputs once across sibling projections (e.g., Q/K/V or gate/up FFN projections).
-- **Breakable Segmented `StepGraph` & VA-Safe `GraphCache` (`v1/graph.rs`, `toolkit/graph_cache.rs`):**
-  - `StepGraph` records segmented CUDA graph tapes interleaved with `StepCtx::no_graph` eager sections (for multi-GPU NCCL collectives, dynamic planning, or host checks) over a shared memory pool.
-  - **Eliminating Warm-Replay Xid 31 (`#4970`):** If `varena` trims or remaps a `ScratchArena` slab between requests, a previously captured CUDA graph holds stale virtual addresses. Strassen makes this impossible by syncing `ScratchArena::base_device_ptr` from the live CUDA VMM slab VA before every graph lookup and mixing `(arena_id, base_device_ptr, effective_byte_offset)` into **`TensorSig::storage_fingerprint`**. Any VA change deterministically misses `GraphCache` and triggers a clean recapture.
-  - Under `dev = true`, every 16th graph replay runs an eager-vs-replay equivalence check and raises `replay_mismatch` on divergence.
 
-### 2.4 D1 Three-Stage Memory Planning (`toolkit/plan.rs`)
+The execution engine captures and replays CUDA graphs itself ([`exec/graphlets.rs`](../crates/strassen/src/exec/graphlets.rs)): each contiguous run of compute ops in a plan's schedule becomes one graph, keyed by the graph fingerprint, plan layout and the virtual addresses it reads (arena, ring slots, staged offsets, pinned weights). An address that changed misses the cache and is captured again, so a replay never touches a stale mapping.
 
-Strassen replaces ad-hoc per-model VRAM estimates with the D1 deterministic three-stage planner ([`crates/strassen/src/toolkit/plan.rs`](../crates/strassen/src/toolkit/plan.rs)):
+### 2.4 Static memory planning (`exec/`)
 
-```text
-  Stage 1: DryRunTape             Stage 2: DevicePrepPlan            Stage 3: StepVerifier
-  ───────────────────────         ──────────────────────────         ────────────────────────
-  Trace model topology &          Bind DynamicBound sizes to         Audit live StepCtx peak
-  record symbolic tensor          live GPU free VRAM & cap ->        scratch + weight paging
-  lifetimes via DynamicBound      select ExecutionRegime             against DevicePrepPlan;
-  (H, W, T, tokens, rank)         (Resident / Streaming / Striped)   fail loudly on budget
-  with ZERO GPU allocation.       and Belady LoopPlan order.         drift during testing.
-```
+A model's `forward()` is recorded into an `OpGraph`, and everything after that works from the recording:
 
-1. **`DryRunTape` (`DynamicBound`):** Records symbolic peak activation, scratch, KV-cache, and weight working sets as functions of dynamic request geometry without touching CUDA or allocating a byte of VRAM.
-2. **`DevicePrepPlan`:** Resolves the tape against `GpuMemoryManager`'s hard memory limit (including 6 GiB cap mode) to pick the optimal `ExecutionRegime`, compute exact scratch slab reservations and stripe counts, and emit the upcoming weight-region order (`set_upcoming_region_order`) for `varena`'s Rung 2 Belady eviction.
-3. **`StepVerifier`:** Observes real execution against the planned envelope and reports unexpected spillovers or regime mismatches during development and `cozy-journeys`.
+1. **Plan** ([`exec/planner.rs`](../crates/strassen/src/exec/planner.rs)): a liveness allocator places every activation and workspace in one arena, and the planner emits a `PlanLadder` of residency tiers, fastest first: `FullResident`, `PartialResidentPin`, `FullDoubleBuffered`, `SingleSlot`, `ActivationStriped`. It refuses upfront only when the smallest workable plan does not fit the cap.
+2. **Check** ([`exec/check.rs`](../crates/strassen/src/exec/check.rs)): `verify_schedule` checks weight bindings, kernel choices, arena overlap and the events between the compute and copy streams before anything runs.
+3. **Run** ([`exec/executor.rs`](../crates/strassen/src/exec/executor.rs)): `OomStepDownRunner` starts at the fastest tier and moves to the next one only on out-of-memory. Nothing is allocated between `Ready` and `TerminalJoin`.
 
 [CUDA schedule analysis](../crates/strassen/src/exec/schedule_opt.rs) runs once per concrete, untiled schedule before verification (cr-488). All compute segments and decode fusion passes read the same producer, consumer, last-use and original slice information. That keeps readers across copy boundaries visible. Alias and fusion decisions belong to each segment. The analysis is dropped after planning each residency tier.
 
-### 2.5 Built-In `ModelPlugin` Inventory (All 23 Strassen Plugins + 4 Native LLMs)
+### 2.5 Built-in model packages
 
-Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`crates/cozy-runtime/src/plugin_host.rs`](../crates/cozy-runtime/src/plugin_host.rs)); all legacy `*_app.rs` wrappers and `AppRegistry` were deleted in `cr-406`–`cr-410`:
+`PluginRegistry::default_builtin()` ([`crates/cozy-runtime/src/plugin_host.rs`](../crates/cozy-runtime/src/plugin_host.rs)) registers these packages:
 
-| Family | Registered `ModelPlugin` Structs (`crates/models/*`) | Key Capabilities & Lanes |
+| Package | Crate | What it does |
 |---|---|---|
-| **Flux & Rectified-Flow Image** | `Flux3KleinPlugin`, `Flux2Plugin`, `Krea2Plugin`, `MossImagePlugin`, `AnimaPlugin` | `flux-3-klein`, `flux-2`, `krea-2`, `moss-image`, `anima`; INT8 ConvRot / FP8 / NVFP4 / W4A8; turbo & full slots; named `CfgArgs` |
-| **Multimodal & Edit Image** | `QwenImage2Plugin`, `Ideogram46Plugin`, `Fibo2Plugin` (companion `rmbg-3`), `HiDreamO1Plugin`, `HunyuanImage3Plugin`, `HyNomasPlugin`, `MinimaxH3ImagePlugin`, `PH3ImagePlugin` | Native reference-image edit chains, Qwen-VL / structured prompt conditioning, descending `TimestepSchedule` (`ideogram-4-6`) |
-| **SDXL** | `SdxlPlugin` | Dual CLIP-L / OpenCLIP-G text encoders, component-scoped LoRAs, img2img / inpainting |
-| **Video & Audio-Video** | `MinimaxH3Plugin` (companion `_/orbit`), `Ltx25Plugin`, `Kandinsky6Plugin` | Layer streaming up to 121.9 GiB (`ltx-2.5`), 6 GiB activation striping (`minimax-h3`), Ulysses multi-GPU SP, synchronized AAC audio, native `_/orbit` 360° workflow |
-| **Vision, Matting & Upscaling** | `birefnet::package()`, `upscale_dat2::package()`, `FaceIdentityPlugin` (`face-swap`), `RelayVsrPlugin` | Sub-second matting, 4× tiled RGBA-preserving image upscale (`req.tile_map` `ALIGN=32` / `Accum::F64`), face identity/detailer, video super-resolution |
-| **Native LLM / VLM (`NativeLlm`)** | `qwen3`, `qwen3.5`, `qwen3.6`, `qwen4` (`crates/models/qwen-lm`) | Declared in `ALL_SPECS` alongside the 23 Strassen models (**27** total built-in `ModelSpec`s) |
-
-**Complete 27-Model `ALL_SPECS` Registry (`crates/cozy-model-catalog/src/lib.rs`):**
-
-| # | Catalog ID | RuntimeKind | Executing Plugin / Engine | Primary Domain |
-|---|---|---|---|---|
-| 1 | `_/anima` | `Strassen` | `anima::AnimaPlugin` | Rectified-flow anime image (T5 + Qwen3 TE) |
-| 2 | `_/birefnet` | `Strassen` | `birefnet::BiRefNetPlugin` | High-resolution foreground matting |
-| 3 | `_/face-identity` | `Strassen` | `face_swap::FaceIdentityPlugin` | Face identity transfer & detailing (`face-detailer`) |
-| 4 | `_/fibo-2` | `Strassen` | `fibo_2::Fibo2Plugin` | Structured JSON-prompted image generation |
-| 5 | `_/flux-2` | `Strassen` | `flux_2::Flux2Plugin` | Flux 2 multi-reference image generation & edit |
-| 6 | `_/flux.3-klein` | `Strassen` | `flux_3_klein::Flux3KleinPlugin` | Fast turbo/full rectified-flow image (`flux-3-klein`) |
-| 7 | `_/hidream-o1` | `Strassen` | `hidream_o1::HiDreamO1Plugin` | HiDream multi-encoder image generation |
-| 8 | `_/hunyuan-image-3` | `Strassen` | `hunyuan_image_3::HunyuanImage3Plugin` | Hunyuan multimodal autoregressive-diffusion image |
-| 9 | `_/hy-nomas` | `Strassen` | `hy_nomas::HyNomasPlugin` | Hunyuan Nomas image generation |
-| 10 | `_/ideogram-4-6` | `Strassen` | `ideogram_4_6::Ideogram46Plugin` | Typography-accurate image generation & editing |
-| 11 | `_/kandinsky-6` | `Strassen` | `kandinsky_6::Kandinsky6Plugin` | Video generation (Ulysses multi-GPU SP) |
-| 12 | `_/krea-2` | `Strassen` | `krea_2::Krea2Plugin` | Photorealistic turbo/full image generation |
-| 13 | `_/ltx-2.5` | `Strassen` | `ltx_2_5::Ltx25Plugin` | Joint video + audio generation (121.9 GiB VMM streaming, Ulysses SP) |
-| 14 | `_/minimax-h3` | `Strassen` | `minimax_h3::MinimaxH3Plugin` | Joint video + stereo AAC (6 GiB activation striping, Ulysses SP) |
-| 15 | `_/minimax-h3-image` | `Strassen` | `minimax_h3::MinimaxH3ImagePlugin` | MiniMax H3 still image generation |
-| 16 | `_/moss-image` | `Strassen` | `moss_image::MossImagePlugin` | High-resolution rectified-flow image generation |
-| 17 | `_/orbit` | `Strassen` | `minimax_h3::MinimaxH3Plugin` (companion `_/orbit`) | Multi-stage native workflow composition |
-| 18 | `_/p-h3-image` | `Strassen` | `minimax_h3::PH3ImagePlugin` | P-H3 image generation & adapter stack |
-| 19 | `_/qwen-image-2` | `Strassen` | `qwen_image_2::QwenImage2Plugin` | Qwen-VL conditioned image generation & multi-ref edit |
-| 20 | `_/relayvsr` | `Strassen` | `relayvsr::RelayVsrPlugin` | Video super-resolution |
-| 21 | `_/rmbg-3` | `Strassen` | `fibo_2::Fibo2Plugin` (companion spec) | Background removal (`rmbg-3`) |
-| 22 | `_/sdxl` | `Strassen` | `sdxl::SdxlPlugin` | SDXL dual-CLIP generation, img2img, scoped LoRAs |
-| 23 | `_/upscale-models` | `Strassen` | `upscale_dat2::package()` (`#[entrypoint]`) | Tiled 4× RGBA-preserving image super-resolution (`upscale-dat2`, `cr-479` `#5524`) |
-| 24 | `_/qwen3` | `NativeLlm` | `qwen-lm` | Dense LLM + Qwen3-VL + `NativeTextEncoderService` |
-| 25 | `_/qwen3.5` | `NativeLlm` | `qwen-lm` | Qwen3.5 dense/MoE interactive chat & VLM |
-| 26 | `_/qwen3.6` | `NativeLlm` | `qwen-lm` | Qwen3.6 interactive chat, JSON schema & VLM |
-| 27 | `_/qwen4` | `NativeLlm` | `qwen-lm` | Qwen4-35B-A3B hybrid GDN+QSA+MoE+PLE+MTP + prompt router/rewriter |
+| `_/birefnet` | `birefnet` | Foreground matting |
+| `_/flux.3-klein` | `flux-3-klein` | Rectified-flow image, turbo and full, with LoRAs |
+| `_/qwen-image-2` | `qwen-image-2` | Qwen-VL conditioned image generation and multi-reference edit |
+| `_/minimax-h3`, companion `_/orbit` | `minimax-h3` | Joint video and stereo audio, upscale, 360° orbit |
+| `_/minimax-h3-image` | `minimax-h3` | Still images from H3 |
+| `_/p-h3-image` | `minimax-h3` | P-H3 image generation and adapter stack |
+| `_/upscale-models` | `upscale-dat2` | Tiled 4× upscaling that keeps RGBA |
+| `_/qwen3`, `_/qwen3.5`, `_/qwen4` | `qwen-lm` | LLM and VLM chat, prompt rewriting |
 
 *(Note: On `rc/0.30.0`, **11 built-in packages** are migrated to pure `#[entrypoint]` + `TypedEntrypointPackage` and active in `PluginRegistry::default_builtin()`: `_/birefnet`, `_/flux.3-klein`, `_/qwen-image-2`, `_/minimax-h3` (+ companion `_/orbit`), `_/minimax-h3-image` (explicit companion BF16 VAE precedence in `cr-477` `#5517`), `_/p-h3-image`, `_/upscale-models` (`cr-479` `#5524`), and `qwen-lm`'s 3 independent packages `_/qwen3`, `_/qwen3.5`, `_/qwen4` (`cr-470` `#5520`). PEFT LoRA loading is consolidated onto one strict `parse_checkpoint_peft_lora` loader enforcing `adapter_slot` pairing, duplicate refusal, and scalar `.alpha` (`cr-476` `#5522`). Remaining unmigrated legacy plugins stay excluded from workspace `Cargo.toml` until ported onto `#[entrypoint]`.)*
+
+**Parked:** the crates `anima`, `fibo-2` (and its companion `_/rmbg-3`), `flux-2`, `hidream-o1`, `hunyuan-image-3`, `hy-nomas`, `ideogram-4-6`, `kandinsky-6`, `krea-2`, `ltx-2.5`, `moss-image`, `relayvsr` and `sdxl` are outside the workspace. They were written for the engine that has been removed, so they don't build until they are ported to `Net` and `#[entrypoint]`.
+
+`face-detailer` and `face-swap` build and run on the current engine, and `cozy-eval` uses them for face identity, but `_/face-identity` isn't registered. The catalog ([`crates/cozy-model-catalog`](../crates/cozy-model-catalog/), `ALL_SPECS`) still lists it, the parked packages and `_/qwen3.6`.
 
 **Weights run under their package's plugin (`cr-425`):** `Load` refuses with `weight_validation_failed`, before planning or any allocation, when the package's `family` names a registered plugin and its checkpoint resolves to another. Families compare through the registry, so `_/orbit` (`minimax-h3`) and `_/rmbg-3` (`fibo-2`) bind their host plugin's weights; P-H3 Image is checked after its H3 trunk is upgraded; packages without a registered family keep detection.
 
@@ -397,7 +335,6 @@ Third-party extensions are strictly sandboxed and never load host native shared 
 - **Unified Wasmtime Component Host ([`crates/cozy-wasm-host`](../crates/cozy-wasm-host/), `cr-405` Wave 1):** Compiles guest `.wasm` components strictly via safe `Component::new` (`#![forbid(unsafe_code)]`; never `unsafe Component::deserialize`) against [`crates/cozy-wasm-host/wit/cozy.wit`](../crates/cozy-wasm-host/wit/cozy.wit):
   - `package cozy:plugin@0.2.0`: Exposes bounded host functions `progress`, `log`, `call` (sub-calling built-in or `.wasm` tools), `llm-ask`, `read-input` (allowlisted handle-only, path-traversal-proof), `report-preview`, and `write-output` (returning RAII `artifact` handles bounded by `max_output_bytes`). Guests receive **zero** WASI filesystem, network, environment, or process capabilities.
   - `package cozy:media@0.2.0`: Exposes host-managed RAII `image` and `audio` resources backed by native `strassen-media` so pixel and audio buffers stay in host RAM at native speed with automatic drop cleanup.
-- **Data-Only Custom GPU Kernels ([`crates/strassen/src/v1/custom_kernel.rs`](../crates/strassen/src/v1/custom_kernel.rs)):** Accepts only magic-header-validated `.fatbin` (`0xBA55ED50`), ELF `.cubin` (`\x7fELF`), ASCII PTX (`.version`/`.target`), or Apple `.metallib` (`MTLB`) payloads (`<= 64 MiB`, `<= 64` args). Every `KernelArg::Tensor` / `TensorMut` is validated for live scratch epoch, owning `Engine` membership, and byte bounds before unpacking its `CUdeviceptr`/`MTLBuffer`; RAII drop invokes `cuModuleUnload` / Metal `release`.
 
 ---
 
@@ -427,7 +364,7 @@ Every GPU worker process owns **exactly one `varena::GpuMemoryManager`** per phy
 
 - **Atomic Reservation Transactions (`manager.rs`):** Every allocation reserves budget atomically before calling `cuMemCreate`/`cuMemMap`. If remaining headroom is insufficient, `GpuMemoryManager` runs its 4-rung `reclaim()` ladder while holding protection against reclaiming the caller's own active scratch (`ReclaimProtectGuard`) and forbidding recursive allocations inside hooks. On failure, partial reservations roll back cleanly.
 - **2 MiB VMM `ChunkSlabPool` (`chunk_slab.rs`):** Maps weight regions in 2 MiB CUDA VMM slabs. Duplicate weight chunks across models or LoRA variants deduplicate by `ChunkSha256`. A chunk undergoing an asynchronous H2D fill remains in exclusive writer state until its CUDA completion event is recorded; concurrent readers wait on that fence before accessing the slab (`M10`), and an aborted/errored fill cleanly releases ownership without poisoning waiting readers.
-- **Fixed-VA `ScratchArena` (`scratch.rs`):** Reserves a large contiguous virtual address window (`DEFAULT_SCRATCH_WINDOW_BYTES`) and backs active prefixes with 2 MiB VMM pages. Pinning the window via `ScratchFreezeGuard` / `ScratchUseGuard` keeps `ScratchArena::base_device_ptr` constant across captured CUDA graphs while allowing idle tail pages to be unmapped between steps or invocations.
+- **Fixed-VA `ScratchArena` (`scratch.rs`):** Reserves a large contiguous virtual address window (`DEFAULT_SCRATCH_WINDOW_BYTES`) and backs active prefixes with 2 MiB VMM pages. Pinning the window via `ScratchFreezeGuard` / `ScratchUseGuard` keeps `ScratchArena::base_va` constant across captured CUDA graphs while allowing idle tail pages to be unmapped between steps or invocations.
 - **`PersistentPool` & Error Quarantine (`persistent.rs`):** Backs long-lived tensors (LLM KV caches, persistent LoRA deltas, cached embeddings). Freed buffers record stream fences (`cuEventRecord`) and remain unrecycled until `query_event`/`sync_event` reports completion. If **any** driver event call fails (`record_event`, `query_event`, `sync_event`), the allocation is **permanently quarantined** (`quarantined_bytes`, `quarantined_count`) — never recycled or unmapped while the GPU might still reference it (`var-045`, `var-046`).
 - **Persistent mapping reuse (var-049).** The manager may hand completed storage to a fresh allocation of the same class or rounded extent. Each handoff resets logical ownership and stream tracking. Callers still initialize all readable bytes. Idle physical bytes remain charged. An incompatible miss trims eligible idle mappings before growing the pool. Rung 1 releases enough full slabs or ranges to meet the shortfall. An explicit drain releases all eligible idle backing.
 - **External Library Debiting:** NCCL communicators (`ncclCommMemStats` / `cuMemGetInfo` delta) and transient cuDNN workspaces (`TransientCudnnScratch`) debit against `GpuMemoryManager`'s unified budget so external driver libraries cannot push process VRAM past the configured cap.
@@ -451,13 +388,13 @@ ChunkSlabPool Content-Addressed Dedup State Machine (per ChunkSha256):
 
 ### 4.2 Four-Rung Cost-Ordered `reclaim()` Ladder (`var-048`)
 
-All runtime VRAM reclamation hooks (shared VAE, warm caches, cuDNN scratch, `GraphCache`) register with `GpuMemoryManager::register_hook` via [`crates/cozy-runtime/src/gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) so `GpuMemoryManager::reclaim()` acts as the sole reclamation authority per GPU. Each rung runs in strictly increasing latency cost and **never calls `cuCtxSynchronize()`**:
+All runtime VRAM reclamation hooks (shared VAE, warm caches, cuDNN scratch, captured graphs) register with `GpuMemoryManager::register_hook` via [`crates/cozy-runtime/src/gpu_residency.rs`](../crates/cozy-runtime/src/gpu_residency.rs) so `GpuMemoryManager::reclaim()` acts as the sole reclamation authority per GPU. Each rung runs in strictly increasing latency cost and **never calls `cuCtxSynchronize()`**:
 
 | Rung | `ReclaimRung` Variant | Operations Executed | Reclaim Cost |
 |---|---|---|---|
 | **1** | `Rung1ZeroCost` | Zero-sync poll of already-completed slab/persistent retirements + `HookPriority::ZeroCost` hooks. Drops no live scratch, graphs, or caches. | ~0 µs |
 | **2** | `Rung2ColdWeights` | Evict unpinned idle cold `WeightRegion`s ordered **furthest-ahead in the upcoming queue first** (Belady optimal via `set_upcoming_region_order` / `LoopPlan`, fallback LRU). | Future H2D re-stream |
-| **3** | `Rung3IdleScratchAndEphemera` | Trim idle unprotected `ScratchArena` tails (respecting thread-local `ReclaimProtectGuard`) and fire `HookPriority::WarmCache` hooks (`GraphCache`, cuDNN scratch, cuBLAS workspace, LoRA cache, shared VAE). | Graph recapture / cache warm |
+| **3** | `Rung3IdleScratchAndEphemera` | Trim idle unprotected `ScratchArena` tails (respecting thread-local `ReclaimProtectGuard`) and fire `HookPriority::WarmCache` hooks (captured graphs, cuDNN scratch, cuBLAS workspace, LoRA cache, shared VAE). | Graph recapture / cache warm |
 | **4** | `Rung4FenceWaitAndRetry` | Targeted waits on individual in-flight retirement fences (quarantining on any fence error) + `HookPriority::LastResort` hooks. Still never calls `ctx_synchronize()`. | Individual stream wait |
 
 A warm session retires only enough unused storage to cover the remaining request. It releases scratch first, then cached LLM prefixes, then whole cold weight allocations. A shared slab stays resident until its final owner drops it. The manager polls completed retirements between sessions. Pending fences can defer further eviction, but only confirmed physical releases count toward the grant. Explicit full drains retain their previous semantics (var-050).
@@ -592,7 +529,7 @@ Long background video renders never block interactive studio actions (`cozy rout
   SubmitJob(video,2GPU) ─▶ Core::apply() -> MintNcclUniqueId ────▶ mint UID
                            Core::apply() -> InitNcclComm(g0,g1) ─▶ comm init   ◀────▶ comm init
                            Core::apply() -> Dispatch(video) ─────▶ denoise s=1 ◀────▶ denoise s=1
-                                                                   (StepGraph)        (StepGraph)
+                                                                   (graph replay)     (graph replay)
   cozy route             ▶ Core::apply() -> Yield(rank 0) ───────▶ step ckpt   ──1B─▶ exit Invoke
   (High / Interactive)     Core::apply() ◀─ JobPaused(ckpt, s=k) ─ exit Invoke        (free!)
                            Core::apply() -> Dispatch(route, g1) ─────────────────────▶ run route
@@ -703,9 +640,9 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | **`UI-3`** | Playwright `@gpu` | Live Run + Takes UX & `cl-1390` Draft Invariant (real rendered pixel variance on canvas). |
 | **`UI-4`** | Playwright `@gpu` | `<video>` playback + `cozy/edit` timeline editor cut. |
 | **`UI-5`** | Playwright CPU | Machines Drawer telemetry stability, Library pages, Vault lock/unlock texture cleanup, NoteList. |
-| **`UI-6`** | Playwright `@gpu` | A chat box on a real model: streamed, stopped, asked again, a question edited, a new conversation, a reload (`cl-1462`). Not yet run by `journeys.yaml`. |
+| **`UI-6`** | Playwright `@gpu` | A chat box on a real model: streamed, stopped, asked again, a question edited, a new conversation, a reload (`cl-1462`), functions called and what they returned (`cl-1480`). Not yet run by `journeys.yaml`. |
 
-**Chat (Owner decision 2026-12-23, `cl-1462`):** people chat in a box on the web canvas, and programs through the project's address for apps (`/v1/projects/<id>/openai`, no key, `cl-1485`) or `cozy run`; the CLI has no chat command. A box whose tool reads `messages` is a chat, and each of its versions is one turn: the question, the answer, and the version it goes on from (`Version.turn`), so asking again or editing a question makes a branch and nothing is stored twice. The box's prompt field is only its composer: a render carries its own `question`, put into the snapshot it's planned on. Every turn sends the whole conversation, spelled as it was first asked, so the model goes on from its saved K/V. A stopped answer is kept as far as it got, marked `cut_short`.
+**Chat (Owner decision 2026-12-23, `cl-1462`):** people chat in a box on the web canvas, and programs through the project's address for apps (`/v1/projects/<id>/openai`, no key, `cl-1485`) or `cozy run`; the CLI has no chat command. A box whose tool reads `messages` is a chat, and each of its versions is one turn: the question, the answer, and the version it goes on from (`Version.turn`), so asking again or editing a question makes a branch and nothing is stored twice. The box's prompt field is only its composer: a render carries its own `question`, put into the snapshot it's planned on. Every turn sends the whole conversation, spelled as it was first asked, so the model goes on from its saved K/V. A stopped answer is kept as far as it got, marked `cut_short`. An answer that calls functions keeps its calls, and what was thought before them, in `Version.turn`; the turn after it holds what each returned (`Runs.returned`), which the person writes in the box.
 
 **Chat qualification (`cozy-journeys chat`, `cr-445`):** asks a shipped LLM on a real machine through `cozy run` and the Responses API only, keeping each conversation itself and sending it whole every turn, and writes every question and answer to `chat.md` and `chat.json`. Its automatic checks find empty, looping, leaking, wrong-language and missing answers; a pass never replaces reading them. A run that fails fails its check, and what it had said by then is kept. A Responses answer must come from the machine and checkpoint under test. The long conversations use the model's published sampling, so an answer there that misses a fact or slips a script is asked four times more: it fails if two of those go wrong as well, and is otherwise a note to read. A change to the LLM path or the shared fusions merges only after the short size passes on a GPU and its answers were read.
 
@@ -715,6 +652,8 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 - **Drafted and undrafted words part (`cr-454`):** a step that checks two drafted tokens reads three at once, in BF16 where a one-token step keeps F32, so about half of the greedy answers part at a near-tie. Measured over check 11's answers (`qwen3.5-9b` `q8_0`, RTX 5090, 10,869 positions held to the undrafted words): the drafted logits are to the last bit those of reading three at once with no draft head. Where an answer first parts, the undrafted gap between the two tokens is 0.057 at the median and 0.221 at most; reading three at once moves the gap of a close pair (within 2) by 0.286 at p99 and 0.509 at most. Owner decision (2026-12-23): "as long as quality doesn't go down that's fine". So check 11 reports how many answers part and `llama.cpp`'s gap there, and fails when a known answer goes wrong, when a gap is over 0.5, or when nothing has judged the words that differ.
 
 **Answers under a JSON schema (`cr-463`):** `strassen/src/author/json_schema.rs` is the one reader of a schema: it refuses keywords it can't follow and rules no value can meet before the model runs, compares numbers without rounding, allows a token only if an answer that fits can still follow, and lets the answer end only when it is complete. `run_llm_plan` adds the schema to the last message, so the model knows its fields and the saved conversation before it stays usable. Sampled answers keep the model's published presence penalty under a schema too: without it a list can repeat one item to the token limit.
+
+**Function calling (`cl-1480`):** `strassen/src/author/tool_calls.rs` is the one writer and reader of functions, calls and results. Which form a model uses (Qwen3's JSON, Qwen3.5's and Qwen3.8's XML, Qwen4's) is read from its checkpoint's own chat template, as one package serves checkpoints of different forms, and the prompt matches the template's word for word. Functions go at the front of the prompt, so the saved K/V holds from one round to the next. A request's payload keeps each value's keys in the order the app gave them, as a model fills in parameters and a schema's properties in the order it reads them; a box's are in key order, as project.db keeps a mapping. With `none` they are left out, as a model told of functions writes a call all the same, as words. Results are written in the order of their calls, whatever order the app gives them in: no prompt but Qwen4's own encoder pairs them, and a model reads the first as the first call's. An answer is held to a call's form for `required`, a named function, `parallel: false`, and any function whose schema can be held and that isn't marked `strict: false`: its arguments are held to that schema by the JSON schema grammar (one without `strict` whose schema can't be held is held to nothing, and with `strict: true` it's refused); no byte is allowed that would leave no way to finish. A call begins and ends at the tokens the vocabulary has for its tags: the same words spelled by other tokens, as in a page copied into an argument, are part of the argument, and those in an answer under a schema are never a call. A held answer can't have a tag's token within an argument. A `</parameter>` copied into one is one of its words, unless it begins a line and the call still needs a parameter: then it ends the argument, so that a model that forgot one is led to it. Right after such a copied tag `<parameter=` can only be a parameter the function still takes, and nothing else may begin with `<pa`. With `strict: false` nothing stops a model from writing a tag's token within an argument: `</tool_call>` ends the call as if it had meant it, and `<tool_call>` is one of the words, unless a function follows it, and then it's no call. What nothing can tell apart: a model that copies a page may end the argument, and with the tags' own tokens the call, where the page does, and go on with a parameter or a call the page has. Those are the words of honest calls. A page can't change a parameter that was given, but it can give one before the model does. So an app checks what a call may do, whatever its arguments' types. A held answer isn't drafted. In the XML forms words are written bare, so a value is read by its parameter's schema. Calls are in the run's result (`items[n].calls`, with `thinking`), never run by Cozy, and one that can't be read stays the words the model wrote.
 
 **Executable 17-Row Mutation Gate (`cozy-journeys verify-mutations`, `xs-278`):** Runs every production validator on a valid baseline (MUST PASS) and then injects all 17 concrete regression mutations (MUST FAIL — **17/17 killed in `<2s`**, pure Rust, `#![forbid(unsafe_code)]`):
 
