@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the kernels a processor runs into build/cpu and compare them with exact results. Linux, or Windows with Git's bash.
+# Build the kernels a processor runs into build/cpu and compare them with exact results. Linux, or Windows with Git's
+# bash and MSVC's environment.
 #
 # Usage: build_cpu_kernels.sh <llama.cpp checkout at UPSTREAM-PINS.toml's commit>
 set -euo pipefail
@@ -7,15 +8,14 @@ set -euo pipefail
 llama_cpp="${1:?usage: build_cpu_kernels.sh <llama.cpp checkout>}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-args=(-S csrc/cpu -B build/cpu -DCMAKE_BUILD_TYPE=Release)
+generator=()
 case "$(uname -s)" in
     MINGW* | MSYS*)
         llama_cpp="$(cygpath -m "$llama_cpp")"
-        # What upstream's own releases are built with.
-        args+=(-G Ninja "-DCMAKE_TOOLCHAIN_FILE=$llama_cpp/cmake/x64-windows-llvm.cmake")
+        generator=(-G Ninja)
         ;;
 esac
-cmake "${args[@]}" "-DSTRASSEN_LLAMA_CPP_DIR=$llama_cpp"
+cmake -S csrc/cpu -B build/cpu -DCMAKE_BUILD_TYPE=Release "${generator[@]}" "-DSTRASSEN_LLAMA_CPP_DIR=$llama_cpp"
 cmake --build build/cpu --parallel 4 --target strassen_kernels_cpu exactness
 build/cpu/exactness
 
