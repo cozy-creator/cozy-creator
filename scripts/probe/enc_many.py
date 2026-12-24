@@ -224,11 +224,18 @@ def switch(binary):
 def ran(want):
     exe = os.readlink(f"/proc/{h.pid()}/exe"); ok = exe == str(want); ok or check(f"Calcifer is {want}", False, exe); return ok
 HALF = {}
+def raw(f):
+    """The file but for the blocks that can't be read, which are zeros."""
+    size, out = f.stat().st_size, bytearray(); fd = os.open(f, os.O_RDONLY)
+    for at in range(0, size, 4096):
+        try: out += os.pread(fd, 4096, at)
+        except OSError: out += bytes(min(4096, size - at))
+    os.close(fd); return bytes(out)
 def half(p, tag):
     """Of each log that is kept because a part of it couldn't be read: what of the save that is cut away is in the database, by pages?"""
     for name in ("project.db", ".vault-machine/objects.sqlite3"):
         for kept in sorted((p.view() / name).parent.glob(Path(name).name + "-wal.damaged-*")):
-            b = kept.read_bytes(); db = (p.view() / name).read_bytes(); page = int.from_bytes(b[8:12], "big"); big = b[3] & 1; at, c, seen, cut, commits, end = 32, None, {}, {}, 0, 32
+            b = raw(kept); db = raw(p.view() / name); page = int.from_bytes(b[8:12], "big"); big = b[3] & 1; at, c, seen, cut, commits, end = 32, None, {}, {}, 0, 32
             if not page: say(f"  {tag}: {name}: the log's own beginning can't be read, {len(b)} bytes"); continue
             fmt = (">" if big else "<"); import struct
             c = struct.unpack(">2I", b[24:32])
@@ -241,7 +248,7 @@ def half(p, tag):
             there = lambda n: db[(n - 1) * page:n * page]; copied = [n for n, was in cut.items() if there(n) == was and seen.get(n) != was]; mixed = [n for n in copied if n not in seen]
             made = "the log ends there"
             if at + 24 + page <= len(b) and b[at + 8:at + 16] == b[16:24]:
-                n, whole = struct.unpack(">2I", b[at:at + 8]); live = Path(str(p.view() / name) + "-wal"); live = live.read_bytes() if live.exists() else b""; older = [b[k + 24:k + 24 + page] for k in range(32, at, 24 + page) if struct.unpack(">I", b[k:k + 4])[0] == n] + [live[k + 24:k + 24 + page] for k in range(32, len(live) - 23 - page, 24 + page)] + [there(n)]; made = f"the broken frame is page {n}, last of its save: {bool(whole)}, and can't be made whole"
+                n, whole = struct.unpack(">2I", b[at:at + 8]); live = Path(str(p.view() / name) + "-wal"); live = raw(live) if live.exists() else b""; older = [b[k + 24:k + 24 + page] for k in range(32, at, 24 + page) if struct.unpack(">I", b[k:k + 4])[0] == n] + [live[k + 24:k + 24 + page] for k in range(32, len(live) - 23 - page, 24 + page)] + [there(n)]; made = f"the broken frame is page {n}, last of its save: {bool(whole)}, and can't be made whole"
                 for old in older:
                     if len(old) < page: continue
                     x, y = c
