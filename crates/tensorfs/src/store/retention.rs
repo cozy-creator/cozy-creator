@@ -96,16 +96,15 @@ fn file_header(root: &FileRoot) -> Option<Option<Header>> {
     }
 }
 
-/// What the use at `path` keeps. None when absent, or when it can't be read: uses aren't flushed, so a power loss may leave one empty,
-/// which in an encrypted project can't even be opened (cl-1527). It only says what to keep longest, and the next use writes it again.
+/// What the use at `path` keeps (None when absent). Uses aren't flushed, so a power loss may leave one empty, which in an encrypted
+/// project can't even be opened (cl-1527). Like an empty one, one that can't be read keeps only what it's named after, till its next use.
 fn lines(path: &Path) -> Option<BTreeSet<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Some(text.lines().map(str::to_owned).collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
-            if e.kind() != io::ErrorKind::NotFound {
-                tracing::warn!("tensorfs: ignoring a record of use that can't be read, {}: {e}", path.display());
-            }
-            None
+            tracing::warn!("tensorfs: a record of use can't be read, {}: {e}", path.display());
+            Some(BTreeSet::new())
         }
     }
 }
@@ -245,8 +244,9 @@ impl Store {
             };
             let Some(digests) = lines(&path) else { continue };
             let used = if roots.contains(name) {
+                // On a full disk an encrypted one that a power loss emptied can't be opened, and making room mustn't stop at it.
                 if touch_rooted {
-                    touch(&path)?;
+                    touch(&path).unwrap_or_else(|e| tracing::warn!("tensorfs: {e}"));
                 }
                 SystemTime::now()
             } else {
@@ -587,7 +587,7 @@ mod tests {
         let record = store.root().join("uses").join(&object.sha256);
         store.used(&object.sha256, [&object]).unwrap();
         fs::write(&record, [0xff]).unwrap();
-        assert!(store.uses(&BTreeSet::new(), false).unwrap().is_empty());
+        assert_eq!(store.collect_locked(0, Duration::MAX).unwrap().objects, 0, "what it's named after stays");
         store.used(&object.sha256, [&object]).unwrap();
         assert_eq!(fs::read_to_string(&record).unwrap(), format!("{}\n", object.sha256));
     }

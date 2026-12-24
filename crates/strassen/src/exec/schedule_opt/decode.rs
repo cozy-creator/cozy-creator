@@ -3413,7 +3413,11 @@ pub(super) fn plan_analyzed_fusions(
             let Some(conv_plan_ro) = opt.fused_ssm_conv.get(&op_conv_silu) else {
                 continue;
             };
-            if conv_plan_ro.seq_len != 1 || conv_plan_ro.channels != qkv_dim {
+            // In F32 the convolution leaves no copy of its history to take the token back with.
+            if conv_plan_ro.seq_len != 1
+                || conv_plan_ro.channels != qkv_dim
+                || conv_plan_ro.snap_out.is_some()
+            {
                 continue;
             }
             let raw_val = conv_plan_ro.raw_val;
