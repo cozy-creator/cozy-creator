@@ -17370,6 +17370,44 @@ impl LiveExecBackend {
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
+            OpKind::Interpolate2dBicubic {
+                out_h,
+                out_w,
+                align_corners,
+            } => {
+                let in_desc = input_descs[0];
+                let [batch, channels, in_h, in_w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let x_ptr = ptr_of(&input_slices[0].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                if in_h == *out_h && in_w == *out_w {
+                    return cuda
+                        .dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
+                let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "CUDA Interpolate2dBicubic requires conv_vae sidecar ops".to_owned(),
+                })?;
+                cv.bicubic_interpolate_nchw(
+                    in_desc.dtype,
+                    x_ptr,
+                    out_ptr,
+                    batch,
+                    channels,
+                    in_h,
+                    in_w,
+                    *out_h,
+                    *out_w,
+                    *align_corners,
+                    stream,
+                )
+                .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
             OpKind::WindowPartitionShift {
                 h,
                 w,
@@ -17450,6 +17488,82 @@ impl LiveExecBackend {
                     stream,
                 )
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::WindowAttention3d {
+                tq,
+                tk,
+                height,
+                width,
+                windows,
+                temporal_window,
+                clamp,
+                scale,
+            } => {
+                let q_desc = input_descs[0];
+                let k_desc = input_descs[1];
+                let [batch, _, num_heads, head_dim] = [
+                    q_desc.shape[0],
+                    q_desc.shape[1],
+                    q_desc.shape[2],
+                    q_desc.shape[3],
+                ];
+                let kv_heads = k_desc.shape[2];
+                let dtype_code = match q_desc.dtype {
+                    DType::Fp16 => 1i32,
+                    DType::Bf16 => 2i32,
+                    other => {
+                        return Err(ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: format!(
+                                "CUDA WindowAttention3d requires FP16 or BF16, got {other}"
+                            ),
+                        });
+                    }
+                };
+                let mut kh = [0i32; 8];
+                let mut kw = [0i32; 8];
+                for (i, &[wh, ww]) in windows.iter().enumerate() {
+                    kh[i] = i32::try_from(wh).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("window_attention_3d kh[{i}]={wh} overflows i32"),
+                    })?;
+                    kw[i] = i32::try_from(ww).map_err(|_| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("window_attention_3d kw[{i}]={ww} overflows i32"),
+                    })?;
+                }
+                let q_ptr = ptr_of(&input_slices[0].1)?;
+                let k_ptr = ptr_of(&input_slices[1].1)?;
+                let v_ptr = ptr_of(&input_slices[2].1)?;
+                let out_ptr = ptr_of(&output_slices[0].1)?;
+                let eff_scale = if scale.to_f32() > 0.0 {
+                    scale.to_f32()
+                } else {
+                    1.0 / (head_dim as f32).sqrt()
+                };
+                cuda.ops()
+                    .window_attention_na3d(
+                        q_ptr,
+                        k_ptr,
+                        v_ptr,
+                        out_ptr,
+                        batch as i32,
+                        *tq as i32,
+                        *tk as i32,
+                        *height as i32,
+                        *width as i32,
+                        num_heads as i32,
+                        kv_heads as i32,
+                        head_dim as i32,
+                        &kh[..windows.len()],
+                        &kw[..windows.len()],
+                        *temporal_window as i32,
+                        *clamp,
+                        eff_scale,
+                        dtype_code,
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e))
             }
             OpKind::WindowUnpartitionUnshift {
                 batch,
@@ -25481,6 +25595,113 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
+            OpKind::Interpolate2dBicubic {
+                out_h,
+                out_w,
+                align_corners,
+            } => {
+                let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
+                let [batch, channels, in_h, in_w] = [
+                    in_desc.shape[0],
+                    in_desc.shape[1],
+                    in_desc.shape[2],
+                    in_desc.shape[3],
+                ];
+                let in_off = input_slices[0].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                if in_h == *out_h && in_w == *out_w && in_desc.dtype == out_desc.dtype {
+                    let len = input_slices[0].1.len as usize;
+                    self.cpu_arena.copy_within(in_off..in_off + len, out_off);
+                    return Ok(());
+                }
+                #[inline]
+                fn keys_weight_f64(x: f64) -> f64 {
+                    let ax = x.abs();
+                    if ax <= 1.0 {
+                        ((1.25 * ax - 2.25) * ax) * ax + 1.0
+                    } else if ax < 2.0 {
+                        ((-0.75 * ax + 3.75) * ax - 6.0) * ax + 3.0
+                    } else {
+                        0.0
+                    }
+                }
+                let build_taps = |in_len: usize, out_len: usize| -> Vec<([usize; 4], [f64; 4])> {
+                    let max_i = (in_len - 1) as isize;
+                    (0..out_len)
+                        .map(|o| {
+                            let s = if *align_corners {
+                                if out_len > 1 {
+                                    (o as f64) * ((in_len - 1) as f64) / ((out_len - 1) as f64)
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                ((o as f64) + 0.5) * (in_len as f64) / (out_len as f64) - 0.5
+                            };
+                            let base_d = s.floor();
+                            let base = base_d as isize;
+                            let t = s - base_d;
+                            let idx = [
+                                (base - 1).clamp(0, max_i) as usize,
+                                base.clamp(0, max_i) as usize,
+                                (base + 1).clamp(0, max_i) as usize,
+                                (base + 2).clamp(0, max_i) as usize,
+                            ];
+                            let w = [
+                                keys_weight_f64(t + 1.0),
+                                keys_weight_f64(t),
+                                keys_weight_f64(1.0 - t),
+                                keys_weight_f64(2.0 - t),
+                            ];
+                            (idx, w)
+                        })
+                        .collect()
+                };
+                let y_taps = build_taps(in_h, *out_h);
+                let x_taps = build_taps(in_w, *out_w);
+                let planes = batch * channels;
+                let in_hw = in_h * in_w;
+                let out_hw = (*out_h) * (*out_w);
+                for p in 0..planes {
+                    let s_base = p * in_hw;
+                    let o_base = p * out_hw;
+                    for (oy, &(iy, wy)) in y_taps.iter().enumerate() {
+                        let rows = [
+                            s_base + iy[0] * in_w,
+                            s_base + iy[1] * in_w,
+                            s_base + iy[2] * in_w,
+                            s_base + iy[3] * in_w,
+                        ];
+                        let dst_row = o_base + oy * (*out_w);
+                        for (ox, &(ix, wx)) in x_taps.iter().enumerate() {
+                            let mut val = 0.0_f64;
+                            for r in 0..4 {
+                                let row_off = rows[r];
+                                let mut h_acc = 0.0_f64;
+                                for c in 0..4 {
+                                    let v = f64::from(read_elem_f32(
+                                        &self.cpu_arena,
+                                        in_off,
+                                        row_off + ix[c],
+                                        in_desc.dtype,
+                                    )?);
+                                    h_acc += v * wx[c];
+                                }
+                                val += h_acc * wy[r];
+                            }
+                            write_elem_f32(
+                                &mut self.cpu_arena,
+                                out_off,
+                                dst_row + ox,
+                                out_desc.dtype,
+                                val as f32,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             OpKind::WindowPartitionShift {
                 h,
                 w,
@@ -25663,6 +25884,150 @@ impl LiveExecBackend {
                                     out_desc.dtype,
                                     acc as f32,
                                 )?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            OpKind::WindowAttention3d {
+                tq,
+                tk,
+                height,
+                width,
+                windows,
+                temporal_window,
+                clamp,
+                scale,
+            } => {
+                let q_desc = input_descs[0];
+                let k_desc = input_descs[1];
+                let v_desc = input_descs[2];
+                let out_desc = output_descs[0];
+                let [batch, sq, num_heads, head_dim] = [
+                    q_desc.shape[0],
+                    q_desc.shape[1],
+                    q_desc.shape[2],
+                    q_desc.shape[3],
+                ];
+                let [_, sk, kv_heads, _] = [
+                    k_desc.shape[0],
+                    k_desc.shape[1],
+                    k_desc.shape[2],
+                    k_desc.shape[3],
+                ];
+                let q_off = input_slices[0].1.offset as usize;
+                let k_off = input_slices[1].1.offset as usize;
+                let v_off = input_slices[2].1.offset as usize;
+                let out_off = output_slices[0].1.offset as usize;
+                let gqa = num_heads / kv_heads;
+                let hw = (*height) * (*width);
+                let eff_scale = if scale.to_f32() > 0.0 {
+                    f64::from(scale.to_f32())
+                } else {
+                    1.0 / (head_dim as f64).sqrt()
+                };
+                let mut acc = vec![0.0_f64; head_dim];
+                let mut scores: Vec<(usize, f64)> = Vec::new();
+                for b in 0..batch {
+                    for qt in 0..*tq {
+                        // Matches `comfy-kitchen` `ops/na3d.cu`: `causal_t = true`, `t_offset = tk - tq`,
+                        // so query plane `qt` aligns to key plane `last = qt + (tk - tq)` and attends
+                        // causally to `[max(0, last + 1 - temporal_window), last + 1)`.
+                        let last = qt + (*tk - *tq);
+                        let t_lo = (last + 1).saturating_sub(*temporal_window);
+                        let t_hi = last + 1;
+                        for qy in 0..*height {
+                            for qx in 0..*width {
+                                let q_tok = qt * hw + qy * (*width) + qx;
+                                for h in 0..num_heads {
+                                    let kvh = h / gqa;
+                                    let q_base = ((b * sq + q_tok) * num_heads + h) * head_dim;
+                                    scores.clear();
+                                    let mut max_s = f64::NEG_INFINITY;
+                                    for kt in t_lo..t_hi {
+                                        let [wh, ww] = if windows.len() == 1 {
+                                            windows[0]
+                                        } else {
+                                            windows[kt]
+                                        };
+                                        let (y_lo, y_hi) = if *clamp {
+                                            let ewh = wh.min(*height);
+                                            let lo = qy.saturating_sub(ewh / 2).min(*height - ewh);
+                                            (lo, lo + ewh)
+                                        } else {
+                                            let half = wh / 2;
+                                            (
+                                                qy.saturating_sub(half),
+                                                qy.saturating_add(wh - half).min(*height),
+                                            )
+                                        };
+                                        let (x_lo, x_hi) = if *clamp {
+                                            let eww = ww.min(*width);
+                                            let lo = qx.saturating_sub(eww / 2).min(*width - eww);
+                                            (lo, lo + eww)
+                                        } else {
+                                            let half = ww / 2;
+                                            (
+                                                qx.saturating_sub(half),
+                                                qx.saturating_add(ww - half).min(*width),
+                                            )
+                                        };
+                                        for ky in y_lo..y_hi {
+                                            for kx in x_lo..x_hi {
+                                                let k_tok = kt * hw + ky * (*width) + kx;
+                                                let k_base =
+                                                    ((b * sk + k_tok) * kv_heads + kvh) * head_dim;
+                                                let mut dot = 0.0_f64;
+                                                for d in 0..head_dim {
+                                                    let qv = read_elem_f32(
+                                                        &self.cpu_arena,
+                                                        q_off,
+                                                        q_base + d,
+                                                        q_desc.dtype,
+                                                    )?;
+                                                    let kv = read_elem_f32(
+                                                        &self.cpu_arena,
+                                                        k_off,
+                                                        k_base + d,
+                                                        k_desc.dtype,
+                                                    )?;
+                                                    dot += f64::from(qv) * f64::from(kv);
+                                                }
+                                                let s = dot * eff_scale;
+                                                if s > max_s {
+                                                    max_s = s;
+                                                }
+                                                scores.push((k_base, s));
+                                            }
+                                        }
+                                    }
+                                    acc.fill(0.0);
+                                    let mut denom = 0.0_f64;
+                                    for &(k_base, s) in &scores {
+                                        let w = (s - max_s).exp();
+                                        denom += w;
+                                        for (d, slot) in acc.iter_mut().enumerate() {
+                                            let vv = read_elem_f32(
+                                                &self.cpu_arena,
+                                                v_off,
+                                                k_base + d,
+                                                v_desc.dtype,
+                                            )?;
+                                            *slot += w * f64::from(vv);
+                                        }
+                                    }
+                                    let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                                    for (d, &v) in acc.iter().enumerate() {
+                                        write_elem_f32(
+                                            &mut self.cpu_arena,
+                                            out_off,
+                                            q_base + d,
+                                            out_desc.dtype,
+                                            (v * inv) as f32,
+                                        )?;
+                                    }
+                                }
                             }
                         }
                     }
