@@ -5,7 +5,7 @@ use super::super::{db, written};
 pub(in crate::project) static VAULT_TEST_SERIAL: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Clone)]
-struct FakeMount {
+pub(super) struct FakeMount {
     view: PathBuf,
     mounted: Arc<AtomicBool>,
     busy_unmount: Arc<AtomicBool>,
@@ -97,7 +97,7 @@ impl Drop for CleanupRoot {
     }
 }
 
-fn make_api(base: &FsPath) -> Arc<Api> {
+pub(super) fn make_api(base: &FsPath) -> Arc<Api> {
     let home = platform::paths::Home::under(&base.join("cozy-home"));
     home.open().unwrap();
     fs::create_dir_all(home.calcifer()).unwrap();
@@ -110,52 +110,36 @@ fn make_api(base: &FsPath) -> Arc<Api> {
     Api::new(calcifer, machines, "vault-locking-test")
 }
 
-pub(in crate::project) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) -> TestVault {
-    let root = platform::durable::canonical(base).unwrap().join(name);
-    fs::create_dir_all(root.join(BACKING)).unwrap();
-    let id = format!("vault-test-{name}-{}", fresh());
-    let created = Keybag::create(&id, SecretString::from(passphrase.to_owned())).unwrap();
-    created.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
-
+/// The encrypted project at `root` unlocked, its mount stood in for by the directory `view`.
+pub(super) fn hold(root: &FsPath, view: &FsPath, keybag: Keybag, secret: ProjectSecret) -> FakeMount {
     // Runtime dir has an empty `view` subdir so `retire_runtime` removes it cleanly on unmount,
     // while `view` holds the live test SQLite project database across the session.
-    let runtime = project_runtime(&root).unwrap();
+    let runtime = project_runtime(root).unwrap();
     fs::create_dir_all(runtime.join("view")).unwrap();
-    let view = platform::durable::canonical(base).unwrap().join(format!("mounted-{name}-{}", fresh()));
-    fs::create_dir_all(&view).unwrap();
-    let db_path = view.join(db::DB);
-    db::create(&db_path, &db::Stored { written: written::Written::default().into(), ..Default::default() }, &[], &[]).unwrap();
-    {
-        let mut conn = db::open(&db_path).unwrap();
-        let code = super::super::code::derived(&id);
-        db::set_identity(&mut conn, &db_path, &id, name, Some(&code)).unwrap();
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-    }
-
     let mount = FakeMount {
-        view: view.clone(),
+        view: view.to_owned(),
         mounted: Arc::new(AtomicBool::new(true)),
         busy_unmount: Arc::new(AtomicBool::new(false)),
         forced_end: Arc::new(AtomicBool::new(false)),
         detached: Arc::new(AtomicBool::new(false)),
     };
-    ROOTS.lock().unwrap().insert(view.clone(), root.clone());
-    TRUSTED_KEYS.lock().unwrap().insert(root.clone(), created.keybag.clone());
-    KEY_ROOTS.lock().unwrap().insert(id.clone(), root.clone());
-    let worker_scope = ProjectWorkerScope::derive(&created.secret);
-    let sync_keys = project_vault::sync::SyncKeys::derive(&created.secret).ok();
+    ROOTS.lock().unwrap().insert(view.to_owned(), root.to_owned());
+    TRUSTED_KEYS.lock().unwrap().insert(root.to_owned(), keybag.clone());
+    KEY_ROOTS.lock().unwrap().insert(keybag.info().project_id, root.to_owned());
+    let worker_scope = ProjectWorkerScope::derive(&secret);
+    let sync_keys = project_vault::sync::SyncKeys::derive(&secret).ok();
     if let Some(ref scope) = worker_scope {
-        persist_remote_scope(&view, &created.keybag, scope, sync_keys.as_ref()).unwrap();
+        persist_remote_scope(view, &keybag, scope, sync_keys.as_ref()).unwrap();
     }
     let now = super::super::now_ms();
     let session = Session {
         identity: MountIdentity::fresh(),
         mount: Box::new(mount.clone()),
-        secret: Some(created.secret),
+        secret: Some(secret),
         worker_scope,
         sync_keys,
         unlocked_remote_scopes: BTreeMap::new(),
-        keybag: created.keybag,
+        keybag,
         idle: DEFAULT_IDLE,
         maximum: 0,
         timer: timer(DEFAULT_IDLE, 0),
@@ -171,7 +155,29 @@ pub(in crate::project) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &
         last_touch: None,
         _folder: None,
     };
-    SESSIONS.lock().unwrap().insert(root.clone(), Arc::new(Mutex::new(session)));
+    SESSIONS.lock().unwrap().insert(root.to_owned(), Arc::new(Mutex::new(session)));
+    mount
+}
+
+pub(in crate::project) fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) -> TestVault {
+    let root = platform::durable::canonical(base).unwrap().join(name);
+    fs::create_dir_all(root.join(BACKING)).unwrap();
+    let id = format!("vault-test-{name}-{}", fresh());
+    let created = Keybag::create(&id, SecretString::from(passphrase.to_owned())).unwrap();
+    created.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
+
+    let view = platform::durable::canonical(base).unwrap().join(format!("mounted-{name}-{}", fresh()));
+    fs::create_dir_all(&view).unwrap();
+    let db_path = view.join(db::DB);
+    db::create(&db_path, &db::Stored { written: written::Written::default().into(), ..Default::default() }, &[], &[]).unwrap();
+    {
+        let mut conn = db::open(&db_path).unwrap();
+        let code = super::super::code::derived(&id);
+        db::set_identity(&mut conn, &db_path, &id, name, Some(&code)).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
+
+    let mount = hold(&root, &view, created.keybag, created.secret);
     api.calcifer.store().project_opened(&id, name, &root, None, None).unwrap();
     let opened = api.projects.open(api, &root).unwrap();
     let owner = super::super::RunOwner::of(&opened, &api.calcifer);

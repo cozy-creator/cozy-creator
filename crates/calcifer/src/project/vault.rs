@@ -22,6 +22,8 @@ const RUNTIME_DIR: &str = ".vault-runtime";
 const RUNTIME_MARKER: &[u8] = b"cozy-project-mount-runtime/1\n";
 const TRANSITION_RECEIPT: &str = ".vault-transition.json";
 const TRANSITION_VERIFY: &str = ".vault-transition.verify.json";
+/// Where the project's [`KeptCopy`]s are, in its folder.
+const KEPT_COPIES: &str = ".vault-kept.json";
 const DEFAULT_IDLE: u64 = api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS;
 type Held = Arc<Mutex<Session>>;
 
@@ -1596,7 +1598,7 @@ fn lock_failed(root: &FsPath, failure: &Error) {
 /// lock's failure, a checkpoint an outside reader holds.
 static SAID_ONCE: LazyLock<Mutex<BTreeSet<(PathBuf, &'static str, String)>>> = LazyLock::new(Mutex::default);
 
-fn once(root: &FsPath, what: &'static str, code: &str, said: impl FnOnce() -> String) {
+pub(super) fn once(root: &FsPath, what: &'static str, code: &str, said: impl FnOnce() -> String) {
     if SAID_ONCE.lock().expect("vault said once").insert((root.to_owned(), what, code.to_owned())) { tracing::warn!("{}", said()); }
 }
 
@@ -1640,7 +1642,7 @@ fn status(root: &FsPath) -> VaultStatus {
             .unwrap_or_else(|| vec!["close applications using the project, then lock again".into()]),
         _ => vec![],
     };
-    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into() }
+    VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), kept: kept_copies(root) }
 }
 
 fn milliseconds(seconds: u64) -> i64 { i64::try_from(seconds).unwrap_or(i64::MAX).saturating_mul(1000) }
@@ -2226,6 +2228,10 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 .expect("vault sessions")
                 .insert(record.root.clone(), Arc::new(Mutex::new(session)));
             forget_said(&record.root);
+            // Before anything opens it: a verified storage change that a stopped Calcifer left finishes here.
+            if let Err(e) = recover_conversion(&record.root) {
+                tracing::warn!("{}: its last storage change isn't finished: {}", record.root.display(), e.message);
+            }
             // Rehydrate private_io::SCOPES after SESSIONS is populated so work_view resolves.
             if let Err(e) = crate::private_io::of_output(&super::landing(&record.root)) {
                 tracing::warn!("{}: adopted vault execution scope not rehydrated: {}", record.root.display(), e.code);
@@ -3413,7 +3419,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             // contents, whose legitimate writes would change the copied hash.
             if conversion(root)?.is_some_and(|record| record.internal && record.plain.is_none()) {
                 progress.phase("finishing_storage_change");
-                finish_conversion(root)?;
+                finish_or_set_aside(root)?;
             }
             let id = project_id(root).ok_or_else(|| error("vault_identity", "the unlocked project has no verified identity"))?;
             // Open it at this root first: a moved folder is gone from the index by its old path.
@@ -3653,6 +3659,10 @@ struct Conversion {
     source_key: Option<String>,
     #[serde(default)]
     backing_id: Option<[u64; 2]>,
+    /// The replacement's files were read back and matched what was copied, before anything used them. Only then may the source
+    /// go, and it may from then on: the project's use changes its files.
+    #[serde(default)]
+    verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plain: Option<PlainConversion>,
 }
@@ -3678,7 +3688,14 @@ fn directory_id(path: &FsPath) -> Result<[u64; 2], Error> {
     Ok([id.dev, id.ino])
 }
 
+/// Where a test stops a storage change: before each step a crash can come between.
+#[cfg(test)]
+use decrypt_tests::step;
+#[cfg(not(test))]
+fn step() -> Result<(), Error> { Ok(()) }
+
 fn save_conversion(record: &Conversion) -> Result<(), Error> {
+    step()?;
     let path = receipt_path(&record.root);
     platform::durable::replace(&path, &serde_json::to_vec(record).map_err(|e| error("vault_recovery", e))?, 0o600).map_err(provider)
 }
@@ -3715,20 +3732,29 @@ fn save_snapshot(view: &FsPath) -> Result<(), Error> {
     platform::durable::replace(&view.join(TRANSITION_VERIFY), &bytes, 0o600).map_err(provider)
 }
 
-fn verify_snapshot(view: &FsPath) -> Result<(), Error> {
-    let bytes = fs::read(view.join(TRANSITION_VERIFY)).map_err(io)?;
-    let snapshot: VerifiedSnapshot = serde_json::from_slice(&bytes).map_err(|_| error("vault_verify", "the private storage verification manifest is invalid"))?;
+/// Whether `view` still holds each file its snapshot lists: with `contents` byte for byte, else by name. What can't be shown to is
+/// a no; only storage that can't be read now, and may be on a retry, is an error.
+fn snapshot_holds(view: &FsPath, contents: bool) -> Result<bool, Error> {
+    let gone = |why: &std::io::Error| why.kind() == std::io::ErrorKind::NotFound;
+    let bytes = match fs::read(view.join(TRANSITION_VERIFY)) {
+        Err(why) if gone(&why) => return Ok(false),
+        read => read.map_err(io)?,
+    };
+    let Ok(snapshot) = serde_json::from_slice::<VerifiedSnapshot>(&bytes) else { return Ok(false) };
     for (relative, expected) in snapshot.files {
-        if relative.is_absolute() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
-            return Err(error("vault_verify", "a verification path escaped its project"));
-        }
+        if relative.is_absolute() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) { return Ok(false); }
         let path = view.join(relative);
-        let metadata = fs::symlink_metadata(&path).map_err(io)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() || hash(&path)? != expected {
-            return Err(error("vault_verify", "the replacement project snapshot did not verify"));
-        }
+        let metadata = match fs::symlink_metadata(&path) {
+            Err(why) if gone(&why) => return Ok(false),
+            read => read.map_err(io)?,
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() || (contents && hash(&path)? != expected) { return Ok(false); }
     }
-    Ok(())
+    Ok(true)
+}
+
+fn unverified(source: &FsPath) -> Error {
+    error("vault_verify", format!("the replacement project's files don't match what was copied; the original is kept at {}", source.display()))
 }
 
 fn move_children(source: &FsPath, target: &FsPath, skip: &[PathBuf]) -> Result<(), Error> {
@@ -3739,6 +3765,7 @@ fn move_children(source: &FsPath, target: &FsPath, skip: &[PathBuf]) -> Result<(
         if skip.iter().any(|path| path == &from) { continue; }
         let to = target.join(entry.file_name());
         if exists(&to)? { return Err(error("vault_recovery", "a storage destination already exists; both copies were preserved")); }
+        step()?;
         fs::rename(&from, &to).map_err(io)?;
         platform::durable::sync_dir(source).map_err(provider)?;
         platform::durable::sync_dir(target).map_err(provider)?;
@@ -3747,7 +3774,7 @@ fn move_children(source: &FsPath, target: &FsPath, skip: &[PathBuf]) -> Result<(
 }
 
 fn root_control_paths(record: &Conversion) -> Vec<PathBuf> {
-    vec![record.staged.clone(), record.saved.clone(), record.root.join(RUNTIME_DIR), record.root.join(TRANSITION_RECEIPT)]
+    vec![record.staged.clone(), record.saved.clone(), record.root.join(RUNTIME_DIR), record.root.join(TRANSITION_RECEIPT), record.root.join(KEPT_COPIES)]
 }
 
 /// Only exact recorded directories may be moved or retired, including recovery after restart.
@@ -3775,29 +3802,25 @@ fn internal_target(record: &Conversion) -> Result<bool, Error> {
 fn recover_internal(record: &Conversion) -> Result<(), Error> {
     verify_owned_directories(record)?;
     if record.plain.is_none() && !record.ready {
-        if record.root_id != Some(directory_id(&record.root)?)
-            || fs::read_dir(&record.saved).map_err(io)?.next().is_some() {
+        if record.root_id != Some(directory_id(&record.root)?) || !emptied(&record.saved)? {
             return Err(error("vault_recovery", "the original project changed before storage cutover; all copies were preserved"));
         }
-        remove_stage(&record.staged)?;
-        if record.saved.exists() { fs::remove_dir(&record.saved).map_err(io)?; }
-        return clear_conversion(record);
+        return undo_stage(record);
     }
     if let Some(plain) = &record.plain {
         if !plain.ready {
             if !original_plain_source(record, &record.root)? {
                 return Err(error("vault_recovery", "the original encrypted source could not be verified; all copies were preserved"));
             }
-            remove_stage(&record.staged)?;
-            if record.saved.exists() { fs::remove_dir(&record.saved).map_err(io)?; }
-            return clear_conversion(record);
+            return undo_stage(record);
         }
-        if !record.saved.exists() { fs::create_dir(&record.saved).map_err(io)?; }
+        if !plain.cleanup_started && !record.saved.exists() { fs::create_dir(&record.saved).map_err(io)?; }
         for name in [BACKING, KEYBAG_FILE] {
             let source = record.root.join(name);
             if !exists(&source)? { continue; }
             let target = record.saved.join(name);
             if exists(&target)? { return Err(error("vault_recovery", "both encrypted source copies exist; inspect them before retrying")); }
+            step()?;
             fs::rename(source, target).map_err(io)?;
             platform::durable::sync_dir(&record.root).map_err(provider)?;
             platform::durable::sync_dir(&record.saved).map_err(provider)?;
@@ -3808,13 +3831,20 @@ fn recover_internal(record: &Conversion) -> Result<(), Error> {
         if plain_project_id(&record.root).as_deref() != Some(plain.project_id.as_str()) {
             return Err(error("vault_recovery", "the ordinary replacement project identity did not verify"));
         }
-        verify_snapshot(&record.root)?;
+        if !plain.cleanup_started {
+            // Verified before the switch, a file may have been edited since, but none may be missing. An earlier build's wasn't yet.
+            if !snapshot_holds(&record.root, !record.verified)? { return Err(unverified(&record.saved)); }
+            let mut cleaning = Conversion { verified: true, ..record.clone() };
+            cleaning.plain.as_mut().expect("plaintext conversion").cleanup_started = true;
+            save_conversion(&cleaning)?;
+        }
         match crate::private_io::retained_scope(&record.root, &plain.project_id)? {
             Some(scope) if scope.storage.generation == plain.generation => {},
             Some(_) => return Err(error("vault_recovery", "the plaintext execution generation changed")),
             None => { crate::private_io::descriptor_for_mounted(&record.root, &plain.project_id, plain.generation)?; },
         }
         register_plain_root(&record.root, &plain.project_id)?;
+        step()?;
         if record.saved.exists() { fs::remove_dir_all(&record.saved).map_err(io)?; }
         remove_stage(&record.staged)?;
         clear_conversion(record)?;
@@ -3822,7 +3852,20 @@ fn recover_internal(record: &Conversion) -> Result<(), Error> {
         return Ok(());
     }
 
-    if internal_target(record)? { return Ok(()); } // Authorized unlock verifies and retires the retained source.
+    if internal_target(record)? {
+        // Open, it no longer needs its source. Locked, it keeps it until someone opens it.
+        if record.verified && held(&record.root).is_some() && let Err(why) = finish_conversion(&record.root) {
+            once(&record.root, "conversion", &why.code, || format!("{}: its last storage change isn't cleaned up yet: {}", record.root.display(), why.message));
+        }
+        return Ok(());
+    }
+    let restored = |id: Option<&str>| match &record.source_key {
+        Some(key_id) => Keybag::load(&record.root.join(KEYBAG_FILE)).is_ok_and(|bag| &bag.info().key_id == key_id),
+        None => plain_project_id(&record.root).is_some_and(|at| id.is_none_or(|id| at == id)),
+    };
+    // Nothing moved yet, or all of it is back: the source is whole in its place, and the stage, which an earlier try may have
+    // partly removed, is only a copy.
+    if emptied(&record.saved)? && restored(None) { return undo_stage(record); }
     let target = Keybag::load(&record.staged.join(KEYBAG_FILE))
         .map_err(|_| error("vault_recovery", "the replacement keybag is unavailable; all project copies were preserved"))?;
     if target.info().key_id != record.key_id {
@@ -3837,11 +3880,17 @@ fn recover_internal(record: &Conversion) -> Result<(), Error> {
         fs::rename(record.root.join(BACKING), record.staged.join(BACKING)).map_err(io)?;
     }
     if record.saved.exists() { move_children(&record.saved, &record.root, &[])?; }
-    let restored = match &record.source_key {
-        Some(key_id) => Keybag::load(&record.root.join(KEYBAG_FILE)).is_ok_and(|bag| &bag.info().key_id == key_id),
-        None => plain_project_id(&record.root).as_deref() == Some(target.info().project_id.as_str()),
-    };
-    if !restored { return Err(error("vault_recovery", "the original project identity could not be restored; all copies were preserved")); }
+    if !restored(Some(&target.info().project_id)) { return Err(error("vault_recovery", "the original project identity could not be restored; all copies were preserved")); }
+    undo_stage(record)
+}
+
+/// Whether `directory` holds nothing, or is gone.
+fn emptied(directory: &FsPath) -> Result<bool, Error> {
+    Ok(!exists(directory)? || fs::read_dir(directory).map_err(io)?.next().is_none())
+}
+
+/// Ends a storage change whose source is in its place.
+fn undo_stage(record: &Conversion) -> Result<(), Error> {
     remove_stage(&record.staged)?;
     if record.saved.exists() { fs::remove_dir(&record.saved).map_err(io)?; }
     clear_conversion(record)
@@ -3904,24 +3953,32 @@ fn recover_under_guards(root: &FsPath) -> Result<(), Error> {
 }
 
 fn finish_conversion(root: &FsPath) -> Result<(), Error> {
-    let Some(record) = conversion(root)? else { return Ok(()); };
+    let Some(mut record) = conversion(root)? else { return Ok(()); };
     if record.plain.is_some() { return Err(error("vault_recovery", "a plaintext conversion must finish its own recorded cleanup; retry decrypt")); }
-    if Keybag::load(&root.join(KEYBAG_FILE)).map_err(key)?.info().key_id != record.key_id { return Err(error("vault_recovery", "replacement keybag does not match the verified conversion")); }
+    let keybag = Keybag::load(&root.join(KEYBAG_FILE)).map_err(key)?.info();
+    if keybag.key_id != record.key_id { return Err(error("vault_recovery", "replacement keybag does not match the verified conversion")); }
     verify_owned_directories(&record)?;
     if record.internal {
         let view = work_view(root)?;
-        verify_snapshot(&view)?;
+        if !record.verified {
+            // An earlier build's: verified only now, if nothing has used the project yet.
+            if !snapshot_holds(&view, true)? { return Err(unverified(&record.saved)); }
+            record.verified = true;
+            save_conversion(&record)?;
+        }
+        if super::kept_identity(&view).is_none_or(|(id, _)| id != keybag.project_id) {
+            return Err(error("vault_identity", format!("the project's database can't be read; the original is kept at {}", record.saved.display())));
+        }
     }
     if !record.remove_source && record.saved.exists() {
         return Err(error("vault_cleanup_pending", "an older conversion kept a separate plaintext copy; resolve that copy before completing the storage update"));
     }
     if record.remove_source && record.saved.exists() {
+        step()?;
         fs::remove_dir_all(&record.saved).map_err(|e| error("vault_cleanup_pending", format!("replacement verified, but old source cleanup is pending at {}: {e}", record.saved.display())))?;
     }
     if record.internal { remove_stage(&record.staged)?; }
-    let receipt = receipt_path(root);
-    fs::remove_file(&receipt).map_err(io)?;
-    platform::durable::sync_dir(receipt.parent().ok_or_else(|| error("vault_root", "the transition receipt has no parent"))?).map_err(provider)?;
+    clear_conversion(&record)?;
     if record.internal {
         // This private, already-verified manifest is harmless if a crash leaves
         // it behind. Retire the public intent first so recovery cannot require
@@ -3931,9 +3988,73 @@ fn finish_conversion(root: &FsPath) -> Result<(), Error> {
     platform::durable::sync_dir(root.parent().ok_or_else(|| error("vault_root", "project has no parent"))?).map_err(provider)
 }
 
+/// [`finish_conversion`], for a project used before an earlier build's change of it was verified: nothing can show now that it holds
+/// everything its source did. The source moves out beside the project, whole, for the person to look at ([`kept_copies`]).
+fn finish_or_set_aside(root: &FsPath) -> Result<(), Error> {
+    match finish_conversion(root) {
+        Err(why) if why.code == "vault_verify" => {}
+        finished => return finished,
+    }
+    let record = conversion(root)?.filter(|record| internal_target(record).unwrap_or(false))
+        .ok_or_else(|| error("vault_recovery", "the project's last storage change can't be read; all copies were preserved"))?;
+    if exists(&record.saved)? {
+        let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else { return Err(error("vault_root", "project has no parent")) };
+        let unencrypted = record.source_key.is_none();
+        let kind = if unencrypted { "unencrypted" } else { "old-keys" };
+        let mut aside = parent.join(format!("{}-{kind}-copy", name.to_string_lossy()));
+        let mut number = 1;
+        while exists(&aside)? {
+            number += 1;
+            aside = parent.join(format!("{}-{kind}-copy-{number}", name.to_string_lossy()));
+        }
+        // First, so that no stop and no lost reply leaves a copy the person isn't told of.
+        let mut copies = kept(root);
+        copies.retain(|copy| copy.found(root).is_some());
+        copies.push(KeptCopy { path: aside.clone(), unencrypted });
+        let bytes = serde_json::to_vec(&copies).map_err(|why| error("vault_recovery", why))?;
+        platform::durable::replace(&root.join(KEPT_COPIES), &bytes, 0o600).map_err(provider)?;
+        step()?;
+        fs::rename(&record.saved, &aside).map_err(|why| error("vault_cleanup_pending", format!("couldn't move the project's earlier copy out of {}: {why}", record.saved.display())))?;
+        step()?;
+        platform::durable::sync_dir(parent).map_err(provider)?;
+        platform::durable::sync_dir(root).map_err(provider)?;
+    }
+    remove_stage(&record.staged)?;
+    clear_conversion(&record)?;
+    step()?;
+    let _ = fs::remove_file(work_view(root)?.join(TRANSITION_VERIFY));
+    Ok(())
+}
+
+/// A copy of the project from before a storage change, moved out beside it by [`finish_or_set_aside`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptCopy { path: PathBuf, unencrypted: bool }
+
+impl KeptCopy {
+    /// Where it is now: where it was put, or still beside the project if the folder they share has moved. None once it's gone.
+    fn found(&self, root: &FsPath) -> Option<PathBuf> {
+        let beside = self.path.file_name().map(|name| root.with_file_name(name));
+        // One that can't be looked at may be there.
+        [Some(self.path.clone()), beside].into_iter().flatten().find(|path| exists(path).unwrap_or(true))
+    }
+}
+
+fn kept(root: &FsPath) -> Vec<KeptCopy> {
+    fs::read(root.join(KEPT_COPIES)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// What to tell the person of each copy Cozy moved out beside the project, for as long as it's there.
+pub(super) fn kept_copies(root: &FsPath) -> Vec<String> {
+    kept(root).iter().filter_map(|copy| {
+        let kind = if copy.unencrypted { "an unencrypted copy of this project from before it was encrypted" } else { "a copy of this project from before its keys changed" };
+        copy.found(root).map(|path| format!("Cozy kept {kind}: {}. The project has changed since, so Cozy can't tell whether it holds everything the copy does. Check the project, then delete the copy.", path.display()))
+    }).collect()
+}
+
 /// A killed conversion's target view can outlive its provider as a dead mount inside the
 /// stage: detach it first, or removing the stage fails on it.
 fn remove_stage(staged: &FsPath) -> Result<(), Error> {
+    step()?;
     if !exists(staged)? { return Ok(()); }
     retire_orphaned_views(staged)?;
     fs::remove_dir_all(staged).map_err(io)
@@ -3963,6 +4084,7 @@ fn plain_target(record: &Conversion, path: &FsPath) -> Result<bool, Error> {
 }
 
 fn clear_conversion(record: &Conversion) -> Result<(), Error> {
+    step()?;
     let receipt = receipt_path(&record.root);
     fs::remove_file(&receipt).map_err(io)?;
     platform::durable::sync_dir(receipt.parent().ok_or_else(|| error("vault_root", "the transition receipt has no parent"))?).map_err(provider)
@@ -4087,7 +4209,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
     platform::durable::set_mode(&saved, 0o700).map_err(provider)?;
     let mut record = Conversion {
         root: root.to_owned(), staged: staged.clone(), saved: saved.clone(),
-        key_id: info.key_id, remove_source: true, source_id: Some(directory_id(&saved)?), root_id: Some(directory_id(root)?), staged_id: Some(directory_id(&staged)?), ready: false, internal: true, source_key: None, backing_id: None,
+        key_id: info.key_id, remove_source: true, source_id: Some(directory_id(&saved)?), root_id: Some(directory_id(root)?), staged_id: Some(directory_id(&staged)?), ready: false, internal: true, source_key: None, backing_id: None, verified: false,
         plain: Some(PlainConversion { project_id: info.project_id.clone(), generation: info.generation, ready: false,
             source_id: directory_id(root)?, staged_id: directory_id(&staged)?, cleanup_started: false }),
     };
@@ -4113,6 +4235,8 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         save_snapshot(&staged)?;
         sync_tree(&staged)?;
         if !plain_target(&record, &staged)? { return Err(error("vault_identity", "the plaintext snapshot did not retain the project identity")); }
+        if !snapshot_holds(&staged, true)? { return Err(unverified(root)); }
+        record.verified = true;
         source.try_unmount().map_err(provider)?;
         retire_runtime(&runtime)?;
         record.plain.as_mut().expect("plaintext conversion").ready = true;
@@ -4194,7 +4318,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
         key_id: target_keybag.info().key_id, remove_source: true, source_id: Some(directory_id(&saved)?), root_id: Some(directory_id(root)?),
         staged_id: Some(directory_id(&staged)?), ready: false, internal: true,
         source_key: Keybag::load(&root.join(KEYBAG_FILE)).ok().map(|bag| bag.info().key_id),
-        backing_id: None, plain: None };
+        backing_id: None, verified: false, plain: None };
     save_conversion(&receipt)?;
     let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
     secret.with_bytes(|bytes| engine.create(&staged.join(BACKING), bytes)).map_err(mounting)?;
@@ -4230,13 +4354,18 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     retire_runtime(&runtime)?;
     if let Some(mut source) = source_mount.take() { source.try_unmount().map_err(provider)?; }
     if let Some(runtime) = source_runtime { retire_runtime(&runtime)?; }
+    // Read back through a mount opened anew while the original is still the project: from the switch on, any use changes these files.
+    let runtime = project_runtime(&staged)?;
+    let view = project_mount::view_path(&runtime).map_err(provider)?;
+    let mut replacement = secret.with_bytes(|bytes| engine.mount(&staged.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: !cfg!(windows), session: None })).map_err(mounting)?;
+    receipt.verified = snapshot_holds(replacement.view(), true)?;
+    replacement.try_unmount().map_err(provider)?;
+    retire_runtime(&runtime)?;
+    if !receipt.verified { return Err(unverified(root)); }
     receipt.ready = true;
     save_conversion(&receipt)?;
-    verify_owned_directories(&receipt)?;
     progress.phase("committing");
-    move_children(root, &saved, &root_control_paths(&receipt))?;
-    move_children(&staged, root, &[staged.join(RUNTIME_DIR)])?;
-    platform::durable::sync_dir(root).map_err(provider)?;
+    switch_storage(&receipt)?;
     // The source is still intact if reopening fails. It is never deleted before the verified switch.
     progress.phase("opening");
     mount(api, root, keybag, secret, ask)?;
@@ -4244,6 +4373,15 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     progress.phase("cleaning_up");
     finish_conversion(root)?;
     Ok(saved)
+}
+
+/// Moves the source aside and the verified replacement into its place. Until the replacement's keybag, last, is in, recovery puts
+/// the source back.
+fn switch_storage(record: &Conversion) -> Result<(), Error> {
+    verify_owned_directories(record)?;
+    move_children(&record.root, &record.saved, &root_control_paths(record))?;
+    move_children(&record.staged, &record.root, &[record.staged.join(RUNTIME_DIR)])?;
+    platform::durable::sync_dir(&record.root).map_err(provider)
 }
 
 fn plain_generation_for_encrypt(root: &FsPath, id: &str) -> Result<u64, Error> {

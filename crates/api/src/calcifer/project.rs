@@ -1750,6 +1750,10 @@ pub struct VaultStatus {
     /// open); empty: not said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub holding: String,
+    /// A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
+    /// delete: said for as long as the copy is there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// The default local project unlock window; explicit zero still disables idle expiry.

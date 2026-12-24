@@ -112,7 +112,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
         native_project(&saved, &id);
         fs::write(saved.join("retained.txt"), b"sole good original").unwrap();
         let record = Conversion { root: root.clone(), staged: temp.path().join(format!(".cozy-vault-stage-{name}")),
-            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: Some(directory_id(&saved).unwrap()), root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, plain: None };
+            saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source, source_id: Some(directory_id(&saved).unwrap()), root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None };
         let mut wrong = record.clone();
         wrong.key_id.push_str("-mismatch");
         save_conversion(&wrong).unwrap();
@@ -150,7 +150,7 @@ fn encrypted_cleanup_preserves_good_sources_and_recorded_policy() {
     created.keybag.save(&staged.join(KEYBAG_FILE)).unwrap();
     fs::create_dir(staged.join(BACKING)).unwrap();
     save_conversion(&Conversion { root: root.clone(), staged: staged.clone(), saved: temp.path().join(".cozy-project-source-cancelled"),
-        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: Some(directory_id(&staged).unwrap()), ready: false, internal: false, source_key: None, backing_id: None, plain: None }).unwrap();
+        key_id: created.keybag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: Some(directory_id(&staged).unwrap()), ready: false, internal: false, source_key: None, backing_id: None, verified: false, plain: None }).unwrap();
     recover_conversion(&root).unwrap();
     assert_eq!(hash(&root.join(db::DB)).unwrap(), before);
     assert!(!staged.exists() && !receipt_path(&root).exists());
@@ -183,6 +183,7 @@ fn staged(root: &FsPath, name: &str, bag: &Keybag) -> Conversion {
         internal: true,
         source_key: None,
         backing_id: None,
+        verified: false,
         plain: Some(PlainConversion {
             project_id: bag.info().project_id,
             generation: bag.info().generation,
@@ -499,4 +500,349 @@ fn native_plain_journal_restart_fixture() {
     assert_eq!(payload_root(&pointer).unwrap(), Some(current));
     drop(calcifer);
     println!("{}", serde_json::json!({"fresh_process_index_rehydrates_moved_plain_journal":true,"journal_context_preserved":true,"stale_index_skipped":true}));
+}
+
+thread_local! {
+    /// How many more steps of a storage change this thread takes before one stops. None: no end.
+    static STEPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn step() -> Result<(), Error> {
+    match STEPS.get() {
+        Some(0) => Err(error("interrupted", "the test stopped here")),
+        left => { STEPS.set(left.map(|left| left - 1)); Ok(()) }
+    }
+}
+
+/// Runs `change` until its `after`th step; whether it got to its end first.
+fn stopped(after: usize, change: impl FnOnce() -> Result<(), Error>) -> bool {
+    STEPS.set(Some(after));
+    let outcome = change();
+    STEPS.set(None);
+    match outcome {
+        Ok(()) => false,
+        Err(why) => { assert_eq!(why.code, "interrupted", "{}", why.message); true }
+    }
+}
+
+const CLIP: &[u8] = b"a clip only this project has";
+
+/// A project's first keys and the ones that replace them, made once: a passphrase is slow to wrap with on purpose.
+static KEYS: LazyLock<[project_vault::CreatedKeybag; 2]> = LazyLock::new(|| {
+    let passphrase = || SecretString::from("switch passphrase".to_owned());
+    let first = Keybag::create(&format!("switch-{}", fresh()), passphrase()).unwrap();
+    let second = first.keybag.new_generation(passphrase()).unwrap();
+    [first, second]
+});
+
+/// A project whose replacement is copied and verified, just before it is switched in: encrypted, or under new keys.
+struct Replacing {
+    _home: tempfile::TempDir,
+    api: Arc<Api>,
+    id: String,
+    root: PathBuf,
+    /// What the replacement reads as once mounted.
+    view: PathBuf,
+    record: Conversion,
+    created: &'static project_vault::CreatedKeybag,
+    rekeyed: bool,
+}
+
+impl Drop for Replacing {
+    fn drop(&mut self) { self.close(); }
+}
+
+impl Replacing {
+    fn new(rekeyed: bool) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let api = locking_tests::make_api(home.path());
+        let base = platform::durable::canonical(home.path()).unwrap();
+        let (root, view) = (base.join("film"), base.join("view"));
+        let [first, second] = &*KEYS;
+        let created = if rekeyed { second } else { first };
+        let id = first.keybag.info().project_id;
+        if rekeyed {
+            fs::create_dir_all(root.join(BACKING)).unwrap();
+            fs::write(root.join(BACKING).join("sealed"), CLIP).unwrap();
+            first.keybag.save(&root.join(KEYBAG_FILE)).unwrap();
+        } else {
+            native_project(&root, &id);
+            fs::write(root.join("clip.mp4"), CLIP).unwrap();
+        }
+        native_project(&view, &id);
+        fs::write(view.join("clip.mp4"), CLIP).unwrap();
+        save_snapshot(&view).unwrap();
+        let suffix = fresh();
+        let (staged, saved) = (root.join(format!(".cozy-vault-stage-{suffix}")), root.join(format!(".cozy-project-source-{suffix}")));
+        fs::create_dir_all(staged.join(BACKING)).unwrap();
+        fs::create_dir(&saved).unwrap();
+        created.keybag.save(&staged.join(KEYBAG_FILE)).unwrap();
+        let record = Conversion {
+            root: root.clone(), staged: staged.clone(), saved: saved.clone(), key_id: created.keybag.info().key_id, remove_source: true,
+            source_id: Some(directory_id(&saved).unwrap()), root_id: Some(directory_id(&root).unwrap()), staged_id: Some(directory_id(&staged).unwrap()),
+            ready: true, internal: true, source_key: rekeyed.then(|| first.keybag.info().key_id),
+            backing_id: Some(directory_id(&staged.join(BACKING)).unwrap()), verified: true, plain: None,
+        };
+        save_conversion(&record).unwrap();
+        Self { _home: home, api, id, root, view, record, created, rekeyed }
+    }
+
+    /// Switched by an earlier build, which hadn't verified it, and open.
+    fn unverified(rekeyed: bool) -> Self {
+        let project = Self::new(rekeyed);
+        save_conversion(&Conversion { verified: false, ..project.record.clone() }).unwrap();
+        switch_storage(&project.record).unwrap();
+        project.open();
+        project
+    }
+
+    /// Where its original goes when it can't be compared any more.
+    fn aside(&self) -> PathBuf {
+        self.root.with_file_name(if self.rekeyed { "film-old-keys-copy" } else { "film-unencrypted-copy" })
+    }
+
+    /// Its replacement mounted, as an unlock or a restarted Calcifer adopting the live mount leaves it.
+    fn open(&self) {
+        locking_tests::hold(&self.root, &self.view, self.created.keybag.clone(), self.created.secret.duplicate());
+        self.api.calcifer.store().project_opened(&self.id, "film", &self.root, None, None).unwrap();
+    }
+
+    fn close(&self) {
+        SESSIONS.lock().unwrap().remove(&self.root);
+        ROOTS.lock().unwrap().retain(|_, root| root != &self.root);
+        KEY_ROOTS.lock().unwrap().remove(&self.id);
+        TRUSTED_KEYS.lock().unwrap().remove(&self.root);
+    }
+
+    /// Any use of an open project writes its database.
+    fn used(&self) {
+        let before = hash(&self.view.join(db::DB)).unwrap();
+        let conn = db::open(&self.view.join(db::DB)).unwrap();
+        conn.execute_batch("INSERT OR REPLACE INTO meta (key, value) VALUES ('used', 'yes'); PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        assert_ne!(hash(&self.view.join(db::DB)).unwrap(), before);
+    }
+
+    fn unlock(&self) -> Result<VaultChanged, Error> {
+        let mut ask = VaultAsk { action: "unlock".into(), passphrase: Some("switch passphrase".into()), recovery_secret: None, idle_timeout_s: None, max_duration_s: None };
+        tokio::task::block_in_place(|| operate(&self.api, &self.root, &mut ask, &mut Progress::quiet()))
+    }
+
+    /// The original, whole, in `at`.
+    fn original_is_whole(&self, at: &FsPath) -> bool {
+        let clip = if self.rekeyed { at.join(BACKING).join("sealed") } else { at.join("clip.mp4") };
+        fs::read(clip).is_ok_and(|bytes| bytes == CLIP)
+            && if self.rekeyed { at.join(KEYBAG_FILE).is_file() } else { plain_project_id(at).as_deref() == Some(&self.id) }
+    }
+
+    fn cleaned_up(&self) -> bool {
+        !self.record.saved.exists() && !self.record.staged.exists() && !receipt_path(&self.root).exists()
+            && ["encrypt", "decrypt", "rotate"].iter().all(|action| require_transition_ready(&self.root, action).is_ok())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_change_stopped_at_any_step_finishes_or_undoes_itself() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for rekeyed in [false, true] {
+        let (mut undone, mut finished) = (0, 0);
+        for after in 0.. {
+            let project = Replacing::new(rekeyed);
+            let cut = stopped(after, || {
+                switch_storage(&project.record)?;
+                project.open();
+                finish_conversion(&project.root)
+            });
+            if !cut { assert!(project.cleaned_up()); break; }
+            // The restart, before anyone unlocks it, itself stopped at each step in turn.
+            project.close();
+            let mut again = 0;
+            while stopped(again, || recover_conversion(&project.root)) { again += 1; }
+            if !internal_target(&project.record).unwrap() {
+                assert!(project.original_is_whole(&project.root) && project.cleaned_up(), "step {after}");
+                undone += 1;
+                continue;
+            }
+            project.open();
+            project.used();
+            // Its removal may have stopped partway too.
+            let _ = fs::remove_file(project.record.saved.join("clip.mp4"));
+            let mut again = 0;
+            while !project.cleaned_up() {
+                assert!(again < 9, "step {after}");
+                // What stops the cleanup never stops the project's use.
+                assert!(!stopped(again, || view(&project.root).map(drop)));
+                again += 1;
+            }
+            assert_eq!(fs::read(project.view.join("clip.mp4")).unwrap(), CLIP);
+            finished += 1;
+        }
+        println!("rekeyed={rekeyed}: {undone} stops undone, {finished} finished");
+        assert!(undone >= 3 && finished >= 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_change_stopped_while_copying_undoes_itself() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for (rekeyed, ready) in [(false, false), (true, false), (false, true), (true, true)] {
+        let project = Replacing::new(rekeyed);
+        save_conversion(&Conversion { ready, verified: ready, ..project.record.clone() }).unwrap();
+        // The undoing itself stopped at each step in turn, the first time with the stage partly removed.
+        fs::remove_file(project.record.staged.join(KEYBAG_FILE)).unwrap();
+        let mut again = 0;
+        while stopped(again, || recover_conversion(&project.root)) { again += 1; }
+        assert!(again >= 2 && project.original_is_whole(&project.root) && project.cleaned_up());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_project_keeps_its_source_until_it_opens() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    switch_storage(&project.record).unwrap();
+    for _ in 0..2 {
+        recover_conversion(&project.root).unwrap();
+        assert!(project.original_is_whole(&project.record.saved));
+    }
+    // Its database unreadable: nothing shows the source is no longer needed.
+    project.open();
+    let database = fs::read(project.view.join(db::DB)).unwrap();
+    fs::write(project.view.join(db::DB), b"not a database").unwrap();
+    view(&project.root).unwrap();
+    assert!(project.original_is_whole(&project.record.saved));
+    fs::write(project.view.join(db::DB), database).unwrap();
+    view(&project.root).unwrap();
+    assert!(project.cleaned_up());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_an_earlier_build_left_unverified_never_loses_its_source() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for rekeyed in [false, true] {
+        // Not used yet: it verifies on unlock, and is done.
+        let project = Replacing::unverified(rekeyed);
+        view(&project.root).unwrap();
+        assert!(project.original_is_whole(&project.record.saved), "nothing verified it yet");
+        assert!(project.unlock().unwrap().vault.kept.is_empty());
+        assert!(project.cleaned_up());
+
+        // Used since: its source moves out whole, and storage changes work again.
+        let project = Replacing::unverified(rekeyed);
+        project.used();
+        view(&project.root).unwrap();
+        assert_eq!(require_transition_ready(&project.root, "rotate").unwrap_err().code, "vault_cleanup_pending");
+        let told = project.unlock().unwrap().vault.kept;
+        assert!(told.len() == 1 && told[0].contains(project.aside().to_str().unwrap()), "{told:?}");
+        assert!(project.original_is_whole(&project.aside()) && project.cleaned_up());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_moved_out_is_told_of_until_it_is_gone_wherever_the_move_stopped() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    for rekeyed in [false, true] {
+        let mut moved = 0;
+        for after in 0.. {
+            let project = Replacing::unverified(rekeyed);
+            project.used();
+            // The reply is lost either way.
+            let cut = stopped(after, || project.unlock().map(drop));
+            let aside = project.aside();
+            let told = || status(&project.root).kept;
+            if cut {
+                assert_eq!(told().len(), usize::from(aside.exists()), "step {after}: {:?}", told());
+                moved += usize::from(aside.exists());
+                project.unlock().unwrap();
+            }
+            assert!(project.original_is_whole(&aside) && project.cleaned_up(), "step {after}");
+            for _ in 0..2 {
+                assert!(told().len() == 1 && told()[0].contains(aside.to_str().unwrap()), "step {after}: {:?}", told());
+            }
+            assert_eq!(project.unlock().unwrap().vault.kept, told());
+            fs::remove_dir_all(&aside).unwrap();
+            assert!(told().is_empty());
+            if !cut { break; }
+        }
+        assert!(moved >= 4, "{moved} stops after the move");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_kept_beside_a_project_outlives_its_storage_changes_and_moves() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let project = Replacing::new(false);
+    let folder = project.root.parent().unwrap();
+    let aside = folder.join("film-old-keys-copy");
+    fs::create_dir(&aside).unwrap();
+    fs::write(project.root.join(KEPT_COPIES), serde_json::to_vec(&[KeptCopy { path: aside.clone(), unencrypted: false }]).unwrap()).unwrap();
+    let copied = folder.join("copied");
+    fs::create_dir(&copied).unwrap();
+    copy_tree(&project.root, &copied).unwrap();
+    assert!(copied.join("clip.mp4").is_file() && !copied.join(KEPT_COPIES).exists());
+    switch_storage(&project.record).unwrap();
+    assert_eq!(kept_copies(&project.root).len(), 1);
+
+    let moved = folder.join("moved");
+    fs::create_dir(&moved).unwrap();
+    for at in [&project.root, &aside] { fs::rename(at, moved.join(at.file_name().unwrap())).unwrap(); }
+    let told = kept_copies(&moved.join("film"));
+    assert!(told.len() == 1 && told[0].contains(moved.join("film-old-keys-copy").to_str().unwrap()), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_that_can_t_be_recovered_leaves_the_others_found() {
+    let _serial = locking_tests::VAULT_TEST_SERIAL.lock().await;
+    let other = Replacing::new(false);
+    fs::remove_file(receipt_path(&other.root)).unwrap();
+    let store = other.api.calcifer.store();
+    store.project_opened(&other.id, "film", &other.root, None, None).unwrap();
+    // A decryption an earlier build left unverified, one of its files edited since.
+    let created = Keybag::create(&format!("stuck-{}", fresh()), SecretString::from("stuck passphrase".to_owned())).unwrap();
+    let mut record = staged(other.root.parent().unwrap(), "stuck", &created.keybag);
+    record.plain.as_mut().unwrap().ready = true;
+    save_conversion(&record).unwrap();
+    fs::write(record.staged.join("retained.txt"), b"edited since").unwrap();
+    let id = created.keybag.info().project_id;
+    store.project_opened(&id, "stuck", &record.root, None, None).unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(super::super::known(&other.api, "film").unwrap().path, other.root);
+        assert_eq!(super::super::known(&other.api, "stuck").unwrap().path, record.root);
+    }
+    assert_eq!(view(&record.root).unwrap_err().code, "vault_verify");
+    assert!(record.saved.join(KEYBAG_FILE).is_file() && record.saved.join(BACKING).is_dir());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decryption_stopped_at_any_step_finishes_after_its_files_are_used() {
+    let home = tempfile::tempdir().unwrap();
+    let base = platform::durable::canonical(home.path()).unwrap();
+    let created = Keybag::create(&format!("plain-{}", fresh()), SecretString::from("plain passphrase".to_owned())).unwrap();
+    for after in 0.. {
+        let mut record = staged(&base, &format!("film-{after}"), &created.keybag);
+        record.plain.as_mut().unwrap().ready = true;
+        record.verified = true;
+        save_conversion(&record).unwrap();
+        let cut = stopped(after, || recover_internal(&record));
+        // A person's edit to a file already in its place.
+        let note = record.root.join("retained.txt");
+        let edited = cut && note.is_file();
+        if edited { fs::write(&note, b"edited since").unwrap(); }
+        let mut again = 0;
+        while stopped(again, || recover_conversion(&record.root)) { again += 1; }
+        assert!(!record.saved.exists() && !record.staged.exists() && !receipt_path(&record.root).exists(), "step {after}");
+        assert_eq!(plain_project_id(&record.root), Some(created.keybag.info().project_id));
+        assert_eq!(fs::read(&note).unwrap(), if edited { &b"edited since"[..] } else { &b"unchanged retained bytes"[..] });
+        if !cut { assert!(after >= 6, "{after} steps"); break; }
+    }
+
+    // A file gone missing: the encrypted original stays, and the refusal says where.
+    let mut record = staged(&base, "missing", &created.keybag);
+    record.plain.as_mut().unwrap().ready = true;
+    record.verified = true;
+    save_conversion(&record).unwrap();
+    fs::remove_file(record.staged.join("retained.txt")).unwrap();
+    let why = recover_conversion(&record.root).unwrap_err();
+    assert!(why.message.contains(record.saved.to_str().unwrap()), "{}", why.message);
+    assert!(record.saved.join(KEYBAG_FILE).is_file() && record.saved.join(BACKING).is_dir());
 }

@@ -4039,7 +4039,12 @@ state: string, path: string, view?: string | null, expires_at_ms?: number | null
  * While locking, what it waits for: `runs` (its runs, which the lock ended, still finishing) or `files` (an app with its files
  * open); empty: not said.
  */
-holding?: string, };
+holding?: string,
+/**
+ * A line for each copy from an earlier storage change that Cozy moved out beside the project, for the person to check and
+ * delete: said for as long as the copy is there.
+ */
+kept?: Array<string>, };
 
 /**
  * One version (a take, if it holds a video).

@@ -57,12 +57,9 @@ Active work or native handles can leave it **locking/busy**. Finish/cancel work 
 apps and retry. A readable owned mount is never acknowledged as locked. Normal Calcifer
 shutdown also closes views and refuses while they are busy.
 
-Earlier independent plaintext copies, backups, source inputs, ordinary shared-cache copies and
-external apps' caches are not erased. Deleting the verified conversion source does not securely
-erase disk sectors, filesystem snapshots or external backups. The receipt is written before the
-stage, so a conversion that fails or is interrupted before its cutover leaves the original as it was
-and its stage is removed (at once, or at the next start or open). Interrupted after the cutover, the
-original stays until the next unlock proves a credential opens the replacement, then goes.
+Earlier independent plaintext copies, backups, source inputs, ordinary shared-cache copies and external apps' caches are not erased. Deleting the verified conversion source does not securely erase disk sectors, filesystem snapshots or external backups.
+
+The receipt is written before the stage. It then records that the replacement was read back and matches the original. Stopped before the replacement is in place, a conversion puts the original back and removes the stage, at once or at the next start or open. Stopped after, the cleanup finishes when the project is next open, and the original goes then; a locked project keeps it until then. A project that an earlier Cozy left partway without that check, and that was used since, can't be compared any more: its next unlock moves the original out beside the project, as `<name>-unencrypted-copy` (`<name>-old-keys-copy` for a key change). `cozy vault status` and the project's page name that copy until you delete it.
 
 Hosted encrypted backup is not implemented in this local phase. Copy the backing and keybag
 while locked when you need a ciphertext backup.

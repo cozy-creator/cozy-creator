@@ -506,6 +506,7 @@ pub(crate) async fn unlock_for_open_at(ctx: &Context, directory: Option<PathBuf>
 fn show(ctx: &Context, status: &VaultStatus) {
     output::say(ctx, &format!("{}: {}", status.path.display(), status.state));
     if let Some(view) = &status.view { output::say(ctx, &format!("readable view: {}", output::link(ctx, view))); }
+    for kept in &status.kept { output::warn(kept); }
     output::nexts(ctx, &status.next);
 }
 
@@ -862,6 +863,7 @@ mod tests {
             idle_timeout_s: 900,
             next: vec![],
             holding: String::new(),
+            kept: vec![],
         };
         assert!(super::is_unlockable(&status(true, "locked")));
         assert!(super::is_unlockable(&status(true, "locking")));
