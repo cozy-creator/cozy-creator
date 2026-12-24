@@ -452,6 +452,20 @@ impl EntrypointPrepareHints {
         Self::new(canonical_entrypoint, Value::Null)
     }
 
+    /// Make an already-resolved input available to `Request::staged_image(id)`.
+    /// Call only during the staged pass. Duplicate names would alias another input.
+    pub fn stage_image(&mut self, id: &str, media: &cozy_plugin_spec::StagedMedia) -> Result<()> {
+        if self.staged_media.iter().any(|item| item.artifact_id == id) {
+            return Err(ModelError::InvalidInput(format!("duplicate staged image {id:?}")));
+        }
+        let (registration, digest) = StagedMediaRegistration::from_staged_image(id, media)?;
+        if !digest.is_empty() {
+            self.staged_media_digests.insert(id.to_owned(), digest);
+        }
+        self.staged_media.push(registration);
+        Ok(())
+    }
+
     /// Attach a typed prepared state object retrieved inside `#[entrypoint]` via
     /// `req.prepared::<T>()` with ZERO JSON serialization or deserialization (`cr-455`).
     pub fn with_prepared_state<T: Any + Send + Sync + 'static>(mut self, state: T) -> Self {
