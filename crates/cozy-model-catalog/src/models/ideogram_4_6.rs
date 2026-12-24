@@ -1,21 +1,32 @@
 //! Built-in model specification for `_/ideogram-4-6`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSchemaSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    AspectRatio, CanvasPolicy, EntrypointSpec, JsonPromptSchemaSpec, ModelInputs, ModelSpec,
+    NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind,
+    PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec,
+    RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind,
+    SlotKind, SlotSpec, StagedMedia, entrypoint_spec,
+};
 
-use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    EDIT_FRAME_TYPE_JSON, EditFrame, FP8_INT8_WEIGHTS_OUTPUTS, IMAGE_RESULT_JSON,
+    OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON, quantize_entrypoint,
+};
+
+const IDEOGRAM_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = IDEOGRAM_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
     #[cozy(staged_media(image))]
     pub mask: Option<StagedMedia>,
@@ -24,20 +35,26 @@ pub struct GenerateInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = IDEOGRAM_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(extra_json = "{\"ratios\":{\"max\":6,\"min\":0.16666666666666666}}")]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choices(1, 2, 4, 8, 16), default = 4)]
     pub megapixels: i64,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
     #[cozy(staged_media(image))]
     pub mask: Option<StagedMedia>,
 }
 
-const GENERATE_SLOTS: &[SlotSpec] = &[
+const IDEOGRAM_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("decode", &["vae"]),
+    ("denoise", &["transformer"]),
+    ("encode_references", &["vae"]),
+];
+
+const SLOTS: &[SlotSpec] = &[
     SlotSpec {
         name: "model",
         kind: SlotKind::Checkpoint,
@@ -45,11 +62,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("ideogram-ai/ideogram-4-6-dev@0.1.0"),
         class: Some("Ideogram46"),
         components: &["transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_references", &["vae"]),
-        ],
+        component_use: IDEOGRAM_COMPONENT_USE,
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),
@@ -62,9 +75,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("qwen/qwen3-vl-8b-instruct@0.1.1"),
         class: Some("Qwen3VLTextEncoder"),
         components: &["model"],
-        component_use: &[
-            ("encode", &["model"]),
-        ],
+        component_use: &[("encode", &["model"])],
         loras: Some(&[]),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
@@ -76,99 +87,29 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"),
         class: Some("Ideogram46MagicPromptLora"),
         components: &["model"],
-        component_use: &[
-            ("expand", &["model"]),
-        ],
+        component_use: &[("expand", &["model"])],
         loras: Some(&[]),
         needs: Some("false"),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
-    },
-];
-
-const IMAGE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("ideogram-ai/ideogram-4-6-dev@0.1.0"),
-        class: Some("Ideogram46"),
-        components: &["transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_references", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "text_encoder",
-        kind: SlotKind::TextEncoder,
-        required: true,
-        default_ref: Some("qwen/qwen3-vl-8b-instruct@0.1.1"),
-        class: Some("Qwen3VLTextEncoder"),
-        components: &["model"],
-        component_use: &[
-            ("encode", &["model"]),
-        ],
-        loras: Some(&[]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "magic_prompt_lora",
-        kind: SlotKind::Lora,
-        required: false,
-        default_ref: Some("ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"),
-        class: Some("Ideogram46MagicPromptLora"),
-        components: &["model"],
-        component_use: &[
-            ("expand", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("false"),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
     },
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
-        .with_slots(GENERATE_SLOTS)
+        .with_slots(SLOTS)
         .with_module("ideogram_4_6")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
-        .with_slots(IMAGE_SLOTS)
+        .with_slots(SLOTS)
         .with_module("ideogram_4_6")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_tool("Ideogram 4.6", "image")
         .with_result_json(IMAGE_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
 ];
 
 const IDEOGRAM_ELEM_JSON_SCHEMA: JsonPromptSchemaSpec = JsonPromptSchemaSpec {
@@ -268,53 +209,49 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
+const IDEOGRAM_INCLUDE: &[&str] = &[
+    "transformer.layers.*.attention.to_q.weight",
+    "transformer.layers.*.attention.to_k.weight",
+    "transformer.layers.*.attention.to_v.weight",
+    "transformer.layers.*.attention.to_out.0.weight",
+    "transformer.layers.*.attention.qkv.weight",
+    "transformer.layers.*.attention.o.weight",
+    "transformer.layers.*.feed_forward.w1.weight",
+    "transformer.layers.*.feed_forward.w2.weight",
+    "transformer.layers.*.feed_forward.w3.weight",
+];
+
+const fn ideogram_recipe(
+    name: &'static str,
+    lane: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "Ideogram46",
+        component_use: IDEOGRAM_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["transformer"],
+            include: IDEOGRAM_INCLUDE,
+            exclude: &[],
+            encodings: &[],
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
 const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "ideogram_4_6_int8",
-        lane: "int8",
-        export: "IDEOGRAM_4_6_INT8",
-        fingerprint: "sha256:6b8e0d8c7f3b5a4e9a1f2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f",
-        calibrate: None,
-        model_class: "Ideogram46",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer"],
-            include: &["transformer.layers.*.attention.to_q.weight", "transformer.layers.*.attention.to_k.weight", "transformer.layers.*.attention.to_v.weight", "transformer.layers.*.attention.to_out.0.weight", "transformer.layers.*.attention.qkv.weight", "transformer.layers.*.attention.o.weight", "transformer.layers.*.feed_forward.w1.weight", "transformer.layers.*.feed_forward.w2.weight", "transformer.layers.*.feed_forward.w3.weight"],
-            exclude: &[],
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "ideogram_4_6_fp8",
-        lane: "fp8",
-        export: "IDEOGRAM_4_6_FP8",
-        fingerprint: "sha256:9c7f1e2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d",
-        calibrate: None,
-        model_class: "Ideogram46",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer"],
-            include: &["transformer.layers.*.attention.to_q.weight", "transformer.layers.*.attention.to_k.weight", "transformer.layers.*.attention.to_v.weight", "transformer.layers.*.attention.to_out.0.weight", "transformer.layers.*.attention.qkv.weight", "transformer.layers.*.attention.o.weight", "transformer.layers.*.feed_forward.w1.weight", "transformer.layers.*.feed_forward.w2.weight", "transformer.layers.*.feed_forward.w3.weight"],
-            exclude: &[],
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+    ideogram_recipe("ideogram_4_6_int8", "int8", "IDEOGRAM_4_6_INT8", "sha256:6b8e0d8c7f3b5a4e9a1f2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f", "int8.convrot"),
+    ideogram_recipe("ideogram_4_6_fp8", "fp8", "IDEOGRAM_4_6_FP8", "sha256:9c7f1e2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d", "fp8.rowwise"),
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
@@ -371,7 +308,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     family: "ideogram-4-6",
     application: "ideogram_4_6:app",
     entrypoints: ENTRYPOINTS,
-    slots: GENERATE_SLOTS,
+    slots: SLOTS,
     parallel_degrees: &[1],
     canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {

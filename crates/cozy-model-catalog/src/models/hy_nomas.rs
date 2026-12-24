@@ -1,9 +1,15 @@
 //! Built-in model specification for `_/hy-nomas`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec,
+    PromptingSpec, QuantizePlanSpec, RecipeSpec, RewriterSamplingSpec, RuntimeKind, SlotKind,
+    SlotSpec, StagedMedia, entrypoint_spec,
+};
 use serde_json::Value;
 
-use crate::shared::{GGML_DEFAULT_EXCLUDES, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    FP8_INT8_WEIGHTS_OUTPUTS, GGML_DEFAULT_EXCLUDES, RETIRED_INSTRUCTIONS, quantize_entrypoint,
+};
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -39,6 +45,12 @@ pub struct GenerateInput {
     pub camera_wasd: Option<Value>,
 }
 
+const HY_NOMAS_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("decode_video", &["decoder", "vae"]),
+    ("denoise", &["transformer"]),
+    ("encode_video", &["vae"]),
+];
+
 const GENERATE_SLOTS: &[SlotSpec] = &[
     SlotSpec {
         name: "model",
@@ -47,11 +59,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("tencent/hy-nomas@0.1.0"),
         class: Some("HyNomas"),
         components: &["transformer", "decoder", "vae"],
-        component_use: &[
-            ("decode_video", &["decoder", "vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_video", &["vae"]),
-        ],
+        component_use: HY_NOMAS_COMPONENT_USE,
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),
@@ -64,25 +72,10 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("tencent/hy-nomas-qwen2-5-vl-7b@0.1.0"),
         class: Some("Qwen25VLTextEncoder"),
         components: &["text_encoder"],
-        component_use: &[
-            ("encode", &["text_encoder"]),
-        ],
+        component_use: &[("encode", &["text_encoder"])],
         loras: Some(&[]),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
-    },
-];
-
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
     },
 ];
 
@@ -94,13 +87,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("video")
         .with_tool("Hy-Nomas", "video")
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"},{\"name\":\"session_id\",\"type\":\"str\"},{\"name\":\"turn_index\",\"type\":\"int\"},{\"name\":\"decoder\",\"type\":\"str\"}]}"),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -142,61 +129,46 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        export: "INT8",
-        fingerprint: "sha256:3a38289fdbb30c4b33ea752f2ea7abe96436cf305e9cf522c1645a67c4c0fb31",
-        calibrate: None,
-        model_class: "HyNomas",
-        component_use: &[
-            ("decode_video", &["decoder", "vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_video", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.double_blocks.*.attn.*_attn_[qkv].weight", "transformer.double_blocks.*.attn.*_attn_proj.weight", "transformer.double_blocks.*.img_mlp.fc*.weight", "transformer.double_blocks.*.txt_mlp.fc*.weight", "transformer.double_blocks.*.*_mod.linear.weight", "text_encoder.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        export: "FP8",
-        fingerprint: "sha256:882c22bd2b4c173ec2ab1ed7b2032683cfe15d1a0181db20ae8f9c05f08a72ca",
-        calibrate: None,
-        model_class: "HyNomas",
-        component_use: &[
-            ("decode_video", &["decoder", "vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_video", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.double_blocks.*.attn.*_attn_[qkv].weight", "transformer.double_blocks.*.attn.*_attn_proj.weight", "transformer.double_blocks.*.img_mlp.fc*.weight", "transformer.double_blocks.*.txt_mlp.fc*.weight", "transformer.double_blocks.*.*_mod.linear.weight", "text_encoder.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+const HY_NOMAS_INCLUDE: &[&str] = &[
+    "transformer.double_blocks.*.attn.*_attn_[qkv].weight",
+    "transformer.double_blocks.*.attn.*_attn_proj.weight",
+    "transformer.double_blocks.*.img_mlp.fc*.weight",
+    "transformer.double_blocks.*.txt_mlp.fc*.weight",
+    "transformer.double_blocks.*.*_mod.linear.weight",
+    "text_encoder.layers.*.self_attn.[qkvo]_proj.weight",
+    "text_encoder.layers.*.mlp.*_proj.weight",
 ];
 
-const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
-    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
+const fn hy_nomas_recipe(
+    name: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane: name,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "HyNomas",
+        component_use: HY_NOMAS_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["transformer", "text_encoder"],
+            include: HY_NOMAS_INCLUDE,
+            exclude: GGML_DEFAULT_EXCLUDES,
+            encodings: &[("text_encoder.*", "ggml.q8_0")],
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
+const RECIPES: &[RecipeSpec] = &[
+    hy_nomas_recipe("int8", "INT8", "sha256:3a38289fdbb30c4b33ea752f2ea7abe96436cf305e9cf522c1645a67c4c0fb31", "int8.convrot"),
+    hy_nomas_recipe("fp8", "FP8", "sha256:882c22bd2b4c173ec2ab1ed7b2032683cfe15d1a0181db20ae8f9c05f08a72ca", "fp8.rowwise"),
 ];
 
 /// Canonical specification for `_/hy-nomas`.
@@ -224,5 +196,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: None,
     recipes: RECIPES,
-    retired_fields: RETIRED_FIELDS,
+    retired_fields: RETIRED_INSTRUCTIONS,
 };

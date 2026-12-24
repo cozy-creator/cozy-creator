@@ -10,30 +10,21 @@ use serde::{Deserialize, Serialize};
 use strassen::adapter::{LoraAdapter, LoraSet};
 
 pub use strassen_model::pdd::{
-    AdalnPrunedHostTables, AdalnTableLayout, PDD_AUDIO_HEAD_PREFIX as H3_PDD_AUDIO_HEAD_PREFIX,
-    PDD_VIDEO_HEAD_PREFIX as H3_PDD_VIDEO_HEAD_PREFIX, PddOutputHeadBank, PddOutputHeads,
-    format_f32_hex, parse_f32_hex,
+    AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeadBank, PddOutputHeads, format_f32_hex,
+    parse_f32_hex,
 };
+use strassen_model::pdd::pdd_head_plan;
 
 use crate::plates::{
     H3AdapterKind, H3AdapterStack, ParsedSafetensors, load_h3_adapter_safetensors_prefixed,
 };
 use crate::{
     H3_AUDIO_FLOW_SHIFT, H3_KEYFRAME_NOISE_AUG, H3_PDD_BLOCK_SIZE, H3_PDD_NUM_STEPS,
-    H3_VIDEO_FLOW_SHIFT, H3DualSchedule, MinimaxH3Config, MinimaxH3Error, MinimaxH3Variant,
-    Result, pdd_head_plan,
+    H3_VIDEO_FLOW_SHIFT, H3DualSchedule, MinimaxH3Error, MinimaxH3Variant, Result,
 };
 
 pub const H3_PDD8_DEFAULT_REF: &str = "alibaba-pai/minimax-h3-turbo-lora@1.0.1";
-pub const H3_PDD8_LORA_RANK: usize = 64;
-pub const H3_PDD8_LORA_ALPHA: f32 = 64.0;
-pub const H3_PDD8_LORA_ROW_CHUNK: usize = 4096;
-pub const H3_PDD8_HEAD_ROW_CHUNK: usize = 1024;
-pub const H3_OVERLAY_LORA_FAMILIES: [&str; 6] = [
-    "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "ff.net.0.proj", "ff.net.2",
-];
 pub const H3_OVERLAY_TABLED_FAMILY: &str = "adaln_proj.linear";
-pub const H3_PDD8_CANONICAL_SITE_COUNT: usize = 312;
 
 impl From<strassen_model::ModelError> for MinimaxH3Error {
     fn from(err: strassen_model::ModelError) -> Self {
@@ -71,11 +62,11 @@ impl Pdd8Schedule {
     pub fn audio_timesteps(&self) -> &[f32] { &self.dual.audio.timesteps }
 
     pub fn video_head_plan(&self) -> Result<Vec<Vec<f64>>> {
-        pdd_head_plan(f64::from(H3_VIDEO_FLOW_SHIFT), self.num_intervals, self.block_size)
+        Ok(pdd_head_plan(f64::from(H3_VIDEO_FLOW_SHIFT), self.num_intervals, self.block_size)?)
     }
 
     pub fn audio_head_plan(&self) -> Result<Vec<Vec<f64>>> {
-        pdd_head_plan(f64::from(H3_AUDIO_FLOW_SHIFT), self.num_intervals, self.block_size)
+        Ok(pdd_head_plan(f64::from(H3_AUDIO_FLOW_SHIFT), self.num_intervals, self.block_size)?)
     }
 
     pub fn default_table_layout(
@@ -166,20 +157,4 @@ impl Pdd8TurboOverlay {
     pub fn to_lora_set(&self) -> LoraSet {
         LoraSet::empty().with_adapter(self.lora.clone())
     }
-}
-
-/// Canonical PDD-8 312-site target module list for `config`.
-pub fn pdd8_site_paths(config: &MinimaxH3Config) -> Vec<String> {
-    let mut sites = Vec::with_capacity((config.num_refiner_layers + config.num_layers) * H3_OVERLAY_LORA_FAMILIES.len());
-    for (prefix, count) in [
-        ("token_refiner.refiner_blocks", config.num_refiner_layers),
-        ("transformer_blocks", config.num_layers),
-    ] {
-        for idx in 0..count {
-            for fam in H3_OVERLAY_LORA_FAMILIES {
-                sites.push(format!("{prefix}.{idx}.{fam}"));
-            }
-        }
-    }
-    sites
 }

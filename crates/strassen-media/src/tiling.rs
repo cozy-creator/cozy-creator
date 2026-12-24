@@ -1949,6 +1949,45 @@ pub fn sample_posterior_f32(
     Ok(out)
 }
 
+// ============================================================================
+// 6. RGB8 Video Frame Chunk & Temporal Latent Edge Padding
+// ============================================================================
+
+/// Contiguous interleaved `RGB8` video frame chunk (`[num_frames, height, width, 3]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rgb8FrameChunk {
+    pub num_frames: usize,
+    pub height: usize,
+    pub width: usize,
+    pub data: Vec<u8>,
+}
+
+/// Pad a `[B, C, T, H, W]` `f32` latent buffer along axis `2` up to `target_len` by repeating its
+/// last temporal slice, returning `Ok(None)` when `target_len <= shape[2]`.
+pub fn pad_temporal_latents_f32(
+    z: &[f32],
+    shape: &[usize; 5],
+    target_len: usize,
+) -> Result<Option<(Vec<f32>, Vec<usize>)>> {
+    let num_latents = shape[2];
+    let needed_pad = target_len.saturating_sub(num_latents);
+    if needed_pad == 0 {
+        return Ok(None);
+    }
+    if num_latents == 0 {
+        return Err(MediaError::Geometry(
+            "pad_temporal_latents_f32 requires at least 1 latent frame".into(),
+        ));
+    }
+    let (last, last_sh) = slice_axis_f32(z, shape, 2, num_latents - 1, 1)?;
+    let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + needed_pad);
+    parts.push((z, shape));
+    for _ in 0..needed_pad {
+        parts.push((&last, &last_sh));
+    }
+    Ok(Some(concat_axis_f32(&parts, 2)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

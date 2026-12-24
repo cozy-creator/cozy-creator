@@ -23,6 +23,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true
 hex.workspace = true
 jiff.workspace = true
+percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 # Check 12 sends schemas with their fields in the order they are written.
