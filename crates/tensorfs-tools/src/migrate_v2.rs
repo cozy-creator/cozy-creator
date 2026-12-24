@@ -3733,7 +3733,7 @@ const BUILTIN_CATALOG_REFS: &[(&str, &str)] = &[
     ("fal/flux-2-dev-turbo@0.2.0", "flux-2"),
     ("google/gemma-4-e2b-it@0.2.0", "ltx-2.5"),
     ("h94/ip-adapter-faceid-plusv2-sdxl@0.1.1", "sdxl"),
-    ("h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.0", "sdxl"),
+    ("h94/ip-adapter-faceid-plusv2-sdxl-lora@0.1.1", "sdxl"),
     ("h94/ip-adapter-plus-sdxl-vit-h@0.1.0", "sdxl"),
     ("hidream-ai/hidream-o1@0.1.0", "hidream-o1"),
     ("hidream-ai/hidream-o1-dev@0.1.0", "hidream-o1"),
