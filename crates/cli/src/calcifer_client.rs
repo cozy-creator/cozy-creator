@@ -21,7 +21,8 @@ use platform::{
 };
 use api::{
     calcifer::{
-        CalciferActivity, Down, Event, Heard, Holder, LogEvent, MachineList, News, PROCESS_HEADER, Run, RunList, StreamEvent,
+        CalciferActivity, Down, Event, Heard, Holder, LogEvent, MachineList, News, PROCESS_HEADER,
+        Run, RunList, StreamEvent, WorkflowEvent, WorkflowEventKind, WorkflowState,
         output_extension,
         project::{VaultAsk, VaultChanged, VaultEvent},
     },
@@ -941,6 +942,29 @@ impl Client {
         }
     }
 
+    /// A detached `.wasm` workflow's events, automatically reconnecting with `Last-Event-ID` /
+    /// `after` whenever the SSE stream closes prematurely (for example during a Calcifer restart
+    /// or transient remote-machine link drop) until `WorkflowEventKind::Done`.
+    pub(crate) fn workflow_events(&self, id: &str, machine: Option<&str>) -> WorkflowEvents {
+        WorkflowEvents {
+            client: self.clone(),
+            id: id.to_owned(),
+            path: path(&["v1", "workflows", id]),
+            machine: machine
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            cursor: 0,
+            stream: None,
+            sse: Sse::default(),
+            received: false,
+            reconnects: Backoff::transfer(),
+            opened_on: None,
+            done: false,
+            stream_timeout: 2 * KEEPALIVE,
+        }
+    }
+
     /// `GET /v1/events`, subscribed once this answers: it carries no backlog, so a caller reads what
     /// it holds after it, and reads it with [`Watch::change`].
     pub(crate) async fn changes(&self) -> Result<Watch<StreamEvent>, Error> {
@@ -1507,6 +1531,169 @@ impl Events {
 
     /// The next event this build reads; event types it does not know are skipped.
     fn parsed(&mut self) -> Option<Event> {
+        while let Some(data) = self.sse.next() {
+            if let Ok(event) = serde_json::from_str(&data) {
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+/// A workflow's events, resumed from the last seen sequence (`Last-Event-ID` / `after`) whenever
+/// the connection closes before `WorkflowEventKind::Done`, including across Calcifer restarts or
+/// transient remote-machine SSE drops.
+pub(crate) struct WorkflowEvents {
+    client: Client,
+    id: String,
+    path: String,
+    machine: Option<String>,
+    cursor: u64,
+    stream: Option<Response>,
+    sse: Sse,
+    /// Whether this connection has carried a new event.
+    received: bool,
+    reconnects: Backoff,
+    opened_on: Option<u32>,
+    done: bool,
+    stream_timeout: Duration,
+}
+
+impl WorkflowEvents {
+    pub(crate) async fn next(&mut self) -> Option<Result<WorkflowEvent, Error>> {
+        while !self.done {
+            if let Some(ev) = self.parsed() {
+                if ev.seq > 0 && ev.seq <= self.cursor {
+                    continue;
+                }
+                self.cursor = self.cursor.max(ev.seq);
+                self.received = true;
+                if matches!(ev.kind, WorkflowEventKind::Done { .. }) {
+                    self.done = true;
+                }
+                return Some(Ok(ev));
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                match self.open().await {
+                    Ok(stream) => {
+                        // A Calcifer restart closed the previous connection, not an empty stream.
+                        let on = self.client.pid();
+                        if self.opened_on.is_some_and(|before| before != on) {
+                            self.reconnects = Backoff::transfer();
+                        }
+                        self.opened_on = Some(on);
+                        self.stream = Some(stream);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.code.as_str(),
+                            "machine_booting" | "machine_unanswered" | "machine_unreachable"
+                        ) =>
+                    {
+                        match self.reconnects.after(false, None) {
+                            Some(pause) => tokio::time::sleep(pause).await,
+                            None => {
+                                self.done = true;
+                                return Some(Err(error));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.done = true;
+                        return Some(Err(error));
+                    }
+                }
+                continue;
+            };
+            match tokio::time::timeout(self.stream_timeout, stream.chunk()).await {
+                Ok(Ok(Some(bytes))) => self.sse.push(&bytes),
+                // Clean EOF before `Done`: check whether the workflow already finished (for
+                // example if `Done` was evicted or our cursor was already at the terminal seq).
+                Ok(Ok(None)) => {
+                    (self.stream, self.sse) = (None, Sse::default());
+                    let moved = std::mem::take(&mut self.received);
+                    if !moved
+                        && let Ok(state) = self.snapshot().await
+                        && state.status.is_terminal()
+                    {
+                        self.done = true;
+                        let at_ms = state.finished_at_ms.unwrap_or(state.started_at_ms);
+                        return Some(Ok(WorkflowEvent {
+                            seq: self.cursor.saturating_add(1),
+                            at_ms,
+                            kind: WorkflowEventKind::Done { state },
+                        }));
+                    }
+                    match self.reconnects.after(moved, None) {
+                        Some(pause) => tokio::time::sleep(pause).await,
+                        None => {
+                            self.done = true;
+                            return Some(Err(Error::new(
+                                Kind::Unavailable,
+                                "workflow_stream_closed",
+                                format!(
+                                    "workflow {} stream closed before reporting a final status",
+                                    self.id
+                                ),
+                            )
+                            .next(format!("cozy workflow watch {}", self.id))));
+                        }
+                    }
+                }
+                // Transport error or missed keepalives: reconnect from `cursor`.
+                Ok(Err(_)) | Err(_) => {
+                    (self.stream, self.sse) = (None, Sse::default());
+                    let moved = std::mem::take(&mut self.received);
+                    match self.reconnects.after(moved, None) {
+                        Some(pause) => tokio::time::sleep(pause).await,
+                        None => {
+                            self.done = true;
+                            return Some(Err(Error::new(
+                                Kind::Unavailable,
+                                "workflow_stream_closed",
+                                format!(
+                                    "workflow {} stream closed before reporting a final status",
+                                    self.id
+                                ),
+                            )
+                            .next(format!("cozy workflow watch {}", self.id))));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn open(&self) -> Result<Response, Error> {
+        let cursor = self.cursor;
+        let machine = self.machine.as_deref();
+        self.client
+            .opened(|c, base| {
+                let mut req = c
+                    .get(format!("{base}{}", self.path))
+                    .header(header::ACCEPT, "text/event-stream");
+                if let Some(m) = machine {
+                    req = req.query(&[("machine", m)]);
+                }
+                if cursor > 0 {
+                    req = req
+                        .query(&[("after", cursor)])
+                        .header("last-event-id", cursor.to_string());
+                }
+                req
+            })
+            .await
+    }
+
+    async fn snapshot(&self) -> Result<WorkflowState, Error> {
+        match self.machine.as_deref() {
+            Some(m) => self.client.get_query(&self.path, &[("machine", m)]).await,
+            None => self.client.get(&self.path).await,
+        }
+    }
+
+    fn parsed(&mut self) -> Option<WorkflowEvent> {
         while let Some(data) = self.sse.next() {
             if let Ok(event) = serde_json::from_str(&data) {
                 return Some(event);

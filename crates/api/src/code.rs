@@ -161,39 +161,69 @@ fn refuse(code: &str, detail: impl std::fmt::Display) -> Error {
 /// Whether `path` names a credential/key file or directory that must never leave a package or
 /// source checkout (CL-5: single shared filter used by both local-code staging and `--source`).
 pub fn is_sensitive_path(path: &str) -> bool {
-    path.split(['/', '\\']).any(|part| {
+    let mut parts = path.split(['/', '\\']).peekable();
+    while let Some(part) = parts.next() {
+        let is_last = parts.peek().is_none();
         let lower = part.to_ascii_lowercase();
         let stem = lower
             .trim_start_matches('.')
             .split('.')
             .next()
             .unwrap_or_default();
-        matches!(
-            stem,
-            "env"
-                | "envrc"
-                | "credentials"
-                | "credential"
-                | "secrets"
-                | "secret"
-                | "password"
-                | "passwd"
-                | "id_rsa"
-                | "id_dsa"
-                | "id_ed25519"
-                | "id_ecdsa"
-                | "netrc"
-                | "npmrc"
-                | "pypirc"
-                | "dockerconfigjson"
-                | "git-credentials"
-                | "kubeconfig"
-                | "service-account"
-                | "service_account"
-        ) || matches!(
-            lower.as_str(),
-            ".ssh" | ".aws" | ".direnv" | ".docker" | ".kube" | ".env"
-        ) || lower.starts_with(".env.")
+        // Refuse bare leaf `env` files and non-dot `env.*` config files (e.g. `env.local`,
+        // `env.prod`, `env.json`, `env.yaml`, `env.toml`, `env.sh`, `env.ini`) while allowing
+        // source/doc modules such as `crates/api/src/env.rs`, `env/mod.rs`, `env.ts`, `env.md`.
+        let is_env_config = (is_last && lower == "env")
+            || (lower.starts_with("env.")
+                && !lower.rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(
+                        ext,
+                        "rs" | "ts"
+                            | "tsx"
+                            | "js"
+                            | "jsx"
+                            | "mjs"
+                            | "cjs"
+                            | "py"
+                            | "go"
+                            | "c"
+                            | "h"
+                            | "cc"
+                            | "cpp"
+                            | "hpp"
+                            | "cu"
+                            | "cuh"
+                            | "md"
+                    )
+                }));
+        let blocked = is_env_config
+            || matches!(
+                stem,
+                "envrc"
+                    | "credentials"
+                    | "credential"
+                    | "secrets"
+                    | "secret"
+                    | "password"
+                    | "passwd"
+                    | "id_rsa"
+                    | "id_dsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | "netrc"
+                    | "npmrc"
+                    | "pypirc"
+                    | "dockerconfigjson"
+                    | "git-credentials"
+                    | "kubeconfig"
+                    | "service-account"
+                    | "service_account"
+            )
+            || matches!(
+                lower.as_str(),
+                ".ssh" | ".aws" | ".direnv" | ".docker" | ".kube" | ".env"
+            )
+            || lower.starts_with(".env.")
             || lower.ends_with(".env")
             || lower.starts_with("id_rsa")
             || lower.starts_with("id_dsa")
@@ -201,8 +231,12 @@ pub fn is_sensitive_path(path: &str) -> bool {
             || lower.starts_with("id_ecdsa")
             || lower.rsplit_once('.').is_some_and(|(_, ext)| {
                 matches!(ext, "pem" | "key" | "p12" | "pfx" | "jks" | "kdbx")
-            })
-    })
+            });
+        if blocked {
+            return true;
+        }
+    }
+    false
 }
 
 /// Catch embedded private keys and provider tokens without including their value in refusals.
@@ -439,7 +473,9 @@ fn walk(
             continue;
         }
         if kind.is_dir() {
-            if is_sensitive_path(&name) {
+            // Pass trailing `/` so directory names like `src/env/` are treated as directories
+            // rather than bare leaf `env` files, while `.ssh/`, `.aws/`, `secrets/` stay blocked.
+            if is_sensitive_path(&format!("{name}/")) {
                 left.push(format!("{} (holds credentials)", path.display()));
                 continue;
             }
@@ -481,4 +517,56 @@ fn executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn executable(_path: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_path_allows_rust_env_source_and_refuses_dotenv_and_keys() {
+        // cl-1472: source/doc modules named `env.<code_ext>` or under `env/` are code, not secrets.
+        for allowed in [
+            "crates/api/src/env.rs",
+            "crates/api/src/env/mod.rs",
+            "src/env.rs",
+            "web/app/src/env.ts",
+            "web/app/src/env.d.ts",
+            "scripts/env.js",
+            "tools/env.py",
+            "pkg/env.go",
+            "docs/env.md",
+            "env/",
+        ] {
+            assert!(!is_sensitive_path(allowed), "expected {allowed} to be allowed");
+        }
+
+        // Actual dotenv, non-dot env config files, keys, and credential files stay refused.
+        for blocked in [
+            ".env",
+            "crates/.env",
+            ".env.local",
+            "deploy/.env.production",
+            "local.env",
+            ".envrc",
+            "env",
+            "deploy/env",
+            "env.local",
+            "deploy/env.prod",
+            "config/env.json",
+            "config/env.yaml",
+            "config/env.yml",
+            "config/env.toml",
+            "scripts/env.sh",
+            "config/env.ini",
+            "crates/credentials.rs",
+            ".ssh/id_rsa",
+            "certs/server.pem",
+            "certs/private.key",
+            ".aws/credentials",
+            "service_account.json",
+        ] {
+            assert!(is_sensitive_path(blocked), "expected {blocked} to be refused");
+        }
+    }
 }

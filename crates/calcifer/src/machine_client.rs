@@ -1089,7 +1089,7 @@ impl Machine {
                 Ok(event)
                     if matches!(
                         event.event.as_str(),
-                        "status" | "log" | "step" | "output" | "done" | ""
+                        "status" | "log" | "progress" | "step" | "output" | "done" | "message" | ""
                     ) =>
                 {
                     Some(parse::<WorkflowEvent>(&event.data))
