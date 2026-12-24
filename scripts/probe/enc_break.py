@@ -208,7 +208,7 @@ def broken(p, name):
     view = p.view() / name; size = view.stat().st_size; end, block = last_block(view); want = 16 + size + 28 * -(-size // 4096)
     found = [f for f in (p.dir / "project.vault.data").rglob("*") if f.is_file() and f.stat().st_size == want]
     if len(found) != 1: say(f"  {name}: {size} bytes, {len(found)} files are as long"); return False
-    with open(found[0], "r+b") as f: f.seek(16 + block * 4124 + 2000); old = f.read(8); f.seek(-8, 1); f.write(bytes(x ^ 255 for x in old)); f.flush(); os.fsync(f.fileno())
+    with open(found[0], "r+b") as f: f.seek(16 + block * 4124 + 12 + (end - 1) % 4096 // 2); old = f.read(8); assert len(old) == 8; f.seek(-8, 1); f.write(bytes(x ^ 255 for x in old)); f.flush(); os.fsync(f.fileno())
     say(f"  {name}: {size} bytes, its commits end at {end}: block {block} broken"); return True
 PW = sync_playwright().start(); CHROME = PW.chromium.launch(channel="chrome") # an open page keeps the project's database open
 def wal(p, name):
