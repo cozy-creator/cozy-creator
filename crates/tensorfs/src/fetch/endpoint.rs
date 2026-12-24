@@ -68,10 +68,11 @@ pub enum Payload {
     Part(fs::File, u64),
 }
 
-/// What [`upload_checkpoint`] did: the commit, the closure's objects, and those it sent.
+/// What [`upload_checkpoint`] did: the commit and its header, the closure's objects, and those it sent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Uploaded {
     pub checkpoint: ObjectRef,
+    pub header: ObjectRef,
     pub objects: usize,
     pub sent: usize,
     pub bytes: u64,
@@ -749,7 +750,8 @@ pub struct UploadControl<'a> {
 
 /// Sends what `endpoint` lacks of commit `tree`'s closure in `store` (chunks, assets and repo
 /// files, then the header, then the tree), then records it as model `name`'s
-/// ([`Endpoint::commit`]).
+/// ([`Endpoint::commit`]). A header that holds paths of the computer that wrote it is sent without
+/// them ([`Header::forget_paths`]), so as another commit.
 pub async fn upload_checkpoint(endpoint: &Endpoint, name: &str, tree: &ObjectRef, store: &Store, control: &UploadControl<'_>) -> Result<Uploaded> {
     let stopped = || Refusal { code: Code::TRANSFER_FAILED, detail: "upload stopped before its commit; admitted objects remain available".into() };
     if (control.cancelled)() {
@@ -758,10 +760,20 @@ pub async fn upload_checkpoint(endpoint: &Endpoint, name: &str, tree: &ObjectRef
     let refusal = crate::store::Error::refusal;
     let parsed = store.tree(tree).map_err(refusal)?;
     let unread = |e: crate::format::Error| Refusal { code: Code::UNKNOWN_FORMAT, detail: format!("{}: {e}", tree.id()) };
-    let header = parsed.header().map_err(unread)?.1.clone();
-    let mut leaves: Vec<ObjectRef> = Header::from_cbor(&store.read(&header).map_err(refusal)?).map_err(unread)?.objects().cloned().collect();
+    let (path, header) = parsed.header().map_err(unread)?;
+    let mut read = Header::from_cbor(&store.read(header).map_err(refusal)?).map_err(unread)?;
+    let (header, tree, _pins) = if read.forget_paths() {
+        let (header, header_pin) = store.put_bytes_pinned(&read.to_cbor().map_err(unread)?).map_err(refusal)?;
+        let mut commit = parsed.clone();
+        commit.files.insert(path.to_owned(), header.clone());
+        let (tree, tree_pin) = store.put_bytes_pinned(&commit.to_json().map_err(unread)?).map_err(refusal)?;
+        (header, tree, Some((header_pin, tree_pin)))
+    } else {
+        (header.clone(), tree.clone(), None)
+    };
+    let mut leaves: Vec<ObjectRef> = read.objects().cloned().collect();
     // The header, then the tree: a tree present implies its closure was sent.
-    let documents = [header, tree.clone()];
+    let documents = [header.clone(), tree.clone()];
     leaves.extend(parsed.repo_files().map(|(_, file)| file.clone()));
     leaves.sort();
     leaves.dedup();
@@ -778,8 +790,8 @@ pub async fn upload_checkpoint(endpoint: &Endpoint, name: &str, tree: &ObjectRef
         (control.progress)(verified.saturating_add(sending).min(total), total);
     };
     (control.progress)(0, total);
-    let [header, tree_object] = documents;
-    for stage in [leaves, vec![header], vec![tree_object]] {
+    let [header_object, tree_object] = documents;
+    for stage in [leaves, vec![header_object], vec![tree_object]] {
         let mut sending = futures_util::stream::iter(stage)
             .map(|object| async move {
                 let (from, at) = (store.clone(), object.clone());
@@ -810,8 +822,8 @@ pub async fn upload_checkpoint(endpoint: &Endpoint, name: &str, tree: &ObjectRef
     if (control.cancelled)() || !(control.commit)() {
         return Err(stopped());
     }
-    let converged = endpoint.commit(name, tree).await?;
-    Ok(Uploaded { checkpoint: tree.clone(), objects, sent, bytes, converged })
+    let converged = endpoint.commit(name, &tree).await?;
+    Ok(Uploaded { checkpoint: tree, header, objects, sent, bytes, converged })
 }
 
 /// A writer's objects on their way to an endpoint (`Writer(model_id=…)`): each is sent (HEAD →

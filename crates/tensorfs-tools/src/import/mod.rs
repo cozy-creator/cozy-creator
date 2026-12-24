@@ -176,7 +176,7 @@ const CONFIGS: [&str; 5] = [
     "tokenizer_config.json",
 ];
 
-/// Header metadata: the pinned source (a list when there are several).
+/// Header metadata: the pinned source (a list when there are several), as [`remote::recorded`] says it.
 pub(crate) const SOURCE: &str = "source";
 /// Header metadata: run data a pinned reference supplied, `{from, files, note}`.
 pub(crate) const FILLED: &str = "filled";
@@ -251,7 +251,7 @@ impl std::fmt::Display for SourceFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Imported {
     pub format: SourceFormat,
-    /// The pinned sources.
+    /// The sources, as [`remote::recorded`] says them.
     pub sources: Vec<String>,
     /// Each pinned reference that supplied run data the source lacks, with the paths.
     pub filled: Vec<(String, Vec<String>)>,
@@ -880,10 +880,12 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
     progress("resolving", 0, 0);
     stopped(req)?;
     let mut pinned = Vec::new();
+    let mut recorded = Vec::new();
     let mut members: Vec<remote::Member> = Vec::new();
     for raw in req.sources {
-        let listing = remote::Scope::new(req.access, req.stop).list(&remote::parse(raw)?)?;
-        pinned.push(listing.pinned.clone());
+        let spec = remote::parse(raw)?;
+        let listing = remote::Scope::new(req.access, req.stop).list(&spec)?;
+        let (pin, exact) = (listing.pinned.clone(), listing.exact);
         let read = |m: &remote::Member| remote::Scope::new(req.access, req.stop).read_small(m);
         let ggufs: Vec<String> = (listing.members.iter()).map(|m| m.path.clone()).filter(|p| is_gguf(p)).collect();
         // One model's folder deeper in its repository is its component, named by its last part (`models/image_encoder`
@@ -897,6 +899,8 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
         for m in &mut selected {
             m.path = m.path.strip_prefix(above.as_str()).unwrap_or(&m.path).to_owned();
         }
+        recorded.extend(remote::recorded(&spec, (&pin, exact), &selected));
+        pinned.push(pin);
         for m in selected {
             match members.iter().find(|o| o.path == m.path) {
                 None => members.push(m),
@@ -1196,7 +1200,7 @@ pub(crate) fn convert(req: &Request, sink: &mut dyn Sink) -> Result<Imported> {
             asked: req.converter.map(str::to_owned),
             detected,
         },
-        sources: pinned,
+        sources: recorded,
         filled,
         file_metadata,
         family: checked.family,

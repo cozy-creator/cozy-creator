@@ -1307,7 +1307,7 @@ impl Runs {
                         false => error,
                     })?;
                 row["published"] = json!({"destination": destination, "commit": uploaded.checkpoint.id(), "lane": spec.lane,
-                    "checkpoint": header.id(), "converged": uploaded.converged,
+                    "checkpoint": uploaded.header.id(), "converged": uploaded.converged,
                     "sent": {"objects": uploaded.sent, "bytes": uploaded.bytes}});
             }
             models.push(row);
@@ -1433,7 +1433,7 @@ impl Runs {
         } else if !choice.source.is_empty() {
             let written = self.written(actor, &choice.source)?;
             let source = match &written {
-                Some(file) => crate::published::ModelSource::Written(file),
+                Some(file) => crate::published::ModelSource::Written { file, object: &choice.source },
                 None => crate::published::ModelSource::Named(&choice.source),
             };
             let import = crate::activity::Import::new(&choice.source, &self.service.engine.caller_id(id));
