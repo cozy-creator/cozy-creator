@@ -6453,8 +6453,8 @@ type Wrap<'w, 'r> = dyn Fn(HandleRecord, Option<[u8; 32]>) -> Tensor<'r> + 'w;
 /// The longest step that is captured as a CUDA graph, and that may leave copies of its state.
 const SHORT_STEP: usize = 8;
 
-/// How many tokens of a prompt a step reads at most, but for a longer picture. What a step computes
-/// has a row for each of them, so a prompt takes the memory of one piece, whatever its length.
+/// How many tokens of a prompt a step reads at most, but for a longer picture or video. What a step
+/// computes has a row for each of them, so any prompt takes the memory of one piece beside its state.
 /// A multiple of what a sparse attention pools, and of the steps its room grows in.
 const PROMPT_PIECE: usize = 4096;
 
@@ -6469,6 +6469,8 @@ struct Step<'a, 'r> {
     cursor: usize,
     /// How many tokens to make room for, where more follow.
     room: usize,
+    /// How many tokens the next step reads, where that is known.
+    next: Option<usize>,
     /// The rows to return logits for: the last one if empty.
     out_rows: &'a [i32],
     logits: bool,
@@ -6919,10 +6921,7 @@ fn keep_step<'r>(
     }
     let (bytes, outs) = match replayed {
         Some(bytes) => (bytes, Vec::new()),
-        None => {
-            let goes_on = cursor + 2 * n <= step.room;
-            host.run_lm_graph(graph, &inputs, step.logits, n <= SHORT_STEP, goes_on)?
-        }
+        None => host.run_lm_graph(graph, &inputs, step.logits, n <= SHORT_STEP, step.next)?,
     };
     let mut outs = outs.into_iter().map(|rec| wrap(rec, None)).collect::<VecDeque<_>>();
     let hidden = if recorded.has_hidden { outs.pop_front() } else { None };
@@ -7084,6 +7083,7 @@ fn head_reads<'r>(
             mrope_4d: step.mrope_4d,
             cursor: step.cursor + skip,
             room: step.room,
+            next: step.next,
             media: step.media,
             carry: Some(&carry),
             ..Step::default()
@@ -7860,13 +7860,16 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                     }
                     let mut next_logits = None;
-                    for (end, room) in steps {
+                    let mut steps = steps.into_iter().peekable();
+                    while let Some((end, room)) = steps.next() {
+                        let next = steps.peek().map(|&(next, _)| next - end);
                         if host.is_cancelled() {
                             return Err(AuthorError::Cancelled);
                         }
                         // Without logits a model returns a text encoder's output, not the head's rows.
                         let want = Step {
                             room,
+                            next,
                             logits: drafting || end == full_n,
                             hidden: drafting,
                             ..Step::default()

@@ -24,11 +24,10 @@ pub(crate) struct CachedAttention {
     is_f16: bool,
 }
 
-impl CachedAttention {
-    /// That of as many tokens after these.
-    pub(crate) fn next(self) -> Self {
-        Self { seq_k: self.seq_k + self.seq_q, ..self }
-    }
+#[cfg(test)]
+thread_local! {
+    /// For each run on this thread: the attentions it had, and those it built plans for ahead.
+    pub(crate) static ASKED: std::cell::RefCell<Vec<[BTreeSet<CachedAttention>; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether `op` decodes a few tokens into its own prefix: `ggml`'s attention runs it, its lengths read on the device.
@@ -52,15 +51,17 @@ pub(super) fn is_short_decode(op: &OpKind, q: &TensorDesc, prefix_cap: usize) ->
         && matches!(q.dtype, DType::Bf16 | DType::Fp16)
 }
 
-/// The attentions over a cached prefix that `graph` runs through cuDNN, given `inputs`.
+/// The attentions over a cached prefix that `graph` runs through cuDNN, given `inputs`; with `next`, those of that many tokens
+/// after these.
 pub(crate) fn cached_attentions(
     graph: &OpGraph,
     inputs: &BTreeMap<ValId, ExecInput<'_>>,
+    next: Option<usize>,
 ) -> BTreeSet<CachedAttention> {
     graph
         .nodes
         .iter()
-        .filter_map(|node| cached_attention(graph, inputs, node))
+        .filter_map(|node| cached_attention(graph, inputs, node, next))
         .collect()
 }
 
@@ -68,6 +69,7 @@ fn cached_attention(
     graph: &OpGraph,
     inputs: &BTreeMap<ValId, ExecInput<'_>>,
     node: &OpNode,
+    next: Option<usize>,
 ) -> Option<CachedAttention> {
     let OpKind::KvAttention {
         heads,
@@ -87,16 +89,19 @@ fn cached_attention(
         ExecInput::Host(raw) => usize::try_from(i64::from_le_bytes((*raw).try_into().ok()?)).ok(),
         _ => None,
     };
-    let q = graph.value_desc(*node.inputs.first()?)?;
-    let (batch, rows_q) = (*q.shape.first()?, *q.shape.get(1)?);
+    let mut q = graph.value_desc(*node.inputs.first()?)?.clone();
+    let (batch, mut rows_q) = (*q.shape.first()?, *q.shape.get(1)?);
     let (keys, lengths) = if *has_new_kv { (3, 5) } else { (1, 3) };
     let prefix_cap = *graph.value_desc(*node.inputs.get(keys)?)?.shape.get(1)?;
-    if is_short_decode(&node.op, q, prefix_cap) {
+    let prefix = length(lengths)?.min(prefix_cap);
+    let mut seq_q = length(lengths + 1)?.min(rows_q);
+    let mut seq_k = prefix + if *has_new_kv { seq_q } else { 0 };
+    if let Some(n) = next {
+        (q.shape[1], rows_q, seq_q, seq_k) = (n, n, n, seq_k + n);
+    }
+    if is_short_decode(&node.op, &q, prefix_cap) {
         return None;
     }
-    let prefix = length(lengths)?.min(prefix_cap);
-    let seq_q = length(lengths + 1)?.min(rows_q);
-    let seq_k = prefix + if *has_new_kv { seq_q } else { 0 };
     let causal = *mask == AttentionMask::Causal;
     let masked = *has_mask_bias && !(causal && seq_k <= *mask_dense_up_to);
     if seq_q < 2 || seq_k == 0 || masked {

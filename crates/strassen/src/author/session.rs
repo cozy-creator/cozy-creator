@@ -24,7 +24,7 @@ use crate::author::pipeline::{
     ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for_with_policy,
 };
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
-use crate::exec::cuda_backend::attention::{CachedAttention, build_plans, cached_attentions};
+use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats};
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt};
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
@@ -1769,30 +1769,33 @@ impl AuthorSession {
             inputs,
             output_bindings,
             allow_graph_capture,
-            false,
+            None,
             None,
         )
     }
 
-    /// `goes_on` says that as many tokens follow, which attend to these too: the plans for that are
-    /// built while the GPU computes, so that the next run doesn't wait for them.
+    /// `next` is how many tokens the run after this one reads, which attend to these too: the plans
+    /// for that are built while the GPU computes, so that it doesn't wait for them.
     pub(super) fn execute_bound_with_parent(
         &mut self,
         graph: &OpGraph,
         inputs: &BTreeMap<ValId, ExecInput<'_>>,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
         allow_graph_capture: bool,
-        goes_on: bool,
+        next: Option<usize>,
         parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let planned = self.plan_cache.entries.contains_key(&self.executable_key(graph));
-        let mut attentions = match planned && !goes_on {
+        let mut attentions = match planned && next.is_none() {
             true => BTreeSet::new(),
-            false => cached_attentions(graph, inputs),
+            false => cached_attentions(graph, inputs, None),
         };
-        if goes_on {
-            attentions.extend(attentions.clone().into_iter().map(CachedAttention::next));
-        }
+        let ahead = next.map(|_| cached_attentions(graph, inputs, next)).unwrap_or_default();
+        #[cfg(test)]
+        crate::exec::cuda_backend::attention::ASKED.with_borrow_mut(|asked| {
+            asked.push([cached_attentions(graph, inputs, None), ahead.clone()]);
+        });
+        attentions.extend(ahead);
         if attentions.is_empty() {
             return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, parent);
         }

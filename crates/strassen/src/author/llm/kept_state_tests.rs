@@ -15,6 +15,7 @@ use crate::author::pipeline::{OperationId, RequestSpec};
 use crate::author::session::AuthorSession;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::HardwareBudget;
+use crate::exec::cuda_backend::attention::ASKED;
 use crate::{Engine, SmArch};
 
 const VOCAB: usize = 32;
@@ -708,6 +709,54 @@ fn a_long_prompt_has_few_shapes_and_grows_its_state_once() {
             );
         });
         assert_eq!(host.llm_stats().kv_grows, 0);
+    });
+}
+
+/// A model that attends without a mask, and keeps an average.
+static UNMASKED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let x = o.cast(t.embed(o, "token_embd", 1.0)?, DType::F32)?;
+        let n = o.shape(x)?.iter().product::<usize>() / D;
+        let x = o.reshape(x, [n, D])?;
+        let x = o.add(x, average(o, x, kv)?)?;
+        let q = o.reshape(o.cast(x, DType::Bf16)?, [1, n, 1, D])?;
+        let attn = Attn {
+            causal: Causal::BottomRight,
+            ..Attn::new(1, 1, D)
+        };
+        let y = kv.attend(o, 0, Cache::Full, q, Some((q, q)), &attn)?;
+        out(
+            o,
+            o.reshape(o.cast(y, DType::F32)?, [1, n, D])?,
+            p,
+            "lm_head",
+        )
+    },
+    media: None,
+    draft: None,
+};
+
+#[test]
+fn the_plans_built_ahead_are_those_of_the_next_piece() {
+    everywhere(|host, _| {
+        with_request(host, |req| {
+            let mut prompt = Tokens::from_ids(&words(300));
+            prompt.turn_boundaries = vec![100];
+            let mut s = in_pieces(req, 64).reusable();
+            ASKED.take();
+            say(&UNMASKED, req, &mut s, Prompt(prompt), 0, DraftPolicy::Off).unwrap();
+            // It ends at 64, 100, 128, 192, 256 and 300.
+            let asked = ASKED.take();
+            assert_eq!(asked.len(), 6);
+            for (n, two) in asked.windows(2).enumerate() {
+                let ([_, ahead], [own, _]) = (&two[0], &two[1]);
+                assert!(
+                    !own.is_empty() && ahead == own,
+                    "piece {n}: {ahead:?}, then {own:?}"
+                );
+            }
+            assert!(asked[5][1].is_empty());
+        });
     });
 }
 
