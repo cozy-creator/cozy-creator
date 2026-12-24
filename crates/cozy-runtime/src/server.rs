@@ -18155,7 +18155,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             let mut tensors = vec![Tensor {
                 key: "model.embed_tokens.weight".into(),
                 dtype: Dtype::BF16,
-                shape: vec![1024, 1024],
+                shape: vec![1024, GIB / 2048],
                 body: Body::Data(Location {
                     chunk: 0,
                     offset: 0,
@@ -18168,7 +18168,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 tensors.push(Tensor {
                     key: format!("model.layers.{i}.mlp.gate_proj.weight"),
                     dtype: Dtype::BF16,
-                    shape: vec![1024, 1024],
+                    shape: vec![1024, block_bytes / 2048],
                     body: Body::Data(Location {
                         chunk: 0,
                         offset: GIB + (i as u64) * block_bytes,
@@ -18215,7 +18215,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 tensors: vec![Tensor {
                     key: "monolith.weight".into(),
                     dtype: Dtype::BF16,
-                    shape: vec![1024, 1024],
+                    shape: vec![1024, 16 * GIB / 2048],
                     body: Body::Data(Location {
                         chunk: 0,
                         offset: 0,
