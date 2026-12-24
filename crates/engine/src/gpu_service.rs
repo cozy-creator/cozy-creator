@@ -4411,13 +4411,26 @@ impl Pool {
         effs.get((degree.max(1) as usize).saturating_sub(1)).or_else(|| effs.last()).copied().unwrap_or(0)
     }
 
-    /// What run `id` waits for after a worker refused it for want of GPU memory, `beside` which its next worker takes some for
-    /// itself. Each refusal asks for more than the last, and past what a GPU here can have free the run ends refused (None).
-    fn waits_for_vram(&self, engine: &Engine, id: &str, degree: u32, beside: u64, reply: &Frame) -> io::Result<Option<u64>> {
+    /// What run `id` waits for after its worker, on the GPUs at `ordinals`, had too little memory for it; `beside` is what its next
+    /// worker takes for itself. None: it ends, as no GPU here can have that much free, or less memory wasn't the reason.
+    fn waits_for_vram(&self, engine: &Engine, id: &str, usual: u64, ordinals: &[u32], beside: u64, reply: &Frame) -> io::Result<Option<u64>> {
         const MORE: u64 = 64 << 20;
-        let Some(needs) = reply.needs_free_bytes.filter(|_| reply.ok && reply.quiescent && reply.poisoned.is_empty()) else { return Ok(None) };
-        let needs = needs.saturating_add(beside).max(engine.get(id)?.needs_vram.map_or(0, |last| last.saturating_add(MORE)));
-        Ok((needs.saturating_add(CUDA_VRAM_BYTES) <= self.widest_vram(degree)).then_some(needs))
+        if !reply.ok || !reply.quiescent || !reply.poisoned.is_empty() { return Ok(None) }
+        let last = engine.get(id)?.needs_vram.unwrap_or(0);
+        let needs = match reply.needs_free_bytes {
+            // Each refusal asks for more than the last.
+            Some(needs) => needs.saturating_add(beside).max(last.saturating_add(MORE)),
+            // It ran on less than a run usually asks, and that was too little: once more, with that.
+            None if last < usual && reply.outcome.as_ref().is_some_and(|outcome| outcome.code == "device_out_of_memory") => {
+                let overlays = self.scheduler.gpu_status_overlays();
+                let gpus = ordinals.iter().filter_map(|&ordinal| overlays.get(self.gpu_ids.get(ordinal as usize)?)).filter(|gpu| gpu.telemetry_reported);
+                let has = gpus.map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
+                if has.is_none_or(|has| has >= usual) { return Ok(None) }
+                usual
+            }
+            None => return Ok(None),
+        };
+        Ok((needs.saturating_add(CUDA_VRAM_BYTES) <= self.widest_vram(ordinals.len() as u32)).then_some(needs))
     }
 
     /// Resolve a stable non-default [`executor_api::ScopeId`] from vault scope, private project,
@@ -4807,7 +4820,7 @@ impl Pool {
         self.unstepped(&run_key);
         engine.drop_scratch(id);
         if let Some(short) = result.as_ref().err().and_then(|err| err.get_ref()?.downcast_ref::<ShortOfVram>()) {
-            let _ = engine.append_log(id, "info", &format!("back in line, its GPU's memory went as it was about to start: {short}"));
+            let _ = engine.append_log(id, "info", &format!("back in line until a GPU has more memory free: {short}"));
             engine.wait_for_vram(id, short.needs)?;
             return Ok(None);
         }
@@ -5477,7 +5490,8 @@ impl Pool {
                 }
             }
         }
-        if let Some(needs) = self.waits_for_vram(engine, id, width, 0, &reply)? {
+        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        if let Some(needs) = self.waits_for_vram(engine, id, usual, &ordinals, 0, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
         self.note_decisions(id, primary_pid, &lane_str, &reply);
@@ -6297,7 +6311,9 @@ impl Pool {
                 );
             }
         }
-        if let Some(needs) = self.waits_for_vram(engine, id, degree, ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES, &reply)? {
+        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        let ordinals: Vec<u32> = (0..degree.min(1)).map(|_| start as u32).collect();
+        if let Some(needs) = self.waits_for_vram(engine, id, usual, &ordinals, ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
         self.note_decisions(id, worker.executor.birth.pid, &lane_str, &reply);
@@ -7391,7 +7407,7 @@ impl std::fmt::Display for RetryPreInvoke {
 }
 impl std::error::Error for RetryPreInvoke {}
 
-/// A worker refused a run for want of GPU memory: the run waits until a GPU has `needs` bytes for it.
+/// A worker had too little GPU memory for a run: the run waits until a GPU has `needs` bytes for it.
 #[derive(Debug)]
 struct ShortOfVram { needs: u64, detail: String }
 impl ShortOfVram {
@@ -10088,6 +10104,37 @@ mod option_b_pool_tests {
         read(4 * GIB);
         machine.comes_to(&run, State::Completed);
         assert_eq!(machine.service.engine.get(&run).unwrap().attempt, 2);
+    }
+
+    /// cr-506: a run that got less memory than runs usually ask, and ran out of it, runs once more with that.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_ran_out_of_little_memory_waits_for_what_runs_usually_ask() {
+        const GIB: u64 = 1 << 30;
+        let machine = OneGpu::new();
+        let (pool, engine) = (machine.service.pool().unwrap(), &machine.service.engine);
+        let outcome = |code: &str| executor_api::Outcome { terminal: "failed".into(), origin: "runtime".into(), code: code.into(), message: "it ended".into(), traceback: String::new(), paused_checkpoint: None };
+        let ends = |id: &str, code: &str| pool.waits_for_vram(engine, id, 8 * GIB, &[0], 0, &Frame { ok: true, quiescent: true, outcome: Some(outcome(code)), ..Default::default() }).unwrap();
+        // Its worker reports what is free, and 5 GiB that it can give back.
+        let after = |id: &str, free: u64| {
+            machine.answers.lock().unwrap().insert(PhysicalGpuId::new("GPU-one"), free);
+            let run = machine.asks(id, OneGpu::GENERATION);
+            machine.comes_to(&run, State::Completed);
+            run
+        };
+        let run = after("little", 2 * GIB);
+        assert_eq!(ends(&run, "device_out_of_memory"), Some(8 * GIB));
+        assert_eq!(ends(&run, "execution_failed"), None, "it ended for another reason");
+        let run = after("enough", 4 * GIB);
+        assert_eq!(ends(&run, "device_out_of_memory"), None, "it had what runs usually ask");
+        machine.short.lock().unwrap().push((GIB, 8 * GIB));
+        let run = machine.asks("again", OneGpu::GENERATION);
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while engine.get(&run).unwrap().needs_vram.is_none() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(ends(&run, "device_out_of_memory"), None, "it got that already");
     }
 
     /// cr-506: a worker that refuses whatever its GPU has free ends the run, and doesn't get it over and over.
