@@ -16,7 +16,7 @@ tool = { label = "Talk" }
 [functions.request]
 fields = [
   { name = "prompt", type = { prompt = ["image"] }, required = true },
-  { name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }] } }, default = [] },
+  { name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }] } }, default = [], wire = "optional" },
 ]
 [functions.result]
 fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str" }]
