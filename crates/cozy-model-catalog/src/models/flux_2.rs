@@ -1,52 +1,63 @@
 //! Built-in model specification for `_/flux-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind,
+    PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec,
+    RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec,
+    StagedMedia, WeightsOutputSpec, entrypoint_spec,
+};
 
-use crate::shared::{EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON,
+    NATURAL_VISUAL_EDIT_RULES, NATURAL_VISUAL_RULES, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
+    RATIO_16_EXTRA_JSON, RETIRED_INSTRUCTIONS_KEEP_UNCHANGED, quantize_entrypoint, weights_output,
+};
+
+const FLUX2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = FLUX2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub guidance: Option<f64>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate_turbo", summary = "Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = FLUX2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "image", summary = "FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs).", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), max_items = 10, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default, type_json = FLUX2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
+    #[cozy(extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choices(1, 2, 4), default = 4)]
     pub megapixels: i64,
     pub seed: Option<u64>,
-    #[cozy(advanced, hidden, type_json = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"}],\"name\":\"EditFrame\"}]}")]
+    #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
 }
 
@@ -62,25 +73,28 @@ pub struct UpscaleInput {
     pub seed: Option<u64>,
 }
 
-const GENERATE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("black-forest-labs/flux-2-klein-9b@0.1.0"),
-        class: Some("Flux2"),
-        components: &["text_encoder", "transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
+const FLUX2_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("decode", &["vae"]),
+    ("denoise", &["transformer"]),
+    ("encode", &["text_encoder"]),
+    ("encode_references", &["vae"]),
+];
+
+const MODEL_SLOT: SlotSpec = SlotSpec {
+    name: "model",
+    kind: SlotKind::Checkpoint,
+    required: true,
+    default_ref: Some("black-forest-labs/flux-2-klein-9b@0.1.0"),
+    class: Some("Flux2"),
+    components: &["text_encoder", "transformer", "vae"],
+    component_use: FLUX2_COMPONENT_USE,
+    lora_target: Some("transformer"),
+    loras: Some(&["transformer"]),
+    encoded_leaves: Some("accept"),
+    ..SlotSpec::EMPTY
+};
+
+const fn turbo_lora_slot(needs: Option<&'static str>) -> SlotSpec {
     SlotSpec {
         name: "turbo_lora",
         kind: SlotKind::Lora,
@@ -88,126 +102,23 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("fal/flux-2-dev-turbo@0.2.0"),
         class: Some("Flux2TurboLoRA"),
         components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
+        component_use: &[("denoise", &["transformer"])],
         loras: Some(&[]),
+        needs,
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY
-    },
-];
+    }
+}
 
-const GENERATE_TURBO_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("black-forest-labs/flux-2-klein-9b@0.1.0"),
-        class: Some("Flux2"),
-        components: &["text_encoder", "transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "turbo_lora",
-        kind: SlotKind::Lora,
-        required: false,
-        default_ref: Some("fal/flux-2-dev-turbo@0.2.0"),
-        class: Some("Flux2TurboLoRA"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        loras: Some(&[]),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const IMAGE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("black-forest-labs/flux-2-klein-9b@0.1.0"),
-        class: Some("Flux2"),
-        components: &["text_encoder", "transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "turbo_lora",
-        kind: SlotKind::Lora,
-        required: false,
-        default_ref: Some("fal/flux-2-dev-turbo@0.2.0"),
-        class: Some("Flux2TurboLoRA"),
-        components: &["transformer"],
-        component_use: &[
-            ("denoise", &["transformer"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("request.turbo"),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const UPSCALE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("black-forest-labs/flux-2-klein-9b@0.1.0"),
-        class: Some("Flux2"),
-        components: &["text_encoder", "transformer", "vae"],
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        lora_target: Some("transformer"),
-        loras: Some(&["transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-];
+const GENERATE_SLOTS: &[SlotSpec] = &[MODEL_SLOT, turbo_lora_slot(None)];
+const IMAGE_SLOTS: &[SlotSpec] = &[MODEL_SLOT, turbo_lora_slot(Some("request.turbo"))];
+const UPSCALE_SLOTS: &[SlotSpec] = &[MODEL_SLOT];
 
 const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "nvfp4",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
+    weights_output("fp8"),
+    weights_output("int8"),
+    weights_output("nvfp4"),
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
@@ -218,7 +129,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<GenerateTurboInput>(OutputKind::Image)
-        .with_slots(GENERATE_TURBO_SLOTS)
+        .with_slots(GENERATE_SLOTS)
         .with_module("flux_2")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
@@ -230,13 +141,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("image")
         .with_tool("FLUX.2 Klein", "image")
         .with_result_json(IMAGE_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
     entrypoint_spec::<UpscaleInput>(OutputKind::Image)
         .with_slots(UPSCALE_SLOTS)
         .with_module("flux_2")
@@ -260,8 +165,8 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                 summary: Some("Fast flow-matching photorealistic and artistic image generation and reference editing with FLUX.2 Klein."),
                 capabilities: &["t2i", "edit", "ref"],
                 styles: &["realistic", "cinematic", "illustration", "editorial"],
-                rules: "You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).\nWrite crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.\nWhen reference images are attached, cite EVERY attached image naturally as `image 1`, `image 2`, ... (NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt, and NEVER invent unrequested clothing, outfits, props, or unsolicited text labels/captions.\nNever add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.",
-                edit_rules: Some("You are an image-editing prompt writer for modern flow-matching and diffusion image models (FLUX.2, FLUX.2-Klein, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).\nWrite a crisp, direct, concise single-paragraph editing instruction (typically 1-3 tight sentences — never bloated prose or a multi-paragraph scene essay):\n1. Cite EVERY attached image naturally as `image 1`, `image 2`, ... (with `image 1` as the edited target; NEVER emit `<image1>`, `<Picture 1>`, or raw Cozy `<name>` / `<edit:name>` tokens, and NEVER drop `image 2`, `image 3`, etc.). Visually compare attached images FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across images 1, 2, and 3`) rather than splitting into multiple people or fabricating attribute transfers. Lead directly with the requested edit in concrete visual terms (target element, new material/color/action, lighting integration) and briefly state what remains unchanged (subject identity, pose, framing, untouched background and lighting).\n2. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.\n3. For text edits, quote the new text verbatim without echoing the replaced old wording as present in the image. Focus strictly on the requested edit and what to preserve — NEVER invent extraneous scene clutter, unrequested clothing/outfits, accessories, unrequested props, unsolicited signage, unsolicited text labels/captions, or empty buzzwords ('8k', 'masterpiece').\n4. Medium / style conversion & pose-only references: when the draft asks to change the visual medium (e.g., \"make it realistic\", \"real photo\", \"live action\", or the reverse), describe the finished result explicitly in the requested medium (for photorealism: a candid real-world camera photograph with natural skin texture, authentic fabrics, and physical lighting — explicitly NOT anime, an illustration, a 3D render, or CGI), list what stays (subject identity, pose, expression, clothing, framing, setting), and NEVER carry over or lock the source image’s original medium. When a picture is used solely as a pose or composition guide, explicitly state that `image N` is used ONLY as a pose/composition guide and forbid copying its drawing/rendering style, clothing, background, or face. Output only the prompt text."),
+                rules: NATURAL_VISUAL_RULES,
+                edit_rules: Some(NATURAL_VISUAL_EDIT_RULES),
                 ref_template: None,
                 t2v_template: None,
                 output: "text",
@@ -290,174 +195,66 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "dev_fp8",
-        lane: "fp8",
-        export: "DEV_FP8",
-        fingerprint: "sha256:1b212842ce7a1431bed5a326777e4f036de6fc2daa64791563223077384ba0c6",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "dev_int8",
-        lane: "int8",
-        export: "DEV_INT8",
-        fingerprint: "sha256:69654e832f45aab29e417ca89db9b88dda78fbbc3b71d399e187941e17a0d137",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "dev_nvfp4",
-        lane: "nvfp4",
-        export: "DEV_NVFP4",
-        fingerprint: "sha256:1e45f49457db329512c843c0388b1a738ac01ce8c1aa35400136a710008e386f",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.language_model.model.layers.*_proj.weight", "text_encoder.language_model.lm_head.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-                ("transformer.transformer_blocks.*.attn.add_*_proj.weight", "int8.convrot"),
-                ("transformer.transformer_blocks.*.attn.to_add_out.weight", "int8.convrot"),
-                ("transformer.*blocks.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "klein_fp8",
-        lane: "fp8",
-        export: "KLEIN_FP8",
-        fingerprint: "sha256:3f3dd12b21e5e68e2b611ddd9b4cc1b2da9f6d94e79fb6e022f345176190bb72",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "klein_int8",
-        lane: "int8",
-        export: "KLEIN_INT8",
-        fingerprint: "sha256:d62afb07d7277fc4c6af69b3b354700578f44a63baa91fd2b3a1976471f8f03f",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "klein_nvfp4",
-        lane: "nvfp4",
-        export: "KLEIN_NVFP4",
-        fingerprint: "sha256:6dae0e34c33882951e97fcb7197dfbde8c19ebb203a918fd118dbb8f3fd2dd58",
-        calibrate: None,
-        model_class: "Flux2",
-        component_use: &[
-            ("decode", &["vae"]),
-            ("denoise", &["transformer"]),
-            ("encode", &["text_encoder"]),
-            ("encode_references", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.*blocks.*.attn.to_*.weight", "transformer.*blocks.*.attn.add_*_proj.weight", "transformer.*blocks.*.ff*.linear_*.weight", "text_encoder.model.layers.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-                ("transformer.transformer_blocks.*.attn.add_*_proj.weight", "int8.convrot"),
-                ("transformer.transformer_blocks.*.attn.to_add_out.weight", "int8.convrot"),
-                ("transformer.*blocks.*", "nvfp4"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
+const DEV_INCLUDE: &[&str] = &[
+    "transformer.*blocks.*.attn.to_*.weight",
+    "transformer.*blocks.*.attn.add_*_proj.weight",
+    "transformer.*blocks.*.ff*.linear_*.weight",
+    "text_encoder.language_model.model.layers.*_proj.weight",
+    "text_encoder.language_model.lm_head.weight",
 ];
 
-const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
-    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
-    RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
+const KLEIN_INCLUDE: &[&str] = &[
+    "transformer.*blocks.*.attn.to_*.weight",
+    "transformer.*blocks.*.attn.add_*_proj.weight",
+    "transformer.*blocks.*.ff*.linear_*.weight",
+    "text_encoder.model.layers.*_proj.weight",
+];
+
+const TE_Q8_ENCODINGS: &[(&str, &str)] = &[("text_encoder.*", "ggml.q8_0")];
+const NVFP4_ENCODINGS: &[(&str, &str)] = &[
+    ("text_encoder.*", "ggml.q8_0"),
+    ("transformer.transformer_blocks.*.attn.add_*_proj.weight", "int8.convrot"),
+    ("transformer.transformer_blocks.*.attn.to_add_out.weight", "int8.convrot"),
+    ("transformer.*blocks.*", "nvfp4"),
+];
+
+const fn flux2_recipe(
+    name: &'static str,
+    lane: &'static str,
+    export: &'static str,
+    fingerprint: &'static str,
+    encoding: &'static str,
+    include: &'static [&'static str],
+    encodings: &'static [(&'static str, &'static str)],
+) -> RecipeSpec {
+    RecipeSpec {
+        name,
+        lane,
+        export,
+        fingerprint,
+        calibrate: None,
+        model_class: "Flux2",
+        component_use: FLUX2_COMPONENT_USE,
+        plan: QuantizePlanSpec {
+            kind: "quantization",
+            encoding,
+            components: &["transformer", "text_encoder"],
+            include,
+            exclude: GGML_DEFAULT_EXCLUDES,
+            encodings,
+            output_precision: Some("preserve"),
+            hook: None,
+        },
+    }
+}
+
+const RECIPES: &[RecipeSpec] = &[
+    flux2_recipe("dev_fp8", "fp8", "DEV_FP8", "sha256:1b212842ce7a1431bed5a326777e4f036de6fc2daa64791563223077384ba0c6", "fp8.rowwise", DEV_INCLUDE, TE_Q8_ENCODINGS),
+    flux2_recipe("dev_int8", "int8", "DEV_INT8", "sha256:69654e832f45aab29e417ca89db9b88dda78fbbc3b71d399e187941e17a0d137", "int8.convrot", DEV_INCLUDE, TE_Q8_ENCODINGS),
+    flux2_recipe("dev_nvfp4", "nvfp4", "DEV_NVFP4", "sha256:1e45f49457db329512c843c0388b1a738ac01ce8c1aa35400136a710008e386f", "int8.convrot", DEV_INCLUDE, NVFP4_ENCODINGS),
+    flux2_recipe("klein_fp8", "fp8", "KLEIN_FP8", "sha256:3f3dd12b21e5e68e2b611ddd9b4cc1b2da9f6d94e79fb6e022f345176190bb72", "fp8.rowwise", KLEIN_INCLUDE, TE_Q8_ENCODINGS),
+    flux2_recipe("klein_int8", "int8", "KLEIN_INT8", "sha256:d62afb07d7277fc4c6af69b3b354700578f44a63baa91fd2b3a1976471f8f03f", "int8.convrot", KLEIN_INCLUDE, TE_Q8_ENCODINGS),
+    flux2_recipe("klein_nvfp4", "nvfp4", "KLEIN_NVFP4", "sha256:6dae0e34c33882951e97fcb7197dfbde8c19ebb203a918fd118dbb8f3fd2dd58", "int8.convrot", KLEIN_INCLUDE, NVFP4_ENCODINGS),
 ];
 
 /// Canonical specification for `_/flux-2`.
@@ -485,5 +282,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: None,
     recipes: RECIPES,
-    retired_fields: RETIRED_FIELDS,
+    retired_fields: RETIRED_INSTRUCTIONS_KEEP_UNCHANGED,
 };

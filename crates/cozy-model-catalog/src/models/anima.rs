@@ -1,9 +1,19 @@
 //! Built-in model specification for `_/anima`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{
+    AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind,
+    PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec,
+    RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind,
+    SlotSpec, StagedMedia, entrypoint_spec,
+};
 use serde_json::Value;
 
-use crate::shared::{GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::{
+    FP8_INT8_WEIGHTS_OUTPUTS, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON, OPT_FLOAT_TYPE_JSON,
+    OPT_INT_TYPE_JSON, RATIO_16_EXTRA_JSON, quantize_entrypoint,
+};
+
+const ANIMA_CONTROL_TYPE_JSON: &str = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"inpaint\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}";
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Anima Base 1.0 image, as a WebP: from words, an inpaint control map, or a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "strength" => "Use `denoise` instead of `strength`."))]
@@ -11,18 +21,18 @@ pub struct GenerateInput {
     #[cozy(default = "")]
     pub prompt: String,
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(gt = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
     pub denoise: f64,
-    #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"inpaint\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
+    #[cozy(default, type_json = ANIMA_CONTROL_TYPE_JSON)]
     pub control: Vec<Value>,
-    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = OPT_INT_TYPE_JSON)]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = OPT_FLOAT_TYPE_JSON)]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -45,9 +55,9 @@ pub struct ImageInput {
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced)]
     pub denoise: f64,
-    #[cozy(default, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"name\":\"kind\",\"type\":{\"literal\":[\"inpaint\"]}},{\"constraints\":{\"ge\":0,\"le\":2},\"default\":1,\"name\":\"strength\",\"type\":\"float\",\"wire\":\"optional\"}]}}")]
+    #[cozy(default, type_json = ANIMA_CONTROL_TYPE_JSON)]
     pub control: Vec<Value>,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
+    #[cozy(extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choices("1", "2.25", "4"), default = "4", extra_json = "{\"options\":{\"1\":\"1 MP\",\"2.25\":\"2.25 MP\",\"4\":\"4 MP\"}}")]
     pub megapixels: String,
@@ -57,17 +67,19 @@ pub struct ImageInput {
     pub mask: Option<StagedMedia>,
 }
 
-const GENERATE_SLOTS: &[SlotSpec] = &[
+const ANIMA_COMPONENT_USE: &[(&str, &[&str])] = &[
+    ("latents", &["vae"]),
+    ("render", &["text_conditioner", "text_encoder", "transformer", "vae"]),
+];
+
+const SLOTS: &[SlotSpec] = &[
     SlotSpec {
         name: "model",
         kind: SlotKind::Checkpoint,
         required: true,
         default_ref: Some("circlestone-labs/anima@1.0.0"),
         class: Some("AnimaModel"),
-        component_use: &[
-            ("latents", &["vae"]),
-            ("render", &["text_conditioner", "text_encoder", "transformer", "vae"]),
-        ],
+        component_use: ANIMA_COMPONENT_USE,
         loras: Some(&["text_conditioner", "transformer"]),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
@@ -79,86 +91,30 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         default_ref: Some("kohya-ss/lllite-inpainting@0.1.0"),
         class: Some("LLLite"),
         components: &["model"],
-        component_use: &[
-            ("armed", &["model"]),
-            ("condition", &["model"]),
-        ],
+        component_use: &[("armed", &["model"]), ("condition", &["model"])],
         loras: Some(&[]),
         needs: Some("request.control.exists(c, c.strength > 0 && c.kind == \"inpaint\")"),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY
-    },
-];
-
-const IMAGE_SLOTS: &[SlotSpec] = &[
-    SlotSpec {
-        name: "model",
-        kind: SlotKind::Checkpoint,
-        required: true,
-        default_ref: Some("circlestone-labs/anima@1.0.0"),
-        class: Some("AnimaModel"),
-        component_use: &[
-            ("latents", &["vae"]),
-            ("render", &["text_conditioner", "text_encoder", "transformer", "vae"]),
-        ],
-        loras: Some(&["text_conditioner", "transformer"]),
-        encoded_leaves: Some("accept"),
-        ..SlotSpec::EMPTY
-    },
-    SlotSpec {
-        name: "inpaint",
-        kind: SlotKind::ControlNet,
-        required: false,
-        default_ref: Some("kohya-ss/lllite-inpainting@0.1.0"),
-        class: Some("LLLite"),
-        components: &["model"],
-        component_use: &[
-            ("armed", &["model"]),
-            ("condition", &["model"]),
-        ],
-        loras: Some(&[]),
-        needs: Some("request.control.exists(c, c.strength > 0 && c.kind == \"inpaint\")"),
-        min_bits: Some(16),
-        encoded_leaves: Some("refuse"),
-        ..SlotSpec::EMPTY
-    },
-];
-
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
     },
 ];
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
-        .with_slots(GENERATE_SLOTS)
+        .with_slots(SLOTS)
         .with_module("anima")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
-        .with_slots(IMAGE_SLOTS)
+        .with_slots(SLOTS)
         .with_module("anima")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
         .with_tool("Image", "image")
         .with_result_json(IMAGE_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    quantize_entrypoint(FP8_INT8_WEIGHTS_OUTPUTS),
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -214,10 +170,7 @@ const RECIPES: &[RecipeSpec] = &[
         fingerprint: "sha256:21f31dbda0a9da110d6dad86ef394ce8cdaa22d162ed6bc0b8ca38591af6c72d",
         calibrate: None,
         model_class: "AnimaModel",
-        component_use: &[
-            ("latents", &["vae"]),
-            ("render", &["text_conditioner", "text_encoder", "transformer", "vae"]),
-        ],
+        component_use: ANIMA_COMPONENT_USE,
         plan: QuantizePlanSpec {
             kind: "quantization",
             encoding: "fp8.rowwise",
@@ -236,19 +189,20 @@ const RECIPES: &[RecipeSpec] = &[
         fingerprint: "sha256:ec83b781c9bf0690c27fb502530a8c04fd59f41bdc53791f50d2d53c115226a2",
         calibrate: None,
         model_class: "AnimaModel",
-        component_use: &[
-            ("latents", &["vae"]),
-            ("render", &["text_conditioner", "text_encoder", "transformer", "vae"]),
-        ],
+        component_use: ANIMA_COMPONENT_USE,
         plan: QuantizePlanSpec {
             kind: "quantization",
             encoding: "int8.convrot",
             components: &["transformer", "text_encoder"],
-            include: &["transformer.transformer_blocks.*.attn[12].to_[qkv].weight", "transformer.transformer_blocks.*.attn[12].to_out.0.weight", "transformer.transformer_blocks.*.ff.net.*weight", "text_encoder.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.layers.*.mlp.*_proj.weight"],
-            exclude: GGML_DEFAULT_EXCLUDES,
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
+            include: &[
+                "transformer.transformer_blocks.*.attn[12].to_[qkv].weight",
+                "transformer.transformer_blocks.*.attn[12].to_out.0.weight",
+                "transformer.transformer_blocks.*.ff.net.*weight",
+                "text_encoder.layers.*.self_attn.[qkvo]_proj.weight",
+                "text_encoder.layers.*.mlp.*_proj.weight",
             ],
+            exclude: GGML_DEFAULT_EXCLUDES,
+            encodings: &[("text_encoder.*", "ggml.q8_0")],
             output_precision: Some("preserve"),
             hook: None,
         },
@@ -273,7 +227,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     family: "anima",
     application: "anima:app",
     entrypoints: ENTRYPOINTS,
-    slots: GENERATE_SLOTS,
+    slots: SLOTS,
     parallel_degrees: &[1],
     canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 4.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
