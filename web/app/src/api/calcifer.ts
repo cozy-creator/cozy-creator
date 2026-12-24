@@ -3393,10 +3393,6 @@ agreed?: Agreed | null,
  */
 stays?: boolean,
 /**
- * Prompt enhancer: only `"off"` so far, as a direct run sends its prompt as written (cl-1425).
- */
-rewriter?: string | null,
-/**
  * Shorthand per-run opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).
  */
 no_enhance?: boolean,

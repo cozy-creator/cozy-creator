@@ -124,7 +124,6 @@ crates/cli/src/update.rs | offer | tokio::timeout | 3s | a | best-effort daily C
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case | timeout | timeout | b | caller-configured cozy-eval fal.ai HTTP request timeout
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case#2 | timeout | dl_timeout | b | caller-configured cozy-eval fal.ai media download timeout
 crates/cozy-eval/src/bench/runners.rs | PromptRewriter::connect | timeout | timeout | b | caller-configured cozy-eval Calcifer scratch project open timeout
-crates/cozy-eval/src/bench/runners.rs | PromptRewriter::rewrite | timeout | timeout | b | caller-configured cozy-eval Calcifer prompt rewrite SSE timeout
 crates/cozy-eval/src/bench/serve.rs | handle_connection | tokio::timeout | 10s | a | per-connection HTTP request read silence bound for local cozy-eval report server
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | elapsed_cmp | 250ms | n | liveness sampling cadence while running ffprobe/ffmpeg metric helper
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
@@ -132,7 +131,7 @@ crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#2 | recv_timeout | 2s |
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#3 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#4 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/vlm_judge.rs | HttpVlmJudge::complete | timeout | timeout | b | cozy-eval VLM judge HTTP request timeout (120 s per call)
-crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_arm3_box_scoped_with_rewriter | instant_deadline | timeout_secs | b | caller-configured cozy-eval prompt rewriter budget
+crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_box | instant_deadline | timeout_secs | b | caller-configured cozy-eval box render budget
 crates/cozy-eval/src/prompt_expander.rs | build_calcifer_http_client | timeout | timeout | b | caller-configured cozy-eval Calcifer HTTP client timeout
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | elapsed_cmp | 250ms | n | liveness sampling cadence while running eval command
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | recv_timeout | 2s | e | pipe drain grace after eval command exits

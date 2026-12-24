@@ -481,13 +481,11 @@ fn new_idempotency_key() -> String {
 
 #[derive(Debug, Default)]
 struct SseFrame {
-    event: Option<String>,
     data: String,
 }
 
 struct SseParser {
     buffer: String,
-    event: Option<String>,
     data_lines: Vec<String>,
 }
 
@@ -495,7 +493,6 @@ impl SseParser {
     fn new() -> Self {
         Self {
             buffer: String::new(),
-            event: None,
             data_lines: Vec::new(),
         }
     }
@@ -539,21 +536,17 @@ impl SseParser {
             Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
             None => (line, ""),
         };
-        match field {
-            "event" => self.event = Some(raw_val.to_owned()),
-            "data" => self.data_lines.push(raw_val.to_owned()),
-            _ => {}
+        if field == "data" {
+            self.data_lines.push(raw_val.to_owned());
         }
         None
     }
 
     fn flush(&mut self) -> Option<SseFrame> {
         if self.data_lines.is_empty() {
-            self.event = None;
             return None;
         }
         let frame = SseFrame {
-            event: self.event.take(),
             data: self.data_lines.join("\n"),
         };
         self.data_lines.clear();
@@ -1067,87 +1060,9 @@ impl NativeBackend {
         })
     }
 
-    pub(crate) async fn rewrite(&self, req: RewriteRequest) -> Result<RewriteResponse, CozyError> {
-        let project = self.resolve_project(true).await?.ok_or_else(|| {
-            CozyError::validation(
-                "project_required",
-                "prompt rewriting requires a Cozy project; set COZY_PROJECT or ClientConfig::with_project",
-            )
-        })?;
-        let mut payload = Map::new();
-        payload.insert("prompt".into(), Value::String(req.prompt));
-        if !req.model.trim().is_empty() {
-            let norm = normalize_target(&req.model)?;
-            payload.insert("tool".into(), Value::String(norm.clone()));
-            payload.insert("model".into(), Value::String(norm));
-        }
-        if let Some(mode) = req.mode {
-            payload.insert("mode".into(), Value::String(mode));
-        }
-        if let Some(ar) = req.aspect_ratio {
-            payload.insert("aspect_ratio".into(), Value::String(ar));
-        }
-        if let Some(dialect) = req.dialect {
-            payload.insert("dialect".into(), Value::String(dialect));
-        }
-        if let Some(style) = req.style {
-            payload.insert("style".into(), Value::String(style));
-        }
-
-        let path = format!("/v1/projects/{}/rewrite", encode_segment(&project));
-        let resp = self
-            .send_checked(
-                self.http
-                    .post(self.url(&path))
-                    .header(ACCEPT, "text/event-stream, application/json")
-                    .json(&Value::Object(payload)),
-                "POST",
-                &path,
-            )
-            .await?;
-
-        let ct = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if ct.contains("text/event-stream") {
-            let mut pos = String::new();
-            let mut neg = String::new();
-            let mut done: Option<Value> = None;
-            let mut parser = SseParser::new();
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| {
-                    CozyError::unavailable(
-                        "stream_interrupted",
-                        format!("rewrite SSE error: {e}"),
-                        true,
-                    )
-                })?;
-                for frame in parser.push_bytes(&bytes) {
-                    apply_rewrite_frame(&frame, &mut pos, &mut neg, &mut done)?;
-                }
-            }
-            for frame in parser.finish() {
-                apply_rewrite_frame(&frame, &mut pos, &mut neg, &mut done)?;
-            }
-            if let Some(val) = done {
-                return Ok(decode_rewrite_response(&val, &req.model));
-            }
-            return Ok(RewriteResponse {
-                prompt: pos,
-                negative_prompt: (!neg.is_empty()).then_some(neg),
-                model: req.model,
-            });
-        }
-
-        let val: Value = resp.json().await.map_err(|e| {
-            CozyError::validation("invalid_response", format!("POST {path} invalid JSON: {e}"))
-        })?;
-        Ok(decode_rewrite_response(&val, &req.model))
+    /// As in a workflow on a machine (`WorkflowDispatcher::rewrite`): a prompt is rewritten in its box, and here there is none.
+    pub(crate) async fn rewrite(&self, _req: RewriteRequest) -> Result<RewriteResponse, CozyError> {
+        Err(CozyError::host("unsupported", "only a render of a box rewrites a prompt; write the full prompt in the request", false))
     }
 
     pub(crate) fn memo_get(&self, key: &str) -> Result<Option<Vec<u8>>, CozyError> {
@@ -1634,67 +1549,3 @@ fn apply_run_sse_frame(
     Ok(())
 }
 
-fn apply_rewrite_frame(
-    frame: &SseFrame,
-    pos: &mut String,
-    neg: &mut String,
-    done: &mut Option<Value>,
-) -> Result<(), CozyError> {
-    if frame.data.trim().is_empty() {
-        return Ok(());
-    }
-    let val: Value = serde_json::from_str(&frame.data).map_err(|e| {
-        CozyError::validation(
-            "invalid_sse_event",
-            format!("malformed rewrite SSE JSON: {e}"),
-        )
-    })?;
-    if frame.event.as_deref() == Some("error") {
-        let code = val
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("rewrite_failed");
-        let msg = val
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("prompt rewrite failed");
-        return Err(CozyError::host(code, msg, false));
-    }
-    if frame.event.as_deref() == Some("done") {
-        *done = Some(val);
-    } else {
-        if let Some(d) = val.get("delta").and_then(Value::as_str) {
-            pos.push_str(d);
-        }
-        if let Some(nd) = val.get("negative_delta").and_then(Value::as_str) {
-            neg.push_str(nd);
-        }
-    }
-    Ok(())
-}
-
-fn decode_rewrite_response(val: &Value, fallback_model: &str) -> RewriteResponse {
-    let prompt = val
-        .get("prompt")
-        .or_else(|| val.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let negative_prompt = val
-        .get("negative_prompt")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let model = val
-        .get("model")
-        .or_else(|| val.get("model_key"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_model)
-        .to_owned();
-    RewriteResponse {
-        prompt,
-        negative_prompt,
-        model,
-    }
-}

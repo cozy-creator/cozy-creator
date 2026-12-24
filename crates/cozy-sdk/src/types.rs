@@ -510,8 +510,7 @@ pub struct LlmResponse {
     pub finish_reason: Option<String>,
 }
 
-/// Prompt rewrite request matching `cozy:workflow/host@0.2.0.rewrite-request` and
-/// `POST /v1/projects/{id}/rewrite`.
+/// Prompt rewrite request matching `cozy:workflow/host@0.2.0.rewrite-request`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewriteRequest {
     pub prompt: String,
