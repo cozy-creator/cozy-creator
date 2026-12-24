@@ -17,6 +17,9 @@ pub const ALL_TARGETS: &[&str] = &[
     "anima/image",
     "anima/quantize",
     "birefnet/remove_background",
+    "character/crop",
+    "character/look",
+    "character/prepare",
     "face-identity/extract_faces",
     "face-identity/refine_faces",
     "face-identity/swap_face",
@@ -133,6 +136,24 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "birefnet/remove_background",
         package: "birefnet",
         function: "remove_background",
+        internal: false,
+    },
+    TargetSpec {
+        target: "character/crop",
+        package: "character",
+        function: "crop",
+        internal: true,
+    },
+    TargetSpec {
+        target: "character/look",
+        package: "character",
+        function: "look",
+        internal: false,
+    },
+    TargetSpec {
+        target: "character/prepare",
+        package: "character",
+        function: "prepare",
         internal: false,
     },
     TargetSpec {
@@ -702,6 +723,14 @@ pub mod anima {
 pub mod birefnet {
     pub const PACKAGE: &str = "birefnet";
     pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
+}
+
+/// Canonical endpoint targets for `_/character`.
+pub mod character {
+    pub const PACKAGE: &str = "character";
+    pub const CROP: &str = "character/crop";
+    pub const LOOK: &str = "character/look";
+    pub const PREPARE: &str = "character/prepare";
 }
 
 /// Canonical endpoint targets for `_/face-identity`.

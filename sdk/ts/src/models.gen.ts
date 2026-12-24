@@ -54,6 +54,9 @@ export type ModelTarget =
   | "anima/image"
   | "anima/quantize"
   | "birefnet/remove_background"
+  | "character/crop"
+  | "character/look"
+  | "character/prepare"
   | "face-identity/extract_faces"
   | "face-identity/refine_faces"
   | "face-identity/swap_face"
@@ -155,6 +158,11 @@ export const MODEL_TARGETS = {
   },
   birefnet: {
     remove_background: "birefnet/remove_background",
+  },
+  character: {
+    crop: "character/crop",
+    look: "character/look",
+    prepare: "character/prepare",
   },
   face_identity: {
     extract_faces: "face-identity/extract_faces",
@@ -341,6 +349,39 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     summary: "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG.",
     runtime: "strassen",
     output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "character/crop": {
+    target: "character/crop",
+    package: "character",
+    function: "crop",
+    title: "Character",
+    summary: "Extract a rectangle from the original image as an image artifact.",
+    runtime: "strassen",
+    output: "image",
+    internal: true,
+    aliases: [],
+  },
+  "character/look": {
+    target: "character/look",
+    package: "character",
+    function: "look",
+    title: "Character",
+    summary: "Edit an approved character sheet to give the same person a new outfit.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: [],
+  },
+  "character/prepare": {
+    target: "character/prepare",
+    package: "character",
+    function: "prepare",
+    title: "Character",
+    summary: "Build a turnaround, expression sheet and description from photos of one person.",
+    runtime: "strassen",
+    output: "multi",
     internal: false,
     aliases: [],
   },
@@ -1380,6 +1421,29 @@ export interface BirefnetRemoveBackgroundRequest {
   image: ModelMediaInput;
   output_mode?: "rgba" | "white" | "mask";
   output_format?: "webp" | "png";
+}
+
+/** Request payload for `character/crop` [internal]: Extract a rectangle from the original image as an image artifact. */
+export interface CharacterCropRequest {
+  image: ModelMediaInput;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit. */
+export interface CharacterLookRequest {
+  body: ModelMediaInput;
+  face: ModelMediaInput;
+  instruction: string;
+  seed?: number | null;
+}
+
+/** Request payload for `character/prepare`: Build a turnaround, expression sheet and description from photos of one person. */
+export interface CharacterPrepareRequest {
+  images: ModelMediaInput[];
+  seed?: number | null;
 }
 
 /** Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits. */
@@ -2471,6 +2535,9 @@ export interface ModelRequestMap {
   "anima/image": AnimaImageRequest;
   "anima/quantize": AnimaQuantizeRequest;
   "birefnet/remove_background": BirefnetRemoveBackgroundRequest;
+  "character/crop": CharacterCropRequest;
+  "character/look": CharacterLookRequest;
+  "character/prepare": CharacterPrepareRequest;
   "face-identity/extract_faces": FaceIdentityExtractFacesRequest;
   "face-identity/refine_faces": FaceIdentityRefineFacesRequest;
   "face-identity/swap_face": FaceIdentitySwapFaceRequest;
@@ -2609,6 +2676,11 @@ export interface CozyModels {
   };
   readonly birefnet: {
     readonly remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
+  readonly character: {
+    readonly crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly prepare: <TJson = JsonValue>(input: CharacterPrepareRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly face_identity: {
     readonly extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2762,6 +2834,11 @@ export function createModels(client: CozyClient): CozyModels {
     },
     birefnet: {
       remove_background: <TJson = JsonValue>(input: BirefnetRemoveBackgroundRequest, options?: ModelCallOptions) => client.run<TJson>("birefnet/remove_background", { ...options, input: toRawInput(input) }),
+    },
+    character: {
+      crop: <TJson = JsonValue>(input: CharacterCropRequest, options?: ModelCallOptions) => client.run<TJson>("character/crop", { ...options, input: toRawInput(input) }),
+      look: <TJson = JsonValue>(input: CharacterLookRequest, options?: ModelCallOptions) => client.run<TJson>("character/look", { ...options, input: toRawInput(input) }),
+      prepare: <TJson = JsonValue>(input: CharacterPrepareRequest, options?: ModelCallOptions) => client.run<TJson>("character/prepare", { ...options, input: toRawInput(input) }),
     },
     face_identity: {
       extract_faces: <TJson = JsonValue>(input: FaceIdentityExtractFacesRequest, options?: ModelCallOptions) => client.run<TJson>("face-identity/extract_faces", { ...options, input: toRawInput(input) }),

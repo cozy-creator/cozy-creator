@@ -76,6 +76,7 @@ async fn draw(
     images: &[String],
     text: &str,
     seed: Option<u64>,
+    ratio: &str,
     edit: bool,
 ) -> Result<Image> {
     let references: Vec<_> = images
@@ -90,7 +91,7 @@ async fn draw(
         .collect();
     let input = ImageInput::from_wire_value(json!({
         "prompt": { "text": text, "references": references },
-        "aspect_ratio":"1:1", "megapixels":4.0, "seed":seed
+        "aspect_ratio":ratio, "megapixels":4.0, "seed":seed
     }))
     .map_err(invalid)?;
     req.spawn(qwen_image_2::IMAGE, input).await
@@ -120,6 +121,7 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
         &[photos.wide.clone(), head.clone()],
         TURNAROUND,
         input.seed,
+        "1:1",
         false,
     )
     .await?;
@@ -146,8 +148,9 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let face = draw(
         req,
         &views,
-        &format!("{PORTRAITS} {poses}{QUADRANTS}"),
+        &format!("{PORTRAITS} {poses}"),
         input.seed,
+        "3:2",
         false,
     )
     .await?;
@@ -185,6 +188,7 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
         &[body.staged_ref(), face.staged_ref()],
         &text,
         input.seed,
+        "1:1",
         true,
     )
     .await
@@ -212,8 +216,6 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
 
 const TURNAROUND: &str = "Studio catalog photograph. Two head-to-toe views of exactly one adult in a single seamless picture, facing the lens at left and directly away at right. The person at left stands square to camera, head upright and level, eyes straight at lens, relaxed cheeks, closed lips at rest. Both hands open, arms a little clear of the sides, feet shoulder width, both soles on the same ground. Both bodies the same height. The head detail in <image2> shows this person's identity. Copy their actual facial proportions, skin texture, hairline, color and age. Take their clothing and build from <image1>. Pose them afresh, remove props and scenery, create a light gray photo studio with soft even light. Full shoes and top of head visible. No extra figures, details, lettering or borders.";
 
-const PORTRAITS: &str = "One person, four separate studio head-and-shoulders photographs. Silent contact print of exactly two rows and two columns. Use <image1> for precise facial likeness, the last reference for appearance. Match the identity, ears, nose, visible tooth spacing, age, natural skin texture and hairstyle in all four views. Show the full hair, neck and clothed shoulders in each photo. Even light, plain neutral gray background, no text, props or borders.";
-
-const QUADRANTS: &str = "Top left: relaxed face directly toward camera, lips together. Top right: strict 90-degree side profile facing right, one eye visible, the nose in silhouette, lips still closed. Bottom left: directly facing camera showing the person's characteristic broad toothy smile. Bottom right: the exact same smile with teeth still visible at a three-quarter angle.";
+const PORTRAITS: &str = "Two equal studio portraits of one person side by side in a single horizontal image. Both portraits face the camera directly with a level head, the same scale, even lighting and a plain light gray background. Use <image1> for precise identity and the last picture for appearance. Keep the entire hair, chin, neck and clothed shoulders visible on both sides. Match the person's age, skin texture, natural asymmetry and visible tooth spacing. Left portrait has a relaxed neutral face with lips together. Right portrait has the person's natural broad smile with teeth visible and cheeks raised. Exactly two views. No extra faces, borders, words, props or profile views.";
 
 const DESCRIBE: &str = "These two reference sheets show one character. In under 65 words describe distinguishing facial features, hair, build and clothing for use in other scenes. Omit uncertain details, background, expression, poses, props and page layout. Plain prose only.";
