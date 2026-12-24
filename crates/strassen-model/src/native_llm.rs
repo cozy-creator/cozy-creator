@@ -35,6 +35,10 @@ pub use crate::llm_arch::{
     register_global_prompt_asset_loader, with_global_llm_arch_registry,
 };
 
+/// The key by which every config handed to an [`LlmArchSpec`] says which form the weights' values have: true for
+/// llama.cpp's converter's (`tensorfs::format::Component::gguf_values`), false for Hugging Face's.
+pub const GGUF_VALUES: &str = "cozy_gguf_canonical";
+
 /// Summary returned after mounting a native LLM / text-encoder checkpoint into a
 /// [`CheckpointWeightStore`] slot.
 #[derive(Clone)]
@@ -50,7 +54,6 @@ pub struct MountedNativeLlm {
     pub hidden_size: usize,
     pub has_vision: bool,
     pub has_output_norm: bool,
-    pub uses_gguf_keys: bool,
     pub approx_weight_bytes: u64,
 }
 
@@ -63,7 +66,6 @@ impl std::fmt::Debug for MountedNativeLlm {
             .field("hidden_size", &self.hidden_size)
             .field("has_vision", &self.has_vision)
             .field("has_output_norm", &self.has_output_norm)
-            .field("uses_gguf_keys", &self.uses_gguf_keys)
             .field("approx_weight_bytes", &self.approx_weight_bytes)
             .finish()
     }
@@ -472,7 +474,7 @@ pub fn gguf_kv_json_to_common_hf_json(raw: &Json) -> Result<Json> {
         obj.get(&format!("{arch}.{suffix}")).and_then(Json::as_f64)
     };
     let mut out = serde_json::Map::new();
-    out.insert("cozy_gguf_canonical".into(), Json::Bool(true));
+    out.insert(GGUF_VALUES.into(), Json::Bool(true));
     out.insert("model_type".into(), Json::String(arch.to_owned()));
     // `block_count` counts the MTP head's layers too.
     let mtp_layers = get_u64("nextn_predict_layers").unwrap_or(0);
@@ -572,7 +574,7 @@ pub fn gguf_meta_to_common_hf_json(meta: &GgufMetadata) -> Result<Json> {
     )
     .map_err(|e| Error::Config(format!("parse synthesized GGUF config json: {e}")))?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("cozy_gguf_canonical".into(), Json::Bool(true));
+        obj.insert(GGUF_VALUES.into(), Json::Bool(true));
         if let Some(sections) = meta.rope_dimension_sections() {
             obj.insert(
                 "rope_scaling".into(),
@@ -1050,13 +1052,12 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     }
     validate_cozytensors_component_encodings(comp, headless)?;
 
-    let raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
+    let mut raw_cfg = resolve_cozytensors_raw_config(ckpt, comp)?;
     let spec = resolve_arch_spec_for_config(registry, ckpt, &raw_cfg, &comp.name)?;
-
-    let uses_gguf_keys = comp
-        .tensors
-        .iter()
-        .any(|t| t.key == "token_embd.weight" || t.key.starts_with("blk."));
+    let gguf_values = comp.gguf_values();
+    if let Some(config) = raw_cfg.as_object_mut() {
+        config.insert(GGUF_VALUES.into(), gguf_values.into());
+    }
 
     let approx_weight_bytes: u64 = comp
         .tensors
@@ -1074,7 +1075,14 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
     let key_map = spec.weight_key_map();
     let mut mount = CheckpointMount::new(slot, Arc::clone(ckpt), &comp.name);
     if let Some(mapper) = key_map {
-        mount = mount.with_key_map(mapper);
+        mount = mount.with_key_map(move |raw| {
+            let key = mapper(raw)?;
+            // `tfs import` calls a GGUF's `ssm_a`, which is `-exp(A_log)`, `A_log`.
+            match key.strip_suffix(".ssm_a_log") {
+                Some(block) if gguf_values => Some(format!("{block}.ssm_a")),
+                _ => Some(key),
+            }
+        });
     }
     if headless {
         mount = mount.without_lm_head();
@@ -1123,7 +1131,6 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
         raw_config: &raw_cfg,
         sibling_mmproj_json: sibling_mmproj_json.as_ref(),
         tokenizer: &tokenizer,
-        uses_gguf_keys,
     })?;
 
     let has_output_norm =
@@ -1141,7 +1148,6 @@ pub fn mount_cozytensors_llm_into_store_with_registry(
         has_vision: parsed.facts.has_vision,
         facts: parsed.facts,
         has_output_norm,
-        uses_gguf_keys,
         approx_weight_bytes,
     })
 }
@@ -1262,7 +1268,6 @@ pub fn mount_gguf_llm_into_store_with_registry(
         facts: parsed.facts,
         has_output_norm: store.contains(slot, "output_norm.weight")
             || store.contains(slot, "output_hc_norm.weight"),
-        uses_gguf_keys: true,
         approx_weight_bytes,
     })
 }

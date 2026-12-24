@@ -129,7 +129,6 @@ pub struct CozytensorsConfigCtx<'a> {
     pub raw_config: &'a Json,
     pub sibling_mmproj_json: Option<&'a Json>,
     pub tokenizer: &'a Tokenizer,
-    pub uses_gguf_keys: bool,
 }
 
 /// Read-only context passed to [`LlmArchSpec::parse_gguf_config`] at checkpoint mount time.

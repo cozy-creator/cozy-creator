@@ -39,7 +39,7 @@ use crate::common::{
     opt_u64_vec, opt_usize, opt_usize_vec, parse_hf_json_root, parse_max_position_embeddings,
     parse_mrope_sections, parse_mtp_draft_flag, parse_partial_rotary_dim, parse_rope_theta,
     parse_tie_word_embeddings, post_attn_norm_key, req_usize, resolve_lm_head_key, rms_norm_qwen,
-    rope_is_interleaved, swiglu_named,
+    rope_is_interleaved, says_gguf_values, swiglu_named,
 };
 use crate::qwen3_5::{Qwen35Config, gdn_body_with_gate, gated_full_attn_with_bias};
 
@@ -267,7 +267,7 @@ impl Qwen4Config {
             })
             .unwrap_or_default();
 
-        let is_gguf_synthesized = opt_bool(root_obj, "cozy_gguf_canonical").unwrap_or(false);
+        let gguf_values = says_gguf_values(root_obj);
         let delta_net_k_heads = opt_usize(text_obj, "linear_num_key_heads")
             .or_else(|| opt_usize(text_obj, "delta_net_k_heads"))
             .unwrap_or(heads);
@@ -385,10 +385,8 @@ impl Qwen4Config {
             mrope_sections: parse_mrope_sections(text_obj, default_mrope_11_11_10()),
             rope_theta: parse_rope_theta(text_obj, root_obj, 10_000_000.0),
             rms_norm_eps: opt_f32(text_obj, "rms_norm_eps").unwrap_or(1e-6),
-            zero_centered_rmsnorm: opt_bool(text_obj, "zero_centered_rmsnorm")
-                .unwrap_or(!is_gguf_synthesized),
-            gdn_repeat_interleave: opt_bool(text_obj, "gdn_repeat_interleave")
-                .unwrap_or(!is_gguf_synthesized),
+            zero_centered_rmsnorm: !gguf_values,
+            gdn_repeat_interleave: !gguf_values,
             conv_kernel: opt_usize(text_obj, "linear_conv_kernel_dim")
                 .or_else(|| opt_usize(text_obj, "conv_kernel"))
                 .unwrap_or(4),

@@ -195,6 +195,10 @@ pub fn inherit(child: &Header, checkpoint: &ObjectRef, base: &Header, from: BTre
                 gave.files.push(format!("{}/{}", own.name, theirs.config_name()));
             }
             for (name, object) in &theirs.assets {
+                // A GGUF's record is about its own tensors.
+                if source == 0 && crate::format::is_gguf_record(name) {
+                    continue;
+                }
                 if !own.assets.contains_key(name) && declared.config_file.as_deref() != Some(name.as_str()) {
                     declared.assets.insert(name.clone(), object.clone());
                     gave.files.push(format!("{}/{name}", own.name));

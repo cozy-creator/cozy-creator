@@ -6,7 +6,7 @@
 
 pub use cozytensors::format::{
     check, check_file, check_format, config_value, decode, deserialize_config, invalid, is_digest,
-    is_header, is_valid_arch, json, label, model_name, newest_by, newest_first, segment, tables,
+    is_gguf_record, is_header, is_valid_arch, json, label, model_name, newest_by, newest_first, segment, tables,
     tensor_key_matches_pattern, Body, ClassRef, Component, ComponentV2, Config, ConfigValue, Dtype,
     Encoding, Error, GlobalScale, GroupDescriptor, GroupKind, GroupMeta, Header, HeaderVersion,
     Location, Metadata, Model, NibbleOrder, ObjectRef, Part, PartBytes, Pipeline, Provenance,

@@ -11,8 +11,8 @@ use strassen::prelude::Lm;
 use strassen::tokenizer::Tokenizer;
 use strassen::{Error, Result};
 use strassen_model::native_llm::{
-    CozytensorsConfigCtx, GgufConfigCtx, LlmArchRegistry, LlmArchSpec, LlmSamplingDefaults,
-    MountedArchFacts, ParsedLlmConfig, compact_arch_tag, count_retained_layers,
+    CozytensorsConfigCtx, GGUF_VALUES, GgufConfigCtx, LlmArchRegistry, LlmArchSpec,
+    LlmSamplingDefaults, MountedArchFacts, ParsedLlmConfig, compact_arch_tag, count_retained_layers,
     extract_eos_token_ids, gguf_kv_json_to_common_hf_json, gguf_meta_to_common_hf_json,
     load_scoped_preprocessor_map, register_global_llm_archs, resolve_mtp_draft,
 };
@@ -398,7 +398,11 @@ fn cozytensors_hf_cfg_bytes(raw_cfg: &Json, enrich_qwen4: bool) -> Result<Vec<u8
 
 fn gguf_hf_cfg_bytes(ctx: &GgufConfigCtx<'_>, enrich_qwen4: bool) -> Result<Vec<u8>> {
     if let Some(bytes) = ctx.sibling_config_json {
-        return Ok(bytes.to_vec());
+        let mut config: serde_json::Map<String, Json> = serde_json::from_slice(bytes)
+            .map_err(|e| Error::Config(format!("config.json beside the GGUF: {e}")))?;
+        config.insert(GGUF_VALUES.into(), true.into());
+        return serde_json::to_vec(&config)
+            .map_err(|e| Error::Config(format!("serialize GGUF config json: {e}")));
     }
     let mut val = gguf_meta_to_common_hf_json(ctx.meta)?;
     if enrich_qwen4 {
@@ -442,11 +446,32 @@ impl<'a> ConfigSource<'a> {
             Self::Gguf(_) => &Json::Null,
         }
     }
-    fn uses_gguf_keys(self) -> bool {
-        match self {
-            Self::Cozy(c) => c.uses_gguf_keys,
-            Self::Gguf(_) => true,
+    /// Refuses a checkpoint whose norms aren't in the form it says: computed on, they give nonsense. In every Qwen3.5
+    /// to Qwen4 measured (cr-526) a trunk layer's Q norm averages 0.2 to 0.7 in Hugging Face's form, which is `w`, and
+    /// 1 more in llama.cpp's, `1 + w`.
+    fn check_norms(self, layers: usize, zero_centered: bool) -> Result<()> {
+        let (store, slot) = (self.store(), self.slot());
+        let Some(key) = (0..layers)
+            .map(|i| format!("blk.{i}.attn_q_norm.weight"))
+            .find(|key| store.contains(slot, key))
+        else {
+            return Ok(());
+        };
+        let norm = store
+            .read_f32(slot, &key)
+            .map_err(|e| Error::Weights(format!("read {key}: {e}")))?;
+        let mean = norm.iter().sum::<f32>() / norm.len().max(1) as f32;
+        if (mean < 0.95) == zero_centered {
+            return Ok(());
         }
+        let (holds, says) = if zero_centered {
+            ("1 + w, as llama.cpp's converter writes them", "nothing in the checkpoint says it came from a GGUF")
+        } else {
+            ("w, as Hugging Face stores them", "the checkpoint says its values are a GGUF's")
+        };
+        Err(Error::Weights(format!(
+            "{key} averages {mean:.2}, so the norms are {holds}, but {says}. Its answers would be wrong: import the original file again"
+        )))
     }
     fn hf_cfg_bytes(self, enrich_qwen4: bool) -> Result<Vec<u8>> {
         match self {
@@ -709,12 +734,9 @@ impl Qwen35ArchSpec {
         let hf_bytes = src.hf_cfg_bytes(false)?;
         let mut cfg = Qwen35Config::from_hf_config_json(&hf_bytes)
             .map_err(|e| Error::Config(e.to_string()))?;
-        if src.uses_gguf_keys() {
-            cfg.zero_centered_rmsnorm = false;
-            cfg.gdn_repeat_interleave = false;
-        }
         let declared = cfg.trunk_layers;
         let retained = src.retained_layers(declared);
+        src.check_norms(retained, cfg.zero_centered_rmsnorm)?;
         cfg.trunk_layers = retained;
         if cfg.layer_is_recurrent.len() > retained {
             cfg.layer_is_recurrent.truncate(retained);
@@ -809,12 +831,9 @@ impl Qwen4ArchSpec {
         let hf_bytes = src.hf_cfg_bytes(true)?;
         let mut cfg = Qwen4Config::from_hf_config_json(&hf_bytes)
             .map_err(|e| Error::Config(e.to_string()))?;
-        if src.uses_gguf_keys() {
-            cfg.zero_centered_rmsnorm = false;
-            cfg.gdn_repeat_interleave = false;
-        }
         let declared = cfg.trunk_layers;
         let retained = src.retained_layers(declared);
+        src.check_norms(retained, cfg.zero_centered_rmsnorm)?;
         cfg.trunk_layers = retained;
         if cfg.layer_is_recurrent.len() > retained {
             cfg.layer_is_recurrent.truncate(retained);

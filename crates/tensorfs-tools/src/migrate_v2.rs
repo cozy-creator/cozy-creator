@@ -847,7 +847,11 @@ fn migrate_component(
     let mut normalized_keys: Vec<String> = Vec::with_capacity(comp.tensors.len());
     let mut max_mode_block: Option<u32> = None;
     for (idx, t) in comp.tensors.iter().enumerate() {
-        let norm = normalize_key_for_arch(arch, &t.key);
+        let mut norm = normalize_key_for_arch(arch, &t.key);
+        // `tfs import` calls a GGUF's `ssm_a`, which is `-exp(A_log)`, `A_log`: it is folded below like any `ssm_a`.
+        if t.key.ends_with(".linear_attn.A_log") && comp.gguf_values() {
+            norm.truncate(norm.len() - "_log".len());
+        }
         if arch == COZY_ARCH_FLUX3_KLEIN_DIT {
             if let Some(bi) = flux3_mode_block_index(&norm) {
                 max_mode_block = Some(max_mode_block.map_or(bi, |m| m.max(bi)));
@@ -3287,6 +3291,7 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
         .or_else(|| gguf_f64("attention.layer_norm_rms_epsilon"))
         .unwrap_or(1e-6);
     let rope_theta = cfg_f64(text_cfg, &["rope_theta"])
+        .or_else(|| cfg_f64(text_cfg.get("rope_parameters")?.as_object()?, &["rope_theta"]))
         .or_else(|| gguf_f64("rope.freq_base"))
         .unwrap_or(1_000_000.0);
     let tie_word_embeddings = text_cfg
@@ -3310,9 +3315,7 @@ fn synth_qwen_lm_config(arch: &str, comp: &Component, raw: &Config) -> Config {
 
     let mut out = Config::new();
     out.insert("cozy_canonical".into(), json!(true));
-    if !gguf_arch.is_empty() {
-        out.insert("cozy_gguf_canonical".into(), json!(true));
-    }
+    out.insert("cozy_gguf_canonical".into(), json!(comp.gguf_values()));
     out.insert("model_type".into(), json!(model_type));
     if let Some(arches) = raw.get("architectures") {
         out.insert("architectures".into(), arches.clone());

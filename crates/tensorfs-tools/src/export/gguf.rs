@@ -18,7 +18,7 @@ use crate::store::Checkpoint;
 /// Writes each GGUF of `ck` into `dir`; the paths written, relative.
 pub fn gguf(ck: &Checkpoint, dir: &Path) -> Result<Vec<String>> {
     let records: Vec<(&str, &str, String)> = (ck.header().assets())
-        .filter(|(_, name, _)| name.to_ascii_lowercase().ends_with(".gguf.json"))
+        .filter(|(_, name, _)| crate::format::is_gguf_record(name))
         .map(|(c, name, _)| match (ck.header().pipeline(), c) {
             (None, ROOT_COMPONENT) => (c, name, name.to_owned()),
             _ => (c, name, format!("{c}/{name}")),
