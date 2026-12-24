@@ -174,8 +174,12 @@ impl JournalFlush {
         match self {
             Self::Done => Ok(()),
             Self::Sealed(scope, generation) => scope.flush_at_least(generation),
-            Self::Local(durable, commit) => durable.wait(commit),
+            Self::Local(durable, commit) => durable.wait(commit).map_err(|error| crate::journal::not_written(&error)),
         }
+    }
+    /// [`Self::wait`], of a step the run goes on from either way: it is written, and a later flush takes it to the disk.
+    fn wait_or_say(self, what: &str) {
+        if let Err(error) = self.wait() { tracing::warn!("{what} isn't on the disk yet: {error}"); }
     }
 }
 
@@ -216,6 +220,8 @@ pub(crate) struct Engine {
     preparations: Mutex<HashMap<RunKey, Preparation>>,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
+    /// How each run ended whose end the journal didn't take, until it does (`reconcile`), and its processes still to end, if any.
+    unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
     /// Each running run's text outputs so far (xs-209), and what it thought before them, dropped at its end:
@@ -302,6 +308,10 @@ impl Drop for PreparationHalt {
             }
         }
     }
+}
+
+fn all_ended(processes: &[Birth]) -> bool {
+    processes.iter().all(|birth| matches!(birth.ended(), Ok(true)))
 }
 
 /// A cancel of a preparing run past its point of no return is refused; any other stops it.
@@ -426,6 +436,7 @@ impl Engine {
             settled: OnceLock::new(),
             preparations: Mutex::new(HashMap::new()),
             faults: Mutex::new(HashMap::new()),
+            unwritten_ends: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
             run_stops: Mutex::new(HashMap::new()),
@@ -1170,7 +1181,7 @@ impl Engine {
                 .map(|(record, _)| RunKey::new(scope.clone(), &record.id)),
         );
         drop(owned);
-        flush.wait()?;
+        flush.wait_or_say("an acceptance");
         self.notify_activity();
         Ok(accepted)
     }
@@ -1212,7 +1223,7 @@ impl Engine {
         }
         owned.remove(&key);
         drop((progress, owned));
-        flush.wait()?;
+        flush.wait_or_say("what a run was bound to");
         self.notify_activity();
         record
     }
@@ -1267,9 +1278,14 @@ impl Engine {
 
     /// The preparing run ends undispatched (warm success or preparation failure).
     pub(crate) fn end_preparation(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
-        let record = self.with_journal(|j| j.end_preparation(id, outcome));
+        let record = self.write_preparation_end(id, outcome);
         self.end_observation(id);
         record
+    }
+
+    fn write_preparation_end(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
+        let written = self.with_journal(|j| j.end_preparation(id, outcome.clone()));
+        self.keep_end(&self.run_key(id), outcome, vec![], written)
     }
 
     fn end_observation(&self, id: &str) {
@@ -1327,9 +1343,10 @@ impl Engine {
     /// See `Journal::fail_unstarted`.
     pub(crate) fn fail_unstarted(&self, id: &str, code: &str, reason: impl Into<String>) -> io::Result<Execution> {
         let failure = crate::journal::Failure::machine(code, reason);
-        let record = self.with_journal(|j| j.fail_unstarted(id, failure))?;
+        let (record, flush) = self.with_journal_deferred(|j| j.fail_unstarted(id, failure))?;
+        let flushed = flush.wait();
         self.notify_activity();
-        Ok(record)
+        flushed.map(|()| record)
     }
 
     /// Every run ready to dispatch, by its root's acceptance, then its own.
@@ -1587,10 +1604,10 @@ impl Engine {
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
             (record, halt, flush)
         };
-        flush.wait()?;
+        let flushed = flush.wait();
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&key, &record);
-        Ok(record)
+        flushed.map(|()| record)
     }
 
     /// Explicit native cancellation also fences an actor/ID not yet accepted by Run.
@@ -1624,10 +1641,10 @@ impl Engine {
             overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
             (record, prior_key, halt, flush)
         };
-        flush.wait()?;
+        let flushed = flush.wait();
         if let Some(halt) = halt { let _ = halt(); }
         self.deliver_cancellation(&prior_key, &record);
-        Ok(record)
+        flushed.map(|()| record)
     }
 
     /// Return a cooperative [`Cancel`] (`Stop`) for run `id` that triggers immediately if the run
@@ -2102,11 +2119,11 @@ impl Engine {
 
     pub(crate) fn finish(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
         let key = self.run_key(id);
-        let outcome = self.faulted(id, outcome);
+        let (outcome, _) = self.ended_as(&key, outcome, vec![]);
         let held = self.held_memo(id, &outcome);
         let mut progress = self.progress.lock();
         let began = std::time::Instant::now();
-        let (record, flush) = self.with_journal_deferred(|journal| {
+        let written = self.with_journal_deferred(|journal| {
             if matches!(outcome, Outcome::Completed(_)) {
                 // A warning never stands between a run and its result.
                 if let Err(error) = journal.warn_unapplied_attention(id, progress.get(&key)) {
@@ -2117,8 +2134,12 @@ impl Engine {
                     }
                 }
             }
-            journal.finish_observed(id, outcome, progress.get(&key), held)
-        })?;
+            journal.finish_observed(id, outcome.clone(), progress.get(&key), held)
+        });
+        let (record, flush) = match written {
+            Ok(written) => written,
+            Err(error) => return self.keep_end(&key, outcome, vec![], Err(error)),
+        };
         if record.state.terminal() {
             progress.remove(&key);
             if let Some(stop) = self.run_stops.lock().unwrap().remove(&key) {
@@ -2128,7 +2149,7 @@ impl Engine {
             }
         }
         drop(progress);
-        flush.wait()?;
+        self.keep_end(&key, outcome, vec![], flush.wait())?;
         // An fsync behind a busy disk: said, so a run that sat at its end can be explained.
         if began.elapsed() > std::time::Duration::from_secs(1) {
             tracing::warn!("run {id}: recording its end took {:.1} s", began.elapsed().as_secs_f64());
@@ -2150,16 +2171,39 @@ impl Engine {
 
     /// Custody is durable before post-response cleanup; no terminal or public result yet.
     pub(crate) fn defer_completion(
-        self: &Arc<Self>, id: &str, outcome: Outcome, processes: Vec<Birth>,
+        &self, id: &str, outcome: Outcome, processes: Vec<Birth>,
     ) -> io::Result<()> {
         let key = self.run_key(id);
-        let outcome = self.faulted(id, outcome);
-        let flush = {
+        let (outcome, processes) = self.ended_as(&key, outcome, processes);
+        if processes.is_empty() {
+            return self.finish(id, outcome).map(drop);
+        }
+        let deferred = {
             let progress = self.progress.lock();
-            self.with_journal_deferred(|j| j.defer_completion(id, outcome, processes, progress.get(&key)))?.1
+            self.with_journal_deferred(|j| j.defer_completion(id, outcome.clone(), processes.clone(), progress.get(&key)))
         };
-        flush.wait()?;
-        Ok(())
+        self.keep_end(&key, outcome, processes, deferred.and_then(|(_, flush)| flush.wait()))
+    }
+
+    /// How run `key` ended and its processes still to end: as when that couldn't be written, whatever failed after, else as given.
+    fn ended_as(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>) -> (Outcome, Vec<Birth>) {
+        let kept = self.unwritten_ends.lock().unwrap().get(key).cloned();
+        kept.unwrap_or_else(|| (self.faulted(&key.id, outcome), processes))
+    }
+
+    /// Whether run `key` ended, its processes too, and only its record doesn't say so yet: it holds nothing any more.
+    pub(crate) fn ended_unwritten(&self, key: &RunKey) -> bool {
+        self.unwritten_ends.lock().unwrap().get(key).is_some_and(|(_, processes)| all_ended(processes))
+    }
+
+    /// Keeps how run `key` ended if the journal didn't take it now, and forgets it if it did or never will.
+    fn keep_end<T>(&self, key: &RunKey, outcome: Outcome, processes: Vec<Birth>, written: io::Result<T>) -> io::Result<T> {
+        let mut ends = self.unwritten_ends.lock().unwrap();
+        match &written {
+            Err(error) if crate::journal::unwritten(error) => ends.insert(key.clone(), (outcome, processes)),
+            _ => ends.remove(key),
+        };
+        written
     }
 
     /// The caller has proved that the executor is idle in its pool, or its teardown ended.
@@ -2431,9 +2475,14 @@ impl Engine {
     pub(crate) fn returned_managed(&self, id: &str, birth: &Birth) -> io::Result<()> {
         let key = self.run_key(id);
         let progress = self.progress.lock();
-        self.with_journal_coalesced(|j| j.returned_process(id, birth, progress.get(&key)))?;
+        let returned = self.with_journal_coalesced(|j| j.returned_process(id, birth, progress.get(&key)));
         drop(progress);
         self.notify_activity();
+        match returned {
+            // Only bookkeeping: what the run made stands, and its end is written after.
+            Err(error) if crate::journal::unwritten(&error) => tracing::warn!("run {id}: its executor's return wasn't written: {error}"),
+            returned => drop(returned?),
+        }
         Ok(())
     }
 
@@ -2547,67 +2596,48 @@ impl Engine {
         Ok(ResultRecord { adjustments, ..result })
     }
 
-    /// Reconcile a previous service incarnation without adopting or repeating authored work.
-    /// A live/unknown process birth keeps its obligation charged and nonterminal.
+    /// Whether run `id`'s record takes a write now.
+    pub(crate) fn writable(&self, id: &str) -> io::Result<()> {
+        self.with_journal(|journal| journal.writable(id))
+    }
+
+    /// Reconcile a previous service incarnation without adopting or repeating authored work, and write the ends of this one's
+    /// that were not written (`finish`). A live/unknown process birth keeps its obligation charged and nonterminal.
+    /// A record that can't be written holds up no other; the error is the first such.
     pub(crate) fn reconcile(&self) -> io::Result<Vec<Execution>> {
         let scope = self.current_vault_scope();
-        let owned = self.owned.lock();
-        let changed = self.with_journal(|journal| {
-            let mut changed = false;
-            for record in journal.active(usize::MAX)? {
-                let key = RunKey::new(scope.clone(), &record.id);
-                if !matches!(record.state, State::Starting | State::Running)
-                    || owned.contains(&key)
-                {
-                    continue;
-                }
-                if let Some(pending) = record.pending_completion {
-                    match pending.exited() {
-                        Ok(true) => {
-                            journal.finish(&record.id, pending.outcome)?;
-                            changed = true;
-                        }
-                        Ok(false) => (),
-                        Err(error) => tracing::warn!("execution {}: pending exit unproven: {error}", record.id),
-                    }
-                    continue; // A known outcome is never requeued or replaced by owner loss.
-                }
-                let ended = match &record.process {
-                    Some(birth) => match birth.ended() {
-                        Ok(ended) => ended,
-                        Err(error) => {
-                            tracing::warn!(
-                                "execution {}: cannot prove executor termination: {error}",
-                                record.id
-                            );
-                            continue;
-                        }
-                    },
-                    None => true,
-                };
-                if !ended {
-                    continue;
-                }
-                if record.state == State::Starting {
-                    journal.requeue_unstarted(&record.id)?;
-                } else if record.cancel_actor.is_some() {
-                    // A journaled cancel ends it CANCELED, however it stopped.
-                    journal.finish(&record.id, Outcome::Canceled)?;
-                } else {
-                    // One plain line for its user (cl-1268); how this incarnation knows, in its log.
-                    let failure = if record.process.is_none() {
-                        tracing::warn!(execution = %record.id, "owner lost after executor return and before durable output custody; CPU output work is not replayed; the historical executor is not owned by this invocation");
-                        crate::journal::Failure::machine("output_owner_lost", "<machine>'s worker stopped as this run's outputs were being saved, so the run did not finish. Nothing was saved from it; run it again.")
-                    } else {
-                        tracing::warn!(execution = %record.id, "owner lost before durable result custody; exact executor birth has ended; started work will not be replayed");
-                        crate::journal::Failure::machine("machine_stopped", "<machine>'s worker stopped while this run was going, so the run did not finish. Nothing was saved from it; run it again.")
-                    };
-                    journal.finish(&record.id, Outcome::Failed(failure))?;
-                }
-                changed = true;
+        let mut failed = None;
+        let ends: Vec<_> = self.unwritten_ends.lock().unwrap().iter()
+            .filter(|(key, _)| key.scope == scope).map(|(key, end)| (key.clone(), end.clone())).collect();
+        let mut changed = false;
+        for (key, (outcome, processes)) in ends {
+            // Its own thread may still be ending it.
+            if self.owns_key(&key) { continue; }
+            let written = self.get(&key.id).and_then(|record| match record.state {
+                State::Queued => self.write_preparation_end(&key.id, outcome).map(drop),
+                _ if all_ended(&processes) => self.finish(&key.id, outcome).map(drop),
+                _ => self.defer_completion(&key.id, outcome, processes),
+            });
+            match written {
+                Ok(()) => changed = true,
+                Err(error) => crate::journal::missed(&mut failed, &key.id, &error),
             }
-            Ok(changed)
-        })?;
+        }
+        let owned = self.owned.lock();
+        for record in self.read_journal(|journal| journal.active(usize::MAX))? {
+            let key = RunKey::new(scope.clone(), &record.id);
+            if owned.contains(&key) || self.unwritten_ends.lock().unwrap().contains_key(&key) {
+                continue;
+            }
+            match self.with_journal_deferred(|journal| Self::settle_orphan(journal, &record.id)) {
+                Ok((true, flush)) => {
+                    changed = true;
+                    if let Err(error) = flush.wait() { crate::journal::missed(&mut failed, &record.id, &error); }
+                }
+                Ok((false, _)) => (),
+                Err(error) => crate::journal::missed(&mut failed, &record.id, &error),
+            }
+        }
         drop(owned);
         if changed {
             self.active.lock().unwrap().retain(|key, _| {
@@ -2619,7 +2649,51 @@ impl Engine {
             });
             self.notify_activity();
         }
-        self.nonterminal(1024)
+        failed.map_or_else(|| self.nonterminal(1024), Err)
+    }
+
+    /// Ends or requeues active run `id`, which no process of this incarnation runs, once its own process has ended.
+    fn settle_orphan(journal: &mut Journal, id: &str) -> io::Result<bool> {
+        let record = journal.get(id)?;
+        if !matches!(record.state, State::Starting | State::Running) {
+            return Ok(false);
+        }
+        if let Some(pending) = record.pending_completion {
+            // A known outcome is never requeued or replaced by owner loss.
+            return match pending.exited() {
+                Ok(true) => journal.finish(id, pending.outcome).map(|_| true),
+                Ok(false) => Ok(false),
+                Err(error) => {
+                    tracing::warn!("execution {id}: pending exit unproven: {error}");
+                    Ok(false)
+                }
+            };
+        }
+        match record.process.as_ref().map(Birth::ended) {
+            None | Some(Ok(true)) => (),
+            Some(Ok(false)) => return Ok(false),
+            Some(Err(error)) => {
+                tracing::warn!("execution {id}: cannot prove executor termination: {error}");
+                return Ok(false);
+            }
+        }
+        if record.state == State::Starting {
+            journal.requeue_unstarted(id)?;
+        } else if record.cancel_actor.is_some() {
+            // A journaled cancel ends it CANCELED, however it stopped.
+            journal.finish(id, Outcome::Canceled)?;
+        } else {
+            // One plain line for its user (cl-1268); how this incarnation knows, in its log.
+            let failure = if record.process.is_none() {
+                tracing::warn!(execution = %id, "owner lost after executor return and before durable output custody; CPU output work is not replayed; the historical executor is not owned by this invocation");
+                crate::journal::Failure::machine("output_owner_lost", "<machine>'s worker stopped as this run's outputs were being saved, so the run did not finish. Nothing was saved from it; run it again.")
+            } else {
+                tracing::warn!(execution = %id, "owner lost before durable result custody; exact executor birth has ended; started work will not be replayed");
+                crate::journal::Failure::machine("machine_stopped", "<machine>'s worker stopped while this run was going, so the run did not finish. Nothing was saved from it; run it again.")
+            };
+            journal.finish(id, Outcome::Failed(failure))?;
+        }
+        Ok(true)
     }
 
     fn bound_custody(
