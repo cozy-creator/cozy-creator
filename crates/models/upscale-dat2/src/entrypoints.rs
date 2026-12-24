@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::upscale_models::{
@@ -14,11 +13,9 @@ use cozy_model_catalog::models::upscale_models::{
 use cozy_plugin_spec::{ImageFormat, ModelInputs as _};
 use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
-use strassen_model::media::probe_staged_image_dims;
 use strassen_model::{
-    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
-    ModelError, SlotMountKind, StagedMediaRegistration, TypedEntrypointPackage, TypedPrepareCtx,
-    WarmSessionKeySpec, WeightSlots,
+    BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, ModelError,
+    TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
 };
 
 use crate::config::{
@@ -66,32 +63,9 @@ fn parse_resolution_str(raw: &str) -> strassen_model::Result<Resolution> {
     }
 }
 
-fn resolve_request(
-    req: &Request<'_>,
-    input: UpscaleImageInput,
-) -> Result<Arc<UpscaleDat2ResolvedRequest>> {
-    if let Some(prepared) = req.prepared::<UpscaleDat2ResolvedRequest>() {
-        return Ok(prepared);
-    }
-    let UpscaleImageInputFields { image, resolution } = input.into_fields();
-    let resolution = parse_resolution_str(&resolution).map_err(|e| AuthorError::InvalidOp {
-        op: "upscale_dat2::upscale_image".into(),
-        detail: e.to_string(),
-    })?;
-    let artifact_id = if !image.id().trim().is_empty() {
-        image.id().to_owned()
-    } else {
-        INPUT_ARTIFACT_ID.to_owned()
-    };
-    Ok(Arc::new(UpscaleDat2ResolvedRequest {
-        artifact_id,
-        digest: String::new(),
-        resolution,
-        width: None,
-        height: None,
-        tile: TILE,
-        overlap: OVERLAP,
-    }))
+#[inline]
+fn media_author_err(err: strassen_media::MediaError) -> AuthorError {
+    AuthorError::Strassen(strassen::Error::Config(err.to_string()))
 }
 
 /// Execute one strict-FP32 DAT2 super-resolution pass over an RGB8 image via `Request::compute`
@@ -110,20 +84,17 @@ pub async fn dat2_upscale_pass_rgb8(
     if cfg.in_chans != 3 {
         return Err(AuthorError::InvalidOp {
             op: "upscale_dat2::dat2_upscale_pass_rgb8".into(),
-            detail: format!(
-                "DAT2 RGB upscale requires cfg.in_chans == 3, got {}",
-                cfg.in_chans
-            ),
+            detail: format!("DAT2 RGB upscale requires cfg.in_chans == 3, got {}", cfg.in_chans),
         });
     }
-    let orig_h = rgb.height;
-    let orig_w = rgb.width;
+    let (orig_w, orig_h) = (rgb.width, rgb.height);
     let nchw = rgb8_to_nchw_f32(&rgb.data, orig_w, orig_h).map_err(AuthorError::Strassen)?;
     let (padded, ph, pw) =
         replicate_pad_min16(&nchw, 3, orig_h, orig_w).map_err(AuthorError::Strassen)?;
     let norm = normalize_nchw_f32(&padded, ph, pw, cfg);
-    let input_ht = HostTensor::from_f32(&norm, vec![1, 3, ph, pw])?.with_layout(Layout::Nchw);
-    let x_dev = req.import(input_ht).await?;
+    let x_dev = req
+        .import(HostTensor::from_f32(&norm, vec![1, 3, ph, pw])?.with_layout(Layout::Nchw))
+        .await?;
 
     let y_dev = if ph <= tile && pw <= tile {
         let y = req
@@ -140,13 +111,11 @@ pub async fn dat2_upscale_pass_rgb8(
     };
     drop(x_dev);
 
-    let y_host = req.readback(&y_dev).await?;
+    let mut out_nchw = req.readback(&y_dev).await?.to_f32()?;
     drop(y_dev);
     req.check_cancelled()?;
 
-    let full_oh = ph * cfg.scale;
-    let full_ow = pw * cfg.scale;
-    let mut out_nchw = y_host.to_f32()?;
+    let (full_oh, full_ow) = (ph * cfg.scale, pw * cfg.scale);
     let expected = 3 * full_oh * full_ow;
     if out_nchw.len() != expected {
         return Err(AuthorError::InvalidShape {
@@ -158,11 +127,10 @@ pub async fn dat2_upscale_pass_rgb8(
         });
     }
     denormalize_nchw_f32(&mut out_nchw, full_oh, full_ow, cfg);
-    let crop_oh = orig_h * cfg.scale;
-    let crop_ow = orig_w * cfg.scale;
+    let (crop_oh, crop_ow) = (orig_h * cfg.scale, orig_w * cfg.scale);
     let final_nchw = crop_nchw_f32(&out_nchw, 3, full_oh, full_ow, crop_oh, crop_ow);
     let out_rgb = nchw_f32_to_rgb8(&final_nchw, crop_ow, crop_oh).map_err(AuthorError::Strassen)?;
-    RgbImage::new(crop_ow, crop_oh, out_rgb).map_err(AuthorError::Strassen)
+    RgbImage::new(crop_ow, crop_oh, out_rgb).map_err(media_author_err)
 }
 
 // ============================================================================
@@ -172,7 +140,23 @@ pub async fn dat2_upscale_pass_rgb8(
 #[entrypoint(package = "_/upscale-models")]
 async fn upscale_image(req: &mut Request<'_>, input: UpscaleImageInput) -> Result<Image> {
     req.check_cancelled()?;
-    let plan = resolve_request(req, input)?;
+    let plan = resolve_prepared_or(req, "upscale_dat2::upscale_image", || {
+        let UpscaleImageInputFields { image, resolution } = input.into_fields();
+        let artifact_id = if !image.id().trim().is_empty() {
+            image.id().to_owned()
+        } else {
+            INPUT_ARTIFACT_ID.to_owned()
+        };
+        Ok(UpscaleDat2ResolvedRequest {
+            artifact_id,
+            digest: String::new(),
+            resolution: parse_resolution_str(&resolution)?,
+            width: None,
+            height: None,
+            tile: TILE,
+            overlap: OVERLAP,
+        })
+    })?;
     let cfg: Dat2Config = req.config(MODEL_SLOT)?;
     cfg.validate().map_err(AuthorError::Strassen)?;
     if cfg.in_chans != 3 {
@@ -190,25 +174,21 @@ async fn upscale_image(req: &mut Request<'_>, input: UpscaleImageInput) -> Resul
     let (iw, ih) = (host_img.width() as usize, host_img.height() as usize);
     // Owner decision (2026-12-23): decode as RGBA by default so alpha is preserved across all
     // image pipelines (opaque RGB inputs receive A=255 cleanly).
-    let irgba = host_img.to_rgba8()?;
-    let rgba_img = RgbaImage::new(iw, ih, irgba).map_err(AuthorError::Strassen)?;
+    let rgba_img = RgbaImage::new(iw, ih, host_img.to_rgba8()?).map_err(media_author_err)?;
 
     let (target_w, target_h) =
         picture_size(iw, ih, plan.resolution).map_err(AuthorError::Strassen)?;
     let num_passes =
         passes(iw, ih, (target_w, target_h), cfg.scale).map_err(AuthorError::Strassen)?;
     let (mut made, alpha) = rgba_img.split_rgb_alpha();
+    let has_alpha = !matches!(plane_extrema_u8(&alpha), Some((255, 255)) | None);
 
     req.check_cancelled()?;
     req.stage("upscaling");
 
     let (out_w, out_h, out_rgb, out_alpha) = if num_passes == 0 {
         req.progress(1, 1, "");
-        let passthrough_alpha = match plane_extrema_u8(&alpha) {
-            Some((255, 255)) | None => None,
-            Some(_) => Some(alpha),
-        };
-        (iw, ih, made.0.data, passthrough_alpha)
+        (iw, ih, made.data, has_alpha.then_some(alpha))
     } else {
         for pass_idx in 0..num_passes {
             req.check_cancelled()?;
@@ -221,13 +201,12 @@ async fn upscale_image(req: &mut Request<'_>, input: UpscaleImageInput) -> Resul
         let resized_rgb =
             resize_lanczos3_rgb8(&made.data, made.width, made.height, target_w, target_h)
                 .map_err(AuthorError::Strassen)?;
-        let resized_alpha = match plane_extrema_u8(&alpha) {
-            Some((255, 255)) | None => None,
-            Some(_) => Some(
+        let resized_alpha = has_alpha
+            .then(|| {
                 resize_lanczos3_plane_u8(&alpha, iw, ih, target_w, target_h)
-                    .map_err(AuthorError::Strassen)?,
-            ),
-        };
+                    .map_err(AuthorError::Strassen)
+            })
+            .transpose()?;
         (target_w, target_h, resized_rgb, resized_alpha)
     };
 
@@ -245,10 +224,7 @@ async fn upscale_image(req: &mut Request<'_>, input: UpscaleImageInput) -> Resul
         req.tap_host_f32("image", None, vec![up.height, up.width, 3], &rgb_f32);
     }
 
-    req.set_output_meta(
-        "resolution",
-        serde_json::json!(resolution_as_str(plan.resolution)),
-    );
+    req.set_output_meta("resolution", serde_json::json!(resolution_as_str(plan.resolution)));
     req.set_output_meta("passes", serde_json::json!(up.passes));
 
     // Owner decision (2026-12-23): emit RGBA WebP by default so alpha is never stripped.
@@ -268,32 +244,22 @@ fn prepare_upscale_image(
     let resolution = parse_resolution_str(&input.resolution)?;
     let res_label = resolution_as_str(resolution);
 
-    let mut staged_media = Vec::new();
-    let mut staged_media_digests = BTreeMap::new();
-    let mut digest = String::new();
-    let mut probed_out_dims = None;
-
-    if ctx.is_staged {
-        if let Some((iw, ih)) = probe_staged_image_dims(&input.image) {
-            let (tw, th) = picture_size(iw as usize, ih as usize, resolution)
-                .map_err(ModelError::from)?;
-            let out_dims = if (iw as usize) >= tw && (ih as usize) >= th {
+    let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint);
+    let (probed_in_dims, digest) =
+        hints.stage_single_image(ctx.is_staged, INPUT_ARTIFACT_ID, &input.image)?;
+    let probed_out_dims = probed_in_dims
+        .map(|(iw, ih)| -> strassen_model::Result<(u32, u32)> {
+            let (tw, th) =
+                picture_size(iw as usize, ih as usize, resolution).map_err(ModelError::from)?;
+            Ok(if (iw as usize) >= tw && (ih as usize) >= th {
                 (iw, ih)
             } else {
                 (tw as u32, th as u32)
-            };
-            probed_out_dims = Some(out_dims);
-        }
-        let (reg, dig) =
-            StagedMediaRegistration::from_staged_image(INPUT_ARTIFACT_ID, &input.image)?;
-        if !dig.is_empty() {
-            staged_media_digests.insert(INPUT_ARTIFACT_ID.to_owned(), dig.clone());
-            digest = dig;
-        }
-        staged_media.push(reg);
-    }
+            })
+        })
+        .transpose()?;
 
-    let resolved = UpscaleDat2ResolvedRequest {
+    hints.set_prepared_state(UpscaleDat2ResolvedRequest {
         artifact_id: INPUT_ARTIFACT_ID.to_owned(),
         digest,
         resolution,
@@ -301,14 +267,10 @@ fn prepare_upscale_image(
         height: probed_out_dims.map(|(_, h)| h),
         tile: TILE,
         overlap: OVERLAP,
-    };
-
-    let mut hints = EntrypointPrepareHints::typed(ctx.entrypoint).with_prepared_state(resolved);
+    });
     hints.set_feature("resolution", res_label);
     hints.set_feature("output_format", ImageFormat::Webp.as_str());
     hints.steps_hint = 1;
-    hints.staged_media = staged_media;
-    hints.staged_media_digests = staged_media_digests;
     hints.output_meta.format = ImageFormat::Webp;
     hints.output_meta.has_alpha = true;
     hints.output_meta.single_image_result = true;
@@ -324,28 +286,12 @@ fn prepare_upscale_image(
 }
 
 fn upscale_dat2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
-    let warm_key = weights
-        .checkpoint(MODEL_SLOT)
-        .or_else(|| weights.checkpoint("primary"))
-        .or_else(|| weights.checkpoint("transformer"))
-        .map(|ck| WarmSessionKeySpec::new().with_primary_sha(ck.id().sha256.clone()));
-
-    let mount = Arc::new(
-        |_engine: &Arc<strassen::Engine>,
-         store: &strassen::author::CheckpointWeightStore,
-         slots: &WeightSlots,
-         slot_configs: &mut BTreeMap<String, serde_json::Value>,
-         _resources: &mut BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>|
-         -> strassen_model::Result<()> {
-            let ckpt = slots
-                .checkpoint(MODEL_SLOT)
-                .or_else(|| slots.checkpoint("primary"))
-                .or_else(|| slots.checkpoint("transformer"))
-                .ok_or_else(|| {
-                    ModelError::Weights(
-                        "upscale-dat2 requires a bound `model` checkpoint".into(),
-                    )
-                })?;
+    EntrypointMountPlan::single_slot_custom(
+        weights,
+        Arc::new(|_engine, store, slots, slot_configs, _resources| {
+            let ckpt = slots.primary_model_checkpoint().ok_or_else(|| {
+                ModelError::Weights("upscale-dat2 requires a bound `model` checkpoint".into())
+            })?;
             let comp = ckpt
                 .header()
                 .components()
@@ -358,38 +304,13 @@ fn upscale_dat2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                     )
                 })?;
             let (cfg, key_prefix) = infer_dat2_config_from_component(comp)?;
-            mount_dat2_checkpoint(
-                store,
-                MODEL_SLOT,
-                Arc::clone(ckpt),
-                &comp.name,
-                &key_prefix,
-                &cfg,
-            )?;
+            mount_dat2_checkpoint(store, MODEL_SLOT, Arc::clone(ckpt), &comp.name, &key_prefix, &cfg)?;
             let cfg_json = serde_json::to_value(&cfg)
                 .map_err(|e| ModelError::Weights(format!("serialize Dat2Config: {e}")))?;
             slot_configs.insert(MODEL_SLOT.to_owned(), cfg_json);
             Ok(())
-        },
-    );
-
-    EntrypointMountPlan {
-        default_slot: MODEL_SLOT.to_owned(),
-        slots: vec![EntrypointSlotMount {
-            slot_name: MODEL_SLOT.to_owned(),
-            weight_slot: MODEL_SLOT.to_owned(),
-            fallback_weight_slots: vec!["primary".into(), "transformer".into()],
-            required: true,
-            kind: SlotMountKind::Custom { mount },
-        }],
-        extra_slot_configs: BTreeMap::new(),
-        extra_resources: BTreeMap::new(),
-        declared_roles: vec![MODEL_SLOT.to_owned()],
-        warm_key,
-        primary_quant_slot: None,
-        text_encode_template: None,
-        concurrent_llm_worker: false,
-    }
+        }),
+    )
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering DAT2's `#[entrypoint]`
