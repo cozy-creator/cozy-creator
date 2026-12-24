@@ -421,6 +421,15 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
             })
             .collect();
         let (selection, take, files) = match read.number {
+            _ if doc.assets[j].character().is_some() => {
+                // A named Look can use completely different sheets from the
+                // Character's default. Show the exact pair bound to this shot.
+                let files = stand[i].reads.iter()
+                    .find(|r| r.asset == j && r.name == read.said && r.number == read.number)
+                    .filter(|r| !r.files.is_empty() && read.number.is_none())
+                    .map(|r| r.files.clone());
+                ("approved", None, files)
+            }
             Some(take) if gone.contains(&read.said) => ("fixed", Some(take), None),
             Some(take) => ("fixed", Some(take), doc.version_files(j, take, lock)),
             None if selected.contains(&j) => ("pending_target", None, None),
@@ -438,6 +447,10 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
             out.warnings.push(format!(
                 "{name} is also named. Its new take and digest are unknown until it finishes."
             ));
+        } else if files.is_none() && doc.assets[j].character().is_some() {
+            let reason = doc.assets[j].select_look(graph::mention(&read.said).and_then(|m| m.part))
+                .err().unwrap_or("select an approved Look by name");
+            out.blockers.push(format!("<{}>: {reason}.", read.said));
         } else if read.number.is_some() && gone.contains(&read.said) {
             out.warnings.push(format!(
                 "No available take for <{}>, so Cozy will continue without it. Review cozy get {name} --takes.",

@@ -45,7 +45,9 @@ impl Binder<'_> {
         self.selected_looks.insert(j, take.look.to_owned());
         let mut add = |sheet: &str, hash: &str, description: &str| -> Result<String, String> {
             if self.call.gone.contains(hash)
-                || self.call.lock.files.get(hash).and_then(|file| file.media()) != Some("image")
+                || !self.call.lock.files.get(hash).is_some_and(|file| {
+                    (file.here || file.stays()) && file.media() == Some("image")
+                })
             {
                 return Err(format!(
                     "the approved {sheet} sheet is missing or is not a project image"

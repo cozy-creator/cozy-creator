@@ -1158,7 +1158,8 @@ impl Doc {
         };
         let tool = self.tool(i).is_some();
         let sent = |read: &Reading| {
-            let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number)?;
+            let held = now.iter().find(|held| held.asset == read.asset && held.number == read.number
+                && (self.assets[read.asset].character().is_none() || held.name == read.said))?;
             let sends = self.read_signature(i, held, tool);
             Some(digest(&sends)[..READ_PART].to_owned())
         };
