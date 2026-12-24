@@ -23,7 +23,6 @@ fields = [{ name = "text", type = "str" }, { name = "finish_reason", type = "str
 ''')
 o = h.cozy("package", "build", d, "--json"); check("the talking package builds", o.code == 0, o)
 shutil.copy(d/"manifest.json", d/"interface.json"); say((d/"interface.json").read_text())
-o = h.cozy("package", "install", d, "--json"); say(o); check("it installs", o.code == 0, o)
 TOOL = "journeys/talk/talk"
 N, MS = 300, 10
 full = "".join(f"w{i:05} " for i in range(N))
@@ -98,6 +97,14 @@ class Chat(Reader):
             except Exception as e: s.ended = f"{type(e).__name__}: {e}"; page.screenshot(path=str(T / "page.png")); s.log.append(page.inner_text("body")[:1500])
             finally: b.close()
 
+def installed(p):
+    """The CLI can't install a .wasm of this computer; the page's own address does."""
+    ask = {"package": "journeys/talk", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
+    with sync_playwright() as pw:
+        b = pw.chromium.launch(channel="chrome"); page = b.new_page(); page.goto(p.cozy("open", "--json").json()["url"])
+        o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); b.close()
+    check("it installs", o[0] < 300, o)
+
 def chatted(p):
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: text\n  {TOOL}:\n    prompt: ""\n', text=True, capture_output=True); check(f"{p.dir.name}: its chat box", o.returncode == 0, o)
 
@@ -134,7 +141,9 @@ def trial(p, kind, how, at):
     if r.shrank or not over: say(json.dumps(r.log[-12:]))
 
 for plain in (True, False):
-    p = Project(h, "plain" if plain else "encrypted", plain); p.id = p.info.get("id") or p.info["project"]["id"]; say(p.info); chatted(p)
+    p = Project(h, "plain" if plain else "encrypted", plain); p.id = p.info.get("id") or p.info["project"]["id"]; say(p.info)
+    if plain: installed(p)
+    chatted(p)
     for kind in (Run, Endpoint, Chat):
         trial(p, kind, "nothing", "never")
         if FAILS and plain and kind is Run: finish()
