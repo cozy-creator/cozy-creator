@@ -7,6 +7,7 @@
 //! (`Budget::held`), so nothing that holds memory has less room beside it, and the kernel takes it back first as anything grows. It
 //! needs no process, GPU context or lock ahead, and the executor that loads reads it as it reads the store.
 use std::{
+    collections::HashSet,
     fs::File,
     io::Read,
     path::PathBuf,
@@ -17,7 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tensorfs::format::ObjectRef;
+use tensorfs::{
+    format::{Header, ObjectRef},
+    precision::is_cpu_resident_tensor,
+};
 
 use crate::storage::{self, Store};
 
@@ -99,10 +103,34 @@ fn in_cache(path: &PathBuf, length: u64) -> u64 {
     }
 }
 
+/// The chunks of `header` that hold nothing but tables a load leaves in the file, as Qwen4's 14 GB per-layer table is.
+fn tables(header: &Header) -> HashSet<usize> {
+    let chunks = |tables: bool| -> HashSet<usize> {
+        let tensors = header.components().iter().flat_map(|c| &c.tensors);
+        (tensors.filter(|t| is_cpu_resident_tensor(&t.key) == tables))
+            .flat_map(|t| t.locations())
+            .flat_map(|(_, at)| header.spans(&at))
+            .map(|span| span.chunk)
+            .collect()
+    };
+    let mut only = chunks(true);
+    if !only.is_empty() {
+        let rest = chunks(false);
+        only.retain(|chunk| !rest.contains(chunk));
+    }
+    only
+}
+
 /// `selected`'s chunks the store holds, in the order a load reads them: the smallest component first, each component's in its order.
+/// Last those no load waits for (`tables`).
 pub(crate) fn ordered(store: &Store, selected: &[(String, Vec<String>)]) -> Vec<ObjectRef> {
+    let mut last = HashSet::new();
     let mut components: Vec<(u64, Vec<ObjectRef>)> = (selected.iter())
         .filter_map(|(header, components)| Some((storage::checkpoint(store, header).ok()?, components)))
+        .inspect(|(checkpoint, _)| {
+            let header = checkpoint.header();
+            last.extend(tables(header).into_iter().map(|chunk| header.chunks[chunk].sha256.clone()));
+        })
         .flat_map(|(checkpoint, components)| {
             let each: Vec<Vec<ObjectRef>> = match components.is_empty() {
                 true => vec![storage::chunks_for_checkpoint(store, &checkpoint, &[]).objects],
@@ -115,10 +143,12 @@ pub(crate) fn ordered(store: &Store, selected: &[(String, Vec<String>)]) -> Vec<
         })
         .collect();
     components.sort_by_key(|(bytes, _)| *bytes);
-    let mut seen = std::collections::HashSet::new();
-    (components.into_iter().flat_map(|(_, objects)| objects))
+    let mut seen = HashSet::new();
+    let mut chunks: Vec<ObjectRef> = (components.into_iter().flat_map(|(_, objects)| objects))
         .filter(|object| seen.insert(object.sha256.clone()) && store.holds(object))
-        .collect()
+        .collect();
+    chunks.sort_by_key(|object| last.contains(&object.sha256));
+    chunks
 }
 
 /// `chunks` read into the page cache on threads of their own, those it holds already skipped. What it reads from disk stays within
@@ -206,4 +236,42 @@ pub(crate) fn start(
         stage.live.store(0, Ordering::Release);
     }
     stage
+}
+
+#[cfg(test)]
+mod tests {
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor};
+
+    use super::*;
+
+    #[test]
+    fn a_table_that_stays_in_the_file_is_read_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        // The table begins in the first chunk, beside a weight, and fills the second. The third holds a weight.
+        let chunks: Vec<ObjectRef> = (0..3u8).map(|n| store.put_bytes(&[n; 8192]).unwrap()).collect();
+        let tensor = |key: &str, chunk, offset, length| Tensor {
+            key: key.into(),
+            dtype: Dtype::U8,
+            shape: vec![length],
+            body: Body::Data(Location { chunk, offset, length }),
+        };
+        let model = Component {
+            name: "model".into(),
+            class: ClassRef::new("cozy", "0", "strassen"),
+            config: Config::new(),
+            tensors: vec![
+                tensor("token_embd.weight", 0, 0, 4096),
+                tensor("per_layer_token_embd.scale", 0, 4096, 4096),
+                tensor("per_layer_token_embd.weight", 1, 0, 8192),
+                tensor("output.weight", 2, 0, 8192),
+            ],
+            assets: Default::default(),
+            config_file: None,
+        };
+        let header = Header::new(chunks.clone(), None, vec![model], Default::default()).unwrap();
+        let id = store.put_bytes(&header.to_cbor().unwrap()).unwrap().id();
+        let [first, table, last] = &chunks[..] else { unreachable!() };
+        assert_eq!(ordered(&store, &[(id, vec!["model".into()])]), [first.clone(), last.clone(), table.clone()]);
+    }
 }
