@@ -1517,6 +1517,7 @@ mod tests {
             name: "instructions",
             reason: "The `instructions` field is retired; use `prompt` instead.",
         }],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::MULTIPLEXED_LLM,
     };
 
     fn test_pkg() -> TypedEntrypointPackage {

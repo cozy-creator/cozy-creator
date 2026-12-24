@@ -3499,17 +3499,38 @@ fn verify_decode_fusions(
         if gdn.op_gdn != op_gdn {
             return Err(err(&sub, "key != op_gdn".to_owned()));
         }
-        let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) else {
-            return Err(err(
-                &sub,
-                "op_sib missing from fused_sibling_linear".to_owned(),
-            ));
-        };
-        if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
-            return Err(err(
-                &sub,
-                "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
-            ));
+        if let Some(sib) = df.fused_sibling_linear.get(&gdn.op_sib) {
+            if !sib.keep_f32 || !matches!(sib.members.len(), 2 | 4) {
+                return Err(err(
+                    &sub,
+                    "op_sib must be 2- or 4-way sibling linear with keep_f32".to_owned(),
+                ));
+            }
+            for m in &sib.members {
+                if !gdn.f32_val_slots.iter().any(|&(v, _)| v == m.out_val) {
+                    return Err(err(
+                        &sub,
+                        format!(
+                            "sibling output {} is kept in F32 but has no slot",
+                            m.out_val
+                        ),
+                    ));
+                }
+            }
+        } else {
+            if df.skip_ops.contains(&gdn.op_sib) {
+                return Err(err(&sub, "op_sib runs in another launch".to_owned()));
+            }
+            let (n_lin, _, _, outs_lin, _, _) = compute_at(gdn.op_sib, &sub)?;
+            let wide = (outs_lin[0].0, F32DecodeSlot::Lin(0));
+            if !matches!(&n_lin.op, OpKind::Linear { weight, bias: None, .. } if weight.encoding.is_ggml())
+                || !gdn.f32_val_slots.contains(&wide)
+            {
+                return Err(err(
+                    &sub,
+                    "op_sib must be a sibling slab or one GGML Linear held at Lin(0)".to_owned(),
+                ));
+            }
         }
         let Some(cp) = df.fused_ssm_conv.get(&gdn.op_conv_silu) else {
             return Err(err(
@@ -3578,7 +3599,10 @@ fn verify_decode_fusions(
                 OpKind::Slice { .. }
                     | OpKind::RmsNorm { .. }
                     | OpKind::Elementwise(
-                        ElementwiseOp::Scale(_) | ElementwiseOp::Silu | ElementwiseOp::Mul
+                        ElementwiseOp::Scale(_)
+                            | ElementwiseOp::Silu
+                            | ElementwiseOp::Sigmoid
+                            | ElementwiseOp::Mul
                     )
                     | OpKind::WeightConst { .. }
                     | OpKind::Expand { .. }

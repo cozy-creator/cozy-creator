@@ -620,9 +620,8 @@ fn hc_mix_core<'g>(
     };
     let gate_2d = o.linear(&format!("{prefix}_up"), o.silu(lo)?, hc_dim)?;
     let gate = o.reshape(gate_2d, [seq_len, hc, d])?;
-    let weighted = o.mul(xn, o.sigmoid(gate)?)?;
-    let mixed = hc_stream_mean(o, weighted, seq_len, hc, d)?;
-    Ok((mixed, raw_inject))
+    let mixed = o.gated_stream_sum(xn, gate, inv_hc)?;
+    Ok((o.reshape(mixed, [1, seq_len, d])?, raw_inject))
 }
 
 /// Low-rank gated Hyper-Connection pre-block mixer returning `(mixed: [1, T, d], raw_inject: [T, hc])`.
@@ -646,13 +645,10 @@ fn hc_combine<'g>(
     block_out_1td: Value<'g>,
     raw_inject: Value<'g>,
     seq_len: usize,
-    hc: usize,
     d: usize,
 ) -> AuthorResult<Value<'g>> {
-    let gate = o.scale(o.sigmoid(raw_inject)?, 2.0_f32)?;
-    let gate_exp = o.expand(o.reshape(gate, [seq_len, hc, 1])?, &[seq_len, hc, d])?;
-    let blk_exp = o.expand(o.reshape(block_out_1td, [seq_len, 1, d])?, &[seq_len, hc, d])?;
-    o.add(res_hc, o.mul(blk_exp, gate_exp)?)
+    let block_out = o.reshape(block_out_1td, [seq_len, d])?;
+    o.gated_stream_add(res_hc, block_out, raw_inject, 2.0_f32)
 }
 
 /// Final Hyper-Connection head mixer (`output_hc_{norm,down,up}`, no `inject`).
@@ -864,7 +860,7 @@ fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen4Config) -> AuthorResult<Value
     )?;
 
     if c.shared_expert_intermediate_size > 0 && b.has_weight("ffn_up_shexp.weight") {
-        let mut sh_out = swiglu_named(
+        let shared = swiglu_named(
             b,
             x,
             "ffn_gate_shexp",
@@ -873,12 +869,15 @@ fn moe_ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen4Config) -> AuthorResult<Value
             c.shared_expert_intermediate_size,
             c.hidden_size,
         )?;
-        if b.has_weight("ffn_gate_inp_shexp.weight") {
-            let sh_scale = b.sigmoid(b.linear("ffn_gate_inp_shexp", x, 1)?)?;
-            let sh_scale_exp = b.expand(sh_scale, &x_shape)?;
-            sh_out = b.mul(sh_out, sh_scale_exp)?;
+        if !b.has_weight("ffn_gate_inp_shexp.weight") {
+            return b.add(routed, shared);
         }
-        b.add(routed, sh_out)
+        // One stream, added to under a gate per token.
+        let (d, gate) = (c.hidden_size, b.linear("ffn_gate_inp_shexp", x, 1)?);
+        let n = x_shape.iter().product::<usize>() / d;
+        let (routed, shared) = (b.reshape(routed, [n, 1, d])?, b.reshape(shared, [n, d])?);
+        let out = b.gated_stream_add(routed, shared, b.reshape(gate, [n, 1])?, 1.0)?;
+        b.reshape(out, x_shape)
     } else {
         Ok(routed)
     }
@@ -954,11 +953,11 @@ pub fn forward<'g>(
                 } else {
                     qsa_attn(b, i, attn_in, p, kv, &c, &attn_cfg)?
                 };
-                cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, hc, d)?;
+                cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
                 let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
                 let ffn_out = moe_ffn(b, ffn_in, &c)?;
-                hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)
+                hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)
             })?;
 
             if !p.needs_logits() {
@@ -1043,29 +1042,33 @@ pub fn draft_forward<'g>(
         }
     };
 
-    let res_hc = o.block(c.trunk_layers, "blk", |b| {
+    let (res_hc, own_head) = o.block(c.trunk_layers, "blk", |b| {
         let e_norm = rms_norm_qwen(b, "nextn.enorm", e, c.rms_norm_eps, c.zero_centered_rmsnorm)?;
         let e_rep = b.expand(b.reshape(e_norm, [seq_len, 1, d])?, &[seq_len, hc, d])?;
         let h_hc = b.reshape(h_prev_3d, [seq_len, hc, d])?;
+        // llama.cpp and vLLM take one norm over the whole row; one a stream keeps more drafts on the only Qwen4 measured.
         let h_norm = grouped_rms_norm(b, "nextn.hnorm", h_hc, hc, &c)?;
         let eh = b.concat(&[e_rep, h_norm], 2)?; // [seq_len, hc, 2*d]
         let mut cur = b.linear("nextn.eh_proj", eh, d)?; // [seq_len, hc, d]
 
         let (attn_in, attn_inj) = hc_mix(b, "hc_attn", cur, seq_len, hc, &c)?;
         let attn_out = qsa_attn(b, 0, attn_in, p, kv, &c, &attn_cfg)?;
-        cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, hc, d)?;
+        cur = hc_combine(b, cur, attn_out, attn_inj, seq_len, d)?;
 
         let (ffn_in, ffn_inj) = hc_mix(b, "hc_ffn", cur, seq_len, hc, &c)?;
         let ffn_out = moe_ffn(b, ffn_in, &c)?;
-        hc_combine(b, cur, ffn_out, ffn_inj, seq_len, hc, d)
+        cur = hc_combine(b, cur, ffn_out, ffn_inj, seq_len, d)?;
+        let own_head = b
+            .has_weight("nextn.hc_head_norm.weight")
+            .then(|| hc_head_mix(b, "nextn.hc_head", cur, seq_len, hc, &c))
+            .transpose()?;
+        Ok((cur, own_head))
     })?;
 
-    let head_prefix = if o.has_weight("nextn.hc_head_norm.weight") {
-        "nextn.hc_head"
-    } else {
-        "output_hc"
+    let h_head = match own_head {
+        Some(h) => h,
+        None => hc_head_mix(o, "output_hc", res_hc, seq_len, hc, &c)?,
     };
-    let h_head = hc_head_mix(o, head_prefix, res_hc, seq_len, hc, &c)?;
     let carry = o.reshape(res_hc, [1, seq_len, hc_dim])?;
     project_qwen4_out(o, p, h_head, Some(carry), &c)
 }

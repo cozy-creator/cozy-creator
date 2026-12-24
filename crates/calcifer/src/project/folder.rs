@@ -339,9 +339,9 @@ impl Version {
         self.files.values().chain(self.turn.iter().flat_map(super::chat::Turn::kept))
     }
 
-    /// Whether it's a chat's answer, which the chat can go on from.
+    /// Whether it's a chat's answer, which the chat can go on from: one that failed partway too, with the words it had got to.
     pub(crate) fn answers(&self) -> bool {
-        self.turn.is_some() && !self.is_failed()
+        self.turn.is_some() && (!self.is_failed() || self.files.contains_key(super::format::TEXT))
     }
 
     /// Whether someone stopped it partway: its words end where they had got to.
@@ -356,7 +356,7 @@ impl Version {
 
     /// The file people mean by it: its video, else its picture, else its sound, else its first.
     pub(crate) fn main(&self) -> Option<&String> {
-        if self.is_failed() {
+        if self.is_failed() && !self.answers() {
             return None;
         }
         main_of(&self.files)
@@ -1188,7 +1188,8 @@ struct Shared {
     /// The connections a run journal's reads take, one each: a run list never waits on another read, nor on the document read again
     /// (cl-1010).
     journal: Mutex<JournalReaders>,
-    /// A checkpoint is going.
+    /// The pages in `project.db`'s WAL as `writing`'s last commit left it, and whether a checkpoint is going.
+    logged: Arc<std::sync::atomic::AtomicI32>,
     checkpointing: std::sync::atomic::AtomicBool,
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
@@ -1267,7 +1268,12 @@ pub(crate) struct WriterTurn<'a> {
     _read: Option<super::vault::Read>,
 }
 
-impl WriterTurn<'_> {
+impl<'a> WriterTurn<'a> {
+    fn began(guard: UsedGuard<'a, Option<rusqlite::Connection>>, root: PathBuf, read: Option<super::vault::Read>) -> Self {
+        WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
+        Self { guard: Some(guard), root, _read: read }
+    }
+
     /// Releases `self.shared.writing` (and `WRITING` thread-local) while keeping the vault read
     /// lease (`_read`) alive so a group-commit `fdatasync` runs without holding the writer lock
     /// or letting a vault unmount race with the flush.
@@ -1467,8 +1473,6 @@ struct Held {
     stored: Stored,
     /// How `files/` stood when the lock's table was filled from it.
     files: String,
-    /// Commits since the last checkpoint began.
-    commits: u32,
     /// Acts that changed what a read shows and nothing project.db keeps (a file here, what's measured on its row): with each, the revision
     /// moves too, or a read worked out once per revision would go on showing what was.
     shown: u64,
@@ -1495,6 +1499,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         held: Used::new(None, &ended),
         reading: Used::new(None, &ended),
         journal: Mutex::default(),
+        logged: Arc::default(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
         flushing: AtomicUsize::new(0),
@@ -1509,8 +1514,6 @@ fn shared(dir: &Path) -> Arc<Shared> {
 
 /// A write that took this long, waiting and held, is said, with how long each took.
 const SLOW_MS: f64 = 5.0;
-/// How many commits go to the WAL before a checkpoint moves them into the database, beside the writes.
-const CHECKPOINT_EVERY: u32 = 200;
 
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
@@ -1901,7 +1904,7 @@ impl Folder {
             let files = super::stamp(&self.dir.join(FILES));
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
-            *held = Some(Held { seen, loads, stored, files, commits: 0, shown: 0 });
+            *held = Some(Held { seen, loads, stored, files, shown: 0 });
         }
         drop(reading);
         let now = super::stamp(&self.dir.join(FILES));
@@ -2045,18 +2048,9 @@ impl Folder {
             if current && held.seen == seen {
                 held.seen = self.version();
             }
-            held.commits += u32::from(seq.is_some());
-            if held.commits >= CHECKPOINT_EVERY && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                held.commits = 0;
-                let (shared, path) = (self.shared.clone(), self.db());
-                std::thread::spawn(move || {
-                    db::checkpoint(&path);
-                    shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
-                    shared.ended.ring();
-                });
-            }
             (seq, shown)
         };
+        self.checkpoint_beside();
         // Update the in-memory history cache while `writing` is still held so concurrent acts
         // never reorder `book.entries`, then release `writing` before group-commit `fdatasync`.
         super::history::committed(self, entry);
@@ -2126,15 +2120,22 @@ impl Folder {
     fn writer_turn(&self) -> Result<WriterTurn<'_>, Error> {
         let root = self.shared.key.0.clone();
         let read = super::vault::read_for_writer(&root)?;
-        let guard = self.shared.writing.lock();
-        WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
-        Ok(WriterTurn { guard: Some(guard), root, _read: read })
+        Ok(WriterTurn::began(self.shared.writing.lock(), root, read))
+    }
+
+    /// `write`, which commits to the project on a connection of its own, in the writer's turn: each act stands wholly before it, or on what it left.
+    pub(super) fn beside<R>(&self, write: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        let _turn = self.writer_turn()?;
+        write()
     }
 
     fn writer<'t>(&self, turn: &'t mut Option<rusqlite::Connection>) -> Result<&'t mut rusqlite::Connection, Error> {
         if turn.is_none() {
             drop(self.held()?);
-            let conn = db::open(&self.db())?;
+            let mut conn = db::open(&self.db())?;
+            let logged = self.shared.logged.clone();
+            conn.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, pages| { logged.store(pages, std::sync::atomic::Ordering::Relaxed); Ok(()) }))
+                .map_err(|e| Error::new(Kind::Unavailable, "project_db", format!("Cozy couldn't configure {}: {e}.", self.db().display())))?;
             let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap_or_default();
             let wal = mode.eq_ignore_ascii_case("wal");
             if wal {
@@ -2406,12 +2407,47 @@ impl Folder {
                 let mut held = self.shared.held.lock();
                 if let Some(held) = held.as_mut() { held.seen = self.version(); }
             }
+            self.checkpoint_beside();
             if durable {
                 let commit = self.shared.durable.committed();
                 self.flush_turn(turn, commit)?;
             }
             Ok(value)
         })
+    }
+
+    /// [`Self::journal_write_ephemeral`] now or not at all: `project_busy` while a transition, another write here or another program
+    /// has the database. For what must never hold up who asks (`RunJournal::journal_now`).
+    pub(crate) fn journal_write_now<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
+        let busy = || crate::store::StoreError::Locked("project_busy".into());
+        crate::store::blocking(|| {
+            if self.acting_here() { return Err(busy()); }
+            let root = self.shared.key.0.clone();
+            let read = super::vault::try_read_gate(&root).ok_or_else(busy)?;
+            let mut turn = WriterTurn::began(self.shared.writing.try_lock().ok_or_else(busy)?, root, Some(read));
+            let conn = self.writer(&mut turn).map_err(|error| crate::store::StoreError::Protected(error.code.to_string()))?;
+            let _now = db::BusyTimeoutGuard::zero(conn)?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let (seen, value) = (self.version(), write(&tx)?);
+            tx.commit()?;
+            if let Some(held) = self.shared.held.lock().as_mut().filter(|held| held.seen == seen) { held.seen = self.version(); }
+            self.checkpoint_beside();
+            Ok(value)
+        })
+    }
+
+    /// After a commit: once the WAL holds CHECKPOINT_PAGES, a checkpoint moves them into the database beside the writes, and the next
+    /// commit begins the WAL again. One that commits outran leaves them there, for the one a later commit starts.
+    fn checkpoint_beside(&self) {
+        let full = self.shared.logged.load(std::sync::atomic::Ordering::Relaxed) >= crate::store::CHECKPOINT_PAGES;
+        if full && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let (shared, path) = (self.shared.clone(), self.db());
+            std::thread::spawn(move || {
+                db::checkpoint(&path);
+                shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
+                shared.ended.ring();
+            });
+        }
     }
 
     /// What the project says: its boxes, as rows.

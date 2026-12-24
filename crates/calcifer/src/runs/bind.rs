@@ -1783,7 +1783,7 @@ fn set_path(
 /// A scalar spelled for `ty`; None when the type has no such spelling.
 pub(super) fn scalar(ty: &Type, raw: &str) -> Option<Value> {
     match ty {
-        Type::Str | Type::Tree | Type::Unknown | Type::Prompt(_) | Type::Shape => Some(Value::String(raw.to_owned())),
+        Type::Str | Type::Tree | Type::Json | Type::Unknown | Type::Prompt(_) | Type::Shape => Some(Value::String(raw.to_owned())),
         Type::Int | Type::Seed => integer(raw),
         Type::Float => raw
             .parse::<f64>()
@@ -2304,7 +2304,7 @@ fn non_file_branch_matches_staged(ty: &Type, value: &Value) -> bool {
         (Type::Literal(members), value) => members.iter().any(|m| same(m, value)),
         (Type::List(_), Value::Array(_)) => true,
         (Type::Map(_) | Type::Struct(_) | Type::Pickup(_), Value::Object(_)) => true,
-        (Type::Model | Type::Unknown, _) => true,
+        (Type::Model | Type::Json | Type::Unknown, _) => true,
         _ => false,
     }
 }
@@ -2428,6 +2428,7 @@ fn check_staged_value(
         | Type::Shape
         | Type::Seed
         | Type::Model
+        | Type::Json
         | Type::Unknown => Ok(()),
     }
 }
@@ -2530,7 +2531,7 @@ fn check(ty: &Type, value: &mut Value, path: &str) -> Vec<String> {
         *value = spelled;
     }
     match (ty, &mut *value) {
-        (Type::Unknown | Type::Model, _)
+        (Type::Json | Type::Unknown | Type::Model, _)
         | (Type::Str, Value::String(_))
         | (Type::Bool, Value::Bool(_))
         | (Type::Null, Value::Null)

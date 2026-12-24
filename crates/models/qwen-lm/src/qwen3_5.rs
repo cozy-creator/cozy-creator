@@ -42,9 +42,6 @@ pub struct Qwen35NextnConfig {
     /// Draft token embedding table key (defaults to target `"token_embd"` when `None`).
     #[serde(default)]
     pub embed_table: Option<String>,
-    /// Draft output RMSNorm key (defaults to target `"output_norm"` when `None`).
-    #[serde(default)]
-    pub shared_head_norm: Option<String>,
     /// Draft language-model head key (defaults to target `"output"` when `None`).
     #[serde(default)]
     pub shared_head: Option<String>,
@@ -323,15 +320,6 @@ impl Qwen35Config {
             .as_ref()
             .and_then(|n| n.embed_table.as_deref())
             .unwrap_or("token_embd")
-    }
-
-    /// NextN shared output RMSNorm name (falls back to target `"output_norm"`).
-    #[inline]
-    pub fn shared_head_norm_or_target(&self) -> &str {
-        self.nextn
-            .as_ref()
-            .and_then(|n| n.shared_head_norm.as_deref())
-            .unwrap_or("output_norm")
     }
 
     /// NextN shared language-head name (falls back to target `"output"`).
@@ -870,27 +858,25 @@ pub fn draft_forward<'g>(
             b.add(u, swiglu(b, ffn_in, c.intermediate_size, c.hidden_size)?)
         };
 
-    let use_hf_mtp = o.has_weight("mtp.eh_proj.weight");
-    let y = if use_hf_mtp {
-        run_mtp_block(&o.sub("mtp"), kv, "enorm", "hnorm", "eh_proj")?
+    let norm = |b: &Ops<'g>, key: &str, y| rms_norm_qwen(b, key, y, c.rms_norm_eps, c.zero_centered_rmsnorm);
+    // The head's own final norm, where the checkpoint has one.
+    let own_norm = |b: &Ops<'g>, key: &str, y| {
+        b.has_weight(&format!("{key}.weight")).then(|| norm(b, key, y)).transpose()
+    };
+    let (y, normed) = if o.has_weight("mtp.eh_proj.weight") {
+        let b = o.sub("mtp");
+        let y = run_mtp_block(&b, kv, "enorm", "hnorm", "eh_proj")?;
+        (y, own_norm(&b, "shared_head_norm", y)?)
     } else {
         o.block(c.trunk_layers, "blk", |b| {
-            run_mtp_block(b, kv, "nextn.enorm", "nextn.hnorm", "nextn.eh_proj")
+            let y = run_mtp_block(b, kv, "nextn.enorm", "nextn.hnorm", "nextn.eh_proj")?;
+            Ok((y, own_norm(b, "nextn.shared_head_norm", y)?))
         })?
     };
-
-    let head_norm_key = if use_hf_mtp && o.has_weight("mtp.shared_head_norm.weight") {
-        "mtp.shared_head_norm"
-    } else {
-        c.shared_head_norm_or_target()
+    let h = match normed {
+        Some(h) => h,
+        None => norm(o, "output_norm", y)?,
     };
-    let h = rms_norm_qwen(
-        o,
-        head_norm_key,
-        y,
-        c.rms_norm_eps,
-        c.zero_centered_rmsnorm,
-    )?;
 
     let logits = if p.needs_logits() {
         let z = requested_projection(
@@ -955,7 +941,6 @@ mod tests {
             has_mtp_draft: true,
             nextn: Some(Qwen35NextnConfig {
                 embed_table: None,
-                shared_head_norm: Some("nextn.shared_head_norm".into()),
                 shared_head: None,
                 draft_vocab_size: None,
                 d2t_key: None,
@@ -984,7 +969,6 @@ mod tests {
             .collect();
         assert_eq!(full_layers, vec![3, 7, 11, 15, 19, 23]);
         assert_eq!(cfg.nextn_table_or_target(), "token_embd");
-        assert_eq!(cfg.shared_head_norm_or_target(), "nextn.shared_head_norm");
         assert_eq!(cfg.shared_head_or_target(), "output");
         assert!(!cfg.uses_d2t_scatter());
 

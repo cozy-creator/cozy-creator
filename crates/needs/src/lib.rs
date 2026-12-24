@@ -1032,7 +1032,7 @@ fn kind(ty: &Type) -> Kind<'_> {
                 _ => Kind::Any,
             }
         }
-        Type::Asset(_) | Type::Tree | Type::Model | Type::Unknown => Kind::Any,
+        Type::Asset(_) | Type::Tree | Type::Model | Type::Json | Type::Unknown => Kind::Any,
     }
 }
 

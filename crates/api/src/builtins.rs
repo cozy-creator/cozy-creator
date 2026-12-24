@@ -55,6 +55,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/relayvsr",
     "_/upscale-models",
 ];
 
@@ -231,6 +232,15 @@ impl BuiltinPackage {
     /// published for `entrypoint` on this built-in package, if registered.
     pub fn schema_hash(&self, entrypoint: &str) -> Option<String> {
         schema_hash(self.package, entrypoint)
+    }
+
+    /// Resolve the declarative [`cozy_plugin_spec::EntrypointCapabilities`] for `entrypoint` on
+    /// this built-in package (`cl-1499`).
+    pub fn entrypoint_capabilities(
+        &self,
+        entrypoint: &str,
+    ) -> cozy_plugin_spec::EntrypointCapabilities {
+        self.spec.entrypoint_capabilities(entrypoint)
     }
 
     /// Parse the projected `cozy.package/1` JSON into a typed [`Interface`].
@@ -456,6 +466,15 @@ pub fn find_by_application(application: &str) -> Option<&'static BuiltinPackage>
 /// Whether `package` names one of Cozy's built-in Strassen/LLM packages.
 pub fn is_builtin(package: &str) -> bool {
     find(package).is_some()
+}
+
+/// Resolve declarative [`cozy_plugin_spec::EntrypointCapabilities`] for a built-in
+/// `(package, entrypoint)` pair (`cl-1499`).
+pub fn entrypoint_capabilities(
+    package: &str,
+    entrypoint: &str,
+) -> Option<cozy_plugin_spec::EntrypointCapabilities> {
+    find(package).map(|b| b.entrypoint_capabilities(entrypoint))
 }
 
 /// All canvas tools across every built-in Strassen and LLM package.
@@ -1610,11 +1629,14 @@ mod tests {
             .collect();
         actual_servable.sort_unstable();
         assert_eq!(actual_servable, expected_servable);
-        assert_eq!(actual_servable.len(), 11);
+        assert_eq!(actual_servable.len(), 12);
 
         for target in [
             "_/birefnet",
             "birefnet/remove_background",
+            "_/relayvsr",
+            "relayvsr/upscale",
+            "relay-vsr/upscale",
             "_/upscale-models",
             "upscale-dat2/upscale",
             "upscale-models/upscale_image",

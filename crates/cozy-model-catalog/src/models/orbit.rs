@@ -42,6 +42,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<OrbitInput>(OutputKin
     .with_module("orbit")
     .with_memoize(false, &[])
     .with_accelerator(false)
+    .with_step_yieldable(true)
     .with_tool("Orbit", "video")
     .with_result_json(VIDEO_WARNINGS_OPT_RESULT_JSON)
     .with_calls(ORBIT_CALLS)];
@@ -67,4 +68,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: None,
     recipes: &[],
     retired_fields: RETIRED_INSTRUCTIONS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };
