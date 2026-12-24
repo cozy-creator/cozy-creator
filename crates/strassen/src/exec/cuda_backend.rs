@@ -204,8 +204,8 @@ pub trait WeightByteSource: Send + Sync {
         Ok(None)
     }
 
-    /// Where a weight's bytes come from, its checkpoint's digest and its place there, so that a copy of them can be kept
-    /// and found again. `None` if they can change, as with an adapter.
+    /// Where a weight's bytes come from, its checkpoint's digest (or a file and its version) and its place there, so that
+    /// a copy of them can be kept and found again. `None` if they can change, as with an adapter.
     fn weight_origin(&self, _weight: &WeightRef) -> Option<(String, String)> {
         None
     }
