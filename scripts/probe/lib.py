@@ -128,10 +128,14 @@ def differ(a, b, at=""):
     return [] if a == b else [f"{at}: {str(a)[:200]} != {str(b)[:200]}"]
 
 def package():
-    """A module with nothing beside it: `cozy run ./echo.wasm/<function> input=<text>`, no GPU, no Hub."""
+    """A module and its interface: `cozy run ./echo.wasm/<function> input=<text>`, no GPU, no Hub."""
     import wasmtime
     d = T / "pkg"; d.mkdir(exist_ok=True)
     (d/"echo.wasm").write_bytes(bytes(wasmtime.wat2wasm((HERE/"echo.wat").read_text())))
+    text = lambda name, **more: {"name": name, "type": "str", **more}
+    fn = lambda name: {"name": name, "description": name, "accelerator": False, "module": "echo", "export": name, "models": [],
+                       "request": {"fields": [text("input", wire="required")]}, "result": {"fields": [text("input")]}}
+    (d/"echo.interface.json").write_text(json.dumps({"format": "cozy.package/1", "package": "local/echo", "release": "0.0.0", "application": "echo:app", "functions": [fn("echo"), fn("spin")]}))
 
 def finish():
     say("=" * 60)
