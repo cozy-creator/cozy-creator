@@ -124,7 +124,6 @@ crates/cli/src/update.rs | offer | tokio::timeout | 3s | a | best-effort daily C
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case | timeout | timeout | b | caller-configured cozy-eval fal.ai HTTP request timeout
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case#2 | timeout | dl_timeout | b | caller-configured cozy-eval fal.ai media download timeout
 crates/cozy-eval/src/bench/runners.rs | PromptRewriter::connect | timeout | timeout | b | caller-configured cozy-eval Calcifer scratch project open timeout
-crates/cozy-eval/src/bench/runners.rs | PromptRewriter::rewrite | timeout | timeout | b | caller-configured cozy-eval Calcifer prompt rewrite SSE timeout
 crates/cozy-eval/src/bench/serve.rs | handle_connection | tokio::timeout | 10s | a | per-connection HTTP request read silence bound for local cozy-eval report server
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | elapsed_cmp | 250ms | n | liveness sampling cadence while running ffprobe/ffmpeg metric helper
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
@@ -132,7 +131,7 @@ crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#2 | recv_timeout | 2s |
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#3 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#4 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/vlm_judge.rs | HttpVlmJudge::complete | timeout | timeout | b | cozy-eval VLM judge HTTP request timeout (120 s per call)
-crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_arm3_box_scoped_with_rewriter | instant_deadline | timeout_secs | b | caller-configured cozy-eval prompt rewriter budget
+crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_box | instant_deadline | timeout_secs | b | caller-configured cozy-eval box render budget
 crates/cozy-eval/src/prompt_expander.rs | build_calcifer_http_client | timeout | timeout | b | caller-configured cozy-eval Calcifer HTTP client timeout
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | elapsed_cmp | 250ms | n | liveness sampling cadence while running eval command
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | recv_timeout | 2s | e | pipe drain grace after eval command exits
@@ -167,7 +166,7 @@ crates/engine/src/hub.rs | Capability::current | tokio::timeout_at | until | a |
 crates/engine/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
-crates/engine/src/journal.rs | Journal::accept_now | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
+crates/engine/src/journal.rs | Journal::accept_runs | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
 crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | connect_timeout | CONNECT_TIMEOUT | a | per-call sidecar download TCP/TLS connect bound
 crates/engine/src/machine/local_sidecars.rs | HttpTransport::client | read_timeout | read_silence | a | per-call sidecar download read silence bound (resets on every byte)
@@ -180,7 +179,7 @@ crates/engine/src/machine/speed.rs | first_download | tokio::timeout | GAP | d |
 crates/engine/src/machine/ssh.rs | sessions | elapsed_cmp | 10s | n | SSH session status cache TTL
 crates/engine/src/memory.rs | Running::wait_interval_or_stopped | wait_timeout_while | duration | n | interruptible sleep slice for memory monitor
 crates/engine/src/process.rs | reap | elapsed_cmp | 1s | e | TERM-to-KILL grace while reaping stopped child process
-crates/engine/src/project_objects.rs | open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for project object store
+crates/engine/src/project_objects.rs | Records::open | busy_timeout | 30s | a | per-statement SQLite busy_timeout for project object store
 crates/engine/src/published.rs | Publisher::resolve_by | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
 crates/engine/src/published.rs | keep_answer | elapsed_cmp | ASKED_FOR | n | published release resolution cache TTL
 crates/engine/src/published.rs | Publisher::structure | recv_timeout | SAY_AHEAD | n | progress cadence while resolving package structure

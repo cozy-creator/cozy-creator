@@ -9,10 +9,12 @@ durable daemon state, and describes the software activation transaction.
 
 ## Journal
 
-- `executions.sqlite3` in the state root, WAL with `synchronous=FULL`. A successful accept is a
+- `executions.sqlite3` in the state root, in WAL mode. A successful accept is a
   committed receipt. The same file holds installations, preparations, public terminal
   projections, native outputs and submission closures.
 - `workspace_id()` is a v4 UUID created once and persisted.
+- What waits for the disk (cl-1481): SQLite syncs no commit itself (`synchronous=NORMAL`). A mutation someone acts on waits for one flush, made with the journal free and shared with every commit before it (`Engine::with_journal`, `platform::durable::Durable`): a run accepted, prepared, authorized to start, canceled or ended, and its public terminal. The rest (`with_journal_coalesced`: claim, executor, products, logs, measurements, progress) is seen at once and kept through any end of the process, and reaches the disk with the next flush. On an ephemeral disk (a pod's overlay) nothing is flushed.
+- After a power loss a run stands at its last flushed transition, or a later one: never accepted and forgotten, never started a second time once it was authorized. `reopened` puts its next revision past every cursor its observers may hold.
 - States: `queued`, `starting`, `running`, `completed`, `failed`, `canceled`.
 - `Invocation`: `package`, `generation`, `module`, `entrypoint`, `input` (JSON).
 
@@ -148,8 +150,11 @@ fails as `machine_disk_full`.
 Write objects: each verified object gets a TensorFS object root (`roots/objects/<sha>.json`)
 before its Write is acknowledged, and a run's references (`run_objects`: its inputs, tree members
 and local source; a parent's adopted child results) commit with its acceptance. A project's run
-keeps this bookkeeping (uploads, uses, run objects, held memos) in `<view>/.vault-machine/objects.sqlite3`,
-opened only under its verified scope; the machine journal holds only unscoped runs'. `Objects::sweep`
+keeps this bookkeeping (uploads, uses, run objects, held memos) and its journal payloads in `<view>/.vault-machine/objects.sqlite3`,
+opened once, under its verified scope, and closed with it; the machine journal holds only unscoped runs'. Earlier builds kept
+each payload in a file, `.vault-machine/journal/<id>.blob`: those move in when the engine is first asked for
+something of the project (a run, not an unlock), before that request takes the machine journal's lock, and an earlier build can't read
+them after that. One that can't be read or decoded stays where it is, named in the engine's log, and costs only the record that names it. `Objects::sweep`
 releases a root once no unfinished run (any state but completed, failed or canceled) names it and
 nothing used it for the 7-day TTL, or for 10 minutes while the store's disk is low; the store's GC
 then takes the bytes. A root written just before a crash ages from its own mtime.

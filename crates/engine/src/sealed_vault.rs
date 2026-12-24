@@ -402,7 +402,7 @@ impl UnlockedScope {
             Journal::open_sealed_memory()?
         };
         journal.forget_lists()?;
-        journal.interrupt_preparations()?;
+        journal.interrupt_preparations(None, |_| false)?;
         let scope = Arc::new(Self {
             scope_id,
             dir,
@@ -475,17 +475,6 @@ impl UnlockedScope {
         if let Some(wake) = &self.flush_wake {
             wake.notify_dirty();
         }
-        Ok(out)
-    }
-
-    /// Durable journal mutation: updates SQLite in RAM, releases the journal lock, then seals and
-    /// fsyncs `journal.czvb1` (group-committing concurrent mutations under `flush_lock`).
-    pub(crate) fn with_journal_durable<T>(
-        &self,
-        f: impl FnOnce(&mut Journal) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let (out, target_gen) = self.with_journal_unflushed(f)?;
-        self.flush_at_least(target_gen)?;
         Ok(out)
     }
 
@@ -2050,8 +2039,8 @@ mod tests {
                 .unwrap();
             assert_eq!(len, result_canary.len() as u64);
             result_rel = rel;
-            scope
-                .with_journal_durable(|j| {
+            let ((), due) = scope
+                .with_journal_unflushed(|j| {
                     j.bind_object("actor-a", &input_obj)?;
                     let spec = format!(
                         r#"{{"prompt":"{}"}}"#,
@@ -2066,7 +2055,6 @@ mod tests {
                             objects: std::slice::from_ref(&input_obj),
                             spec: spec.as_bytes(),
                         }],
-                        false,
                     )?;
                     assert_eq!(accepted.len(), 1);
                     j.mark_outputs_saved(
@@ -2077,6 +2065,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            scope.flush_at_least(due).unwrap();
         } // Drop flushes journal.czvb1 and zeroizes RAM keys while preserving ciphertext on disk!
 
         // Full disk audit: zero plaintext prompt/input/output bytes, zero raw sha256 filenames,

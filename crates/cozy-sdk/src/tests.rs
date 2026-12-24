@@ -294,19 +294,6 @@ async fn start_mock_calcifer() -> (String, Arc<MockServerState>) {
             ),
         )
         .route(
-            "/v1/projects/{project}/rewrite",
-            post(|Json(body): Json<Value>| async move {
-                let prompt = body["prompt"].as_str().unwrap_or("");
-                let sse = format!(
-                    "event: delta\ndata: {{\"delta\":\"Expanded: \"}}\n\nevent: done\ndata: {{\"prompt\":\"Expanded: {prompt}\",\"negative_prompt\":\"blurry\",\"model\":\"flux.3-klein/image\"}}\n\n"
-                );
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                    sse,
-                )
-            }),
-        )
-        .route(
             "/v1/workflows",
             post(
                 |State(st): State<Arc<MockServerState>>, Json(req): Json<WorkflowRequest>| async move {
@@ -447,18 +434,14 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
     assert_eq!(second, "cached-prompt");
     assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
 
-    // 2. Rewrite via SSE stream
-    let rewritten = ctx
-        .rewrite(RewriteRequest::new("cyberpunk cat", targets::flux_3_klein::IMAGE))
-        .await
-        .unwrap();
-    assert_eq!(rewritten.prompt, "Expanded: cyberpunk cat");
-    assert_eq!(rewritten.negative_prompt.as_deref(), Some("blurry"));
+    // 2. A rewrite is refused as it is in a workflow on a machine.
+    let refused = ctx.rewrite(RewriteRequest::new("cyberpunk cat", targets::flux_3_klein::IMAGE)).await.unwrap_err();
+    assert!(refused.to_string().contains("only a render of a box rewrites a prompt"), "{refused}");
 
     // 3. join_all parallel fan-out preserves input order + handles per-item failure
     let specs: Vec<CallSpec> = vec![
         Flux3KleinImageRequest {
-            prompt: Some(rewritten.prompt.clone().into()),
+            prompt: Some("cyberpunk cat".into()),
             seed: Some(10),
             ..Default::default()
         }
@@ -472,7 +455,7 @@ async fn native_http_join_all_memo_ask_json_rewrite_workflows_and_raii_release()
         .to_call_spec()
         .unwrap(),
         Flux3KleinImageRequest {
-            prompt: Some(rewritten.prompt.clone().into()),
+            prompt: Some("cyberpunk cat".into()),
             seed: Some(30),
             ..Default::default()
         }

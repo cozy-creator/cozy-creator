@@ -184,10 +184,7 @@ impl Projects {
         })?;
         if fresh {
             tokio::spawn(crate::hub::jobs::resume_project(api.clone(),store.project_id().into()));
-            if store.resume_allowed().map_err(|_|Error::new(api::error::Kind::Conflict,"project_journal","the project journal is unavailable"))? {
-                if store.project.folder.lock()?.owes() { super::walk(api,&store.project); }
-                super::chat_work::go_on(api,&store.project);
-            }
+            if store.resume_allowed().map_err(|_|Error::new(api::error::Kind::Conflict,"project_journal","the project journal is unavailable"))? { super::take_up(api,&store)?; }
         }
         Ok(store)
     }
@@ -321,6 +318,7 @@ impl ProjectStore {
     pub(crate) fn owner_id(&self)->Option<&str> {Some(&self.project.id)}
     pub(crate) fn resume_allowed(&self)->store::Result<bool> { self.read(|conn|Ok(!conn.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE owner<>?1)",[self.project_id()],|row|row.get::<_,bool>(0))?)) }
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
+    pub(super) fn project(&self) -> &Arc<Project> { &self.project }
     pub(crate) fn owner(&self) -> RunOwner { RunOwner { project: self.project.clone(), controller: self.controller.clone() } }
     pub(crate) fn input_root(&self) -> store::Result<PathBuf> {
         self.validate()?;
@@ -369,7 +367,7 @@ impl ProjectStore {
         self.project.folder.journal_write(write)
     }
 
-    /// Non-fsync WAL commit for reconstructible UI metadata (`Folder::journal_write_ephemeral`).
+    /// Non-fsync WAL commit (`Folder::journal_write_ephemeral`).
     pub(crate) fn write_ephemeral<T>(&self, write: impl FnOnce(&Transaction<'_>) -> store::Result<T>) -> store::Result<T> {
         self.validate()?;
         self.project.folder.journal_write_ephemeral(write)

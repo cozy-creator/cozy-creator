@@ -65,7 +65,7 @@ fn admit_document(package: &str, release: &str, document: &Value) -> Arc<::needs
 
 impl Package {
     /// Published `package`'s release as `card` says it, its tool naming `function`.
-    pub(super) fn of_card(
+    pub(crate) fn of_card(
         package: String,
         function: Option<String>,
         card: &::api::hub::cards::Card,
