@@ -16,7 +16,7 @@ accelerator = false
 tool = { label = "Small model" }
 [functions.request]
 fields = [
-  { name = "prompt", type = { prompt = ["image"] }, required = true },
+  { name = "prompt", type = { prompt = ["image"] }, wire = "required" },
   { name = "messages", type = { list = { name = "Message", fields = [{ name = "role", type = "str" }, { name = "text", type = "str" }] } }, default = [], wire = "optional" },
   { name = "system", type = "str", default = "", wire = "optional" },
 ]
