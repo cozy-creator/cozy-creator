@@ -1739,10 +1739,20 @@ fn split_added_tokens<'a>(text: &'a str, added: &[AddedToken]) -> Vec<Segment<'a
             vec![Segment::Text(text)]
         };
     }
+    // Few characters begin an added token, and some models have thousands of them.
+    let mut begins = [false; 256];
+    for first in added.iter().filter_map(|tok| tok.content.bytes().next()) {
+        begins[usize::from(first)] = true;
+    }
     let mut out = Vec::new();
     let mut cursor = 0usize;
     let mut text_start = 0usize;
-    while cursor < text.len() {
+    while let Some(&byte) = text.as_bytes().get(cursor) {
+        // Nor does the inside of a character begin one.
+        if !begins[usize::from(byte)] {
+            cursor += 1;
+            continue;
+        }
         let rest = &text[cursor..];
         let mut found: Option<&AddedToken> = None;
         for tok in added {
@@ -1800,8 +1810,7 @@ fn split_added_tokens<'a>(text: &'a str, added: &[AddedToken]) -> Vec<Segment<'a
             cursor = match_end;
             text_start = match_end;
         } else {
-            let ch_len = rest.chars().next().map_or(1, char::len_utf8);
-            cursor += ch_len;
+            cursor += 1;
         }
     }
     if text_start < text.len() {
