@@ -92,6 +92,12 @@ impl Request {
         self.source.as_ref().ok_or_else(absent)
     }
 
+    /// The built-in it names: this Cozy's own runs, whatever release or card was sent. None for a `.wasm` package.
+    fn builtin(&self) -> Option<&'static api::builtins::BuiltinPackage> {
+        let wasm = self.card.as_deref().is_some_and(|card| card_wasm_sha256(card).is_some());
+        api::builtins::find(&self.package).filter(|_| !wasm)
+    }
+
     /// Its Hub's origin key; empty without one.
     fn origin(&self) -> String {
         self.source.as_ref().and_then(|source| hub::origin_key(&source.origin)).unwrap_or_default()
@@ -374,7 +380,7 @@ pub(crate) struct Publisher {
 /// reaches this machine within it, and a warm run never waits on the Hub (minimal-submit-path).
 const FRESH: Duration = Duration::from_secs(10 * 60);
 
-/// The rule held answers and the preparations made of them were resolved under: one moved makes them again.
+/// The rule the Hub's held answers were asked under: one moved asks again.
 const RESOLVE: &str = "resolve-v2";
 
 /// What a capability's reads resolved to (`Publisher::resolve`), by it and the name and hardware asked, and when: kept `ASKED_FOR`.
@@ -1119,14 +1125,15 @@ impl Publisher {
     /// The installation the request's alias names for this signer, unless the run pinned a release digest other than the one its
     /// files were checked against (xs-196): then none, and the release is read again at its Hub, which must have the pinned files.
     fn held_by_alias(&self, service: &Service, actor: &str, request: &Request) -> io::Result<Option<Installation>> {
-        let sent_card = request
-            .card
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok());
-        if sent_card.as_ref().is_some_and(|card| card.wasm.is_some()) {
+        let builtin = request.builtin();
+        let card = match builtin {
+            Some(builtin) => Some(own_card(builtin)),
+            None => request.card.as_deref().and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok()),
+        };
+        if card.as_ref().is_some_and(|card| card.wasm.is_some()) {
             return Ok(None);
         }
-        let iface_ref = sent_card
+        let iface_ref = card
             .as_ref()
             .map(|c| &c.interface)
             .unwrap_or(&Value::Null);
@@ -1137,37 +1144,13 @@ impl Publisher {
         };
         let alias = self.alias(service, actor, request, &expected_native)?;
         let held = service.engine.installation(actor, &alias)?;
-        let builtin = (sent_card.is_none() && request.digest.is_empty())
-            .then(|| api::builtins::find(&request.package))
-            .flatten()
-            .filter(|b| {
-                request.release.is_empty()
-                    || request.release.trim_start_matches('v')
-                        == b.release.trim_start_matches('v')
-            });
         let matches_request = |held: &Installation| {
             let kept = kept_card(&service.catalog.root().join(&held.generation));
             let pinned_ok = request.installed.is_some()
                 || request.digest.is_empty()
                 || kept.as_ref().is_some_and(|card| card.digest == request.digest);
-            let card_ok = match (&sent_card, builtin) {
-                (Some(sent), _) => kept.as_ref().is_some_and(|card| card.interface == sent.interface),
-                (None, Some(b)) => {
-                    if request.release.is_empty()
-                        && matches!(
-                            api::hub::cards::compare_release_versions(&held.release, b.release),
-                            Some(std::cmp::Ordering::Greater)
-                        )
-                    {
-                        true
-                    } else {
-                        let iface = b.interface_value();
-                        kept.as_ref().is_some_and(|card| card.interface == iface)
-                    }
-                }
-                (None, None) => true,
-            };
-            pinned_ok && card_ok
+            let card_ok = card.as_ref().is_none_or(|card| kept.as_ref().is_some_and(|kept| kept.interface == card.interface));
+            pinned_ok && card_ok && (builtin.is_none() || held.release == api::RELEASE)
         };
         Ok(held.filter(matches_request))
     }
@@ -1182,7 +1165,7 @@ impl Publisher {
         if let Some(installed) = &request.installed {
             return Ok(installed.alias.clone());
         }
-        if request.release.is_empty() {
+        if request.release.is_empty() && request.builtin().is_none() {
             let origin = request.origin();
             let held = service.engine.installations(actor)?;
             if let Some(newest) = select_unpinned_installation(
@@ -1208,19 +1191,20 @@ impl Publisher {
     }
 
     /// The installation alias of `release` when executed by a native Rust binary (`cozy-runtime`):
-    /// keyed by native executor binary.
+    /// keyed by native executor binary. A built-in's has no release: a newer Cozy goes on with it.
     fn native_release_alias(
         &self,
         request: &Request,
         release: &str,
         native: &crate::native_executor::NativeExecutor,
     ) -> String {
+        let release = if request.builtin().is_some() { "" } else { release };
         native_release_alias_for(&request.origin(), &request.package, release, native)
     }
 
     /// A held resolution's key: the request, under the machine's GPUs as the lane rule reads
     /// them (`gpus`), never a card's name, and the machine's catalog as it read its names
-    /// (`refresh`).
+    /// (`refresh`). A plan is this commit's work, so another commit makes its own, from the answers and files held.
     fn resolution_key(installation: &Installation, request: &Request, gpus: &str, catalog: u64) -> io::Result<String> {
         let alias = &installation.alias;
         let choices: Vec<_> = request
@@ -1256,13 +1240,12 @@ impl Publisher {
             .collect();
         let origin = request.origin();
         let package = request.installed.as_ref().map(|i| i.package.as_str()).unwrap_or(&request.package);
-        let release = request.installed.as_ref().map(|i| i.release.as_str()).unwrap_or(&request.release);
         let capability = request.source.as_ref().is_some_and(|source| source.capability.is_some());
         let skipped: Vec<String> = serde_json::from_slice::<Value>(&installation.interface)
             .ok()
             .map(|iface| unneeded_slots(&iface, &request.entrypoint, &request.input).into_iter().collect())
             .unwrap_or_default();
-        let mut key = json!({"rule":RESOLVE,"installation":alias,"package":package,"release":release,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
+        let mut key = json!({"cozy":api::VERSION,"installation":alias,"package":package,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
         if !skipped.is_empty() {
             key["skipped"] = json!(skipped);
         }
@@ -1469,22 +1452,9 @@ impl Publisher {
         request: &Request,
         job: &Job,
     ) -> Result<Installation, Failure> {
-        let (org, name) = request.package.split_once('/').ok_or((
-            "release_root_invalid",
-            "Package name must be in `org/name` format.".to_string(),
-        ))?;
-        let catalog = || -> Result<Catalog, Failure> {
-            let source = request.hub("a release")?;
-            Catalog::new(source, self.machine.ended()).map_err(|e| ("catalog_read_failed", e.0))
-        };
-        let release = match request.release.is_empty() {
-            true => newest_release(&catalog()?, org, name)
-                .or_else(|err| builtin_fallback_release(&request.package, err))?,
-            false => request.release.clone(),
-        };
+        let (release, card) = self.release_card(service, actor, request)?;
         // Read the card first so Hub-published or controller-pushed `.wasm` releases route straight
         // to `install_wasm` without requiring the native Strassen runtime.
-        let card = self.card(service, actor, request, &release, &catalog)?;
         if card.wasm.is_some() {
             return self.install_wasm(service, actor, request, &release, card, job);
         }
@@ -1734,19 +1704,15 @@ impl Publisher {
         native: crate::native_executor::NativeExecutor,
         job: &Job,
     ) -> Result<Installation, Failure> {
+        let builtin = request.builtin().is_some();
         let alias = self.native_release_alias(request, release, &native);
         if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
             let kept = kept_card(&service.catalog.root().join(&held.generation));
             let pinned = request.digest.is_empty()
                 || kept.as_ref().is_some_and(|held_card| held_card.digest == request.digest);
-            let expected_builtin = request.card.is_none()
-                && request.digest.is_empty()
-                && api::builtins::find(&request.package).is_some_and(|b| {
-                    release.trim_start_matches('v') == b.release.trim_start_matches('v')
-                });
-            let card_matches = (request.card.is_none() && !expected_builtin)
+            let card_matches = (request.card.is_none() && !builtin)
                 || kept.as_ref().is_some_and(|held_card| held_card.interface == card.interface);
-            if service.catalog.resolve(&held.generation).is_ok() && pinned && card_matches {
+            if service.catalog.resolve(&held.generation).is_ok() && pinned && card_matches && held.release == release {
                 return Ok(held);
             }
         }
@@ -1755,7 +1721,7 @@ impl Publisher {
             "native": native.kind_str(),
             "binary": native.binary(),
             "package": request.package,
-            "release": release,
+            "release": if builtin { "" } else { release },
             "interface": normalized_interface,
             "digest": card.digest,
             "hub": request.origin(),
@@ -1809,7 +1775,7 @@ impl Publisher {
             .map_err(io_failure)?;
         let earlier = |i: &Installation| {
             i.package == installed.package
-                && i.release == installed.release
+                && (builtin || i.release == installed.release)
                 && i.hub == installed.hub
                 && i.alias != installed.alias
                 && !unsettled.contains(&i.generation)
@@ -1864,6 +1830,24 @@ impl Publisher {
         publish_native_generation(generations, identity, package, release, interface, source_digest, native)
     }
 
+    /// The release a request means (the Hub's newest when it names none) and its card; a built-in's are this Cozy's.
+    fn release_card(&self, service: &Service, actor: &str, request: &Request) -> Result<(String, Card), Failure> {
+        if let Some(builtin) = request.builtin() {
+            return Ok((api::RELEASE.to_owned(), own_card(builtin)));
+        }
+        let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "Package name must be in `org/name` format.".to_string()))?;
+        let catalog = || -> Result<Catalog, Failure> {
+            let source = request.hub("a release")?;
+            Catalog::new(source, self.machine.ended()).map_err(|e| ("catalog_read_failed", e.0))
+        };
+        let release = match request.release.is_empty() {
+            true => newest_release(&catalog()?, org, name)?,
+            false => request.release.clone(),
+        };
+        let card = self.card(service, actor, request, &release, &catalog)?;
+        Ok((release, card))
+    }
+
     /// `release`'s card: as an earlier generation kept it beside itself, else read at its Hub.
     fn card(&self, service: &Service, actor: &str, request: &Request, release: &str, catalog: &dyn Fn() -> Result<Catalog, Failure>) -> Result<Card, Failure> {
         let earlier = self.earlier(service, actor, request, release);
@@ -1879,24 +1863,9 @@ impl Publisher {
             }
             return Ok(card);
         }
-        // Unpinned built-in Strassen/LLM packages resolve directly from their embedded interface
-        // (e.g. during `PUT /v1/prepare` where no staged card blob is sent) so stale Hub cards
-        // cannot shadow updated defaults, `on_demand`/`needs` rules, or newly added model slots.
-        if request.digest.is_empty() {
-            if let Some(builtin) = api::builtins::find(&request.package) {
-                if release.trim_start_matches('v') == builtin.release.trim_start_matches('v') {
-                    return Ok(Card {
-                        interface: builtin.interface_value(),
-                        digest: String::new(),
-                        wasm: None,
-                    });
-                }
-            }
-        }
         match kept.filter(pinned) {
             Some(card) => Ok(card),
-            None => hub_card(&catalog()?, &request.package, release, &request.digest)
-                .or_else(|err| builtin_fallback_card(&request.package, release, &request.digest, err)),
+            None => hub_card(&catalog()?, &request.package, release, &request.digest),
         }
     }
 
@@ -1909,17 +1878,7 @@ impl Publisher {
     /// The installation the request's release will be, before its generation is published (cl-966): its card is its static
     /// reading, the interface its installation holds.
     pub(crate) fn reading(&self, service: &Service, actor: &str, request: &Request) -> Result<Installation, Failure> {
-        let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "Package name must be in `org/name` format.".to_string()))?;
-        let catalog = || -> Result<Catalog, Failure> {
-            let source = request.hub("a release")?;
-            Catalog::new(source, self.machine.ended()).map_err(|e| ("catalog_read_failed", e.0))
-        };
-        let release = match request.release.is_empty() {
-            true => newest_release(&catalog()?, org, name)
-                .or_else(|err| builtin_fallback_release(&request.package, err))?,
-            false => request.release.clone(),
-        };
-        let card = self.card(service, actor, request, &release, &catalog)?;
+        let (release, card) = self.release_card(service, actor, request)?;
         let native = card.wasm.is_none().then(|| {
             crate::native_executor::NativeDiscovery::from_env()
                 .select_for_manifest_entrypoint(&request.package, &card.interface, &request.entrypoint).ok()
@@ -3494,42 +3453,14 @@ struct Card {
     wasm: Option<::api::hub::types::WasmArtifact>,
 }
 
-/// Fall back to a built-in Strassen package's embedded release string strictly when the Hub
-/// reports the package does not exist (`package_absent`), never on transient errors or yanked
-/// Hub releases (`release_absent`).
-fn builtin_fallback_release(package: &str, err: Failure) -> Result<String, Failure> {
-    if err.0 == "package_absent" {
-        if let Some(builtin) = api::builtins::find(package) {
-            return Ok(builtin.release.to_owned());
-        }
-    }
-    Err(err)
+/// The card of a built-in as this Cozy has it, its release left out: a newer one whose functions didn't change goes on with what was
+/// prepared for it.
+fn own_card(builtin: &api::builtins::BuiltinPackage) -> Card {
+    let mut interface = builtin.interface_value();
+    interface.as_object_mut().expect("a manifest is an object").remove("release");
+    Card { interface, digest: String::new(), wasm: None }
 }
 
-/// Fall back to a built-in Strassen package's embedded interface card strictly when:
-/// - Hub reports the package/release is absent (`package_absent` or `release_absent`),
-/// - no release digest is pinned (`digest.is_empty()`), and
-/// - `release` matches the embedded `builtin.release` (modulo leading `'v'`).
-/// Never swallows transient Hub/network errors or `release_changed` integrity refusals.
-fn builtin_fallback_card(
-    package: &str,
-    release: &str,
-    digest: &str,
-    err: Failure,
-) -> Result<Card, Failure> {
-    if matches!(err.0, "package_absent" | "release_absent") && digest.is_empty() {
-        if let Some(builtin) = api::builtins::find(package) {
-            if release.trim_start_matches('v') == builtin.release.trim_start_matches('v') {
-                return Ok(Card {
-                    interface: builtin.interface_value(),
-                    digest: String::new(),
-                    wasm: None,
-                });
-            }
-        }
-    }
-    Err(err)
-}
 const CARD: &str = "release.json";
 
 /// Extract the lowercase 64-hex `.wasm` SHA-256 declared inside an install card JSON document, if any.
@@ -3680,20 +3611,11 @@ fn keep_card(generation: &Path, card: &Card) {
 
 /// The newest release of `org/name` at the Hub (a run naming none), by the one version ordering
 /// (`newest_by`): the newest final release, else the newest pre-release; yanked ones never.
-///
-/// When the Hub returns a package record with an empty `releases` list (`200 {"releases": []}` —
-/// package registered on Hub with zero published releases yet, not yanked), fall back to the
-/// embedded built-in release string if `org/name` is a built-in package (`cl-1496`).
 fn newest_release(catalog: &Catalog, org: &str, name: &str) -> Result<String, Failure> {
     let card = catalog
         .package(org, name)
         .map_err(|e| absent(e, "package_absent", &format!("the releases of {org}/{name} at {}", catalog.origin()),
             || format!("{org}/{name} is not published at {}: `cozy package ls {name}` lists what you can see", catalog.origin())))?;
-    if card.releases.is_empty() {
-        if let Some(builtin) = api::builtins::find(&format!("{org}/{name}")) {
-            return Ok(builtin.release.to_owned());
-        }
-    }
     let open = card.releases.iter().filter(|row| row.yanked != Some(true) && row.yanked_at.as_deref().is_none_or(str::is_empty));
     tensorfs::format::newest_by(open, |row| row.release.as_str())
         .map(|row| row.release.clone())
@@ -4277,104 +4199,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_fallback_strictly_gates_error_codes_release_version_and_digest() {
-        // Release fallback only triggers on `package_absent`, never on yanked `release_absent` or network errors.
-        assert_eq!(
-            builtin_fallback_release("_/p-h3-image", ("package_absent", "no pkg".into())).unwrap(),
-            "0.6.1"
-        );
-        assert!(builtin_fallback_release("_/p-h3-image", ("release_absent", "yanked".into())).is_err());
-        assert!(builtin_fallback_release("_/p-h3-image", ("catalog_read_failed", "503".into())).is_err());
-        assert!(builtin_fallback_release("alice/unknown", ("package_absent", "no pkg".into())).is_err());
-
-        // Card fallback requires absent package/release, empty digest, and matching release version.
-        let ok = builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("package_absent", "no pkg".into()))
-            .expect("matching builtin card fallback");
-        assert!(ok.wasm.is_none());
-        assert!(builtin_fallback_card("_/p-h3-image", "v0.6.1", "", ("release_absent", "no rel".into())).is_ok());
-        // Mismatched version must fail loudly (never poison cache under 9.9.9).
-        assert!(builtin_fallback_card("_/p-h3-image", "9.9.9", "", ("release_absent", "no rel".into())).is_err());
-        // Non-empty pinned digest must never be bypassed.
-        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "sha256:abc", ("package_absent", "no pkg".into())).is_err());
-        // Transient errors & integrity refusals must never be swallowed.
-        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("release_changed", "tampered".into())).is_err());
-        assert!(builtin_fallback_card("_/p-h3-image", "0.6.1", "", ("catalog_read_failed", "timeout".into())).is_err());
-    }
-
-    #[test]
-    fn unpinned_builtin_resolves_when_hub_returns_empty_releases_list() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock hub");
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            for _ in 0..4 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
-                let (status, body) = match path {
-                    "/v1/packages/_/qwen3.5" => (
-                        "200 OK",
-                        r#"{"package":{"org":"_","name":"qwen3.5"},"releases":[]}"#,
-                    ),
-                    "/v1/packages/_/qwen4" => (
-                        "200 OK",
-                        r#"{"package":{"org":"_","name":"qwen4"},"releases":[{"release":"0.1.0","yanked":true}]}"#,
-                    ),
-                    "/v1/packages/alice/empty-pkg" => (
-                        "200 OK",
-                        r#"{"package":{"org":"alice","name":"empty-pkg"},"releases":[]}"#,
-                    ),
-                    _ => ("404 Not Found", r#"{"error":"not_found"}"#),
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-
-        let source = hub::Source {
-            origin: format!("http://{addr}"),
-            ca_der: None,
-            capability: None,
-        };
-        let catalog = Catalog::new(&source, &crate::stop::Stop::default()).expect("mock catalog");
-        let expected_rel = api::builtins::find("_/qwen3.5").unwrap().release;
-
-        // 1. Live Hub returning `200 {"releases": []}` for built-in `_/qwen3.5` falls back cleanly
-        //    to its embedded release string and embedded interface card (cold-start `mode=official`).
-        let rel = newest_release(&catalog, "_", "qwen3.5")
-            .or_else(|err| builtin_fallback_release("_/qwen3.5", err))
-            .expect("empty Hub releases list for built-in _/qwen3.5 must fall back to embedded release");
-        assert_eq!(rel, expected_rel);
-        let card = hub_card(&catalog, "_/qwen3.5", &rel, "")
-            .or_else(|err| builtin_fallback_card("_/qwen3.5", &rel, "", err))
-            .expect("embedded card fallback must succeed for _/qwen3.5@0.9.0");
-        assert_eq!(card.interface["package"], json!("_/qwen3.5"));
-
-        // 2. Explicitly yanked Hub release MUST still fail loudly with `release_absent`.
-        let yanked = newest_release(&catalog, "_", "qwen4")
-            .or_else(|err| builtin_fallback_release("_/qwen4", err))
-            .expect_err("all-yanked Hub releases must not silently fall back");
-        assert_eq!(yanked.0, "release_absent");
-
-        // 3. Non-builtin package with `200 {"releases": []}` MUST still fail with `release_absent`.
-        let non_builtin = newest_release(&catalog, "alice", "empty-pkg")
-            .or_else(|err| builtin_fallback_release("alice/empty-pkg", err))
-            .expect_err("non-builtin empty releases list must fail with release_absent");
-        assert_eq!(non_builtin.0, "release_absent");
-
-        let _ = server.join();
-    }
-
-    #[test]
     fn minimax_h3_keeps_its_application_after_engine_promotes_real_child_models() {
         let package = "_/minimax-h3";
         let doc = api::builtins::find(package).unwrap().interface_value();
@@ -4916,6 +4740,50 @@ mod tests {
             "prompt-enhancer/enhance must not promote child LLM slots onto itself: {:?}",
             api::interface::models(pe_ep)
         );
+    }
+
+    /// cl-1546: a machine runs its own built-ins, whatever number is asked, and goes on after an update with what it prepared.
+    #[cfg(unix)]
+    #[test]
+    fn a_built_in_is_the_machines_own_and_an_update_keeps_what_was_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::open(&dir.path().join("store")).unwrap();
+        let service = Service::open(&dir.path().join("service"), &dir.path().join("gens"), 1, store.clone()).unwrap();
+        let publisher = Publisher::new(Machine::new(store, None).unwrap());
+        let runtime = crate::gpu_service::test_helpers::write_mock_cozy_runtime(dir.path(), "cozy-runtime", 1);
+        let native = || NativeExecutor::Strassen(runtime.clone());
+        let request = |release: &str, card: Option<Value>| Request {
+            run: String::new(), source: None, package: "_/flux.3-klein".into(), release: release.into(), digest: "sha256:of-its-controller".into(),
+            installed: None, owner: String::new(), providers: Default::default(), entrypoint: "image".into(), choices: vec![], gpus: 1,
+            lane: String::new(), order: 0, card: card.map(|card| card.to_string().into_bytes()), wasm_object: None, input: Value::Null,
+        };
+
+        // No Hub: an old number, none, and the card another Cozy sent all mean the one here.
+        let sent = json!({"interface": {"format": "cozy.package/1", "functions": []}, "digest": "sha256:of-its-controller"});
+        for asked in [request("0.13.2", None), request("", None), request("9.9.9", Some(sent))] {
+            let (release, card) = publisher.release_card(&service, "actor", &asked).unwrap();
+            assert_eq!(release, api::RELEASE);
+            assert!(api::interface::entrypoint(&card.interface, "image").is_some());
+        }
+        assert_eq!(publisher.release_card(&service, "actor", &Request { package: "acme/blur".into(), ..request("0.13.2", None) }).err().unwrap().0, "hub_access_absent");
+
+        let builtin = api::builtins::find("_/flux.3-klein").unwrap();
+        let install = |release: &str, card: Card| {
+            let asked = Request { digest: String::new(), ..request(release, None) };
+            publisher.install_native(&service, "actor", &asked, release, card, native(), &Job::default()).unwrap()
+        };
+        let before = install("0.29.0", own_card(builtin));
+        let prepared = Preparation { actor: "actor".into(), id: "plan".into(), installation: before.alias.clone(), document: b"{}".to_vec() };
+        service.engine.bind_preparation(prepared).unwrap();
+        let after = install(api::RELEASE, own_card(builtin));
+        assert_eq!((&after.alias, &after.generation, after.release.as_str()), (&before.alias, &before.generation, api::RELEASE));
+        assert_eq!(service.engine.installations("actor").unwrap().len(), 1);
+        assert_eq!(service.engine.read_journal(|j| j.preparations_of("actor", &after.alias)).unwrap().len(), 1);
+
+        // Functions that changed are another generation.
+        let mut changed = own_card(builtin);
+        changed.interface["functions"][0]["description"] = "another".into();
+        assert_ne!(install("0.31.0", changed).generation, after.generation);
     }
 
     #[cfg(unix)]

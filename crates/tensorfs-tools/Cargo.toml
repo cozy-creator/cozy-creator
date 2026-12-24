@@ -1,7 +1,7 @@
 [package]
 name = "tensorfs-tools"
 description = "Offline TensorFS ETL, model converters, families, CPU decoders/quantizers, repacker, exporter, and `tfs` CLI"
-version = "0.30.0-dev"
+version.workspace = true
 edition = "2021"
 license.workspace = true
 publish.workspace = true

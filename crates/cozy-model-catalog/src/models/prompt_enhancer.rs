@@ -87,9 +87,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<EnhanceInput>(OutputK
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/prompt-enhancer",
     aliases: &[],
-    release: "0.1.0",
-    revision: 1,
-    updated_at: "2026-12-24T00:00:00Z",
     title: "Prompt Enhancer",
     summary: "Weightless composable prompt enhancer calling Qwen-4 or a target model's official upsampler with 1024 px image capping and strict output validation",
     runtime: RuntimeKind::Strassen,

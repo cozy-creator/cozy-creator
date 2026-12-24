@@ -4274,7 +4274,6 @@ impl Pool {
                     components,
                     snapshot: grant.manifest.clone(),
                     tree: grant.tree.clone(),
-                    release: format!("{}@{}", installed.package, installed.release),
                     package: installed.package.clone(),
                     model: format!("{}@{}", grant.model, grant.release),
                     ..Default::default()
@@ -9066,7 +9065,6 @@ mod option_b_pool_tests {
                     store: String::new(),
                     snapshot: "sha256:1111".into(),
                     tree: None,
-                    release: "1.0".into(),
                     package: "acme/pkg".into(),
                     model: "acme/model@1.0".into(),
                     view: None,

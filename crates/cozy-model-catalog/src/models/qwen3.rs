@@ -174,9 +174,6 @@ pub(crate) const RECIPES: &[RecipeSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/qwen3",
     aliases: &[],
-    release: "0.3.0",
-    revision: 1,
-    updated_at: "2026-12-17T00:00:00Z",
     title: "Qwen3",
     summary: "Qwen3: questions and conversations about text, images and videos, on any Qwen3.5, 3.6 or 3.8 checkpoint",
     runtime: RuntimeKind::NativeLlm,

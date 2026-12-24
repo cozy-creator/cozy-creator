@@ -89,8 +89,6 @@ crates/calcifer/src/rentals.rs | Machines::end_once | elapsed_cmp | dyn | e | re
 crates/calcifer/src/runs/target.rs | Releases::fresh | elapsed_cmp | FRESH | n | release catalog cache freshness TTL
 crates/calcifer/src/runs/target.rs | Releases::fresh | tokio::timeout | CACHED_REFRESH_PREFERENCE | a | short Hub refresh preference falling back to cached release catalog
 crates/calcifer/src/runs/target.rs | Releases::kept | elapsed_cmp | RECENT | n | recent release lookup cache TTL
-crates/calcifer/src/runs/target.rs | Releases::refresh_builtin_in_background | tokio::timeout | BUILTIN_REFRESH_TIMEOUT | a | background Hub builtin refresh bound with local fallback
-crates/calcifer/src/runs/target.rs | Releases::refresh_builtin_in_background#2 | tokio::timeout | BUILTIN_REFRESH_TIMEOUT | a | background Hub builtin refresh bound with local fallback
 crates/calcifer/src/serve.rs | serve | instant_deadline | STOP_WITHIN | e | Calcifer graceful shutdown drain bound after stop signal
 crates/calcifer/src/serve.rs | shutdown_after_signal | elapsed_cmp | 5s | e | shutdown progress reporting/grace check after stop signal
 crates/calcifer/src/toolbox.rs | download_wasm_bounded | read_timeout | WASM_READ_SILENCE | a | per-call wasm download read silence bound (resets on every byte)

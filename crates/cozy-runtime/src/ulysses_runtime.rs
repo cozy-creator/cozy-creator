@@ -282,9 +282,6 @@ mod tests {
         const SPEC: ModelSpec = ModelSpec {
             id: "_/custom-ulysses-test",
             aliases: &[],
-            release: "0.1.0",
-            revision: 1,
-            updated_at: "2026-12-24",
             title: "Custom Ulysses Test",
             summary: "Verifies zero-allowlist parallel_capabilities derivation",
             runtime: RuntimeKind::Strassen,

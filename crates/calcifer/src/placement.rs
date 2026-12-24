@@ -23,7 +23,7 @@ use api::{
 use crate::{
     api::Api,
     store::now_ms,
-    update::{rc_version, same_minor, this_release},
+    update::{rc_version, same_minor},
 };
 
 /// Within this share of the soonest finish (or a second), two machines finish together.
@@ -418,15 +418,15 @@ pub(crate) struct Picture {
 }
 
 /// The benchmarks a quote of `named` functions stands on (cl-1024): each one's release's (`org/pkg/fn@release`), as its kept card has
-/// them, else its package's newest kept release's (a root queued on a machine names no release). Read here, never asked: a card is kept
-/// when its release is first read.
+/// them, else its package's newest kept release's (a root queued on a machine names no release; a built-in's is Cozy's, which the Hub
+/// has no card of). Read here, never asked: a card is kept when its release is first read.
 pub(crate) fn references(hubs: &crate::rentals::Hubs, named: &[String]) -> References {
     let (root, hub) = (hubs.home().root(), hubs.default_origin());
     let mut references = References::default();
     for target in named.iter().filter(|target| !target.starts_with("sha256:")) {
         let (path, release) = target.split_once('@').map_or((target.as_str(), None), |(path, release)| (path, Some(release)));
         let Some((package, _)) = path.rsplit_once('/').filter(|(package, _)| package.contains('/')) else { continue };
-        let release = release.map(str::to_owned).or_else(|| tensorfs::format::newest_by(cards::kept_releases(root, &hub, package), |r| r));
+        let release = release.filter(|_| !api::builtins::is_builtin(package)).map(str::to_owned).or_else(|| tensorfs::format::newest_by(cards::kept_releases(root, &hub, package), |r| r));
         if let Some(card) = release.and_then(|release| cards::kept(root, &hub, package, &release)) {
             references.add(package, &card.benchmarks());
         }
@@ -946,7 +946,7 @@ async fn picture(api: &Arc<Api>, on: &On, update: bool) -> Result<Picture, Strin
         return Err(format!("it isn't working ({})", broken.message));
     }
     // Any version takes work (cl-1069); one on an older minor this computer may move is updated first, and placed once it's done.
-    let own = this_release();
+    let own = api::RELEASE;
     if update
         && !same_minor(&frame.node.version, own)
         && !rc_version()

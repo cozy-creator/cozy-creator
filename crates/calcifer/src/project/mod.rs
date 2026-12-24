@@ -2324,7 +2324,7 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
         tokio::spawn(async move {
             let found = match local {
                 true => Host::new(&api).described(&with, &dir).await,
-                false => Host::new(&api).published("", &with, None).await,
+                false => Host::new(&api).published("", &with, &[]).await,
             };
             if let Ok(package) = found {
                 api.projects.heard.lock().expect("heard lock").entry(key).or_default().package = Some(Arc::new(package));
@@ -4723,11 +4723,7 @@ fn predicted(renderer: &Renderer, made: &Map<String, Value>, request: Option<Val
     let called = renderer.target();
     let mut choices = Choices::new(&called, &renderer.function, &renderer.slots, renderer.call_slots());
     choices.take(&mut payload)?;
-    let mut chosen = choices.into_choices();
-    if let Some(builtin) = renderer.builtin_override {
-        crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
-    }
-    let models = choices::wire(&chosen)?;
+    let models = choices::wire(&choices.into_choices())?;
     let payload = v1::Json::parse(Value::Object(payload).to_string()).map_err(|e| Error::new(Kind::Internal, "payload", e.to_string()))?;
     Ok(v1::RunSpec { kind: v1::RunKind::Call, source: Some(source), entrypoint: renderer.function.clone(), payload: Some(payload), models, ..Default::default() })
 }
@@ -5132,8 +5128,8 @@ impl Walk {
         }
     }
 
-    /// Build `v1::Source::Release` for `renderer`, staging locally installed `.wasm`, embedded
-    /// built-in, or locally cached Hub built-in cards so Engine can run completely offline.
+    /// Build `v1::Source::Release` for `renderer`, staging a locally installed `.wasm` so Engine
+    /// can run completely offline.
     fn release_source(
         &self,
         hub: &str,
@@ -5151,36 +5147,11 @@ impl Walk {
                 card: card_digest,
             }));
         }
-        if let Some(builtin) = renderer.builtin_card {
-            let (card_digest, card_input) = crate::runs::target::stage_builtin_card(builtin)?;
-            staged.push(card_input);
-            return Ok(v1::Source::Release(v1::Release {
-                package: renderer.package.clone(),
-                release: renderer.release.clone(),
-                digest: String::new(),
-                card: card_digest,
-            }));
-        }
-        let pinned = self.pinned(hub, renderer)?;
-        let mut card_digest = String::new();
-        if let Some(builtin) = api::builtins::find(&renderer.package) {
-            let hub_origin = crate::runs::hub(&host_api, hub);
-            let root = host_api.machines.hubs.home().root();
-            if let Some(cached) =
-                api::hub::cards::kept(root, &hub_origin, builtin.package, &renderer.release)
-                && !cached.has_wasm_artifact()
-                && (pinned.is_empty() || cached.digest().unwrap_or_default() == pinned)
-            {
-                let (digest, card_input) = crate::runs::target::stage_release_card(&cached)?;
-                staged.push(card_input);
-                card_digest = digest;
-            }
-        }
         Ok(v1::Source::Release(v1::Release {
             package: renderer.package.clone(),
             release: renderer.release.clone(),
-            digest: pinned,
-            card: card_digest,
+            digest: self.pinned(hub, renderer)?,
+            card: String::new(),
         }))
     }
 
@@ -7342,11 +7313,7 @@ impl Walk {
             message: format!("{name}: {replaced}"),
         }));
         warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
-        let mut chosen = choices.into_choices();
-        if let Some(builtin) = renderer.builtin_override {
-            crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
-        }
-        let models = choices::wire(&chosen).map_err(named)?;
+        let models = choices::wire(&choices.into_choices()).map_err(named)?;
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);

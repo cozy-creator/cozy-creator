@@ -1049,9 +1049,6 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/minimax-h3",
     aliases: &["_/minimax_h3", "_/minimaxh3"],
-    release: "0.17.0",
-    revision: 1,
-    updated_at: "2026-12-17T00:00:00Z",
     title: "MiniMax H3",
     summary: "MiniMax H3 video with sound: a shot of any length, an edit of a plate, and its upscale",
     runtime: RuntimeKind::Strassen,
