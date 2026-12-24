@@ -418,6 +418,7 @@ pub(super) async fn caption_asset(
     let chat_req = ChatRequest {
         system,
         user,
+        plain: true,
         images: vec![image],
         max_edge: None,
         max_tokens: CAPTION_MAX_TOKENS,

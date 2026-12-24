@@ -1511,7 +1511,7 @@ async fn call(
         paths: ask.paths.clone(),
         digests: Some(digests),
         clips: clip::Clips { dir: clips, home: api.machines.hubs.home().clone() },
-        project: project.clone().map(|dir| crate::project::Holding::new(api.calcifer.clone(), dir)),
+        project: project.clone().map(|dir| crate::project::Holding::new(api.calcifer.clone(), dir).plain(ask.plain)),
         artifacts: bind::ArtifactResolver::Calcifer {
             calcifer: api.calcifer.clone(),
             project: project_id.clone(),
