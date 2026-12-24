@@ -111,41 +111,33 @@ pub(crate) struct Spec {
     pub journaled: Vec<u8>,
 }
 
-/// Server-side `RequestPriority::Interactive` allowlist (`cl-1414` SC-10, Owner decision 2026-12-18):
-/// ONLY built-in interactive LLM/VLM entrypoints (`qwen4/ask`, `qwen4/caption`, `qwen4/route`,
-/// `qwen3.5/ask`, `cozy/route`, `cozy/caption`) may run at `Interactive` priority.
-pub(crate) fn is_interactive_entrypoint_allowlisted(package: &str, entrypoint: &str) -> bool {
-    let ep = entrypoint.trim();
-    if ep.is_empty() {
-        return false;
-    }
-    let pkg = package.trim().split('@').next().unwrap_or_default();
-    if matches!(pkg, "cozy" | "_/cozy") && matches!(ep, "route" | "caption") {
-        return true;
-    }
-    api::builtins::find(pkg).is_some_and(|builtin| {
-        builtin.runtime == api::builtins::BuiltinRuntime::Llm
-            && matches!(ep, "ask" | "caption" | "route")
-    })
-}
-
-/// Enforce the server-side `Interactive` allowlist: downgrades any non-allowlisted entrypoint
-/// requesting `RequestPriority::Interactive` to `RequestPriority::Background` (`cl-1414` SC-10).
+/// Enforce declarative `PriorityClass::Interactive` capability (`cl-1414` SC-10, `cl-1499`):
+/// downgrades any entrypoint requesting `RequestPriority::Interactive` to
+/// `RequestPriority::Background` unless its manifest function `"capabilities"` (or built-in
+/// catalog [`api::EntrypointCapabilities`]) declares `PriorityClass::Interactive`.
 pub(crate) fn effective_priority(
     requested: api::machine::RequestPriority,
     package: &str,
     entrypoint: &str,
+    manifest_entry: Option<&serde_json::Value>,
 ) -> api::machine::RequestPriority {
     if !requested.is_interactive() {
         return requested;
     }
-    if is_interactive_entrypoint_allowlisted(package, entrypoint) {
+    let ep = entrypoint.trim();
+    if ep.is_empty() {
+        return api::machine::RequestPriority::Background;
+    }
+    let caps = manifest_entry
+        .and_then(api::interface::function_capabilities)
+        .or_else(|| api::builtins::entrypoint_capabilities(package, ep));
+    if caps.is_some_and(|c| c.is_interactive()) {
         api::machine::RequestPriority::Interactive
     } else {
         tracing::warn!(
             package,
             entrypoint,
-            "downgrading non-allowlisted interactive priority request to background (cl-1414 SC-10)"
+            "downgrading interactive priority request on non-interactive entrypoint to background (cl-1414 SC-10)"
         );
         api::machine::RequestPriority::Background
     }
@@ -951,7 +943,7 @@ impl Runs {
             Source::Installation(alias) => alias.clone(),
             Source::Models => "models".into(),
         };
-        let priority = effective_priority(spec.priority, &package, &spec.entrypoint);
+        let priority = effective_priority(spec.priority, &package, &spec.entrypoint, None);
         let draft = crate::journal::Invocation {
             local_private: spec.local_private.clone(),
             package,
@@ -2023,7 +2015,12 @@ impl Runs {
                 project_scope: spec.project_scope.clone(),
                 gpus: runtime_gpus,
                 lane: spec.lane.clone(),
-                priority: effective_priority(spec.priority, &installation.package, &spec.entrypoint),
+                priority: effective_priority(
+                    spec.priority,
+                    &installation.package,
+                    &spec.entrypoint,
+                    Some(entry),
+                ),
                 models: spec.models.clone(),
                 guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
                 ahead,
@@ -2041,8 +2038,12 @@ impl Runs {
             let run_key = self.service.engine.run_key(id);
             self.contexts.lock().unwrap().insert(run_key, context);
         }
-        let call_priority =
-            effective_priority(spec.priority, &installation.package, &spec.entrypoint);
+        let call_priority = effective_priority(
+            spec.priority,
+            &installation.package,
+            &spec.entrypoint,
+            Some(entry),
+        );
         let bound = self.service.bind_prepared(
             id,
             &installation.generation,
@@ -2716,7 +2717,12 @@ impl Runs {
             // The asked lane follows the main model into the package's own children (long_form's
             // segments); another package's model (qwen-image-2 for references) takes its default.
             lane: if installed.package == caller { context.lane.clone() } else { String::new() },
-            priority: effective_priority(context.priority, &installed.package, entrypoint),
+            priority: effective_priority(
+                context.priority,
+                &installed.package,
+                entrypoint,
+                api::interface::entrypoint(&callee_interface, entrypoint),
+            ),
             hub: context.hub,
             providers: context.providers,
             tensorfs: context.tensorfs,

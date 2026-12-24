@@ -90,7 +90,7 @@ async fn dispatch_h3_prepared_request(
     }
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "generate", || {
         prepare_generate_request(&input, (None, None))
@@ -98,14 +98,14 @@ async fn generate(req: &mut Request<'_>, input: GenerateInput) -> AuthorResult<V
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn edit(req: &mut Request<'_>, input: EditInput) -> AuthorResult<Video> {
     let prepared =
         resolve_h3_prepared(req, "edit", || prepare_edit_request(&input, (None, None)))?;
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn retake(req: &mut Request<'_>, input: RetakeInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "retake", || {
         prepare_retake_request(&input, (None, None))
@@ -113,13 +113,13 @@ async fn retake(req: &mut Request<'_>, input: RetakeInput) -> AuthorResult<Video
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "upscale", || prepare_upscale_request(&input))?;
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn fl2va_segment(req: &mut Request<'_>, input: Fl2vaSegmentInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "fl2va_segment", || {
         prepare_fl2va_segment_request(&input, (None, None))
@@ -127,7 +127,7 @@ async fn fl2va_segment(req: &mut Request<'_>, input: Fl2vaSegmentInput) -> Autho
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn ref2va_segment(req: &mut Request<'_>, input: Ref2vaSegmentInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "ref2va_segment", || {
         prepare_ref2va_segment_request(&input, (None, None))
@@ -135,7 +135,7 @@ async fn ref2va_segment(req: &mut Request<'_>, input: Ref2vaSegmentInput) -> Aut
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/minimax-h3")]
+#[entrypoint(package = "_/minimax-h3", ranks = [1, 2, 4, 7, 8])]
 async fn regenerate_shot(
     req: &mut Request<'_>,
     input: RegenerateShotInput,
@@ -146,7 +146,7 @@ async fn regenerate_shot(
     dispatch_h3_prepared_request(req, &prepared).await
 }
 
-#[entrypoint(package = "_/orbit")]
+#[entrypoint(package = "_/orbit", ranks = [1, 2, 4, 7, 8])]
 async fn orbit(req: &mut Request<'_>, input: OrbitInput) -> AuthorResult<Video> {
     let prepared = resolve_h3_prepared(req, "orbit", || {
         prepare_orbit_request(&input, (None, None))
@@ -370,7 +370,6 @@ fn h3_video_mount_plan(
         primary_quant_slot: Some(("transformer".into(), Some(trunk_name))),
         text_encode_template: Some(
             TextEncodeRequest::new("", 0)
-                .with_qwen3vl_mode("preformatted")
                 .with_layer_indices(vec![49])
                 .with_max_layer(50)
                 .with_hf_hidden_state_index(false)

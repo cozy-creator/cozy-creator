@@ -138,12 +138,22 @@ pub fn qwen_image_2_text_encode_request(
     drop_idx: usize,
     expected_hidden_dim: Option<usize>,
 ) -> TextEncodeRequest {
-    let mut req = TextEncodeRequest::new(prompt, 0)
+    let raw_prompt = prompt.into();
+    let num_images = references
+        .iter()
+        .filter(|r| matches!(r, TextEncodeRefMedia::Image(_)))
+        .count();
+    let formatted = if raw_prompt.is_empty() && num_images == 0 {
+        raw_prompt
+    } else {
+        format_qwen_image_2_prompt(&raw_prompt, num_images)
+    };
+    let mut req = TextEncodeRequest::new(formatted, 0)
         .with_pre_final_norm(true)
         .with_concat_layers(true)
         .with_hf_hidden_state_index(false)
         .with_chat_template_tokens(false, true)
-        .with_qwen3vl_mode("qwen_image_2")
+        .with_drop_prefix(QWEN_IMAGE_2_SYS_PREFIX)
         .with_drop_idx(drop_idx)
         .with_return_image_pad_mask(true)
         .with_references(references);
@@ -766,28 +776,23 @@ async fn run_qwen2_entrypoint<'r>(
         // 2. Encode prompt (+ ordered reference images) via Qwen3-VL directly on-device (`P3`).
         let has_native_te = enter_text_encode_stage(req, TE_SLOT);
         let t_te0 = std::time::Instant::now();
-        let encoded = if has_native_te {
-            let drop_prefix = req
-                .tokenize(TE_SLOT, QWEN_IMAGE_2_SYS_PREFIX, &TokenizeOpts {
-                    add_special_tokens: false, parse_special: true, max_tokens: None, pad_to: None,
-                })?
-                .len() as u32;
-            let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
-            let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
-            let te_spec = TextEncode::raw(&qwen3_vl::MODEL, &formatted)
-                .with_media(&prep_refs.vlm_media)
-                .with_taps(Taps::pre_final_norm())
-                .with_special(false, true)
-                .with_drop_prefix(drop_prefix)
-                .with_overflow(overflow);
-            req.reusable().encode_text(TE_SLOT, &te_spec).await?
+        let formatted = format_qwen_image_2_prompt(&layout.effective_prompt, prep_refs.vlm_media.len());
+        let overflow = if prep_refs.vlm_media.is_empty() { Overflow::Truncate } else { Overflow::Fail };
+        let drop_prefix = if has_native_te {
+            req.tokenize(TE_SLOT, QWEN_IMAGE_2_SYS_PREFIX, &TokenizeOpts {
+                add_special_tokens: false, parse_special: true, max_tokens: None, pad_to: None,
+            })?
+            .len() as u32
         } else {
-            let te_spec = TextEncode::chat(&qwen3_vl::MODEL, &layout.effective_prompt)
-                .with_media(&prep_refs.vlm_media)
-                .with_taps(Taps::pre_final_norm())
-                .with_special(false, true);
-            req.reusable().encode_text(TE_SLOT, &te_spec).await?
+            0
         };
+        let te_spec = TextEncode::raw(&qwen3_vl::MODEL, &formatted)
+            .with_media(&prep_refs.vlm_media)
+            .with_taps(Taps::pre_final_norm())
+            .with_special(false, true)
+            .with_drop_prefix(drop_prefix)
+            .with_overflow(overflow);
+        let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
         let te_ms = t_te0.elapsed().as_secs_f64() * 1000.0;
         req.tap("text.hidden", &encoded.hidden)?;
 

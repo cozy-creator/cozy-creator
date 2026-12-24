@@ -250,4 +250,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompt_guide: Some(include_str!("../../../models/minimax-h3/PROMPT_GUIDE_PH3.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };

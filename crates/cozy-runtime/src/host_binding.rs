@@ -87,6 +87,65 @@ pub fn strip_unconsumed_host_fields(payload: &Value, consumed_fields: &[&str]) -
 // Binding, LoadCtx, RunCtx, Policies, and Outputs
 // ============================================================================
 
+/// Semantic residency and hot-swap role of a bound checkpoint slot (`cl-1499`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotRole {
+    /// Primary trunk checkpoint (DiT / LLM / main network).
+    Primary,
+    /// Base-resident companion checkpoint (e.g. VAE, Audio VAE, connectors, text_connector,
+    /// vocoder, flash_vsr) loaded with the base model.
+    Companion,
+    /// Text encoder checkpoint served via the TE service / native TE slot (excluded from base
+    /// DiT GPU weight footprint and base warm-cache identity).
+    TextEncoder,
+    /// Runtime adapter / LoRA / PDD overlay. When `hot_swap == true`, it hot-swaps atop a shared
+    /// base `ConstructionWarmCache` without evicting base DiT/VAE weights.
+    Adapter { hot_swap: bool },
+    /// On-demand / optional companion (`weights: true`, latent upscaler, control/edit/upsampler
+    /// models) excluded from base GPU weight footprint and base warm-cache identity.
+    OnDemand,
+}
+
+impl SlotRole {
+    /// Whether this slot belongs to the construction's base GPU footprint and base warm-cache key.
+    #[inline]
+    pub const fn is_base_resident(self) -> bool {
+        matches!(
+            self,
+            Self::Primary | Self::Companion | Self::Adapter { hot_swap: false }
+        )
+    }
+}
+
+/// Read-only view of one bound checkpoint slot inside [`AppBinding`].
+#[derive(Clone)]
+pub struct BoundSlot<'a> {
+    pub name: &'a str,
+    pub checkpoint: Arc<Checkpoint>,
+    pub role: SlotRole,
+    pub component: Option<&'a str>,
+    pub store_path: Option<&'a Path>,
+    pub tokenizers: Option<&'a BTreeMap<String, Arc<Tokenizer>>>,
+}
+
+impl<'a> BoundSlot<'a> {
+    pub fn new(
+        name: &'a str,
+        checkpoint: Arc<Checkpoint>,
+        role: SlotRole,
+        component: Option<&'a str>,
+    ) -> Self {
+        Self {
+            name,
+            checkpoint,
+            role,
+            component,
+            store_path: None,
+            tokenizers: None,
+        }
+    }
+}
+
 /// Read-only view of a loaded construction's bound checkpoints and resolved metadata passed into
 /// [`crate::plugin_host::PluginHost::execute_prepared`].
 pub struct AppBinding<'a> {
@@ -96,38 +155,39 @@ pub struct AppBinding<'a> {
     /// Primary resolved component name for `primary_checkpoint` (e.g. `"prompt_upsampler"` when
     /// binding `prunaai/p-h3-image@0.2.1:prompt_upsampler` into `qwen3.5/ask`, or `"transformer"`).
     pub primary_component: Option<&'a str>,
-    pub vae_checkpoint: Option<Arc<Checkpoint>>,
-    pub vae_explicit: bool,
-    pub text_connector_checkpoint: Option<Arc<Checkpoint>>,
-    pub audio_vae_checkpoint: Option<Arc<Checkpoint>>,
-    pub vocoder_checkpoint: Option<Arc<Checkpoint>>,
-    pub connectors_checkpoint: Option<Arc<Checkpoint>>,
-    pub latent_upsampler_checkpoint: Option<Arc<Checkpoint>>,
-    pub pdd8_checkpoint: Option<Arc<Checkpoint>>,
-    pub regenerate_lora_checkpoint: Option<Arc<Checkpoint>>,
-    pub flash_vsr_checkpoint: Option<Arc<Checkpoint>>,
-    pub slots: Vec<(&'a str, Arc<Checkpoint>)>,
-    /// Optional explicit per-slot component names matching `LoadedSlot.component`.
-    pub slot_components: BTreeMap<&'a str, Option<&'a str>>,
-    /// Optional per-slot TensorFS store paths matching `LoadedSlot.store_path`.
-    pub slot_store_paths: BTreeMap<&'a str, Option<&'a Path>>,
+    /// All bound checkpoint slots tagged with [`SlotRole`] and explicit component/store/tokenizer
+    /// metadata (replaces hardcoded companion fields, `cl-1499`).
+    pub slots: Vec<BoundSlot<'a>>,
     /// Slot names explicitly unbound on this `Invoke` (`invoke.sources.get(k) == Some("")`).
     pub unbound_slots: BTreeSet<String>,
     /// Structured `(code, reason)` map from `Invoke.unbound` for rich per-invoke refusal messages.
     pub invoke_unbound: &'a BTreeMap<String, (String, String)>,
-    pub tokenizer: Option<Arc<Tokenizer>>,
-    pub tokenizer_2: Option<Arc<Tokenizer>>,
     pub store_root: Option<&'a Path>,
     pub invoke_sources: &'a BTreeMap<String, String>,
     pub invoke_store: Option<&'a Path>,
     pub object_fetcher: Option<Arc<dyn ObjectFetcher>>,
 }
 
-fn slot_leaf_name(slot: &str) -> &str {
+pub(crate) fn slot_leaf_name(slot: &str) -> &str {
     slot.rsplit('.').next().unwrap_or(slot)
 }
 
-impl AppBinding<'_> {
+pub(crate) fn is_explicit_vae_slot_name(slot_name: &str) -> bool {
+    let leaf = slot_leaf_name(slot_name).to_ascii_lowercase();
+    matches!(leaf.as_str(), "vae" | "video_vae" | "vae_decoder")
+}
+
+pub(crate) fn checkpoint_has_bundled_vae(ck: &Checkpoint) -> bool {
+    ck.header().component("vae").is_some()
+        || ck.header().component("video_vae").is_some()
+        || ck.header().component("vae_decoder").is_some()
+}
+
+pub(crate) fn checkpoint_has_any_vae_component(ck: &Checkpoint) -> bool {
+    checkpoint_has_bundled_vae(ck) || ck.header().component("vae_encoder").is_some()
+}
+
+impl<'a> AppBinding<'a> {
     /// Returns `true` when `slot_name` (or its leaf segment) was explicitly unbound on this invoke.
     pub fn is_slot_unbound(&self, slot_name: &str) -> bool {
         self.unbound_slots.contains(slot_name)
@@ -142,25 +202,33 @@ impl AppBinding<'_> {
             .any(|u| u == leaf || slot_leaf_name(u) == leaf)
     }
 
-    /// Iterate over active (non-unbound) checkpoint slots as `(slot_name, &Arc<Checkpoint>)`.
-    pub fn active_slots(&self) -> impl Iterator<Item = (&str, &Arc<Checkpoint>)> {
+    /// Iterate over active (non-unbound) [`BoundSlot`] entries.
+    pub fn active_bound_slots(&self) -> impl Iterator<Item = &BoundSlot<'a>> {
         self.slots
             .iter()
-            .filter(|(k, _)| !self.is_slot_unbound(k))
-            .map(|(k, ck)| (*k, ck))
+            .filter(|s| !self.is_slot_unbound(s.name))
+    }
+
+    /// Iterate over active (non-unbound) checkpoint slots as `(slot_name, &Arc<Checkpoint>)`.
+    pub fn active_slots(&self) -> impl Iterator<Item = (&str, &Arc<Checkpoint>)> {
+        self.active_bound_slots()
+            .map(|s| (s.name, &s.checkpoint))
     }
 
     /// Return the explicit component name bound to `slot_name`, if any.
     pub fn slot_component(&self, slot_name: &str) -> Option<&str> {
-        self.slot_components.get(slot_name).copied().flatten()
+        self.slots
+            .iter()
+            .find(|s| s.name == slot_name)
+            .and_then(|s| s.component)
     }
 
     /// Select the explicit component name corresponding to the active DiT/LLM primary checkpoint.
     pub fn active_primary_component(&self, active_dit: &Arc<Checkpoint>, turbo: bool) -> Option<&str> {
         let find_comp = |leaf: &str| -> Option<&str> {
-            self.active_slots()
-                .find(|(k, _)| slot_leaf_name(k) == leaf)
-                .and_then(|(k, _)| self.slot_component(k))
+            self.active_bound_slots()
+                .find(|s| slot_leaf_name(s.name) == leaf)
+                .and_then(|s| s.component)
         };
         let slot_comp = if turbo {
             find_comp("model").or_else(|| find_comp("full"))
@@ -175,13 +243,13 @@ impl AppBinding<'_> {
     }
 
     /// Select active `(dit, vae)` checkpoints (`"model"` when `turbo == true`, `"full"` when
-    /// `turbo == false`, plus unbound explicit-VAE fallback to `active_dit`'s bundled `"vae"` /
-    /// `"vae_decoder"`).
+    /// `turbo == false`), preferring an active explicit VAE slot, then a VAE bundled inside
+    /// `active_dit`, then any other active slot carrying a VAE component.
     pub fn select_dit_and_vae(&self, turbo: bool) -> (Arc<Checkpoint>, Option<Arc<Checkpoint>>) {
         let find_bound = |leaf: &str| -> Option<Arc<Checkpoint>> {
-            self.active_slots()
-                .find(|(k, _)| slot_leaf_name(k) == leaf)
-                .map(|(_, ck)| Arc::clone(ck))
+            self.active_bound_slots()
+                .find(|s| slot_leaf_name(s.name) == leaf)
+                .map(|s| Arc::clone(&s.checkpoint))
         };
         let bound_model = find_bound("model");
         let bound_full = find_bound("full");
@@ -195,26 +263,18 @@ impl AppBinding<'_> {
                 .unwrap_or_else(|| Arc::clone(&self.primary_checkpoint))
         };
 
-        let active_dit_has_bundled_vae = active_dit.header().component("vae").is_some()
-            || active_dit.header().component("vae_decoder").is_some();
+        let explicit_vae = self
+            .active_bound_slots()
+            .find(|s| is_explicit_vae_slot_name(s.name))
+            .map(|s| Arc::clone(&s.checkpoint));
+        let bundled_vae =
+            checkpoint_has_bundled_vae(&active_dit).then(|| Arc::clone(&active_dit));
+        let fallback_vae = self
+            .active_bound_slots()
+            .find(|s| checkpoint_has_any_vae_component(&s.checkpoint))
+            .map(|s| Arc::clone(&s.checkpoint));
 
-        let active_vae = if self.vae_explicit {
-            let explicit_bound = self
-                .active_slots()
-                .find(|(k, _)| {
-                    let leaf = slot_leaf_name(k).to_ascii_lowercase();
-                    matches!(leaf.as_str(), "vae" | "video_vae" | "vae_decoder")
-                })
-                .map(|(_, ck)| Arc::clone(ck));
-            explicit_bound
-                .or_else(|| active_dit_has_bundled_vae.then(|| Arc::clone(&active_dit)))
-                .or_else(|| self.vae_checkpoint.clone())
-        } else if active_dit_has_bundled_vae {
-            Some(Arc::clone(&active_dit))
-        } else {
-            self.vae_checkpoint.clone()
-        };
-
+        let active_vae = explicit_vae.or(bundled_vae).or(fallback_vae);
         (active_dit, active_vae)
     }
 
@@ -621,31 +681,17 @@ mod tests {
         let empty_sources = BTreeMap::new();
         let empty_unbound = BTreeMap::new();
         let slots = vec![
-            ("image.models.full", Arc::clone(&full_ck)),
-            ("image.models.model", Arc::clone(&model_ck)),
+            BoundSlot::new("image.models.full", Arc::clone(&full_ck), SlotRole::Primary, None),
+            BoundSlot::new("image.models.model", Arc::clone(&model_ck), SlotRole::Companion, None),
         ];
         let binding = AppBinding {
             family: "bi-ref-net",
             variant_name: "test",
             primary_checkpoint: Arc::clone(&full_ck),
             primary_component: None,
-            vae_checkpoint: Some(Arc::clone(&full_ck)),
-            vae_explicit: false,
-            text_connector_checkpoint: None,
-            audio_vae_checkpoint: None,
-            vocoder_checkpoint: None,
-            connectors_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            flash_vsr_checkpoint: None,
             slots: slots.clone(),
-            slot_components: BTreeMap::new(),
-            slot_store_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
             invoke_unbound: &empty_unbound,
-            tokenizer: None,
-            tokenizer_2: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -668,13 +714,11 @@ mod tests {
         assert_eq!(vae_fb.unwrap().id().sha256, model_ck.id().sha256);
 
         let slots_with_vae = vec![
-            ("image.models.model", Arc::clone(&model_ck)),
-            ("image.models.vae", Arc::clone(&explicit_vae_ck)),
+            BoundSlot::new("image.models.model", Arc::clone(&model_ck), SlotRole::Primary, None),
+            BoundSlot::new("image.models.vae", Arc::clone(&explicit_vae_ck), SlotRole::Companion, None),
         ];
         let binding_explicit_vae = AppBinding {
             primary_checkpoint: Arc::clone(&model_ck),
-            vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
-            vae_explicit: true,
             slots: slots_with_vae.clone(),
             unbound_slots: BTreeSet::new(),
             ..binding_unbound_full
@@ -688,23 +732,9 @@ mod tests {
                 variant_name: "test",
                 primary_checkpoint: Arc::clone(&model_ck),
                 primary_component: None,
-                vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
-                vae_explicit: true,
-                text_connector_checkpoint: None,
-                audio_vae_checkpoint: None,
-                vocoder_checkpoint: None,
-                connectors_checkpoint: None,
-                latent_upsampler_checkpoint: None,
-                pdd8_checkpoint: None,
-                regenerate_lora_checkpoint: None,
-                flash_vsr_checkpoint: None,
                 slots: slots_with_vae.clone(),
-                slot_components: BTreeMap::new(),
-                slot_store_paths: BTreeMap::new(),
                 unbound_slots: BTreeSet::from([unbound_key.to_owned()]),
                 invoke_unbound: &empty_unbound,
-                tokenizer: None,
-                tokenizer_2: None,
                 store_root: None,
                 invoke_sources: &empty_sources,
                 invoke_store: None,
@@ -721,11 +751,10 @@ mod tests {
 
         let binding_no_bundled_vae = AppBinding {
             primary_checkpoint: Arc::clone(&dit_no_vae_ck),
-            vae_checkpoint: Some(Arc::clone(&fallback_vae_ck)),
-            vae_explicit: true,
             slots: vec![
-                ("image.models.model", Arc::clone(&dit_no_vae_ck)),
-                ("image.models.vae", Arc::clone(&explicit_vae_ck)),
+                BoundSlot::new("image.models.model", Arc::clone(&dit_no_vae_ck), SlotRole::Primary, None),
+                BoundSlot::new("image.models.vae", Arc::clone(&explicit_vae_ck), SlotRole::Companion, None),
+                BoundSlot::new("image.models.base", Arc::clone(&fallback_vae_ck), SlotRole::Companion, None),
             ],
             unbound_slots: BTreeSet::from(["vae".to_owned()]),
             ..binding_explicit_vae
@@ -735,8 +764,6 @@ mod tests {
 
         let binding_qualified_unbound = AppBinding {
             primary_checkpoint: Arc::clone(&model_ck),
-            vae_checkpoint: None,
-            vae_explicit: false,
             slots: Vec::new(),
             unbound_slots: BTreeSet::from([
                 "image.models.upsampler".to_owned(),
@@ -798,40 +825,30 @@ mod tests {
 
         let empty_sources = BTreeMap::new();
         let empty_unbound = BTreeMap::new();
-        let make_binding = |vae_explicit: bool,
-                            slots: Vec<(&'static str, Arc<Checkpoint>)>,
+        let make_binding = |slots: Vec<(&'static str, Arc<Checkpoint>)>,
                             unbound: BTreeSet<String>| AppBinding {
             family: "minimax-h3-image",
             variant_name: "test",
             primary_checkpoint: Arc::clone(&dit_bundled_dec),
             primary_component: None,
-            vae_checkpoint: Some(Arc::clone(&stale_fallback_vae)),
-            vae_explicit,
-            text_connector_checkpoint: None,
-            audio_vae_checkpoint: None,
-            vocoder_checkpoint: None,
-            connectors_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            slots,
-            slot_components: BTreeMap::new(),
-            slot_store_paths: BTreeMap::new(),
+            slots: slots
+                .into_iter()
+                .map(|(name, ck)| BoundSlot::new(name, ck, SlotRole::Companion, None))
+                .collect(),
             unbound_slots: unbound,
             invoke_unbound: &empty_unbound,
-            tokenizer: None,
-            tokenizer_2: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
             object_fetcher: None,
         };
 
-        // 1. Non-explicit branch: bundled `vae_decoder` on `active_dit` is selected over `self.vae_checkpoint`.
+        // 1. Non-explicit branch: bundled `vae_decoder` on `active_dit` is selected over a non-VAE companion slot.
         let non_explicit = make_binding(
-            false,
-            vec![("image.models.model", Arc::clone(&dit_bundled_dec))],
+            vec![
+                ("image.models.model", Arc::clone(&dit_bundled_dec)),
+                ("image.models.other", Arc::clone(&stale_fallback_vae)),
+            ],
             BTreeSet::new(),
         );
         let (dit, vae) = non_explicit.select_dit_and_vae(true);
@@ -839,7 +856,7 @@ mod tests {
         assert_eq!(
             vae.unwrap().id().sha256,
             dit_bundled_dec.id().sha256,
-            "vae_explicit == false must pick active_dit's bundled vae_decoder"
+            "bundled vae_decoder on active_dit must win over non-VAE companion slot"
         );
 
         // 2. Explicit branch with unbound VAE slot falls back to `active_dit`'s bundled `vae_decoder`.
@@ -850,7 +867,6 @@ mod tests {
             ("image.models.vae_decoder", "vae_decoder"),
         ] {
             let binding_unbound = make_binding(
-                true,
                 vec![
                     ("image.models.model", Arc::clone(&dit_bundled_dec)),
                     (slot_key, Arc::clone(&companion_vae)),
@@ -872,7 +888,6 @@ mod tests {
             ("image.models.vae_decoder", &companion_vae_dec),
         ] {
             let binding_bound = make_binding(
-                true,
                 vec![
                     ("image.models.model", Arc::clone(&dit_bundled_dec)),
                     (slot_key, Arc::clone(companion)),

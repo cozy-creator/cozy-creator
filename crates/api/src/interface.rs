@@ -207,6 +207,18 @@ pub fn entrypoint<'a>(document: &'a Value, name: &str) -> Option<&'a Value> {
     entrypoints(document).find(|entry| self::name(entry) == Some(name))
 }
 
+/// Parse optional declarative [`cozy_plugin_spec::EntrypointCapabilities`] from a `cozy.package/1`
+/// function JSON object (`entry["capabilities"]`, `cl-1499`).
+pub fn function_capabilities(
+    entry: &Value,
+) -> Option<cozy_plugin_spec::EntrypointCapabilities> {
+    let raw = entry.get("capabilities")?;
+    cozy_plugin_spec::EntrypointCapabilities::from_json(
+        raw,
+        cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
+    )
+}
+
 /// `name`'s request contract (`cozy run … --describe --json`), with `accelerator: false` for a CPU
 /// function: a release's card and local code's interface answer the same.
 pub fn request(document: &Value, name: &str) -> Value {

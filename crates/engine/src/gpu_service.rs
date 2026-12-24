@@ -3433,27 +3433,33 @@ impl Pool {
         self.degree_for_with_probe(entry, generation, wanted, false)
     }
 
-    /// Conservative allowlist of `(canonical_family, entrypoint)` pairs eligible to trigger a
-    /// cold-pool `Hello` capability probe before any lane has been opened. Warm daemons always
-    /// read their cached `Hello::parallel_capabilities` directly for any `(family, entrypoint)`.
-    fn is_cold_probe_ulysses_candidate(canonical_family: &str, entrypoint: &str) -> bool {
-        match canonical_family {
-            "minimax-h3" => matches!(
-                entrypoint,
-                "generate"
-                    | "fl2va_segment"
-                    | "ref2va_segment"
-                    | "edit"
-                    | "retake"
-                    | "upscale"
-                    | "regenerate_shot"
-                    | "orbit"
-            ),
-            "minimax-h3-image" => matches!(entrypoint, "generate" | "edit"),
-            "ltx25" => matches!(entrypoint, "generate" | "retake"),
-            "kandinsky-6" => entrypoint == "generate",
-            _ => false,
+    /// Whether `entry` (or its package's built-in catalog spec) declares multi-GPU parallel
+    /// execution (`parallel_degrees` containing any degree `> 1`, directly or via composed
+    /// `calls`), eligible to trigger a cold-pool `Hello` capability probe before any lane has been
+    /// opened (`cl-1499`). Warm workers always consult cached `Hello::parallel_capabilities`.
+    fn entry_declares_parallel(entry: Option<&serde_json::Value>, package: &str) -> bool {
+        let arr_has_parallel = |val: &serde_json::Value| {
+            val.get("parallel_degrees")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|d| d.as_u64().is_some_and(|n| n > 1)))
+        };
+        if let Some(e) = entry {
+            if arr_has_parallel(e) {
+                return true;
+            }
+            if let Some(calls) = e.get("calls").and_then(serde_json::Value::as_array) {
+                for call in calls {
+                    if let Some(callee_pkg) = call.get("package").and_then(serde_json::Value::as_str)
+                        && api::builtins::find(callee_pkg)
+                            .is_some_and(|b| b.spec.parallel_degrees.iter().any(|&d| d > 1))
+                    {
+                        return true;
+                    }
+                }
+            }
         }
+        api::builtins::find(package)
+            .is_some_and(|b| b.spec.parallel_degrees.iter().any(|&d| d > 1))
     }
 
     /// Record truthful Option B capabilities observed on a live Strassen worker `Hello` reply.
@@ -3682,16 +3688,16 @@ impl Pool {
         native_executor: Option<&crate::native_executor::NativeExecutor>,
         package: &str,
         entrypoint: &str,
+        entry: Option<&serde_json::Value>,
         allow_probe: bool,
     ) -> Option<Vec<u32>> {
         if self.devices.len() <= 1 || self.stopped.load(Ordering::Acquire) {
             return None;
         }
         let leaf = package.rsplit('/').next().unwrap_or(package);
-        let canonical_family = match leaf {
-            "ltx-2.5" => "ltx25",
-            other => other,
-        };
+        let canonical_family = api::builtins::find(package)
+            .map(|b| b.spec.family_name())
+            .unwrap_or(leaf);
         let (binary, multi_call) = match native_executor {
             Some(crate::native_executor::NativeExecutor::Strassen(path)) => (path.as_path(), false),
             Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
@@ -3705,8 +3711,7 @@ impl Pool {
             }) => (binary.as_path(), *multi_call),
             _ => return None,
         };
-        let effective_probe =
-            allow_probe && Self::is_cold_probe_ulysses_candidate(canonical_family, entrypoint);
+        let effective_probe = allow_probe && Self::entry_declares_parallel(entry, package);
         let caps = self.probe_strassen_capabilities(binary, multi_call, effective_probe)?;
         if !caps.option_b_worker || caps.parallel_capabilities.is_empty() {
             return None;
@@ -3743,6 +3748,7 @@ impl Pool {
                         generation_rec.native_executor.as_ref(),
                         &generation_rec.package,
                         ep_name,
+                        Some(entry),
                         allow_probe,
                     ) {
                         if wanted > 0 {
@@ -3908,6 +3914,7 @@ impl Pool {
                 generation.native_executor.as_ref(),
                 &generation.package,
                 ep_name,
+                Some(entry),
                 allow_probe,
             );
             if runtime_degrees.is_none() && has_calls {
@@ -3916,10 +3923,16 @@ impl Pool {
                         if let Some(fn_name) =
                             call.get("function").and_then(serde_json::Value::as_str)
                         {
+                            let call_pkg = call
+                                .get("package")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or(&generation.package);
                             if let Some(found) = self.runtime_parallel_degrees(
                                 generation.native_executor.as_ref(),
-                                &generation.package,
+                                call_pkg,
                                 fn_name,
+                                Some(entry),
                                 allow_probe,
                             ) {
                                 runtime_degrees = Some(found);
@@ -4065,7 +4078,13 @@ impl Pool {
         let runtime_degrees = if multi_gpu_group
             && entry.get("accelerator").and_then(serde_json::Value::as_bool) != Some(false)
         {
-            self.runtime_parallel_degrees(native_executor, &installed.package, entrypoint, true)
+            self.runtime_parallel_degrees(
+                native_executor,
+                &installed.package,
+                entrypoint,
+                Some(entry),
+                true,
+            )
         } else {
             None
         };
@@ -4462,10 +4481,23 @@ impl Pool {
             let committed = self.plan_strassen_host_ram_bytes(plan).min(credit);
             (committed, credit)
         };
-        let shared_llm_model = !uses_custom_gpu
-            && api::builtins::find(&record.invocation.package).is_some_and(|bp| {
-                bp.runtime == api::builtins::BuiltinRuntime::Llm && bp.servable().is_ok()
-            });
+        let ep_caps = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint)
+            .and_then(api::interface::function_capabilities)
+            .or_else(|| {
+                api::builtins::entrypoint_capabilities(
+                    &record.invocation.package,
+                    &record.invocation.entrypoint,
+                )
+            })
+            .unwrap_or_default();
+        let concurrency = if uses_custom_gpu
+            || api::builtins::find(&record.invocation.package)
+                .is_some_and(|bp| bp.servable().is_err())
+        {
+            api::ConcurrencyMode::Exclusive
+        } else {
+            ep_caps.concurrency
+        };
         let root_record = (!record.invocation.root.is_empty())
             .then(|| engine.get(&record.invocation.root).ok())
             .flatten();
@@ -4497,11 +4529,7 @@ impl Pool {
             effective_size.refs = record.size.as_ref().and_then(|s| s.refs);
         }
         let workload_tokens = api::estimate::estimate_workload_tokens(&function, &effective_size);
-        let yieldable = is_checkpoint_yieldable_entrypoint(
-            &record.invocation.package,
-            &record.invocation.entrypoint,
-            uses_custom_gpu,
-        );
+        let yieldable = !uses_custom_gpu && ep_caps.step_yieldable;
         let total_steps = record
             .invocation
             .input
@@ -4535,7 +4563,7 @@ impl Pool {
             cold_load_ms: estimate_load_ms(plan_gpu_bytes(plan), SOONEST_COLD_LOAD_BYTES_PER_SEC),
             enqueued_at: Tick(0),
             explicit_width,
-            shared_llm_model,
+            concurrency,
             yieldable,
             total_steps,
             ..JobSpec::default()
@@ -7365,31 +7393,6 @@ impl Drop for Queued {
     }
 }
 
-/// True ONLY for built-in native Strassen entrypoints wired to between-step checkpoint yield
-/// (`Command::Yield` -> `terminal == "paused"` -> `Invoke.resume_checkpoint`, `cr-497`).
-/// Unmigrated / non-iterative models (`qwen-lm`, `minimax-h3/upscale`, `minimax-h3/regenerate_shot`,
-/// `quantize`, `.wasm` custom GPU, etc.) return `false` so `NodeScheduler` never sends
-/// `Command::Yield` to them.
-fn is_checkpoint_yieldable_entrypoint(package: &str, entrypoint: &str, uses_custom_gpu: bool) -> bool {
-    if uses_custom_gpu {
-        return false;
-    }
-    let Some(bp) = api::builtins::find(package) else {
-        return false;
-    };
-    let ep = entrypoint.trim();
-    match bp.package {
-        "_/minimax-h3" => !matches!(ep, "upscale" | "regenerate_shot"),
-        "_/orbit" => matches!(ep, "" | "orbit"),
-        "_/flux.3-klein" | "_/qwen-image-2" => {
-            matches!(ep, "" | "generate" | "generate_turbo" | "image" | "upscale")
-        }
-        "_/minimax-h3-image" => matches!(ep, "" | "generate" | "image"),
-        "_/p-h3-image" => matches!(ep, "" | "generate" | "image" | "upscale"),
-        _ => false,
-    }
-}
-
 enum PermanentGangStep {
     Done(Option<Postprocess>),
     Paused(std::sync::mpsc::Receiver<Result<GangGrant, String>>),
@@ -9067,7 +9070,7 @@ mod option_b_pool_tests {
             api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
 
         // Cold-pool `degree_for` and `widths` must both resolve `upscale` directly to 2 GPUs
-        // (matching `cozy-runtime`'s `ULYSSES_WIRED_FAMILIES` advertisement).
+        // (matching `cozy-runtime`'s `#[entrypoint(ranks = [...])]` `Hello::parallel_capabilities`).
         assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 2);
         assert_eq!(pool.widths(upscale_entry, &held.record, 0), vec![1, 2]);
         assert_eq!(pool.widths_cached(upscale_entry, &held.record, 0), vec![1, 2]);
@@ -9422,32 +9425,31 @@ mod option_b_pool_tests {
         assert_eq!(at1.construction, at2.construction, "1-GPU and 2-GPU unified Strassen plans must share construction hash");
         assert_eq!(at2.construction, at4.construction, "2-GPU and 4-GPU unified Strassen plans must share construction hash");
 
-        // cr-497 review #2 + PR 3: per-entrypoint `yieldable` gating + `total_steps` extraction.
-        assert!(is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", false));
-        assert!(is_checkpoint_yieldable_entrypoint("minimax-h3", "edit", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/orbit", "orbit", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/flux.3-klein", "generate", false));
-        assert!(is_checkpoint_yieldable_entrypoint("flux-3-klein", "image", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate_turbo", false));
-        assert!(is_checkpoint_yieldable_entrypoint("qwen-image2", "image", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "upscale", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/minimax-h3-image", "generate", false));
-        assert!(is_checkpoint_yieldable_entrypoint("minimax-h3-image", "image", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/p-h3-image", "generate", false));
-        assert!(is_checkpoint_yieldable_entrypoint("ph3-image", "upscale", false));
-        assert!(is_checkpoint_yieldable_entrypoint("_/p-h3-image", "image", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "upscale", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "regenerate_shot", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "quantize", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3-image", "quantize", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/p-h3-image", "quantize", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen-image-2", "generate", true));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3-image", "generate", true));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/p-h3-image", "generate", true));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/birefnet", "remove_background", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/qwen4", "ask", false));
-        assert!(!is_checkpoint_yieldable_entrypoint("_/minimax-h3", "generate", true));
+        // cr-497 + #5621 + cl-1499: declarative per-entrypoint `step_yieldable` capability + `total_steps`.
+        let step_yieldable_for = |pkg: &str, ep: &str| {
+            api::builtins::entrypoint_capabilities(pkg, ep).is_some_and(|c| c.step_yieldable)
+        };
+        assert!(step_yieldable_for("_/minimax-h3", "generate"));
+        assert!(step_yieldable_for("minimax-h3", "edit"));
+        assert!(step_yieldable_for("_/orbit", "orbit"));
+        assert!(step_yieldable_for("_/flux.3-klein", "generate"));
+        assert!(step_yieldable_for("flux-3-klein", "image"));
+        assert!(step_yieldable_for("_/qwen-image-2", "generate"));
+        assert!(step_yieldable_for("_/qwen-image-2", "generate_turbo"));
+        assert!(step_yieldable_for("qwen-image2", "image"));
+        assert!(step_yieldable_for("_/qwen-image-2", "upscale"));
+        assert!(step_yieldable_for("_/minimax-h3-image", "generate"));
+        assert!(step_yieldable_for("_/p-h3-image", "generate"));
+        assert!(step_yieldable_for("ph3-image", "upscale"));
+        assert!(!step_yieldable_for("_/minimax-h3", "upscale"));
+        assert!(!step_yieldable_for("_/minimax-h3", "regenerate_shot"));
+        assert!(!step_yieldable_for("_/qwen-image-2", "quantize"));
+        assert!(!step_yieldable_for("_/minimax-h3-image", "quantize"));
+        assert!(!step_yieldable_for("_/p-h3-image", "quantize"));
+        assert!(!step_yieldable_for("_/birefnet", "remove_background"));
+        assert!(!step_yieldable_for("_/qwen4", "ask"));
+        assert!(api::builtins::entrypoint_capabilities("_/qwen4", "ask").unwrap().is_multiplexed());
+        assert!(!api::builtins::entrypoint_capabilities("_/minimax-h3", "generate").unwrap().is_multiplexed());
         let step_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
             id: "r-steps", digest: "sha256:r-steps",
             invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "generate".into(), gpus: 1, input: serde_json::json!({"steps": 24}), ..Default::default() },

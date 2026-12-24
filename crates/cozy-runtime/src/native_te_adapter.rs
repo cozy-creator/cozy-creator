@@ -1,12 +1,14 @@
 //! Native in-process Strassen diffusion text encoders backed by [`strassen_model::LlmArchRegistry`]
-//! (`qwen3`, `qwen3_vl`, `qwen3_5` via `qwen-lm`) executing inside the worker's existing `Engine` /
-//! `varena::GpuMemoryManager` (`cr-445`, `cr-470`).
+//! executing inside the worker's existing `Engine` / `varena::GpuMemoryManager` (`cr-445`,
+//! `cr-470`, `cl-1499`).
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-llama` dependency:
-//! - **Real-GPU-qualified allowlist**: [`NATIVE_TE_QUALIFIED_ARCHES`] enables `Qwen3`, `Qwen3Vl`,
-//!   and `Qwen35` on CUDA (`FLUX.3 Klein`, `Qwen-Image 2.1`, `MiniMax-H3`, `Anima`, `MOSS-Image`,
-//!   `Krea-2`, `P-H3-Image`) while failing closed with [`LlmUnavailable`] for unsupported
-//!   architectures/encodings (`Gemma4`, `Mistral3`, `Qwen25Vl`, `Qwen4`, MoE, non-CUDA).
+//! Strictly `#![forbid(unsafe_code)]`, zero `cozy-llama` dependency, zero hardcoded model prompt
+//! templates or architecture switchboards:
+//! - **Registry-driven eligibility**: queries [`strassen_model::LlmArchSpec::supports_native_text_encoder`]
+//!   on architectures registered in [`strassen_model::LlmArchRegistry`] while failing closed with
+//!   [`LlmUnavailable`] for unregistered/ineligible architectures or non-CUDA backends.
+//! - **Model-agnostic encoding**: callers supply their already-formatted `prompt`, optional
+//!   `drop_prefix`/`drop_idx`, ordered `references`/`images`, and `layer_indices`.
 //! - **VRAM single-authority**: native TE weights run on `primary_engine` via `AuthorSession` +
 //!   `LiveExecBackend` inside `varena`, evicting idle DiT weights before TE if VRAM is tight and
 //!   releasing ephemeral (and, when VRAM headroom is tight, pinned) TE buffers before DiT starts.
@@ -34,9 +36,9 @@ use strassen::engine::Engine;
 use strassen::exec::{HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig};
 use strassen::prelude::{DType, TensorDesc};
 use strassen_model::native_llm::{
-    compact_arch_tag, LlmArchProbe, MountedNativeLlm, cozytensors_uses_ggml_encoding, find_sibling_mmproj_gguf,
-    inspect_cozytensors_te_arch, inspect_gguf_te_arch, mount_cozytensors_llm_into_store,
-    mount_gguf_llm_into_store,
+    LlmArchProbe, MountedNativeLlm, cozytensors_uses_ggml_encoding, find_sibling_mmproj_gguf,
+    global_llm_arch_by_id, inspect_cozytensors_te_arch, inspect_gguf_te_arch,
+    mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
 };
 use strassen_model::{
     ModelError, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncoderService,
@@ -48,33 +50,8 @@ use crate::stage_memo::{
     check_memo_hidden_dim, check_memo_hidden_dim_f32,
 };
 
-/// Canonical Qwen-Image 2.1 Qwen3-VL system prompt prefix dropped via dynamic `drop_idx`.
-pub const QWEN_IMAGE_2_SYS_PREFIX: &str =
-    "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
-
-/// Default multimodal media placeholder marker (`mtmd` / Qwen-Image-2 / MiniMax-H3 / Krea-2).
-const DEFAULT_MEDIA_MARKER: &str = "<__media__>";
-
 /// Logical weight slot name inside the TE's dedicated [`CheckpointWeightStore`].
 const TE_SLOT_NAME: &str = "text_encoder";
-
-/// Model families whose prompts are encoded by an LLM text encoder.
-pub const LLM_TEXT_ENCODER_FAMILIES: &[&str] = &[
-    "minimax-h3",
-    "minimax-h3-image",
-    "p-h3-image",
-    "flux2",
-    "flux3-klein",
-    "qwen-image-2",
-    "krea2",
-    "moss-image",
-    "fibo-2",
-    "ideogram-4-6",
-    "anima",
-    "ltx25",
-    "kandinsky-6",
-    "hy-nomas",
-];
 
 /// The LLM text encoder a construction binds: its checkpoint, component and identity.
 #[derive(Clone, Debug, Default)]
@@ -115,51 +92,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 // ============================================================================
-// 1. Native TE Eligibility (`NativeTeEligibility`)
+// 1. Native TE Eligibility (`NativeTeEligibility` — Derived From `LlmArchRegistry`)
 // ============================================================================
-
-/// Runtime eligibility policy only. Architecture tags and weight formats are resolved by the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DetectedTeArch {
-    Qwen3, Qwen25Vl, Qwen3Vl, Qwen35, Qwen4Exp, Gemma4, Mistral3, Other(&'static str),
-}
-
-impl DetectedTeArch {
-    fn registered(id: &'static str) -> Self {
-        match id {
-            "qwen3" => Self::Qwen3,
-            "qwen3_vl" => Self::Qwen3Vl,
-            "qwen3_5" => Self::Qwen35,
-            "qwen4" => Self::Qwen4Exp,
-            _ => Self::Other(id),
-        }
-    }
-
-    fn from_probe(probe: LlmArchProbe) -> strassen::Result<Self> {
-        match probe {
-            LlmArchProbe::Registered(id) => Ok(Self::registered(id)),
-            LlmArchProbe::Unregistered(tag) => match compact_arch_tag(&tag).as_str() {
-                "qwen25vl" | "qwen25vltext" | "qwen25vlforconditionalgeneration" => Ok(Self::Qwen25Vl),
-                "mistral3" | "ministral3" | "mistral3model" => Ok(Self::Mistral3),
-                "gemma4" | "gemma4unified" | "gemma4forcausallm" | "gemma4forconditionalgeneration" => Ok(Self::Gemma4),
-                _ => Err(Error::Unsupported(format!("unregistered text encoder architecture {tag:?}"))),
-            },
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Qwen3 => "qwen3",
-            Self::Qwen25Vl => "qwen25vl",
-            Self::Qwen3Vl => "qwen3vl",
-            Self::Qwen35 => "qwen35",
-            Self::Qwen4Exp => "qwen4exp",
-            Self::Gemma4 => "gemma4",
-            Self::Mistral3 => "mistral3",
-            Self::Other(id) => id,
-        }
-    }
-}
 
 /// Backing weight container format resolved for a native text encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +108,6 @@ pub enum NativeTeUnavailableReason {
     NonCudaBackend,
     CudaGgmlOpsUnavailable,
     MissingCheckpointSource,
-    ParityUnverified,
     UnsupportedArchitecture,
     UnsupportedCheckpointFormat,
     MultimodalVisionUnavailable,
@@ -187,7 +120,7 @@ pub enum NativeTeUnavailableReason {
 pub enum NativeTeEligibility {
     /// Eligible for in-process `strassen-llm` execution inside `varena`.
     Eligible {
-        arch: DetectedTeArch,
+        arch_id: &'static str,
         source: NativeTeSourceKind,
     },
     /// No LLM runtime can serve it: requests fail with [`LlmUnavailable`].
@@ -204,36 +137,12 @@ impl NativeTeEligibility {
     }
 }
 
-/// Architectures that have passed real-GPU `cr-445` qualification (`#5408` Qwen3, `#5410`
-/// Qwen3-VL & Qwen3.5) and are enabled for production native TE dispatch inside `varena`.
-pub const NATIVE_TE_QUALIFIED_ARCHES: &[DetectedTeArch] = &[
-    DetectedTeArch::Qwen3,
-    DetectedTeArch::Qwen3Vl,
-    DetectedTeArch::Qwen35,
-];
-
-/// Whether `arch` is a candidate diffusion text-encoder family:
-/// `Qwen3` (Anima, FLUX.2 Klein), `Qwen25Vl` (Kandinsky-6, Hy-Nomas), `Qwen3Vl` (FLUX.3-Klein,
-/// Qwen-Image-2, Krea-2, Fibo-2, Ideogram-4.6, MiniMax-H3 / Image / P-H3), `Qwen35` (MOSS-Image),
-/// `Mistral3` (FLUX.2 Dev), and `Gemma4` (LTX-2.5).
+/// Whether `arch_id` is registered in [`strassen_model::LlmArchRegistry`] AND declares
+/// [`strassen_model::LlmArchSpec::supports_native_text_encoder`] (`cl-1499`).
 #[inline]
-pub const fn is_native_te_candidate_arch(arch: DetectedTeArch) -> bool {
-    matches!(
-        arch,
-        DetectedTeArch::Qwen3
-            | DetectedTeArch::Qwen25Vl
-            | DetectedTeArch::Qwen3Vl
-            | DetectedTeArch::Qwen35
-            | DetectedTeArch::Mistral3
-            | DetectedTeArch::Gemma4
-    )
-}
-
-/// Whether `arch` is parity-qualified for production native TE dispatch (`Qwen3`, `Qwen3Vl`,
-/// `Qwen35`; `Gemma4`/`Mistral3`/`Qwen25Vl` stay gated off until real-GPU parity lands).
-#[inline]
-pub fn is_native_te_arch_eligible(arch: DetectedTeArch) -> bool {
-    NATIVE_TE_QUALIFIED_ARCHES.contains(&arch)
+pub fn is_native_te_arch_eligible(arch_id: &str) -> bool {
+    crate::ensure_builtin_llm_architectures_registered();
+    global_llm_arch_by_id(arch_id).is_some_and(|spec| spec.supports_native_text_encoder())
 }
 
 /// Resolved native TE weight source (either an opened TensorFS `.cozytensors` [`Checkpoint`] or
@@ -311,7 +220,7 @@ impl ResolvedNativeTeSource {
     }
 
     /// Lightweight metadata-only architecture probe (zero weight reads / zero GPU allocations).
-    pub fn inspect_arch(&self) -> strassen::Result<DetectedTeArch> {
+    pub fn inspect_arch(&self) -> strassen::Result<LlmArchProbe> {
         crate::ensure_builtin_llm_architectures_registered();
         match self {
             Self::Cozytensors {
@@ -320,7 +229,7 @@ impl ResolvedNativeTeSource {
                 ..
             } => inspect_cozytensors_te_arch(checkpoint, component.as_deref()),
             Self::GgufFile { path, .. } => inspect_gguf_te_arch(path),
-        }.and_then(DetectedTeArch::from_probe)
+        }
     }
 
     /// Load a live [`StrassenNativeTeService`] inside `engine`'s `varena` budget.
@@ -487,8 +396,8 @@ pub fn evaluate_native_te_eligibility(
     )
 }
 
-/// [`evaluate_native_te_eligibility`] with explicit platform flags, against the production
-/// [`NATIVE_TE_QUALIFIED_ARCHES`] allowlist.
+/// [`evaluate_native_te_eligibility`] with explicit platform flags, consulting
+/// [`strassen_model::LlmArchRegistry`] capabilities (`supports_native_text_encoder`).
 pub fn evaluate_native_te_eligibility_with_env(
     cuda_feature_compiled: bool,
     is_macos: bool,
@@ -496,25 +405,25 @@ pub fn evaluate_native_te_eligibility_with_env(
     cuda_ggml_ops_available: bool,
     resolved_source: Option<&ResolvedNativeTeSource>,
 ) -> NativeTeEligibility {
-    evaluate_native_te_eligibility_with_qualified(
+    evaluate_native_te_eligibility_with_predicate(
         cuda_feature_compiled,
         is_macos,
         engine_is_cuda,
         cuda_ggml_ops_available,
         resolved_source,
-        NATIVE_TE_QUALIFIED_ARCHES,
+        is_native_te_arch_eligible,
     )
 }
 
-/// Native TE eligibility with an explicit parity-qualified architecture allowlist. Production
-/// callers pass [`NATIVE_TE_QUALIFIED_ARCHES`]; tests and per-arch parity harnesses pass a slice.
-pub fn evaluate_native_te_eligibility_with_qualified(
+/// Native TE eligibility with an explicit architecture-eligibility predicate (defaults to
+/// [`is_native_te_arch_eligible`] derived from `LlmArchRegistry`).
+pub fn evaluate_native_te_eligibility_with_predicate(
     cuda_feature_compiled: bool,
     is_macos: bool,
     engine_is_cuda: bool,
     cuda_ggml_ops_available: bool,
     resolved_source: Option<&ResolvedNativeTeSource>,
-    qualified_arches: &[DetectedTeArch],
+    arch_eligible: impl Fn(&str) -> bool,
 ) -> NativeTeEligibility {
     use NativeTeUnavailableReason as R;
     let unavailable = |reason, detail: String| NativeTeEligibility::Unavailable { reason, detail };
@@ -537,25 +446,19 @@ pub fn evaluate_native_te_eligibility_with_qualified(
         );
     }
     match source.inspect_arch() {
-        Ok(arch) if is_native_te_candidate_arch(arch) && qualified_arches.contains(&arch) => {
+        Ok(LlmArchProbe::Registered(arch_id)) if arch_eligible(arch_id) => {
             NativeTeEligibility::Eligible {
-                arch,
+                arch_id,
                 source: source.kind(),
             }
         }
-        Ok(arch) if is_native_te_candidate_arch(arch) => unavailable(
-            R::ParityUnverified,
-            format!(
-                "architecture `{}` native TE gated off pending real-GPU per-layer parity verification (cr-445)",
-                arch.as_str()
-            ),
-        ),
-        Ok(arch) => unavailable(
+        Ok(LlmArchProbe::Registered(arch_id)) => unavailable(
             R::UnsupportedArchitecture,
-            format!(
-                "architecture `{}` is not supported as a native text encoder",
-                arch.as_str()
-            ),
+            format!("architecture `{arch_id}` is not enabled as a native text encoder"),
+        ),
+        Ok(LlmArchProbe::Unregistered(tag)) => unavailable(
+            R::UnsupportedArchitecture,
+            format!("unregistered text encoder architecture {tag:?}"),
         ),
         Err(Error::Unsupported(detail)) => unavailable(R::UnsupportedCheckpointFormat, detail),
         Err(err) => unavailable(R::NativeLoadUnsupported, err.to_string()),
@@ -746,8 +649,8 @@ impl StrassenNativeTeService {
     }
 
     #[inline]
-    pub fn arch(&self) -> DetectedTeArch {
-        DetectedTeArch::registered(self.mounted.arch_id)
+    pub fn arch_id(&self) -> &'static str {
+        self.mounted.arch_id
     }
 
     #[inline]
@@ -914,40 +817,15 @@ impl StrassenNativeTeService {
                 "encode negative conditioning separately".into(),
             ));
         }
-        if !req.images.is_empty() && (!req.references.is_empty() || req.qwen3vl_mode.is_some()) {
+        if !req.images.is_empty() && !req.references.is_empty() {
             return Err(Error::Unsupported(
-                "inline images cannot be mixed with ordered reference modes".into(),
+                "inline images cannot be mixed with ordered references".into(),
             ));
         }
         if req.pad_multiple.is_some() && (!req.images.is_empty() || !req.references.is_empty()) {
             return Err(Error::Unsupported(
                 "right-padding with visual references".into(),
             ));
-        }
-        if req.system_prompt.as_deref().is_some_and(|s| !s.is_empty())
-            && (req.qwen3vl_mode.is_some() || !req.references.is_empty())
-        {
-            return Err(Error::Unsupported(
-                "system prompt with a fixed multimodal template".into(),
-            ));
-        }
-        if !req.references.is_empty() {
-            let mode = req.qwen3vl_mode.as_deref().unwrap_or("ref2va");
-            let images_only = req
-                .references
-                .iter()
-                .all(|r| matches!(r, TextEncodeRefMedia::Image(_)));
-            match mode.trim().to_ascii_lowercase().as_str() {
-                "ref2va" | "ref2va_turbo" | "preformatted" => {}
-                "fl2va" | "fl2va_turbo" | "fl2va_regenerate" | "minimax_h3_image"
-                | "qwen_image_2"
-                    if images_only => {}
-                _ => {
-                    return Err(Error::Unsupported(format!(
-                        "unsupported reference types for qwen3vl_mode {mode:?}"
-                    )));
-                }
-            }
         }
         Ok(())
     }
@@ -958,211 +836,81 @@ impl StrassenNativeTeService {
         artifacts: &mut ArtifactStore,
     ) -> strassen::Result<(String, Vec<Media>, usize, bool, bool)> {
         let mut media_items: Vec<Media> = Vec::new();
-        let mut resolved_drop_idx = req.drop_idx;
 
-        // 1. Inline RGB images (e.g. Krea-2 / Fibo-2 `<__media__>` convention).
-        if !req.images.is_empty() {
-            for img in &req.images {
-                let handle = artifacts
-                    .register_image_rgb8(img.width, img.height, img.rgb.clone())
-                    .map_err(|e| Error::Config(format!("stage inline TE image: {e}")))?;
-                media_items.push(Media::Image(handle));
-            }
-            let formatted = match req.system_prompt.as_deref() {
-                Some(sys) if !sys.is_empty() => format!("{sys}\n{}", req.prompt),
-                _ => req.prompt.clone(),
-            };
-            return Ok((
-                formatted,
-                media_items,
-                resolved_drop_idx,
-                req.add_special_tokens,
-                true,
-            ));
+        for img in &req.images {
+            let handle = artifacts
+                .register_image_rgb8(img.width, img.height, img.rgb.clone())
+                .map_err(|e| Error::Config(format!("stage inline TE image: {e}")))?;
+            media_items.push(Media::Image(handle));
         }
 
-        // 2. Ordered multimodal references (`qwen_image_2`, `minimax_h3_image`, `fl2va`, `ref2va`).
-        if !req.references.is_empty() {
-            let mode = req
-                .qwen3vl_mode
-                .as_deref()
-                .map(|m| m.trim().to_ascii_lowercase())
-                .unwrap_or_else(|| "ref2va".to_owned());
-            let is_preformatted = mode == "preformatted";
-            let mut prompt_out = String::new();
-            let mut audio_idx = 0usize;
-            let mut pic_idx = 0usize;
-            let mut vid_idx = 0usize;
-
-            if mode == "qwen_image_2" {
-                prompt_out.push_str(QWEN_IMAGE_2_SYS_PREFIX);
-                prompt_out.push_str("<|im_start|>user\n");
-                if resolved_drop_idx == 0 {
-                    resolved_drop_idx = self
-                        .mounted
-                        .tokenizer
-                        .encode_with_special_parsing(QWEN_IMAGE_2_SYS_PREFIX, true)
-                        .len();
+        for r in &req.references {
+            match r {
+                TextEncodeRefMedia::Audio => {}
+                TextEncodeRefMedia::Image(img) => {
+                    let handle = artifacts
+                        .register_image_rgb8(img.width, img.height, img.rgb.clone())
+                        .map_err(|e| Error::Config(format!("stage TE ref image: {e}")))?;
+                    media_items.push(Media::Image(handle));
                 }
-            }
-
-            for r in &req.references {
-                match r {
-                    TextEncodeRefMedia::Audio => {
-                        audio_idx += 1;
-                        if !is_preformatted {
-                            prompt_out.push_str(&format!("<Audio {audio_idx}>: "));
-                        }
+                TextEncodeRefMedia::Video(vid) => {
+                    if vid.frames.is_empty() {
+                        return Err(Error::Config(
+                            "TextEncodeRefMedia::Video contains 0 frames".into(),
+                        ));
                     }
-                    TextEncodeRefMedia::Image(img) => {
-                        pic_idx += 1;
-                        let handle = artifacts
-                            .register_image_rgb8(img.width, img.height, img.rgb.clone())
-                            .map_err(|e| Error::Config(format!("stage TE ref image: {e}")))?;
-                        media_items.push(Media::Image(handle));
-                        if !is_preformatted {
-                            if mode == "qwen_image_2" {
-                                if pic_idx > 1 {
-                                    prompt_out.push(' ');
-                                }
-                                prompt_out
-                                    .push_str(&format!("<image{pic_idx}>{DEFAULT_MEDIA_MARKER}"));
-                            } else if mode == "minimax_h3_image" {
-                                prompt_out
-                                    .push_str(&format!("Picture {pic_idx}: {DEFAULT_MEDIA_MARKER}"));
-                            } else {
-                                prompt_out
-                                    .push_str(&format!("<Picture {pic_idx}>: {DEFAULT_MEDIA_MARKER}"));
-                            }
-                        }
-                    }
-                    TextEncodeRefMedia::Video(vid) => {
-                        if vid.frames.is_empty() {
-                            return Err(Error::Config(
-                                "TextEncodeRefMedia::Video contains 0 frames".into(),
-                            ));
-                        }
-                        if vid.has_audio {
-                            audio_idx += 1;
-                            if !is_preformatted {
-                                prompt_out.push_str(&format!("<Audio {audio_idx}>: "));
-                            }
-                        }
-                        vid_idx += 1;
-                        if !is_preformatted {
-                            prompt_out
-                                .push_str(&format!("<Video {vid_idx}>: {DEFAULT_MEDIA_MARKER}"));
-                        }
-                        let first = &vid.frames[0];
-                        let fps_f64 = vid.source_fps.unwrap_or(vid.sample_fps).max(0.1);
-                        let fps = RationalFps::new((fps_f64 * 1000.0).round().max(1.0) as u32, 1000);
-                        let spec = VideoSpec::mp4(first.width, first.height, fps);
-                        let mut frame_tensors = Vec::with_capacity(vid.frames.len());
-                        for f in &vid.frames {
-                            let ht = HostTensor::from_raw(
-                                TensorDesc::contiguous(
-                                    vec![f.height as usize, f.width as usize, 3],
-                                    DType::U8,
-                                ),
-                                f.rgb.clone(),
-                            )
-                            .map_err(|e| Error::Config(format!("stage TE video frame: {e}")))?;
-                            frame_tensors.push(ht);
-                        }
-                        let video_handle = artifacts
-                            .register_video(&spec, frame_tensors, None)
-                            .map_err(|e| Error::Config(format!("register TE ref video: {e}")))?;
-                        let frame_times = match vid.timestamps_sec.as_ref() {
-                            Some(ts) if ts.len() == vid.frames.len() => ts.clone(),
-                            Some(ts) => {
-                                return Err(Error::Config(format!(
-                                    "TE ref video timestamps_sec len {} != frames {}",
-                                    ts.len(),
-                                    vid.frames.len()
-                                )));
-                            }
-                            None => (0..vid.frames.len())
-                                .map(|i| (i as f64) / fps_f64)
-                                .collect(),
-                        };
-                        media_items.push(Media::Video {
-                            video: video_handle,
-                            fps: vid.sample_fps as f32,
-                            frame_times,
-                        });
-                    }
-                }
-            }
-
-            if is_preformatted {
-                let formatted = if req.prompt.is_empty() {
-                    " ".to_owned()
-                } else {
-                    req.prompt.clone()
-                };
-                return Ok((
-                    formatted,
-                    media_items,
-                    resolved_drop_idx,
-                    req.add_special_tokens,
-                    req.parse_special,
-                ));
-            }
-
-            let body = if mode == "qwen_image_2" && req.prompt.is_empty() {
-                " "
-            } else {
-                req.prompt.as_str()
-            };
-            if mode == "qwen_image_2" {
-                prompt_out.push_str(&format!("{body}<|im_end|>\n<|im_start|>assistant\n"));
-            } else {
-                prompt_out.push_str(body);
-            }
-            return Ok((prompt_out, media_items, resolved_drop_idx, false, true));
-        }
-
-        // 3. Text-only modes (`qwen_image_2`, `t2va`, `fl2va`, `ref2va`, `minimax_h3_image`, raw).
-        if let Some(ref mode_raw) = req.qwen3vl_mode {
-            match mode_raw.trim().to_ascii_lowercase().as_str() {
-                "qwen_image_2" => {
-                    let body = if req.prompt.is_empty() {
-                        " "
-                    } else {
-                        req.prompt.as_str()
-                    };
-                    let formatted = if req.prompt.starts_with(QWEN_IMAGE_2_SYS_PREFIX) {
-                        req.prompt.clone()
-                    } else {
-                        format!(
-                            "{QWEN_IMAGE_2_SYS_PREFIX}<|im_start|>user\n{body}<|im_end|>\n<|im_start|>assistant\n"
+                    let first = &vid.frames[0];
+                    let fps_f64 = vid.source_fps.unwrap_or(vid.sample_fps).max(0.1);
+                    let fps = RationalFps::new((fps_f64 * 1000.0).round().max(1.0) as u32, 1000);
+                    let spec = VideoSpec::mp4(first.width, first.height, fps);
+                    let mut frame_tensors = Vec::with_capacity(vid.frames.len());
+                    for f in &vid.frames {
+                        let ht = HostTensor::from_raw(
+                            TensorDesc::contiguous(
+                                vec![f.height as usize, f.width as usize, 3],
+                                DType::U8,
+                            ),
+                            f.rgb.clone(),
                         )
-                    };
-                    if resolved_drop_idx == 0 {
-                        resolved_drop_idx = self
-                            .mounted
-                            .tokenizer
-                            .encode_with_special_parsing(QWEN_IMAGE_2_SYS_PREFIX, true)
-                            .len();
+                        .map_err(|e| Error::Config(format!("stage TE video frame: {e}")))?;
+                        frame_tensors.push(ht);
                     }
-                    return Ok((formatted, Vec::new(), resolved_drop_idx, false, true));
-                }
-                "t2va" | "t2va_turbo" | "fl2va" | "fl2va_turbo" | "fl2va_regenerate" | "ref2va"
-                | "ref2va_turbo" | "minimax_h3_image" | "preformatted" => {
-                    let formatted = if req.prompt.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        req.prompt.clone()
+                    let video_handle = artifacts
+                        .register_video(&spec, frame_tensors, None)
+                        .map_err(|e| Error::Config(format!("register TE ref video: {e}")))?;
+                    let frame_times = match vid.timestamps_sec.as_ref() {
+                        Some(ts) if ts.len() == vid.frames.len() => ts.clone(),
+                        Some(ts) => {
+                            return Err(Error::Config(format!(
+                                "TE ref video timestamps_sec len {} != frames {}",
+                                ts.len(),
+                                vid.frames.len()
+                            )));
+                        }
+                        None => (0..vid.frames.len())
+                            .map(|i| (i as f64) / fps_f64)
+                            .collect(),
                     };
-                    return Ok((formatted, Vec::new(), resolved_drop_idx, false, true));
-                }
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "unsupported qwen3vl_mode {other:?} in StrassenNativeTeService"
-                    )));
+                    media_items.push(Media::Video {
+                        video: video_handle,
+                        fps: vid.sample_fps as f32,
+                        frame_times,
+                    });
                 }
             }
         }
+
+        let parse_special = req.parse_special || !media_items.is_empty();
+        let resolved_drop_idx = if req.drop_idx > 0 {
+            req.drop_idx
+        } else if let Some(prefix) = req.drop_prefix.as_deref().filter(|s| !s.is_empty()) {
+            self.mounted
+                .tokenizer
+                .encode_with_special_parsing(prefix, parse_special)
+                .len()
+        } else {
+            0
+        };
 
         let mut formatted = match req.system_prompt.as_deref() {
             Some(sys) if !sys.is_empty() => format!("{sys}\n{}", req.prompt),
@@ -1171,12 +919,13 @@ impl StrassenNativeTeService {
         if formatted.is_empty() {
             formatted.push(' ');
         }
+
         Ok((
             formatted,
-            Vec::new(),
+            media_items,
             resolved_drop_idx,
             req.add_special_tokens,
-            req.parse_special,
+            parse_special,
         ))
     }
 
@@ -1797,7 +1546,7 @@ impl<'a> NativeTeAdapter<'a> {
     #[cfg(test)]
     pub(crate) fn with_test_native_service(mut self, svc: Arc<StrassenNativeTeService>) -> Self {
         self.eligibility = NativeTeEligibility::Eligible {
-            arch: svc.arch(),
+            arch_id: svc.arch_id(),
             source: NativeTeSourceKind::CozytensorsCheckpoint,
         };
         self.test_native_override = Some(svc);
@@ -1807,7 +1556,7 @@ impl<'a> NativeTeAdapter<'a> {
     #[cfg(test)]
     pub(crate) fn with_test_eligible_without_source(mut self) -> Self {
         self.eligibility = NativeTeEligibility::Eligible {
-            arch: DetectedTeArch::Qwen3,
+            arch_id: "qwen3",
             source: NativeTeSourceKind::CozytensorsCheckpoint,
         };
         self.resolved_source = None;
@@ -3047,25 +2796,25 @@ mod tests {
             NativeTeEligibility::Eligible { .. } => None,
         };
 
-        // 1. Real-GPU-qualified Qwen3, Qwen3Vl, Qwen35 `.cozytensors` on CUDA are Eligible!
+        // 1. Registry-qualified Qwen3, Qwen3-VL, Qwen3.5 `.cozytensors` on CUDA are Eligible!
         assert_eq!(
             evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&qwen3_src)),
             NativeTeEligibility::Eligible {
-                arch: DetectedTeArch::Qwen3,
+                arch_id: "qwen3",
                 source: NativeTeSourceKind::CozytensorsCheckpoint,
             }
         );
         assert_eq!(
             evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&qwen3vl_src)),
             NativeTeEligibility::Eligible {
-                arch: DetectedTeArch::Qwen3Vl,
+                arch_id: "qwen3_vl",
                 source: NativeTeSourceKind::CozytensorsCheckpoint,
             }
         );
         assert_eq!(
             evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&qwen35_src)),
             NativeTeEligibility::Eligible {
-                arch: DetectedTeArch::Qwen35,
+                arch_id: "qwen3_5",
                 source: NativeTeSourceKind::CozytensorsCheckpoint,
             }
         );
@@ -3088,15 +2837,15 @@ mod tests {
             Some(R::MissingCheckpointSource)
         );
 
-        // 3. Unqualified candidates (`Gemma4`, `Mistral3`), unsupported (`Qwen4Exp`), and unknown
-        //    (`gemma3`) architectures stay refused honestly with LlmUnavailable!
+        // 3. Unregistered (`Gemma4`, `Mistral3`, `gemma3`) and non-TE registered (`qwen4`)
+        //    architectures stay refused honestly with UnsupportedArchitecture / LlmUnavailable!
         assert_eq!(
             reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gemma4_src))),
-            Some(R::ParityUnverified)
+            Some(R::UnsupportedArchitecture)
         );
         assert_eq!(
             reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&mistral3_src))),
-            Some(R::ParityUnverified)
+            Some(R::UnsupportedArchitecture)
         );
         assert_eq!(
             reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&qwen4_src))),
@@ -3104,21 +2853,21 @@ mod tests {
         );
         assert_eq!(
             reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&unknown_src))),
-            Some(R::UnsupportedCheckpointFormat)
+            Some(R::UnsupportedArchitecture)
         );
 
-        // 4. Production allowlist contains exactly Qwen3, Qwen3Vl, Qwen35.
-        assert!(is_native_te_arch_eligible(DetectedTeArch::Qwen3));
-        assert!(is_native_te_arch_eligible(DetectedTeArch::Qwen3Vl));
-        assert!(is_native_te_arch_eligible(DetectedTeArch::Qwen35));
-        assert!(!is_native_te_arch_eligible(DetectedTeArch::Gemma4));
-        assert!(!is_native_te_arch_eligible(DetectedTeArch::Mistral3));
-        assert!(!is_native_te_arch_eligible(DetectedTeArch::Qwen25Vl));
-        assert!(!is_native_te_arch_eligible(DetectedTeArch::Qwen4Exp));
-        assert!(!is_native_te_arch_eligible(DetectedTeArch::Other("qwen3_5_moe")));
+        // 4. LlmArchRegistry capability flag (`supports_native_text_encoder`) enables qwen3/qwen3_vl/qwen3_5 only.
+        assert!(is_native_te_arch_eligible("qwen3"));
+        assert!(is_native_te_arch_eligible("qwen3_vl"));
+        assert!(is_native_te_arch_eligible("qwen3_5"));
+        assert!(!is_native_te_arch_eligible("qwen4"));
+        assert!(!is_native_te_arch_eligible("gemma4"));
+        assert!(!is_native_te_arch_eligible("mistral3"));
+        assert!(!is_native_te_arch_eligible("qwen25vl"));
+        assert!(!is_native_te_arch_eligible("qwen3_5_moe"));
 
         // 5. Standalone GGUF files: qualified Qwen3/Qwen3-VL/Qwen3.5 are Eligible when CUDA ggml
-        //    ops are available, refused when ggml ops are absent, and unqualified Gemma4 stays refused.
+        //    ops are available, refused when ggml ops are absent, and unregistered Gemma4 stays refused.
         let gguf_qwen3 = dir.path().join("qwen3.gguf");
         write_minimal_gguf_header(&gguf_qwen3, "qwen3");
         let gguf_qwen3_src = ResolvedNativeTeSource::GgufFile {
@@ -3128,7 +2877,7 @@ mod tests {
         assert_eq!(
             evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gguf_qwen3_src)),
             NativeTeEligibility::Eligible {
-                arch: DetectedTeArch::Qwen3,
+                arch_id: "qwen3",
                 source: NativeTeSourceKind::GgufFile,
             }
         );
@@ -3149,10 +2898,13 @@ mod tests {
             path: gguf_gemma4.clone(),
             fingerprint: "fp-gguf-g4".into(),
         };
-        assert_eq!(gguf_src.inspect_arch().unwrap(), DetectedTeArch::Gemma4);
+        assert_eq!(
+            gguf_src.inspect_arch().unwrap(),
+            LlmArchProbe::Unregistered("gemma4".into())
+        );
         assert_eq!(
             reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gguf_src))),
-            Some(R::ParityUnverified)
+            Some(R::UnsupportedArchitecture)
         );
         let binding = TeBinding {
             snapshot: gguf_gemma4,
@@ -3239,7 +2991,6 @@ mod tests {
             .with_layer_indices(vec![2])
             .with_max_layer(3)
             .with_chat_template_tokens(false, true)
-            .with_qwen3vl_mode("t2va")
             .with_expected_hidden_dim(d);
         let (out, tags) = adapter.encode_with_tags(&req).unwrap();
         assert_eq!(out.shape, vec![3, d]);

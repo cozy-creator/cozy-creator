@@ -60,13 +60,12 @@ use crate::warm_cache::{
 pub mod native_te_adapter;
 
 pub use native_te_adapter::{
-    LLM_TEXT_ENCODER_FAMILIES, NATIVE_TE_QUALIFIED_ARCHES, NativeTeAdapter, NativeTeCacheKey,
-    NativeTeEligibility, NativeTeSourceKind, NativeTeUnavailableReason, ResolvedNativeTeSource,
-    SharedNativeTeCache, StrassenNativeTeService, TeBinding, TeLayerParityMetrics, TeParityMetrics,
+    NativeTeAdapter, NativeTeCacheKey, NativeTeEligibility, NativeTeSourceKind,
+    NativeTeUnavailableReason, ResolvedNativeTeSource, SharedNativeTeCache,
+    StrassenNativeTeService, TeBinding, TeLayerParityMetrics, TeParityMetrics,
     TeParityQualification, TeParityQualifyConfig, check_te_binding_servable,
-    evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_qualified,
-    is_native_te_arch_eligible, is_native_te_candidate_arch, resolve_native_te_source,
-    te_parity_diff, te_parity_qualify,
+    evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_predicate,
+    is_native_te_arch_eligible, resolve_native_te_source, te_parity_diff, te_parity_qualify,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].
@@ -1842,32 +1841,6 @@ impl PluginHost {
             .then(|| Arc::clone(&active_dit))
         });
 
-        let clip_ckpt = bind
-            .active_slots()
-            .find(|(_, ck)| {
-                ck.header().component("text_encoder_2").is_some()
-                    || ck.header().component("clip").is_some()
-            })
-            .map(|(_, ck)| Arc::clone(ck));
-        let tok2_ckpt = bind
-            .active_slots()
-            .find(|(_, ck)| ck.header().component("tokenizer_2").is_some())
-            .map(|(_, ck)| Arc::clone(ck));
-
-        let lookup_standard_companion =
-            |name: &str| -> Option<Arc<tensorfs::store::Checkpoint>> {
-                match name {
-                    "connectors" => bind.connectors_checkpoint.clone(),
-                    "latent_upsampler" => bind.latent_upsampler_checkpoint.clone(),
-                    "audio_vae" => bind.audio_vae_checkpoint.clone(),
-                    "vocoder" => bind.vocoder_checkpoint.clone(),
-                    "text_connector" => bind.text_connector_checkpoint.clone(),
-                    "flash_vsr" => bind.flash_vsr_checkpoint.clone(),
-                    "text_encoder_2" => clip_ckpt.clone(),
-                    "tokenizer_2" => tok2_ckpt.clone(),
-                    _ => None,
-                }
-            };
         let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> = pkg
             .companion_slots()
             .iter()
@@ -1882,13 +1855,23 @@ impl PluginHost {
                 let ck = comp_spec
                     .fallback_slots
                     .iter()
-                    .find_map(|s| lookup_standard_companion(s))
-                    .or_else(|| {
-                        bind.active_slots()
-                            .find(|(_, ck)| {
-                                ck.header().component(comp_spec.component_name).is_some()
+                    .find_map(|s| {
+                        bind.active_bound_slots()
+                            .find(|bs| {
+                                crate::host_binding::slot_leaf_name(bs.name) == *s
+                                    || bs.checkpoint.header().component(s).is_some()
                             })
-                            .map(|(_, ck)| Arc::clone(ck))
+                            .map(|bs| Arc::clone(&bs.checkpoint))
+                    })
+                    .or_else(|| {
+                        bind.active_bound_slots()
+                            .find(|bs| {
+                                bs.checkpoint
+                                    .header()
+                                    .component(comp_spec.component_name)
+                                    .is_some()
+                            })
+                            .map(|bs| Arc::clone(&bs.checkpoint))
                     })?;
                 Some((
                     comp_spec.slot_name,
@@ -1918,16 +1901,6 @@ impl PluginHost {
                 Some(vae_comp.to_owned()),
             );
         }
-        if let Some(ref ck) = bind.connectors_checkpoint {
-            load_weights.insert_checkpoint("connectors", Arc::clone(ck), Some("connectors".into()));
-        }
-        if let Some(ref ck) = bind.latent_upsampler_checkpoint {
-            load_weights.insert_checkpoint(
-                "latent_upsampler",
-                Arc::clone(ck),
-                Some("latent_upsampler".into()),
-            );
-        }
         for (slot_name, comp_name, ck, _) in &plugin_companions {
             load_weights.insert_checkpoint(
                 *slot_name,
@@ -1935,79 +1908,69 @@ impl PluginHost {
                 Some((*comp_name).to_owned()),
             );
         }
-        if let Some(ref ck) = bind.audio_vae_checkpoint {
-            load_weights.insert_checkpoint("audio_vae", Arc::clone(ck), Some("audio_vae".into()));
-        }
-        if let Some(ref ck) = bind.vocoder_checkpoint {
-            load_weights.insert_checkpoint("vocoder", Arc::clone(ck), Some("vocoder".into()));
-        }
-        if let Some(ref ck) = bind.text_connector_checkpoint {
-            load_weights.insert_checkpoint(
-                "text_connector",
-                Arc::clone(ck),
-                Some("text_connector".into()),
-            );
-        }
-        if let Some(ref ck) = bind.flash_vsr_checkpoint {
-            load_weights.insert_checkpoint("flash_vsr", Arc::clone(ck), Some("flash_vsr".into()));
-        }
-        if let Some(ref ck) = clip_ckpt {
-            load_weights.insert_checkpoint(
-                "text_encoder_2",
-                Arc::clone(ck),
-                Some("text_encoder_2".into()),
-            );
-        }
-        if let Some(ref ck) = tok2_ckpt {
-            load_weights.insert_checkpoint(
-                "tokenizer_2",
-                Arc::clone(ck),
-                Some("tokenizer_2".into()),
-            );
-        }
-        if let Some(ref ck) = bind.pdd8_checkpoint {
-            load_weights.insert_checkpoint("pdd8", Arc::clone(ck), None);
-            load_weights.insert_checkpoint("turbo_lora", Arc::clone(ck), None);
-        }
-        if let Some(ref ck) = bind.regenerate_lora_checkpoint {
-            load_weights.insert_checkpoint("regenerate_lora", Arc::clone(ck), None);
-        }
-        for (slot_name, ck) in bind.active_slots() {
-            if !matches!(slot_name, "transformer" | "model" | "primary" | "vae" | "flash")
+        // Generic single-loop slot + companion component + tokenizer population (`cl-1499`).
+        // Pass 1: explicit bound slots and non-primary checkpoint components (so explicit
+        // companion checkpoints always override bundled components inside `active_dit`).
+        const RESERVED_PRIMARY_SLOTS: &[&str] =
+            &["transformer", "model", "primary", "vae", "unet"];
+        for bs in bind.active_bound_slots() {
+            let slot_name = bs.name;
+            let leaf = crate::host_binding::slot_leaf_name(slot_name);
+            let slot_comp = bs.component.map(str::to_owned);
+            if !RESERVED_PRIMARY_SLOTS.contains(&slot_name)
                 && load_weights.checkpoint(slot_name).is_none()
             {
-                let slot_comp = bind.slot_component(slot_name).map(str::to_owned);
-                load_weights.insert_checkpoint(slot_name, Arc::clone(ck), slot_comp);
+                load_weights.insert_checkpoint(slot_name, Arc::clone(&bs.checkpoint), slot_comp.clone());
             }
-            if !Arc::ptr_eq(ck, &active_dit) && !crate::lora_slots::checkpoint_is_lora_only(ck) {
-                for comp in ck.header().components() {
-                    if !matches!(
-                        comp.name.as_str(),
-                        "transformer" | "model" | "primary" | "vae" | "flash"
-                    ) && load_weights.checkpoint(&comp.name).is_none()
+            if !RESERVED_PRIMARY_SLOTS.contains(&leaf) && load_weights.checkpoint(leaf).is_none() {
+                load_weights.insert_checkpoint(leaf, Arc::clone(&bs.checkpoint), slot_comp);
+            }
+            if !Arc::ptr_eq(&bs.checkpoint, &active_dit) {
+                let is_lora_only = crate::lora_slots::checkpoint_is_lora_only(&bs.checkpoint);
+                for comp in bs.checkpoint.header().components() {
+                    if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
+                        && (!is_lora_only || comp.name != "lora")
+                        && load_weights.checkpoint(&comp.name).is_none()
                     {
                         load_weights.insert_checkpoint(
                             comp.name.clone(),
-                            Arc::clone(ck),
+                            Arc::clone(&bs.checkpoint),
                             Some(comp.name.clone()),
                         );
                     }
                 }
             }
+            if let Some(toks) = bs.tokenizers {
+                for (tok_key, tok) in toks {
+                    if load_weights
+                        .resource::<strassen::internal::tokenizer::Tokenizer>(tok_key)
+                        .is_none()
+                    {
+                        load_weights.insert_resource(tok_key.clone(), Arc::clone(tok));
+                    }
+                }
+            }
+        }
+        // Pass 2: bundled non-primary components living inside `active_dit` (e.g. bundled
+        // `audio_vae`, `text_connector`, `connectors`, `vocoder`, `tokenizer_2`).
+        for comp in active_dit.header().components() {
+            if !RESERVED_PRIMARY_SLOTS.contains(&comp.name.as_str())
+                && load_weights.checkpoint(&comp.name).is_none()
+            {
+                load_weights.insert_checkpoint(
+                    comp.name.clone(),
+                    Arc::clone(&active_dit),
+                    Some(comp.name.clone()),
+                );
+            }
         }
         for (slot_name, ck) in &invoke_sources {
             load_weights.insert_checkpoint(format!("invoke_source.{slot_name}"), Arc::clone(ck), None);
-            if !matches!(slot_name.as_str(), "transformer" | "model" | "primary" | "vae" | "flash")
+            if !RESERVED_PRIMARY_SLOTS.contains(&slot_name.as_str())
                 && load_weights.checkpoint(slot_name).is_none()
             {
                 load_weights.insert_checkpoint(slot_name.clone(), Arc::clone(ck), None);
             }
-        }
-        if let Some(ref tok) = bind.tokenizer {
-            load_weights.insert_resource("tokenizer", Arc::clone(tok));
-        }
-        if let Some(ref tok2) = bind.tokenizer_2 {
-            load_weights.insert_resource("tokenizer_2", Arc::clone(tok2));
         }
         load_weights.insert_resource(
             strassen_model::QUANT_POLICY_RESOURCE_KEY,
@@ -3008,6 +2971,7 @@ mod tests {
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],
+        capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
     };
 
     fn synthetic_package() -> TypedEntrypointPackage {
@@ -3804,23 +3768,14 @@ mod tests {
             variant_name: "qwen3_5:prompt_upsampler",
             primary_checkpoint: Arc::clone(&ck),
             primary_component: Some("prompt_upsampler"),
-            vae_checkpoint: None,
-            vae_explicit: false,
-            text_connector_checkpoint: None,
-            audio_vae_checkpoint: None,
-            vocoder_checkpoint: None,
-            connectors_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            slots: vec![("ask.models.model", Arc::clone(&ck))],
-            slot_components: BTreeMap::from([("ask.models.model", Some("prompt_upsampler"))]),
-            slot_store_paths: BTreeMap::new(),
+            slots: vec![crate::host_binding::BoundSlot::new(
+                "ask.models.model",
+                Arc::clone(&ck),
+                crate::host_binding::SlotRole::Primary,
+                Some("prompt_upsampler"),
+            )],
             unbound_slots: BTreeSet::new(),
             invoke_unbound: &empty_unbound,
-            tokenizer: None,
-            tokenizer_2: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -3839,7 +3794,12 @@ mod tests {
         // Regression check: dropping component (`None`) hits encode-only `text_encoder` and fails!
         let bind_missing_comp = AppBinding {
             primary_component: None,
-            slot_components: BTreeMap::new(),
+            slots: vec![crate::host_binding::BoundSlot::new(
+                "ask.models.model",
+                Arc::clone(&ck),
+                crate::host_binding::SlotRole::Primary,
+                None,
+            )],
             ..bind_with_comp
         };
         let mut uncomp_weights = strassen_model::WeightSlots::new();

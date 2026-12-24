@@ -182,18 +182,21 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<GenerateTurboInput>(OutputKind::Image)
         .with_slots(GENERATE_TURBO_SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_result_json(IMAGE_RESULT_JSON),
     entrypoint_spec::<ImageInput>(OutputKind::Image)
         .with_slots(IMAGE_SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("FLUX.3 Klein", "image")
         .with_result_json(IMAGE_RESULT_JSON),
@@ -201,6 +204,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(UPSCALE_SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
+        .with_step_yieldable(true)
         .with_prompting("image")
         .with_tool("Upscale", "image")
         .with_result_json(IMAGE_RESULT_JSON),
@@ -309,4 +313,5 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     prompt_guide: Some(include_str!("../PROMPT_GUIDE.md")),
     recipes: &[],
     retired_fields: RETIRED_FIELDS,
+    capabilities: cozy_plugin_spec::EntrypointCapabilities::DEFAULT,
 };
