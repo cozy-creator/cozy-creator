@@ -607,8 +607,22 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
             let q = blk.reshape(attn.linear_bias("to_q", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
             let k = blk.reshape(attn.linear_bias("to_k", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
             let v = blk.reshape(attn.linear_bias("to_v", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
-            let q = blk.rope(attn.rms_norm("norm_q", q, cfg.norm_eps)?, rope_cos, rope_sin, false, rope_theta)?;
-            let k = blk.rope(attn.rms_norm("norm_k", k, cfg.norm_eps)?, rope_cos, rope_sin, false, rope_theta)?;
+            let q_norm = attn.rms_norm("norm_q", q, cfg.norm_eps)?;
+            let k_norm = attn.rms_norm("norm_k", k, cfg.norm_eps)?;
+            // `cuda_backend::rope` is BF16-only; MiniMax-H3 FP8 checkpoints ship F16 Video VAE
+            // weights, so cast Q/K across RoPE only when `act_dtype == Fp16` (BF16 stays untouched).
+            let (q, k) = if act_dtype == DType::Fp16 {
+                let q_bf16 = blk.cast(q_norm, DType::Bf16)?;
+                let k_bf16 = blk.cast(k_norm, DType::Bf16)?;
+                let q_rot = blk.rope(q_bf16, rope_cos, rope_sin, false, rope_theta)?;
+                let k_rot = blk.rope(k_bf16, rope_cos, rope_sin, false, rope_theta)?;
+                (blk.cast(q_rot, DType::Fp16)?, blk.cast(k_rot, DType::Fp16)?)
+            } else {
+                (
+                    blk.rope(q_norm, rope_cos, rope_sin, false, rope_theta)?,
+                    blk.rope(k_norm, rope_cos, rope_sin, false, rope_theta)?,
+                )
+            };
             let sdpa = blk.reshape(
                 attn.attention(q, &[(k, v)], &Attn::new(heads, heads, head_dim))?,
                 [tiles, seq_len, dim],
