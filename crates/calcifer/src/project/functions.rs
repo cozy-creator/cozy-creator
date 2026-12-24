@@ -508,7 +508,8 @@ pub(super) async fn call(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
         let mut answer = answer.lock().expect("answer lock");
         *answer = match came {
             Came::Did(Did { output, said, file, saw, .. }) => {
-                let file = file.map(|Looked { name, kind, sha256 }| FunctionFile { name, kind, sha256 });
+                let path = |sha256: &str| project.folder.reading_lock(|lock| lock.files.get(sha256).map(|file| file.path.clone()).unwrap_or_default());
+                let file = file.map(|Looked { name, kind, sha256 }| path(&sha256).map(|path| FunctionFile { name, kind, path })).transpose()?;
                 (FunctionDid { output, said, file, rev: saw.as_ref().and_then(|saw| saw.rev.clone()), renders: None }, saw)
             }
             Came::Started(Started { jobs, said, .. }) => {

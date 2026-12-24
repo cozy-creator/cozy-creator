@@ -477,6 +477,10 @@ fn its_model_reads_what_each_call_did() {
         let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
         let kept = chat.project.folder.take_held(&path, &sha256).unwrap();
         super::element(&chat.project, &chat.project.id, "sky", None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
+        // A client gets the picture by the path it's told.
+        let (status, shown) = chat.calls("look_at", json!({"name": "sky"}), None).await;
+        let got = chat.http.get(format!("{}/{}", chat.at, shown["file"]["path"].as_str().unwrap())).send().await.unwrap();
+        assert_eq!((status, got.bytes().await.unwrap().to_vec()), (200, bytes));
         let did = chat.does("What's in shot_1?", &[("look_at", json!({"name": "shot_1"})), ("look_at", json!({"name": "sky", "take": 7}))]).await;
         assert!(did.iter().all(|did| did.failed && did.file.is_none()), "{did:?}");
         let id = chat.answers("And in sky?", &[("look_at", json!({"name": "sky"})), ("render", json!({"names": ["shot_2"], "takes": 2})), ("list_boxes", json!({"find": "sky"}))]);

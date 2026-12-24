@@ -330,7 +330,7 @@ pub struct FunctionDid {
     pub output: String,
     /// The same in a few words, for a person.
     pub said: String,
-    /// The file it shows: `GET /v1/projects/{id}/files/{sha256}`.
+    /// The file it shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FunctionFile>,
     /// The revision it read, or left the project at: what the next edit of that box says.
@@ -346,7 +346,8 @@ pub struct FunctionFile {
     /// The box that made it.
     pub name: String,
     pub kind: String,
-    pub sha256: String,
+    /// `files/<sha256>.<ext>`: `GET /v1/projects/{id}/{path}`.
+    pub path: String,
 }
 
 /// A chat whose answer called functions (cl-1486): the answer whose calls Calcifer is doing.
