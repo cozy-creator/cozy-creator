@@ -581,6 +581,11 @@ pub struct Cancel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Yield {
     pub request_id: String,
+    /// Optional monotonic attempt fencing ID matching [`Invoke::attempt_id`].
+    /// When present, prevents a late `Yield` from attempt `N` from falsely pausing a resumed
+    /// attempt `N + 1` that reuses the same `request_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<AttemptId>,
 }
 
 /// Request the gang's rank-0 worker to mint an NCCL unique ID (`cl-1444`, Owner decision D2).
@@ -2220,14 +2225,33 @@ mod tests {
             );
         }
 
-        // `Command::Yield` (`cr-497`) round-trips cleanly.
-        let y = Command::Yield(Yield { request_id: "req-pause-1".into() });
+        // `Command::Yield` (`cr-497`) round-trips cleanly with and without `attempt_id`.
+        let y = Command::Yield(Yield {
+            request_id: "req-pause-1".into(),
+            attempt_id: Some(AttemptId(2)),
+        });
         assert_eq!(y.name(), "yield");
         assert!(Command::NAMES.contains(&"yield"));
         let y_wire = serde_json::to_vec(&y).unwrap();
         assert!(matches!(
             Command::decode(&y_wire).unwrap(),
-            Command::Yield(Yield { ref request_id }) if request_id == "req-pause-1"
+            Command::Yield(Yield {
+                ref request_id,
+                attempt_id: Some(AttemptId(2)),
+            }) if request_id == "req-pause-1"
+        ));
+        let y_unscoped = Command::Yield(Yield {
+            request_id: "req-pause-legacy".into(),
+            attempt_id: None,
+        });
+        let y_unscoped_str = serde_json::to_string(&y_unscoped).unwrap();
+        assert!(!y_unscoped_str.contains("attempt_id"));
+        assert!(matches!(
+            Command::decode(y_unscoped_str.as_bytes()).unwrap(),
+            Command::Yield(Yield {
+                ref request_id,
+                attempt_id: None,
+            }) if request_id == "req-pause-legacy"
         ));
 
         // `Invoke.resume_checkpoint` defaults to `None` (omitted on wire) and round-trips `Some(path)`.

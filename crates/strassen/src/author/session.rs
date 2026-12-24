@@ -2731,5 +2731,48 @@ mod tests {
             })
         };
         assert_eq!((res_v, res_a), (exp_v, exp_a), "sample_streams_resumable pause+resume must match bit-for-bit");
+
+        // 6. `sample_resumable` with `start_step > 0` MUST refuse stateful multistep samplers
+        //    (`history_len > 0`) and APG momentum (`momentum != 0.0`) loudly instead of silently
+        //    zeroing trajectory history/momentum on resume.
+        let dpm_sampler = crate::author::Sampler::new(
+            crate::author::SamplerKind::Dpm2m,
+            crate::author::Grid::sigmas(vec![1.0, 0.75, 0.5, 0.25, 0.0], crate::author::SigmaSpace::Flow).unwrap(),
+            crate::author::PredictionKind::Velocity,
+        )
+        .unwrap();
+        let mut s_refuse = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(26, 25.0, 4));
+        s_refuse.rebind_weights(Arc::new(CheckpointWeightStore::new()));
+        let mut h_refuse = SessionRequestHost::new(&mut s_refuse);
+        with_request(&mut h_refuse, |r| {
+            let x = ready(r.import(HostTensor::from_f32(&init_vals, [4]).unwrap())).unwrap();
+            let err_hist = ready(r.sample_resumable(x.clone(), 1, &dpm_sampler, &(), |ops, cur, st, ()| {
+                ops.scale_by(cur, st.sigma())
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err_hist, AuthorError::Unsupported { .. }),
+                "expected Unsupported for Dpm2m resume at start_step=1, got {err_hist:?}"
+            );
+
+            let apg_guided = crate::author::Guided::new(
+                (),
+                (),
+                crate::author::Guidance::Apg {
+                    scale: 5.0,
+                    momentum: -0.75,
+                    norm_threshold: 2.5,
+                },
+            );
+            let err_apg = ready(r.sample_resumable(x, 1, &sampler, &apg_guided, |ops, cur, st, _| {
+                let p = ops.scale_by(cur, st.sigma())?;
+                Ok(crate::author::Preds::joint(p, p))
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(err_apg, AuthorError::Unsupported { .. }),
+                "expected Unsupported for APG momentum resume at start_step=1, got {err_apg:?}"
+            );
+        });
     }
 }

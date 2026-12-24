@@ -4366,6 +4366,21 @@ impl<'r> Request<'r> {
             interval.validate()?;
         }
 
+        let hist_len = sampler.history_len();
+        let has_apg_mom = matches!(
+            guidance_spec,
+            Some((Guidance::Apg { momentum, .. }, _)) if momentum != 0.0
+        );
+        if start_step > 0 && (hist_len > 0 || has_apg_mom) {
+            return Err(AuthorError::Unsupported {
+                op: "Request::sample_resumable".into(),
+                detail: format!(
+                    "cannot resume at start_step={start_step} with stateful sampler/guidance \
+                     (history_len={hist_len}, apg_momentum={has_apg_mom})"
+                ),
+            });
+        }
+
         let latent_desc = initial.desc.clone();
         let f32_desc = TensorDesc::new(latent_desc.shape.clone(), DType::F32, latent_desc.layout);
         let scalar_f32_desc = TensorDesc::contiguous(Vec::new(), DType::F32);
@@ -4373,12 +4388,6 @@ impl<'r> Request<'r> {
         let cond_bound = self.collect_bound_inputs("Request::sample", cond)?;
         let cond_descs: Vec<TensorDesc> = cond_bound.iter().map(Self::bound_input_desc).collect();
         let (cond_handles, cond_ephemeral) = self.materialize_bound_handles(&cond_bound)?;
-
-        let hist_len = sampler.history_len();
-        let has_apg_mom = matches!(
-            guidance_spec,
-            Some((Guidance::Apg { momentum, .. }, _)) if momentum != 0.0
-        );
 
         // Build coupled trajectory state: [latent, hist_0..hist_k, apg_mom?]
         let mut init_state_tensors = Vec::with_capacity(1 + hist_len + usize::from(has_apg_mom));

@@ -8,7 +8,7 @@
 //! executing real `flux-2` and `sdxl` inference pipelines with live progress frames, PNG spool
 //! artifacts, and canonical `result.canonical` + SHA-256 `ResultRef` output.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -2978,7 +2978,8 @@ impl ExecutorSession {
                 Ok(None)
             }
             Command::Yield(yield_cmd) => {
-                self.yield_registry.request_clean_yield(&yield_cmd.request_id);
+                self.yield_registry
+                    .request_clean_yield(&yield_cmd.request_id, yield_cmd.attempt_id);
                 Ok(None)
             }
             Command::Preview(preview) => {
@@ -5318,6 +5319,7 @@ impl ExecutorSession {
 
     fn on_cancel(&mut self, request_id: &str) {
         mark_cancelled(&self.cancelled_ids, request_id);
+        self.yield_registry.cancel(request_id);
         self.on_cancel_cleanup(request_id);
     }
 
@@ -6066,6 +6068,7 @@ impl ExecutorSession {
         let _yield_guard = ActiveYieldGuard::register(
             Arc::clone(&self.yield_registry),
             &request_id,
+            invoke.attempt_id,
             active_comm_key,
             active_warm_runner,
             local_device,
@@ -10386,6 +10389,7 @@ impl BufferedFrameSink {
 #[derive(Clone)]
 struct ActiveYieldEntry {
     gate: Arc<strassen::yield_gate::StepYieldGate>,
+    attempt_id: Option<executor_api::AttemptId>,
     active_comm_key: u64,
     warm_runner: Option<Arc<ConstructionWarmCache>>,
     local_device: i32,
@@ -10414,12 +10418,106 @@ fn drain_rank_streams_for_suspend(
     Ok(())
 }
 
+const MAX_PENDING_CLEAN_YIELDS: usize = 64;
+const MAX_FINISHED_ATTEMPT_FENCES: usize = 256;
+
+fn yield_attempt_matches(
+    yield_attempt: Option<executor_api::AttemptId>,
+    target_attempt: Option<executor_api::AttemptId>,
+) -> bool {
+    match (yield_attempt, target_attempt) {
+        (Some(y), Some(t)) => y == t,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
 /// Out-of-band Option B 8-step cross-process gang preemption & `cr-497` clean step-boundary
 /// yield coordinator shared between the IPC reader thread and active `on_invoke` calls.
 #[derive(Default)]
 struct ActiveYieldRegistryState {
     entries: BTreeMap<String, ActiveYieldEntry>,
-    pending_clean_yields: BTreeSet<String>,
+    /// Attempts already read off IPC (`Command::Invoke`) and queued for `on_invoke`.
+    queued_attempts: BTreeMap<String, Option<executor_api::AttemptId>>,
+    /// Bounded early-arrival clean yield latches keyed by `request_id -> attempt_id`.
+    pending_clean_yields: BTreeMap<String, Option<executor_api::AttemptId>>,
+    pending_clean_yields_order: VecDeque<String>,
+    /// Bounded fence of recently finished attempts so a late `Command::Yield` arriving after an
+    /// attempt unregisters is dropped immediately instead of leaking or pausing a resumed attempt.
+    finished_attempts: BTreeMap<String, Option<executor_api::AttemptId>>,
+    finished_attempts_order: VecDeque<String>,
+}
+
+impl ActiveYieldRegistryState {
+    fn remove_pending_clean_yield(
+        &mut self,
+        request_id: &str,
+    ) -> Option<Option<executor_api::AttemptId>> {
+        let removed = self.pending_clean_yields.remove(request_id);
+        if removed.is_some() {
+            self.pending_clean_yields_order
+                .retain(|id| id != request_id);
+        }
+        removed
+    }
+
+    fn latch_pending_clean_yield(
+        &mut self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
+        if self
+            .pending_clean_yields
+            .insert(request_id.to_owned(), attempt_id)
+            .is_some()
+        {
+            self.pending_clean_yields_order
+                .retain(|id| id != request_id);
+        }
+        self.pending_clean_yields_order
+            .push_back(request_id.to_owned());
+        while self.pending_clean_yields.len() > MAX_PENDING_CLEAN_YIELDS {
+            let Some(oldest) = self.pending_clean_yields_order.pop_front() else {
+                break;
+            };
+            self.pending_clean_yields.remove(&oldest);
+        }
+    }
+
+    fn remove_finished_attempt(&mut self, request_id: &str) {
+        if self.finished_attempts.remove(request_id).is_some() {
+            self.finished_attempts_order.retain(|id| id != request_id);
+        }
+    }
+
+    fn record_finished_attempt(
+        &mut self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
+        let updated = match (
+            self.finished_attempts.get(request_id).copied().flatten(),
+            attempt_id,
+        ) {
+            (Some(prev), Some(curr)) => Some(prev.max(curr)),
+            (prev, curr) => curr.or(prev),
+        };
+        if self
+            .finished_attempts
+            .insert(request_id.to_owned(), updated)
+            .is_some()
+        {
+            self.finished_attempts_order.retain(|id| id != request_id);
+        }
+        self.finished_attempts_order
+            .push_back(request_id.to_owned());
+        while self.finished_attempts.len() > MAX_FINISHED_ATTEMPT_FENCES {
+            let Some(oldest) = self.finished_attempts_order.pop_front() else {
+                break;
+            };
+            self.finished_attempts.remove(&oldest);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -10451,15 +10549,65 @@ pub(crate) fn active_yield_gate(
 }
 
 impl ActiveYieldRegistry {
-    fn register(&self, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Arc<strassen::yield_gate::StepYieldGate> {
+    /// Record an incoming `Command::Invoke` read on the IPC thread before `on_invoke` registers
+    /// its gate, clearing any stale clean-yield latch from an earlier attempt of `request_id`.
+    pub(crate) fn note_queued_invoke(
+        &self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
+        if request_id.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .queued_attempts
+            .insert(request_id.to_owned(), attempt_id);
+        if let Some(&latched) = guard.pending_clean_yields.get(request_id)
+            && !yield_attempt_matches(latched, attempt_id)
+        {
+            guard.remove_pending_clean_yield(request_id);
+        }
+        // Clear finished-attempt fence when a newer attempt (or unscoped re-invocation) is queued.
+        let clear_fence = match (
+            guard.finished_attempts.get(request_id).copied().flatten(),
+            attempt_id,
+        ) {
+            (Some(prev), Some(curr)) => curr > prev,
+            (_, None) | (None, Some(_)) => true,
+        };
+        if clear_fence {
+            guard.remove_finished_attempt(request_id);
+        }
+    }
+
+    fn register(
+        &self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+        active_comm_key: u64,
+        warm_runner: Option<Arc<ConstructionWarmCache>>,
+        local_device: i32,
+    ) -> Arc<strassen::yield_gate::StepYieldGate> {
         let gate = strassen::yield_gate::StepYieldGate::new_arc();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.pending_clean_yields.remove(request_id) {
+        guard.queued_attempts.remove(request_id);
+        // Clear any stale latch for this `request_id`; only apply if it matches this attempt.
+        if let Some(latched_attempt) = guard.remove_pending_clean_yield(request_id)
+            && yield_attempt_matches(latched_attempt, attempt_id)
+        {
             gate.request_clean_yield();
         }
+        guard.remove_finished_attempt(request_id);
         guard.entries.insert(
             request_id.to_owned(),
-            ActiveYieldEntry { gate: Arc::clone(&gate), active_comm_key, warm_runner, local_device },
+            ActiveYieldEntry {
+                gate: Arc::clone(&gate),
+                attempt_id,
+                active_comm_key,
+                warm_runner,
+                local_device,
+            },
         );
         gate
     }
@@ -10467,8 +10615,30 @@ impl ActiveYieldRegistry {
     fn unregister(&self, request_id: &str) {
         let removed = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending_clean_yields.remove(request_id);
-            guard.entries.remove(request_id)
+            let entry = guard.entries.remove(request_id);
+            let finished_attempt = entry.as_ref().and_then(|e| e.attempt_id);
+            if guard
+                .queued_attempts
+                .get(request_id)
+                .is_some_and(|&queued| queued == finished_attempt)
+            {
+                guard.queued_attempts.remove(request_id);
+            }
+            if guard
+                .pending_clean_yields
+                .get(request_id)
+                .is_some_and(|&latched| match (latched, finished_attempt) {
+                    (Some(y), Some(f)) => y <= f,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                })
+            {
+                guard.remove_pending_clean_yield(request_id);
+            }
+            if let Some(ref e) = entry {
+                guard.record_finished_attempt(request_id, e.attempt_id);
+            }
+            entry
         };
         if let Some(entry) = removed {
             entry.gate.cancel();
@@ -10476,16 +10646,44 @@ impl ActiveYieldRegistry {
     }
 
     /// Out-of-band nonblocking clean step-boundary pause trigger (`Command::Yield`, `cr-497`).
-    pub(crate) fn request_clean_yield(&self, request_id: &str) {
+    ///
+    /// Scoped by `(request_id, attempt_id)`: drops stale yields from finished/older attempts
+    /// immediately so they never leak in `pending_clean_yields` or falsely pause a resumed
+    /// attempt reusing `request_id`.
+    pub(crate) fn request_clean_yield(
+        &self,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+    ) {
         if request_id.is_empty() {
             return;
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.entries.get(request_id) {
-            entry.gate.request_clean_yield();
-        } else {
-            guard.pending_clean_yields.insert(request_id.to_owned());
+            if yield_attempt_matches(attempt_id, entry.attempt_id) {
+                entry.gate.request_clean_yield();
+            }
+            return;
         }
+        if let Some(&queued_attempt) = guard.queued_attempts.get(request_id) {
+            if yield_attempt_matches(attempt_id, queued_attempt) {
+                guard.latch_pending_clean_yield(request_id, attempt_id);
+            }
+            return;
+        }
+        if let Some(&finished_attempt) = guard.finished_attempts.get(request_id) {
+            let stale = match (attempt_id, finished_attempt) {
+                (Some(y), Some(f)) => y <= f,
+                // Late unscoped yield arriving after the request already finished: drop it so it
+                // cannot leak or poison a subsequent resumed attempt with the same `request_id`.
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            if stale {
+                return;
+            }
+        }
+        guard.latch_pending_clean_yield(request_id, attempt_id);
     }
 
     fn entry_for(&self, request_id: &str) -> Option<ActiveYieldEntry> {
@@ -10676,7 +10874,8 @@ impl ActiveYieldRegistry {
     pub(crate) fn cancel(&self, request_id: &str) {
         let gate = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pending_clean_yields.remove(request_id);
+            guard.queued_attempts.remove(request_id);
+            guard.remove_pending_clean_yield(request_id);
             guard.entries.get(request_id).map(|e| Arc::clone(&e.gate))
         };
         if let Some(gate) = gate {
@@ -10687,7 +10886,9 @@ impl ActiveYieldRegistry {
     pub(crate) fn cancel_all(&self) {
         let drained: Vec<ActiveYieldEntry> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.queued_attempts.clear();
             guard.pending_clean_yields.clear();
+            guard.pending_clean_yields_order.clear();
             std::mem::take(&mut guard.entries).into_values().collect()
         };
         for entry in drained {
@@ -10702,9 +10903,22 @@ struct ActiveYieldGuard {
     previous_tls: Option<(String, Arc<strassen::yield_gate::StepYieldGate>)>,
 }
 impl ActiveYieldGuard {
-    fn register(registry: Arc<ActiveYieldRegistry>, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Self {
+    fn register(
+        registry: Arc<ActiveYieldRegistry>,
+        request_id: &str,
+        attempt_id: Option<executor_api::AttemptId>,
+        active_comm_key: u64,
+        warm_runner: Option<Arc<ConstructionWarmCache>>,
+        local_device: i32,
+    ) -> Self {
         let previous_tls = if !request_id.is_empty() {
-            let gate = registry.register(request_id, active_comm_key, warm_runner, local_device);
+            let gate = registry.register(
+                request_id,
+                attempt_id,
+                active_comm_key,
+                warm_runner,
+                local_device,
+            );
             LANE_ACTIVE_YIELD_GATE.with(|slot| slot.replace(Some((request_id.to_owned(), gate))))
         } else { None };
         Self { registry, request_id: request_id.to_owned(), previous_tls }
@@ -10795,7 +11009,10 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 }
                             }
                             Ok(Command::Yield(yield_cmd)) => {
-                                yield_reg.request_clean_yield(&yield_cmd.request_id);
+                                yield_reg.request_clean_yield(
+                                    &yield_cmd.request_id,
+                                    yield_cmd.attempt_id,
+                                );
                             }
                             Ok(Command::Prewarm(prewarm)) => {
                                 if !reader_worker_state.is_process_cuda_poisoned() {
@@ -10891,6 +11108,8 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     }
                                     Command::Invoke(inv) => {
                                         let _ = acquire_cancel_flag(&cancel_reg, &inv.request_id);
+                                        yield_reg
+                                            .note_queued_invoke(&inv.request_id, inv.attempt_id);
                                         prewarm_coord
                                             .note_handover(&inv.request_id, &inv.construction);
                                     }
@@ -17586,14 +17805,14 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "missing".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
         let f = rx.recv().unwrap();
         assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "no_active_yield_gate"));
-        let _u = reg.register("req-u", 0, None, 0);
+        let _u = reg.register("req-u", None, 0, None, 0);
         reg.yield_lender_vram(executor_api::YieldLenderVram { request_id: "req-u".into(), stamp: st(1), lending_gpu: gpu.clone(), step_idx: 0 }, Arc::clone(&ws), Some(Arc::clone(&sink)));
         let f = rx.recv().unwrap();
         assert_eq!((f.event, f.not_yieldable_reason.as_str()), (Some(Event::AckNotYieldable), "cancelled"));
         reg.unregister("req-u");
 
         // 2. Missing active NCCL comm refuses `collectives_drained: true` with `AckNotYieldable`.
-        let bad = reg.register("req-bad", 999, None, 0);
+        let bad = reg.register("req-bad", None, 999, None, 0);
         let bg = Arc::clone(&bad);
         let bw = std::thread::spawn(move || { let _lg = bg.enter_loop(); while !bg.is_yield_requested() { std::thread::yield_now(); } let _ = bg.maybe_yield_at_step_boundary(1, None, || Ok(0), || Ok(())); });
         reg.suspend_gang(executor_api::SuspendGang { request_id: "req-bad".into(), stamp: st(2), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
@@ -17603,7 +17822,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 3. Valid comm -> `GangStepStopped`, `YieldLenderVram` -> `AckYielded` + `ResidencyReport`, `RestoreLender` -> `LenderRestored` + `ResidencyReport`.
         ws.nccl_comm_table().insert_stub_for_test(42, 42, vec![gpu.clone()], 0, 1, vec![0], 0);
-        let gate = reg.register("req-ok", 42, None, 0);
+        let gate = reg.register("req-ok", None, 42, None, 0);
         let g = Arc::clone(&gate);
         let w = std::thread::spawn(move || { let _lg = g.enter_loop(); while !g.is_yield_requested() { std::thread::yield_now(); } g.maybe_yield_at_step_boundary(2, None, || Ok(4096), || Ok(())).unwrap(); });
         reg.suspend_gang(executor_api::SuspendGang { request_id: "req-ok".into(), stamp: st(3), lending_gpu: gpu.clone(), is_lender: true, reason: String::new() }, Arc::clone(&ws), Some(Arc::clone(&sink)));
@@ -18629,25 +18848,66 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
     #[test]
     fn command_yield_and_paused_invoke_frame_preserve_warm_worker_and_validate_resume_path() {
-        // 1. Early `request_clean_yield` (before Invoke registers its gate) latches cleanly and
-        //    never trips legacy parking `is_yield_requested`.
+        // 1. Early `request_clean_yield` (before Invoke registers its gate) latches cleanly for
+        //    the matching attempt and never trips legacy parking `is_yield_requested`.
         let reg = ActiveYieldRegistry::default();
-        reg.request_clean_yield("req-early");
-        let g_early = reg.register("req-early", 0, None, 0);
+        reg.request_clean_yield("req-early", Some(executor_api::AttemptId(1)));
+        let g_early = reg.register("req-early", Some(executor_api::AttemptId(1)), 0, None, 0);
         assert!(g_early.is_clean_yield_requested());
         assert!(!g_early.is_yield_requested());
         reg.unregister("req-early");
 
+        // 1b. Regression (PR #5598 P1): a late `Yield` for attempt 1 arriving AFTER attempt 1
+        //     unregisters MUST NOT leak in `pending_clean_yields` and MUST NEVER falsely pause
+        //     resumed attempt 2 reusing the same `request_id` (both attempt-fenced & unscoped!).
+        let g_a1 = reg.register("req-reuse", Some(executor_api::AttemptId(1)), 0, None, 0);
+        assert!(!g_a1.is_clean_yield_requested());
+        reg.unregister("req-reuse");
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
+        reg.request_clean_yield("req-reuse", None);
+        assert!(
+            reg.state.lock().unwrap().pending_clean_yields.is_empty(),
+            "late yields after attempt 1 unregister must be dropped without leaking"
+        );
+        let g_a2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)), 0, None, 0);
+        assert!(
+            !g_a2.is_clean_yield_requested(),
+            "late yield for attempt 1 must NEVER pause resumed attempt 2"
+        );
+        // Late yield for attempt 1 arriving while attempt 2 is active is also ignored.
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
+        assert!(!g_a2.is_clean_yield_requested());
+        // Yield targeting attempt 2 DOES pause attempt 2 cleanly.
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(2)));
+        assert!(g_a2.is_clean_yield_requested());
+        reg.unregister("req-reuse");
+
+        // 1c. Queued attempt 2 ignores stale attempt-1 yield and latches genuine early attempt-2 yield.
+        reg.note_queued_invoke("req-reuse", Some(executor_api::AttemptId(2)));
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(1)));
+        assert!(reg.state.lock().unwrap().pending_clean_yields.is_empty());
+        reg.request_clean_yield("req-reuse", Some(executor_api::AttemptId(2)));
+        let g_q2 = reg.register("req-reuse", Some(executor_api::AttemptId(2)), 0, None, 0);
+        assert!(g_q2.is_clean_yield_requested());
+        reg.unregister("req-reuse");
+
         // 2. Live `Command::Yield` via `ExecutorSession` sets the active gate's clean yield flag
-        //    with zero reply frame.
+        //    with zero reply frame, and synchronous `on_cancel` cancels the active yield gate.
         let mut session = ExecutorSession::new(ServerConfig::default());
-        let g_live = session.yield_registry().register("req-live", 0, None, 0);
+        let g_live = session.yield_registry().register(
+            "req-live",
+            Some(executor_api::AttemptId(1)),
+            0,
+            None,
+            0,
+        );
         assert!(!g_live.is_clean_yield_requested());
         let mut sink = Vec::new();
         let reply = session
             .handle_command_with_writer(
                 Command::Yield(executor_api::Yield {
                     request_id: "req-live".into(),
+                    attempt_id: Some(executor_api::AttemptId(1)),
                 }),
                 &mut sink,
             )
@@ -18655,6 +18915,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(reply.is_none());
         assert!(g_live.is_clean_yield_requested());
         assert!(!g_live.is_yield_requested());
+        session.on_cancel("req-live");
+        assert!(
+            g_live.stats().is_cancelled,
+            "synchronous ExecutorSession::on_cancel must cancel the active yield gate"
+        );
         session.yield_registry().unregister("req-live");
 
         // 3. `paused_invoke_frame` reports `terminal == "paused"`, `quiescent == true`, carries
