@@ -1944,10 +1944,7 @@ fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxe
     let box_fields = build_calcifer_arm3_box_fields(
         hidream,
         pe_item,
-        &normalize_raw_prompt_for_model(hidream, pe_item),
         "Expanded prompt with <ref1>, <ref2>, and <ref3>",
-        None,
-        "hidream-o1/generate",
         42,
         Some(1.0),
     )

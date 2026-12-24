@@ -76,25 +76,25 @@ pub(crate) struct PromptExpanderArgs {
     /// Optional Calcifer loopback bearer token (auto-matched from `calcifer.lock.holder` or `COZY_CALCIFER_TOKEN` when omitted).
     #[arg(long)]
     calcifer_token: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_machine: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_target: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_model: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_lane: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_url: Option<String>,
-    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+    /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer's own rewriter + project-box runs).
     #[arg(long, hide = true)]
     rewriter_api_key: Option<String>,
-    /// Retired bypass flag (fails loudly: prompt rules live exclusively in Calcifer `crates/calcifer/src/rewrite.rs`).
+    /// Retired bypass flag (fails loudly: prompt rules live in each model's `PROMPT_GUIDE.md`).
     #[arg(long, hide = true)]
     profile_overrides: Option<PathBuf>,
     #[command(flatten)]
@@ -171,7 +171,7 @@ impl PromptExpanderArgs {
         ] {
             if is_set {
                 return Err(EvalError::Config(format!(
-                    "`{flag}` has been retired: `cozy-eval prompt-expander` Arm 3 now exercises Calcifer's real `POST /v1/projects/{{id}}/rewrite` and project-box pipeline (`--calcifer-url` / `--calcifer-project` / `--calcifer-token` or local `calcifer.lock`) instead of bypassing Calcifer."
+                    "`{flag}` has been retired: `cozy-eval prompt-expander` Arm 3 now exercises Calcifer's own rewriter and project-box pipeline (`--calcifer-url` / `--calcifer-project` / `--calcifer-token` or local `calcifer.lock`) instead of bypassing Calcifer."
                 )));
             }
         }

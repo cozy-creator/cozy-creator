@@ -11,14 +11,11 @@
 //!   `CalciferRunsRequest`), capturing both the official PE's expanded prompt text
 //!   (`run.completed -> run.result.prompt`) and rendered output. Models without a declared native
 //!   enhancer in `api::builtins` cleanly record `NotApplicable` (2-arm Raw vs Qwen-4 mode).
-//! - **Arm 3 (`arm3_universal_qwen4`):** Same draft routed through **Calcifer's REAL
-//!   `POST /v1/projects/{id}/rewrite` SSE endpoint** with `rewriter: "qwen4"` (`vlm_routes.rs` +
-//!   `rewrite.rs`, including real staged project image assets via `collect_rewrite_context` +
-//!   `load_vlm_images`), recording rewrite latency (ms) and contract checks (`<name>` /
+//! - **Arm 3 (`arm3_universal_qwen4`):** Same draft put in a project box and rewritten by **Calcifer's REAL
+//!   rewriter** (`POST /v1/projects/{id}/assets/{name}/enhance`, with its staged reference images), recording rewrite latency (ms) and contract checks (`<name>` /
 //!   `<edit:name>` preservation, verbatim quoted-text fidelity, JSON schema, and SDXL/MiniMax
-//!   dialect compliance), then bound & rendered through **Calcifer's REAL project-box path**
-//!   (`POST /v1/projects/{id}/assets` with `rewriter: "qwen4"` and `enhanced[model_key]`,
-//!   `binder.rs`, and `POST /v1/projects/{id}/runs` with `rewriter: Some("qwen4")`).
+//!   dialect compliance). That box is then bound & rendered through **Calcifer's REAL project-box path**
+//!   (`binder.rs` and `POST /v1/projects/{id}/runs`), once it's checked that it sends the recorded rewrite.
 //!
 //! Automated judging always evaluates every arm against the **original raw user intent** (never
 //! the expanded prompt) using VIEScore / VLM rubric presets, OCR exact-text verification,
@@ -40,7 +37,7 @@ use api::calcifer::{
     Holder as CalciferHolder, On as CalciferOn, PROCESS_HEADER as CALCIFER_PROCESS_HEADER,
     project::{
         Address as CalciferProjectAddress, Asked as CalciferRunsAsked,
-        AssetMade as CalciferAssetMade, AssetVersions as CalciferAssetVersions,
+        AssetVersions as CalciferAssetVersions,
         Import as CalciferProjectImport, NewAsset as CalciferNewAsset, Open as CalciferProjectOpen,
         Opened as CalciferProjectOpened, Runs as CalciferRunsRequest, Standing as CalciferStanding,
         State as CalciferProjectState,
@@ -894,18 +891,14 @@ pub struct PromptContractChecks {
     pub expansion_ratio: f64,
 }
 
-/// Whether `profile_id` preserves Cozy `<name>` / `<edit:name>` angle-bracket mentions verbatim in
-/// rewritten prompts (matching `crates/calcifer/src/rewrite.rs::profile_preserves_angle_mentions`:
-/// only `minimax-h3` and `minimax-h3-edit`; all other profiles strip angle brackets and rely on
-/// `binder.rs` to carry Original's references forward).
+/// Whether a rewrite for `profile_id` must keep Cozy `<name>` / `<edit:name>` mentions. For another model it may say `image 1`
+/// instead, as the model's guide does: the box's own prompt binds its pictures.
 pub fn profile_preserves_angle_mentions(profile_id: &str) -> bool {
     matches!(profile_id, "minimax-h3" | "minimax-h3-edit")
 }
 
-/// Verify mention preservation (for `minimax-h3` / `minimax-h3-edit` angle-bracket profiles) or
-/// absence of leaked raw `<...>` tokens (for `#4612` non-angle profiles whose bindings are checked
-/// via `binder.rs`), exact quoted-text literal preservation, JSON schema validity, and
-/// dialect/template compliance for a rewritten prompt against the raw user draft.
+/// Verify that a rewritten prompt keeps the raw draft's mentions, or (where `profile_preserves_angle_mentions` is false) has none
+/// left at all, plus exact quoted-text literal preservation, JSON schema validity, and dialect/template compliance.
 pub fn check_prompt_contracts(
     raw_prompt: &str,
     rewritten_prompt: &str,
@@ -914,8 +907,9 @@ pub fn check_prompt_contracts(
 ) -> PromptContractChecks {
     let mention_tokens_expected = extract_mention_tokens(raw_prompt);
     let (mention_tokens_missing, mention_tokens_leaked, mentions_preserved) =
-        if profile_preserves_angle_mentions(profile_id) {
-            let missing = verify_preserved_mentions(raw_prompt, rewritten_prompt);
+        if let missing = verify_preserved_mentions(raw_prompt, rewritten_prompt)
+            && (missing.is_empty() || profile_preserves_angle_mentions(profile_id))
+        {
             let ok = missing.is_empty();
             (missing, Vec::new(), ok)
         } else {
@@ -1588,27 +1582,24 @@ pub struct RewriteCallRequest {
     pub model_name: String,
     pub model_override: Option<String>,
     pub model_tags: Vec<String>,
-    pub prompt_field: String,
     pub raw_prompt: String,
-    pub aspect_ratio: Option<String>,
-    pub reference_image: Option<PathBuf>,
-    pub seed: u64,
+    /// The box to make and rewrite, which is then rendered: its name and fields (`build_calcifer_arm3_box_fields`).
+    pub box_name: String,
+    pub fields: Map<String, Value>,
+    /// The machine to rewrite it on; none lets Calcifer pick.
+    pub machine: Option<String>,
 }
 
 /// Output returned by a [`PromptRewriterBackend`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RewriteCallOutput {
     pub rewritten_prompt: String,
-    pub negative_prompt: Option<String>,
     pub latency_ms: u64,
     pub profile_id: String,
-    pub model_key: String,
-    pub warnings: Vec<String>,
-    pub raw_response: String,
 }
 
-/// Pluggable backend for Arm 3 universal prompt rewriting (Calcifer
-/// `POST /v1/projects/{id}/rewrite` SSE in live runs, or mock rewriters in offline unit tests).
+/// Pluggable backend for Arm 3 universal prompt rewriting (Calcifer's own rewriter in live runs, or mock rewriters in offline
+/// unit tests).
 pub trait PromptRewriterBackend: Send + Sync {
     /// Human-readable backend identifier recorded in the benchmark report.
     fn name(&self) -> &str;
@@ -1635,18 +1626,6 @@ impl<R: PromptRewriterBackend + ?Sized> PromptRewriterBackend for Box<R> {
     fn rewrite(&self, req: &RewriteCallRequest) -> Result<RewriteCallOutput> {
         (**self).rewrite(req)
     }
-}
-
-/// Full structured `done` payload parsed from Calcifer's `POST /v1/projects/{id}/rewrite` SSE stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CalciferRewriteSseDone {
-    pub rewritten_prompt: String,
-    pub negative_prompt: Option<String>,
-    pub profile_id: Option<String>,
-    pub profile_label: Option<String>,
-    pub model_key: Option<String>,
-    pub supports_negative: Option<bool>,
-    pub warnings: Vec<String>,
 }
 
 fn next_idempotency_key(tag: &str) -> String {
@@ -1688,46 +1667,6 @@ pub fn percent_encode_path_segment(raw: &str) -> String {
         }
     }
     out
-}
-
-/// Compute Calcifer's deterministic `enhanced[model_key]` key matching
-/// `crates/calcifer/src/rewrite.rs::model_key`:
-/// strips `@release` and leading `_/`/`local/` from `tool_target`, then appends `@<slug>` when
-/// `model_override` is present.
-pub fn calcifer_model_key(tool_target: &str, model_override: Option<&str>) -> String {
-    let trimmed = tool_target.trim();
-    let without_release = trimmed.split('@').next().unwrap_or(trimmed).trim();
-    let plain_tool = without_release
-        .strip_prefix("_/")
-        .or_else(|| without_release.strip_prefix("local/"))
-        .unwrap_or(without_release)
-        .trim();
-    if plain_tool.is_empty() {
-        return String::new();
-    }
-    if let Some(raw_model) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let slug = raw_model.split('@').next().unwrap_or(raw_model).trim();
-        if !slug.is_empty() {
-            return format!("{plain_tool}@{slug}");
-        }
-    }
-    plain_tool.to_owned()
-}
-
-/// Build the exact JSON body expected by Calcifer's `POST /v1/projects/{id}/rewrite` handler
-/// (`crates/calcifer/src/project/vlm_routes.rs::RewriteHttpRequest`) for Arm 3 (`qwen4`).
-pub fn build_calcifer_rewrite_request_body(req: &RewriteCallRequest) -> Value {
-    json!({
-        "tool": req.tool_target,
-        "model": req.model_override,
-        "model_tags": req.model_tags,
-        "field": req.prompt_field,
-        "prompt": req.raw_prompt,
-        "mode": "auto",
-        "aspect_ratio": req.aspect_ratio,
-        "include_images": true,
-        "rewriter": "qwen4",
-    })
 }
 
 /// Return the primary box prompt field name for `spec` (`spec.prompt_field` or `"prompt"`).
@@ -1833,45 +1772,23 @@ fn parse_lora_field_value(raw: &str) -> (Option<String>, Value) {
     (slot, Value::Object(obj))
 }
 
-/// Construct `NewAsset::fields` for an Arm 3 Calcifer project box (`pe_arm3`) so Calcifer's real
-/// `binder.rs` resolves the Original draft prompt + `enhanced[model_key]` (with `<ref1>` /
-/// `<edit:ref1>` bound to project asset `ref1`), `negative_prompt`, disabled official PE flag,
-/// model overrides, `pictures` / `first_frame` slots, and single-field `prompt` + `duration_s`.
-#[allow(clippy::too_many_arguments)]
+/// The fields of an Arm 3 box: `prompt` for Qwen-4 to rewrite, with the model overrides, `pictures` / `first_frame` slots and
+/// `duration_s` a render needs, each reference mentioned as `ref1`, `ref2`, ...
 pub fn build_calcifer_arm3_box_fields(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
-    raw_prompt_for_box: &str,
-    rewritten_prompt: &str,
-    negative_prompt: Option<&str>,
-    model_key: &str,
+    prompt: &str,
     seed: u64,
     megapixels_override: Option<f32>,
 ) -> Result<Map<String, Value>> {
-    build_calcifer_arm3_box_fields_with_ref_names(
-        spec,
-        item,
-        raw_prompt_for_box,
-        rewritten_prompt,
-        negative_prompt,
-        model_key,
-        seed,
-        megapixels_override,
-        None,
-    )
+    build_calcifer_arm3_box_fields_with_ref_names(spec, item, prompt, seed, megapixels_override, None)
 }
 
-/// Construct `NewAsset::fields` for an Arm 3 Calcifer project box using explicit staged project
-/// reference asset names (e.g. `["ref1_a1b2c3d4", "ref2_a1b2c3d4"]`) when provided, falling back
-/// to `"ref1"`, `"ref2"`, ... when `ref_slot_names` is `None`.
-#[allow(clippy::too_many_arguments)]
+/// [`build_calcifer_arm3_box_fields`] with explicit staged project reference asset names (e.g. `["ref1_a1b2c3d4", "ref2_a1b2c3d4"]`).
 pub fn build_calcifer_arm3_box_fields_with_ref_names(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
-    raw_prompt_for_box: &str,
-    rewritten_prompt: &str,
-    negative_prompt: Option<&str>,
-    model_key: &str,
+    prompt: &str,
     seed: u64,
     megapixels_override: Option<f32>,
     ref_slot_names: Option<&[String]>,
@@ -1879,37 +1796,8 @@ pub fn build_calcifer_arm3_box_fields_with_ref_names(
     let mut fields = Map::new();
     let effective_duration = item.duration_s.or(spec.default_duration_s).unwrap_or(5);
 
-    match spec.prompt_style {
-        PromptStyle::Field => {
-            let prompt_field = resolve_prompt_field_for_box(spec);
-            fields.insert(
-                prompt_field.to_owned(),
-                Value::String(raw_prompt_for_box.to_owned()),
-            );
-        }
-        PromptStyle::None => {}
-    }
-
-    if !rewritten_prompt.trim().is_empty() && spec.prompt_style != PromptStyle::None {
-        let resolved_key = if model_key.trim().is_empty() {
-            calcifer_model_key(
-                &spec.target,
-                spec.model_overrides.get("model").map(String::as_str),
-            )
-        } else {
-            model_key.trim().to_owned()
-        };
-        let mut enh_entry = Map::new();
-        enh_entry.insert("prompt".to_owned(), Value::String(rewritten_prompt.to_owned()));
-        if let Some(neg) = negative_prompt
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && supports_negative_for_tool(&spec.target))
-        {
-            enh_entry.insert("negative_prompt".to_owned(), Value::String(neg.to_owned()));
-        }
-        let mut enh_map = Map::new();
-        enh_map.insert(resolved_key, Value::Object(enh_entry));
-        fields.insert("enhanced".to_owned(), Value::Object(enh_map));
+    if spec.prompt_style == PromptStyle::Field {
+        fields.insert(resolve_prompt_field_for_box(spec).to_owned(), json!(prompt));
     }
 
     fields.insert("seed".to_owned(), json!(seed));
@@ -1953,7 +1841,7 @@ pub fn build_calcifer_arm3_box_fields_with_ref_names(
             fields.insert(k.clone(), v.clone());
         }
     }
-    fields.insert("rewriter".to_owned(), Value::String("qwen4".to_owned()));
+    fields.insert("rewriter".to_owned(), json!("qwen4"));
 
     if !spec.model_overrides.is_empty() {
         let mut models_obj = Map::new();
@@ -2132,182 +2020,17 @@ pub fn resolve_token_for_calcifer_url(
     })
 }
 
-/// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into `(text, profile_id)`.
-pub fn parse_calcifer_rewrite_sse(body: &str) -> Result<(String, Option<String>)> {
-    let parsed = parse_calcifer_rewrite_sse_detailed(body)?;
-    Ok((parsed.rewritten_prompt, parsed.profile_id))
-}
-
-/// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into
-/// `(positive_text, optional_negative_prompt, optional_profile_id)`.
-pub fn parse_calcifer_rewrite_sse_full(
-    body: &str,
-) -> Result<(String, Option<String>, Option<String>)> {
-    let parsed = parse_calcifer_rewrite_sse_detailed(body)?;
-    Ok((
-        parsed.rewritten_prompt,
-        parsed.negative_prompt,
-        parsed.profile_id,
-    ))
-}
-
-/// Parse Calcifer `POST /v1/projects/{id}/rewrite` SSE response body into the full
-/// [`CalciferRewriteSseDone`] struct (`prompt` / `text`, `negative_prompt`, `profile`,
-/// `profile_label`, `model_key`, `supports_negative`, and `warnings`).
-pub fn parse_calcifer_rewrite_sse_detailed(body: &str) -> Result<CalciferRewriteSseDone> {
-    let mut current_event = String::new();
-    let mut accumulated = String::new();
-    let mut done_text: Option<String> = None;
-    let mut done_negative: Option<String> = None;
-    let mut done_profile: Option<String> = None;
-    let mut done_profile_label: Option<String> = None;
-    let mut done_model_key: Option<String> = None;
-    let mut done_supports_negative: Option<bool> = None;
-    let mut done_warnings: Vec<String> = Vec::new();
-
-    for raw_line in body.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            current_event.clear();
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(ev) = line.strip_prefix("event:") {
-            current_event = ev.trim().to_owned();
-            continue;
-        }
-        if let Some(data_raw) = line.strip_prefix("data:") {
-            let data = data_raw.trim();
-            if data.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            let record_done = |val: &Value,
-                               done_text: &mut Option<String>,
-                               done_negative: &mut Option<String>,
-                               done_profile: &mut Option<String>,
-                               done_profile_label: &mut Option<String>,
-                               done_model_key: &mut Option<String>,
-                               done_supports_negative: &mut Option<bool>,
-                               done_warnings: &mut Vec<String>| {
-                if let Some(t) = val
-                    .get("prompt")
-                    .or_else(|| val.get("text"))
-                    .and_then(Value::as_str)
-                {
-                    *done_text = Some(t.to_owned());
-                }
-                if let Some(n) = val
-                    .get("negative_prompt")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    *done_negative = Some(n.to_owned());
-                }
-                if let Some(p) = val.get("profile").and_then(Value::as_str) {
-                    *done_profile = Some(p.to_owned());
-                }
-                if let Some(pl) = val.get("profile_label").and_then(Value::as_str) {
-                    *done_profile_label = Some(pl.to_owned());
-                }
-                if let Some(mk) = val
-                    .get("model_key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    *done_model_key = Some(mk.to_owned());
-                }
-                if let Some(sn) = val.get("supports_negative").and_then(Value::as_bool) {
-                    *done_supports_negative = Some(sn);
-                }
-                if let Some(ws) = val.get("warnings").and_then(Value::as_array) {
-                    done_warnings.extend(
-                        ws.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                    );
-                }
-            };
-            match current_event.as_str() {
-                "error" => {
-                    let code = val.get("code").and_then(Value::as_str).unwrap_or("error");
-                    let msg = val
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("calcifer rewrite error");
-                    return Err(EvalError::Runner(format!(
-                        "Calcifer rewrite error ({code}): {msg}"
-                    )));
-                }
-                "delta" => {
-                    if let Some(d) = val.get("delta").and_then(Value::as_str) {
-                        accumulated.push_str(d);
-                    }
-                }
-                "done" => record_done(
-                    &val,
-                    &mut done_text,
-                    &mut done_negative,
-                    &mut done_profile,
-                    &mut done_profile_label,
-                    &mut done_model_key,
-                    &mut done_supports_negative,
-                    &mut done_warnings,
-                ),
-                _ => {
-                    if val.get("prompt").is_some() || val.get("text").is_some() {
-                        record_done(
-                            &val,
-                            &mut done_text,
-                            &mut done_negative,
-                            &mut done_profile,
-                            &mut done_profile_label,
-                            &mut done_model_key,
-                            &mut done_supports_negative,
-                            &mut done_warnings,
-                        );
-                    } else if let Some(d) = val.get("delta").and_then(Value::as_str) {
-                        accumulated.push_str(d);
-                    }
-                }
-            }
-        }
-    }
-
-    let cleaned = match done_text {
-        // Trust Calcifer's finalized `done.prompt` verbatim (preserving canonical JSON key order
-        // for Ideogram / Fibo-2 instead of re-parsing through BTreeMap-backed `serde_json::Map`).
-        Some(prompt_text) => prompt_text.trim().to_owned(),
-        None => clean_rewritten_prompt_for_profile(&accumulated, done_profile.as_deref()),
-    };
-    if cleaned.is_empty() {
-        return Err(EvalError::Runner(
-            "Calcifer rewrite SSE response produced empty text".into(),
-        ));
-    }
-    Ok(CalciferRewriteSseDone {
-        rewritten_prompt: cleaned,
-        negative_prompt: done_negative,
-        profile_id: done_profile,
-        profile_label: done_profile_label,
-        model_key: done_model_key,
-        supports_negative: done_supports_negative,
-        warnings: done_warnings,
-    })
+/// A rewrite as Calcifer's own rewriter makes it for a render of a box with these fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoxRewrite {
+    pub prompt: String,
+    pub rewriter_label: Option<String>,
+    pub latency: Duration,
 }
 
 /// Verify that Calcifer's bound `call` payload (`GET /v1/projects/{id}/assets/{name}?call=true`)
 /// actually resolved the corpus item's reference/edit image into the submitted `RunSpec`
-/// (`binder.rs` carrying Original's `<ref1>` / `<edit:ref1>` forward even when `enhanced[model_key]`
-/// omits angle brackets under `#4612`, plus `pictures` / `first_frame` / img2img `image` slots).
+/// (`<ref1>` / `<edit:ref1>` in its prompt, or its `pictures` / `first_frame` / img2img `image` slots).
 pub fn verify_calcifer_bound_call(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
@@ -2416,7 +2139,7 @@ pub fn verify_calcifer_bound_call(
     Ok(())
 }
 
-/// Live Calcifer HTTP client driving BOTH `POST /v1/projects/{id}/rewrite` SSE prompt rewriting
+/// Live Calcifer HTTP client driving BOTH its own prompt rewriter (`POST /v1/projects/{id}/assets/{name}/enhance`)
 /// and real Calcifer project asset/box binding (`binder.rs`) + execution (`POST /v1/projects/{id}/runs`).
 #[derive(Debug, Clone)]
 pub struct CalciferRewriteHttpClient {
@@ -2432,7 +2155,7 @@ impl CalciferRewriteHttpClient {
     pub fn new(calcifer_url: impl Into<String>, project_id: impl Into<String>) -> Self {
         let calcifer_url = calcifer_url.into().trim_end_matches('/').to_owned();
         let project_id = project_id.into().trim().to_owned();
-        let label = format!("calcifer-rewrite:{calcifer_url}/v1/projects/{project_id}/rewrite");
+        let label = format!("calcifer-rewrite:{calcifer_url}/v1/projects/{project_id}");
         Self {
             calcifer_url,
             project_id,
@@ -2628,6 +2351,56 @@ impl CalciferRewriteHttpClient {
         Ok(client)
     }
 
+    /// Makes the box `name` with `tool` and `fields` (in place of one an earlier try left) and has its prompt rewritten by `mode` on
+    /// `machine` (none: Calcifer picks). The box holds the rewrite, so a render of it sends those words with the pictures its own
+    /// prompt mentions. The caller deletes it, also after an error.
+    pub(crate) fn rewrite_in_box(&self, name: &str, tool: &str, fields: Map<String, Value>, mode: &str, machine: Option<&str>) -> Result<BoxRewrite> {
+        self.delete_reference_asset(name)?;
+        let new_box = CalciferNewAsset {
+            tool: tool.to_owned(),
+            at: None,
+            name: Some(name.to_owned()),
+            fields,
+            exact: true,
+            kind: None,
+            reads: None,
+            moves: BTreeMap::new(),
+            placed: BTreeMap::new(),
+        };
+        let asked = json!({"mode": mode, "on": machine.map(str::trim).filter(|name| !name.is_empty()).as_slice()});
+        let assets = format!("{}/v1/projects/{}/assets", self.calcifer_url, percent_encode_path_segment(&self.project_id));
+        let enhance = format!("{assets}/{}/enhance", percent_encode_path_segment(name));
+        let (token, timeout) = (self.bearer_token.clone(), Duration::from_secs(self.timeout_secs.max(1)));
+        let (said, latency) = run_calcifer_async(async move {
+            let http = build_calcifer_http_client(timeout)?;
+            let token = token.as_deref();
+            let read = async |what: String, asked: reqwest::RequestBuilder| -> Result<String> {
+                let resp = asked.send().await.map_err(|e| EvalError::Runner(format!("Calcifer {what} failed: {e}")))?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(EvalError::Runner(format!("Calcifer {what} returned {status}: {}", extract_calcifer_error_message(&body))));
+                }
+                Ok(body)
+            };
+            let key = next_idempotency_key("rewrite-box");
+            read(format!("POST {assets}"), apply_calcifer_headers(http.post(&assets).json(&new_box), token, Some(&key))).await?;
+            let t0 = Instant::now();
+            let said = read(format!("POST {enhance}"), apply_calcifer_headers(http.post(&enhance).json(&asked), token, None)).await?;
+            Ok((said, t0.elapsed()))
+        })?;
+        let said: Value = serde_json::from_str(&said).map_err(|e| EvalError::Runner(format!("invalid Calcifer rewrite JSON: {e}")))?;
+        let text = |field: &str| said.get(field).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+        match (text("status").as_deref(), text("prompt")) {
+            (Some("enhanced" | "cached"), Some(prompt)) => Ok(BoxRewrite { prompt, rewriter_label: text("rewriter_label"), latency }),
+            (status, _) => Err(EvalError::Runner(format!(
+                "Calcifer rewrote nothing ({}): {}",
+                status.unwrap_or("no status"),
+                text("note").unwrap_or_default()
+            ))),
+        }
+    }
+
     /// Stage a local reference or edit image file into this Calcifer project as the asset named
     /// `"ref1"` (`PUT /v1/project-files/sha256:{hex}?project={id}`, `DELETE` any prior `ref1`, then
     /// `POST /v1/projects/{id}/imports`), returning `"sha256:<hex>"` so `collect_rewrite_context`
@@ -2800,97 +2573,22 @@ impl CalciferRewriteHttpClient {
         })
     }
 
-    /// Create an Arm 3 project box (`pe_arm3`) with the draft prompt + `enhanced[model_key]`,
-    /// verify real binder resolution via `GET /v1/projects/{id}/assets/{name}?call=true`, run it
-    /// via `POST /v1/projects/{id}/runs`, poll for completion, download the rendered artifact via
-    /// `GET /v1/projects/{id}/files/{filename}`, write normalized media to `out_media`, and
-    /// persist `<item_id>.meta.json`.
+    /// Render `box_name`, the box `rewrite_in_box` made and rewrote: check that `GET /v1/projects/{id}/assets/{name}?call=true` binds
+    /// its pictures and sends `rewritten_prompt`, run it via `POST /v1/projects/{id}/runs`, poll for completion, download the rendered
+    /// artifact via `GET /v1/projects/{id}/files/{filename}`, write normalized media to `out_media`, and persist
+    /// `<item_id>.meta.json`.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_arm3_box(
+    fn render_arm3_box(
         &self,
         spec: &ModelSpec,
         item: &PromptExpanderItem,
-        raw_prompt_for_box: &str,
+        box_name: &str,
         rewritten_prompt: &str,
-        negative_prompt: Option<&str>,
-        model_key: &str,
-        expander_label: Option<String>,
-        rewrite_latency_ms: Option<u64>,
-        contracts: Option<PromptContractChecks>,
-        seed: u64,
-        cfg: &PromptExpanderConfig,
-    ) -> Result<ArmOutcome> {
-        self.render_arm3_box_scoped(
-            spec,
-            item,
-            raw_prompt_for_box,
-            rewritten_prompt,
-            negative_prompt,
-            model_key,
-            expander_label,
-            rewrite_latency_ms,
-            contracts,
-            seed,
-            cfg,
-            "pe_arm3",
-            None,
-        )
-    }
-
-    /// Create and render an Arm 3 project box under an explicit `box_name` (e.g. `"pe_arm3_<hash>"`)
-    /// referencing item-scoped staged reference assets (`ref_slot_names`) so concurrent `--shard`
-    /// runs sharing `--project-dir` never collide on project box or reference asset names.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_arm3_box_scoped(
-        &self,
-        spec: &ModelSpec,
-        item: &PromptExpanderItem,
-        raw_prompt_for_box: &str,
-        rewritten_prompt: &str,
-        negative_prompt: Option<&str>,
-        model_key: &str,
-        expander_label: Option<String>,
-        rewrite_latency_ms: Option<u64>,
-        contracts: Option<PromptContractChecks>,
-        seed: u64,
-        cfg: &PromptExpanderConfig,
-        requested_box_name: &str,
-        ref_slot_names: Option<&[String]>,
-    ) -> Result<ArmOutcome> {
-        self.render_arm3_box_scoped_with_rewriter(
-            spec,
-            item,
-            raw_prompt_for_box,
-            rewritten_prompt,
-            negative_prompt,
-            model_key,
-            expander_label,
-            rewrite_latency_ms,
-            contracts,
-            seed,
-            cfg,
-            requested_box_name,
-            ref_slot_names,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_arm3_box_scoped_with_rewriter(
-        &self,
-        spec: &ModelSpec,
-        item: &PromptExpanderItem,
-        raw_prompt_for_box: &str,
-        rewritten_prompt: &str,
-        negative_prompt: Option<&str>,
-        model_key: &str,
         expander_label: Option<String>,
         rewrite_latency_ms: Option<u64>,
         mut contracts: Option<PromptContractChecks>,
         seed: u64,
         cfg: &PromptExpanderConfig,
-        requested_box_name: &str,
-        ref_slot_names: Option<&[String]>,
         rewriter_name: Option<&str>,
     ) -> Result<ArmOutcome> {
         let is_video = spec.modality == ModelModality::Video;
@@ -2904,39 +2602,9 @@ impl CalciferRewriteHttpClient {
         let meta_path = out_dir.join(format!("{}.meta.json", item.id));
         let req_path = out_dir.join(format!("{}.request.json", item.id));
 
-        let neg_sent = negative_prompt
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && supports_negative_for_tool(&spec.target))
-            .map(str::to_owned);
-
-        let fields = build_calcifer_arm3_box_fields_with_ref_names(
-            spec,
-            item,
-            raw_prompt_for_box,
-            rewritten_prompt,
-            neg_sent.as_deref(),
-            model_key,
-            seed,
-            cfg.megapixels_override,
-            ref_slot_names,
-        )?;
-        let req_box_name = requested_box_name.to_owned();
-        let encoded_req_box = percent_encode_path_segment(&req_box_name);
-        let new_asset = CalciferNewAsset {
-            tool: spec.target.clone(),
-            at: None,
-            name: Some(req_box_name.clone()),
-            fields,
-            exact: false,
-            kind: Some(if is_video { "video" } else { "image" }.to_owned()),
-            reads: None,
-            moves: BTreeMap::new(),
-            placed: BTreeMap::new(),
-        };
-
         fs::create_dir_all(&out_dir)?;
-        fs::write(&req_path, serde_json::to_string_pretty(&new_asset)? + "\n")?;
-
+        let (box_name, recorded) = (box_name.to_owned(), rewritten_prompt.trim().to_owned());
+        let encoded_box = percent_encode_path_segment(&box_name);
         let base_url = self.calcifer_url.clone();
         let proj = percent_encode_path_segment(&self.project_id);
         let token = self.bearer_token.clone();
@@ -2961,62 +2629,6 @@ impl CalciferRewriteHttpClient {
         let (poll_res, binder_ref_bound) = run_calcifer_async(async move {
             let http = build_calcifer_http_client(Duration::from_secs(timeout_secs.clamp(30, 180)))?;
             let mut binder_ref_bound: Option<bool> = None;
-
-            let del_url = format!("{base_url}/v1/projects/{proj}/assets/{encoded_req_box}");
-            let del_key = next_idempotency_key(&format!("del-{req_box_name}"));
-            let del_resp =
-                apply_calcifer_headers(http.delete(&del_url), token.as_deref(), Some(&del_key))
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        EvalError::Runner(format!("Calcifer DELETE {del_url} failed: {e}"))
-                    })?;
-            let del_status = del_resp.status();
-            let del_body = del_resp.text().await.unwrap_or_default();
-            if !del_status.is_success() && del_status != reqwest::StatusCode::NOT_FOUND {
-                return Ok((
-                    BoxPollOutcome::Failed {
-                        status: ArmRunStatus::RenderFailed,
-                        error: format!(
-                            "Calcifer DELETE {del_url} returned {del_status}: {}",
-                            extract_calcifer_error_message(&del_body)
-                        ),
-                    },
-                    binder_ref_bound,
-                ));
-            }
-
-            let assets_url = format!("{base_url}/v1/projects/{proj}/assets");
-            let make_key = next_idempotency_key("make-arm3");
-            let make_resp = apply_calcifer_headers(
-                http.post(&assets_url).json(&new_asset),
-                token.as_deref(),
-                Some(&make_key),
-            )
-            .send()
-            .await
-            .map_err(|e| {
-                EvalError::Runner(format!("Calcifer POST {assets_url} failed: {e}"))
-            })?;
-            let make_status = make_resp.status();
-            let make_body = make_resp.text().await.unwrap_or_default();
-            if !make_status.is_success() {
-                return Ok((
-                    BoxPollOutcome::Failed {
-                        status: ArmRunStatus::RenderFailed,
-                        error: format!(
-                            "Calcifer POST {assets_url} returned {make_status}: {}",
-                            extract_calcifer_error_message(&make_body)
-                        ),
-                    },
-                    binder_ref_bound,
-                ));
-            }
-            let made: CalciferAssetMade = serde_json::from_str(&make_body).map_err(|e| {
-                EvalError::Runner(format!("invalid Calcifer AssetMade JSON: {e}"))
-            })?;
-            let box_name = made.name;
-            let encoded_box = percent_encode_path_segment(&box_name);
 
             // Preflight real binder resolution (`binder.rs`) before kicking off GPU render.
             let bind_url = format!("{base_url}/v1/projects/{proj}/assets/{encoded_box}?call=true");
@@ -3076,6 +2688,17 @@ impl CalciferRewriteHttpClient {
             if item_owned.reference_path().is_some() {
                 binder_ref_bound = Some(true);
             }
+            let sent = bound_call.get(resolve_prompt_field_for_box(&spec_owned)).and_then(|prompt| prompt.get("text").unwrap_or(prompt).as_str());
+            if sent.map(str::trim) != Some(recorded.as_str()) {
+                return Ok((
+                    BoxPollOutcome::Failed {
+                        status: ArmRunStatus::RenderFailed,
+                        error: format!("Calcifer box `{box_name}` would send other words than its rewrite: {}", sent.unwrap_or_default()),
+                    },
+                    binder_ref_bound,
+                ));
+            }
+            fs::write(&req_path, serde_json::to_string_pretty(bound_call)? + "\n")?;
 
             let runs_url = format!("{base_url}/v1/projects/{proj}/runs");
             let run_key = next_idempotency_key("run-arm3");
@@ -3354,7 +2977,7 @@ impl CalciferRewriteHttpClient {
             PromptExpanderArm::UniversalQwen4,
             status,
             rewritten_prompt.to_owned(),
-            neg_sent,
+            None,
             Some(rewritten_prompt.to_owned()),
             expander_label,
             rewrite_latency_ms,
@@ -3424,67 +3047,16 @@ impl PromptRewriterBackend for CalciferRewriteHttpClient {
     }
 
     fn rewrite(&self, req: &RewriteCallRequest) -> Result<RewriteCallOutput> {
-        let proj = percent_encode_path_segment(&self.project_id);
-        let url = format!("{}/v1/projects/{proj}/rewrite", self.calcifer_url);
-        let body = build_calcifer_rewrite_request_body(req);
-        let timeout = Duration::from_secs(self.timeout_secs.max(1));
-        let token = self.bearer_token.clone();
-        let t0 = Instant::now();
-
-        let raw_sse = run_calcifer_async(async move {
-            let client = build_calcifer_http_client(timeout)?;
-            let resp = apply_calcifer_headers(
-                client
-                    .post(&url)
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .json(&body),
-                token.as_deref(),
-                None,
-            )
-            .send()
-            .await
-            .map_err(|e| {
-                EvalError::Runner(format!("Calcifer rewrite POST {url} failed: {e}"))
-            })?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                return Err(EvalError::Runner(format!(
-                    "Calcifer rewrite returned {status}: {}",
-                    extract_calcifer_error_message(&text)
-                )));
-            }
-
-            // Stream SSE chunks cleanly until Calcifer closes the response after `event: done` or `event: error`.
-            let mut resp = resp;
-            let mut raw = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                EvalError::Runner(format!("failed streaming Calcifer rewrite SSE body: {e}"))
-            })? {
-                raw.extend_from_slice(&chunk);
-            }
-            Ok(String::from_utf8_lossy(&raw).into_owned())
-        })?;
-
-        let latency_ms = t0.elapsed().as_millis() as u64;
-        let done = parse_calcifer_rewrite_sse_detailed(&raw_sse)?;
-        let fallback_key = calcifer_model_key(&req.tool_target, req.model_override.as_deref());
-        let resolved_profile = done.profile_id.unwrap_or_else(|| {
-            infer_dry_run_profile_id(
+        let rewrite = self.rewrite_in_box(&req.box_name, &req.tool_target, req.fields.clone(), "qwen4", req.machine.as_deref())?;
+        Ok(RewriteCallOutput {
+            rewritten_prompt: rewrite.prompt,
+            latency_ms: rewrite.latency.as_millis() as u64,
+            profile_id: infer_dry_run_profile_id(
                 &req.tool_target,
                 req.model_override.as_deref(),
                 &req.model_tags,
                 req.raw_prompt.to_ascii_lowercase().contains("<edit:"),
-            )
-        });
-        Ok(RewriteCallOutput {
-            rewritten_prompt: done.rewritten_prompt,
-            negative_prompt: done.negative_prompt,
-            latency_ms,
-            profile_id: resolved_profile,
-            model_key: done.model_key.unwrap_or(fallback_key),
-            warnings: done.warnings,
-            raw_response: truncate_chars(&raw_sse, 2000),
+            ),
         })
     }
 }
@@ -6182,7 +5754,7 @@ where
                 )
             };
 
-            // --- Arm 3: Calcifer `POST /v1/projects/{id}/rewrite` + real project-box binder & run ---
+            // --- Arm 3: Calcifer's own rewriter + real project-box binder & run ---
             let model_override = spec.model_overrides.get("model").cloned();
             let model_tags = match spec.name.as_str() {
                 "sdxl" => Vec::new(),
@@ -6316,45 +5888,44 @@ where
                         model_name: spec.name.clone(),
                         model_override: model_override.clone(),
                         model_tags,
-                        prompt_field: resolve_prompt_field_for_box(spec).to_owned(),
                         raw_prompt: scoped_prompt_for_calcifer.clone(),
-                        aspect_ratio: item.aspect_ratio.clone(),
-                        reference_image: ref_path_resolved.clone(),
-                        seed,
+                        box_name: arm3_box_name.clone(),
+                        fields: build_calcifer_arm3_box_fields_with_ref_names(
+                            spec,
+                            item,
+                            &scoped_prompt_for_calcifer,
+                            seed,
+                            cfg.megapixels_override,
+                            Some(&staged_slots),
+                        )?,
+                        machine: cfg.machine.clone(),
                     };
+                    box_attempted = true;
                     let rw_result = match rewriter {
                         Some(rw) => rw.rewrite(&rw_req),
                         None => calcifer.rewrite(&rw_req),
                     };
                     match rw_result {
                         Ok(out) => {
+                            // Which picture it edits is the box's own prompt's to say, not the rewrite's.
+                            let named = |prompt: &str| prompt.replace("<edit:", "<");
                             let contracts = check_prompt_contracts(
-                                &scoped_prompt_for_calcifer,
-                                &out.rewritten_prompt,
+                                &named(&scoped_prompt_for_calcifer),
+                                &named(&out.rewritten_prompt),
                                 &out.profile_id,
                                 has_refs,
                             );
-                            let model_key = if out.model_key.trim().is_empty() {
-                                calcifer_model_key(&spec.target, model_override.as_deref())
-                            } else {
-                                out.model_key.clone()
-                            };
                             let expander_label = Some(format!("calcifer:{}", out.profile_id));
-                            box_attempted = true;
-                            match calcifer.render_arm3_box_scoped_with_rewriter(
+                            match calcifer.render_arm3_box(
                                 spec,
                                 item,
-                                &scoped_prompt_for_calcifer,
+                                &arm3_box_name,
                                 &out.rewritten_prompt,
-                                out.negative_prompt.as_deref(),
-                                &model_key,
                                 expander_label.clone(),
                                 Some(out.latency_ms),
                                 Some(contracts.clone()),
                                 seed,
                                 cfg,
-                                &arm3_box_name,
-                                Some(&staged_slots),
                                 rewriter.map(PromptRewriterBackend::name),
                             ) {
                                 Ok(outcome) => outcome,
@@ -6362,7 +5933,7 @@ where
                                     PromptExpanderArm::UniversalQwen4,
                                     ArmRunStatus::RenderFailed,
                                     out.rewritten_prompt.clone(),
-                                    out.negative_prompt,
+                                    None,
                                     Some(out.rewritten_prompt),
                                     expander_label,
                                     Some(out.latency_ms),
@@ -7631,12 +7202,8 @@ mod tests {
             );
             Ok(RewriteCallOutput {
                 rewritten_prompt: self.response.clone(),
-                negative_prompt: None,
                 latency_ms: 420,
                 profile_id,
-                model_key: calcifer_model_key(&req.tool_target, req.model_override.as_deref()),
-                warnings: Vec::new(),
-                raw_response: self.response.clone(),
             })
         }
     }
@@ -7991,6 +7558,7 @@ mod tests {
         assert!(!qwen_bad.mentions_preserved);
         assert!(qwen_bad.mention_tokens_missing.is_empty());
         assert_eq!(qwen_bad.mention_tokens_leaked, vec!["<ref1>".to_owned()]);
+        assert!(check_prompt_contracts(raw, "Keep <edit:ref1> preserved while altering jacket", "qwen-image-2-edit", true).mentions_preserved);
 
         let pony_ok = check_prompt_contracts(
             "cyber samurai",
@@ -8002,85 +7570,8 @@ mod tests {
     }
 
     #[test]
-    fn extract_cozy_run_result_prompt_and_calcifer_sse_parse_cleanly() {
-        let ndjson = "{\"type\":\"run.log\",\"text\":\"expanding...\"}\n\
-                      {\"type\":\"run.completed\",\"run\":{\"status\":\"completed\",\"result\":{\"prompt\":\"A richly expanded cinematic scene.\"}}}\n";
-        assert_eq!(
-            extract_cozy_run_result_prompt(ndjson).as_deref(),
-            Some("A richly expanded cinematic scene.")
-        );
-
-        let sse = ": keepalive\r\n\
-                   event: delta\r\ndata: {\"delta\":\"hello \"}\r\n\r\n\
-                   event: done\r\ndata: {\"text\":\"<think>ok</think>hello world\",\"prompt\":\"hello <edit:ref1> world\",\"negative_prompt\":\"blurry, watermark\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[\"check\"]}\r\n\r\n";
-        let (txt, prof) = parse_calcifer_rewrite_sse(sse).unwrap();
-        assert_eq!(txt, "hello <edit:ref1> world");
-        assert_eq!(prof.as_deref(), Some("qwen-image-2-edit"));
-
-        let detailed = parse_calcifer_rewrite_sse_detailed(sse).unwrap();
-        assert_eq!(detailed.rewritten_prompt, "hello <edit:ref1> world");
-        assert_eq!(detailed.negative_prompt.as_deref(), Some("blurry, watermark"));
-        assert_eq!(detailed.model_key.as_deref(), Some("qwen-image-2/generate"));
-        assert_eq!(detailed.profile_label.as_deref(), Some("Qwen-Image 2.1 (Edit)"));
-        assert_eq!(detailed.supports_negative, Some(false));
-        assert_eq!(detailed.warnings, vec!["check".to_owned()]);
-
-        let err_sse = "event: error\ndata: {\"code\":\"vlm_down\",\"message\":\"backend offline\"}\n\n";
-        assert!(parse_calcifer_rewrite_sse_detailed(err_sse).is_err());
-
-        let (txt2, neg2, prof2) = parse_calcifer_rewrite_sse_full(sse).unwrap();
-        assert_eq!(txt2, "hello <edit:ref1> world");
-        assert_eq!(neg2.as_deref(), Some("blurry, watermark"));
-        assert_eq!(prof2.as_deref(), Some("qwen-image-2-edit"));
-
-        // Preserve canonical key order of `done.prompt` for Ideogram/Fibo-2 JSON instead of
-        // re-parsing through BTreeMap-backed `serde_json::Map`.
-        let ordered_json = r#"{"short_description":"mug","objects":[],"background_setting":"cafe"}"#;
-        let ordered_sse = format!(
-            "event: done\ndata: {{\"prompt\":{},\"profile\":\"fibo-2\"}}\n\n",
-            serde_json::to_string(ordered_json).unwrap()
-        );
-        let parsed_ordered = parse_calcifer_rewrite_sse_detailed(&ordered_sse).unwrap();
-        assert_eq!(parsed_ordered.rewritten_prompt, ordered_json);
-    }
-
-    #[test]
-    fn calcifer_rewrite_request_box_fields_and_lock_helpers_work() {
-        // 1. `POST /v1/projects/{id}/rewrite` request body includes `field` and `include_images: true`
-        let req = RewriteCallRequest {
-            tool_target: "qwen-image-2/generate".to_owned(),
-            model_name: "qwen-image-2".to_owned(),
-            model_override: None,
-            model_tags: vec!["tag-a".to_owned()],
-            prompt_field: "prompt".to_owned(),
-            raw_prompt: "change coat on <edit:ref1> to crimson".to_owned(),
-            aspect_ratio: Some("3:4".to_owned()),
-            reference_image: Some(PathBuf::from("ref.png")),
-            seed: 4214,
-        };
-        let rw_body = build_calcifer_rewrite_request_body(&req);
-        assert_eq!(rw_body["tool"], json!("qwen-image-2/generate"));
-        assert_eq!(rw_body["field"], json!("prompt"));
-        assert_eq!(rw_body["mode"], json!("auto"));
-        assert_eq!(rw_body["include_images"], json!(true));
-        assert_eq!(rw_body["aspect_ratio"], json!("3:4"));
-        assert_eq!(rw_body["rewriter"], json!("qwen4"));
-
-        // 2. `calcifer_model_key` matches `crates/calcifer/src/rewrite.rs::model_key`
-        assert_eq!(
-            calcifer_model_key("_/qwen-image-2/generate@0.17.0", None),
-            "qwen-image-2/generate"
-        );
-        assert_eq!(
-            calcifer_model_key(
-                "sdxl/generate",
-                Some("purplesmartai/pony-diffusion-v6-xl@0.1.0"),
-            ),
-            "sdxl/generate@purplesmartai/pony-diffusion-v6-xl"
-        );
-
-        // 3. `build_calcifer_arm3_box_fields` populates Original prompt + `enhanced[model_key]` +
-        // real binder slots (never host file paths) + disabled official PE flags.
+    fn arm3_box_fields_and_lock_helpers_work() {
+        // 1. The box holds the prompt it's given, for Qwen-4 to rewrite, with real binder slots (never host file paths).
         let catalog = prompt_expander_model_catalog();
         let corpus = test_prompt_expander_corpus();
         let edit_item = corpus
@@ -8092,37 +7583,24 @@ mod tests {
         let qwen_fields = build_calcifer_arm3_box_fields(
             qwen,
             edit_item,
-            &edit_item.draft_prompt,
             "Replace the background of <edit:ref1> with a sunset ocean beach.",
-            None,
-            "qwen-image-2/generate",
             4213,
             Some(2.0),
         )
         .unwrap();
-        assert_eq!(qwen_fields["prompt"], json!(edit_item.draft_prompt));
-        assert_eq!(
-            qwen_fields["enhanced"]["qwen-image-2/generate"]["prompt"],
-            json!("Replace the background of <edit:ref1> with a sunset ocean beach.")
-        );
+        assert_eq!(qwen_fields["prompt"], json!("Replace the background of <edit:ref1> with a sunset ocean beach."));
+        assert!(qwen_fields.get("enhanced").is_none());
         assert_eq!(qwen_fields["rewriter"], json!("qwen4"));
         assert!(qwen_fields.get("prompt_upsampling").is_none());
         assert_eq!(qwen_fields["megapixels"], json!(2.0));
 
-        // 4. `sdxl-pony` checkpoint override puts `models: {model: {ref}}` + `negative_prompt` inside `enhanced`
+        // 2. `sdxl-pony` checkpoint override puts `models: {model: {ref}}`
         let pony = catalog.iter().find(|m| m.name == "sdxl-pony").unwrap();
         let t2i_item = &corpus.items[0];
-        let pony_key = calcifer_model_key(
-            &pony.target,
-            pony.model_overrides.get("model").map(String::as_str),
-        );
         let pony_fields = build_calcifer_arm3_box_fields(
             pony,
             t2i_item,
-            &t2i_item.draft_prompt,
             "score_9, score_8_up, score_7_up, cozy ramen alley",
-            Some("score_6, score_5, blurry"),
-            &pony_key,
             4201,
             None,
         )
@@ -8131,12 +7609,8 @@ mod tests {
             pony_fields["models"]["model"]["ref"],
             json!("purplesmartai/pony-diffusion-v6-xl@0.1.0")
         );
-        assert_eq!(
-            pony_fields["enhanced"][&pony_key]["negative_prompt"],
-            json!("score_6, score_5, blurry")
-        );
 
-        // 5. `hidream-o1` normalizes `<edit:ref1>` -> `<ref1>` and binds `<ref1>` via `pictures`
+        // 3. `hidream-o1` normalizes `<edit:ref1>` -> `<ref1>` and binds `<ref1>` via `pictures`
         let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
         let hidream_raw = normalize_raw_prompt_for_model(hidream, edit_item);
         assert!(hidream_raw.contains("<ref1>"));
@@ -8144,10 +7618,7 @@ mod tests {
         let hidream_fields = build_calcifer_arm3_box_fields(
             hidream,
             edit_item,
-            &hidream_raw,
             "Expanded <ref1> beach scene",
-            Some("blurry"),
-            "hidream-o1/generate",
             4213,
             None,
         )
@@ -8157,7 +7628,7 @@ mod tests {
             json!([{ "name": "ref1", "image": "<ref1>" }])
         );
 
-        // 6. `minimax-h3` uses single-field `prompt` + `duration_s` + `first_frame: "<ref1>"`
+        // 4. `minimax-h3` uses single-field `prompt` + `duration_s` + `first_frame: "<ref1>"`
         let h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
         let ref_video_item = corpus
             .items
@@ -8167,17 +7638,13 @@ mod tests {
         let h3_fields = build_calcifer_arm3_box_fields(
             h3,
             ref_video_item,
-            &ref_video_item.draft_prompt,
             "[Shot 1] <ref1> walks along cliff.\noverall_soundscape: Ocean waves\nnon_diegetic_music: Strings",
-            None,
-            "minimax-h3/generate",
             4218,
             None,
         )
         .unwrap();
-        assert_eq!(h3_fields["prompt"], json!(ref_video_item.draft_prompt));
         assert_eq!(
-            h3_fields["enhanced"]["minimax-h3/generate"]["prompt"],
+            h3_fields["prompt"],
             json!("[Shot 1] <ref1> walks along cliff.\noverall_soundscape: Ocean waves\nnon_diegetic_music: Strings")
         );
         assert_eq!(h3_fields["duration_s"], json!(5));
@@ -8188,7 +7655,7 @@ mod tests {
         assert!(h3_fields.get("instructions").is_none());
         assert_eq!(h3_fields["first_frame"], json!("<ref1>"));
 
-        // 7. Lockfile discovery & URL percent-encoding / bearer-token resolution
+        // 5. Lockfile discovery & URL percent-encoding / bearer-token resolution
         let holders = vec![CalciferHolder {
             address: "127.0.0.1:8881".parse().unwrap(),
             token: "secret-tok".to_owned(),
@@ -8417,9 +7884,9 @@ mod tests {
         edit_item.reference.as_mut().unwrap().path = Some("ref.png".into());
         let edit_item = &*edit_item;
 
-        // 1. Happy path: stage ref1 -> /rewrite (Image 1 without `<edit:ref1>` under `#4612`) ->
-        //    POST /assets (Original `<edit:ref1>` + `enhanced`) -> GET ?call=true binder preflight ->
-        //    POST /runs -> GET /assets/pe_arm3 -> GET /files/rendered.png.
+        // 1. Happy path: stage ref1 -> POST /assets (the raw prompt, `rewriter: qwen4`) -> POST /enhance -> GET ?call=true binder
+        //    preflight of the same box -> POST /runs -> GET /assets/pe_arm3 -> GET /files/rendered.png.
+        const REWRITTEN: &str = "Keep the subject in image 1 intact and replace the backdrop with a glowing sunset beach.";
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let calls_srv = Arc::clone(&calls);
         let ref_sha_srv = ref_sha.clone();
@@ -8473,7 +7940,7 @@ mod tests {
                         "versions": [],
                         "call": {
                             "prompt": {
-                                "text": "Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.",
+                                "text": REWRITTEN,
                                 "references": [{
                                     "key": ref_key,
                                     "type": "image",
@@ -8557,37 +8024,26 @@ mod tests {
                         .into_bytes(),
                     )
                 }
-                ("POST", "/v1/projects/proj_1/rewrite") => {
+                ("POST", at) if at.starts_with("/v1/projects/proj_1/assets/pe_arm3") && at.ends_with("/enhance") => {
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    assert_eq!(body["tool"], json!("qwen-image-2/generate"));
-                    assert_eq!(body["field"], json!("prompt"));
-                    assert_eq!(body["include_images"], json!(true));
-                    let sse = "event: delta\ndata: {\"delta\":\"Keep subject in Image 1 \"}\n\n\
-                               event: done\ndata: {\"prompt\":\"Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[]}\n\n";
-                    (200, "text/event-stream", sse.as_bytes().to_vec())
+                    assert_eq!(body, json!({"mode": "qwen4", "on": ["gpu-1"]}));
+                    let said = json!({"status": "enhanced", "prompt": REWRITTEN, "rewriter": "qwen4"});
+                    (200, "application/json", said.to_string().into_bytes())
                 }
                 ("POST", "/v1/projects/proj_1/assets") => {
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
                     let box_name = body["name"].as_str().unwrap();
+                    assert_eq!((&body["exact"], &body["fields"]["rewriter"]), (&json!(true), &json!("qwen4")));
+                    assert!(body["fields"].get("enhanced").is_none());
                     assert!(
                         box_name == "pe_arm3" || box_name.starts_with("pe_arm3_"),
                         "unexpected arm3 box name: {box_name}"
                     );
+                    // It keeps the raw prompt, whose mention binds the picture.
                     let expected_ref = box_name
                         .strip_prefix("pe_arm3_")
                         .map_or_else(|| "<edit:ref1>".to_owned(), |h| format!("<edit:ref1_{h}>"));
-                    assert!(
-                        body["fields"]["prompt"]
-                            .as_str()
-                            .unwrap()
-                            .contains(&expected_ref),
-                        "expected `{expected_ref}` in prompt, got: {}",
-                        body["fields"]["prompt"]
-                    );
-                    assert_eq!(
-                        body["fields"]["enhanced"]["qwen-image-2/generate"]["prompt"],
-                        json!("Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.")
-                    );
+                    assert!(body["fields"]["prompt"].as_str().unwrap().contains(&expected_ref), "{body}");
                     (
                         201,
                         "application/json",
@@ -8639,14 +8095,13 @@ mod tests {
                 model_name: qwen.name.clone(),
                 model_override: None,
                 model_tags: Vec::new(),
-                prompt_field: resolve_prompt_field_for_box(qwen).to_owned(),
                 raw_prompt: edit_item.draft_prompt.clone(),
-                aspect_ratio: edit_item.aspect_ratio.clone(),
-                reference_image: Some(ref_png.clone()),
-                seed: edit_item.seed,
+                box_name: "pe_arm3".into(),
+                fields: build_calcifer_arm3_box_fields(qwen, edit_item, &edit_item.draft_prompt, edit_item.seed, None).unwrap(),
+                machine: Some("gpu-1".into()),
             })
             .unwrap();
-        assert!(rw_out.rewritten_prompt.contains("Image 1"));
+        assert_eq!(rw_out.rewritten_prompt, REWRITTEN);
         let contracts = check_prompt_contracts(
             &edit_item.draft_prompt,
             &rw_out.rewritten_prompt,
@@ -8664,6 +8119,7 @@ mod tests {
             datasets_dir: dir.path().to_path_buf(),
             results_dir: results_dir.clone(),
             out_dir: dir.path().join("out"),
+            machine: Some("gpu-1".into()),
             calcifer_client: Some(client.clone()),
             skip_pairwise: true,
             ..PromptExpanderConfig::default()
@@ -8673,15 +8129,14 @@ mod tests {
             .render_arm3_box(
                 qwen,
                 edit_item,
-                &edit_item.draft_prompt,
+                "pe_arm3",
                 &rw_out.rewritten_prompt,
-                None,
-                &rw_out.model_key,
                 Some(format!("calcifer:{}", rw_out.profile_id)),
                 Some(rw_out.latency_ms),
                 Some(contracts.clone()),
                 edit_item.seed,
                 &cfg,
+                None,
             )
             .unwrap();
         assert_eq!(ok_outcome.status, ArmRunStatus::Ok);
@@ -8690,22 +8145,27 @@ mod tests {
         assert_eq!(ok_contracts.binder_ref_bound, Some(true));
         assert!(ok_contracts.mentions_preserved);
 
-        // 2. Negative preflight: if `?call=true` drops `role: "edit"` on ImageEdit, abort BEFORE `POST /runs`.
-        inject_bad_binder.store(true, AtomicOrdering::Release);
+        // 2. Negative preflight: if `?call=true` would send other words than the recorded rewrite, or drops `role: "edit"` on
+        //    ImageEdit, abort BEFORE `POST /runs`.
         let calls_before_bad = calls.lock().unwrap().len();
+        let other = client
+            .render_arm3_box(qwen, edit_item, "pe_arm3", "Another rewrite.", None, None, Some(contracts.clone()), edit_item.seed, &cfg, None)
+            .unwrap();
+        assert_eq!(other.status, ArmRunStatus::RenderFailed);
+        assert!(other.error.contains("would send other words than its rewrite"), "{}", other.error);
+        inject_bad_binder.store(true, AtomicOrdering::Release);
         let bad_outcome = client
             .render_arm3_box(
                 qwen,
                 edit_item,
-                &edit_item.draft_prompt,
+                "pe_arm3",
                 &rw_out.rewritten_prompt,
-                None,
-                &rw_out.model_key,
                 Some(format!("calcifer:{}", rw_out.profile_id)),
                 Some(rw_out.latency_ms),
                 Some(contracts),
                 edit_item.seed,
                 &cfg,
+                None,
             )
             .unwrap();
         assert_eq!(bad_outcome.status, ArmRunStatus::RenderFailed);
@@ -8868,14 +8328,7 @@ mod tests {
         let hidream_scoped_fields = build_calcifer_arm3_box_fields_with_ref_names(
             hidream,
             &item1,
-            &scope_prompt_ref_mentions(
-                &normalize_raw_prompt_for_model(hidream, &item1),
-                &item1.id,
-                3,
-            ),
             "Expanded prompt",
-            None,
-            "hidream-o1/generate",
             42,
             None,
             Some(&scoped_slots_1),
@@ -8903,15 +8356,13 @@ mod tests {
         initial_assets.insert(other_shard_ref.clone(), "sha256:concurrent_shard_ref".to_owned());
         initial_assets.insert(other_shard_box.clone(), "box:concurrent_shard_arm3".to_owned());
         let live_assets = Arc::new(Mutex::new(initial_assets));
-        let rewrite_snapshots = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
-        let rewrite_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
-        let asset_prompts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let box_snapshots = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let box_prompts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let assets_at_first_import = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
 
         let live_srv = Arc::clone(&live_assets);
-        let rw_snaps_srv = Arc::clone(&rewrite_snapshots);
-        let rw_prompts_srv = Arc::clone(&rewrite_prompts);
-        let asset_prompts_srv = Arc::clone(&asset_prompts);
+        let box_snaps_srv = Arc::clone(&box_snapshots);
+        let box_prompts_srv = Arc::clone(&box_prompts);
         let import_snaps_srv = Arc::clone(&assets_at_first_import);
         let rendered_png_srv = img_a_bytes.clone();
         let sha_f_srv = sha_f.clone();
@@ -8961,7 +8412,7 @@ mod tests {
                         "versions": [],
                         "call": {
                             "prompt": {
-                                "text": "Keep subject in Image 1 intact and apply requested edit.",
+                                "text": "Keep the subject in image 1 intact and apply the requested edit.",
                                 "references": [{
                                     "key": ref1_key,
                                     "type": "image",
@@ -9048,24 +8499,16 @@ mod tests {
                         .into_bytes(),
                     )
                 }
-                ("POST", "/v1/projects/proj_iso/rewrite") => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    rw_prompts_srv
-                        .lock()
-                        .unwrap()
-                        .push(body["prompt"].as_str().unwrap().to_owned());
-                    rw_snaps_srv.lock().unwrap().push(assets.clone());
-                    let sse = "event: done\ndata: {\"prompt\":\"Keep subject in Image 1 intact and apply requested edit.\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[]}\n\n";
-                    (200, "text/event-stream", sse.as_bytes().to_vec())
+                ("POST", at) if at.starts_with("/v1/projects/proj_iso/assets/pe_arm3_") && at.ends_with("/enhance") => {
+                    let said = json!({"status": "enhanced", "prompt": "Keep the subject in image 1 intact and apply the requested edit.", "rewriter": "qwen4"});
+                    (200, "application/json", said.to_string().into_bytes())
                 }
                 ("POST", "/v1/projects/proj_iso/assets") => {
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
                     let box_name = body["name"].as_str().unwrap().to_owned();
                     let box_prompt = body["fields"]["prompt"].as_str().unwrap().to_owned();
-                    asset_prompts_srv
-                        .lock()
-                        .unwrap()
-                        .push((box_name.clone(), box_prompt));
+                    box_snaps_srv.lock().unwrap().push(assets.clone());
+                    box_prompts_srv.lock().unwrap().push((box_name.clone(), box_prompt));
                     assets.insert(box_name.clone(), "box:active".to_owned());
                     (
                         201,
@@ -9158,32 +8601,27 @@ mod tests {
             );
         }
 
-        // 2. During rewrite: item 1 saw disjoint `{r1_1: sha_a, r2_1: sha_b, r3_1: sha_c}` and
+        // 2. As each box was made: item 1 saw disjoint `{r1_1: sha_a, r2_1: sha_b, r3_1: sha_c}` and
         //    item 2 saw ONLY `{r1_2: sha_d}` (plus the untouched sibling shard's assets).
-        let rw_snaps = rewrite_snapshots.lock().unwrap();
-        assert_eq!(rw_snaps.len(), 2);
+        let snaps = box_snapshots.lock().unwrap();
+        assert_eq!(snaps.len(), 2);
         let mut expected_snap_0 = untouched_other_shard.clone();
         expected_snap_0.insert(r1_1.clone(), sha_a);
         expected_snap_0.insert(r2_1.clone(), sha_b);
         expected_snap_0.insert(r3_1.clone(), sha_c);
-        assert_eq!(rw_snaps[0], expected_snap_0);
+        assert_eq!(snaps[0], expected_snap_0);
 
         let mut expected_snap_1 = untouched_other_shard.clone();
         expected_snap_1.insert(r1_2.clone(), sha_d);
-        assert_eq!(rw_snaps[1], expected_snap_1);
+        assert_eq!(snaps[1], expected_snap_1);
 
-        // 3. Prompts sent to BOTH `/rewrite` and `/assets` carried the exact item-scoped tokens.
-        let rw_prompts = rewrite_prompts.lock().unwrap();
-        assert_eq!(rw_prompts.len(), 2);
-        assert!(rw_prompts[0].contains(&format!("<edit:{r1_1}>")));
-        assert!(rw_prompts[0].contains(&format!("<{r2_1}>")));
-        assert!(rw_prompts[0].contains(&format!("<{r3_1}>")));
-        assert!(rw_prompts[1].contains(&format!("<edit:{r1_2}>")));
-
-        let box_prompts = asset_prompts.lock().unwrap();
+        // 3. Each box, rewritten and then rendered, carried the exact item-scoped tokens.
+        let box_prompts = box_prompts.lock().unwrap();
         assert_eq!(box_prompts.len(), 2);
         assert_eq!(box_prompts[0].0, box_1);
         assert!(box_prompts[0].1.contains(&format!("<edit:{r1_1}>")));
+        assert!(box_prompts[0].1.contains(&format!("<{r2_1}>")));
+        assert!(box_prompts[0].1.contains(&format!("<{r3_1}>")));
         assert_eq!(box_prompts[1].0, box_2);
         assert!(box_prompts[1].1.contains(&format!("<edit:{r1_2}>")));
 

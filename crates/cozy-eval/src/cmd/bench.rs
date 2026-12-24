@@ -607,7 +607,7 @@ impl BenchRcArgs {
                 Ok(rw) => Some(rw),
                 Err(err) => {
                     eprintln!(
-                        "warning: Calcifer rewriter unavailable ({err}); proceeding with raw prompts"
+                        "warning: Calcifer rewriter unavailable ({err}); the arms with rewritten prompts will fail"
                     );
                     None
                 }
@@ -930,7 +930,7 @@ impl BenchRunArgs {
                 match PromptRewriter::connect(self.calcifer_url.clone(), None, self.timeout_secs) {
                     Ok(rw) => Some(rw),
                     Err(err) => {
-                        eprintln!("warning: Calcifer rewriter unavailable ({err}); proceeding with raw prompts");
+                        eprintln!("warning: Calcifer rewriter unavailable ({err}); the arms with rewritten prompts will fail");
                         None
                     }
                 }

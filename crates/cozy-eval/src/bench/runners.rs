@@ -2,8 +2,8 @@
 //! - [`CozyRunner`]: executes real `cozy run` jobs with `COZY_HOME` unset on disposable scratch
 //!   projects, parses `cozy run show <id> --full --json` for [`KernelTelemetry`], and records
 //!   cold + N warm latencies.
-//! - [`PromptRewriter`]: calls Calcifer `POST /v1/projects/{id}/rewrite` (SSE) for `"default"`
-//!   (Qwen-4) and `"native"` (Official PE), measuring rewrite latency.
+//! - [`PromptRewriter`]: has Calcifer rewrite a box's prompt (`"qwen4"` or `"native"`, the Official PE), measuring
+//!   rewrite latency.
 //! - [`FalRunner`]: calls `https://fal.run/{endpoint}` using `FAL_API_KEY` from the environment
 //!   or an explicit `--fal-key-file` (never printed or logged), handling HTTP 410 cleanly.
 //! - [`PodManager`] & [`RentedPod`]: safe GPU rental lifecycle via `cozy machine rent --json`
@@ -38,7 +38,7 @@ use super::schema::{
     find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::prompt_expander::{
-    discover_calcifer_holder, parse_calcifer_rewrite_sse_detailed, percent_encode_path_segment,
+    CalciferRewriteHttpClient, discover_calcifer_holder,
 };
 use crate::runner::{
     find_exported_image, find_exported_video, validate_plan_verification_measurements,
@@ -208,26 +208,21 @@ fn round3(v: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// PromptRewriter (Calcifer POST /v1/projects/{id}/rewrite SSE)
+// PromptRewriter (Calcifer's own rewriter, in a scratch project)
 // ---------------------------------------------------------------------------
 
 /// Result of a Calcifer prompt rewrite call.
 #[derive(Debug, Clone)]
 pub struct RewriteOutcome {
     pub rewritten_prompt: String,
-    pub negative_prompt: Option<String>,
     pub profile_id: Option<String>,
     pub rewrite_s: f64,
 }
 
-/// Client for Calcifer's `POST /v1/projects/{id}/rewrite` SSE endpoint (`"default"` = Qwen-4,
-/// `"native"` = Official PE).
+/// Rewrites prompts with Calcifer's own rewriter, in boxes of a disposable project.
 #[derive(Debug, Clone)]
 pub struct PromptRewriter {
-    base_url: String,
-    bearer_token: Option<String>,
-    project_id: String,
-    timeout_secs: u64,
+    client: CalciferRewriteHttpClient,
     _scratch_dir: Arc<tempfile::TempDir>,
 }
 
@@ -312,91 +307,35 @@ impl PromptRewriter {
         })?;
 
         Ok(Self {
-            base_url: resolved_url,
-            bearer_token: resolved_token,
-            project_id,
-            timeout_secs: timeout_secs.max(30),
+            client: CalciferRewriteHttpClient::new(resolved_url, project_id)
+                .with_bearer_token(resolved_token.unwrap_or_default())
+                .with_timeout_secs(timeout_secs.max(30)),
             _scratch_dir: Arc::new(scratch_dir),
         })
     }
 
-    /// Rewrite `prompt` for `model` using `rewriter_mode` (`"default"` for Qwen-4 or `"native"`
-    /// for Official PE), streaming SSE until completion and measuring `rewrite_s`.
-    pub fn rewrite(
-        &self,
-        model: &ModelBenchSpec,
-        case: &PromptCase,
-        rewriter_mode: &str,
-        machine: Option<&str>,
-    ) -> Result<RewriteOutcome> {
-        let proj = percent_encode_path_segment(&self.project_id);
-        let url = format!("{}/v1/projects/{proj}/rewrite", self.base_url);
+    /// Rewrite `case`'s prompt for `model` using `rewriter_mode` (`"qwen4"` or `"native"` for Official PE) on `machine`, measuring
+    /// `rewrite_s`. The rewriter sees each picture the prompt mentions.
+    pub fn rewrite(&self, model: &ModelBenchSpec, case: &PromptCase, rewriter_mode: &str, machine: Option<&str>, cache: &BenchCache) -> Result<RewriteOutcome> {
         let target = model.cozy_target_for_case(case);
-        let field = primary_prompt_field_for_target(target);
-        let raw_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
-        let mut body = json!({
-            "tool": target,
-            "field": field,
-            "prompt": raw_prompt,
-            "mode": "auto",
-            "rewriter": rewriter_mode,
-            "aspect_ratio": case.aspect_ratio,
-            "include_images": !case.ref_paths.is_empty(),
-        });
-        if let Some(m) = machine
-            && let Some(obj) = body.as_object_mut()
-        {
-            obj.insert("machine".to_owned(), Value::String(m.to_owned()));
+        let prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
+        for (idx, path) in case.ref_paths.iter().enumerate() {
+            let name = format!("ref{}", idx + 1);
+            if prompt.contains(&format!("<{name}>")) || prompt.contains(&format!("<edit:{name}>")) {
+                self.client.stage_reference_asset(&name, &cache.blob_abs_path(path), None)?;
+            }
         }
-
-        let token = self.bearer_token.clone();
-        let timeout = Duration::from_secs(self.timeout_secs);
-        let t0 = Instant::now();
-        let raw_sse = run_async(async move {
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| EvalError::Runner(format!("Calcifer HTTP client init failed: {e}")))?;
-            let mut req = client
-                .post(&url)
-                .header(CALCIFER_PROCESS_HEADER, std::process::id().to_string())
-                .header(reqwest::header::ACCEPT, "text/event-stream")
-                .json(&body);
-            if let Some(ref tok) = token
-                && !tok.trim().is_empty()
-            {
-                req = req.bearer_auth(tok.trim());
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| EvalError::Runner(format!("Calcifer rewrite POST {url} failed: {e}")))?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
-                return Err(EvalError::Runner(format!(
-                    "Calcifer rewrite returned {status}: {text}"
-                )));
-            }
-            let mut resp = resp;
-            let mut raw = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                EvalError::Runner(format!("failed reading Calcifer rewrite SSE stream: {e}"))
-            })? {
-                raw.extend_from_slice(&chunk);
-            }
-            Ok(String::from_utf8_lossy(&raw).into_owned())
-        })?;
-
-        let rewrite_s = round3(t0.elapsed().as_secs_f64());
-        let done = parse_calcifer_rewrite_sse_detailed(&raw_sse)?;
-        Ok(RewriteOutcome {
-            rewritten_prompt: done.rewritten_prompt,
-            negative_prompt: done.negative_prompt,
-            profile_id: done.profile_id,
-            rewrite_s,
-        })
+        let mut fields = Map::from_iter([(primary_prompt_field_for_target(target).to_owned(), json!(prompt))]);
+        if let Some(aspect_ratio) = &case.aspect_ratio
+            && lookup_builtin_callable(target).is_none_or(|callable| callable.field("aspect_ratio").is_some())
+        {
+            fields.insert("aspect_ratio".to_owned(), json!(aspect_ratio));
+        }
+        let rewrite = self.client.rewrite_in_box("rewrite", target, fields, rewriter_mode, machine);
+        let deleted = self.client.delete_reference_asset("rewrite");
+        let rewrite = rewrite?;
+        deleted?;
+        Ok(RewriteOutcome { rewritten_prompt: rewrite.prompt, profile_id: rewrite.rewriter_label, rewrite_s: round3(rewrite.latency.as_secs_f64()) })
     }
 }
 
@@ -493,45 +432,17 @@ impl CozyRunner {
 
         let mut prompt_sent = base_prompt.to_owned();
         let mut rewrite_s: Option<f64> = None;
-
-        if arm == "qwen4" {
-            if let Some(rw) = rewriter {
-                match rw.rewrite(model, case, "qwen4", self.cfg.machine.as_deref()) {
-                    Ok(out) => {
-                        prompt_sent = out.rewritten_prompt;
-                        rewrite_s = Some(out.rewrite_s);
-                    }
-                    // A named enhancer nothing can serve: never score raw prompts as this arm.
-                    Err(err) if err.to_string().contains(api::error::LlmUnavailable::CODE) => return Err(err),
-                    Err(err) => {
-                        eprintln!(
-                            "warning: Qwen-4 rewrite failed for {}/{}: {err}",
-                            model.id, case.id
-                        );
-                    }
-                }
-            }
-        } else if arm == "official"
-            && model.supports_official_pe
-            && (model.official_pe_mode.as_deref() == Some("native")
-                || api::builtins::tool_of(model.cozy_target_for_case(case))
-                    .and_then(|t| t.native_rewriter)
-                    .is_some())
-            && let Some(rw) = rewriter
-        {
-            match rw.rewrite(model, case, "native", self.cfg.machine.as_deref()) {
-                Ok(out) => {
-                    prompt_sent = out.rewritten_prompt;
-                    rewrite_s = Some(out.rewrite_s);
-                }
-                Err(err) if err.to_string().contains(api::error::LlmUnavailable::CODE) => return Err(err),
-                Err(err) => {
-                    eprintln!(
-                        "warning: Native PE rewrite failed for {}/{}: {err}",
-                        model.id, case.id
-                    );
-                }
-            }
+        let mode = match arm {
+            "qwen4" => Some("qwen4"),
+            "official" => Some("native"),
+            _ => None,
+        };
+        // No rewrite fails the arm: a raw prompt is never scored as this one.
+        if let Some(mode) = mode.filter(|_| !self.cfg.dry_run) {
+            let rewriter = rewriter.ok_or_else(|| EvalError::Runner(format!("arm `{arm}` needs Calcifer to rewrite its prompt")))?;
+            let out = rewriter.rewrite(model, case, mode, self.cfg.machine.as_deref(), cache)?;
+            prompt_sent = out.rewritten_prompt;
+            rewrite_s = Some(out.rewrite_s);
         }
 
         let gpu_norm = self.cfg.gpu_sku.as_deref().map(normalize_gpu_id);
@@ -657,7 +568,7 @@ impl CozyRunner {
         init_scratch_project(&self.cfg.cozy_bin, scratch_proj.path())?;
 
         // Build request payload JSON and matching `--file NAME=PATH` attachments.
-        let payload = build_cozy_bench_payload(model, case, arm, &prompt_sent);
+        let payload = build_cozy_bench_payload(model, case, &prompt_sent);
         let file_args = build_cozy_bench_file_args(model, case, &prompt_sent, cache);
         let req_path = scratch_proj.path().join("request.json");
         fs::write(&req_path, serde_json::to_string_pretty(&payload)?)?;
@@ -1255,7 +1166,6 @@ pub(crate) fn build_cozy_bench_file_args(
 pub(crate) fn build_cozy_bench_payload(
     model: &ModelBenchSpec,
     case: &PromptCase,
-    arm: &str,
     prompt_sent: &str,
 ) -> Value {
     let target = model.cozy_target_for_case(case);
@@ -1392,18 +1302,6 @@ pub(crate) fn build_cozy_bench_payload(
             }
             map.insert("images".to_owned(), Value::Array(refs));
         }
-    }
-
-    // 7. Official PE flags: only emit when declared on the target callable (modern Cozy builtins
-    //    drive Official PE via Calcifer's `native` rewriter instead of removed model-side toggles).
-    match model.official_pe_mode.as_deref() {
-        Some("prompt_upsampling") if has_field("prompt_upsampling") => {
-            map.insert("prompt_upsampling".to_owned(), Value::Bool(arm == "official"));
-        }
-        Some("magic_prompt") if has_field("magic_prompt") => {
-            map.insert("magic_prompt".to_owned(), Value::Bool(arm == "official"));
-        }
-        _ => {}
     }
 
     Value::Object(map)
@@ -2709,7 +2607,7 @@ mod tests {
 
                 let prompt_sent = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
                 for arm in ["raw", "official", "qwen4"] {
-                    let payload = build_cozy_bench_payload(&spec, case, arm, prompt_sent);
+                    let payload = build_cozy_bench_payload(&spec, case, prompt_sent);
                     let obj = payload.as_object().expect("payload object");
 
                     for &req in &required_fields {
@@ -2817,9 +2715,9 @@ mod tests {
 
             // Guard against silent empty-prompt collapse across distinct cases (`t2i` vs `poster`).
             if spec.media_kind == "image" {
-                let p_t2i = build_cozy_bench_payload(&spec, t2i_case, "raw", &t2i_case.prompt);
+                let p_t2i = build_cozy_bench_payload(&spec, t2i_case, &t2i_case.prompt);
                 let p_poster =
-                    build_cozy_bench_payload(&spec, poster_case, "raw", &poster_case.prompt);
+                    build_cozy_bench_payload(&spec, poster_case, &poster_case.prompt);
                 assert_ne!(
                     p_t2i, p_poster,
                     "model `{}` must emit distinct payloads for `t2i` vs `poster`",
@@ -2850,7 +2748,7 @@ mod tests {
         let spec = find_model_spec("qwen-image-2").unwrap();
         assert_eq!(spec.default_steps, Some(40));
         for case in synthetic_test_cases().iter().filter(|c| c.id == "t2i" || c.id == "edit") {
-            let request = build_cozy_bench_payload(&spec, case, "raw", &case.prompt);
+            let request = build_cozy_bench_payload(&spec, case, &case.prompt);
             assert_eq!(request["turbo"], json!(false), "must override the public turbo default");
             assert!(request.get("steps").is_none(), "the public tool selects steps by preset");
         }
@@ -2953,7 +2851,7 @@ mod tests {
             h3_img.cozy_edit_target.as_deref(),
             Some("minimax-h3-image/generate")
         );
-        let h3_img_payload = build_cozy_bench_payload(&h3_img, t2i, "raw", &t2i.prompt);
+        let h3_img_payload = build_cozy_bench_payload(&h3_img, t2i, &t2i.prompt);
         assert_eq!(h3_img_payload["prompt"], json!(t2i.prompt));
         assert!(h3_img_payload.get("instructions").is_none());
         assert!(h3_img_payload.get("width").is_none());
@@ -2964,13 +2862,13 @@ mod tests {
         let ph3 = find_model_spec("p-h3-image").unwrap();
         assert_eq!(ph3.cozy_target, "p-h3-image/generate");
         assert_eq!(ph3.cozy_edit_target.as_deref(), Some("p-h3-image/generate"));
-        let ph3_payload = build_cozy_bench_payload(&ph3, t2i, "raw", &t2i.prompt);
+        let ph3_payload = build_cozy_bench_payload(&ph3, t2i, &t2i.prompt);
         assert_eq!(ph3_payload["prompt"], json!(t2i.prompt));
         assert!(ph3_payload.get("instructions").is_none());
 
         // 2. flux-2 & fibo-2 use `prompt` + `aspect_ratio` + `megapixels` (never `instructions`/`width`/`height`/`steps`).
         let flux2 = find_model_spec("flux-2").unwrap();
-        let flux2_payload = build_cozy_bench_payload(&flux2, edit, "raw", edit.cozy_prompt.as_deref().unwrap());
+        let flux2_payload = build_cozy_bench_payload(&flux2, edit, edit.cozy_prompt.as_deref().unwrap());
         assert_eq!(
             flux2_payload["prompt"]["text"],
             json!(edit.cozy_prompt.as_deref().unwrap())
@@ -2995,20 +2893,20 @@ mod tests {
         ));
 
         let fibo2 = find_model_spec("fibo-2").unwrap();
-        let fibo2_payload = build_cozy_bench_payload(&fibo2, t2i, "raw", &t2i.prompt);
+        let fibo2_payload = build_cozy_bench_payload(&fibo2, t2i, &t2i.prompt);
         assert_eq!(fibo2_payload["prompt"], json!(t2i.prompt));
         assert_eq!(fibo2_payload["turbo"], json!(false));
         assert!(fibo2_payload.get("instructions").is_none());
         assert!(fibo2_payload.get("steps").is_none());
 
         let fibo2_turbo = find_model_spec("fibo-2-turbo").unwrap();
-        let fibo2_turbo_payload = build_cozy_bench_payload(&fibo2_turbo, t2i, "raw", &t2i.prompt);
+        let fibo2_turbo_payload = build_cozy_bench_payload(&fibo2_turbo, t2i, &t2i.prompt);
         assert_eq!(fibo2_turbo_payload["turbo"], json!(true));
 
         // 3. minimax-h3 resolves to `minimax-h3/generate` with single-field `prompt` + `duration_s` + `aspect_ratio` + `seed`.
         let h3_vid = find_model_spec("minimax-h3").unwrap();
         assert_eq!(h3_vid.cozy_target, "minimax-h3/generate");
-        let h3_vid_payload = build_cozy_bench_payload(&h3_vid, h3_case, "raw", &h3_case.prompt);
+        let h3_vid_payload = build_cozy_bench_payload(&h3_vid, h3_case, &h3_case.prompt);
         assert_eq!(h3_vid_payload["prompt"], json!(h3_case.prompt));
         assert_eq!(h3_vid_payload["duration_s"], json!(15));
         assert_eq!(h3_vid_payload["aspect_ratio"], json!("16:9"));
@@ -3028,7 +2926,7 @@ mod tests {
         let mut sdxl_4k = t2i.clone();
         sdxl_4k.width = Some(4096);
         sdxl_4k.height = Some(4096);
-        let sdxl_payload = build_cozy_bench_payload(&sdxl, &sdxl_4k, "raw", &sdxl_4k.prompt);
+        let sdxl_payload = build_cozy_bench_payload(&sdxl, &sdxl_4k, &sdxl_4k.prompt);
         assert_eq!(sdxl_payload["megapixels"], json!(16));
         assert_eq!(sdxl_payload["prompt"], json!(sdxl_4k.prompt));
         assert!(sdxl_payload.get("instructions").is_none());
@@ -3038,7 +2936,7 @@ mod tests {
         anima.id = "anima".to_owned();
         anima.cozy_target = "anima/image".to_owned();
         anima.cozy_edit_target = Some("anima/image".to_owned());
-        let anima_payload = build_cozy_bench_payload(&anima, edit, "raw", &edit.prompt);
+        let anima_payload = build_cozy_bench_payload(&anima, edit, &edit.prompt);
         assert_eq!(anima_payload["prompt"], json!(edit.prompt));
         assert_eq!(anima_payload["megapixels"], json!("1"));
         assert_eq!(anima_payload["image"], json!(edit.ref_paths[0]));

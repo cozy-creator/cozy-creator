@@ -680,12 +680,9 @@ pub struct ModelBenchSpec {
     /// Optional fal.ai endpoint for edit / reference cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fal_edit_endpoint: Option<String>,
-    /// Whether this model has a dedicated Official / Native prompt expander.
+    /// Whether this model has an Official prompt expander of its own (its tool's `native_rewriter`).
     #[serde(default)]
     pub supports_official_pe: bool,
-    /// Optional Official PE request flag (`"prompt_upsampling"`, `"magic_prompt"`, `"native_rewriter"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub official_pe_mode: Option<String>,
     /// Whether this model supports Cozy's Qwen-4 custom prompt rewriter.
     #[serde(default = "default_true")]
     pub supports_qwen4_pe: bool,
@@ -841,7 +838,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("fal-ai/qwen-image-2/text-to-image".to_owned()),
             fal_edit_endpoint: Some("fal-ai/qwen-image-2/edit".to_owned()),
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned(), "edit".to_owned()],
             supported_cases: all_five(),
@@ -863,7 +859,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("bria/fibo-2/generate".to_owned()),
             fal_edit_endpoint: Some("bria/fibo-2/edit".to_owned()),
             supports_official_pe: true,
-            official_pe_mode: Some("native".to_owned()),
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_fibo2_turbo_t2i".to_owned(), "perf_fibo2_turbo_ref_edit".to_owned()],
             supported_cases: all_five(),
@@ -884,7 +879,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("bria/fibo-2/generate".to_owned()),
             fal_edit_endpoint: Some("bria/fibo-2/edit".to_owned()),
             supports_official_pe: true,
-            official_pe_mode: Some("native".to_owned()),
             supports_qwen4_pe: true,
             comfyui_cells: vec![
                 "perf_fibo2_turbo_t2i".to_owned(),
@@ -908,7 +902,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("minimax/h3-image/text-to-image".to_owned()),
             fal_edit_endpoint: Some("minimax/h3-image/edit".to_owned()),
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: all_five(),
@@ -929,7 +922,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("ideogram/v4.6".to_owned()),
             fal_edit_endpoint: Some("ideogram/v4.6/edit".to_owned()),
             supports_official_pe: true,
-            official_pe_mode: Some("magic_prompt".to_owned()),
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_ideogram_4_6".to_owned()],
             supported_cases: all_five(),
@@ -949,8 +941,7 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("flux-2/image".to_owned()),
             fal_t2i_endpoint: Some("fal-ai/flux-2/klein/9b".to_owned()),
             fal_edit_endpoint: Some("fal-ai/flux-2/klein/9b/edit".to_owned()),
-            supports_official_pe: true,
-            official_pe_mode: Some("prompt_upsampling".to_owned()),
+            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_flux2_dev_turbo".to_owned()],
             supported_cases: all_five(),
@@ -972,8 +963,7 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             cozy_edit_target: Some("flux.3-klein/image".to_owned()),
             fal_t2i_endpoint: Some("blackforestlabs/flux-3/klein/text-to-image".to_owned()),
             fal_edit_endpoint: Some("blackforestlabs/flux-3/klein/edit-image".to_owned()),
-            supports_official_pe: true,
-            official_pe_mode: Some("prompt_upsampling".to_owned()),
+            supports_official_pe: false,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: all_five(),
@@ -994,7 +984,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("fal-ai/krea-2/turbo".to_owned()),
             fal_edit_endpoint: None,
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: t2i_only(),
@@ -1015,7 +1004,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("fal-ai/hunyuan-image/v3/text-to-image".to_owned()),
             fal_edit_endpoint: None,
             supports_official_pe: true,
-            official_pe_mode: Some("native".to_owned()),
             supports_qwen4_pe: true,
             comfyui_cells: vec!["t2i".to_owned()],
             supported_cases: t2i_only(),
@@ -1036,7 +1024,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: None,
             fal_edit_endpoint: None,
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_moss_image_sft".to_owned()],
             supported_cases: all_five(),
@@ -1057,7 +1044,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: None,
             fal_edit_endpoint: None,
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_p_h3_image".to_owned()],
             supported_cases: vec!["t2i".to_owned(), "poster".to_owned(), "perf_p_h3_image".to_owned()],
@@ -1078,7 +1064,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("fal-ai/fast-sdxl".to_owned()),
             fal_edit_endpoint: None,
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_sdxl_4k_hidiffusion".to_owned()],
             supported_cases: vec!["t2i".to_owned(), "poster".to_owned(), "perf_sdxl_4k_hidiffusion".to_owned()],
@@ -1101,7 +1086,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: Some("fal-ai/minimax/hailuo-02/standard/text-to-video".to_owned()),
             fal_edit_endpoint: None,
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: true,
             comfyui_cells: vec!["perf_minimax_h3_turbo_15s".to_owned(), "h3_turbo_15s".to_owned()],
             supported_cases: vec!["h3_turbo_15s".to_owned(), "perf_minimax_h3_turbo_15s".to_owned()],
@@ -1122,7 +1106,6 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             fal_t2i_endpoint: None,
             fal_edit_endpoint: None,
             supports_official_pe: false,
-            official_pe_mode: None,
             supports_qwen4_pe: false,
             comfyui_cells: vec!["perf_relay_vsr".to_owned()],
             supported_cases: vec!["perf_relay_vsr".to_owned()],
@@ -2452,5 +2435,16 @@ mod tests {
             compare_semver_versions("0.29.0-rc.2+abcd1234", "0.29.0"),
             std::cmp::Ordering::Less
         );
+    }
+
+    /// The `official` arm is the model's own enhancer or nothing: a model without one would be scored on its raw prompt.
+    #[test]
+    fn a_model_has_an_official_arm_only_with_an_enhancer_of_its_own() {
+        for spec in default_model_specs() {
+            for target in [Some(&spec.cozy_target), spec.cozy_edit_target.as_ref()].into_iter().flatten() {
+                let own = api::builtins::tool_of(target).is_some_and(|tool| tool.native_rewriter.is_some());
+                assert!(own || !spec.supports_official_pe, "{} ({target})", spec.id);
+            }
+        }
     }
 }
