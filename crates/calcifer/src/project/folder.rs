@@ -31,6 +31,8 @@ use super::{
 
 /// The board the last render ended on.
 const BOARD: &str = "board";
+/// The Calcifer that sent the project's runs last.
+const RUNS_OF: &str = "runs_calcifer";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
@@ -739,6 +741,10 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     let path = dir.join("id");
     let id = match std::fs::read_to_string(&path) {
         Ok(id) if !id.trim().is_empty() => id.trim().to_owned(),
+        // A new id ends every run still going in every project.
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Error::new(Kind::Unavailable, "calcifer_id", format!("Cozy couldn't read {}: {why}.", path.display())));
+        }
         _ => {
             let id = super::new_key();
             durable::replace(&path, id.as_bytes(), 0o600).map_err(io)?;
@@ -747,6 +753,12 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     };
     let _ = CALCIFER.set(id);
     Ok(())
+}
+
+/// A project's run is recorded in `tx`, for this Calcifer to go on with.
+pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let Some(calcifer) = CALCIFER.get() else { return Ok(()) };
+    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [RUNS_OF, calcifer]).map(drop)
 }
 
 impl WalkFile {
@@ -2580,9 +2592,26 @@ impl Folder {
         Some(Bound { project, calcifer: calcifer.clone() })
     }
 
-    /// A walk of another project (this is a copy) or another Calcifer's doesn't go on here: what it owes is dropped.
+    /// What another project (this is a copy) or another Calcifer was doing doesn't go on here: its unended runs end, and what its walk owes
+    /// is dropped.
     fn unbind_elsewhere(&self) -> Result<(), Error> {
         let Some(here) = self.bound() else { return Ok(()) };
+        // The runs to end, and whether an earlier build left some to go on without saying whose they are.
+        let runs = |conn: &rusqlite::Connection| {
+            let sent = db::meta(conn, RUNS_OF);
+            let copied = crate::store::copied_runs(conn, &here.project, sent.as_ref().is_some_and(|sent| *sent != here.calcifer))?;
+            let unsaid = sent.is_none() && crate::store::copied_runs(conn, &here.project, true)?.len() > copied.len();
+            Ok((copied, unsaid))
+        };
+        let failed = |e: crate::store::StoreError| Error::new(Kind::Unavailable, "project_db", e.to_string());
+        let (copied, unsaid) = self.journal_read(runs).map_err(failed)?;
+        if unsaid || !copied.is_empty() {
+            self.journal_write(|tx| {
+                let (copied, unsaid) = runs(tx)?;
+                if unsaid { sent_here(tx)?; }
+                copied.iter().try_for_each(|id| crate::store::end_copied(tx, id))
+            }).map_err(failed)?;
+        }
         let elsewhere = self.reading_walk(|walk| walk.bound.as_ref().is_some_and(|bound| bound.elsewhere(&here)))?;
         if !elsewhere {
             return Ok(());
