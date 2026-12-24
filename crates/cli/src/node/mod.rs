@@ -40,6 +40,7 @@ const GET: &str = "Examples
 const EXPLAIN: &str = "Examples
   cozy explain --guide                  list all official model lineage prompt guides (offline)
   cozy explain --guide --live           sync latest official model lineage guides from TensorHub
+  cozy explain --guide minimax-h3       what the prompt rewriter follows for a model, to write the whole prompt yourself (offline)
   cozy explain --guide sdxl:pony-v6     official prompt guide for one model lineage (offline)
   cozy explain --guide video-editing    offline editing workflow for people and agents
   cozy explain --catalog                unified expert catalog of tools, checkpoints, and LoRAs
@@ -75,7 +76,7 @@ pub(crate) struct Get {
 #[derive(clap::Args, Debug)]
 #[command(after_help = EXPLAIN)]
 pub(crate) struct Explain {
-    /// Print an offline guide: omit the value to list all official model lineage guides, pass a lineage (e.g. `sdxl:pony-v6`), or `video-editing`.
+    /// Print an offline guide: omit the value to list all official model lineage guides, pass a model, a tool or a lineage (e.g. `minimax-h3`, `sdxl:pony-v6`), or `video-editing`.
     #[arg(
         long,
         value_name = "LINEAGE",
@@ -421,6 +422,9 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
     }
     match node::explain_tool(&tool, &fields) {
         Ok(mut lines) => {
+            if fields.is_empty() {
+                lines.extend(writing(&tool));
+            }
             if let Some(exp) = expert.as_ref() {
                 lines.extend(render_expert_lines(exp));
             }
@@ -429,6 +433,22 @@ pub(crate) async fn explain(ctx: &Context, args: Explain) -> Result<ExitCode, Er
         Err(said) => return Err(Error::new(Kind::NotFound, "explain_unknown", said).next(format!("cozy explain {}", tool.id))),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The lineage whose guide says how to write `tool`'s prompt. None for one with no prompt, or no guide here.
+fn prompt_guide(tool: &Tool) -> Option<String> {
+    tool.fields.iter().any(|field| field.field == "prompt").then(|| guides::for_writing(&tool.id)).flatten().map(|guide| guide.lineage)
+}
+
+/// How to have a tool's prompt sent as it's written, and what to write it by.
+fn writing(tool: &Tool) -> Vec<String> {
+    let Some(lineage) = prompt_guide(tool) else { return vec![] };
+    vec![
+        String::new(),
+        "A model rewrites the prompt before a render. To write the whole prompt yourself:".to_owned(),
+        format!("  cozy explain --guide {lineage}   what the rewriter follows"),
+        "  rewriter: off   on the node, or render with --no-enhance".to_owned(),
+    ]
 }
 
 async fn explain_catalog(ctx: &Context, kind: Option<&str>) -> Result<ExitCode, Error> {
@@ -527,6 +547,7 @@ pub(crate) fn render_lineage_guide_markdown(guide: &LineageGuide) -> String {
     if !guide.styles.is_empty() {
         out.push_str(&format!("- **Styles:** {}\n", guide.styles.join(", ")));
     }
+    out.push_str("\nTo have a prompt sent as you write it, set `rewriter: off` on the node. Mention a picture or a video by its node's name: `<hero>`, or `<edit:hero>` for the picture to edit in place. Do so also where these rules, written for the model that rewrites prompts, give it another label.\n");
     out.push_str("\n## Prompting Rules\n\n");
     out.push_str(&guide.prompting.rules);
     out.push('\n');
@@ -973,6 +994,12 @@ fn explain_tool_json_with_expert(
     expert: Option<&ModelExpert>,
 ) -> Result<Value, String> {
     let mut doc = explain_tool_json(tool, path)?;
+    if path.is_empty()
+        && let Some(lineage) = prompt_guide(tool)
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("prompt_guide".to_owned(), json!(format!("cozy explain --guide {lineage}")));
+    }
     if path.is_empty()
         && let Some(exp) = expert
         && let Some(obj) = doc.as_object_mut()
@@ -1697,6 +1724,17 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("summary: Fast composition")));
         assert!(lines.iter().any(|l| l.contains("prompting.dialect: natural")));
         assert!(lines.iter().any(|l| l.contains("recommended: cfg=5, steps=25")));
+    }
+
+    /// A tool whose prompt gets rewritten says what to write a whole one by, and how to have it sent as written.
+    #[test]
+    fn a_tool_points_to_the_guide_its_rewriter_follows() {
+        let h3 = builtins::tool_of("minimax-h3/generate").unwrap();
+        let said = writing(&h3).join("\n");
+        assert!(said.contains("cozy explain --guide minimax-h3 ") && said.contains("rewriter: off") && said.contains("--no-enhance"), "{said}");
+        assert_eq!(explain_tool_json_with_expert(&h3, &[], None).unwrap()["prompt_guide"], "cozy explain --guide minimax-h3");
+        assert!(writing(&tool::edit()).is_empty());
+        assert!(explain_tool_json_with_expert(&h3, &["prompt"], None).unwrap().get("prompt_guide").is_none());
     }
 
     #[test]
