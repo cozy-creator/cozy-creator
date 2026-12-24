@@ -106,7 +106,7 @@ def disk(name, how):
     else: cmd = f"truncate -s {size} {T}/{name}.img && mkfs.ext4 -q -m 0 {T}/{name}.img && sudo mount -o loop {T}/{name}.img {at}"
     subprocess.run(f"{cmd} && sudo chown $(id -u) {at}", shell=True, check=True)
 for name, how in (("tmpfs3g", ("3G", "tmpfs")), ("ext900m", ("900M", "ext4")), ("ext1300m", ("1300M", "ext4")), ("tmpfs96m", ("96M", "tmpfs"))):
-    disk(name, how); p = started("rc", f"{name}/p"); free = shutil.disk_usage(p.dir).free >> 20; t = time.time(); why = []
+    disk(name, how); (T / name).mkdir(exist_ok=True); p = started("rc", f"{name}/p"); free = shutil.disk_usage(p.dir).free >> 20; t = time.time(); why = []
     q = h.popen("run", TOOL, "prompt=SAY 20 11", "--json", cwd=p.dir); late = threading.Timer(35, q.kill); late.start(); end = None; dumped = None
     def dump():
         o = subprocess.run(["sudo", "gdb", "-p", str(h.pid()), "-batch", "-ex", "set pagination off", "-ex", "thread apply all bt 40"], text=True, capture_output=True, timeout=60).stdout
