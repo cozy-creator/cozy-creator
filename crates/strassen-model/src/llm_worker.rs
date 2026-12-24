@@ -321,6 +321,8 @@ pub struct WorkerLlmHost {
     resident_pinned_bytes: Arc<AtomicU64>,
     allocated_arena_bytes: Arc<AtomicU64>,
     resident_tensor_bytes: Arc<AtomicU64>,
+    host_ram_in_use: Arc<AtomicBool>,
+    baked_cache: Arc<BakedWeightCache>,
     worker_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -471,6 +473,7 @@ impl WorkerLlmHost {
         let resident_pinned_bytes = Arc::new(AtomicU64::new(0));
         let allocated_arena_bytes = Arc::new(AtomicU64::new(0));
         let resident_tensor_bytes = Arc::new(AtomicU64::new(0));
+        let host_ram_in_use = Arc::new(AtomicBool::new(false));
         let reclaim_gate = Arc::new(WorkerReclaimGate::new());
 
         let w_engine = Arc::clone(&engine);
@@ -478,7 +481,9 @@ impl WorkerLlmHost {
         let w_pinned = Arc::clone(&resident_pinned_bytes);
         let w_arena = Arc::clone(&allocated_arena_bytes);
         let w_tensors = Arc::clone(&resident_tensor_bytes);
+        let w_host_ram = Arc::clone(&host_ram_in_use);
         let w_gate = Arc::clone(&reclaim_gate);
+        let w_baked = Arc::clone(&baked_cache);
 
         let handle = std::thread::Builder::new()
             .name("cozy-llm-worker".into())
@@ -549,7 +554,7 @@ impl WorkerLlmHost {
                 let state = WorkerLoopState {
                     engine: w_engine,
                     store,
-                    baked_cache,
+                    baked_cache: w_baked,
                     default_slot,
                     slot_configs,
                     session_resources,
@@ -562,6 +567,7 @@ impl WorkerLlmHost {
                     resident_pinned_bytes: w_pinned,
                     allocated_arena_bytes: w_arena,
                     resident_tensor_bytes: w_tensors,
+                    host_ram_in_use: w_host_ram,
                 };
                 run_worker_loop(&mut session, state, cmd_rx);
             })
@@ -620,6 +626,8 @@ impl WorkerLlmHost {
             resident_pinned_bytes,
             allocated_arena_bytes,
             resident_tensor_bytes,
+            host_ram_in_use,
+            baked_cache,
             worker_thread: Mutex::new(Some(handle)),
         })
     }
@@ -646,6 +654,11 @@ impl WorkerLlmHost {
     #[inline]
     pub fn resident_pinned_bytes(&self) -> u64 {
         self.resident_pinned_bytes.load(Ordering::Acquire)
+    }
+
+    /// As [`HostAuthorSession::keeps_host_ram`](crate::author_host::HostAuthorSession::keeps_host_ram).
+    pub fn keeps_host_ram(&self) -> bool {
+        self.host_ram_in_use.load(Ordering::Acquire) || self.baked_cache.stats().current_bytes > 0
     }
 
     /// Whether this worker supports host-RAM demotion (releasing GPU pinned weights & arena
@@ -766,6 +779,7 @@ struct WorkerLoopState {
     resident_pinned_bytes: Arc<AtomicU64>,
     allocated_arena_bytes: Arc<AtomicU64>,
     resident_tensor_bytes: Arc<AtomicU64>,
+    host_ram_in_use: Arc<AtomicBool>,
 }
 
 impl WorkerLoopState {
@@ -778,6 +792,11 @@ impl WorkerLoopState {
         );
         self.resident_tensor_bytes.store(
             session.tensor_store().resident_tensor_bytes(),
+            Ordering::Release,
+        );
+        self.host_ram_in_use.store(
+            session.tensor_store().host_ram_tier_bytes() > 0
+                || !self.store.adapter_names().is_empty(),
             Ordering::Release,
         );
     }

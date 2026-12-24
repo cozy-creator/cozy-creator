@@ -206,6 +206,8 @@ const CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: CuResult = 713;
 const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: the GPU has no memory of its own.
+const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR`.
@@ -658,6 +660,16 @@ impl CudaDriver {
             )
         })?;
         Ok(count)
+    }
+
+    /// Whether `device` shares the computer's RAM instead of having memory of its own.
+    pub fn device_shares_host_ram(&self, device: CuDevice) -> Result<bool> {
+        let mut integrated: c_int = 0;
+        // SAFETY: Out-pointer is valid and driver is initialized.
+        check_cu("cuDeviceGetAttribute(INTEGRATED)", unsafe {
+            (self.cu_device_get_attribute)(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device)
+        })?;
+        Ok(integrated != 0)
     }
 
     /// Query total device memory in bytes (`cuDeviceTotalMem_v2`) without creating or retaining a
@@ -3437,6 +3449,13 @@ impl CudaBlockGraphRuntime {
         let driver = CudaDriver::load()?;
         let device = driver.device_get(device_ordinal)?;
         driver.device_total_mem(device)
+    }
+
+    /// Whether the GPU `device_ordinal` shares the computer's RAM instead of having memory of its own.
+    pub fn shares_host_ram(device_ordinal: c_int) -> Result<bool> {
+        let driver = CudaDriver::load()?;
+        let device = driver.device_get(device_ordinal)?;
+        driver.device_shares_host_ram(device)
     }
 
     /// Query compute capability as `major * 10 + minor` (e.g. `89` for RTX 4090).
