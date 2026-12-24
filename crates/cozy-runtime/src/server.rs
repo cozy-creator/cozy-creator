@@ -1850,7 +1850,7 @@ impl ExecutorSession {
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: devices.clone(),
             vram_budget_bytes,
-            root: config.root.clone(),
+            root: config.store_root().map(Path::to_path_buf),
         };
         let vram_authority = worker_state.vram_authority();
         let prepared = Arc::new(Mutex::new(PreparedState::default()));
@@ -2804,7 +2804,7 @@ impl ExecutorSession {
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
             vram_budget_bytes: self.vram_budget_bytes,
-            root: self.config.root.clone(),
+            root: self.config.store_root().map(Path::to_path_buf),
         });
     }
 

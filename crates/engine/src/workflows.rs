@@ -1945,6 +1945,7 @@ impl WorkflowManager {
                     return None;
                 }
                 if let Some(ev) = backlog.pop_front() {
+                    last_seen = last_seen.max(ev.seq);
                     let is_done = matches!(ev.kind, WorkflowEventKind::Done { .. });
                     let next_finished = is_done || (terminal && backlog.is_empty());
                     return Some((Ok(ev), (rec, backlog, rx, terminal, next_finished, last_seen)));
@@ -5146,5 +5147,88 @@ mod tests {
         .await;
         assert!(finished.is_ok(), "terminal workflow stream must not hang");
         assert_eq!(seqs, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn follow_after_broadcast_lag_refills_without_duplicates_and_reaches_done() {
+        use futures_util::StreamExt as _;
+        let manager = WorkflowManager::new();
+        let actor = owner_actor();
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(MockDispatcher::default());
+        // Tiny broadcast capacity (2) so pushing 4 events before polling guarantees `RecvError::Lagged`.
+        let (tx, _) = broadcast::channel(2);
+        let mut rec = WorkflowRecord {
+            owner_actor: actor_id(actor),
+            vault_scope: None,
+            state: WorkflowState {
+                id: "wf-lag-dedup".into(),
+                name: "test.wasm".into(),
+                status: WorkflowStatus::Running,
+                wasm_sha256: "b".repeat(64),
+                started_at_ms: 100,
+                ..Default::default()
+            },
+            events: VecDeque::new(),
+            next_seq: 0,
+            active_child_runs: Vec::new(),
+            authorized_memo_runs: BTreeSet::new(),
+            cancel: CancelSignal::new(),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            dispatcher,
+            tx,
+        };
+        rec.push_event(WorkflowEventKind::Status {
+            state: rec.state.clone(),
+        });
+        let rec = Arc::new(Mutex::new(rec));
+        {
+            let mut store = manager.inner.lock().unwrap();
+            store.order.push_back("wf-lag-dedup".into());
+            store
+                .records
+                .insert("wf-lag-dedup".into(), Arc::clone(&rec));
+        }
+
+        // Subscribe at seq 1 (so backlog is empty and subscriber sits on `rx`), then overflow `tx`.
+        let mut stream = Box::pin(manager.follow(actor, "wf-lag-dedup", 1).unwrap());
+        {
+            let mut guard = rec.lock().unwrap();
+            for step in 2..=5 {
+                guard.push_event(WorkflowEventKind::Step {
+                    target: "m/f".into(),
+                    run_id: format!("r-{step}"),
+                    status: "running".into(),
+                });
+            }
+        }
+        // Drain refilled events 2..=5, then push seq 6 (`Done`) after lag recovery so `rx` is polled again.
+        let mut seqs = Vec::new();
+        for _ in 0..4 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("lagged refill must not hang")
+                .expect("expected refilled event")
+                .unwrap();
+            seqs.push(ev.seq);
+        }
+        {
+            let mut guard = rec.lock().unwrap();
+            guard.state.status = WorkflowStatus::Succeeded;
+            guard.state.finished_at_ms = Some(200);
+            let final_state = guard.state.clone();
+            guard.push_event(WorkflowEventKind::Done { state: final_state });
+        }
+        let finished = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(item) = stream.next().await {
+                seqs.push(item.unwrap().seq);
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "post-lag Done must terminate stream");
+        assert_eq!(
+            seqs,
+            vec![2, 3, 4, 5, 6],
+            "refilled backlog must update last_seen so broadcast tail never duplicates seqs"
+        );
     }
 }
