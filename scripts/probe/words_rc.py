@@ -30,7 +30,7 @@ full = "".join(f"w{i:05} " for i in range(N))
 
 class Reader:
     """Whoever reads an answer: every piece as it came, and how it was told it ended."""
-    def __init__(s, p): s.p, s.text, s.pieces, s.run, s.ended, s.log, s.shrank = p, "", 0, None, None, [], []
+    def __init__(s, p): s.p, s.text, s.pieces, s.run, s.ended, s.log, s.shrank, s.whole = p, "", 0, None, None, [], [], None
     def begin(s): s.t = threading.Thread(target=s.guard, daemon=True); s.t.start(); return s
     def guard(s):
         try: s.read()
@@ -46,6 +46,7 @@ class Run(Reader):
             k = str(v.get("type")); r = v.get("run"); s.run = s.run or (r.get("id") if isinstance(r, dict) else None)
             if k.endswith("output_text.delta"): s.text += v["delta"]; s.pieces += 1; s.last = v
             else: s.log.append(l[:1500])
+            if isinstance(r, dict) and r.get("status") == "completed": s.whole = (r.get("result") or {}).get("text")
         s.ended = f"exit {q.wait()} {q.stderr.read()[-600:]}"
 
 class Endpoint(Reader):
@@ -76,11 +77,11 @@ class Chat(Reader):
                 page.mouse.dblclick(at["x"], at["y"]); box = page.locator("section.focus-viewport .chat").get_by_role("textbox", name="Message"); box.wait_for()
                 box.click(); page.keyboard.insert_text(f"SAY {N} {MS}"); page.wait_for_timeout(300)
                 page.evaluate("""() => {
-                  const chat = document.querySelector('section.focus-viewport .chat'); window.said = []
-                  const look = () => { const turns = chat.querySelectorAll('.chat-turn'), turn = turns[turns.length - 1]; if (!turn) return
+                  window.said = [] // An encrypted project's page is covered while Calcifer is away, and its chat is mounted anew after.
+                  const look = () => { const turns = document.querySelectorAll('section.focus-viewport .chat .chat-turn'), turn = turns[turns.length - 1]; if (!turn) return
                     const now = [turn.querySelector('.chat-answer .md')?.innerText ?? '', turn.hasAttribute('data-writing'), [...turn.querySelectorAll('.chat-note, .chat-failed')].map((e) => e.innerText).join(' | ')]
                     if (JSON.stringify(window.said.at(-1)) !== JSON.stringify(now)) window.said.push(now) }
-                  new MutationObserver(look).observe(chat, { subtree: true, childList: true, characterData: true, attributes: true }) }""")
+                  new MutationObserver(look).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true }) }""")
                 page.keyboard.press("Enter"); went = False; t = time.time(); quiet = None; moved = time.time(); s.still = None
                 while time.time() - t < 90:
                     said = page.evaluate("() => window.said.splice(0)")
@@ -92,7 +93,7 @@ class Chat(Reader):
                     if said: moved = time.time()
                     elif went and s.writing and not s.still and time.time() - moved > 8:
                         s.still = page.inner_text("body")[:1500]; s.log.append(("still", s.still, page.url))
-                        say("the page 8 s after its last change:", json.dumps(s.still), "in the page now:", page.evaluate("() => [document.querySelectorAll('.chat-turn').length, document.querySelector('.chat-answer .md')?.innerText.length]"))
+                        say("the page 8 s after its last change:", json.dumps(s.still), "in the page now:", page.evaluate("() => [document.querySelectorAll('.chat-turn').length, [...document.querySelectorAll('.chat-turn')].at(-1)?.querySelector('.chat-answer .md')?.innerText.length]"))
                     elif s.still and time.time() - moved > 20: break
                     if said: quiet = None
                     elif went and not s.writing:
@@ -157,7 +158,7 @@ def trial(p, kind, how, at):
     check(f"{tag}: what the reader got has no hole, and each piece once", squash(full).startswith(squash(got)), got[-120:])
     if end == "completed": check(f"{tag}: completed, so the run keeps all of it", kept == full, (len(kept), kept[-60:]))
     else: check(f"{tag}: {end}, so the run keeps at least what was read", squash(kept).startswith(squash(got)) and kept, (len(kept), len(got)))
-    if end == "completed": check(f"{tag}: completed, so the reader has all of it or is told it hasn't", squash(got) == squash(full) or "exit 0" not in str(r.ended) and "completed" not in str(r.ended), (len(got), r.ended))
+    if end == "completed": check(f"{tag}: completed, so the reader has all of it or is told it hasn't", squash(got) == squash(full) or r.whole == full or not any(ok in str(r.ended) for ok in ("exit 0", "completed", "just ended")), (len(got), r.ended))
     if kind is Chat: check(f"{tag}: the screen ends with all that was read", not r.shrank or len(r.final) >= len(r.text), (r.shrank[:4], r.ended))
     if kind is Chat and at != "never":
         text, writing, note = reopened(p); say(f"{tag}: opened again, the page shows {len(text)} characters, writing {writing}, note {note!r}")
