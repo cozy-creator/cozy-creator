@@ -1,6 +1,6 @@
 //! A Character is a tool-less image box. Only one approved take of the referenced
 //! Look contributes inputs. Its draft, other Looks and raw sources stay private.
-use super::{Asset, Files, Value, graph, json, name_key};
+use super::{Asset, Files, Lock, Value, graph, json, name_key};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -93,6 +93,27 @@ impl Asset {
         } else {
             None
         }
+    }
+
+    /// Resolve exactly the same selection for rendering, Auto and inspection.
+    /// Never use the standing image as a substitute for a missing named Look.
+    pub(in crate::project) fn character_reference(
+        &self,
+        mention: &graph::Mention<'_>,
+        lock: &Lock,
+    ) -> Result<Selected<'_>, &'static str> {
+        if !mention.role.is_reference() || mention.version.is_some() || mention.span.is_some() {
+            return Err("a Character needs a plain reference or a named Look");
+        }
+        let selected = self.select_look(mention.part)?;
+        for hash in [&selected.face, &selected.body] {
+            if !lock.files.get(hash).is_some_and(|file| {
+                (file.here || file.stays()) && file.media() == Some("image")
+            }) {
+                return Err("an approved sheet is missing or is not a project image");
+            }
+        }
+        Ok(selected)
     }
 
     pub(in crate::project) fn select_look(

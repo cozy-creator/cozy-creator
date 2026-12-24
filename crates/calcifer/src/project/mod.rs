@@ -6250,7 +6250,7 @@ impl Walk {
                     stand,
                     &original_prompt,
                     true,
-                );
+                )?;
                 let images = vlm_routes::load_vlm_images(&backend, image_targets).await?;
                 let user_params = vlm_routes::user_params_of(&raw_inputs);
                 let route_input = crate::router::RouteInput {

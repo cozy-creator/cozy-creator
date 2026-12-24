@@ -26,14 +26,11 @@ impl Binder<'_> {
         takes: &[&str],
         state: &mut PromptBindState,
     ) -> Result<String, String> {
-        if !mention.role.is_reference() || mention.version.is_some() || mention.span.is_some() {
-            return Err("a Character needs a plain reference or a named Look".into());
-        }
         if let Some(why) = self.unusable(takes, "image") {
             return Err(why);
         }
         let asset = &self.call.doc.assets[j];
-        let take = asset.select_look(mention.part)?;
+        let take = asset.character_reference(mention, self.call.lock)?;
         if let Some(other) = self.selected_looks.get(&j) {
             if other != take.look {
                 return Err("two Looks for the same Character require separate shots".into());
@@ -44,11 +41,7 @@ impl Binder<'_> {
         }
         self.selected_looks.insert(j, take.look.to_owned());
         let mut add = |sheet: &str, hash: &str, description: &str| -> Result<String, String> {
-            if self.call.gone.contains(hash)
-                || !self.call.lock.files.get(hash).is_some_and(|file| {
-                    (file.here || file.stays()) && file.media() == Some("image")
-                })
-            {
+            if self.call.gone.contains(hash) {
                 return Err(format!(
                     "the approved {sheet} sheet is missing or is not a project image"
                 ));
