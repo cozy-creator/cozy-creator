@@ -1903,6 +1903,20 @@ pub enum Reasoning {
     XHigh,
 }
 
+impl Reasoning {
+    /// About how many tokens a thought may take. `On` names no effort, so it gets `Medium`'s.
+    #[must_use]
+    pub const fn thinking_limit(self) -> Option<u32> {
+        match self {
+            Self::Minimal => Some(512),
+            Self::Low => Some(1024),
+            Self::Medium | Self::On => Some(4096),
+            Self::High => Some(16_384),
+            Self::XHigh | Self::Off | Self::Default => None,
+        }
+    }
+}
+
 /// Structured chat template input passed to `req.template(role, model, &chat)` (`f0fb08ccc` §4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chat<'a> {
@@ -2000,6 +2014,8 @@ pub struct GenerateOptions {
     pub sampling: Sampling,
     pub penalties: Penalties,
     pub max_tokens: u32,
+    /// Tokens a thought may take before Qwen's own early-stop sentence ends it, at the end of a line.
+    pub thinking_limit: Option<u32>,
     pub stop: Bounded<String, 32>,
     pub stop_tokens: Bounded<u32, 16>,
     pub grammar: Option<Grammar>,
@@ -2013,6 +2029,7 @@ impl Default for GenerateOptions {
             sampling: Sampling::Greedy,
             penalties: Penalties::default(),
             max_tokens: 256,
+            thinking_limit: None,
             stop: Bounded::empty(),
             stop_tokens: Bounded::empty(),
             grammar: None,
@@ -3199,6 +3216,9 @@ enum EffortStyle {
     /// Qwen4: dedicated first system turn `Reasoning effort is set to {xhigh|high|low|off}.`.
     CompactTurn,
 }
+
+/// How Qwen ends a thought early (<https://qwen.readthedocs.io/en/latest/getting_started/thinking_budget.html>, verbatim).
+pub(crate) const THOUGHT_CUT: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n";
 
 /// Where the Qwen chat templates differ, read from the checkpoint's own template.
 #[derive(Debug, Clone, Copy)]
@@ -9640,7 +9660,32 @@ struct ActiveDecodeState {
     drafted_total: u32,
     accepted_total: u32,
     stream_acc: StreamAccumulator,
+    thinking_limit: Option<usize>,
+    /// Tokens said next whatever the model picks.
+    forced: VecDeque<u32>,
     mode: DecodeModeState,
+}
+
+impl ActiveDecodeState {
+    /// How many tokens the thought may still take. It opens the answer, so all said so far is its own.
+    fn thought_left(&self) -> usize {
+        match self.thinking_limit {
+            Some(limit) if self.stream_acc.in_thinking => {
+                limit.saturating_sub(self.generated_tokens.len())
+            }
+            _ => usize::MAX,
+        }
+    }
+
+    /// The end of a line, or an eighth past the limit: cut within a number, a thought leaves a
+    /// wrong one behind, and the model answers with it. Never between the tokens of one character.
+    fn at_a_place_to_cut(&self) -> bool {
+        let last = self.generated_tokens.last().and_then(|&id| self.tok.decode_token_bytes(id));
+        let limit = self.thinking_limit.unwrap_or(0);
+        self.stream_acc.utf8_pending.is_empty()
+            && (last.is_some_and(|said| said.ends_with(b"\n"))
+                || self.generated_tokens.len() >= limit + limit / 8)
+    }
 }
 
 enum GeneratePhase {
@@ -10455,6 +10500,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         self.opts.stop.as_slice().to_vec(),
                         matches!(self.opts.stream, Stream::Parts),
                     );
+                    // About half of the tokens there is room for are kept for ending the thought and the answer.
+                    let room = max_ctx
+                        .map_or(usize::MAX, |limit| limit.saturating_sub(self.prompt.len()))
+                        .min(self.opts.max_tokens as usize);
+                    let thinking_limit =
+                        self.opts.thinking_limit.map(|limit| (limit as usize).min(room / 2).max(1));
                     let use_speculative =
                         !has_any_filter && (active_draft_k > 0 || has_diagnostic_rounds);
                     let mode = if use_speculative {
@@ -10495,6 +10546,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         drafted_total: 0,
                         accepted_total: 0,
                         stream_acc,
+                        thinking_limit,
+                        forced: VecDeque::new(),
                         mode,
                     };
                     if self.opts.max_tokens == 0 {
@@ -10546,6 +10599,19 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                 let model = self.model;
                 let max_tok = self.opts.max_tokens as usize;
                 let mut switch_to_lockstep: Option<u32> = None;
+                let thought_left = st.thought_left();
+                if thought_left == 0 && st.forced.is_empty() && st.at_a_place_to_cut() {
+                    // Qwen4 writes no newlines around its tags.
+                    let cut = match self.prompt.generation_prefix() {
+                        "<think>" => THOUGHT_CUT.replace("\n</think>\n\n", "</think>"),
+                        _ => THOUGHT_CUT.to_owned(),
+                    };
+                    st.forced = st.tok.encode_with_special_parsing(&cut, true).into();
+                }
+                let forced = st.forced.front().copied();
+                // A round says one token more than it drafts, and none past the limit.
+                let draft_room =
+                    if forced.is_some() { 0 } else { thought_left.saturating_sub(1) };
 
                 let step_res: AuthorResult<Option<StopReason>> = match &mut st.mode {
                     DecodeModeState::Lockstep {
@@ -10657,7 +10723,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             return Ok(Some(StopReason::Cancelled));
                         }
 
-                        let next_tok = if let Some(t) = pending_fast_tok.take() {
+                        let picked = pending_fast_tok.take();
+                        let next_tok = if let Some(t) = forced.or(picked) {
+                            *next_logits = None;
                             t
                         } else {
                             let mut logits =
@@ -10693,6 +10761,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
                         // Run fallible filter commit BEFORE mutating history or emitting deltas!
                         host.on_token_committed(next_tok)?;
+                        st.forced.pop_front();
                         st.generated_tokens.push(next_tok);
                         self.session.history.push_generated_id(next_tok, TokenKind::Text);
                         self.session.pending_token = Some(next_tok);
@@ -10842,6 +10911,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         if remaining_budget == 0 {
                             return Ok(Some(StopReason::MaxTokens));
                         }
+                        let draft_room = draft_room.min(remaining_budget - 1);
 
                         // 1. Obtain `k` draft proposals (diagnostic forced OR real `ShiftedOwnKv`
                         //    draft starting from exact caught-up `session.draft_consumed`).
@@ -10855,13 +10925,13 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let mut draft_dists: Vec<SampleDistribution> = Vec::new();
                         let draft_use_argmax = can_use_device_argmax(&self.opts, host)
                             && !host.should_capture_draft_proposals();
-                        let proposals: Vec<u32> = if let Some(forced) =
+                        let proposals: Vec<u32> = if let Some(rows) =
                             self.session.diagnostic_draft_rounds.pop_front()
                         {
                             used_diagnostic_draft = true;
-                            forced.into_iter().take(remaining_budget).collect()
+                            rows.into_iter().take(draft_room).collect()
                         } else if let Some(draft_fn) = *real_shifted_draft {
-                            let k = cur_draft_k.min(remaining_budget);
+                            let k = cur_draft_k.min(draft_room);
                             let proposed = (|| -> AuthorResult<Vec<u32>> {
                             host.maybe_inject_speculative_repair_fault("draft_propose")?;
                             let mut props = Vec::with_capacity(k);
@@ -11233,7 +11303,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             }
 
                             if terminated_on_match.is_none() && matched == k {
-                                let bonus_tok = if let Some(ref toks) = verify_argmax {
+                                let bonus_tok = if let Some(t) = forced {
+                                    t
+                                } else if let Some(ref toks) = verify_argmax {
                                     toks[k]
                                 } else {
                                     let mut bonus_logits =
@@ -11538,6 +11610,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 self.session.pending_token = None;
                                 return Ok(Some(StopReason::Eos));
                             }
+                            st.forced.pop_front();
                             st.generated_tokens.push(next_tok);
                             self.session
                                 .history
@@ -12426,6 +12499,116 @@ mod mtp_auto_tests {
         assert_eq!((auto.usage.drafted, auto.usage.accepted), (AUTO_DRAFT_K as u32, 0));
         let forced = run(DraftPolicy::Force(2), Some(stage)).unwrap();
         assert!(matches!(forced.stop, StopReason::Capacity { .. }), "{:?}", forced.stop);
+    }
+
+    #[test]
+    fn a_thought_ends_at_its_limit_with_room_left_for_the_answer() {
+        const SAID: u32 = 5;
+        const CLOSE: u32 = 6;
+        // Byte level, as Qwen's: newlines follow `</think>`. Letters it doesn't know are left out.
+        let tok = Tokenizer::from_json_value(&serde_json::json!({
+            "added_tokens": [
+                {"id": 1, "content": "<|endoftext|>", "special": true},
+                {"id": CLOSE, "content": "</think>", "special": false},
+            ],
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            "decoder": {"type": "ByteLevel"},
+            "model": {
+                "type": "BPE", "merges": [],
+                "vocab": {
+                    "Q": 0, "<|endoftext|>": 1, "X": 2, "Y": 3, "Z": 4, "w": SAID,
+                    "</think>": CLOSE, "Ċ": 7,
+                },
+            },
+        }))
+        .unwrap();
+        let cut = tok.encode_with_special_parsing(THOUGHT_CUT, true);
+        assert_eq!(cut, [7, 7, SAID, 7, CLOSE, 7, 7]);
+        let all = 2 * cut.len() + 24;
+        // The answer to a prompt that opens the thought, from a model that only ever says `says`;
+        // then the next turn's.
+        let ask_twice = |opens: &str, says: u32, context: usize, opts: &GenerateOptions| {
+            let head = peaked_head(says as usize, 4.0);
+            let store = make_weights(head.clone(), head);
+            let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+            let mut host = SessionRequestHost::new(&mut sess)
+                .with_resolver(store.as_ref())
+                .with_slot_config(
+                    "m",
+                    &serde_json::json!({"has_mtp_draft": true, "max_position_embeddings": context}),
+                )
+                .unwrap()
+                .with_tokenizer("m", tok.clone());
+            let mut ask = |ids: Vec<u32>| {
+                let (kinds, positions) =
+                    (vec![TokenKind::Text; ids.len()], (0..ids.len() as i32).collect());
+                let prompt = Tokens::from_parts(
+                    ids, vec![], kinds, positions, vec![], None, None, None, opens.into(),
+                    String::new(), 0,
+                );
+                with_request(&mut host, |req| {
+                    let mut s = req.session("m").reusable();
+                    block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, opts))
+                })
+            };
+            let first = ask(vec![2, 3, 4]).unwrap();
+            let next = ask([&[2, 3, 4], &first.tokens[..], &[3]].concat());
+            (first, next)
+        };
+        let run = |says, context, opts: &GenerateOptions| ask_twice("<think>\n", says, context, opts);
+        let sampled =
+            Sampling::Sample { temperature: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0, seed: 7 };
+        for (draft, sampling) in [
+            (DraftPolicy::Off, Sampling::Greedy),
+            (DraftPolicy::Off, sampled),
+            (DraftPolicy::Auto, Sampling::Greedy),
+            (DraftPolicy::Auto, sampled),
+            (DraftPolicy::Force(3), Sampling::Greedy),
+        ] {
+            let opts = |limit: usize, max_tokens: usize| GenerateOptions {
+                sampling,
+                max_tokens: max_tokens as u32,
+                thinking_limit: Some(limit as u32),
+                draft,
+                ..GenerateOptions::default()
+            };
+            let expected = |thought: usize, all: usize| {
+                let mut said = [vec![SAID; thought], cut.clone()].concat();
+                said.resize(all, SAID);
+                said
+            };
+            // Wherever in a round of drafts the limit falls.
+            for limit in 1..=5 {
+                let label = format!("{draft:?} {sampling:?} limit {limit}");
+                let (first, next) = run(SAID, 4096, &opts(limit, all));
+                assert_eq!(first.tokens, expected(limit, all), "{label}");
+                assert_eq!(first.text, "w".repeat(all - limit - cut.len()), "{label}");
+                assert_eq!(first.usage.drafted > 0, draft != DraftPolicy::Off, "{label}");
+                let cached = next.unwrap().usage.cached as usize;
+                assert!(cached >= 3 + all - 1, "{label}: {cached}");
+                // A thought that ends by itself is left alone, at the limit too.
+                let (first, _) = run(CLOSE, 4096, &opts(limit, 12));
+                assert_eq!(first.tokens, [CLOSE; 12], "{label}");
+            }
+            // Half of the room is the answer's, whether `max_tokens` or the context sets it, and
+            // wherever in a round of drafts it runs out.
+            for room in all..all + 3 {
+                for (context, max_tokens) in [(4096, room), (3 + room, 4096)] {
+                    let (first, _) = run(SAID, context, &opts(4096, max_tokens));
+                    let label = format!("{draft:?} {sampling:?} {context} {max_tokens}");
+                    assert_eq!(first.tokens, expected(room / 2 + 2, room), "{label}");
+                }
+            }
+            // It may finish its line, for an eighth more.
+            for (says, thought) in [(SAID, 36), (7, 32)] {
+                let (first, _) = run(says, 4096, &opts(32, 80));
+                let said = [vec![says; thought], cut.clone()].concat();
+                assert_eq!(first.tokens[..said.len()], said, "{draft:?} {sampling:?}");
+            }
+            // Qwen4 opens a thought with the bare tag, and closes it so.
+            let (first, _) = ask_twice("<think>", SAID, 4096, &opts(3, all));
+            assert_eq!(first.tokens[..9], [SAID, SAID, SAID, 7, 7, SAID, CLOSE, SAID, SAID]);
+        }
     }
 
     #[test]

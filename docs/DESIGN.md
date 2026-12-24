@@ -467,6 +467,8 @@ A warm session retires only enough unused storage to cover the remaining request
 
 **An answer is one attempt's (`cr-445`):** Calcifer sends a lost run again, and the new attempt may say something else. Each piece of words names the attempt that first said them and the byte they begin at. An attempt that repeats what is held goes on from it silently, as the same seed usually does; one that differs replaces all of it and is told from its first byte. Every reader (`api::calcifer::Heard`, the SDKs) keeps one attempt's words: the CLI says the answer starts over, and a Responses stream, which can't take words back, ends with `answer_restarted`.
 
+**A limit on thinking (`cr-482`):** `reasoning_effort` sets about how many tokens a language model may think: 512 at `minimal`, 1,024 at `low`, 4,096 at `medium` (also when only `thinking` is asked for), 16,384 at `high`, or half of `max_tokens` if that is less; `xhigh` has no limit. At the end of the line that reaches the limit (or an eighth past it), the shared answer loop says Qwen's own early-stop sentence for the model and closes the thought, and the model answers from what it has; cut within a number, a thought left a wrong one that the model then answered with. A model whose template states an effort still states it.
+
 Every reclaim pass returns a structured `ReclaimReport` (`requested_bytes`, `reclaimed_bytes`, `rung1_bytes..rung4_bytes`, `evicted_regions`, `rung_reached`) surfaced into worker telemetry and `J6a` cap audits.
 
 ### 4.3 Hard 6 GiB VRAM Cap & Algorithmic Activation Striping
