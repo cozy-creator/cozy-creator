@@ -254,9 +254,9 @@ export function collectFocusReferences(
     )
 
     // A historic run must never borrow the Character’s current portrait for an earlier take.
-    const character = !isTakeScoped && characterOf(targetView?.asset?.fields?.character)
+    const character = characterOf(targetView?.asset?.fields?.character)
     const look = character && (said?.look ? resolveLook(character, said.look) : character.looks[0])
-    const portrait = look ? look.takes.find((take) => take.id === look.approved)?.face : undefined
+    const take = !isTakeScoped && !isMissing ? look?.takes.find((t) => t.id === look.approved) : undefined
     const item: FocusReferenceItem = {
       key: dedupKey,
       mention,
@@ -268,7 +268,7 @@ export function collectFocusReferences(
       ...(isEdit ? { isEditTarget: true } : {}),
       roleLabel,
       kindLabel: KIND_LABELS[kind],
-      sha256: file && !file.absent ? file.sha256 : portrait,
+      sha256: character ? take?.identity ?? take?.face : file && !file.absent ? file.sha256 : undefined,
       aspect,
       snippet,
       making,

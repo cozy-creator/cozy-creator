@@ -131,7 +131,7 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   }
   const look = characterOf(valueIn(view, "character"))?.looks[0]
   const take = look?.takes.find((item) => item.id === look.approved)
-  if (take) return { sha256: take.face, kind: "image" }
+  if (take) return { sha256: take.identity ?? take.face, kind: "image" }
   const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
   if (!shown && first?.sha256) return { sha256: first.sha256, kind: "video" }
   return undefined
