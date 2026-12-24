@@ -3242,6 +3242,7 @@ pub(super) fn status_of(root: &FsPath) -> VaultStatus {
 /// Short-lived writer for a private clone stage, like encrypted project creation.
 /// A staged view must never be registered as the project's live location.
 pub(super) struct StagedClone {
+    backing: PathBuf,
     runtime: PathBuf,
     mount: Mounted,
 }
@@ -3252,7 +3253,7 @@ impl StagedClone {
     }
 
     pub(super) fn close(mut self) -> Result<(), Error> {
-        self.mount.try_unmount().map_err(provider)?;
+        finish_written(&mut self.mount, &self.backing)?;
         retire_runtime(&self.runtime)
     }
 }
@@ -3269,7 +3270,7 @@ pub(super) fn stage_cloned_mount(
     let view = project_mount::view_path(&runtime).map_err(provider)?;
     let mount = secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes,
         MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
-    Ok(StagedClone { runtime, mount })
+    Ok(StagedClone { backing: root.join(BACKING), runtime, mount })
 }
 
 pub(super) fn open_cloned_mount(
@@ -3313,7 +3314,7 @@ pub(super) fn create_new(api: &Api, root: &FsPath, id: &str, name: &str, written
         let took = crate::took::Took::new("vault project database");
         let initialized = super::new_database(target.view(), id, name, written);
         drop(took);
-        target.try_unmount().map_err(provider)?;
+        finish_written(&mut target, &root.join(BACKING))?;
         retire_runtime(&runtime)?;
         initialized?;
         platform::durable::sync_dir(root).map_err(provider)?;
@@ -4157,6 +4158,15 @@ fn finish_plain(record: &Conversion) -> Result<(), Error> {
     clear_conversion(record)
 }
 
+/// Unmounts a new project's view with all of it on the disk. Through the view only its files' bytes get there: securefs flushes no
+/// folder, nor the configuration it wrote as it made the backing, and without that one a power loss leaves nothing that opens (cl-1531).
+fn finish_written(mount: &mut Mounted, backing: &FsPath) -> Result<(), Error> {
+    let flushed = sync_tree(mount.view());
+    mount.finish().map_err(provider)?;
+    flushed?;
+    sync_tree(backing)
+}
+
 fn sync_tree(path: &FsPath) -> Result<(), Error> {
     for entry in fs::read_dir(path).map_err(io)? {
         let entry = entry.map_err(io)?;
@@ -4246,7 +4256,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         if !plain_target(&record, &staged)? { return Err(error("vault_identity", "the plaintext snapshot did not retain the project identity")); }
         if !snapshot_holds(&staged, true)? { return Err(unverified(root)); }
         record.verified = true;
-        source.try_unmount().map_err(provider)?;
+        source.finish().map_err(provider)?;
         retire_runtime(&runtime)?;
         record.plain.as_mut().expect("plaintext conversion").ready = true;
         save_conversion(&record)?;
@@ -4358,17 +4368,16 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
     walk_tree(&source, Some(target.view()), FsPath::new(""), managed, source_mount.is_some() && !cfg!(windows), progress)?;
     progress.phase("verifying");
     save_snapshot(target.view())?;
-    sync_tree(target.view())?;
-    target.try_unmount().map_err(provider)?;
+    finish_written(&mut target, &staged.join(BACKING))?;
     retire_runtime(&runtime)?;
-    if let Some(mut source) = source_mount.take() { source.try_unmount().map_err(provider)?; }
+    if let Some(mut source) = source_mount.take() { source.finish().map_err(provider)?; }
     if let Some(runtime) = source_runtime { retire_runtime(&runtime)?; }
     // Read back through a mount opened anew while the original is still the project: from the switch on, any use changes these files.
     let runtime = project_runtime(&staged)?;
     let view = project_mount::view_path(&runtime).map_err(provider)?;
     let mut replacement = secret.with_bytes(|bytes| engine.mount(&staged.join(BACKING), &view, bytes, MountOptions { idle_timeout: None, read_only: !cfg!(windows), session: None })).map_err(mounting)?;
     receipt.verified = snapshot_holds(replacement.view(), true)?;
-    replacement.try_unmount().map_err(provider)?;
+    replacement.finish().map_err(provider)?;
     retire_runtime(&runtime)?;
     if !receipt.verified { return Err(unverified(root)); }
     receipt.ready = true;
