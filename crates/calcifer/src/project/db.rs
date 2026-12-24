@@ -4,19 +4,20 @@
 //! document (cl-885: 600 ms of a 5,000-box project's every open); it's decoded only to write, to merge, for history (`document`), or when
 //! the rows don't stand at it. `integrity` holds the rows to the document.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::OpenOptions,
     path::Path,
     sync::Arc,
 };
 
-use api::error::{Error, Kind};
+use api::{calcifer::project::VaultRenamed, error::{Error, Kind}};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
 use sha2::{Digest as _, Sha256};
 
 use super::{
     crdt,
-    folder::{Asset, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
+    folder::{Asset, Ask, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
+    format,
     graph::name_key,
     written::{Boxed, Written},
 };
@@ -1394,8 +1395,78 @@ pub(super) fn migrate_assets_if_needed(path: &Path) -> Result<Option<SyncDbSnaps
     }))
 }
 
+/// The new names a merge gave this computer's boxes, as its walk takes them.
+pub(super) struct Moved {
+    /// Each `(was, is)`, one at a time as a rename is: no two boxes share a name on the way.
+    pub names: Vec<(String, String)>,
+    pub asks: Vec<Ask>,
+    /// Each snapshot they read, renamed, by its digest now.
+    pub read: Vec<(String, Written)>,
+}
+
+/// What this computer's boxes, `before` a merge, are called `after` it.
+fn moved_names(before: &crdt::Names, after: &crdt::Names) -> Vec<(String, String)> {
+    let taken: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
+    let mut left: Vec<(String, String)> = before.iter()
+        .filter_map(|(id, was)| match after.get(id) {
+            Some(is) => Some((was.clone(), is.clone())),
+            // Deleted there, and its name another's now: what's on its way for it is no box's, and ends as a deleted one's does.
+            None => taken.contains(&name_key(was)).then(|| (was.clone(), format::free_of(|name| taken.contains(&name_key(name)), &Lock::default(), was))),
+        })
+        .filter(|(was, is)| name_key(was) != name_key(is))
+        .collect();
+    let mut names = vec![];
+    while !left.is_empty() {
+        let next = left.iter().position(|(_, is)| !left.iter().any(|(was, _)| name_key(was) == name_key(is)));
+        let (was, is) = left.remove(next.unwrap_or_default());
+        if next.is_some() {
+            names.push((was, is));
+            continue;
+        }
+        // Names that went round: one steps aside.
+        let aside = super::new_key();
+        names.push((was, aside.clone()));
+        left.push((aside, is));
+    }
+    names
+}
+
+/// The walk's row with each box in `names` by its new name: what's queued and on its way, and the snapshots its renders read. `held` is every name
+/// key the project has now.
+fn walk_renamed(tx: &Transaction<'_>, names: Vec<(String, String)>, held: &BTreeSet<String>) -> rusqlite::Result<Option<Moved>> {
+    let record = tx.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get::<_, String>(0)).optional()?;
+    let Some(mut walk) = record.and_then(|record| serde_json::from_str::<WalkFile>(&record).ok()) else { return Ok(None) };
+    let mut lock = Lock { pending: std::mem::take(&mut walk.pending), walk: std::mem::take(&mut walk.walk), ..Lock::default() };
+    let going = lock.owes();
+    for (was, is) in &names {
+        super::renamed(&mut lock, was, is);
+        // Another box's name now finds that one.
+        if going && held.contains(&name_key(is)) && !held.contains(&name_key(was)) {
+            lock.called(was, is);
+        }
+    }
+    let mut read: Vec<(String, Written)> = vec![];
+    for ask in &mut lock.walk.asks {
+        let Some(mut written) = asked(tx, &ask.digest).and_then(|text| Written::of_snapshot(&text).ok()) else { continue };
+        if !written.called(&names) {
+            continue;
+        }
+        let (digest, text) = written.snapshot();
+        tx.execute("INSERT OR REPLACE INTO asked (digest, text) VALUES (?1, ?2)", params![digest, text])?;
+        ask.digest.clone_from(&digest);
+        if !read.iter().any(|(held, _)| *held == digest) {
+            read.push((digest, written));
+        }
+    }
+    let asks = lock.walk.asks.clone();
+    (walk.pending, walk.walk) = (lock.pending, lock.walk);
+    tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [json(&walk)])?;
+    Ok(Some(Moved { names, asks, read }))
+}
+
 /// Merges remote Automerge change chunks and file metadata atomically into `project.db`,
-/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly.
+/// projecting `ROOT["assets"]` and SQLite read rows so `integrity` holds cleanly. The walk goes on by the names the merge gave:
+/// `follow` tells it in memory, before the merge commits.
 pub(super) fn apply_synced_merge(
     path: &Path,
     automerge_chunks: &[Vec<u8>],
@@ -1404,7 +1475,8 @@ pub(super) fn apply_synced_merge(
     project_code: Option<&str>,
     project_key: Option<&str>,
     cursor: &super::vault_sync::PeerSyncCursor,
-) -> Result<(SyncDbSnapshot, bool, Vec<(String, String)>), Error> {
+    follow: impl FnOnce(Moved),
+) -> Result<(SyncDbSnapshot, bool, Vec<VaultRenamed>), Error> {
     let e = |error: rusqlite::Error| sql(path, error);
     let mut conn = open(path)?;
     let tx = conn
@@ -1420,9 +1492,9 @@ pub(super) fn apply_synced_merge(
     // the peer log or media was in flight must still be sent, even on a pull-only sync.
     let had_local_assets_ns = doc.has_assets_namespace();
     let heads_changed = cursor.heads_changed(&doc);
-    let mine = doc.clone();
+    let before = doc.names();
     let crdt_changed = doc.merge_incremental(automerge_chunks)?;
-    let renamed = doc.part_names(&mine)?;
+    let sides = doc.doc.get_heads();
     let mut after_lock = before_lock.clone();
     let mut lock_changed = false;
     for (sha256, file) in remote_files {
@@ -1464,13 +1536,25 @@ pub(super) fn apply_synced_merge(
     } else {
         false
     };
+    let parted = doc.settle_names(&sides)?;
+    let settled = parted.is_some();
+    let after = doc.names();
+    let held: BTreeSet<String> = after.values().map(|name| name_key(name)).collect();
+    // A box whose name another has now: what mentions it is worth a look.
+    let renamed: Vec<VaultRenamed> = after.iter()
+        .filter_map(|(id, is)| {
+            let was = before.get(id).or_else(|| parted.as_ref()?.get(id))?;
+            let lost = name_key(was) != name_key(is) && held.contains(&name_key(was));
+            lost.then(|| VaultRenamed { from: was.clone(), to: is.clone(), ours: before.contains_key(id) })
+        })
+        .collect();
     if doc.has_assets_namespace() {
         after_lock.assets = doc.project_assets(&before_lock.assets)?;
     }
     let moved_pin = doc.reconcile_take_pins(&mut after_lock)?;
     lock_changed |= before_lock.assets != after_lock.assets;
 
-    if crdt_changed || !renamed.is_empty() || assets_migrated || coalesced || moved_pin {
+    if crdt_changed || settled || assets_migrated || coalesced || moved_pin {
         let next_seq = seq + 1;
         save_document(&tx, path, &mut doc, next_seq, None)?;
         if let Some((id, name)) = doc.identity() {
@@ -1520,6 +1604,10 @@ pub(super) fn apply_synced_merge(
     let project_code = meta(&tx, "code");
     let project_key = keys(&tx).last().cloned();
     let sync_meta = meta(&tx, "vault_sync:v1");
+    let names = moved_names(&before, &after);
+    if !names.is_empty() && let Some(moved) = walk_renamed(&tx, names, &held).map_err(e)? {
+        follow(moved);
+    }
     tx.commit().map_err(e)?;
     Ok((
         SyncDbSnapshot {
@@ -1530,7 +1618,7 @@ pub(super) fn apply_synced_merge(
             sync_meta,
             local_deltas,
         },
-        heads_changed || !renamed.is_empty() || assets_migrated || coalesced || moved_pin,
+        heads_changed || settled || assets_migrated || coalesced || moved_pin,
         renamed,
     ))
 }

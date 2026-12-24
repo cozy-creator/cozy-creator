@@ -313,6 +313,13 @@ impl Written {
         Ok(())
     }
 
+    /// Each box in `names`, `(was, is)`, by its new name, as a render's snapshot takes them. False, and not to be used: it has none of them, or
+    /// a box since gone by one of the new names.
+    pub(super) fn called(&mut self, names: &[(String, String)]) -> bool {
+        let renamed = names.iter().filter(|(was, is)| self.renamed(was, is).is_ok()).count();
+        renamed > 0 && self.names().len() == self.boxes.len()
+    }
+
     /// Box `name` gone, and what puts it back where it was.
     pub(crate) fn removed(&mut self, name: &str) -> Result<Boxed, Error> {
         let at = self.find(name).ok_or_else(|| unknown(name))?;

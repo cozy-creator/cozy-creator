@@ -691,7 +691,11 @@ async fn sync_cmd(
         )
         .print(ctx);
     for held in &result.renamed {
-        output::warn(&format!("Two boxes were called {}, so one is now {}. If something that mentions {} should use the other one, change it there.", held.from, held.to, held.from));
+        let what = match held.ours {
+            true => format!("This computer's box {} is now called {}, because a box from another computer has that name.", held.from, held.to),
+            false => format!("A box from another computer is now called {}, because this project already has one called {}.", held.to, held.from),
+        };
+        output::warn(&format!("{what} If something that mentions one of them should use the other, change it there."));
     }
     for line in copy_differs(&result.machine, result.keys) { output::warn(&line); }
     Ok(ExitCode::SUCCESS)

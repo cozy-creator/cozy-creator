@@ -15,7 +15,7 @@ use std::{
 use api::{
     calcifer::project::{
         VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultPeerSyncState, VaultSyncRequest,
-        VaultRenamed, VaultSyncResult, VaultSyncStatus,
+        VaultSyncResult, VaultSyncStatus,
     },
     error::{Error, Kind},
     machine as v1,
@@ -39,7 +39,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::io::ReaderStream;
 
-use super::{crdt, db, folder, now_ms, vault};
+use super::{crdt, db, folder, history, now_ms, vault};
 use crate::{
     api::{Api, Refusal, parse},
     machine_client::{self, Machine},
@@ -328,7 +328,7 @@ pub(super) async fn sync(
     let (row, client) = api.machines.vault_peer(&machine).await.map_err(Refusal)?;
     let keys = Arc::new(ctx.keys);
     let result = sync_project_dir_with_gate(
-        Project::Vault(&root),
+        Project::Vault { root: &root, api: &api, id: &ctx.project_id },
         &ctx.view,
         keys,
         &row.name,
@@ -703,17 +703,28 @@ pub(crate) async fn sync_project_dir(
     machine_name: &str,
     client: &Machine,
 ) -> Result<VaultSyncResult, Error> {
-    sync_project_dir_with_gate(Project::Open(keybag_bytes), view_dir, keys, machine_name, client).await
+    sync_project_dir_with_gate(Project::Plain(keybag_bytes, None), view_dir, keys, machine_name, client).await
 }
 
 /// What a sync reads its project's keybag from.
 #[derive(Clone, Copy)]
 enum Project<'a> {
     /// The unlocked vault at this root, admitted for each local step.
-    Vault(&'a FsPath),
-    /// A readable directory, with its keybag's bytes.
+    Vault { root: &'a FsPath, api: &'a Api, id: &'a str },
+    /// A readable directory, with its keybag's bytes, and the project if it's open.
     #[cfg(test)]
-    Open(&'a [u8]),
+    Plain(&'a [u8], Option<&'a Arc<super::Project>>),
+}
+
+impl Project<'_> {
+    /// It, where Cozy has it open: its walk goes on by what a merge makes of it.
+    fn open(&self) -> Option<Arc<super::Project>> {
+        match self {
+            Project::Vault { api, id, .. } => api.projects.open_now(id),
+            #[cfg(test)]
+            Project::Plain(_, open) => open.cloned(),
+        }
+    }
 }
 
 /// Core bidirectional encrypted vault sync engine. For a [`Project::Vault`], acquires
@@ -727,9 +738,9 @@ async fn sync_project_dir_with_gate(
     client: &Machine,
 ) -> Result<VaultSyncResult, Error> {
     let gate_root = match project {
-        Project::Vault(root) => Some(root),
+        Project::Vault { root, .. } => Some(root),
         #[cfg(test)]
-        Project::Open(_) => None,
+        Project::Plain(..) => None,
     };
     let vault_id = keys.vault_id();
     let generation = keys.generation();
@@ -776,9 +787,9 @@ async fn sync_project_dir_with_gate(
     let (mut snapshot, pre_pull_media, keybag) = {
         let _read = admit_opt(gate_root).await?;
         let keybag = match project {
-            Project::Vault(root) => vault::sync_context(root)?.keybag_bytes,
+            Project::Vault { root, .. } => vault::sync_context(root)?.keybag_bytes,
             #[cfg(test)]
-            Project::Open(keybag) => keybag.to_vec(),
+            Project::Plain(keybag, _) => keybag.to_vec(),
         };
         if Keybag::from_bytes(&keybag).map_err(|e| Error::unavailable("vault_key", e.to_string()))?.info().generation != generation {
             return Err(Error::conflict("vault_generation_mismatch", "The project's keys changed as this sync began. Sync again."));
@@ -909,20 +920,33 @@ async fn sync_project_dir_with_gate(
     tests::checkpoint(view_dir, tests::Step::Merge).await;
     // 5. Commit pulled Automerge deltas + file metadata into local `project.db` (bounded local gate).
     if pulled_deltas > 0 {
-        let _read = admit_opt(gate_root).await?;
-        let db_for_merge = db_path.clone();
+        let read = admit_opt(gate_root).await?;
+        let folder = folder::Folder::at(view_dir);
+        let open = project.open();
         let merge_cursor = cursor.clone();
         (snapshot, had_local_crdt_changes, renamed) =
             tokio::task::spawn_blocking(move || {
-                db::apply_synced_merge(
-                    &db_for_merge,
-                    &pulled_am_chunks,
-                    &pulled_legacy_assets,
-                    &pulled_lock_files,
-                    pulled_project_code.as_deref(),
-                    pulled_project_key.as_deref(),
-                    &merge_cursor,
-                )
+                let _read = read.map(vault::Read::here);
+                let merge = |follow: &mut dyn FnMut(db::Moved)| {
+                    folder.beside(|| {
+                        let merged = db::apply_synced_merge(
+                            &folder.db(),
+                            &pulled_am_chunks,
+                            &pulled_legacy_assets,
+                            &pulled_lock_files,
+                            pulled_project_code.as_deref(),
+                            pulled_project_key.as_deref(),
+                            &merge_cursor,
+                            follow,
+                        )?;
+                        history::merged(&folder, merged.0.doc.ops()?);
+                        Ok(merged)
+                    })
+                };
+                match open {
+                    Some(project) => project.merged(merge),
+                    None => merge(&mut |_| ()),
+                }
             })
             .await
             .map_err(|_| Error::internal("vault_sync_join", "vault sync merge task stopped"))??;
@@ -1178,7 +1202,7 @@ async fn sync_project_dir_with_gate(
         remote_bytes,
         remote_quota_bytes,
         synced_at_ms,
-        renamed: renamed.into_iter().map(|(from, to)| VaultRenamed { from, to }).collect(),
+        renamed,
         keys: copy_opens_with,
     })
 }
@@ -1463,9 +1487,7 @@ pub(crate) async fn materialize_cloned_view(
                 .map_err(|e| Error::validation("project_crdt", e.to_string()))?;
         }
         let mut doc = crdt::Document::from_automerge(am, &db_path)?;
-        let heads = doc.heads();
-        // Two computers' copies nobody merged yet: none of it was this one's.
-        doc.part_names(&crdt::Document::new(&db_path))?;
+        let (heads, sides) = (doc.heads(), doc.doc.get_heads());
         let mut lock = folder::Lock {
             files: lock_files,
             ..Default::default()
@@ -1476,6 +1498,10 @@ pub(crate) async fn materialize_cloned_view(
         }
         if doc.has_assets_namespace() {
             doc.coalesce_asset_conflicts()?;
+        }
+        // Copies nobody has merged yet are parted here as a sync parts them.
+        doc.settle_names(&sides)?;
+        if doc.has_assets_namespace() {
             lock.assets = doc.project_assets(&BTreeMap::new())?;
         }
         doc.reconcile_take_pins(&mut lock)?;

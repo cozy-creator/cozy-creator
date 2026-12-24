@@ -30,9 +30,9 @@ use tracing::warn;
 use super::{
     Project, canvas, db,
     folder::{Folder, Lock, Made},
-    graph::name_key,
+    graph::{self, name_key},
     now_ms, project_id,
-    written::{Boxed, Written},
+    written::{Boxed, Written, rename_field_mentions},
 };
 use crate::api::{Api, Refusal, parse};
 
@@ -79,6 +79,59 @@ impl Change {
         match self {
             Change::Asset { name, .. } | Change::Fields { name, .. } | Change::Card { name, .. } | Change::Take { name, .. } | Change::Metadata { name, .. } => name,
             Change::Renamed { to, .. } => to,
+        }
+    }
+
+    /// Its names by what each box is `called` now, and `called` as it was before it.
+    fn renamed(&mut self, called: &mut BTreeMap<String, String>, undone: bool) {
+        if let Change::Renamed { from, to } = self {
+            if undone {
+                if let Some(is) = called.get(&name_key(from)) {
+                    from.clone_from(is);
+                }
+                return;
+            }
+            if let Some(is) = called.remove(&name_key(to)) {
+                *to = is;
+            }
+            called.remove(&name_key(from));
+            return;
+        }
+        let now = |name: &str| called.get(&name_key(name)).cloned();
+        let mention = |said: &str| graph::mention(said).and_then(|read| graph::mention_moved(said, read.name, &now(read.name)?));
+        let (Change::Asset { name, .. } | Change::Fields { name, .. } | Change::Card { name, .. } | Change::Take { name, .. } | Change::Metadata { name, .. } | Change::Renamed { to: name, .. }) = &mut *self;
+        let was = name_key(name);
+        if let Some(is) = now(name) {
+            *name = is;
+        }
+        let mut added = false;
+        match self {
+            Change::Asset { before, after, .. } => {
+                added = before.is_none();
+                for held in [before, after].into_iter().flatten() {
+                    if let Some(is) = now(&held.name) {
+                        held.name = is;
+                    }
+                    held.fields.iter_mut().for_each(|(key, value)| rename_field_mentions(key, value, &mention));
+                }
+            }
+            Change::Fields { fields, .. } => {
+                for (key, (before, after)) in fields {
+                    rename_field_mentions(key, before, &mention);
+                    rename_field_mentions(key, after, &mention);
+                }
+            }
+            Change::Card { before, after, .. } => {
+                for host in [before, after].into_iter().flatten().filter_map(|card| card.attached_to.as_mut()) {
+                    if let Some(is) = now(host) {
+                        *host = is;
+                    }
+                }
+            }
+            Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => {}
+        }
+        if added {
+            called.remove(&was);
         }
     }
 
@@ -152,6 +205,26 @@ fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("a history row serializes")
 }
 
+/// The changes of `rows`, oldest first, that name a box by the name it had after the last of them, as they are now that each box is
+/// `called` another, by the key of that name. Read from the last back: before it was renamed, or added, the name was another's.
+pub(super) fn renamed_in(rows: Vec<db::OpRow>, mut called: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    called.retain(|was, is| name_key(is) != *was);
+    let mut moved = BTreeMap::new();
+    for row in rows.into_iter().rev() {
+        if called.is_empty() {
+            break;
+        }
+        let Ok(mut changes) = serde_json::from_str::<Vec<Change>>(&row.changes) else { continue };
+        let was = json(&changes);
+        changes.iter_mut().rev().for_each(|change| change.renamed(&mut called, row.undone.is_some()));
+        let is = json(&changes);
+        if is != was {
+            moved.insert(row.uid, is);
+        }
+    }
+    moved
+}
+
 /// One project's history as its rows say, and a turn for undo and redo, one at a time. Its folder holds it while the project is open.
 pub(super) struct Book {
     entries: Mutex<Vec<Entry>>,
@@ -169,6 +242,19 @@ fn book(folder: &Folder) -> Arc<Book> {
         };
         Book { entries: Mutex::new(entries), stepping: tokio::sync::Mutex::default() }
     })
+}
+
+/// The entries held of `folder`'s history as `rows` have them, after a merge renamed what they're about.
+pub(super) fn merged(folder: &Folder, rows: Vec<db::OpRow>) {
+    let book = book(folder);
+    let mut entries = book.entries.lock().unwrap_or_else(|e| e.into_inner());
+    for row in rows {
+        if let Some(held) = entries.iter_mut().find(|held| held.uid == row.uid)
+            && let Some(entry) = Entry::of(row)
+        {
+            *held = entry;
+        }
+    }
 }
 
 /// Who last changed `field` of box `name` (any of its fields with none): by an edit, or by undoing one, whichever came last. What a
@@ -710,6 +796,9 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     for entry in chosen {
         // Each entry one transaction: all of it put back, and marked so, or none of it.
         let stepped = project.folder.act(|| {
+            // As it is now: a merge since may have renamed its box.
+            let held = book.entries.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|held| held.uid == entry.uid).cloned();
+            let entry = held.unwrap_or(entry);
             if let Some(what) = moved(&project, &entry, way) {
                 return Err(conflict(&book, &entry, &what.0, way, &what.1).0);
             }

@@ -1159,6 +1159,10 @@ fn read_boxes(dir: &FsPath) -> BTreeMap<String, String> {
     box_prompts(dir)
 }
 
+fn crdt_names(dir: &FsPath) -> BTreeMap<String, String> {
+    db::read_sync_snapshot(&dir.join(db::DB)).unwrap().doc.names()
+}
+
 /// cl-1477: two computers each add `hero`, and a `shot` that reads it. The project still opens, each shot reads the hero it was
 /// written for, and the takes and the places on the board stay with their boxes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1181,12 +1185,19 @@ async fn boxes_two_computers_added_under_one_name_both_stay() {
             }
             db::commit(&mut conn, &at, &before, &mut after, &db::Extra::default(), vec![], || (), || ()).unwrap();
         }
+        // Each says every box that goes by another name than it had there, or came with.
+        let ids = |dir: &FsPath| -> BTreeMap<String, String> { crdt_names(dir).into_iter().map(|(id, name)| (name, id)).collect() };
+        let (a_ids, b_ids) = (ids(&f.a), ids(&f.b));
         let told = |synced: api::calcifer::project::VaultSyncResult| {
-            let mut told: Vec<_> = synced.renamed.into_iter().map(|held| format!("{} is {}", held.from, held.to)).collect();
+            let mut told: Vec<_> = synced.renamed.into_iter().map(|held| (held.from, held.to, held.ours)).collect();
             told.sort();
             told
         };
-        let parted = ["hero is hero_2", "shot is shot_2"];
+        // The one of the lowest id keeps the name, so whose is renamed is this run's chance.
+        let parted = |ours: &BTreeMap<String, String>, theirs: &BTreeMap<String, String>| -> Vec<(String, String, bool)> {
+            ["hero", "shot"].map(|name| (name.to_owned(), format!("{name}_2"), ours[name] > theirs[name])).to_vec()
+        };
+        let own = |told: Vec<(String, String, bool)>| -> Vec<_> { told.into_iter().filter(|(.., ours)| *ours).collect() };
         if merged_first == "both at once" {
             // Each lists before the other sent anything, then each merges what the other sent before either sends its merge.
             for step in [Step::Listed, Step::Merge] {
@@ -1196,16 +1207,17 @@ async fn boxes_two_computers_added_under_one_name_both_stay() {
                     a.resume.notify_one();
                     b.resume.notify_one();
                 });
-                let expected: &[&str] = if step == Step::Merge { &parted } else { &[] };
-                assert_eq!((told(left), told(right)), (expected.iter().map(|s| (*s).to_owned()).collect(), expected.iter().map(|s| (*s).to_owned()).collect()));
+                let expected = if step == Step::Merge { (parted(&a_ids, &b_ids), parted(&b_ids, &a_ids)) } else { Default::default() };
+                assert_eq!((told(left), told(right)), expected);
             }
             f.sync(&f.a).await;
             f.sync(&f.b).await;
         } else {
-            let (first, second) = if merged_first == "B" { (&f.a, &f.b) } else { (&f.b, &f.a) };
+            let (first, second, sent, merged) = if merged_first == "B" { (&f.a, &f.b, &a_ids, &b_ids) } else { (&f.b, &f.a, &b_ids, &a_ids) };
             assert!(told(f.sync(first).await).is_empty());
-            assert_eq!(told(f.sync(second).await), parted);
-            assert!(told(f.sync(first).await).is_empty());
+            assert_eq!(told(f.sync(second).await), parted(merged, sent));
+            // The other hears of its own.
+            assert_eq!(told(f.sync(first).await), own(parted(sent, merged)));
         }
         let c = f.home.path().join("C");
         f.clone_to(&c).await;
@@ -1424,3 +1436,6 @@ fn per_version_incremental_delta_is_o1_on_large_take_history() {
 
 #[path = "vault_keybag_sync_tests.rs"]
 mod keybag;
+
+#[path = "vault_sync_names_tests.rs"]
+mod names;

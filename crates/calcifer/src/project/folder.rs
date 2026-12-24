@@ -2087,6 +2087,12 @@ impl Folder {
         Ok(WriterTurn { guard: Some(guard), root, _read: read })
     }
 
+    /// `write`, which commits to the project on a connection of its own, in the writer's turn: each act stands wholly before it, or on what it left.
+    pub(super) fn beside<R>(&self, write: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        let _turn = self.writer_turn()?;
+        write()
+    }
+
     fn writer<'t>(&self, turn: &'t mut Option<rusqlite::Connection>) -> Result<&'t mut rusqlite::Connection, Error> {
         if turn.is_none() {
             drop(self.held()?);
