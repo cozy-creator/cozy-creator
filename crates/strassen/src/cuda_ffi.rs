@@ -1685,8 +1685,8 @@ impl CudaDriver {
     }
 }
 
-/// Uniform read-only view of a live CUDA device buffer ([`DeviceBuf`], [`VmmScratchSlab`], or
-/// [`CudaScratchSlab`]) for kernel dispatchers such as `StrassenConvVaeOps`.
+/// Read-only view of a live CUDA device buffer for kernel dispatchers such as
+/// `StrassenConvVaeOps`.
 pub trait DeviceMemView {
     /// Base 64-bit CUDA device virtual address (`CUdeviceptr`).
     fn ptr(&self) -> CuDevicePtr;
@@ -1703,278 +1703,6 @@ impl DeviceMemView for DeviceBuf {
     #[inline]
     fn bytes(&self) -> usize {
         self.bytes
-    }
-}
-
-/// Stable-VA CUDA VMM scratch slab backed exclusively by [`varena::ScratchArena`].
-///
-/// Reserves a contiguous GPU virtual address range once (0 bytes of physical VRAM) and maps
-/// 2 MiB physical slabs on demand through `varena::GpuMemoryManager`. Calling [`Self::unmap_physical`]
-/// returns 100% of physical VRAM while preserving the exact virtual address reservation so captured
-/// `CUgraphExec` graphs survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
-pub struct VmmScratchSlab {
-    driver: Arc<CudaDriver>,
-    inner: varena::ScratchArena,
-}
-
-impl VmmScratchSlab {
-    /// Reserve a stable virtual address range of `reserve_bytes` (rounded up to 2 MiB VMM granularity)
-    /// with 0 bytes of physical VRAM mapped initially.
-    pub fn reserve(
-        driver: Arc<CudaDriver>,
-        device: CuDevice,
-        context: ContextHandle,
-        reserve_bytes: usize,
-    ) -> Result<Self> {
-        Self::reserve_on_stream(driver, device, context, reserve_bytes, 0)
-    }
-
-    /// Reserve a stable virtual address range bound to `stream` so per-stream capture isolation
-    /// (`var-048`) scopes capture checks strictly to this lane's stream.
-    pub fn reserve_on_stream(
-        driver: Arc<CudaDriver>,
-        device: CuDevice,
-        _context: ContextHandle,
-        reserve_bytes: usize,
-        stream: u64,
-    ) -> Result<Self> {
-        if !driver.supports_vmm(device) {
-            return Err(Error::Unsupported(format!(
-                "CUDA device {device} does not support Virtual Memory Management"
-            )));
-        }
-        let mgr = varena::GpuMemoryManager::open(device).map_err(varena_bridge::map_varena_err)?;
-        let inner = mgr
-            .scratch_arena_on_stream(reserve_bytes, stream)
-            .map_err(varena_bridge::map_varena_err)?;
-        Ok(Self { driver, inner })
-    }
-
-    /// Ensure at least `min_bytes` of physical VRAM are mapped starting at [`Self::ptr`], preserving
-    /// the exact base VA.
-    ///
-    /// Returns `Ok(true)` if mapped, or `Ok(false)` if `min_bytes` exceeds [`Self::reserved_bytes`].
-    pub fn ensure_mapped(&self, min_bytes: usize) -> Result<bool> {
-        self.inner
-            .ensure_mapped(min_bytes)
-            .map_err(varena_bridge::map_varena_err)
-    }
-
-    /// Acquire an active-use lease preventing Rung 1 `reclaim()` or `unmap_physical()` from
-    /// releasing physical VRAM backing while GPU kernels on this slab are in flight (`var-044`).
-    pub fn acquire_use(&self) -> varena::ScratchUseGuard {
-        self.inner.acquire_use()
-    }
-
-    /// Returns `true` if one or more active-use leases are currently held on this slab.
-    #[inline]
-    pub fn is_in_use(&self) -> bool {
-        self.inner.is_in_use()
-    }
-
-    /// Unmap and release all physical VRAM chunks while preserving the exact VA reservation and
-    /// [`Self::high_water_mapped_bytes`]. Returns the physical bytes freed.
-    ///
-    /// Callers must synchronize all GPU streams that may touch this slab before calling.
-    pub fn unmap_physical(&self) -> Result<usize> {
-        self.inner
-            .unmap_physical()
-            .map_err(varena_bridge::map_varena_err)
-    }
-
-    /// Remap physical pages back up to [`Self::high_water_mapped_bytes`] at the identical VA.
-    pub fn remap_high_water(&self) -> Result<bool> {
-        self.inner
-            .remap_high_water()
-            .map_err(varena_bridge::map_varena_err)
-    }
-
-    /// Base 64-bit CUDA device virtual address (`CUdeviceptr`) — invariant for the slab's lifetime.
-    #[inline]
-    pub fn ptr(&self) -> CuDevicePtr {
-        self.inner.ptr()
-    }
-
-    /// Checked pointer at `byte_offset` within currently mapped physical capacity.
-    #[inline]
-    pub fn ptr_at(&self, byte_offset: usize) -> Result<CuDevicePtr> {
-        let mapped = self.inner.mapped_bytes();
-        if byte_offset > mapped {
-            return Err(Error::Kernel(format!(
-                "VmmScratchSlab offset {byte_offset} exceeds mapped size {mapped}"
-            )));
-        }
-        Ok(self.inner.ptr() + byte_offset as u64)
-    }
-
-    /// Currently mapped physical capacity in bytes (`0` while unmapped during `Map(Level::Ram)`).
-    #[inline]
-    pub fn bytes(&self) -> usize {
-        self.inner.mapped_bytes()
-    }
-
-    /// Currently mapped physical capacity in bytes.
-    #[inline]
-    pub fn mapped_bytes(&self) -> usize {
-        self.inner.mapped_bytes()
-    }
-
-    /// Total reserved virtual address span in bytes.
-    #[inline]
-    pub fn reserved_bytes(&self) -> usize {
-        self.inner.reserved_bytes()
-    }
-
-    /// Peak mapped physical capacity remembered across [`Self::unmap_physical`].
-    #[inline]
-    pub fn high_water_mapped_bytes(&self) -> usize {
-        self.inner.high_water_mapped_bytes()
-    }
-
-    /// VMM physical allocation granularity in bytes (typically 2 MiB).
-    #[inline]
-    pub fn granularity(&self) -> usize {
-        self.inner.granularity()
-    }
-
-    /// Number of currently mapped physical chunks (`0` while unmapped).
-    #[inline]
-    pub fn chunk_count(&self) -> usize {
-        self.inner.chunk_count()
-    }
-
-    /// Synchronously upload `data` into `self` at `byte_offset` on `stream`.
-    pub fn upload_at_sync(
-        &self,
-        byte_offset: usize,
-        data: &[u8],
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let end = byte_offset
-            .checked_add(data.len())
-            .ok_or_else(|| Error::Kernel("VmmScratchSlab upload offset overflow".into()))?;
-        let mapped = self.inner.mapped_bytes();
-        if end > mapped {
-            return Err(Error::Kernel(format!(
-                "VmmScratchSlab upload [{byte_offset}..{end}] exceeds mapped size {mapped}"
-            )));
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: Bounds verified against `mapped_bytes` above; `stream` is a live runtime-owned
-        // `StreamHandle`; `stream_synchronize` ensures `data` stays valid until DMA completes.
-        unsafe {
-            self.driver.memcpy_htod_async(
-                self.inner.ptr() + byte_offset as u64,
-                data.as_ptr().cast(),
-                data.len(),
-                stream.raw(),
-            )?;
-            self.driver.stream_synchronize(stream.raw())?;
-        }
-        Ok(())
-    }
-}
-
-impl DeviceMemView for VmmScratchSlab {
-    #[inline]
-    fn ptr(&self) -> CuDevicePtr {
-        self.ptr()
-    }
-
-    #[inline]
-    fn bytes(&self) -> usize {
-        self.bytes()
-    }
-}
-
-/// CUDA scratch slab backed either by a stable-VA [`VmmScratchSlab`] (`varena::StableScratch`)
-/// or a [`DeviceBuf`] (`varena::working`) when allocations exceed the stable-VA cap.
-pub enum CudaScratchSlab {
-    Vmm(VmmScratchSlab),
-    Raw(DeviceBuf),
-}
-
-impl CudaScratchSlab {
-    #[inline]
-    pub fn ptr(&self) -> CuDevicePtr {
-        match self {
-            Self::Vmm(v) => v.ptr(),
-            Self::Raw(b) => b.ptr(),
-        }
-    }
-
-    #[inline]
-    pub fn ptr_at(&self, byte_offset: usize) -> Result<CuDevicePtr> {
-        match self {
-            Self::Vmm(v) => v.ptr_at(byte_offset),
-            Self::Raw(b) => b.ptr_at(byte_offset),
-        }
-    }
-
-    #[inline]
-    pub fn bytes(&self) -> usize {
-        match self {
-            Self::Vmm(v) => v.bytes(),
-            Self::Raw(b) => b.bytes(),
-        }
-    }
-
-    /// Physical VRAM bytes currently mapped/allocated for this scratch slab.
-    #[inline]
-    pub fn mapped_bytes(&self) -> usize {
-        match self {
-            Self::Vmm(v) => v.mapped_bytes(),
-            Self::Raw(b) => b.bytes(),
-        }
-    }
-
-    #[inline]
-    pub fn is_vmm(&self) -> bool {
-        matches!(self, Self::Vmm(_))
-    }
-
-    /// Acquire an active-use lease on the underlying VMM scratch arena (`None` for raw fallback).
-    #[inline]
-    pub fn acquire_use(&self) -> Option<varena::ScratchUseGuard> {
-        match self {
-            Self::Vmm(v) => Some(v.acquire_use()),
-            Self::Raw(_) => None,
-        }
-    }
-
-    /// Returns `true` if the underlying VMM scratch arena currently holds an active-use lease.
-    #[inline]
-    pub fn is_in_use(&self) -> bool {
-        match self {
-            Self::Vmm(v) => v.is_in_use(),
-            Self::Raw(_) => false,
-        }
-    }
-
-    pub fn upload_at_sync(
-        &self,
-        byte_offset: usize,
-        data: &[u8],
-        stream: StreamHandle,
-    ) -> Result<()> {
-        match self {
-            Self::Vmm(v) => v.upload_at_sync(byte_offset, data, stream),
-            Self::Raw(b) => b.upload_at_sync(byte_offset, data, stream),
-        }
-    }
-}
-
-impl DeviceMemView for CudaScratchSlab {
-    #[inline]
-    fn ptr(&self) -> CuDevicePtr {
-        self.ptr()
-    }
-
-    #[inline]
-    fn bytes(&self) -> usize {
-        self.bytes()
     }
 }
 
@@ -2534,7 +2262,6 @@ pub struct RegisteredHostSlab {
     owner_device: Option<CuDevice>, owner_context: CuContext,
     _owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
 }
-pub type RegisteredHostSlice = RegisteredHostSlab;
 // SAFETY: Portable read-only registered host mapping is readable from any thread/CUDA context.
 unsafe impl Send for RegisteredHostSlab {}
 // SAFETY: Exposes immutable `&[u8]` only; underlying `_owner` is `Send + Sync`.
@@ -2894,8 +2621,7 @@ impl Drop for RawUninitPinnedHostBuf {
     fn drop(&mut self) {
         let mut freed_ok = true;
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and `PinnedDtoHBatch::drop`
-            // guarantees the owning stream is synchronized before any pending item drops.
+            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc`, and no transfer into it is pending.
             if let Err(err) = unsafe {
                 self.driver.mem_free_host_ensuring_ctx(
                     self.ptr.cast(),
@@ -2918,104 +2644,6 @@ impl Drop for RawUninitPinnedHostBuf {
         } else if let Some(res) = self.budget_reservation.take() {
             std::mem::forget(res);
         }
-    }
-}
-
-/// Safe crate-internal batched D2H transfer helper into budgeted page-locked [`PinnedHostBuf`]s on
-/// a single `StreamHandle`, used by `Engine::reclaim_own_vmm_weights` to capture resident GPU VMM
-/// weight regions into pinned host RAM before `varena::reclaim_regions` with ONE
-/// `cuStreamSynchronize` across the batch and ZERO `unsafe` in callers.
-///
-/// Guarantees `cuStreamSynchronize` runs BEFORE any destination buffer or residency pin `G` is
-/// dropped (even on error or unwind), and never exposes uninitialized bytes.
-pub(crate) struct PinnedDtoHBatch<G> {
-    driver: Arc<CudaDriver>,
-    stream: StreamHandle,
-    items: Vec<(RawUninitPinnedHostBuf, G)>,
-    in_flight: bool,
-}
-
-impl<G> PinnedDtoHBatch<G> {
-    pub(crate) fn new(driver: Arc<CudaDriver>, stream: StreamHandle) -> Self {
-        Self {
-            driver,
-            stream,
-            items: Vec::new(),
-            in_flight: false,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    /// Reserve `bytes` from `budget` (checking live host-RAM admission safety floor), allocate
-    /// page-locked host memory (`cuMemHostAlloc`), and enqueue `cuMemcpyDtoHAsync_v2` from
-    /// `src_device` onto `self.stream`.
-    ///
-    /// Returns `Ok(true)` if enqueued, `Ok(false)` if budget/host-RAM admission or `cuMemHostAlloc`
-    /// declined (calling `drop(guard)` cleanly with zero error), or `Err` on CUDA copy failure.
-    pub(crate) fn alloc_and_enqueue_budgeted(
-        &mut self,
-        src_device: CuDevicePtr,
-        bytes: usize,
-        budget: &Arc<crate::raw_weights::GlobalPinnedHostBudget>,
-        guard: G,
-    ) -> Result<bool> {
-        if bytes == 0 || src_device == 0 || self.stream.raw().is_null() {
-            return Ok(false);
-        }
-        let Some(raw) =
-            RawUninitPinnedHostBuf::try_alloc_budgeted(Arc::clone(&self.driver), bytes, budget)?
-        else {
-            return Ok(false);
-        };
-        // Pre-reserve Vec capacity BEFORE enqueueing async DMA so `self.items.push` cannot
-        // allocate or unwind while a GPU transfer into `raw.ptr` is in flight.
-        self.items.reserve(1);
-        // SAFETY: `raw.ptr` is a live `bytes`-byte portable pinned host buffer, `src_device` is
-        // pinned resident in GPU memory by `guard`, and `self.stream` is a live CUDA stream on the
-        // current context. On success `self.items` retains both `raw` and `guard` until
-        // `synchronize_stream` completes in `finish()` or `Drop`.
-        unsafe {
-            self.driver
-                .memcpy_dtoh_async(raw.ptr.cast(), src_device, bytes, self.stream.raw())?;
-        }
-        self.in_flight = true;
-        self.items.push((raw, guard));
-        Ok(true)
-    }
-
-    /// Synchronize `self.stream` ONCE across all queued D2H copies and return the fully
-    /// initialized `(PinnedHostBuf, guard)` pairs.
-    pub(crate) fn finish(mut self) -> Result<Vec<(PinnedHostBuf, G)>> {
-        if self.items.is_empty() {
-            self.in_flight = false;
-            return Ok(Vec::new());
-        }
-        let sync_res = self.driver.synchronize_stream(self.stream);
-        self.in_flight = false;
-        sync_res?;
-        let items = std::mem::take(&mut self.items);
-        let mut out = Vec::with_capacity(items.len());
-        for (raw, guard) in items {
-            // SAFETY: `synchronize_stream` succeeded, so `cuMemcpyDtoHAsync_v2` has written all
-            // `raw.bytes` bytes into `raw.ptr`.
-            let buf = unsafe { raw.assume_initialized() };
-            out.push((buf, guard));
-        }
-        Ok(out)
-    }
-}
-
-impl<G> Drop for PinnedDtoHBatch<G> {
-    fn drop(&mut self) {
-        if self.in_flight {
-            let _ = self.driver.synchronize_stream(self.stream);
-            self.in_flight = false;
-        }
-        // `self.items` drops after this block with `self.stream` guaranteed quiescent.
     }
 }
 
@@ -5865,24 +5493,6 @@ pub(crate) fn build_cudnn_sdpa_plan_desc(is_f16: bool, batch: i32, h_q: i32, h_k
     let (has_bias, bias_b, bias_h, bias_q, bias_k, bias_is_f32) = bias.map_or((0, 0, 0, 0, 0, 0), |b| (1, b.dims[0], b.dims[1], b.dims[2], b.dims[3], i32::from(b.is_f32)));
     Ok(StrassenCudnnSdpaDesc { dtype: if is_f16 { StrassenCudnnSdpaDesc::DTYPE_F16 } else { StrassenCudnnSdpaDesc::DTYPE_BF16 }, batch, h_q, h_kv, seq_q, seq_k, head_dim, causal: i32::from(causal), q_batch_stride: strides[0], q_seq_stride: strides[1], k_batch_stride: strides[2], k_seq_stride: strides[3], v_batch_stride: strides[4], v_seq_stride: strides[5], o_batch_stride: strides[6], o_seq_stride: strides[7], has_bias, bias_b, bias_h, bias_q, bias_k, bias_is_f32 })
 }
-
-/// Advisory live persistent cuDNN shared scratch bytes (`0`: shared per-device cuDNN fallback
-/// scratch was deleted in P0.37; every cuDNN op uses caller-owned workspace/scratch).
-pub fn cudnn_scratch_bytes(_device: i32) -> usize {
-    0
-}
-
-/// Compatibility no-op (`P0.37`): cuDNN holds zero persistent per-device fallback workspace.
-pub fn release_loaded_cudnn_scratch_reporting(_device: i32) -> usize {
-    0
-}
-
-/// Compatibility no-op (`P0.37`): cuDNN holds zero persistent per-device fallback workspace.
-pub fn release_loaded_cudnn_scratch(_device: i32) {}
-
-/// Compatibility no-op (`P0.37`): cuDNN holds zero persistent per-device fallback workspace to
-/// reclaim; every cuDNN call uses caller-owned or per-call stream-fenced `varena` scratch.
-pub fn ensure_cudnn_reclaim_hook_registered(_mgr: &Arc<varena::GpuMemoryManager>) {}
 
 /// Safe Rust handle around a loaded `libstrassen_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
 ///

@@ -653,7 +653,7 @@ impl<'a> RunCtx<'a> {
         if let Some(reliever) = self.vram_reliever {
             reliever.release_ephemera(engine);
         } else {
-            engine.release_ephemeral_buffers();
+            engine.trim_vram();
         }
     }
 
@@ -667,7 +667,7 @@ impl<'a> RunCtx<'a> {
         if let Some(reliever) = self.vram_reliever {
             reliever.relieve_for_decode(engine, min_free_bytes, force_aggressive);
         } else {
-            engine.release_ephemeral_buffers();
+            engine.trim_vram();
         }
     }
 

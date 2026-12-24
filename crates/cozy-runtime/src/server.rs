@@ -366,10 +366,9 @@ impl LoadedConstruction {
         }
     }
 
-    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): for VMM-backed runners,
-    /// releases ephemeral GPU buffers, captured CUDA graph `DeviceBuf`s, shared VAE
-    /// strong refs, and targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) while
-    /// keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
+    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): for CUDA runners, releases its
+    /// weights, ephemeral GPU buffers, captured CUDA graph `DeviceBuf`s and shared VAE strong refs
+    /// while keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
     /// (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`), drops the runner outside the lock (`EvictedToCold`)
     /// so non-VMM GPU weights are genuinely freed instead of becoming un-evictable `HostRam` zombies.
     fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> WarmDemoteOutcome {
@@ -2197,14 +2196,11 @@ impl ExecutorSession {
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             if let Some(primary_decision) = decisions.first() {
                 let act_bytes = primary_decision.activation_reservation_bytes();
-                let weight_bytes = primary_decision.weight_reservation_bytes();
                 if let Err(err) = self.relieve_vram_pressure_for_invoke(
                     &invoke.construction,
                     &target_devs,
                     primary_decision.varena_regime,
                     act_bytes,
-                    weight_bytes,
-                    primary_decision.tail_ring_slots.max(1),
                 ) {
                     clear_cancel_flag(&self.cancelled_ids, &req_id);
                     let variant_name = self
@@ -2614,7 +2610,6 @@ impl ExecutorSession {
                 }
                 if let Ok(mgr) = varena::GpuMemoryManager::open(device) {
                     mgr.set_vram_cap(self.vram_cap_bytes.and_then(|c| usize::try_from(c).ok()));
-                    strassen::internal::cuda_ffi::ensure_cudnn_reclaim_hook_registered(&mgr);
                     self.reclaim_hooks.insert(device);
                 }
             }
@@ -2645,7 +2640,6 @@ impl ExecutorSession {
             let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
             record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
             ctx.set_software_vram_cap(self.vram_cap_bytes);
-            let mut seen_engines: std::collections::HashSet<usize> = std::collections::HashSet::new();
             let mut seen_warm_caches: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
             for (name, c) in &self.constructions {
@@ -2659,36 +2653,16 @@ impl ExecutorSession {
                 }
                 let is_primary_cache_owner =
                     seen_warm_caches.insert(Arc::as_ptr(&c.warm_runner) as usize);
-                let mut live_vmm_weight_bytes = 0u64;
-                let mut any_vmm_on_dev = false;
-                let mut any_mapped_vmm_on_dev = false;
-                let runner_weight_bytes = c
+                let resident_weight_bytes = c
                     .warm_runner
                     .with_runner(|r| r.resident_weight_vram_bytes(dev))
                     .unwrap_or(0);
-                for eng in &engines {
-                    if eng.device_ordinal() == dev {
-                        let eng_vmm_bytes = eng.vmm_weight_vram_bytes();
-                        if eng.use_vmm_streaming() {
-                            any_vmm_on_dev = true;
-                            if eng_vmm_bytes > 0 || runner_weight_bytes > 0 {
-                                any_mapped_vmm_on_dev = true;
-                            }
-                        }
-                        // Deduplicate shared `Arc<Engine>` instances (e.g. shared FLUX.2 VAE)
-                        // so shared weights are never double-counted when summing VRAM (`cr-358`).
-                        if seen_engines.insert(Arc::as_ptr(eng) as usize) {
-                            live_vmm_weight_bytes =
-                                live_vmm_weight_bytes.saturating_add(eng_vmm_bytes);
-                        }
-                    }
-                }
-                if is_primary_cache_owner {
-                    live_vmm_weight_bytes = live_vmm_weight_bytes.max(runner_weight_bytes);
-                }
+                let cuda_on_dev = engines
+                    .iter()
+                    .any(|e| e.device_ordinal() == dev && e.is_cuda());
                 let tier = match c.warm_runner.residency() {
                     Some(WarmResidency::Gpu) => {
-                        if any_vmm_on_dev && !any_mapped_vmm_on_dev {
+                        if cuda_on_dev && resident_weight_bytes == 0 {
                             ModelResidencyTier::HostRam
                         } else {
                             ModelResidencyTier::Gpu
@@ -2701,8 +2675,8 @@ impl ExecutorSession {
                 // alias constructions sharing the same `Arc<ConstructionWarmCache>`.
                 let weight_vram_bytes = match tier {
                     ModelResidencyTier::Gpu if is_primary_cache_owner => {
-                        if live_vmm_weight_bytes > 0 {
-                            live_vmm_weight_bytes
+                        if resident_weight_bytes > 0 {
+                            resident_weight_bytes
                         } else {
                             c.estimated_gpu_weight_bytes()
                         }
@@ -5545,8 +5519,6 @@ impl ExecutorSession {
         devs: &[i32],
         regime: varena::ExecutionRegime,
         admitted_activation_bytes: u64,
-        admitted_weight_bytes: u64,
-        admitted_stream_slots: usize,
     ) -> varena::Result<()> {
         let Some(&dev) = devs.first() else {
             return Ok(());
@@ -5619,20 +5591,13 @@ impl ExecutorSession {
             .warm_runner
             .with_runner(|r| r.resident_weight_vram_bytes(dev))
             .unwrap_or(0);
-        let incoming_uses_vmm = incoming_engines
+        let incoming_on_cuda = incoming_engines
             .iter()
-            .any(|e| e.device_ordinal() == dev && e.use_vmm_streaming());
-        let incoming_resident_weight_bytes = if incoming_already_on_gpu && incoming_live_resident > 0 {
-            let vmm_bytes = incoming_engines
-                .iter()
-                .filter(|e| e.device_ordinal() == dev)
-                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()));
-            incoming_live_resident.max(vmm_bytes)
-        } else if incoming_already_on_gpu && incoming_uses_vmm {
-            incoming_engines
-                .iter()
-                .filter(|e| e.device_ordinal() == dev)
-                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()))
+            .any(|e| e.device_ordinal() == dev && e.is_cuda());
+        let incoming_resident_weight_bytes = if incoming_already_on_gpu
+            && (incoming_live_resident > 0 || incoming_on_cuda)
+        {
+            incoming_live_resident
         } else if incoming_already_on_gpu {
             weight_bytes
         } else {
@@ -5653,44 +5618,14 @@ impl ExecutorSession {
             active_required_mib = active_required >> 20,
             "varena regime-derived pre-invoke VRAM relief target"
         );
-        let mut all_incoming_region_ids: Vec<u64> = Vec::new();
         let mut incoming_owner_ids_by_dev: Vec<(i32, u64)> = Vec::new();
-        for &d in devs {
-            let mut dev_regions: Vec<u64> = Vec::new();
-            for eng in &incoming_engines {
-                if eng.device_ordinal() == d {
-                    for rid in eng.varena_weight_region_ids() {
-                        if !dev_regions.contains(&rid) {
-                            dev_regions.push(rid);
-                        }
-                        if !all_incoming_region_ids.contains(&rid) {
-                            all_incoming_region_ids.push(rid);
-                        }
-                    }
-                    if let Some(oid) = eng.varena_owner_id()
-                        && !incoming_owner_ids_by_dev.contains(&(d, oid))
-                    {
-                        incoming_owner_ids_by_dev.push((d, oid));
-                    }
-                }
-            }
-            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
-                mgr.set_upcoming_region_order(&dev_regions);
-                if let Some(pin_summary) = crate::gpu_residency::request_live_loop_prefix(
-                    &mgr,
-                    &dev_regions,
-                    admitted_weight_bytes,
-                    admitted_stream_slots,
-                ) {
-                    tracing::debug!(
-                        construction = %incoming_name,
-                        device = d,
-                        pinned_regions = pin_summary.pinned_count,
-                        streamed_regions = pin_summary.streamed_count,
-                        full_resident = pin_summary.full_resident,
-                        "varena prefix requested for live invoke"
-                    );
-                }
+        for eng in &incoming_engines {
+            let d = eng.device_ordinal();
+            if devs.contains(&d)
+                && let Some(oid) = eng.varena_owner_id()
+                && !incoming_owner_ids_by_dev.contains(&(d, oid))
+            {
+                incoming_owner_ids_by_dev.push((d, oid));
             }
         }
         let relieved = run_pre_invoke_vram_relief(
@@ -5698,7 +5633,6 @@ impl ExecutorSession {
             active_required,
             &query_free,
             |req| {
-                let _region_protect = varena::protect_reclaim_regions(&all_incoming_region_ids);
                 let _owner_protects: Vec<varena::ReclaimProtectGuard> = incoming_owner_ids_by_dev
                     .iter()
                     .filter_map(|&(d, oid)| {
@@ -5870,8 +5804,7 @@ impl ExecutorSession {
         let evicted_dev = match map.level {
             Level::Ram => {
                 // Owner decision (2026-12-10 & 2026-12-12): demote this construction's GPU scratch
-                // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
-                // while keeping pre-packed host-RAM weight regions alive within the safe host-RAM
+                // AND weights immediately while keeping its host-RAM copies within the safe host-RAM
                 // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
                 // untouched. Non-VMM runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to
                 // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
@@ -5922,16 +5855,10 @@ impl ExecutorSession {
                             ))]
                             {
                                 let dev = ctx.gpu_id();
-                                let runner_weight_bytes = c
+                                let resident = c
                                     .warm_runner
                                     .with_runner(|r| r.resident_weight_vram_bytes(dev))
                                     .unwrap_or(0);
-                                let mapped: u64 = engines
-                                    .iter()
-                                    .filter(|e| e.device_ordinal() == dev)
-                                    .map(|e| e.vmm_weight_vram_bytes())
-                                    .sum();
-                                let resident = mapped.max(runner_weight_bytes);
                                 if resident > 0 {
                                     resident
                                 } else {
@@ -6936,8 +6863,6 @@ impl ExecutorSession {
                 .expect("non-empty target_devs produces at least one LiveAdmissionDecision");
             let primary_regime = primary_decision.varena_regime;
             let primary_activation_bytes = primary_decision.activation_reservation_bytes();
-            let primary_weight_bytes = primary_decision.weight_reservation_bytes();
-            let primary_stream_slots = primary_decision.tail_ring_slots.max(1);
             tracing::debug!(
                 construction = %invoke.construction,
                 request_id = %invoke.request_id,
@@ -6946,14 +6871,12 @@ impl ExecutorSession {
                 min_floor_mib = primary_decision.min_floor_bytes >> 20,
                 activation_mib = primary_activation_bytes >> 20,
                 pinned_prefix_blocks = primary_decision.pinned_prefix_blocks,
-                stream_slots = primary_stream_slots,
+                stream_slots = primary_decision.tail_ring_slots.max(1),
                 "live strassen::exec + varena admission granted"
             );
             Some((
                 primary_regime,
                 primary_activation_bytes,
-                primary_weight_bytes,
-                primary_stream_slots,
                 gang_guard,
             ))
         } else {
@@ -6967,26 +6890,10 @@ impl ExecutorSession {
         // 192 GB) using `GpuMemoryAuthority` and the selected `varena::ExecutionRegime` vs. live
         // `cuMemGetInfo_v2` free VRAM — zero magic thresholds.
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        struct UpcomingRegionOrderGuard {
-            devices: Vec<i32>,
-        }
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        impl Drop for UpcomingRegionOrderGuard {
-            fn drop(&mut self) {
-                for &d in &self.devices {
-                    if let Some(mgr) = varena::GpuMemoryManager::get(d) {
-                        mgr.clear_upcoming_region_order();
-                    }
-                }
-            }
-        }
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        let (_gang_vram_guard, _upcoming_region_order_guard, _active_model_leases) =
+        let (_gang_vram_guard, _active_model_leases) =
             if let Some((
                 admitted_regime,
                 admitted_activation_bytes,
-                admitted_weight_bytes,
-                admitted_stream_slots,
                 gang_guard,
             )) = admitted_regime_and_guard
             {
@@ -7012,14 +6919,7 @@ impl ExecutorSession {
                     &target_devs,
                     admitted_regime,
                     admitted_activation_bytes,
-                    admitted_weight_bytes,
-                    admitted_stream_slots,
                 ) {
-                    for &d in &target_devs {
-                        if let Some(mgr) = varena::GpuMemoryManager::get(d) {
-                            mgr.clear_upcoming_region_order();
-                        }
-                    }
                     tracing::error!(
                         construction = %invoke.construction,
                         request_id = %invoke.request_id,
@@ -7060,13 +6960,10 @@ impl ExecutorSession {
                     .collect();
                 (
                     Some(gang_guard),
-                    Some(UpcomingRegionOrderGuard {
-                        devices: target_devs.clone(),
-                    }),
                     leases,
                 )
             } else {
-                (None, None, Vec::new())
+                (None, Vec::new())
             };
         let output_schema = {
             let loaded_ref = self

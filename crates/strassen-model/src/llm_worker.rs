@@ -142,27 +142,15 @@ pub struct WorkerReclaimReport {
     pub retired_arena_bytes: usize,
     /// Cached LLM prefix / device tensor bytes released from `DeviceTensorStore` (`before - after`).
     pub retired_tensor_bytes: usize,
-    /// VMM weight bytes unmapped synchronously via `Engine::reclaim_own_vmm_weights*`.
-    pub reclaimed_vmm_bytes: usize,
 }
 
 impl WorkerReclaimReport {
-    /// Total bytes released across backend pinned/arena/tensor storage and VMM weight regions.
+    /// Total bytes released across backend pinned/arena/tensor storage.
     #[inline]
     pub const fn total_released_bytes(&self) -> usize {
         self.retired_pinned_bytes
             .saturating_add(self.retired_arena_bytes)
             .saturating_add(self.retired_tensor_bytes)
-            .saturating_add(self.reclaimed_vmm_bytes)
-    }
-
-    /// Bytes already physically unmapped outside `varena::PersistentPool` for direct crediting by
-    /// `varena::GpuMemoryManager` inside a `HookPriority::WarmCache` callback (`DeviceBuf` drops
-    /// enqueue stream-fenced `PersistentPool` retirements polled and credited by `varena` right
-    /// after the hook returns, matching `HostAuthorSession` and `var-050` proportional reclaim).
-    #[inline]
-    pub const fn direct_varena_freed_bytes(&self) -> usize {
-        self.reclaimed_vmm_bytes
     }
 }
 
@@ -586,7 +574,6 @@ impl WorkerLlmHost {
         let est_pinned = Arc::clone(&resident_pinned_bytes);
         let est_arena = Arc::clone(&allocated_arena_bytes);
         let est_tensors = Arc::clone(&resident_tensor_bytes);
-        let est_engine = Arc::downgrade(&engine);
         let hook_gate = Arc::clone(&reclaim_gate);
         let hook_tx = cmd_tx.clone();
         let reclaim_guard = Some(engine.register_warm_cache_reclaim_hook(
@@ -595,19 +582,15 @@ impl WorkerLlmHost {
                 if !est_gate.is_idle() {
                     return 0;
                 }
-                let vmm = est_engine
-                    .upgrade()
-                    .map_or(0, |e| e.vmm_weight_vram_bytes());
                 est_pinned
                     .load(Ordering::Acquire)
                     .saturating_add(est_arena.load(Ordering::Acquire))
-                    .saturating_add(est_tensors.load(Ordering::Acquire))
-                    .saturating_add(vmm) as usize
+                    .saturating_add(est_tensors.load(Ordering::Acquire)) as usize
             },
             move |target_bytes| {
-                hook_gate
-                    .try_reclaim_idle(&hook_tx, target_bytes)
-                    .direct_varena_freed_bytes()
+                let _ = hook_gate.try_reclaim_idle(&hook_tx, target_bytes);
+                // varena counts the freed slabs itself once their fences complete.
+                0
             },
         ));
 
@@ -660,11 +643,10 @@ impl WorkerLlmHost {
         self.resident_pinned_bytes.load(Ordering::Acquire) > 0
             || self.allocated_arena_bytes.load(Ordering::Acquire) > 0
             || self.resident_tensor_bytes.load(Ordering::Acquire) > 0
-            || self.engine.vmm_weight_vram_bytes() > 0
     }
 
-    /// Deterministically reclaim idle pinned weights, arena buffers, cached prefix tensors, and
-    /// VMM weights without blocking active tasks or using any wall-clock timeout.
+    /// Deterministically reclaim idle pinned weights, arena buffers and cached prefix tensors
+    /// without blocking active tasks or using any wall-clock timeout.
     pub fn try_reclaim_idle(&self, target_bytes: usize) -> WorkerReclaimReport {
         self.reclaim_gate
             .try_reclaim_idle(&self.cmd_tx, target_bytes)
@@ -892,7 +874,6 @@ fn handle_idle_cmd(
         WorkerCmd::Demote { reply_tx } => {
             session.drain_ephemeral();
             state.baked_cache.invalidate_source(state.store.source_id());
-            let _ = state.engine.reclaim_own_vmm_weights();
             state.refresh_residency(session);
             let _ = reply_tx.send(());
             None
@@ -907,7 +888,6 @@ fn handle_idle_cmd(
                 let pinned_before = session.backend().resident_pinned_bytes() as usize;
                 let arena_before = session.backend().allocated_arena_bytes();
                 let tensors_before = session.tensor_store().resident_tensor_bytes() as usize;
-                let vmm_before = state.engine.vmm_weight_vram_bytes() as usize;
                 if pinned_before > 0 || arena_before > 0 || tensors_before > 0 {
                     session.drain_ephemeral();
                 }
@@ -917,24 +897,11 @@ fn handle_idle_cmd(
                 let retired_pinned_bytes = pinned_before.saturating_sub(pinned_after);
                 let retired_arena_bytes = arena_before.saturating_sub(arena_after);
                 let retired_tensor_bytes = tensors_before.saturating_sub(tensors_after);
-                let backend_retired = retired_pinned_bytes
-                    .saturating_add(retired_arena_bytes)
-                    .saturating_add(retired_tensor_bytes);
-                let reclaimed_vmm_bytes = if vmm_before == 0 {
-                    0
-                } else if target_bytes == usize::MAX {
-                    state.engine.reclaim_own_vmm_weights()
-                } else {
-                    state
-                        .engine
-                        .reclaim_own_vmm_weights_up_to(target_bytes.saturating_sub(backend_retired))
-                };
                 state.refresh_residency(session);
                 WorkerReclaimReport {
                     retired_pinned_bytes,
                     retired_arena_bytes,
                     retired_tensor_bytes,
-                    reclaimed_vmm_bytes,
                 }
             };
             state.reclaim_gate.finish_reclaim();
@@ -1351,7 +1318,6 @@ fn run_worker_loop(
 
     session.drain_ephemeral();
     state.baked_cache.invalidate_source(state.store.source_id());
-    let _ = state.engine.reclaim_own_vmm_weights();
     state.refresh_residency(session);
 }
 

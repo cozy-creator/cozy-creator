@@ -1134,8 +1134,7 @@ impl WarmRunner {
         }
     }
 
-    /// Live GPU-resident weight bytes currently mapped on `dev` (covering both VMM weight regions
-    /// and pinned `LiveExecBackend` arena weights on `WorkerLlmHost`).
+    /// Live GPU-resident weight bytes on `dev`.
     #[cfg_attr(
         not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
         allow(dead_code)
@@ -1146,7 +1145,6 @@ impl WarmRunner {
             Self::LlmWorker(w) => {
                 if w.engine().device_ordinal() == dev {
                     w.resident_pinned_bytes()
-                        .max(w.engine().vmm_weight_vram_bytes())
                 } else {
                     0
                 }

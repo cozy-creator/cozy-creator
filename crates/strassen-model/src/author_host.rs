@@ -1368,10 +1368,9 @@ impl HostAuthorSession {
         Some((self.last_vram_telemetry, pinned_up))
     }
 
-    /// Whether this session currently holds any resident GPU weights, arena allocations, or
-    /// mapped VMM weight pages.
+    /// Whether this session currently holds any resident GPU weights or arena allocations.
     pub fn has_mapped_gpu_weights(&self) -> bool {
-        self.resident_gpu_bytes() > 0 || self.engine.vmm_weight_vram_bytes() > 0
+        self.resident_gpu_bytes() > 0
     }
 
     /// Evict cached reusable LLM prefixes scoped to `project` while preserving other projects'
@@ -1390,12 +1389,11 @@ impl HostAuthorSession {
     }
 
     /// Demote all resident GPU weights & ephemeral buffers to host RAM (releasing pinned
-    /// `DeviceBuf`s, CUDA arena, captured graphs, VMM pages, and flushing pending
-    /// `PersistentPool` fences).
+    /// `DeviceBuf`s, CUDA arena and captured graphs, and flushing pending `PersistentPool`
+    /// fences).
     pub fn demote_to_host(&mut self) {
         self.drain_all_for_release();
-        self.engine.release_ephemeral_buffers();
-        let _ = self.engine.reclaim_own_vmm_weights();
+        self.engine.trim_vram();
         let _ = self.engine.flush_pending_persistent_vram();
     }
 
@@ -2618,7 +2616,7 @@ impl HostAuthorSession {
                     if let Some(reliever) = vram_reliever {
                         reliever.release_ephemera(&eng_ephem);
                     } else {
-                        eng_ephem.release_ephemeral_buffers();
+                        eng_ephem.trim_vram();
                     }
                 });
             }
@@ -2628,7 +2626,7 @@ impl HostAuthorSession {
                     if let Some(reliever) = vram_reliever {
                         reliever.relieve_for_decode(&eng_relieve, min_free, force_aggressive);
                     } else {
-                        eng_relieve.release_ephemeral_buffers();
+                        eng_relieve.trim_vram();
                     }
                 });
             }
