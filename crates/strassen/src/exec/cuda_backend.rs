@@ -2330,7 +2330,37 @@ impl LiveExecBackend {
         self.execute_bound_plan_dispatch(graph, plan, inputs, output_bindings, true, true)
     }
 
+    /// The one way in to every execution path. What a step writes in place stays on the GPU until it
+    /// ends: moved to host memory, it would be bound as a copy, and the writes lost (`cr-491`).
     fn execute_bound_plan_dispatch(
+        &mut self,
+        graph: &OpGraph,
+        plan: &CompiledPlan,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        build_ordered: bool,
+        allow_graph_capture: bool,
+    ) -> Result<BoundExecOutput, ExecError> {
+        self.active_direct_input_ids = inputs
+            .values()
+            .filter_map(|input| match input {
+                ExecInput::DeviceDirect(handle) => Some(handle.id()),
+                ExecInput::Host(_) | ExecInput::Device(_) => None,
+            })
+            .collect();
+        let done = self.dispatch_bound_plan(
+            graph,
+            plan,
+            inputs,
+            output_bindings,
+            build_ordered,
+            allow_graph_capture,
+        );
+        self.active_direct_input_ids.clear();
+        done
+    }
+
+    fn dispatch_bound_plan(
         &mut self,
         graph: &OpGraph,
         plan: &CompiledPlan,
@@ -2962,17 +2992,8 @@ impl LiveExecBackend {
         };
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
-        self.active_direct_input_ids.clear();
-        for inp in inputs.values() {
-            if let ExecInput::DeviceDirect(handle) = inp {
-                self.active_direct_input_ids.insert(handle.id());
-            }
-        }
-        let prep_res = self
-            .prepare(graph, plan)
-            .and_then(|()| self.prepare_device_outputs(graph, plan, output_bindings));
-        self.active_direct_input_ids.clear();
-        prep_res?;
+        self.prepare(graph, plan)?;
+        self.prepare_device_outputs(graph, plan, output_bindings)?;
 
         // Sample Ready baseline BEFORE any input copy so the witness covers inputs -> export (`review-5400-exec` S4).
         let allocs_before = self.allocations_since_ready();
@@ -3325,17 +3346,8 @@ impl LiveExecBackend {
         self.validate_bound_inputs(graph, plan, inputs)?;
         self.begin_run_telemetry();
         let t_prep = Instant::now();
-        self.active_direct_input_ids.clear();
-        for inp in inputs.values() {
-            if let ExecInput::DeviceDirect(handle) = inp {
-                self.active_direct_input_ids.insert(handle.id());
-            }
-        }
-        let prep_res = self
-            .prepare(graph, plan)
-            .and_then(|()| self.prepare_device_outputs(graph, plan, output_bindings));
-        self.active_direct_input_ids.clear();
-        prep_res?;
+        self.prepare(graph, plan)?;
+        self.prepare_device_outputs(graph, plan, output_bindings)?;
         let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         let cap_before = self.stats.cuda_graphlet_captures;
         let rep_before = self.stats.cuda_graphlet_replays;
@@ -28521,6 +28533,51 @@ mod cr444_runtime_safety_tests {
         // An error that names no size.
         assert_eq!(be.release_idle_tensors(65, 0, &in_use), 64);
         assert!(be.tensor_store.is_in_host_ram_tier(&warm).unwrap());
+    }
+
+    /// `cr-491`: a step's in-place state left the GPU to make room for that same step, on the path
+    /// that runs without graph capture, and the step's writes were lost.
+    #[test]
+    fn cr491_in_place_state_stays_while_its_step_makes_room() {
+        let desc = TensorDesc::contiguous([1, 16], DType::F32); // 64 bytes
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", desc.clone());
+        let y = gb.push_op(
+            "add",
+            OpKind::Elementwise(ElementwiseOp::Add),
+            vec![x, x],
+            vec![("y".to_owned(), desc.clone())],
+            PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        )[0];
+        gb.mark_output(y);
+        let g = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap().plans.remove(0);
+
+        // Room for the plan and one of the two tensors.
+        let mut be = LiveExecBackend::with_config(
+            Engine::cpu(SmArch::Sm120),
+            LiveBackendConfig {
+                enable_cuda_graphs: false,
+                oom_limit_bytes: Some(plan.peak_total_vram_bytes + 64),
+            },
+        );
+        be.set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit(256));
+        // The state is the colder of the two, so it is the one that would go first.
+        let state = be.import_tensor(desc.clone(), &[0; 64]).unwrap();
+        let idle = be.import_tensor(desc, &[0; 64]).unwrap();
+        let ins = BTreeMap::from([(x, ExecInput::DeviceDirect(state.clone()))]);
+        be.execute_bound_plan(&g, &plan, &ins, &BTreeMap::new(), true, false).unwrap();
+        assert!(!be.tensor_store.is_in_host_ram_tier(&state).unwrap());
+        assert!(be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
     }
 
     /// Q1 Option-B: persistent request tensors exceeding `oom_limit_bytes` move automatically
