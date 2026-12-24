@@ -813,16 +813,16 @@ impl CallReader {
         self.held.match_indices(tag).map(|(at, _)| at).filter(|&at| self.is_tag(at))
     }
 
-    /// `read` with `written`, all of the answer so far: of the words for a tag in it, only those its token wrote are one.
-    pub(crate) fn follow<'s>(&self, mut read: Reading<'s>, written: &[u8]) -> Option<Reading<'s>> {
-        let Some(tags) = &self.tags else { return read.with(written, true) };
-        let mut from = 0;
-        for &at in tags {
+    /// `read`, which got `from` bytes into the answer, with the rest of `written`, all of it so far: of the words for a tag in
+    /// it, only those its token wrote are one.
+    pub(crate) fn follow<'s>(&self, mut read: Reading<'s>, written: &[u8], mut from: usize) -> Option<Reading<'s>> {
+        let Some(tags) = &self.tags else { return read.with(written.get(from..)?, true) };
+        for &at in tags.iter().filter(move |&&at| at >= from) {
             let end = at + if written.get(at..)?.starts_with(CALL_END.as_bytes()) { CALL_END.len() } else { CALL.len() };
             read = read.with(written.get(from..at)?, false)?.with(written.get(at..end)?, true)?;
             from = end;
         }
-        read.with(&written[from..], false)
+        read.with(written.get(from..)?, false)
     }
 
     pub(crate) fn read(&mut self, piece: &str) -> Vec<Part> {
@@ -1430,7 +1430,7 @@ mod tests {
             let Some(text) = String::from_utf8(written).ok().filter(|_| read.complete()) else { continue };
             let mut reader = CallReader::new(calls.clone(), answer.is_some(), tokens);
             places.into_iter().for_each(|place| reader.tag(place));
-            let again = reader.follow(calls.begin(answer), text.as_bytes());
+            let again = reader.follow(calls.begin(answer), text.as_bytes(), 0);
             assert!(again.is_some_and(|again| again.complete() && again.0[0].made == read.0[0].made), "{form:?} {schema} {text:?}");
             let mut heard = heard(reader, &[&text]);
             let fits = |value: &str, schema: &Value| {

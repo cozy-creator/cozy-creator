@@ -2115,9 +2115,6 @@ pub enum Grammar {
     Lark(String),
     Regex(String),
     Tokens(Vec<u32>),
-    /// The calls [`Chat::tools`] lets the model make, in an answer that may have to fit this schema. `generate` sets it
-    /// itself for a prompt that offers functions.
-    Calls(Option<String>),
 }
 
 /// Speculative drafting policy (`Off` default on raw [`GenerateOptions`]; `Auto` enables adaptive
@@ -3609,19 +3606,6 @@ fn results_in_order<'a>(turns: &[Turn<'a>]) -> Vec<&'a [UserPart<'a>]> {
     results
 }
 
-/// `opts`, held to the calls `prompt` lets the model make.
-fn with_calls(opts: &GenerateOptions, prompt: &Tokens) -> GenerateOptions {
-    let mut opts = opts.clone();
-    if let Some(calls) = &prompt.calls {
-        opts.grammar = match opts.grammar.take() {
-            None if calls.held() => Some(Grammar::Calls(None)),
-            Some(Grammar::JsonSchema(answer)) => Some(Grammar::Calls(Some(answer))),
-            other => other,
-        };
-    }
-    opts
-}
-
 fn media_to_info(media: &Media) -> MediaInfo {
     match media {
         Media::Image(img) => MediaInfo {
@@ -3750,111 +3734,59 @@ fn apply_penalties(logits: &mut [f32], history: &[u32], prompt_len: usize, penal
     }
 }
 
-/// Upfront grammar validation executed BEFORE prefill/GPU work (`cr-445` / Codex P4.1):
-/// refuses unsupported grammar variants (`Regex`, `Lark`) loudly with `AuthorError::Unsupported`
-/// instead of silently ignoring them!
-fn validate_grammar_request(grammar: Option<&Grammar>, vocab_size: usize) -> AuthorResult<()> {
-    let Some(g) = grammar else {
-        return Ok(());
-    };
-    match g {
-        Grammar::Tokens(allowed) => {
-            if allowed.is_empty() {
-                return Err(AuthorError::InvalidOp {
-                    op: "Grammar::Tokens".into(),
-                    detail: "allowed token list cannot be empty".into(),
-                });
-            }
-            if !allowed.iter().any(|&id| (id as usize) < vocab_size) {
-                return Err(AuthorError::InvalidOp {
-                    op: "Grammar::Tokens".into(),
-                    detail: "no allowed token id lies within vocabulary".into(),
-                });
-            }
-            Ok(())
-        }
-        Grammar::JsonSchema(schema) | Grammar::Calls(Some(schema)) => read_json_schema(schema).map(drop),
-        Grammar::Calls(None) => Ok(()),
-        Grammar::Regex(_) => Err(AuthorError::Unsupported {
-            op: "Request::generate(Grammar::Regex)".into(),
-            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
-        }),
-        Grammar::Lark(_) => Err(AuthorError::Unsupported {
-            op: "Request::generate(Grammar::Lark)".into(),
-            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM; refusing before generation".into(),
-        }),
-    }
+/// What an answer is held to, read once, before the model runs.
+enum Rules {
+    /// Every word of it is one of these tokens.
+    Tokens(Vec<u32>),
+    Schema(JsonSchema),
+    /// The calls the prompt lets the model make, in an answer that may have to fit a schema.
+    Calls(Arc<Calls>, Option<JsonSchema>),
 }
 
-/// `most`: how many of the likeliest legal tokens the caller may choose from; 0 is all.
-fn apply_grammar_mask(
-    logits: &mut [f32],
-    grammar: Option<&Grammar>,
-    tok: &Tokenizer,
-    stream: &StreamAccumulator,
-    most: usize,
-) -> AuthorResult<()> {
-    let Some(g) = grammar else {
-        return Ok(());
-    };
-    match g {
-        Grammar::Tokens(allowed) => {
-            if allowed.is_empty() {
-                return Err(AuthorError::InvalidOp {
-                    op: "Grammar::Tokens".into(),
-                    detail: "allowed token list cannot be empty".into(),
-                });
+impl Rules {
+    /// `calls`: what the prompt offers. None: the answer is free.
+    fn of(grammar: Option<&Grammar>, calls: Option<&Arc<Calls>>, vocab_size: usize) -> AuthorResult<Option<Self>> {
+        let unsupported = |kind: &str| AuthorError::Unsupported {
+            op: format!("Request::generate(Grammar::{kind})"),
+            detail: format!("Grammar::{kind} constrained decoding is not implemented in Strassen LLM; refusing before generation"),
+        };
+        Ok(match grammar {
+            None => calls.filter(|calls| calls.held()).map(|calls| Self::Calls(calls.clone(), None)),
+            Some(Grammar::JsonSchema(schema)) => {
+                let schema = read_json_schema(schema)?;
+                Some(match calls {
+                    Some(calls) => Self::Calls(calls.clone(), Some(schema)),
+                    None => Self::Schema(schema),
+                })
             }
-            let mut mask = vec![false; logits.len()];
-            let mut any_valid = false;
-            for &id in allowed {
-                if let Some(slot) = mask.get_mut(id as usize) {
-                    *slot = true;
-                    any_valid = true;
-                }
+            Some(Grammar::Tokens(allowed)) if allowed.iter().any(|&id| (id as usize) < vocab_size) => {
+                Some(Self::Tokens(allowed.clone()))
             }
-            if !any_valid {
+            Some(Grammar::Tokens(_)) => {
                 return Err(AuthorError::InvalidOp {
                     op: "Grammar::Tokens".into(),
                     detail: "no allowed token id lies within vocabulary".into(),
                 });
             }
-            for (i, slot) in logits.iter_mut().enumerate() {
-                if !mask[i] {
-                    *slot = f32::NEG_INFINITY;
-                }
-            }
-            Ok(())
-        }
-        // A thought is free, but the answer comes after it.
-        Grammar::JsonSchema(_) | Grammar::Calls(_) if stream.in_thinking => {
-            for id in end_token_ids(tok) {
-                if let Some(logit) = logits.get_mut(id as usize) {
-                    *logit = f32::NEG_INFINITY;
-                }
-            }
-            Ok(())
-        }
-        Grammar::JsonSchema(schema) => {
-            let schema = read_json_schema(schema)?;
-            keep_to(logits, Held::Schema(schema.begin()), tok, stream, most)
-        }
-        Grammar::Calls(answer) => {
-            let answer = answer.as_deref().map(read_json_schema).transpose()?;
-            let calls = stream.calls.as_ref().map(|reader| &*reader.calls).ok_or_else(|| AuthorError::InvalidOp {
-                op: "Grammar::Calls".into(),
-                detail: "the prompt offers no functions".into(),
-            })?;
-            keep_to(logits, Held::Calls(calls.begin(answer.as_ref())), tok, stream, most)
-        }
-        Grammar::Regex(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Regex".into(),
-            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
-        }),
-        Grammar::Lark(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Lark".into(),
-            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM".into(),
-        }),
+            Some(Grammar::Regex(_)) => return Err(unsupported("Regex")),
+            Some(Grammar::Lark(_)) => return Err(unsupported("Lark")),
+        })
+    }
+
+    /// Whether the finished answer `text` is whole. Calls aren't part of it, but one that was cut short is.
+    fn check(&self, text: &str) -> AuthorResult<()> {
+        let said = text.trim();
+        let schema = match self {
+            Self::Schema(schema) => schema,
+            Self::Calls(_, Some(schema)) if !said.is_empty() && !said.starts_with(CALL) => schema,
+            _ => return Ok(()),
+        };
+        let detail = match schema.begin().with(said.as_bytes()) {
+            Some(read) if read.complete() => return Ok(()),
+            Some(_) => "generated output is not valid complete JSON: it ended partway; more `max_tokens` may finish it",
+            None => "the answer doesn't fit its schema",
+        };
+        Err(AuthorError::InvalidOp { op: "Grammar::JsonSchema".into(), detail: detail.into() })
     }
 }
 
@@ -3878,16 +3810,18 @@ fn end_token_ids(tok: &Tokenizer) -> Vec<u32> {
     ids
 }
 
-/// What an answer is held to, and how far it got.
-enum Held<'s> {
+/// Rules, as far as an answer got in them.
+enum Reading<'s> {
+    Tokens(&'s [u32]),
     Schema(json_schema::Reading<'s>),
     Calls(tool_calls::Reading<'s>),
 }
 
-impl Held<'_> {
+impl Reading<'_> {
     /// `tags`: `bytes` may spell the tags of a call.
     fn with(&self, bytes: &[u8], tags: bool) -> Option<Self> {
         Some(match self {
+            Self::Tokens(allowed) => Self::Tokens(allowed),
             Self::Schema(read) => Self::Schema(read.with(bytes)?),
             Self::Calls(read) => Self::Calls(read.with(bytes, tags)?),
         })
@@ -3895,6 +3829,7 @@ impl Held<'_> {
 
     fn complete(&self) -> bool {
         match self {
+            Self::Tokens(_) => true,
             Self::Schema(read) => read.complete(),
             Self::Calls(read) => read.complete(),
         }
@@ -3911,104 +3846,112 @@ fn spells(begun: &[u8], bytes: &[u8]) -> bool {
     (begun.is_empty() && bytes.is_ascii()) || std::str::from_utf8(&[begun, bytes].concat()).map_or_else(|e| e.error_len().is_none(), |_| true)
 }
 
-/// Leaves the `most` likeliest tokens (0: all) after which an answer that fits is still possible.
-fn keep_to(
-    logits: &mut [f32],
-    held: Held<'_>,
-    tok: &Tokenizer,
-    stream: &StreamAccumulator,
-    most: usize,
-) -> AuthorResult<()> {
-    /// Past these, a token matters only if none of them is legal.
-    const LIKELY: usize = 1024;
-    let (op, tags) = match held {
-        Held::Schema(_) => ("Grammar::JsonSchema", None),
-        Held::Calls(_) => ("Grammar::Calls", call_tokens(tok)),
-    };
-    let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
-    let written = stream.written();
-    let read = match (held, &stream.calls) {
-        (Held::Calls(read), Some(calls)) => calls.follow(read, &written).map(Held::Calls),
-        (held, _) => held.with(&written, true),
-    };
-    let read = read.ok_or_else(|| refuse("the answer no longer fits its schema"))?;
-    let ends = end_token_ids(tok);
-    // The newlines after a thought aren't kept, so they make no room for more blanks.
-    let skips = stream.skip_newlines && written.is_empty();
-    let begun = std::str::from_utf8(&written).err().map_or(&[][..], |e| &written[e.valid_up_to()..]);
-    let fits = |bytes: &[u8], tags: bool| {
-        let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
-        spells(begun, bytes) && read.with(&bytes[skipped..], tags).is_some()
-    };
-    // Qwen3's template leaves it to the model to begin its thought.
-    let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
-    let legal = |id: &u32| {
-        if thinks == Some(*id) {
-            return true;
-        }
-        if ends.contains(id) {
-            return read.complete();
-        }
-        if let (Some((open, close)), Held::Calls(read)) = (tags, &read)
-            && [open, close].contains(id)
-        {
-            return if *id == open { read.opens() } else { read.closes() };
-        }
-        !tok.is_special_token(*id)
-            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && fits(&b, tags.is_none()))
-    };
-    let mut ids: Vec<u32> = (0..logits.len() as u32).filter(|&id| logits[id as usize].is_finite()).collect();
-    let falling = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
-    let likely = ids.len().min(LIKELY);
-    if likely < ids.len() {
-        ids.select_nth_unstable_by(likely, falling);
-    }
-    let (likely, rest) = ids.split_at_mut(likely);
-    likely.sort_unstable_by(falling);
-    let most = if most == 0 { usize::MAX } else { most };
-    let mut kept: Vec<u32> = likely.iter().copied().filter(legal).take(most).collect();
-    if kept.is_empty() {
-        kept.extend(rest.iter().copied().filter(legal));
-    }
-    if kept.is_empty() {
-        return Err(refuse("no token of this vocabulary goes on with an answer that fits the schema"));
-    }
-    let kept: Vec<(u32, f32)> = kept.into_iter().map(|id| (id, logits[id as usize])).collect();
+/// Leaves only the tokens `kept`, with their scores.
+fn leave(logits: &mut [f32], kept: &[(usize, f32)]) {
     logits.fill(f32::NEG_INFINITY);
-    for (id, logit) in kept {
-        logits[id as usize] = logit;
+    for &(id, logit) in kept {
+        logits[id] = logit;
     }
-    Ok(())
 }
 
-fn validate_final_grammar(grammar: Option<&Grammar>, visible_text: &str) -> AuthorResult<()> {
-    let Some(g) = grammar else {
-        return Ok(());
-    };
-    match g {
-        Grammar::JsonSchema(schema) => {
-            let schema = read_json_schema(schema)?;
-            let read = schema.begin().with(visible_text.trim().as_bytes());
-            let detail = match read {
-                Some(read) if read.complete() => return Ok(()),
-                Some(_) => "generated output is not valid complete JSON: it ended partway; more `max_tokens` may finish it",
-                None => "the answer doesn't fit its schema",
-            };
-            Err(AuthorError::InvalidOp { op: "Grammar::JsonSchema".into(), detail: detail.into() })
+/// Holds the words picked for an answer to its rules. It reads on from the word before, so one that has picked a word can only
+/// go on with that answer.
+struct Held<'s> {
+    tok: &'s Tokenizer,
+    /// None: the answer is free.
+    rules: Option<Reading<'s>>,
+    /// The bytes of the answer that `rules` has read.
+    read: usize,
+}
+
+impl<'s> Held<'s> {
+    fn new(rules: Option<&'s Rules>, tok: &'s Tokenizer) -> Self {
+        let rules = rules.map(|rules| match rules {
+            Rules::Tokens(allowed) => Reading::Tokens(allowed),
+            Rules::Schema(schema) => Reading::Schema(schema.begin()),
+            Rules::Calls(calls, answer) => Reading::Calls(calls.begin(answer.as_ref())),
+        });
+        Self { tok, rules, read: 0 }
+    }
+
+    /// Leaves the `most` likeliest tokens (0: all) after which `stream`, the answer so far, can still end as its rules have it.
+    fn mask(&mut self, logits: &mut [f32], stream: &StreamAccumulator, most: usize) -> AuthorResult<()> {
+        /// Past these, a token matters only if none of them is legal.
+        const LIKELY: usize = 1024;
+        /// Finding the likeliest few takes one pass over the vocabulary, and nearly always enough of them are legal.
+        const FEW: usize = 64;
+        let tok = self.tok;
+        let rules = match &self.rules {
+            None => return Ok(()),
+            Some(Reading::Tokens(allowed)) => {
+                let kept: Vec<_> =
+                    allowed.iter().filter_map(|&id| Some((id as usize, *logits.get(id as usize)?))).collect();
+                leave(logits, &kept);
+                return Ok(());
+            }
+            // A thought is free, but the answer comes after it.
+            Some(_) if stream.in_thinking => {
+                for id in end_token_ids(tok) {
+                    if let Some(logit) = logits.get_mut(id as usize) {
+                        *logit = f32::NEG_INFINITY;
+                    }
+                }
+                return Ok(());
+            }
+            Some(rules) => rules,
+        };
+        let (op, tags) = match rules {
+            Reading::Calls(_) => ("Chat::tools", call_tokens(tok)),
+            _ => ("Grammar::JsonSchema", None),
+        };
+        let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
+        let written = stream.written();
+        let read = match (rules, &stream.calls) {
+            (Reading::Calls(read), Some(calls)) => calls.follow(read.clone(), &written, self.read).map(Reading::Calls),
+            _ => written.get(self.read..).and_then(|more| rules.with(more, true)),
+        };
+        let read = read.ok_or_else(|| refuse("the answer no longer fits its schema"))?;
+        let ends = end_token_ids(tok);
+        // The newlines after a thought aren't kept, so they make no room for more blanks.
+        let skips = stream.skip_newlines && written.is_empty();
+        let begun = std::str::from_utf8(&written).err().map_or(&[][..], |e| &written[e.valid_up_to()..]);
+        let fits = |bytes: &[u8], tags: bool| {
+            let skipped = if skips { bytes.iter().take_while(|&&byte| byte == b'\n').count() } else { 0 };
+            spells(begun, bytes) && read.with(&bytes[skipped..], tags).is_some()
+        };
+        // Qwen3's template leaves it to the model to begin its thought.
+        let thinks = tok.token_to_id("<think>").filter(|_| stream.allow_thinking_open && written.is_empty());
+        let legal = |id: u32| {
+            if thinks == Some(id) {
+                return true;
+            }
+            if ends.contains(&id) {
+                return read.complete();
+            }
+            if let (Some((open, close)), Reading::Calls(read)) = (tags, &read)
+                && [open, close].contains(&id)
+            {
+                return if id == open { read.opens() } else { read.closes() };
+            }
+            !tok.is_special_token(id)
+                && tok.decode_token_bytes(id).is_some_and(|b| !b.is_empty() && fits(&b, tags.is_none()))
+        };
+        let most = if most == 0 { usize::MAX } else { most };
+        let mut kept = Vec::new();
+        for likely in [if most <= FEW / 2 { FEW } else { LIKELY }, LIKELY, 0] {
+            let likeliest = top_candidates(logits, likely).into_iter();
+            kept = likeliest.filter(|&(id, _)| legal(id as u32)).take(most).collect();
+            if kept.len() == most || (likely == LIKELY && !kept.is_empty()) {
+                break;
+            }
         }
-        // Calls aren't part of `visible_text`, but one that was cut short is.
-        Grammar::Calls(Some(schema)) if !matches!(visible_text.trim(), "") && !visible_text.trim().starts_with(CALL) => {
-            validate_final_grammar(Some(&Grammar::JsonSchema(schema.clone())), visible_text)
+        if kept.is_empty() {
+            return Err(refuse("no token of this vocabulary goes on with an answer that fits the schema"));
         }
-        Grammar::Tokens(_) | Grammar::Calls(_) => Ok(()),
-        Grammar::Regex(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Regex".into(),
-            detail: "Grammar::Regex constrained decoding is not implemented in Strassen LLM".into(),
-        }),
-        Grammar::Lark(_) => Err(AuthorError::Unsupported {
-            op: "Grammar::Lark".into(),
-            detail: "Grammar::Lark constrained decoding is not implemented in Strassen LLM".into(),
-        }),
+        leave(logits, &kept);
+        self.rules = Some(read);
+        self.read = written.len();
+        Ok(())
     }
 }
 
@@ -4208,7 +4151,7 @@ fn refuse_nan_and_inf(logits: &[f32], which: &str) -> AuthorResult<()> {
     })
 }
 
-/// Apply penalties, the host's filter, the grammar (last, so nothing undoes it), temperature scaling, `top_k`, softmax, `min_p`, and
+/// Apply penalties, the host's filter, the answer's rules (last, so nothing undoes them), temperature scaling, `top_k`, softmax, `min_p`, and
 /// `top_p` in one shared pipeline used by both non-speculative `select_next_token` and
 /// speculative rejection sampling.
 #[allow(clippy::too_many_arguments)]
@@ -4218,7 +4161,7 @@ fn build_filtered_sample_probs(
     history: &[u32],
     prompt_len: usize,
     opts: &GenerateOptions,
-    tok: &Tokenizer,
+    held: &mut Held<'_>,
     stream: &StreamAccumulator,
     temperature: f32,
     top_k: u32,
@@ -4228,7 +4171,7 @@ fn build_filtered_sample_probs(
     validate_unmasked_logits(logits)?;
     apply_penalties(logits, history, prompt_len, &opts.penalties);
     host.apply_logit_filter(logits)?;
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, top_k as usize)?;
+    held.mask(logits, stream, top_k as usize)?;
 
     refuse_nan_and_inf(logits, "masked")?;
 
@@ -4298,7 +4241,7 @@ fn select_next_token(
     history: &[u32],
     prompt_len: usize,
     opts: &GenerateOptions,
-    tok: &Tokenizer,
+    held: &mut Held<'_>,
     stream: &StreamAccumulator,
     rng_branch: u64,
     ordinal: u64,
@@ -4310,7 +4253,7 @@ fn select_next_token(
             history,
             prompt_len,
             opts,
-            tok,
+            held,
             stream,
             temperature,
             top_k,
@@ -4333,7 +4276,7 @@ fn select_next_token(
     // Apply penalties BEFORE BOTH Greedy and Sample (Codex review / f0fb08ccc).
     apply_penalties(logits, history, prompt_len, &opts.penalties);
     host.apply_logit_filter(logits)?;
-    apply_grammar_mask(logits, opts.grammar.as_ref(), tok, stream, 1)?;
+    held.mask(logits, stream, 1)?;
 
     let mut best_id: Option<usize> = None;
     let mut best_val = f32::NEG_INFINITY;
@@ -6373,14 +6316,14 @@ fn gather_ple_embed_bytes(
 }
 
 #[inline]
-fn can_use_device_argmax(opts: &GenerateOptions, host: &dyn RequestHost) -> bool {
+fn can_use_device_argmax(opts: &GenerateOptions, rules: Option<&Rules>, host: &dyn RequestHost) -> bool {
     let greedy = match opts.sampling {
         Sampling::Greedy => true,
         Sampling::Sample { temperature, .. } => temperature == 0.0,
     };
     greedy
         && host.supports_device_argmax()
-        && opts.grammar.is_none()
+        && rules.is_none()
         && !host.has_logit_filter()
         && (opts.penalties.last_n == 0
             || (opts.penalties.presence == 0.0
@@ -7109,7 +7052,7 @@ fn keeps_latest<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
-    opts: &GenerateOptions,
+    argmax: bool,
 ) -> AuthorResult<bool> {
     if !session.state.target.kept.is_empty() {
         return Ok(session.state.target.recurrent());
@@ -7122,7 +7065,7 @@ fn keeps_latest<'r>(
         mrope_4d,
         out_rows: &[0],
         logits: true,
-        argmax: can_use_device_argmax(opts, host),
+        argmax,
         ..Step::default()
     };
     let cap = kv_bucket_capacity(session.history.len() + 1);
@@ -7399,6 +7342,8 @@ pub(crate) struct GenerateRunner<'s, 'r> {
     prompt: Tokens,
     model: &'static Lm,
     opts: GenerateOptions,
+    /// What `opts` and the prompt's functions hold the answer to.
+    rules: Option<Rules>,
     phase: GeneratePhase,
 }
 
@@ -7417,8 +7362,7 @@ pub(crate) fn start_generate<'s, 'r>(
     opts: &GenerateOptions,
 ) -> Generating<'s, 'r> {
     let gen_t0 = Instant::now();
-    let opts = &with_calls(opts, prompt);
-    let upfront: AuthorResult<(Tokenizer, [u8; 32], Option<usize>, bool)> = (|| {
+    let upfront: AuthorResult<(Tokenizer, Option<Rules>, [u8; 32], Option<usize>, bool)> = (|| {
         let mut h_ref = host.borrow_mut();
         let h: &mut (dyn RequestHost + '_) = &mut **h_ref;
         h.reclaim_dropped_handles();
@@ -7435,7 +7379,7 @@ pub(crate) fn start_generate<'s, 'r>(
         prompt.validate_vocab(tok.vocab_size())?;
         // Refuse unsupported grammars (`Regex`, `Lark`) and invalid schemas/token lists BEFORE
         // any KV lookup, prefill, or GPU work (`cr-445` / Codex P4.1)!
-        validate_grammar_request(opts.grammar.as_ref(), tok.vocab_size())?;
+        let rules = Rules::of(opts.grammar.as_ref(), prompt.calls.as_ref(), tok.vocab_size())?;
 
         let cfg_json = h.slot_config_json(&session.role)?;
         let max_ctx = configured_max_context_len(&cfg_json);
@@ -7451,7 +7395,7 @@ pub(crate) fn start_generate<'s, 'r>(
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
         // refuse missing draft heads cleanly without touching any prior session state!
-        let has_active_filter = opts.grammar.is_some() || h.has_logit_filter();
+        let has_active_filter = rules.is_some() || h.has_logit_filter();
         if !has_active_filter
             && let DraftPolicy::Force(k) = opts.draft
             && k > 0
@@ -7496,11 +7440,11 @@ pub(crate) fn start_generate<'s, 'r>(
                 detail: "slot config changed on an active Session; start a new Session".into(),
             });
         }
-        Ok((tok, config_digest, max_ctx, has_mtp_draft))
+        Ok((tok, rules, config_digest, max_ctx, has_mtp_draft))
     })();
 
     match upfront {
-        Ok((tok, config_digest, max_ctx, has_mtp_draft)) => {
+        Ok((tok, rules, config_digest, max_ctx, has_mtp_draft)) => {
             Generating::running(GenerateRunner {
                 host,
                 request_id,
@@ -7510,6 +7454,7 @@ pub(crate) fn start_generate<'s, 'r>(
                 prompt: prompt.clone(),
                 model,
                 opts: opts.clone(),
+                rules,
                 phase: GeneratePhase::Init {
                     tok,
                     config_digest,
@@ -7529,7 +7474,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         host: &mut (dyn RequestHost + '_),
         session: &Session<'r>,
         model: &'static Lm,
-        opts: &GenerateOptions,
+        rules: Option<&Rules>,
         st: ActiveDecodeState,
         stop_reason: StopReason,
         out_events: &mut VecDeque<TextDelta>,
@@ -7554,8 +7499,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
 
         // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
         // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
-        if !matches!(stop_reason, StopReason::Cancelled) {
-            validate_final_grammar(opts.grammar.as_ref(), &text)?;
+        if let Some(rules) = rules.filter(|_| stop_reason != StopReason::Cancelled) {
+            rules.check(&text)?;
         }
         // The template writes a finished answer differently from how it was generated, so recurrent
         // state taken after one can never be resumed: the point before the answer is the one to keep.
@@ -7641,7 +7586,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // back to lockstep (`k = 0`) without failing the request.
                     // Whenever ANY grammar or stateful host logit filter is active, stay strictly
                     // lockstep so uncommitted speculative groups can never mutate filter cursors!
-                    let has_any_filter = self.opts.grammar.is_some() || host.has_logit_filter();
+                    let has_any_filter = self.rules.is_some() || host.has_logit_filter();
                     let has_diagnostic_rounds = !self.session.diagnostic_draft_rounds.is_empty();
                     let is_auto_draft = matches!(self.opts.draft, DraftPolicy::Auto);
                     let auto_eligible = is_auto_draft
@@ -7807,8 +7752,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         checkpoint_ends.sort_unstable();
                         checkpoint_ends.dedup();
                     }
+                    let use_argmax = can_use_device_argmax(&self.opts, self.rules.as_ref(), host);
                     if !checkpoint_ends.is_empty()
-                        && !keeps_latest(host, self.session, model, &self.opts)?
+                        && !keeps_latest(host, self.session, model, use_argmax)?
                     {
                         checkpoint_ends.clear();
                     }
@@ -7896,7 +7842,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         matches!(self.opts.stream, Stream::Parts),
                     );
                     let stream_acc = StreamAccumulator {
-                        calls: self.prompt.calls.clone().map(|calls| CallReader::new(calls, matches!(self.opts.grammar, Some(Grammar::Calls(Some(_)))), call_tokens(&tok).is_some())),
+                        calls: self.prompt.calls.clone().map(|calls| CallReader::new(calls, matches!(self.rules, Some(Rules::Calls(_, Some(_)))), call_tokens(&tok).is_some())),
                         ..stream_acc
                     };
                     // About half of the tokens there is room for are kept for ending the thought and the answer.
@@ -7920,7 +7866,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             next_logits: Some(next_logits),
                             pending_fast_tok: None,
                             read_on: false,
-                            use_device_argmax: can_use_device_argmax(&self.opts, host),
+                            use_device_argmax: use_argmax,
                             step_idx: 0,
                         }
                     };
@@ -7951,7 +7897,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             host,
                             self.session,
                             model,
-                            &self.opts,
+                            self.rules.as_ref(),
                             st,
                             StopReason::MaxTokens,
                             out_events,
@@ -8080,7 +8026,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 self.session.history.ids(),
                                 st.prompt_count as usize,
                                 &self.opts,
-                                &st.tok,
+                                &mut Held::new(self.rules.as_ref(), &st.tok),
                                 &st.stream_acc,
                                 self.session.rng_branch,
                                 u64::from(*step_idx),
@@ -8160,7 +8106,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 self.session.history.ids(),
                                 st.prompt_count as usize,
                                 &self.opts,
-                                &st.tok,
+                                &mut Held::new(self.rules.as_ref(), &st.tok),
                                 &st.stream_acc,
                                 self.session.rng_branch,
                                 0,
@@ -8246,7 +8192,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let mut used_diagnostic_draft = false;
                         let mut first_proposal_logits: Option<Vec<f32>> = None;
                         let mut draft_dists: Vec<SampleDistribution> = Vec::new();
-                        let use_argmax = can_use_device_argmax(&self.opts, host);
+                        let use_argmax = can_use_device_argmax(&self.opts, self.rules.as_ref(), host);
                         let draft_use_argmax =
                             use_argmax && !host.should_capture_draft_proposals();
                         let base_pos = *self
@@ -8318,7 +8264,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
                                             &self.opts,
-                                            &st.tok,
+                                            &mut Held::new(self.rules.as_ref(), &st.tok),
                                             &st.stream_acc,
                                             temperature,
                                             top_k,
@@ -8344,7 +8290,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             &draft_probe_hist,
                                             st.prompt_count as usize,
                                             &self.opts,
-                                            &st.tok,
+                                            &mut Held::new(self.rules.as_ref(), &st.tok),
                                             &st.stream_acc,
                                             self.session.rng_branch,
                                             (st.generated_tokens.len() + j) as u64,
@@ -8442,6 +8388,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 self.session.history.ids().to_vec()
                             };
                             let mut probe_stream = st.stream_acc.clone();
+                            let mut held = Held::new(self.rules.as_ref(), &st.tok);
                             let mut tentative_accepted: Vec<u32> = Vec::with_capacity(k);
                             let mut matched = 0usize;
                             let mut correction_or_bonus: Option<u32> = None;
@@ -8470,7 +8417,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &probe_history_ids,
                                         st.prompt_count as usize,
                                         &self.opts,
-                                        &st.tok,
+                                        &mut held,
                                         &probe_stream,
                                         temperature,
                                         top_k,
@@ -8509,7 +8456,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &probe_history_ids,
                                         st.prompt_count as usize,
                                         &self.opts,
-                                        &st.tok,
+                                        &mut held,
                                         &probe_stream,
                                         self.session.rng_branch,
                                         (st.generated_tokens.len() + tentative_accepted.len()) as u64,
@@ -8571,7 +8518,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                         &probe_history_ids,
                                         st.prompt_count as usize,
                                         &self.opts,
-                                        &st.tok,
+                                        &mut held,
                                         &probe_stream,
                                         self.session.rng_branch,
                                         (st.generated_tokens.len() + tentative_accepted.len()) as u64,
@@ -8802,7 +8749,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         host,
                         self.session,
                         model,
-                        &self.opts,
+                        self.rules.as_ref(),
                         *st,
                         stop_reason,
                         out_events,
@@ -8816,7 +8763,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 next_logits: None,
                                 pending_fast_tok: None,
                                 read_on: true,
-                                use_device_argmax: can_use_device_argmax(&self.opts, host),
+                                use_device_argmax: can_use_device_argmax(&self.opts, self.rules.as_ref(), host),
                                 step_idx: st.generated_tokens.len() as u32,
                             };
                         }
@@ -10085,10 +10032,10 @@ Reasoning effort is set to xhigh. Please think carefully through the task
     fn a_schema_holds_an_answer_as_it_is_kept_after_a_thought() {
         let words = ["<think>", "</think>", "\n", "\n\n", " ", "  ", "\n {", "\n  {", "\n\n{", "  {", "{", "}"];
         let tok = Tokenizer::from_whitespace_vocab(&words);
-        let schema = read_json_schema(r#"{"type": "object"}"#).unwrap();
+        let rules = Rules::Schema(read_json_schema(r#"{"type": "object"}"#).unwrap());
         let kept = |stream: &StreamAccumulator| {
             let mut logits = vec![1.0; words.len()];
-            keep_to(&mut logits, Held::Schema(schema.begin()), &tok, stream, 0).unwrap();
+            Held::new(Some(&rules), &tok).mask(&mut logits, stream, 0).unwrap();
             words.into_iter().enumerate().filter(|(id, _)| logits[*id].is_finite()).map(|(_, word)| word).collect::<Vec<_>>()
         };
         // A stop string that begins with a newline has the stream hold newlines back.
@@ -10231,7 +10178,8 @@ Reasoning effort is set to xhigh. Please think carefully through the task
             let function = Function { name: "f".into(), description: String::new(), parameters: parameters.clone(), strict: None };
             let tools = Tools { functions: vec![function], choice, allowed: Vec::new(), parallel: true };
             let mut stream = StreamAccumulator::new(0, "<think>\n", Vec::new(), false);
-            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap()), answer.is_some(), true));
+            let calls = Arc::new(Calls::new(&tools, form).unwrap());
+            stream.calls = Some(CallReader::new(calls.clone(), answer.is_some(), true));
             stream.push_bytes(thought.as_bytes(), None);
             let mut rest = written;
             while let Some((at, tag)) = [CALL, CALL_END].into_iter().filter_map(|tag| Some((rest.find(tag)?, tag))).min() {
@@ -10242,8 +10190,8 @@ Reasoning effort is set to xhigh. Please think carefully through the task
             stream.push_bytes(rest.as_bytes(), None);
             stream.push_bytes(spelled.as_bytes(), None);
             let mut logits = vec![0.0; tok.vocab_size()];
-            let grammar = Grammar::Calls(answer.map(ToString::to_string));
-            apply_grammar_mask(&mut logits, Some(&grammar), &tok, &stream, 0).unwrap();
+            let rules = Rules::Calls(calls, answer.map(|answer| read_json_schema(&answer.to_string()).unwrap()));
+            Held::new(Some(&rules), &tok).mask(&mut logits, &stream, 0).unwrap();
             [CALL, CALL_END, "a"].map(|tag| logits[tok.token_to_id(tag).unwrap() as usize].is_finite())
         };
         let (nowhere, begins, ends) = ([false; 2], [true, false], [false, true]);
