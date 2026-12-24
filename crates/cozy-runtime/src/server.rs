@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 pub use executor_api::{
@@ -73,6 +73,7 @@ use strassen::DenoiseGeometry;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
 use strassen::{Error, Result};
+use strassen_model::LazyResource;
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -223,7 +224,6 @@ struct LoadFields {
     regime: &'static str,
     slots: usize,
     has_vae: bool,
-    has_tokenizer: bool,
     has_text_encoder: bool,
 }
 
@@ -252,7 +252,7 @@ struct LoadedSlot {
     #[allow(dead_code)]
     snapshot_path: Option<PathBuf>,
     store_path: Option<PathBuf>,
-    tokenizers: BTreeMap<String, Arc<Tokenizer>>,
+    tokenizers: BTreeMap<String, Arc<LazyResource<Tokenizer>>>,
 }
 
 /// Owned snapshot of a [`LoadedSlot`] passed into [`run_prepared_plugin_invoke`] (for both
@@ -263,7 +263,7 @@ struct OwnedBoundSlot {
     role: SlotRole,
     component: Option<String>,
     store_path: Option<PathBuf>,
-    tokenizers: BTreeMap<String, Arc<Tokenizer>>,
+    tokenizers: BTreeMap<String, Arc<LazyResource<Tokenizer>>>,
 }
 
 impl OwnedBoundSlot {
@@ -427,13 +427,12 @@ impl LoadedConstruction {
     /// Return the primary `"tokenizer"` discovered across bound slots in deterministic role
     /// priority order (`SlotRole::Primary` -> `SlotRole::TextEncoder` -> others), if any.
     #[cfg(test)]
-    fn primary_tokenizer(&self) -> Option<&Arc<Tokenizer>> {
+    fn primary_tokenizer(&self) -> Option<Arc<Tokenizer>> {
         self.slots
             .values()
             .filter_map(|s| {
-                s.tokenizers
-                    .get("tokenizer")
-                    .map(|tok| (s.role.tokenizer_priority(), s.slot_name.as_str(), tok))
+                let tok = (***s.tokenizers.get("tokenizer")?).clone()?;
+                Some((s.role.tokenizer_priority(), s.slot_name.as_str(), tok))
             })
             .min_by_key(|(prio, name, _)| (*prio, *name))
             .map(|(_, _, tok)| tok)
@@ -3283,16 +3282,21 @@ impl ExecutorSession {
                 }
             }
 
-            // Capture per-slot tokenizers; selection across slots uses deterministic
-            // `SlotRole::tokenizer_priority()` order (`Primary` -> `TextEncoder` -> others) rather
-            // than `BTreeMap` slot-name order.
+            // Per-slot tokenizers, each read once a model asks for it, for most models build their
+            // own. Selection across slots uses deterministic `SlotRole::tokenizer_priority()` order
+            // (`Primary` -> `TextEncoder` -> others) rather than `BTreeMap` slot-name order.
             let mut slot_tokenizers = BTreeMap::new();
             if !is_optional_companion_slot(&slot_name) {
-                if let Some(tok) = load_tokenizer_from_checkpoint(&ck, binding) {
-                    slot_tokenizers.insert("tokenizer".to_owned(), Arc::new(tok));
-                }
-                if let Some(tok2) = load_second_tokenizer_from_checkpoint(&ck, binding) {
-                    slot_tokenizers.insert("tokenizer_2".to_owned(), Arc::new(tok2));
+                type Read = fn(&Checkpoint, &executor_api::Binding) -> Option<Tokenizer>;
+                let reads: [(&str, Read); 2] = [
+                    ("tokenizer", load_tokenizer_from_checkpoint),
+                    ("tokenizer_2", load_second_tokenizer_from_checkpoint),
+                ];
+                for (key, read) in reads {
+                    let (ck, binding) = (Arc::clone(&ck), (*binding).clone());
+                    let tokenizer: LazyResource<Tokenizer> =
+                        LazyLock::new(Box::new(move || read(&ck, &binding).map(Arc::new)));
+                    slot_tokenizers.insert(key.to_owned(), Arc::new(tokenizer));
                 }
             }
 
@@ -3520,9 +3524,6 @@ impl ExecutorSession {
             construction_interface.as_ref(),
         );
         let slot_count = slots.len();
-        let has_tokenizer = slots
-            .values()
-            .any(|s| s.tokenizers.contains_key("tokenizer"));
         let has_text_encoder = text_encoder_binding.is_some();
         // An LLM-encoded package resolves its text encoder now, from metadata alone, so a request
         // that needs it is refused with `llm_unavailable` before any GPU work (cr-445, cl-1499).
@@ -3626,7 +3627,6 @@ impl ExecutorSession {
             regime: execution_regime_name(load_regime.regime),
             slots: slot_count,
             has_vae,
-            has_tokenizer,
             has_text_encoder,
         })
         .unwrap_or(Value::Null);

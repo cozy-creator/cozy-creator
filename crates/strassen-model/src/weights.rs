@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use tensorfs::store::Checkpoint;
 
@@ -96,6 +96,9 @@ impl std::fmt::Debug for BoundWeightSlot {
             .finish()
     }
 }
+
+/// A shared resource that is made when it's first asked for.
+pub type LazyResource<T> = LazyLock<Option<Arc<T>>, Box<dyn FnOnce() -> Option<Arc<T>> + Send>>;
 
 /// Named collection of bound weight slots, TensorFS checkpoints, and host-shared sub-model
 /// resources (such as a pooled shared VAE) available to a [`crate::ModelPlugin`].
@@ -200,11 +203,25 @@ impl WeightSlots {
         self
     }
 
+    /// Attach a resource that [`Self::resource`] makes when it's first asked for.
+    pub fn insert_lazy_resource<T: Any + Send + Sync + 'static>(
+        &mut self,
+        key: impl Into<String>,
+        make: impl FnOnce() -> Option<Arc<T>> + Send + 'static,
+    ) -> &mut Self {
+        let resource: LazyResource<T> = LazyLock::new(Box::new(make));
+        self.insert_resource(key, Arc::new(resource))
+    }
+
     /// Look up a typed shared resource previously registered under `key`.
     pub fn resource<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
-        self.resources
-            .get(key)
-            .and_then(|arc| Arc::clone(arc).downcast::<T>().ok())
+        match Arc::clone(self.resources.get(key)?).downcast::<T>() {
+            Ok(resource) => Some(resource),
+            Err(other) => {
+                let lazy = other.downcast_ref::<LazyResource<T>>()?;
+                (**lazy).clone()
+            }
+        }
     }
 
     /// Whether `slot_name` is bound.
