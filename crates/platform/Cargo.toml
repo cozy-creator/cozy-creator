@@ -77,8 +77,13 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell",
 ] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 tempfile.workspace = true
+
+[[test]]
+name = "full_disk"
+path = "tests/full_disk.rs"
+required-features = ["sqlite"]
 
 [lints]
 workspace = true

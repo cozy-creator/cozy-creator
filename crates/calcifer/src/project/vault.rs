@@ -4531,9 +4531,15 @@ fn walk_tree(source: &FsPath, target: Option<&FsPath>, relative: &FsPath, manage
     Ok(())
 }
 
+/// The file at `path`, to read. An empty one isn't opened: in an encrypted folder, one that a power loss emptied can't be (cl-1527).
+fn readable(path: &FsPath) -> Result<Box<dyn std::io::Read>, Error> {
+    if fs::metadata(path).map_err(io)?.len() == 0 { return Ok(Box::new(std::io::empty())); }
+    Ok(Box::new(fs::File::open(path).map_err(io)?))
+}
+
 fn copy_file(from: &FsPath, to: &FsPath, progress: &mut Progress) -> Result<(), Error> {
     use std::io::Write as _;
-    let mut source = fs::File::open(from).map_err(io)?;
+    let mut source = readable(from)?;
     let mut destination = fs::File::create(to).map_err(io)?;
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -4542,11 +4548,11 @@ fn copy_file(from: &FsPath, to: &FsPath, progress: &mut Progress) -> Result<(), 
         destination.write_all(&buffer[..count]).map_err(io)?;
         progress.copied(count as u64);
     }
-    fs::set_permissions(to, source.metadata().map_err(io)?.permissions()).map_err(io)
+    fs::set_permissions(to, fs::metadata(from).map_err(io)?.permissions()).map_err(io)
 }
 
 fn hash(path: &FsPath) -> Result<[u8;32], Error> {
-    let mut file = fs::File::open(path).map_err(io)?;
+    let mut file = readable(path)?;
     let mut sha = Sha256::new();
     let mut bytes = [0u8; 64 * 1024];
     loop { let n = file.read(&mut bytes).map_err(io)?; if n == 0 { break; } sha.update(&bytes[..n]); }
