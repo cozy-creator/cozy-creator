@@ -757,7 +757,7 @@ fn a_prompt_that_ends_halfway_leaves_the_session_as_it_was() {
                     let before = kept(req, &s);
                     // Cancelled during the first piece, or failed during a later one.
                     let (stop, mut shapes) = (req.cancel_token(), 0);
-                    AT_NEW_SHAPE.replace(Box::new(move || {
+                    AT_NEW_SHAPE.set(Box::new(move || {
                         shapes += 1;
                         match cancels {
                             true => stop.cancel(),
@@ -766,7 +766,7 @@ fn a_prompt_that_ends_halfway_leaves_the_session_as_it_was() {
                         }
                     }));
                     let got = say(model, req, &mut s, words(18), 5, draft);
-                    AT_NEW_SHAPE.replace(Box::new(|| ()));
+                    AT_NEW_SHAPE.set(Box::new(|| ()));
                     let cancelled = matches!(got, Err(AuthorError::Cancelled));
                     assert!(got.is_err() && cancelled == cancels, "{got:?}");
                     assert_eq!((s.consumed, s.tokens()), (3, &words(3)[..]));
