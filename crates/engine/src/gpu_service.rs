@@ -9959,6 +9959,123 @@ mod option_b_pool_tests {
         }
     }
 
+    /// A service with one GPU, whose worker answers whatever it's asked once `answers` is free, and whose journal gives up on a lock at once.
+    #[cfg(unix)]
+    struct OneGpu {
+        dir: tempfile::TempDir,
+        service: Arc<crate::service::Service>,
+        answers: Arc<Mutex<BTreeMap<PhysicalGpuId, u64>>>,
+        worker: std::process::Child,
+    }
+    #[cfg(unix)]
+    impl OneGpu {
+        const GENERATION: &str = "44444444444444444444444444444444";
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::storage::open(&dir.path().join("store")).unwrap();
+            let gpu = PhysicalGpuId::new("GPU-one");
+            let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({"devices": "0"})).unwrap();
+            cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "G0".into(), device_uuid: gpu.0.clone(), driver_version: "570.0".into(), memory_bytes: 16 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
+            let worker = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+            let birth = Birth::of(worker.id()).unwrap();
+            let spawner = Arc::new(MockObsSpawner { inc: Default::default(), root: dir.path().join("w"), loads: Default::default(), released: Default::default(), scopes: Default::default(), ignore_release: Default::default(), nvml_free: Default::default(), births: Arc::new(Mutex::new(BTreeMap::from([(gpu, birth)]))) });
+            let answers = spawner.nvml_free.clone();
+            let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner as Arc<dyn crate::scheduler::shell::WorkerSpawner>)).unwrap();
+            let bin = dir.path().join("stub-runtime");
+            fs::write(&bin, b"stub").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let iface = serde_json::json!({"format": "cozy.package.interface/1", "application": "demo:app", "entrypoints": [{"name": "generate", "models": []}]});
+            crate::published::publish_native_generation(&dir.path().join("gens"), Self::GENERATION, "_/demo", "0.30.0", &iface, "sha256:demo", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+            let service = crate::service::Service::open(&dir.path().join("exec"), &dir.path().join("gens"), 4, store).unwrap();
+            service.engine.with_journal(|j| j.give_up_after(std::time::Duration::from_millis(20))).unwrap();
+            service.configure_pool(pool).unwrap();
+            Self { dir, service, answers, worker }
+        }
+        fn asks(&self, id: &str, generation: &str) -> String {
+            let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: generation.into(), gpus: 1, degree: 1, ..Default::default() };
+            let engine = &self.service.engine;
+            let run = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
+        }
+        /// Another program's connection to the journal.
+        fn journal(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(self.dir.path().join("exec/executions.sqlite3")).unwrap()
+        }
+        fn comes_to(&self, id: &str, state: State) {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while self.service.engine.get(id).unwrap().state != state {
+                let run = self.service.engine.get(id).unwrap();
+                assert!(Instant::now() < until, "run {id} is still {:?}, not {state:?}: {:?} {:?}", run.state, run.waiting_reason, run.failure);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for OneGpu {
+        fn drop(&mut self) {
+            let _ = self.service.force_stop();
+            let _ = self.worker.kill();
+            let _ = self.worker.wait();
+        }
+    }
+
+    /// cl-1474: a run granted the GPU while the journal takes no write is sent again once it does.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_claim_was_not_written_is_sent_again() {
+        let machine = OneGpu::new();
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let holds = held.clone();
+        machine.service.hold_while(move || holds.load(Ordering::Acquire));
+        let run = machine.asks("claimed", OneGpu::GENERATION);
+        let locked = machine.journal();
+        locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+        held.store(false, Ordering::Release);
+        machine.service.engine.notify_activity();
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(machine.service.engine.get(&run).unwrap().state, State::Queued);
+        locked.execute_batch("ROLLBACK").unwrap();
+        machine.comes_to(&run, State::Completed);
+    }
+
+    /// cl-1474: a run that ends while the journal takes no write ends as it did once it does, and holds no other run off the GPU.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_end_was_not_written_ends_and_frees_the_gpu() {
+        let machine = OneGpu::new();
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        let run = machine.asks("ended", OneGpu::GENERATION);
+        machine.comes_to(&run, State::Running);
+        let next = machine.asks("next", OneGpu::GENERATION);
+        let locked = machine.journal();
+        locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+        drop(answer);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(machine.service.engine.get(&run).unwrap().state, State::Running);
+        locked.execute_batch("ROLLBACK").unwrap();
+        machine.comes_to(&next, State::Completed);
+        assert!(machine.service.engine.get(&run).unwrap().state.terminal());
+    }
+
+    /// cl-1474: a run whose record can't be written holds up no other run.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_cannot_be_written_holds_up_no_other() {
+        let machine = OneGpu::new();
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let holds = held.clone();
+        machine.service.hold_while(move || holds.load(Ordering::Acquire));
+        // Its package is gone, so it is to be failed, and that can't be written.
+        let stuck = machine.asks("stuck", "55555555555555555555555555555555");
+        let run = machine.asks("after", OneGpu::GENERATION);
+        machine.journal().execute_batch(&format!("CREATE TRIGGER stuck BEFORE UPDATE ON executions WHEN OLD.id = {stuck} BEGIN SELECT RAISE(ABORT, 'not this one'); END")).unwrap();
+        held.store(false, Ordering::Release);
+        machine.service.engine.notify_activity();
+        machine.comes_to(&run, State::Completed);
+        assert_eq!(machine.service.engine.get(&stuck).unwrap().state, State::Queued);
+    }
+
     #[cfg(unix)]
     #[test]
     fn surgical_eviction_preserves_warm_aba_unrelated_gpu_and_unconfirmed_accounting() {

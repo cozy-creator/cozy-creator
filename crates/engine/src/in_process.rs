@@ -3663,10 +3663,14 @@ mod tests {
         // A paired computer keeps its connection while the list of them can't be read.
         let peers = crate::machine::grant::peers_file(&home_b);
         let kept = std::fs::read(&peers).unwrap();
-        std::fs::write(&peers, b"[{").unwrap();
+        // Replaced whole, as the product does: the listener's own check may read it at any moment, and an empty one says nobody is paired.
+        let torn = peers.with_extension("torn");
+        std::fs::write(&torn, b"[{").unwrap();
+        std::fs::rename(&torn, &peers).unwrap();
         host_b.sync_remote_listener().unwrap();
         assert!(host_b.reach().is_some(), "an unreadable list must not close the remote listener");
-        std::fs::write(&peers, kept).unwrap();
+        std::fs::write(&torn, kept).unwrap();
+        std::fs::rename(&torn, &peers).unwrap();
 
         assert!(host_b.unshare("peer-a-2").unwrap());
         assert!(

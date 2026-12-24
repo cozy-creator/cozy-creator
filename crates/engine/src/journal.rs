@@ -1395,6 +1395,11 @@ impl Journal {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn give_up_after(&self, wait: std::time::Duration) -> io::Result<()> {
+        self.connection.busy_timeout(wait).map_err(db_error)
+    }
+
     /// The status reader's connection (cl-1202): a second, ordinary connection on `root`'s journal. In WAL mode it reads the last
     /// committed state while a commit waits for the disk, so Status and a run's state never wait on a writer. Every write is the
     /// writer's (`Engine::with_journal`); one misplaced here waits on the writer's lock like any second writer, as SQLite allows
