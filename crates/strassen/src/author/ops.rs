@@ -1187,7 +1187,7 @@ impl<'g> Ops<'g> {
     }
 
     /// `scale * sum_s(x[t, s] * sigmoid(gate[t, s]))`: `S` parallel streams `[T, S, D]` into `[T, D]`,
-    /// under a gate per element (`[T, S, D]`). The read side of gated hyper-connections.
+    /// under a gate per element (`[T, S, D]`, its values before the sigmoid). The read side of gated hyper-connections.
     pub fn gated_stream_sum(
         &self,
         x: Value<'g>,
@@ -1198,7 +1198,7 @@ impl<'g> Ops<'g> {
     }
 
     /// `x[t, s] + scale * sigmoid(gate[t, s]) * y[t]`: `y: [T, D]` into each stream of `x: [T, S, D]`,
-    /// under a gate per stream (`[T, S]`). The write side of gated hyper-connections.
+    /// under a gate per stream (`[T, S]`, its values before the sigmoid). The write side of gated hyper-connections.
     pub fn gated_stream_add(
         &self,
         x: Value<'g>,
