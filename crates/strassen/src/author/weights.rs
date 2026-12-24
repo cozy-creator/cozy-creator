@@ -5135,19 +5135,37 @@ mod tests {
     }
 
     #[test]
-    fn rows_of_a_file_come_in_the_order_they_were_asked_for() {
-        let table: Vec<f32> = (0..40).map(|v| v as f32).collect();
-        let bytes = encode_f32_slice(&table, DType::F32).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let file = build_test_safetensors(&[("other", "F32", &[1], &[0; 4]), ("table", "F32", &[10, 4], &bytes)]);
-        std::fs::write(dir.path().join("model.safetensors"), file).unwrap();
-        let store = CheckpointWeightStore::new();
-        store.mount_safetensors_dir("llm", dir.path(), SafetensorsMountOptions::new()).unwrap();
+    fn rows_of_a_table_spread_over_chunk_files_come_in_the_order_they_were_asked_for() {
+        use tensorfs::format::{ClassRef, Component, Header};
+        use tensorfs::store::Store;
 
-        let rows = store.load_weight_rows_f32("llm", "table", &[9, 0, 4, 9], 4).unwrap();
-        let expected: Vec<f32> = [9, 0, 4, 9].iter().flat_map(|r| table[r * 4..r * 4 + 4].to_vec()).collect();
+        // 40 rows of 400 bytes from the middle of the first chunk on: row 10 lies in both.
+        let table: Vec<f32> = (0..4000).map(|v| v as f32).collect();
+        let mut bytes = vec![0; 4096];
+        bytes.extend(encode_f32_slice(&table, DType::F32).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let files = Store::shared(dir.path()).unwrap();
+        let chunks = bytes.chunks(8192).map(|chunk| files.put_bytes(chunk).unwrap()).collect();
+        let model = Component {
+            name: "model".into(),
+            class: ClassRef::new("test", "1", "Table"),
+            tensors: vec![CozyTensor {
+                key: "table".into(),
+                dtype: CozyDtype::F32,
+                shape: vec![40, 100],
+                body: Body::Data(Location { chunk: 0, offset: 4096, length: 16_000 }),
+            }],
+            ..Default::default()
+        };
+        let header = Header::new(chunks, None, vec![model], Metadata::new()).unwrap();
+        let header = files.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let store = CheckpointWeightStore::new();
+        store.mount(CheckpointMount::new("llm", Arc::new(files.checkpoint(&header).unwrap()), "model")).unwrap();
+
+        let rows = store.load_weight_rows_f32("llm", "table", &[39, 10, 0, 10], 100).unwrap();
+        let expected: Vec<f32> = [39, 10, 0, 10].iter().flat_map(|r| table[r * 100..(r + 1) * 100].to_vec()).collect();
         assert_eq!(rows, expected);
-        assert!(store.load_weight_rows_f32("llm", "table", &[0, 10], 4).is_err());
+        assert!(store.load_weight_rows_f32("llm", "table", &[0, 40], 100).is_err());
     }
 
     #[test]
