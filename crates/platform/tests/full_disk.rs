@@ -102,6 +102,12 @@ extern "C" fn write(file: c_int, from: *const c_void, amount: usize) -> isize {
     unsafe { libc::write(file, from, amount) }
 }
 
+extern "C" fn write_at(file: c_int, from: *const c_void, amount: usize, at: libc::off_t) -> isize {
+    look(&WRITES);
+    // SAFETY: SQLite's own call.
+    unsafe { libc::pwrite(file, from, amount, at) }
+}
+
 extern "C" fn cut(file: c_int, size: libc::off_t) -> c_int {
     look(&CUTS);
     // SAFETY: SQLite's own call.
@@ -120,7 +126,10 @@ fn look_at_every_step() {
             assert_eq!(done, ffi::SQLITE_OK);
         }
     };
+    // Which of the three it writes by depends on how it was built.
     set(c"write", write as *const c_void);
+    set(c"pwrite", write_at as *const c_void);
+    set(c"pwrite64", write_at as *const c_void);
     set(c"ftruncate", cut as *const c_void);
 }
 
