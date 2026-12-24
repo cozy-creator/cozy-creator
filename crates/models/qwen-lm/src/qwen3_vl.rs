@@ -1306,8 +1306,10 @@ pub const MODEL: Lm = Lm {
     media: Some(MediaModel {
         layout: vl_layout,
         encode: vision_tower,
+        positions: Some(build_tower_positions_4d),
     }),
     draft: None,
+    chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
 
 // ============================================================================

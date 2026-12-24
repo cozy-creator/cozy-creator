@@ -1396,6 +1396,7 @@ mod tests {
             forward: tiny_stream_lm,
             media: None,
             draft: None,
+            chat_dialect: None,
         };
 
         #[derive(ModelInputs)]

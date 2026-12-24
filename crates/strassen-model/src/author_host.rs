@@ -2142,6 +2142,7 @@ mod tests {
         forward: test_stub_lm_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     struct MultimodalEchoEncoder;
@@ -2265,6 +2266,7 @@ mod tests {
             forward: tiny_kv_lm_forward,
             media: None,
             draft: None,
+            chat_dialect: None,
         };
 
         let mut harness = LocalRunHarness::new();
@@ -2866,6 +2868,7 @@ mod tests {
             forward: tiny_embed_forward,
             media: None,
             draft: None,
+            chat_dialect: None,
         };
 
         struct TinyTeArchSpec;

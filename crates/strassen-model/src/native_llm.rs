@@ -1547,6 +1547,7 @@ mod tests {
         forward: mock_forward,
         media: None,
         draft: None,
+        chat_dialect: None,
     };
 
     struct MockArchSpec;
