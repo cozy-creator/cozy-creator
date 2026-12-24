@@ -2362,14 +2362,13 @@ lease_expires_at_ms?: number | null, };
 export type OutputText = { output: string, index: number, text: string, };
 
 /**
- * `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named
- * with what its publish warned of (its owner sees the warnings).
+ * `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named.
  */
 export type PackageDetail = {
 /**
  * As published: the Hub finds `qwen3-5` for `qwen3.5`.
  */
-package: string, latest_release: string | null, releases: Array<PackageRelease>, warnings?: Array<string>, };
+package: string, latest_release: string | null, releases: Array<PackageRelease>, };
 
 /**
  * One release of a package: when it was published and whether it is yanked.

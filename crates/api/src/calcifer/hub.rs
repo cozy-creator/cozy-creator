@@ -671,8 +671,7 @@ pub struct FoundPackage {
     pub updated_at: Option<String>,
 }
 
-/// `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named
-/// with what its publish warned of (its owner sees the warnings).
+/// `GET /v1/packages/{org}/{name}?release=`: a package's releases newest first, or the one named.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PackageDetail {
@@ -680,8 +679,6 @@ pub struct PackageDetail {
     pub package: String,
     pub latest_release: Option<String>,
     pub releases: Vec<PackageRelease>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
 }
 
 /// One release of a package: when it was published and whether it is yanked.
@@ -983,7 +980,6 @@ pub struct Published {
     pub changed: bool,
     pub uploaded_bytes: u64,
     pub hub: String,
-    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]
