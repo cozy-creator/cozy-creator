@@ -81,7 +81,7 @@ class Chat(Reader):
                     const now = [turn.querySelector('.chat-answer .md')?.innerText ?? '', turn.hasAttribute('data-writing'), [...turn.querySelectorAll('.chat-note, .chat-failed')].map((e) => e.innerText).join(' | ')]
                     if (JSON.stringify(window.said.at(-1)) !== JSON.stringify(now)) window.said.push(now) }
                   new MutationObserver(look).observe(chat, { subtree: true, childList: true, characterData: true, attributes: true }) }""")
-                page.keyboard.press("Enter"); went = False; t = time.time(); quiet = None
+                page.keyboard.press("Enter"); went = False; t = time.time(); quiet = None; moved = time.time(); s.still = None
                 while time.time() - t < 90:
                     said = page.evaluate("() => window.said.splice(0)")
                     for text, writing, note in said:
@@ -89,6 +89,11 @@ class Chat(Reader):
                         if len(text) < len(s.text): s.shrank.append((len(s.text), len(text), note)); s.final = text
                         else: s.text = s.final = text; s.pieces += 1
                         s.log.append((round(time.time() - t, 2), len(text), writing, note)); s.writing, s.note = writing, note
+                    if said: moved = time.time()
+                    elif went and s.writing and not s.still and time.time() - moved > 8:
+                        s.still = page.inner_text("body")[:1500]; s.log.append(("still", s.still, page.url))
+                        say("the page 8 s after its last change:", json.dumps(s.still), "in the page now:", page.evaluate("() => [document.querySelectorAll('.chat-turn').length, document.querySelector('.chat-answer .md')?.innerText.length]"))
+                    elif s.still and time.time() - moved > 20: break
                     if said: quiet = None
                     elif went and not s.writing:
                         quiet = quiet or time.time()
@@ -105,6 +110,19 @@ def installed(p):
         b = pw.chromium.launch(channel="chrome"); page = b.new_page(); page.goto(p.cozy("open", "--json").json()["url"])
         o = page.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); b.close()
     check("it installs", o[0] < 300, o)
+
+def reopened(p):
+    """The page opened anew: the newest answer on the screen, and what is said beside it."""
+    with sync_playwright() as pw:
+        b = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); page = b.new_page(viewport=dict(width=1400, height=900))
+        try:
+            page.goto(p.cozy("open", "--json").json()["url"]); page.locator(".canvas-root").wait_for(timeout=30000)
+            page.wait_for_function("() => document.querySelector('.canvas-root')?.canvasInspection?.resources().graphics?.state === 'ready'", timeout=30000); page.evaluate("() => document.querySelector('.canvas-root').canvasInspection.idle()")
+            at = page.evaluate("() => document.querySelector('.canvas-root').canvasInspection.pointFor('chat', 'body')"); page.mouse.dblclick(at["x"], at["y"])
+            page.locator("section.focus-viewport .chat").get_by_role("textbox", name="Message").wait_for(); page.wait_for_timeout(1500)
+            return page.evaluate("() => { const turns = document.querySelectorAll('section.focus-viewport .chat-turn'), turn = turns[turns.length - 1]; return turn ? [turn.querySelector('.chat-answer .md')?.innerText.trim() ?? '', turn.hasAttribute('data-writing'), [...turn.querySelectorAll('.chat-note, .chat-failed')].map((e) => e.innerText).join(' | ')] : ['', false, 'no turn'] }")
+        except Exception as e: return ["", None, f"{type(e).__name__}: {e} {page.inner_text('body')[:800]}"]
+        finally: b.close()
 
 def chatted(p):
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: text\n  {TOOL}:\n    prompt: ""\n', text=True, capture_output=True); check(f"{p.dir.name}: its chat box", o.returncode == 0, o)
@@ -141,15 +159,20 @@ def trial(p, kind, how, at):
     else: check(f"{tag}: {end}, so the run keeps at least what was read", squash(kept).startswith(squash(got)) and kept, (len(kept), len(got)))
     if end == "completed": check(f"{tag}: completed, so the reader has all of it or is told it hasn't", squash(got) == squash(full) or "exit 0" not in str(r.ended) and "completed" not in str(r.ended), (len(got), r.ended))
     if kind is Chat: check(f"{tag}: the screen ends with all that was read", not r.shrank or len(r.final) >= len(r.text), (r.shrank[:4], r.ended))
+    if kind is Chat and at != "never":
+        text, writing, note = reopened(p); say(f"{tag}: opened again, the page shows {len(text)} characters, writing {writing}, note {note!r}")
+        check(f"{tag}: opened again, the page shows what was read", squash(text).startswith(squash(got)), (len(text), len(got))); check(f"{tag}: and says how it ended", not writing and (end == "completed" or note), note)
     if r.shrank or not over or not r.text: say(json.dumps(r.log[-12:]))
 
+ONLY = os.environ.get("ONLY")
 for plain in (True, False):
     p = Project(h, "plain" if plain else "encrypted", plain); p.id = p.info.get("id") or p.info["project"]["id"]; say(p.info)
     if plain: installed(p)
     chatted(p)
     for kind in (Run, Endpoint, Chat):
+        if ONLY == "chat" and (kind is not Chat or plain): continue
         trial(p, kind, "nothing", "never")
         if FAILS and plain and at_first(kind): continue
         for how in ("restart", "kill"):
-            for at in ("5%", "50%", "95%", "the last word"): trial(p, kind, how, at)
+            for at in ("50%",) if ONLY else ("5%", "50%", "95%", "the last word"): trial(p, kind, how, at)
 finish()
