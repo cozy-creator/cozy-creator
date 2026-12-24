@@ -699,8 +699,40 @@ fn readable(rows: Vec<String>) -> Vec<Execution> {
         .collect()
 }
 
-fn db_error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
+pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> io::Error {
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, FileLockingProtocolFailed, SystemIoFailure};
+    let code = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code);
+    match code {
+        Some(CannotOpen | DatabaseBusy | DatabaseLocked | DiskFull | FileLockingProtocolFailed | SystemIoFailure) => io::Error::other(Unwritten(error.to_string())),
+        _ => io::Error::other(error.to_string()),
+    }
+}
+/// The journal takes no write now: another program holds it, or its disk is full or failing. The same write may work later.
+#[derive(Debug)]
+pub(crate) struct Unwritten(String);
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unwritten {}
+pub(crate) fn unwritten(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Unwritten>())
+}
+/// The error of a write that did not reach the journal's file.
+pub(crate) fn not_written(error: &io::Error) -> io::Error {
+    io::Error::other(Unwritten(error.to_string()))
+}
+/// Keeps the first error of a pass that goes on past it, naming the run; one that may pass by itself goes before one that won't.
+pub(crate) fn missed(first: &mut Option<io::Error>, id: &str, error: &io::Error) {
+    if first.as_ref().is_none_or(|kept| unwritten(error) && !unwritten(kept)) {
+        *first = Some(said_of(format_args!("run {id}"), error));
+    }
+}
+/// `error`, said of `what`: [`Unwritten`] still, if it was.
+pub(crate) fn said_of(what: impl std::fmt::Display, error: &io::Error) -> io::Error {
+    let said = format!("{what}: {error}");
+    if unwritten(error) { io::Error::other(Unwritten(said)) } else { io::Error::other(said) }
 }
 fn encoded(value: &impl Serialize) -> io::Result<String> {
     serde_json::to_string(value).map_err(db_error)
@@ -1464,6 +1496,19 @@ impl Journal {
             durable: unflushed(),
             in_memory: true,
         })
+    }
+
+    /// Whether run `id`'s record takes a write now, without waiting for a lock: found by a write that changes nothing.
+    pub(crate) fn writable(&mut self, id: &str) -> io::Result<()> {
+        let wait: u64 = self.connection.pragma_query_value(None, "busy_timeout", |row| row.get(0)).map_err(db_error)?;
+        self.connection.busy_timeout(std::time::Duration::ZERO).map_err(db_error)?;
+        let written = self.connection.execute("UPDATE executions SET state=state WHERE id=?1", [id]).map(drop).map_err(db_error);
+        self.connection.busy_timeout(std::time::Duration::from_millis(wait)).map_err(db_error)?;
+        written
+    }
+    #[cfg(test)]
+    pub(crate) fn give_up_after(&self, wait: std::time::Duration) -> io::Result<()> {
+        self.connection.busy_timeout(wait).map_err(db_error)
     }
 
     /// The status reader's connection (cl-1202): a second, ordinary connection on `root`'s journal. In WAL mode it reads the last

@@ -61,7 +61,7 @@ pub(crate) struct Service {
     /// previous incarnation's followers.
     started_ticks: u64,
     /// GPU runs already submitted to `Engine::NodeScheduler` (keyed by scope-qualified `RunKey`).
-    submitted_gpu_jobs: Mutex<HashMap<RunKey, crate::scheduler::JobId>>,
+    submitted_gpu_jobs: Mutex<HashMap<RunKey, crate::gpu_service::Submitted>>,
     /// While it holds (an update activating), no new root run starts: queued runs are journaled
     /// and start after the restart.
     held: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -498,19 +498,17 @@ impl Service {
         pool_result
     }
     fn dispatch_loop(self: Arc<Self>) {
+        let mut said = String::new();
         loop {
             let epoch = self.engine.activity_epoch();
             if *self.stopped.lock().unwrap() {
                 return;
             }
             let scopes = self.engine.dispatch_scopes();
+            let mut errors = vec![];
             for scope in &scopes {
                 crate::sealed_vault::within_scope_opt(scope.as_deref(), || {
-                    if let Err(error) = self.engine.reconcile() {
-                        if crate::sealed_vault::downcast_locked(&error).is_none() {
-                            tracing::warn!("executor birth observation: {error}");
-                        }
-                    }
+                    errors.extend(self.engine.reconcile().err().filter(|error| crate::sealed_vault::downcast_locked(error).is_none()));
                 });
             }
             self.retained.lock().unwrap().retain(|key, _| {
@@ -520,12 +518,17 @@ impl Service {
                     Err(_) => true,
                 }
             });
-            if let Err(error) = self.dispatch_ready(&scopes) {
-                tracing::warn!("dispatch observation: {error}");
+            errors.extend(self.dispatch_ready(&scopes).err());
+            let says = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+            if says != said && !says.is_empty() {
+                tracing::warn!("dispatch: {says}");
             }
+            said = says;
             // Dispatch wakes on events: arrival, exit, cancel, freed room, or scheduler transitions.
             // GPU fence lifts on process exit or `all_stuck` evidence (cl-1376), never a magic timeout.
-            self.engine.wait_activity(epoch, None);
+            // Nothing says when a journal takes writes again, so while one doesn't, the pass looks each second.
+            let unwritten = errors.iter().any(crate::journal::unwritten);
+            self.engine.wait_activity(epoch, unwritten.then_some(std::time::Duration::from_secs(1)));
         }
     }
     /// Sweep disk caches each `SWEEP_EVERY` (what each keeps goes once unused that long), the first once its packages are
@@ -918,24 +921,29 @@ impl Service {
         let Some(pool) = self.pool() else {
             return Ok(());
         };
-        // Forward cancellations and prune terminal runs from `submitted_gpu_jobs`.
+        // The first error of this pass, which goes on past it: a run that can't be written holds up no other.
+        let mut failed: Option<io::Error> = None;
+        // Forward cancellations, and forget each submitted run that ended, or that left the scheduler's queue unclaimed:
+        // its claim wasn't written, so it goes again once the journal takes writes.
         {
-            let tracked: Vec<(RunKey, crate::scheduler::JobId)> = self
-                .submitted_gpu_jobs
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(k, &id)| (k.clone(), id))
-                .collect();
+            let tracked: Vec<(RunKey, crate::gpu_service::Submitted)> =
+                self.submitted_gpu_jobs.lock().unwrap().iter().map(|(key, sent)| (key.clone(), sent.clone())).collect();
             let mut to_remove = Vec::new();
-            for (key, job_id) in tracked {
+            for (key, sent) in tracked {
+                // Before its record is read: a claim is written before the run leaves the queue.
+                let left = sent.left();
                 match self.engine.get_in_scope(&key) {
                     Ok(rec) => {
                         if rec.cancel_actor.is_some() {
-                            pool.scheduler().cancel_job(job_id, "canceled");
+                            pool.scheduler().cancel_job(sent.job, "canceled");
                         }
                         if rec.state.terminal() {
                             to_remove.push(key);
+                        } else if left && rec.state == crate::journal::State::Queued {
+                            match crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || self.engine.writable(&key.id)) {
+                                Ok(()) => to_remove.push(key),
+                                Err(error) => crate::journal::missed(&mut failed, &key.id, &error),
+                            }
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => to_remove.push(key),
@@ -959,6 +967,7 @@ impl Service {
                     Err(error) => return Err(error),
                 }
             }
+            out.retain(|(scope, r)| !self.engine.ended_unwritten(&RunKey::new(scope.clone(), &r.id)));
             Ok(out)
         };
         let active = all_active()?;
@@ -989,11 +998,11 @@ impl Service {
                 Err(error) if crate::sealed_vault::downcast_locked(&error).is_some() => continue,
                 Err(error) => return Err(error),
             };
-            let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<()> {
-                for record in ready_in_scope {
-                    let key = RunKey::new(scope.clone(), &record.id);
+            for record in ready_in_scope {
+                let key = RunKey::new(scope.clone(), &record.id);
+                let step = crate::sealed_vault::within_scope_opt(scope.as_deref(), || -> io::Result<bool> {
                     match calls.as_ref().map_or(crate::access::Ready::Yes, |calls| calls.source_ready(&key)) {
-                        crate::access::Ready::Yes => (),
+                        crate::access::Ready::Yes => return Ok(true),
                         crate::access::Ready::Waiting(on) => {
                             let reason = match on.is_empty() {
                                 true => crate::access::WAITING_FOR_MODELS.to_owned(),
@@ -1001,24 +1010,22 @@ impl Service {
                             };
                             self.waits_for(&key, &record, &reason, false, &mut waiting);
                             self.engine.waiting(&record.id, Some(reason))?;
-                            continue;
                         }
                         crate::access::Ready::Failed(error) => {
                             let (code, reason) = crate::access::code_of(&error);
-                            self.engine.fail_unstarted(&record.id, code, reason.to_owned())?;
+                            let failed = self.engine.fail_unstarted(&record.id, code, reason.to_owned());
                             if let Some(calls) = &calls { calls.ended(&record.id); }
-                            continue;
+                            failed?;
                         }
                     }
-                    source_ready.push((scope.clone(), record));
+                    Ok(false)
+                });
+                match step {
+                    Ok(true) => source_ready.push((scope.clone(), record)),
+                    Ok(false) => (),
+                    Err(error) if crate::sealed_vault::downcast_locked(&error).is_some() => break,
+                    Err(error) => crate::journal::missed(&mut failed, &record.id, &error),
                 }
-                Ok(())
-            });
-            if let Err(error) = step {
-                if crate::sealed_vault::downcast_locked(&error).is_some() {
-                    continue;
-                }
-                return Err(error);
             }
         }
         source_ready.sort_by(|(sa, a), (sb, b)| {
@@ -1061,8 +1068,8 @@ impl Service {
                         && !gpu_fenced
                         && cpu_active()? <= self.parallelism
                     {
-                        if let Some(job_id) = self.submit_gpu(&pool, &record, calls.clone())? {
-                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), job_id);
+                        if let Some(sent) = self.submit_gpu(&pool, &record, calls.clone())? {
+                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), sent);
                             self.went(&key, &record);
                             // Still track as waiting in case NodeScheduler queued it behind active work.
                             left_waiting.push((key.clone(), record.clone()));
@@ -1116,10 +1123,9 @@ impl Service {
                 Ok(())
             });
             if let Err(error) = step {
-                if crate::sealed_vault::downcast_locked(&error).is_some() {
-                    continue;
+                if crate::sealed_vault::downcast_locked(&error).is_none() {
+                    crate::journal::missed(&mut failed, &key.id, &error);
                 }
-                return Err(error);
             }
         }
         if !left_waiting.is_empty() && pool.loading_ahead() {
@@ -1139,7 +1145,7 @@ impl Service {
             &self.engine,
             next_gpu.as_ref().map(|(key, record, plan)| (key, record, plan)),
         );
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
     /// What deviceless run `record` waits for while this machine's CPU slots are full: the runs holding them as its readers hear them
     /// (`others`, cl-1223), by their callers' ids, which each caller names as people know them (`waiting for LAB2-12 to finish with
@@ -1255,7 +1261,7 @@ impl Service {
         pool: &Arc<Pool>,
         record: &Execution,
         calls: Option<Arc<crate::calls::Calls>>,
-    ) -> io::Result<Option<crate::scheduler::JobId>> {
+    ) -> io::Result<Option<crate::gpu_service::Submitted>> {
         let held = match self.catalog.resolve(&record.invocation.generation) {
             Ok(held) => held,
             Err(error) => {

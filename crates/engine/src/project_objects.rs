@@ -16,7 +16,7 @@ use tensorfs::format::ObjectRef;
 use crate::journal::{ArtifactLeaseRow, HeldMemo};
 
 fn failed(error: rusqlite::Error) -> io::Error {
-    io::Error::other(format!("object bookkeeping: {error}"))
+    crate::journal::said_of("object bookkeeping", &crate::journal::db_error(error))
 }
 
 fn now_ms() -> i64 {
@@ -65,6 +65,16 @@ impl Records {
         Ok(Self { connection: Mutex::new(Some(connection)), durable })
     }
 
+    /// Leaves its file no room to grow, or gives it room again.
+    #[cfg(test)]
+    pub(crate) fn full(&self, full: bool) {
+        let held = self.connection.lock().unwrap();
+        let connection = held.as_ref().unwrap();
+        let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        let most = if full { pages } else { 1 << 30 };
+        let _: i64 = connection.query_row(&format!("PRAGMA max_page_count={most}"), [], |row| row.get(0)).unwrap();
+    }
+
     /// After the work in hand: everything on disk and the file let go, so its folder can be unmounted, copied or moved.
     pub(crate) fn close(&self) -> io::Result<()> {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,7 +115,7 @@ fn settle(records: Arc<Records>, commit: u64) -> io::Result<()> {
         }
         None => Some(records),
     });
-    alone.map_or(Ok(()), |records| records.durable.wait(commit))
+    alone.map_or(Ok(()), |records| records.durable.wait(commit).map_err(|error| crate::journal::not_written(&error)))
 }
 
 /// The project writes of a unit, not flushed yet. Dropped, they are kept by the project's next flush.
