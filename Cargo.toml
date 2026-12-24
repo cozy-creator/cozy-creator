@@ -40,6 +40,7 @@ members = [
     "crates/tensorfs",
     "crates/tensorfs-tools",
     "crates/varena",
+    "examples/cast-video-workflow",
     "examples/hero-shot-workflow",
 ]
 

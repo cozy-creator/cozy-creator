@@ -499,6 +499,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cast-video-workflow"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

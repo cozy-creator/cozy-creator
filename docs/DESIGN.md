@@ -178,6 +178,8 @@ The output lane identifies a representation. A named recipe identifies the calle
 
 A marked forward may populate a host snapshot. Strassen checks the current entry and byte limits and reserves host credit for unique payloads before copying. Repeated handles preserve their output positions and share the charge. If the snapshot cannot fit, the live result is still returned. Required host-tier spills reclaim oldest unborrowed snapshots before failing, and full caches turn over oldest unborrowed snapshots when host credit is tight, so explicit readbacks and spills remain independent of this optional fill.
 
+The [cast video workflow](../examples/cast-video-workflow/README.md) shows how to bind ordered character views and choose between editing a shot, borrowing a performance, using a visual reference and creating a scene. It calls the existing H3 entrypoints and keeps optional preparation and finishing steps independent.
+
 ### 2.1 Single-Declaration Schemas (`cozy-plugin-spec` -> `ALL_SPECS` -> Multi-Language Codegen)
 
 Quantization is a package operation. The caller can choose a local or published recipe package independently of the source checkpoint. `cozy model quantize MODEL --package PACKAGE --lane int8` preserves automatic selection. Add `--recipe klein_int8` to require that named recipe, for example when the FLUX.2 package offers both Dev and Klein for the same output lane. This selects an existing conversion. It has no effect on inference defaults, training targets or which layers an adapter updates.
