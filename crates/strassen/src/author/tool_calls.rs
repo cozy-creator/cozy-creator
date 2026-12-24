@@ -43,8 +43,11 @@ pub struct Function {
 pub enum ToolChoice {
     #[default]
     Auto,
+    /// It isn't told of any.
     None,
     Required,
+    /// It reads of them as ever, so what's saved of the conversation holds, and can't call one.
+    Closed,
 }
 
 /// What an app lets a model call.
@@ -331,7 +334,7 @@ impl Calls {
     }
 
     fn callable(&self) -> bool {
-        self.tools.choice != ToolChoice::None && !self.tools.functions.is_empty()
+        !matches!(self.tools.choice, ToolChoice::None | ToolChoice::Closed) && !self.tools.functions.is_empty()
     }
 
     fn allows(&self, name: &str) -> bool {
@@ -1151,8 +1154,9 @@ mod tests {
             let named = tools(ToolChoice::Required, &["look_up"], false);
             assert!(may(&named, &one("look_up", "{}")) && !may(&named, &good));
             assert!(!may(&named, &write(form, &[("look_up", "{}"), ("look_up", "{}")]).trim_start().to_owned()));
-            let none = tools(ToolChoice::None, &[], true);
-            assert!(may(&none, "Words.") && !may(&none, &good));
+            for none in [tools(ToolChoice::None, &[], true), tools(ToolChoice::Closed, &[], true)] {
+                assert!(may(&none, "Words.") && !may(&none, &good));
+            }
             let free = Tools { functions: vec![function("look", "", schema.clone(), Some(false))], ..must.clone() };
             let other = one("look", r#"{"city": 5}"#);
             assert!(may(&free, &other) && !may(&free, "Words.") && !may(&must, &other), "{form:?}");
@@ -1302,7 +1306,7 @@ mod tests {
         for walk in 0..WALKS {
             let form = FORMS[walk % 4];
             let schema = &schemas[dice.below(schemas.len())];
-            let choice = [ToolChoice::Auto, ToolChoice::None, ToolChoice::Required][dice.below(3)];
+            let choice = [ToolChoice::Auto, ToolChoice::None, ToolChoice::Required, ToolChoice::Closed][dice.below(4)];
             let allowed = [&[][..], &["f"], &["f_g"]][dice.below(3)].iter().map(|&name: &&str| name.to_owned()).collect();
             let tools = Tools { allowed, parallel: dice.below(2) == 0, ..two(schema, choice) };
             let calls = Arc::new(Calls::new(&tools, form).unwrap());
@@ -1398,7 +1402,7 @@ mod tests {
                 (_, answer) => answer.is_none(),
             };
             let kept = match choice {
-                ToolChoice::None => made.is_empty(),
+                ToolChoice::None | ToolChoice::Closed => made.is_empty(),
                 ToolChoice::Required => !made.is_empty() && heard.is_empty(),
                 ToolChoice::Auto => true,
             };
