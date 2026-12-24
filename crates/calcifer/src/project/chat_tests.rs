@@ -50,7 +50,7 @@ fn sent(project: &Project, version: Version, approve: bool) -> String {
     let key = version.id.clone();
     let pending = Pending {
         kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42, approve,
-        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false,
+        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false, take: None,
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending.clone()))).unwrap();
     key
@@ -367,6 +367,37 @@ async fn app_at_its_address() {
         assert_eq!(answer(get()).await, (401, "unauthenticated".into()), "{path}");
         assert_eq!(answer(get().bearer_auth("sk-anything")).await, (401, "unauthenticated".into()), "{path}");
     }
+}
+
+/// Calcifer stopped between noting a question as sent and recording its run: the question is owed again, under its own key and number.
+/// One whose run was recorded is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let store = api.projects.store(&api, &project.id).await.unwrap();
+    let mut keys = vec![];
+    for (number, question) in [(1, "Recorded?"), (2, "Not recorded?")] {
+        let ask = queued(&api, &project, asks(Some(question), None)).await;
+        let take = ask.takes[0].clone();
+        let key = sent(&project, Version { id: take.key.clone(), ..turn(number, u32::from(number), None, question) }, false);
+        project.folder.update_walk(|walk| {
+            let pending = walk.pending.get_mut(&key).unwrap();
+            (pending.run, pending.ask, pending.take) = (0, ask.id.clone(), Some(take.clone()));
+            walk.walk.numbered.insert("chat".into(), pending.version.number);
+            let mine = walk.walk.asks.iter_mut().find(|mine| mine.id == ask.id).unwrap();
+            mine.sent.insert("chat".into());
+            mine.takes.clear();
+        }).unwrap();
+        keys.push((key, take));
+    }
+    accept_run(&api.calcifer, &store, Some(project.id.clone()), v1::RunSpec::default(), &project.root, 5, &keys[0].0);
+    super::owe_unsent(&store).unwrap();
+    let walk = project.folder.walk_now().unwrap();
+    assert_eq!(walk.pending.keys().collect::<Vec<_>>(), [&keys[0].0]);
+    let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.clone(), ask.sent.len())).collect();
+    assert_eq!(owed, [(vec![], 1), (vec![keys[1].1.clone()], 0)]);
+    assert_eq!(walk.walk.numbered["chat"], 1);
 }
 
 /// Retry asks a failed follow-up's own question after the answer it was asked after, whatever the composer holds now.

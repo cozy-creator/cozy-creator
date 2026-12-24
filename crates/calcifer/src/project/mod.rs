@@ -1282,12 +1282,35 @@ fn owes_work(root: &FsPath) -> bool {
     read().unwrap_or(false)
 }
 
-/// Starts the project's walker, or tells the one going that something was asked. Its board begins once the last walk's end is told.
-fn walk(api: &Arc<Api>, project: &Arc<Project>) {
+/// Takes up what `store`'s project owed when the Calcifer before this one stopped.
+pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(), Error> {
+    let project = store.project();
     let mut walking = project.walking.lock().expect("walking lock");
-    walk_under(api, project, &mut walking);
+    if !*walking {
+        owe_unsent(store)?;
+    }
+    if project.folder.lock()?.owes() {
+        walk_under(api, project, &mut walking);
+    }
+    Ok(())
 }
 
+/// A take is noted as sent just before its run is recorded: one without a run, when no walk is going, never was, and is owed again.
+fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
+    let folder = &store.project().folder;
+    let mut unsent = vec![];
+    for (key, _) in folder.walk_now()?.pending.into_iter().filter(|(_, pending)| pending.run == 0) {
+        if store.keyed(&key).map_err(|e| Error::new(Kind::Unavailable, "project_journal", e.to_string()))?.is_none() {
+            unsent.push(key);
+        }
+    }
+    match unsent.is_empty() {
+        true => Ok(()),
+        false => folder.update_walk(|walk| unsent.iter().for_each(|key| walk.owe_again(key))),
+    }
+}
+
+/// Starts the project's walker, or tells the one going that something was asked. Its board begins once the last walk's end is told.
 fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
     if std::mem::replace(walking, true) {
         return project.asked.notify_one();
@@ -6785,7 +6808,7 @@ impl Walk {
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
             let take_verify_plan = next.take.as_ref().is_some_and(|t| t.verify_plan);
             let waited = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited);
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, waited, verify_plan: take_verify_plan };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, approve, words, target: send_target, waited, verify_plan: take_verify_plan, take: next.take.clone() };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
