@@ -112,12 +112,14 @@ impl PromptBindState {
         if picture > 9 || self.references.len() > 12 {
             return Err("the selected Looks exceed the six-section picture or media budget");
         }
-        let mut names = std::collections::HashSet::new();
+        let mut names: std::collections::HashSet<_> = (1..=self.characters.len())
+            .map(|n| format!("subject {n}"))
+            .collect();
         for r in &self.references {
             if let Some(key) = r["key"].as_str()
                 && !names.insert(name_key(key))
             {
-                return Err("an asset name collides with a Character picture label");
+                return Err("an asset name collides with a Character subject or picture label");
             }
         }
         Ok(())
@@ -229,17 +231,24 @@ fn keeps_groups(text: &str, groups: &[(String, Option<String>)]) -> bool {
     };
     let mut claimed = std::collections::HashSet::new();
     groups.iter().all(|(face, body)| {
-        let mut lines = defs.lines().enumerate().filter(|(_, line)| {
+        let mut lines = defs.lines().filter(|line| {
             line.contains(face) || body.as_ref().is_some_and(|label| line.contains(label))
         });
-        let Some((index, line)) = lines.next() else {
+        let Some(line) = lines.next() else {
+            return false;
+        };
+        // Two separate lines can still collapse distinct actors by reusing
+        // the same subject name. Match the renderer's case and separator folds.
+        let Some((label, _)) = line
+            .trim_start_matches([' ', '\t', '-', '*'])
+            .strip_prefix('<')
+            .and_then(|s| s.split_once('>'))
+        else {
             return false;
         };
         lines.next().is_none()
-            && claimed.insert(index)
-            && line
-                .trim_start_matches([' ', '\t', '-', '*'])
-                .starts_with('<')
+            && !label.trim().is_empty()
+            && claimed.insert(name_key(label))
             && line.contains(face)
             && body.as_ref().is_none_or(|label| line.contains(label))
     })

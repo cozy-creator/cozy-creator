@@ -971,6 +971,12 @@ impl<'a> Binder<'a> {
             let Some(mention) = self.mention_of(inner) else {
                 return PromptAction::Keep;
             };
+            if self.box_of(&mention).is_some_and(|j| self.call.doc.assets[j].character().is_some()) {
+                self.character_error.get_or_insert_with(|| format!(
+                    "<{inner}> needs an image-capable prompt. {at} takes text only."
+                ));
+                return PromptAction::Strip;
+            }
             let Some(kind) = self.kind_of(&mention) else {
                 if self.call.own.is_none() {
                     return PromptAction::Keep;

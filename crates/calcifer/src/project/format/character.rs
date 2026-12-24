@@ -102,6 +102,9 @@ impl Asset {
         let data = self.character().ok_or("this box is not a Character")?;
         let looks =
             Vec::<Look<'_>>::deserialize(&data["looks"]).map_err(|_| "invalid Character Looks")?;
+        if looks.first().is_none_or(|look| look.id != "default") {
+            return Err("this Character has no Default Look");
+        }
         let wanted = name_key(selector.unwrap_or("Default"));
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
