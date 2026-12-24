@@ -921,6 +921,8 @@ pub enum Type {
     Seed,
     Tree,
     Model,
+    /// Dynamic JSON value (`"any"` or `"json"`).
+    Json,
     Unknown,
 }
 
@@ -1119,9 +1121,10 @@ impl<'de> Deserialize<'de> for Type {
 }
 
 /// Canonical primitive wire type names recognized by [`Type::read`].
-pub const VALID_PRIMITIVE_TYPES: &[&str] = &["str", "int", "float", "bool", "null"];
+pub const VALID_PRIMITIVE_TYPES: &[&str] = &["str", "int", "float", "bool", "null", "any", "json"];
 
-/// Whether `name` is a canonical primitive wire type name (`"str"`, `"int"`, `"float"`, `"bool"`, `"null"`).
+/// Whether `name` is a canonical primitive or dynamic JSON wire type name
+/// (`"str"`, `"int"`, `"float"`, `"bool"`, `"null"`, `"any"`, `"json"`).
 pub fn is_valid_primitive_type(name: &str) -> bool {
     VALID_PRIMITIVE_TYPES.contains(&name)
 }
@@ -1318,6 +1321,7 @@ impl Type {
                 "float" => Type::Float,
                 "bool" => Type::Bool,
                 "null" => Type::Null,
+                "any" | "json" => Type::Json,
                 _ => Type::Unknown,
             },
             Value::Object(object) => Type::read_object(object),

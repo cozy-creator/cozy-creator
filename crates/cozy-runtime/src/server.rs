@@ -4102,6 +4102,7 @@ impl ExecutorSession {
             builtin_handler: Option<Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>>,
             call_interfaces: Vec<executor_api::CallInterface>,
             package_interface: Option<Value>,
+            caller_entrypoint: String,
             parent_cancel: strassen::author::CancelToken,
             cancel_flag: Arc<AtomicBool>,
             deadline: Option<Instant>,
@@ -4135,6 +4136,7 @@ impl ExecutorSession {
                     function,
                     &self.call_interfaces,
                     self.package_interface.as_ref(),
+                    &self.caller_entrypoint,
                 )
                 .map_err(HostError::invalid_input)?;
                 let parsed: Value = serde_json::from_str(request_json).map_err(|e| {
@@ -4165,9 +4167,12 @@ impl ExecutorSession {
                         ));
                     }
                 };
-                let _gpu_guard = if self.holds_gpu
-                    && let Some(permit) = dispatcher.wait_permit()
-                {
+                let gpu_permit = if self.holds_gpu {
+                    dispatcher.wait_permit()
+                } else {
+                    None
+                };
+                let gpu_guard = if let Some(ref permit) = gpu_permit {
                     Some(permit.suspend_for_child_wait().map_err(|err| {
                         HostError::new("gpu_release_refused", err.to_string(), false)
                     })?)
@@ -4178,7 +4183,7 @@ impl ExecutorSession {
                     .next_call_index()
                     .unwrap_or_else(|| self.fallback_call_index.fetch_add(1, Ordering::Relaxed));
                 let child_cancel = self.parent_cancel.child();
-                let mut pending = dispatcher
+                let submit_res = dispatcher
                     .submit_checked(
                         call_index,
                         &module,
@@ -4187,9 +4192,26 @@ impl ExecutorSession {
                         payload_json,
                         child_cancel,
                     )
-                    .map_err(author_err_to_host_err)?;
-                await_pending_child(&mut pending, &self.cancel_flag, self.deadline)
-                    .map_err(author_err_to_host_err)
+                    .map_err(author_err_to_host_err);
+                let outcome = match submit_res {
+                    Ok(mut pending) => await_pending_child(&mut pending, &self.cancel_flag, self.deadline)
+                        .map_err(author_err_to_host_err),
+                    Err(err) => Err(err),
+                };
+                // Explicitly release the wait-permit guard BEFORE returning so `gpu_reacquire`
+                // executes and any reacquire refusal is surfaced loudly rather than silently
+                // poisoning the permanent worker (`P1-1`).
+                drop(gpu_guard);
+                if let Some(ref permit) = gpu_permit
+                    && let Some(err) = permit.reacquire_error()
+                {
+                    return Err(HostError::new(
+                        "gpu_reacquire_failed",
+                        err.to_string(),
+                        false,
+                    ));
+                }
+                outcome
             }
         }
 
@@ -4200,6 +4222,7 @@ impl ExecutorSession {
                 .get(&invoke.request_id)
                 .is_some_and(|dl| *dl > now);
 
+        let caller_entrypoint = entrypoint.clone();
         let ctx = PluginInvokeContext {
             request_id: invoke.request_id.clone(),
             entrypoint,
@@ -4231,6 +4254,7 @@ impl ExecutorSession {
                 builtin_handler,
                 call_interfaces,
                 package_interface,
+                caller_entrypoint,
                 parent_cancel: strassen::author::CancelToken::from_flag(Arc::clone(&cancel_flag)),
                 cancel_flag: Arc::clone(&cancel_flag),
                 deadline,
@@ -4317,9 +4341,44 @@ impl ExecutorSession {
             })
         });
 
+        // Reacquire any GPU wait permit and surface sticky `gpu_reacquire` failures before
+        // returning quiescent to Engine (matching native `on_invoke`, `P1-1`).
+        let reacquire_res = if holds_gpu {
+            self.child_dispatcher
+                .as_ref()
+                .and_then(|d| d.wait_permit())
+                .map_or(Ok(()), |p| p.ensure_device_ready())
+        } else {
+            Ok(())
+        };
+
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
         if let Some(err) = io_err {
             return Err(err);
+        }
+        if let Err(err) = reacquire_res
+            && !matches!(exec_res, Err(WasmError::Cancelled))
+        {
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id,
+                quiescent: false,
+                poisoned: format!("gpu_reacquire_failed: {err}"),
+                outcome: Some(Outcome {
+                    terminal: "failed".into(),
+                    origin: "runtime".into(),
+                    code: "gpu_reacquire_failed".into(),
+                    message: err.to_string(),
+                    traceback: String::new(),
+                    paused_checkpoint: None,
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            });
         }
 
         match exec_res {
@@ -9757,31 +9816,33 @@ fn parse_schema_hash_u64(raw: &str) -> Option<u64> {
 
 fn lookup_pinned_call_schema_hash(
     package_interface: Option<&Value>,
+    caller_entrypoint: &str,
     canonical_pkg: Option<&str>,
     export: &str,
 ) -> Option<u64> {
     let iface = package_interface?;
     let want_pkg = canonical_pkg?;
-    for entry in api::interface::entrypoints(iface) {
-        let Some(calls) = entry.get("calls").and_then(Value::as_array) else {
+    let caller_ep = caller_entrypoint.trim();
+    if caller_ep.is_empty() {
+        return None;
+    }
+    let entry = api::interface::entrypoint(iface, caller_ep)?;
+    let calls = entry.get("calls").and_then(Value::as_array)?;
+    for call in calls {
+        let Some(pkg) = call.get("package").and_then(Value::as_str) else {
             continue;
         };
-        for call in calls {
-            let Some(pkg) = call.get("package").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(func) = call.get("function").and_then(Value::as_str) else {
-                continue;
-            };
-            if func == export
-                && canonical_pkg_or_builtin(pkg) == want_pkg
-                && let Some(hash) = call
-                    .get("schema_hash")
-                    .and_then(Value::as_str)
-                    .and_then(parse_schema_hash_u64)
-            {
-                return Some(hash);
-            }
+        let Some(func) = call.get("function").and_then(Value::as_str) else {
+            continue;
+        };
+        if func == export
+            && canonical_pkg_or_builtin(pkg) == want_pkg
+            && let Some(hash) = call
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .and_then(parse_schema_hash_u64)
+        {
+            return Some(hash);
         }
     }
     None
@@ -9792,13 +9853,15 @@ fn lookup_pinned_call_schema_hash(
 /// (`cl-1497`).
 ///
 /// Looks up authorized `Start.call_interfaces` (and built-in module/alias normalizations from
-/// `describe::default_registry()`), forwarding any syntactically valid `.wasm` or built-in target
+/// `describe::default_registry()`), scoping any caller-pinned `calls[].schema_hash` strictly to
+/// `caller_entrypoint`, and forwarding any syntactically valid `.wasm` or built-in target
 /// uniformly to Engine for authoritative resolution, allowlist, cycle, depth, actor, and strict
 /// `schema_hash` enforcement.
 pub fn parse_child_call_target(
     target: &str,
     call_interfaces: &[executor_api::CallInterface],
     package_interface: Option<&Value>,
+    caller_entrypoint: &str,
 ) -> std::result::Result<(String, String, u64), String> {
     let trimmed = target.trim();
     if trimmed.is_empty()
@@ -9850,8 +9913,12 @@ pub fn parse_child_call_target(
         (None, Some(pkg), func)
     };
 
-    let caller_pinned_hash =
-        lookup_pinned_call_schema_hash(package_interface, parsed_pkg.as_deref(), &export);
+    let caller_pinned_hash = lookup_pinned_call_schema_hash(
+        package_interface,
+        caller_entrypoint,
+        parsed_pkg.as_deref(),
+        &export,
+    );
 
     // 1. Prefer Engine-supplied `Start.call_interfaces` (covers own, built-in, and installed `.wasm`).
     for ci in call_interfaces {

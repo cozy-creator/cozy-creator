@@ -320,23 +320,25 @@ impl Drop for Caller {
     }
 }
 
-/// What a package's executor may call, sent on its Start (with actor-installed packages).
+/// What a package's executor may call, sent on its Start (scoped to `active_entrypoint` and actor-installed packages).
 pub(crate) fn call_interfaces_for(
     held: &HeldGeneration,
+    active_entrypoint: Option<&str>,
     installed: &[crate::journal::Installation],
 ) -> Vec<CallInterface> {
     invocables(
         &held.record,
         &held.record.application,
         &held.record.interface,
+        active_entrypoint,
         installed,
     )
     .0
 }
 
-/// What a package's executor may call, sent on its Start (own + built-ins + declared calls).
+/// What a package's executor may call, sent on its Start (own + built-ins, no actor-specific installs).
 pub(crate) fn call_interfaces(held: &HeldGeneration) -> Vec<CallInterface> {
-    call_interfaces_for(held, &[])
+    call_interfaces_for(held, None, &[])
 }
 
 #[derive(Default)]
@@ -581,7 +583,14 @@ impl Calls {
             .upgrade()
             .and_then(|s| s.engine.installations(&actor).ok())
             .unwrap_or_default();
-        let callables = invocables(&held.record, &record.invocation.module, document, &installed).1;
+        let callables = invocables(
+            &held.record,
+            &record.invocation.module,
+            document,
+            Some(record.invocation.entrypoint.as_str()),
+            &installed,
+        )
+        .1;
         let parent = Arc::new(Parent {
             key: key.clone(),
             id: record.id.clone(),
@@ -689,13 +698,27 @@ impl Calls {
             .upgrade()
             .ok_or(("child_call_refused", "machine is stopping".into()))?;
         let callee = parent.callable(&call.module, &call.export)?;
-        verify_child_schema_hash(
-            &call.module,
-            &call.export,
-            &call.schema_hash,
-            callee.schema_hash.as_deref(),
-        )?;
-        let target = callee.target();
+        let mut target = callee.target();
+        if callee.uninstalled_declared_release && callee.schema_hash.is_none() {
+            // Uninstalled, unpinned declared release: never rubber-stamp a fabricated empty stub
+            // hash. If the caller supplied a schema_hash, carry it into `Runs::prepare` to verify
+            // strictly against the fetched release; otherwise `Runs::prepare` validates against
+            // the fetched release's real manifest (`P1-2`).
+            let supplied = call.schema_hash.trim();
+            if !supplied.is_empty() {
+                target.expected_schema_hash = Some(supplied.to_owned());
+            }
+        } else {
+            verify_child_schema_hash(
+                &call.module,
+                &call.export,
+                &call.schema_hash,
+                callee.schema_hash.as_deref(),
+            )?;
+            if callee.uninstalled_declared_release {
+                target.expected_schema_hash = callee.schema_hash.clone();
+            }
+        }
         let entrypoint = callee.entrypoint.as_str();
         let files = callee.files.as_deref();
         let callable = (call.module.clone(), call.export.clone());
@@ -1368,6 +1391,9 @@ struct Callee {
     digest: Option<String>,
     files: Option<String>,
     schema_hash: Option<String>,
+    /// True when this callee comes solely from a parent's declared `calls[]` entry for a
+    /// release not yet installed locally (so its real schema is verified after fetch in `Runs::prepare`).
+    uninstalled_declared_release: bool,
 }
 
 impl Callee {
@@ -1378,12 +1404,17 @@ impl Callee {
             installation: self.installation.clone(),
             release: self.release.clone(),
             digest: self.digest.clone(),
+            expected_schema_hash: if self.uninstalled_declared_release {
+                self.schema_hash.clone()
+            } else {
+                None
+            },
         }
     }
 }
 
 /// Every callable reachable by this attempt across its own package, built-ins, actor-installed
-/// packages (`.wasm` or native), and declared manifest `calls` (`cl-1497`).
+/// packages (`.wasm` or native), and the active entrypoint's declared manifest `calls` (`cl-1497`).
 /// None names a `(module, export)` ambiguously owned by two distinct packages: only that call is refused.
 type Callables = HashMap<(String, String), Option<Callee>>;
 
@@ -1398,6 +1429,7 @@ fn invocables(
     generation: &crate::catalog::Generation,
     application: &str,
     own: &Value,
+    active_entrypoint: Option<&str>,
     installed: &[crate::journal::Installation],
 ) -> (Vec<CallInterface>, Callables) {
     let mut rows = vec![];
@@ -1421,13 +1453,14 @@ fn invocables(
     }
 
     let mut sources: Vec<SourcePkg> = Vec::new();
-    // 1. Own package (including internal entrypoints).
+    // 1. Own package (including internal entrypoints). Leave `release: None` so same-package
+    //    self-helper calls never fail when local dev installations omit or vary `release` (`P2-2`).
     sources.push(SourcePkg {
         package: own_pkg.clone(),
         aliases: Vec::new(),
         application: application.to_owned(),
         installation: None,
-        release: (!generation.version.is_empty()).then(|| generation.version.clone()),
+        release: None,
         interface: own.clone(),
         is_own: true,
         is_builtin: api::builtins::find(&own_pkg).is_some(),
@@ -1441,14 +1474,19 @@ fn invocables(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&generation.package),
         );
+        let is_own = gen_pkg == own_pkg;
         sources.push(SourcePkg {
             package: gen_pkg.clone(),
             aliases: Vec::new(),
             application: generation.application.clone(),
             installation: None,
-            release: (!generation.version.is_empty()).then(|| generation.version.clone()),
+            release: if is_own || generation.version.is_empty() {
+                None
+            } else {
+                Some(generation.version.clone())
+            },
             interface: generation.interface.clone(),
-            is_own: gen_pkg == own_pkg,
+            is_own,
             is_builtin: api::builtins::find(&gen_pkg).is_some(),
         });
     }
@@ -1564,6 +1602,7 @@ fn invocables(
                 digest: None,
                 files,
                 schema_hash: schema_hash.clone(),
+                uninstalled_declared_release: false,
             };
 
             let primary_inserted =
@@ -1594,68 +1633,71 @@ fn invocables(
         }
     }
 
-    // 4. Declared manifest `calls` on `own`: enrich pinned release/digest on existing entries and
-    //    register any not-yet-installed declared release targets uniformly.
-    for entry in api::interface::entrypoints(own) {
-        let Some(declared_calls) = entry.get("calls").and_then(Value::as_array) else {
-            continue;
-        };
-        for call in declared_calls {
-            let (Some(raw_pkg), Some(func)) = (
-                call.get("package").and_then(Value::as_str),
-                call.get("function").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            let pkg = canonical_callable_package(raw_pkg);
-            if pkg.is_empty() || func.is_empty() {
-                continue;
-            }
-            let release = call
-                .get("release")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            let digest = call
-                .get("digest")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            let key = (pkg.clone(), func.to_owned());
-            if let Some(Some(existing)) = callables.get_mut(&key) {
-                if existing.release.is_none() {
-                    existing.release = release;
+    // 4. Declared manifest `calls` scoped strictly to `active_entrypoint` (`P1-2`): enrich pinned
+    //    release/digest on existing entries and register any not-yet-installed declared release
+    //    targets WITHOUT fabricating empty-stub schema hashes.
+    let active_entry = active_entrypoint
+        .map(str::trim)
+        .filter(|ep| !ep.is_empty())
+        .and_then(|ep| api::interface::entrypoint(own, ep));
+    if let Some(entry) = active_entry {
+        if let Some(declared_calls) = entry.get("calls").and_then(Value::as_array) {
+            for call in declared_calls {
+                let (Some(raw_pkg), Some(func)) = (
+                    call.get("package").and_then(Value::as_str),
+                    call.get("function").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let pkg = canonical_callable_package(raw_pkg);
+                if pkg.is_empty() || func.is_empty() {
+                    continue;
                 }
-                if existing.digest.is_none() {
-                    existing.digest = digest;
+                let release = call
+                    .get("release")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let digest = call
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let key = (pkg.clone(), func.to_owned());
+                if let Some(Some(existing)) = callables.get_mut(&key) {
+                    if let Some(rel) = release {
+                        existing.release = Some(rel);
+                    }
+                    if let Some(dig) = digest {
+                        existing.digest = Some(dig);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let stub = json!({ "name": func, "request": { "fields": [] }, "result": { "fields": [] } });
-            let schema_hash = call
-                .get("schema_hash")
-                .and_then(Value::as_str)
-                .and_then(api::registry::normalize_schema_hash)
-                .or_else(|| api::interface::function_schema_hash(&pkg, &stub));
-            let callee = Callee {
-                package: pkg.clone(),
-                application: String::new(),
-                entrypoint: func.to_owned(),
-                installation: None,
-                release,
-                digest,
-                files: None,
-                schema_hash: schema_hash.clone(),
-            };
-            if insert_key(&mut callables, key, &callee) {
-                rows.push(CallInterface {
-                    module: pkg.clone(),
-                    export: func.to_owned(),
-                    package: pkg,
-                    schema_hash: schema_hash.unwrap_or_default(),
-                    self_call: false,
-                    builtin: None,
-                });
+                let pinned_schema_hash = call
+                    .get("schema_hash")
+                    .and_then(Value::as_str)
+                    .and_then(api::registry::normalize_schema_hash);
+                let callee = Callee {
+                    package: pkg.clone(),
+                    application: String::new(),
+                    entrypoint: func.to_owned(),
+                    installation: None,
+                    release,
+                    digest,
+                    files: None,
+                    schema_hash: pinned_schema_hash.clone(),
+                    uninstalled_declared_release: true,
+                };
+                if insert_key(&mut callables, key, &callee) {
+                    rows.push(CallInterface {
+                        module: pkg.clone(),
+                        export: func.to_owned(),
+                        package: pkg,
+                        schema_hash: pinned_schema_hash.unwrap_or_default(),
+                        self_call: false,
+                        builtin: None,
+                    });
+                }
             }
         }
     }
@@ -2123,7 +2165,15 @@ mod wasm_invocable_tests {
             environment: String::new(),
         };
 
-        let (rows, callables) = invocables(&gen, "wasm:app", &own_iface, &[child_inst]);
+        let (rows, callables) = invocables(&gen, "wasm:app", &own_iface, Some("run"), &[child_inst]);
+        let own_callee = callables
+            .get(&("acme/demo-wasm".into(), "run".into()))
+            .and_then(Option::as_ref)
+            .expect("own package callable must be registered");
+        assert_eq!(
+            own_callee.release, None,
+            "own package callable must leave release=None so dev self-helper calls never fail (P2-2)"
+        );
         let child_callee = callables
             .get(&("acme/child-wasm".into(), "apply".into()))
             .and_then(Option::as_ref)
@@ -2155,6 +2205,69 @@ mod wasm_invocable_tests {
             .find(|r| r.package == "acme/child-wasm" && r.export == "apply")
             .expect("CallInterface row must be emitted for installed .wasm callee");
         assert_eq!(child_row.schema_hash, expected_child_hash);
+
+        // Per-entrypoint scoping & honest uninstalled release hashes (`P1-2`):
+        // - `entry_a` pins `acme/remote-a` with `schema_hash`; `entry_b` declares `acme/remote-b`
+        //   without `schema_hash` -> no fabricated empty-stub hash, and `entry_a` must not leak into `entry_b`.
+        let multi_iface = json!({
+            "format": "cozy.package/1",
+            "package": "acme/multi",
+            "release": "0.1.0",
+            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "functions": [
+                {
+                    "name": "entry_a",
+                    "accelerator": false,
+                    "request": { "fields": [] },
+                    "result": { "fields": [] },
+                    "calls": [{ "package": "acme/remote-a", "function": "go", "release": "1.0.0", "schema_hash": "1122334455667788" }]
+                },
+                {
+                    "name": "entry_b",
+                    "accelerator": false,
+                    "request": { "fields": [] },
+                    "result": { "fields": [] },
+                    "calls": [{ "package": "acme/remote-b", "function": "go", "release": "2.0.0" }]
+                }
+            ]
+        });
+        let multi_gen = crate::catalog::Generation {
+            package: "acme/multi".into(),
+            interface: multi_iface.clone(),
+            ..gen
+        };
+        let (rows_a, callables_a) = invocables(&multi_gen, "wasm:app", &multi_iface, Some("entry_a"), &[]);
+        let remote_a = callables_a
+            .get(&("acme/remote-a".into(), "go".into()))
+            .and_then(Option::as_ref)
+            .expect("entry_a must see its declared acme/remote-a");
+        assert_eq!(remote_a.schema_hash.as_deref(), Some("1122334455667788"));
+        assert!(remote_a.uninstalled_declared_release);
+        assert!(
+            !callables_a.contains_key(&("acme/remote-b".into(), "go".into())),
+            "entry_a must not inherit entry_b's declared calls"
+        );
+        assert!(rows_a.iter().any(|r| r.package == "acme/remote-a" && r.schema_hash == "1122334455667788"));
+
+        let (rows_b, callables_b) = invocables(&multi_gen, "wasm:app", &multi_iface, Some("entry_b"), &[]);
+        let remote_b = callables_b
+            .get(&("acme/remote-b".into(), "go".into()))
+            .and_then(Option::as_ref)
+            .expect("entry_b must see its declared acme/remote-b");
+        assert_eq!(
+            remote_b.schema_hash, None,
+            "unpinned uninstalled release must not fabricate a fake empty-stub schema_hash"
+        );
+        assert!(remote_b.uninstalled_declared_release);
+        assert!(
+            !callables_b.contains_key(&("acme/remote-a".into(), "go".into())),
+            "entry_b must not inherit entry_a's declared calls"
+        );
+        let row_b = rows_b
+            .iter()
+            .find(|r| r.package == "acme/remote-b" && r.export == "go")
+            .expect("CallInterface row for remote-b");
+        assert!(row_b.schema_hash.is_empty());
     }
 
     #[test]
@@ -2413,6 +2526,7 @@ mod wasm_invocable_tests {
                 digest: None,
                 files: None,
                 schema_hash: Some(expected_hash.into()),
+                uninstalled_declared_release: false,
             }),
         );
         typed_callables.insert(
@@ -2426,6 +2540,7 @@ mod wasm_invocable_tests {
                 digest: None,
                 files: None,
                 schema_hash: Some(wasm_child_hash.clone()),
+                uninstalled_declared_release: false,
             }),
         );
         typed_callables.insert(
@@ -2439,6 +2554,7 @@ mod wasm_invocable_tests {
                 digest: None,
                 files: None,
                 schema_hash: None,
+                uninstalled_declared_release: false,
             }),
         );
 
@@ -2634,7 +2750,7 @@ mod wasm_invocable_tests {
             environment: String::new(),
         };
         let (_, native_callables) =
-            invocables(&native_gen, klein.application, &raw_klein_iface, &[]);
+            invocables(&native_gen, klein.application, &raw_klein_iface, None, &[]);
         let resolved_klein_hash = &native_callables
             .get(&("_/flux.3-klein".into(), "image".into()))
             .and_then(Option::as_ref)
@@ -2685,7 +2801,7 @@ mod wasm_invocable_tests {
             source_digest: String::new(),
             environment: String::new(),
         };
-        let (_, wasm_callables) = invocables(&wasm_gen, "my_wasm:app", &own_iface, &[]);
+        let (_, wasm_callables) = invocables(&wasm_gen, "my_wasm:app", &own_iface, None, &[]);
         let resolved_qwen_hash = &wasm_callables
             .get(&("_/qwen-image-2".into(), "generate".into()))
             .and_then(Option::as_ref)

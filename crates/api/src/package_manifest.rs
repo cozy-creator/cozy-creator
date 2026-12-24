@@ -1238,7 +1238,7 @@ fn validate_field_type_in_json(
                     "integer" => " (use \"int\")",
                     "number" => " (use \"float\")",
                     "boolean" => " (use \"bool\")",
-                    _ => " (expected one of: \"str\", \"int\", \"float\", \"bool\", \"null\")",
+                    _ => " (expected one of: \"str\", \"int\", \"float\", \"bool\", \"null\", \"any\", \"json\")",
                 };
                 errors.push(format!(
                     "function {fn_name:?} field {field_name:?}: unknown primitive type {s:?}{hint}"
@@ -1269,8 +1269,15 @@ fn validate_field_type_in_json(
             if let Some(item) = obj.get("list") {
                 validate_field_type_in_json(fn_name, field_name, item, errors);
             }
-            if let Some(map_val) = obj.get("map").and_then(|m| m.get("value")) {
-                validate_field_type_in_json(fn_name, field_name, map_val, errors);
+            if let Some(map_obj) = obj.get("map") {
+                match map_obj.as_object().and_then(|m| m.get("value")) {
+                    Some(map_val) => {
+                        validate_field_type_in_json(fn_name, field_name, map_val, errors);
+                    }
+                    None => errors.push(format!(
+                        "function {fn_name:?} field {field_name:?}: \"map\" type must be an object containing a \"value\" type"
+                    )),
+                }
             }
             if let Some(fields) = obj.get("fields").and_then(Value::as_array) {
                 for f in fields {
@@ -1588,7 +1595,8 @@ mod tests {
                         { "name": "b", "type": "integer" },
                         { "name": "c", "type": "number" },
                         { "name": "d", "type": "boolean" },
-                        { "name": "e", "type": { "list": "string" } }
+                        { "name": "e", "type": { "list": "string" } },
+                        { "name": "f", "type": { "map": {} } }
                     ]
                 },
                 "result": {
@@ -1605,6 +1613,56 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("field \"c\"") && e.contains("\"number\"") && e.contains("\"float\"")), "{errs:?}");
         assert!(errs.iter().any(|e| e.contains("field \"d\"") && e.contains("\"boolean\"") && e.contains("\"bool\"")), "{errs:?}");
         assert!(errs.iter().any(|e| e.contains("field \"e\"") && e.contains("\"string\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"f\"") && e.contains("\"map\"")), "{errs:?}");
         assert!(errs.iter().any(|e| e.contains("field \"out\"") && e.contains("\"number\"")), "{errs:?}");
+    }
+
+    #[test]
+    fn all_builtin_manifests_pass_strict_static_validation_without_type_unknown() {
+        use crate::interface::{Interface, Type};
+
+        fn assert_no_unknown(pkg: &str, fn_name: &str, field_name: &str, ty: &Type) {
+            match ty {
+                Type::Unknown => panic!("{pkg}.{fn_name} field {field_name:?} degraded to Type::Unknown"),
+                Type::Union { branches, .. } => {
+                    for b in branches {
+                        assert_no_unknown(pkg, fn_name, field_name, b);
+                    }
+                }
+                Type::List(inner) | Type::Map(inner) => {
+                    assert_no_unknown(pkg, fn_name, field_name, inner);
+                }
+                Type::Struct(s) | Type::Pickup(s) | Type::Media { extras: s, .. } => {
+                    for f in &s.fields {
+                        assert_no_unknown(pkg, fn_name, &format!("{field_name}.{}", f.name), &f.ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for builtin in crate::builtins::all() {
+            let doc = builtin.interface_value();
+            PackageManifest::validate_for_publish(&doc).unwrap_or_else(|errs| {
+                panic!("built-in {} failed strict publish/static validation: {errs:?}", builtin.package)
+            });
+            let iface = Interface::parse(&doc).unwrap_or_else(|e| {
+                panic!("built-in {} failed Interface::parse: {e}", builtin.package)
+            });
+            assert!(
+                iface.unavailable.is_empty(),
+                "built-in {} has unavailable callables: {:?}",
+                builtin.package,
+                iface.unavailable
+            );
+            for callable in &iface.callables {
+                for f in &callable.request.fields {
+                    assert_no_unknown(builtin.package, &callable.name, &f.name, &f.ty);
+                }
+                for f in &callable.result.fields {
+                    assert_no_unknown(builtin.package, &callable.name, &f.name, &f.ty);
+                }
+            }
+        }
     }
 }

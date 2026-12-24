@@ -102,6 +102,9 @@ pub(crate) struct Spec {
     pub owner: String,
     /// A child run of a callee: the other package's App its parent's environment holds.
     pub application: String,
+    /// Optional expected 16-hex `schema_hash` pinned by a parent's declared `calls[]` or caller,
+    /// verified against the resolved release's real manifest in `Runs::prepare` (`P1-2`).
+    pub expected_schema_hash: Option<String>,
     /// The spec's identity (its access excluded): a resubmitted id must carry the same.
     pub digest: String,
     /// This machine's owner sent it: its `local/` models are that sender's to upload.
@@ -693,6 +696,52 @@ pub(crate) struct ChildTarget {
     pub(crate) release: Option<String>,
     /// Optional pinned release digest (`sha256:...`) from the parent's declared `calls` manifest.
     pub(crate) digest: Option<String>,
+    /// Optional expected 16-hex `schema_hash` verified against the resolved release in `Runs::prepare` (`P1-2`).
+    pub(crate) expected_schema_hash: Option<String>,
+}
+
+/// Verify that a resolved package entrypoint's real `schema_hash` matches `expected_schema_hash`
+/// (from `calls[].schema_hash` or typed caller on an uninstalled declared release, `P1-2`).
+fn verify_resolved_schema_hash(
+    package: &str,
+    entrypoint: &str,
+    entry: &Value,
+    native_executor: Option<&crate::native_executor::NativeExecutor>,
+    expected_schema_hash: Option<&str>,
+) -> Result<(), Refused> {
+    let Some(expected) = expected_schema_hash.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let builtin_pkg = api::builtins::find(package).map(|b| b.package);
+    let actual = entry
+        .get("schema_hash")
+        .and_then(Value::as_str)
+        .and_then(api::registry::normalize_schema_hash)
+        .or_else(|| {
+            let pkg = builtin_pkg?;
+            api::builtins::schema_hash(pkg, entrypoint).or_else(|| {
+                crate::registry::Builtins::shared()
+                    .for_executor(native_executor)
+                    .ok()
+                    .and_then(|reg| reg.schema_hash(pkg, entrypoint).map(str::to_owned))
+            })
+        })
+        .or_else(|| api::interface::function_schema_hash(package, entry));
+    match actual {
+        Some(ref got) if got.eq_ignore_ascii_case(expected) => Ok(()),
+        Some(got) => Err(refused(
+            "schema_mismatch",
+            format!(
+                "{package}/{entrypoint}: expected schema_hash {expected} does not match resolved release schema_hash {got}"
+            ),
+        )),
+        None => Err(refused(
+            "schema_mismatch",
+            format!(
+                "{package}/{entrypoint}: resolved release declares no schema_hash matching expected {expected}"
+            ),
+        )),
+    }
 }
 
 /// Hard child-call nesting cap preventing unbounded recursion / call bombs.
@@ -1747,8 +1796,16 @@ impl Runs {
                 format!("{} has no function called {:?}.", installation.package, spec.entrypoint),
             ));
         }
+        let generation = self.service.catalog.resolve(&installation.generation)?;
         if !spec.warm {
             if let Some(entry) = declared {
+                verify_resolved_schema_hash(
+                    &installation.package,
+                    &spec.entrypoint,
+                    entry,
+                    generation.record.native_executor.as_ref(),
+                    spec.expected_schema_hash.as_deref(),
+                )?;
                 inputs::validate_and_normalize_request_with_interface(
                     Some(&interface),
                     entry,
@@ -1762,7 +1819,6 @@ impl Runs {
         if !spec.warm && api::builtins::is_builtin(&installation.package) && declared.is_some_and(api::interface::makes_video) {
             self.writes_video(&stoppable.stop)?;
         }
-        let generation = self.service.catalog.resolve(&installation.generation)?;
         let admitted = needs::Admitted::of(&interface);
         for fault in admitted.faults() {
             tracing::warn!(
@@ -2753,7 +2809,9 @@ impl Runs {
             caller_pkg.clone()
         };
 
-        // Enforce declared manifest `calls` allowlist/policy when the parent entrypoint declares one.
+        // Enforce declared manifest `calls` allowlist/policy whenever the parent entrypoint
+        // declares a `calls` array (explicit `"calls": []` permits 0 child calls; omit `"calls"`
+        // for unrestricted actor-installed / built-in calls, `P2-1`).
         let parent_fn_entry =
             api::interface::entrypoint(&parent_interface, &parent_exec.invocation.entrypoint);
         let declared_calls = parent_fn_entry
@@ -2767,7 +2825,7 @@ impl Runs {
                         .is_some_and(|p| canonical_child_package(p) == requested_pkg)
             })
         });
-        if declared_calls.is_some_and(|list| !list.is_empty()) && matched_declared_call.is_none() {
+        if declared_calls.is_some() && matched_declared_call.is_none() {
             return Err(refused(
                 "child_undeclared",
                 format!(
@@ -2787,6 +2845,15 @@ impl Runs {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| target.digest.clone().filter(|s| !s.trim().is_empty()));
+        let expected_schema_hash = matched_declared_call
+            .and_then(|c| c.get("schema_hash").and_then(Value::as_str))
+            .and_then(api::registry::normalize_schema_hash)
+            .or_else(|| {
+                target
+                    .expected_schema_hash
+                    .as_deref()
+                    .and_then(api::registry::normalize_schema_hash)
+            });
 
         // Enforce general nesting depth and call-chain cycle invariants before resolution.
         self.enforce_child_chain_limits(&parent_exec, &requested_pkg, entrypoint)?;
@@ -2900,6 +2967,7 @@ impl Runs {
             weights_destination: String::new(),
             owner: context.owner,
             application: child_application,
+            expected_schema_hash,
             digest: digest.into(),
             // It uploads no model: it has no destination.
             by_owner: false,
@@ -3445,7 +3513,7 @@ mod model_need_tests {
             entrypoint: function.into(), input, inputs: vec![], models: models.to_vec(), attention_kernel: String::new(),
             attention_capture: String::new(), verify_plan: false, project_scope: None, gpus: 0, lane: String::new(),
             priority: Default::default(), hub: None, providers: Default::default(), tensorfs: None, weights_destination: destination.into(),
-            owner: String::new(), by_owner, application: String::new(), digest: String::new(), journaled: vec![],
+            owner: String::new(), by_owner, application: String::new(), expected_schema_hash: None, digest: String::new(), journaled: vec![],
         }
     }
 
@@ -4448,9 +4516,16 @@ mod model_need_tests {
                 "result": { "fields": [{ "name": "text", "type": "str" }] },
                 "calls": [
                     { "package": "acme/child-filter", "function": "apply" },
-                    { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)) },
+                    { "package": "acme/remote-pkg", "function": "render", "release": "0.3.0", "digest": format!("sha256:{}", "b".repeat(64)), "schema_hash": "aabbccddeeff0011" },
                     { "package": "_/flux.3-klein", "function": "generate" }
                 ]
+            },
+            {
+                "name": "locked_down",
+                "accelerator": false,
+                "request": { "fields": [] },
+                "result": { "fields": [] },
+                "calls": []
             }]
         });
         let child_iface = json!({
@@ -4604,6 +4679,43 @@ mod model_need_tests {
             }
             _ => panic!("expected Source::Release for declared remote release"),
         }
+        assert_eq!(
+            remote_spec.expected_schema_hash.as_deref(),
+            Some("aabbccddeeff0011"),
+            "pinned calls[].schema_hash must propagate into Spec.expected_schema_hash (P1-2)"
+        );
+
+        // Verify post-fetch `verify_resolved_schema_hash` enforces exact pinned hash match (`P1-2`).
+        let fetched_fn = &child_iface["functions"][0];
+        let real_hash = api::interface::function_schema_hash("acme/child-filter", fetched_fn).unwrap();
+        verify_resolved_schema_hash("acme/child-filter", "apply", fetched_fn, None, Some(&real_hash))
+            .expect("matching resolved release schema_hash must pass");
+        let mismatch_err = verify_resolved_schema_hash(
+            "acme/child-filter",
+            "apply",
+            fetched_fn,
+            None,
+            Some("aabbccddeeff0011"),
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_err.code, "schema_mismatch");
+
+        // Explicit `"calls": []` forbids ALL child calls (`P2-1`).
+        let locked_parent = accept_exec("alice", "req-locked", "", "acme/parent-wf", &gen_parent, "locked_down", "inst-parent");
+        let locked_err = runs
+            .child_spec(
+                "alice",
+                &locked_parent.id,
+                &ChildTarget { package: "_/flux.3-klein".into(), ..Default::default() },
+                "generate",
+                json!({}),
+                vec![],
+                "d-locked",
+                &[],
+            )
+            .err()
+            .expect("explicit calls: [] must refuse all child calls");
+        assert_eq!(locked_err.code, "child_undeclared");
 
         // 3. Undeclared target when manifest specifies `calls` allowlist is rejected loudly!
         let undeclared_err = runs

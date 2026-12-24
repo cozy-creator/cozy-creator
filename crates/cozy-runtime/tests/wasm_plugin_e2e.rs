@@ -613,25 +613,51 @@ fn parse_child_call_target_accepts_builtins_and_wasm_packages_while_rejecting_ma
         "flux-3-klein/generate",
         "flux_3_klein:generate",
     ] {
-        let (module, export, hash) = parse_child_call_target(target, &call_interfaces, None)
+        let (module, export, hash) = parse_child_call_target(target, &call_interfaces, None, "run")
             .unwrap_or_else(|e| panic!("expected {target:?} to parse: {e}"));
         assert_eq!((module.as_str(), export.as_str()), ("flux_3_klein", "generate"));
         assert_ne!(hash, 0, "built-in target {target:?} must carry verified schema_hash");
     }
 
     // `.wasm` targets in `Start.call_interfaces` resolve with their canonical schema_hash.
-    let (m, e, h) = parse_child_call_target("acme/child-filter/apply", &call_interfaces, None)
+    let (m, e, h) = parse_child_call_target("acme/child-filter/apply", &call_interfaces, None, "run")
         .expect("wasm target in call_interfaces must parse");
     assert_eq!((m.as_str(), e.as_str()), ("acme/child-filter", "apply"));
     assert_eq!(format!("{h:016x}"), wasm_child_hash);
 
+    // Caller-pinned `calls[].schema_hash` is scoped strictly to the active caller entrypoint.
+    let pkg_iface = json!({
+        "format": "cozy.package/1",
+        "package": "acme/multi",
+        "release": "0.1.0",
+        "functions": [
+            {
+                "name": "entry_a",
+                "calls": [{ "package": "acme/child-filter", "function": "apply", "schema_hash": "aaaaaaaaaaaaaaaa" }]
+            },
+            {
+                "name": "entry_b",
+                "calls": [{ "package": "acme/child-filter", "function": "apply", "schema_hash": "bbbbbbbbbbbbbbbb" }]
+            },
+            {
+                "name": "entry_unpinned"
+            }
+        ]
+    });
+    let (_, _, h_a) = parse_child_call_target("acme/child-filter/apply", &call_interfaces, Some(&pkg_iface), "entry_a").unwrap();
+    let (_, _, h_b) = parse_child_call_target("acme/child-filter/apply", &call_interfaces, Some(&pkg_iface), "entry_b").unwrap();
+    let (_, _, h_u) = parse_child_call_target("acme/child-filter/apply", &call_interfaces, Some(&pkg_iface), "entry_unpinned").unwrap();
+    assert_eq!(format!("{h_a:016x}"), "aaaaaaaaaaaaaaaa");
+    assert_eq!(format!("{h_b:016x}"), "bbbbbbbbbbbbbbbb");
+    assert_eq!(format!("{h_u:016x}"), wasm_child_hash, "unpinned entrypoint must not inherit sibling entrypoint pin");
+
     // Non-builtin `.wasm` targets outside `describe::default_registry()` are forwarded uniformly
     // to Engine (never refused locally by a builtin-only allowlist).
-    let (m2, e2, _) = parse_child_call_target("acme/other-wasm/transform", &[], None)
+    let (m2, e2, _) = parse_child_call_target("acme/other-wasm/transform", &[], None, "run")
         .expect("non-builtin wasm target must pass through to Engine");
     assert_eq!((m2.as_str(), e2.as_str()), ("acme/other-wasm", "transform"));
 
-    let (m3, e3, _) = parse_child_call_target("acme/other-wasm:transform", &[], None)
+    let (m3, e3, _) = parse_child_call_target("acme/other-wasm:transform", &[], None, "run")
         .expect("colon-form non-builtin target must pass through to Engine");
     assert_eq!((m3.as_str(), e3.as_str()), ("acme/other-wasm", "transform"));
 
@@ -649,7 +675,7 @@ fn parse_child_call_target_accepts_builtins_and_wasm_packages_while_rejecting_ma
         "acme/child/with space",
     ] {
         assert!(
-            parse_child_call_target(bad, &call_interfaces, None).is_err(),
+            parse_child_call_target(bad, &call_interfaces, None, "run").is_err(),
             "expected malformed target {bad:?} to be rejected"
         );
     }
