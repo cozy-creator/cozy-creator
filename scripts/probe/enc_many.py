@@ -197,12 +197,34 @@ def again(p, side, kind, i):
     if not all(r.values()): say(f"  {side} {kind} {i} locked and unlocked again: {r} | {'' if o.code == 0 else (o.err or o.out)[-300:].strip()} | {said} | unreadable {bad}")
 def keep(p, tag):
     if len(list(KEEP.iterdir())) < 6: subprocess.run(["tar", "czf", str(KEEP / f"{tag}.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True); shutil.copy(p.passfile, KEEP / f"{tag}.pass")
+def switch(binary):
+    """`binary` from here on: the home records which cozy is its own, and Calcifer is started from that one."""
+    f = h.dir / ".cozy/installed"; f.stat(); f.write_text(str(binary))
+    h.binary = binary
+def ran(want):
+    exe = os.readlink(f"/proc/{h.pid()}/exe"); ok = exe == str(want); ok or check(f"Calcifer is {want}", False, exe); return ok
+def change(p, side, kind, i, saved):
+    """A new key, then decrypted: both read every file of the project. Is each saved edit still there, and does it run?"""
+    r = {}; p.unlock(); s0 = [f.name for f in (p.view() or p.dir).rglob("*.damaged-*")]
+    p.passfile.write_text(f"probe-{os.urandom(8).hex()}"); a = p.cozy("vault", "rotate", "--passphrase-file", p.passfile, "--recovery-out", T / f"{p.dir.name}.again", "--json"); r["a new key"] = a.code == 0; p.unlock(); names, _ = boxes(p); r["then all saved edits are there"] = names is not None and not [n for n in saved if n not in names]
+    b = p.cozy("vault", "decrypt", "--json"); r["decrypted"] = b.code == 0; names, _ = boxes(p); r["then the saved edits are there"] = names is not None and not [n for n in saved if n not in names]; r["then it runs"] = run(p, f"{side} {kind} {i} decrypted", 40) == 0
+    if s0: say(f"  {side} {kind} {i} changed with these kept: {s0}, after it: {[(f.name, f.stat().st_size) for f in p.dir.rglob('*.damaged-*')]}")
+    for k, ok in r.items(): SEEN.setdefault((side, kind, "a new key and decrypted"), {}).setdefault(k, []).append(ok)
+    if not all(r.values()): say(f"  {side} {kind} {i} changed: {r} | {a if a.code else ''} | {b if b.code else ''}")
+def outside(p):
+    """Another SQLite program saves in the project, last: the log then ends within a block."""
+    for n in range(6):
+        note(p, f"before{n}"); c = sqlite3.connect(p.view() / "project.db", timeout=20); c.execute("PRAGMA wal_autocheckpoint=0"); c.execute("CREATE TABLE IF NOT EXISTS outside(n)"); c.execute("INSERT INTO outside VALUES (1)"); c.commit()
+        size = (p.view() / "project.db-wal").stat().st_size; c.close()
+        if size % 4096: break
+    say(f"  the log after another program's save: {size} bytes, {size % 4096} in its last block")
+OUTSIDE = bool(os.environ.get("OUTSIDE")); CHANGE = bool(os.environ.get("CHANGE"))
 LATER = os.environ.get("LATER"); RC = HOMES["rc"].binary # another build opens in the same home what this one's Calcifer left damaged
 N3 = int(os.environ.get("REPEATS", 14)); KINDS = os.environ.get("KINDS", "full cut")
 for side in os.environ.get("SIDES", "rc mine").split():
     h = HOMES[side]; h.start()
     for i in range(N3 if "full" in KINDS else 0): # the disk fills while edits are saved and a run goes; then room; then a restart
-        p = started(side, f"{side}-full-{i}"); q = h.popen("run", TOOL, f"prompt=SAY {random.choice((60, 200, 500))} 5", "--json", cwd=p.dir); time.sleep(random.uniform(0.1, 1.2)); saved, asked = [], []
+        p = started(side, f"{side}-full-{i}"); OUTSIDE and outside(p); q = h.popen("run", TOOL, f"prompt=SAY {random.choice((60, 200, 500))} 5", "--json", cwd=p.dir); time.sleep(random.uniform(0.1, 1.2)); saved, asked = [], []
         def edits():
             for n in range(12): c, _ = note(p, f"n{i}x{n}", random.choice((50, 600, 3000, 9000))); asked.append(n); c == 0 and saved.append(f"n{i}x{n}")
         t = threading.Thread(target=edits); t.start(); time.sleep(random.uniform(0, 0.15)); f = os.open(T / "projects/fill", os.O_CREAT | os.O_WRONLY); spare = random.choice((0, 1, 2, 5, 11, 40, 200)) * 4096
@@ -213,9 +235,9 @@ for side in os.environ.get("SIDES", "rc mine").split():
         late = threading.Timer(25, q.kill); late.start(); out, err = q.communicate(); late.cancel(); last = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}; ended = (last.get("run") or last).get("status"); SEEN.setdefault((side, "full", "the same Calcifer"), {}).setdefault("the run ends or is refused", []).append(ended in ("completed", "failed", "canceled") or "error" in last); say(f"{side} full {i}: {len(saved)} of {len(asked)} edits saved, the run {ended or out.strip().splitlines()[-1][-200:] if out.strip() else '?'}", (last.get("run") or last).get("reason") or "")
         ok = judge(p, side, "full", i, asked, saved, False); h.kill(signal.SIGTERM); 
         if not ok: keep(p, f"{side}-full-{i}")
-        if LATER: h.binary = HOMES[LATER].binary
-        h.start(); judge(p, side, "full", i, asked, saved, True); again(p, side, "full", i); p.lock()
-        if LATER: h.kill(signal.SIGTERM); h.binary = RC; h.start()
+        if LATER: switch(HOMES[LATER].binary)
+        h.start(); LATER and ran(HOMES[LATER].binary); judge(p, side, "full", i, asked, saved, True); again(p, side, "full", i); CHANGE and change(p, side, "full", i, saved); p.lock()
+        if LATER: h.kill(signal.SIGTERM); switch(RC); h.start(); ran(RC)
         shutil.rmtree(p.dir, ignore_errors=True)
     h.kill(signal.SIGTERM)
     for i in range(N3 if "cut" in KINDS else 0): # edits are saved and a run goes; the disk's filesystem is cut off; it's mounted again
@@ -238,11 +260,11 @@ for side in os.environ.get("SIDES", "rc mine").split():
             sudo("umount", "-l", T / "projects"); image = T / f"disk-{i}.ext4"; subprocess.run(f"truncate -s 4G {image} && mkfs.ext4 -q -m 0 {image} && sudo mount -o loop {image} {T / 'projects'} && sudo chown $(id -u) {T / 'projects'}", shell=True, check=True); continue
         m = sudo("mount", "-o", "loop", image, T / "projects"); say(f"{side} cut {i}: {len(saved)} edits saved; unmounted {o.returncode} {o.stderr.strip()}, mounted {m.returncode} {m.stderr.strip()}")
         kept = KEEP / "now.tgz"; subprocess.run(["tar", "czf", str(T / "now.tgz"), "--exclude=.vault-runtime", "-C", str(p.dir.parent), p.dir.name], capture_output=True)
-        if LATER: h.binary = HOMES[LATER].binary
-        h.start()
+        if LATER: switch(HOMES[LATER].binary)
+        h.start(); LATER and ran(HOMES[LATER].binary)
         if not judge(p, side, "cut", i, n, saved, True) and len(list(KEEP.iterdir())) < 12: shutil.copy(T / "now.tgz", KEEP / f"{side}-cut-{i}.tgz"); shutil.copy(p.passfile, KEEP / f"{side}-cut-{i}.pass")
-        again(p, side, "cut", i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
-        if LATER: h.binary = RC
+        again(p, side, "cut", i); CHANGE and change(p, side, "cut", i, saved); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+        if LATER: switch(RC)
 for (side, kind, when), r in SEEN.items(): say(f"{side}, {'the disk full' if kind == 'full' else 'cut off'}, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
 finish()
