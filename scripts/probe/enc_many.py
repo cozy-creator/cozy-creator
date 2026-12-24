@@ -218,7 +218,7 @@ def outside(p):
         size = (p.view() / "project.db-wal").stat().st_size; c.close()
         if size % 4096: break
     say(f"  the log after another program's save: {size} bytes, {size % 4096} in its last block")
-OUTSIDE = bool(os.environ.get("OUTSIDE")); CHANGE = bool(os.environ.get("CHANGE"))
+EARLY = bool(os.environ.get("EARLY")); OUTSIDE = bool(os.environ.get("OUTSIDE")); CHANGE = bool(os.environ.get("CHANGE"))
 LATER = os.environ.get("LATER"); RC = HOMES["rc"].binary # another build opens in the same home what this one's Calcifer left damaged
 N3 = int(os.environ.get("REPEATS", 14)); KINDS = os.environ.get("KINDS", "full cut")
 for side in os.environ.get("SIDES", "rc mine").split():
@@ -241,8 +241,9 @@ for side in os.environ.get("SIDES", "rc mine").split():
         shutil.rmtree(p.dir, ignore_errors=True)
     h.kill(signal.SIGTERM)
     for i in range(N3 if "cut" in KINDS else 0): # edits are saved and a run goes; the disk's filesystem is cut off; it's mounted again
-        h.start(); p = started(side, f"{side}-cut-{i}"); subprocess.run(["sync"]); q = h.popen("run", TOOL, "prompt=SAY 4000 3", "--json", cwd=p.dir); saved = []; stop = time.time() + random.uniform(0.5, 7); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
+        h.start(); p = started(side, f"{side}-cut-{i}"); EARLY and p.lock(); subprocess.run(["sync"]); EARLY and p.unlock(); q = h.popen(*(("run", TOOL, "prompt=SAY 4000 3", "--json") if not EARLY else ("--version",)), cwd=p.dir); saved = []; stop = time.time() + (random.uniform(1, 20) if EARLY else random.uniform(0.5, 7)); n = 0; threading.Timer(max(0, stop - time.time()), cut).start()
         while time.time() < stop + 0.3:
+            if EARLY and n: time.sleep(0.1); continue # one edit, and the files of its log and index new
             c, _ = note(p, f"c{i}x{n}", random.choice((50, 600, 3000))); c == 0 and saved.append(f"c{i}x{n}"); n += 1
         h.kill(); q.kill(); q.wait()
         for pid, cmd in processes("securefs", str(p.dir)) + processes("__cozy_vault_supervisor"):
@@ -265,6 +266,21 @@ for side in os.environ.get("SIDES", "rc mine").split():
         if not judge(p, side, "cut", i, n, saved, True) and len(list(KEEP.iterdir())) < 12: shutil.copy(T / "now.tgz", KEEP / f"{side}-cut-{i}.tgz"); shutil.copy(p.passfile, KEEP / f"{side}-cut-{i}.pass")
         again(p, side, "cut", i); CHANGE and change(p, side, "cut", i, saved); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
         if LATER: switch(RC)
-for (side, kind, when), r in SEEN.items(): say(f"{side}, {'the disk full' if kind == 'full' else 'cut off'}, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
+    if "index" in KINDS: # a kill leaves the log and its index; one of them is broken, or emptied, as a power loss may leave it
+        for i, (name, how) in enumerate([("-shm", "broken"), ("-shm", "emptied"), ("-wal", "emptied")] * N3):
+            h.start(); p = started(side, f"{side}-index-{i}"); saved = []
+            for n in range(5): c, _ = note(p, f"i{i}x{n}", 2000); c == 0 and saved.append(f"i{i}x{n}")
+            for file in ("project.db", ".vault-machine/objects.sqlite3"):
+                f = p.view() / (file + name)
+                if f.is_file(): say(f"  {file + name}: {f.stat().st_size} bytes")
+            at = p.view() / ("project.db" + name); found, size = under(p, "project.db" + name); h.kill(); time.sleep(2)
+            found = [f for f in found if f.is_file()]
+            if len(found) != 1: say(f"{side} index {i}: SKIPPED, {len(found)} files are as long"); continue
+            with open(found[0], "r+b") as f:
+                if how == "emptied": f.truncate(0)
+                else: f.seek(16 + 12); old = f.read(8); f.seek(16 + 12); f.write(bytes(x ^ 255 for x in old))
+            if name == "-wal": saved = [] # the edits were only there
+            say(f"{side} index {i}: project.db{name} {how}, {found[0].stat().st_size} bytes encrypted"); h.start(); kind = f"project.db{name} {how}"; judge(p, side, kind, i, 0, saved, True); again(p, side, kind, i); p.lock(); h.kill(signal.SIGTERM); shutil.rmtree(p.dir, ignore_errors=True)
+for (side, kind, when), r in SEEN.items(): say(f"{side}, {'the disk full' if kind == 'full' else 'cut off' if kind == 'cut' else kind}, {when}:", ", ".join(f"{k} {sum(v)} of {len(v)}" for k, v in r.items()))
 for (side, kind, when), r in SEEN.items(): check(f"{side} {kind}, {when}: all of it", all(all(v) for v in r.values()))
 finish()
