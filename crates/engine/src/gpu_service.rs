@@ -4473,6 +4473,7 @@ impl Pool {
             .invocation
             .input
             .get("steps")
+            .or_else(|| record.invocation.input.get("num_inference_steps"))
             .and_then(|v| v.as_u64())
             .filter(|&s| s > 0);
         JobSpec {
@@ -5032,6 +5033,8 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: record.invocation.verify_plan,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         };
 
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
@@ -6148,6 +6151,8 @@ impl Pool {
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
             verify_plan: record.invocation.verify_plan,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
@@ -6359,6 +6364,8 @@ impl Pool {
                     nccl_bootstrap: None,
                     store_leases: Vec::new(),
                     verify_plan: false,
+                    resume_from_elastic_step: None,
+                    elastic_reconfig_stamp: None,
                 },
                 slab_lease: None,
                 load_only: true,

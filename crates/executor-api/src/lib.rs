@@ -827,6 +827,15 @@ pub struct Invoke {
     /// plan drift or verifier build error instead of logging in `ObserveOnly` mode.
     #[serde(default, skip_serializing_if = "is_false")]
     pub verify_plan: bool,
+    /// Elastic mid-run expansion join (`cr-468`): when `Some(completed_step)`, this follower rank
+    /// is joining an active gang after step `completed_step` and must enter denoising at
+    /// `completed_step + 1` via rank-0 `ElasticStepState` broadcast over NCCL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_from_elastic_step: Option<u64>,
+    /// Fenced elastic reconfiguration stamp paired with `resume_from_elastic_step` so the joining
+    /// worker emits `Event::GangReconfigResumed` truthfully after NCCL state handoff (`cr-468`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastic_reconfig_stamp: Option<GangControlStamp>,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -2307,6 +2316,11 @@ mod tests {
         let reconfig = Command::ReconfigGang(ReconfigGang { stamp, request_id: "r-42".into(), target_gpus: gang.clone(), new_rank: 1, new_world_size: 2, target_comm_id: Some(91), target_comm_gen: Some(7), step_idx: Some(5), detach: false });
         assert!(reconfig.name() == "reconfig_gang" && Command::NAMES.contains(&"reconfig_gang"));
         assert!(matches!(Command::decode(&serde_json::to_vec(&reconfig).unwrap()).unwrap(), Command::ReconfigGang(r) if r.stamp == stamp && r.new_rank == 1 && r.new_world_size == 2 && r.step_idx == Some(5) && !r.detach));
+        let join_inv_json = serde_json::json!({
+            "cmd": "invoke", "request_id": "r-42", "construction": "c", "entrypoint": "video",
+            "spool": "/tmp", "resume_from_elastic_step": 5, "elastic_reconfig_stamp": stamp
+        });
+        assert!(matches!(Command::decode(&serde_json::to_vec(&join_inv_json).unwrap()).unwrap(), Command::Invoke(inv) if inv.resume_from_elastic_step == Some(5) && inv.elastic_reconfig_stamp == Some(stamp)));
         for (ev, ready, ws) in [(Event::ExpandRankStaged, Some(true), None), (Event::GangReconfigStopped, None, None), (Event::GangReconfigResumed, None, Some(2)), (Event::GangReconfigRejected, None, None)] {
             let f = Frame { event: Some(ev), stamp: Some(stamp), expand_ready: ready, new_world_size: ws, step_idx: Some(5), collectives_drained: true, ..Frame::default() };
             let dec: Frame = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();

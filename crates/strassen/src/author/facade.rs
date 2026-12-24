@@ -73,8 +73,8 @@ use crate::exec::ulysses::UlyssesRankConfig;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
 use crate::engine::ProcessGroup;
 use crate::yield_gate::{
-    ElasticStepState, ElasticTensorBlob, PendingElasticReconfig, StepReconfigOutcome,
-    StepYieldGate,
+    ELASTIC_JOIN_RESOURCE_KEY, ElasticJoinContext, ElasticStepState, ElasticTensorBlob,
+    PendingElasticReconfig, StepReconfigOutcome, StepYieldGate,
 };
 
 type Brand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
@@ -2375,6 +2375,14 @@ impl<'r> Request<'r> {
     #[inline]
     pub fn comm_generation(&self) -> u64 {
         self.host.borrow().comm_generation()
+    }
+
+    /// Mid-run elastic join context when this follower rank joined an active gang at a step boundary
+    /// (`cr-468`), or `None` for normal step-0 invocations.
+    #[inline]
+    pub fn elastic_join_context(&self) -> Option<ElasticJoinContext> {
+        self.host_resource::<ElasticJoinContext>(ELASTIC_JOIN_RESOURCE_KEY)
+            .map(|c| *c)
     }
 
     /// Broadcast an opaque host byte packet from rank 0 to all Ulysses ranks.

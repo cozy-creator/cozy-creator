@@ -289,6 +289,7 @@ pub struct RunCtx<'a> {
     authority_scope: Option<String>,
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
+    elastic_join: Option<strassen::ElasticJoinContext>,
 }
 
 impl<'a> RunCtx<'a> {
@@ -311,6 +312,7 @@ impl<'a> RunCtx<'a> {
             authority_scope: None,
             child_dispatcher: None,
             wait_permit: None,
+            elastic_join: None,
         }
     }
 
@@ -321,6 +323,7 @@ impl<'a> RunCtx<'a> {
 
     pub fn with_child_dispatcher(mut self, d: Arc<dyn ChildDispatcher>) -> Self { self.child_dispatcher = Some(d); self }
     pub fn with_wait_permit(mut self, p: Arc<dyn ChildWaitPermit>) -> Self { self.wait_permit = Some(p); self }
+    pub fn with_elastic_join(mut self, ctx: strassen::ElasticJoinContext) -> Self { self.elastic_join = Some(ctx); self }
 
     pub fn with_scratch_base(mut self, base: &'a Path) -> Self {
         self.scratch_base = Some(base);
@@ -378,6 +381,7 @@ impl<'a> RunCtx<'a> {
 
     #[inline] pub fn child_dispatcher(&self) -> Option<&Arc<dyn ChildDispatcher>> { self.child_dispatcher.as_ref() }
     #[inline] pub fn wait_permit(&self) -> Option<&Arc<dyn ChildWaitPermit>> { self.wait_permit.as_ref() }
+    #[inline] pub fn elastic_join(&self) -> Option<strassen::ElasticJoinContext> { self.elastic_join }
 
     /// Allocate an exclusively-owned, non-predictable RAII working directory under the invoke's
     /// scratch/spool root (automatically removed on drop).

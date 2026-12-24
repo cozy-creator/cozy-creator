@@ -6010,7 +6010,7 @@ impl ExecutorSession {
 
     fn on_invoke<W: Write + Send>(
         &mut self,
-        invoke: executor_api::Invoke,
+        mut invoke: executor_api::Invoke,
         writer: &mut W,
     ) -> io::Result<Frame> {
         let request_id = invoke.request_id.clone();
@@ -6046,6 +6046,20 @@ impl ExecutorSession {
             active_warm_runner,
             local_device,
         );
+        if invoke.resume_from_elastic_step.is_some() {
+            let join_stamp = invoke
+                .elastic_reconfig_stamp
+                .or_else(|| self.yield_registry.take_staged_expand_stamp(&request_id));
+            invoke.elastic_reconfig_stamp = join_stamp;
+            if let (Some(stamp), Some(gate)) = (join_stamp, _yield_guard.gate()) {
+                self.yield_registry.arm_join_reconfig_ack(
+                    request_id.clone(),
+                    stamp,
+                    gate,
+                    Arc::clone(&self.worker_state),
+                );
+            }
+        }
         let _invoke_lease_guard = self
             .worker_state
             .acquire_invoke_leases(&request_id, &invoke.store_leases);
@@ -7216,6 +7230,13 @@ impl ExecutorSession {
         .with_te_binding(te_binding.as_ref());
         if let Some(ref pg) = active_pg {
             run_ctx = run_ctx.with_process_group(Arc::clone(pg));
+        }
+        if let Some(completed_step) = invoke.resume_from_elastic_step {
+            let reconfig_epoch = invoke.elastic_reconfig_stamp.map_or(0, |s| s.pause_epoch);
+            run_ctx = run_ctx.with_elastic_join(strassen::ElasticJoinContext {
+                completed_step: completed_step as usize,
+                reconfig_epoch,
+            });
         }
         if let Some(ref dispatcher) = self.child_dispatcher {
             run_ctx = run_ctx.with_child_dispatcher(Arc::clone(dispatcher));
@@ -10274,6 +10295,7 @@ fn drain_rank_streams_for_suspend(
 pub(crate) struct ActiveYieldRegistry {
     entries: Mutex<BTreeMap<String, ActiveYieldEntry>>,
     staged_expands: Mutex<BTreeMap<String, StagedExpandEntry>>,
+    sink: Mutex<Option<Arc<dyn FrameSink>>>,
 }
 
 thread_local! {
@@ -10300,6 +10322,44 @@ pub(crate) fn active_yield_gate(
 }
 
 impl ActiveYieldRegistry {
+    fn set_sink(&self, sink: Option<Arc<dyn FrameSink>>) {
+        *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    fn take_staged_expand_stamp(&self, request_id: &str) -> Option<executor_api::GangControlStamp> {
+        self.staged_expands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id)
+            .map(|e| e.stamp)
+    }
+
+    fn arm_join_reconfig_ack(
+        &self,
+        request_id: String,
+        stamp: executor_api::GangControlStamp,
+        gate: Arc<strassen::yield_gate::StepYieldGate>,
+        ws: Arc<WorkerState>,
+    ) {
+        let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        let (s2, ws2, req2) = (Arc::clone(&sink), Arc::clone(&ws), request_id.clone());
+        if let Err(err) = std::thread::Builder::new().name("cozy-join-reconfig-ack".into()).spawn(move || {
+            match gate.wait_cross_process_reconfig_resumed(stamp.pause_epoch) {
+                Some((step_idx, new_ws)) => Self::emit_frame(Some(&sink), &Frame {
+                    event: Some(Event::GangReconfigResumed), request_id,
+                    stamp: Some(stamp), step_idx: Some(step_idx as u64),
+                    new_world_size: Some(new_ws as u32), hello: Self::worker_hello(&ws),
+                    ..Frame::default()
+                }),
+                None => Self::emit_reconfig_rejected(&sink, request_id, stamp, "join_invoke_aborted_before_handoff", &ws),
+            }
+        }) {
+            Self::emit_reconfig_rejected(&s2, req2, stamp, format!("spawn_failed: {err}"), &ws2);
+        }
+    }
+
     fn register(&self, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Arc<strassen::yield_gate::StepYieldGate> {
         let gate = strassen::yield_gate::StepYieldGate::new_arc();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -10700,15 +10760,21 @@ impl ActiveYieldRegistry {
 struct ActiveYieldGuard {
     registry: Arc<ActiveYieldRegistry>,
     request_id: String,
+    gate: Option<Arc<strassen::yield_gate::StepYieldGate>>,
     previous_tls: Option<(String, Arc<strassen::yield_gate::StepYieldGate>)>,
 }
 impl ActiveYieldGuard {
     fn register(registry: Arc<ActiveYieldRegistry>, request_id: &str, active_comm_key: u64, warm_runner: Option<Arc<ConstructionWarmCache>>, local_device: i32) -> Self {
-        let previous_tls = if !request_id.is_empty() {
-            let gate = registry.register(request_id, active_comm_key, warm_runner, local_device);
-            LANE_ACTIVE_YIELD_GATE.with(|slot| slot.replace(Some((request_id.to_owned(), gate))))
-        } else { None };
-        Self { registry, request_id: request_id.to_owned(), previous_tls }
+        let (gate, previous_tls) = if !request_id.is_empty() {
+            let g = registry.register(request_id, active_comm_key, warm_runner, local_device);
+            let prev = LANE_ACTIVE_YIELD_GATE.with(|slot| slot.replace(Some((request_id.to_owned(), Arc::clone(&g)))));
+            (Some(g), prev)
+        } else { (None, None) };
+        Self { registry, request_id: request_id.to_owned(), gate, previous_tls }
+    }
+
+    fn gate(&self) -> Option<Arc<strassen::yield_gate::StepYieldGate>> {
+        self.gate.as_ref().map(Arc::clone)
     }
 }
 
@@ -10762,6 +10828,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
     let cancel_reg = session.cancel_registry();
     let yield_reg = session.yield_registry();
+    yield_reg.set_sink(yield_sink.clone());
     let prewarm_coord = session.prewarm_coordinator();
     let reader_worker_state = session.worker_state();
     let reader_demux = Arc::clone(&demux);
@@ -12115,6 +12182,8 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         }))
     }
 
@@ -12735,6 +12804,8 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         }))
     }
 
@@ -13812,6 +13883,8 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -14313,6 +14386,8 @@ mod tests {
                 nccl_bootstrap: None,
                 store_leases: Vec::new(),
                 verify_plan: false,
+                resume_from_elastic_step: None,
+                elastic_reconfig_stamp: None,
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -15109,6 +15184,8 @@ mod tests {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)

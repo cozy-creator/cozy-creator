@@ -2544,7 +2544,13 @@ impl PluginHost {
                 }
 
                 // Enforce full request policy validation BEFORE executing the entrypoint (`S4`).
-                let extra_resources = lease.custom_adapter_resources.clone();
+                let mut extra_resources = lease.custom_adapter_resources.clone();
+                if let Some(join_ctx) = run_ctx.elastic_join() {
+                    extra_resources.insert(
+                        strassen::ELASTIC_JOIN_RESOURCE_KEY.to_owned(),
+                        Arc::new(join_ctx),
+                    );
+                }
                 let run_res =
                     validate_author_request_policy(&plugin_ctx, spec.title, &supported_policies)
                         .and_then(|()| {

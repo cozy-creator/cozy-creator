@@ -362,6 +362,8 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         })),
     )
     .unwrap();
@@ -552,6 +554,8 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
             nccl_bootstrap: None,
             store_leases: Vec::new(),
             verify_plan: false,
+            resume_from_elastic_step: None,
+            elastic_reconfig_stamp: None,
         })),
     )
     .unwrap();

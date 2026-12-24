@@ -34,6 +34,19 @@ use crate::{Error, Result};
 const ELASTIC_STEP_STATE_MAGIC: [u8; 4] = *b"ELST";
 const ELASTIC_STEP_STATE_VERSION: u32 = 1;
 
+/// Well-known host resource key supplying [`ElasticJoinContext`] on a follower rank joining an
+/// active multi-GPU gang mid-run (`cr-468`).
+pub const ELASTIC_JOIN_RESOURCE_KEY: &str = "__strassen_elastic_join";
+
+/// Mid-run elastic expansion join metadata attached to a newly joining follower rank (`cr-468`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticJoinContext {
+    /// Last step completed by the existing gang before expansion (joiner resumes at `completed_step + 1`).
+    pub completed_step: usize,
+    /// Fenced scheduler `reconfig_epoch` to acknowledge once `ElasticStepState` handoff completes.
+    pub reconfig_epoch: u64,
+}
+
 /// Committed elastic gang membership transition delivered at a step boundary (`cr-468`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconfigPlan {
