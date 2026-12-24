@@ -779,6 +779,7 @@ fn build_routing_ask(ask: &RunRequest, system: &str, user: &str) -> RunRequest {
         project: ask.project.clone(),
         gpus: ask.gpus,
         agreed: ask.agreed.clone(),
+        plain: ask.plain,
         ..Default::default()
     }
 }

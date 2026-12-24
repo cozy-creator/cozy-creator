@@ -1,0 +1,363 @@
+//! A chat box's turns through the real project store: what a question carries, and what lands of its answer whatever changed meanwhile.
+use std::sync::Arc;
+
+use api::{calcifer::project::Pickup, machine as v1};
+use axum::{Json, body::Bytes, extract::{Path, Query, State}, http::HeaderMap, response::IntoResponse as _};
+use serde_json::{Map, Value, json};
+
+use super::{
+    Ask, Doc, Error, Kind, Project, Read, Run, RunStatus, Runs, Walk, assets, audit_tests::sample_run, chat, folder::{self, Pending, Version},
+    made_new, migrate_tests::build_test_api, planned, state, takes_now,
+};
+use crate::{api::{Api, follow_tests::accept_run}, store::RunJournal as _};
+
+const TOOL: &str = "qwen3/write";
+
+/// A project with a chat box, its composer holding `fields`' prompt.
+async fn chat_in(root: &std::path::Path, fields: Value) -> (Arc<Api>, Arc<Project>) {
+    let api = build_test_api(root);
+    let dir = root.join("project");
+    std::fs::create_dir(&dir).unwrap();
+    made_new(&api, &dir, "Chats", false).unwrap();
+    let project = api.projects.open(&api, &dir).unwrap();
+    make(&api, &project, json!({"name": "chat", "exact": true, "kind": "text", "tool": TOOL, "fields": fields})).await;
+    (api, project)
+}
+
+async fn make(api: &Arc<Api>, project: &Project, value: Value) {
+    let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(value.to_string()))).await.unwrap();
+}
+
+fn id_of(n: u8) -> String {
+    format!("project-{}", format!("{n:02x}").repeat(16))
+}
+
+/// The turn answered as version `id`, not landed yet.
+fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Version {
+    Version {
+        id: id_of(id),
+        number,
+        inputs: format!("inputs-{question}"),
+        tool: Some(TOOL.into()),
+        fields: Some(Map::from_iter([("prompt".to_owned(), json!(question))])),
+        turn: Some(chat::Turn { after: after.map(id_of), prompt: json!({"text": question}) }),
+        ..Default::default()
+    }
+}
+
+/// `version`, sent under its id as run 42.
+fn sent(project: &Project, version: Version, approve: bool) -> String {
+    let key = version.id.clone();
+    let pending = Pending {
+        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42, approve,
+        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false,
+    };
+    project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending.clone()))).unwrap();
+    key
+}
+
+fn ended(status: RunStatus, words: Option<&str>) -> Run {
+    let mut run = sample_run(status, None);
+    run.result = words.map(|words| json!({"text": words}));
+    run
+}
+
+fn land(walk: &Walk, project: &Project, version: Version, words: &str) {
+    let key = sent(project, version, false);
+    walk.land(&key, &ended(RunStatus::Completed, Some(words))).unwrap();
+}
+
+/// The box's versions: number, id and whether it failed.
+fn listed(project: &Project, name: &str) -> Vec<(u32, String, bool)> {
+    let lock = project.folder.lock().unwrap();
+    lock.asset(name).unwrap().versions.iter().map(|version| (version.number, version.id.clone(), version.is_failed())).collect()
+}
+
+/// What a model reads of box `name` before a question that goes on from answer `after`.
+fn said(project: &Project, name: &str, after: &str) -> Vec<String> {
+    let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": "Go on"}))]);
+    let lock = project.folder.lock().unwrap();
+    chat::turn(&project.folder, &lock, name, "prompt", &mut payload, Some(after)).unwrap();
+    let words = |message: &Value| message["text"]["text"].as_str().or(message["text"].as_str()).unwrap().to_owned();
+    payload["messages"].as_array().unwrap().iter().map(words).collect()
+}
+
+fn asks(question: Option<&str>, after: Option<&str>) -> Runs {
+    let mut asked: Runs = serde_json::from_value(json!({"names": ["chat"], "on": ["local"]})).unwrap();
+    asked.question = question.map(str::to_owned);
+    asked.pickup = after.map(|take| Pickup { take: take.into(), out_frame: 0 });
+    asked
+}
+
+/// `asked`, planned and kept as `begin` keeps it, for no walk to send.
+async fn queued(api: &Arc<Api>, project: &Project, asked: Runs) -> Ask {
+    let plan = planned(api, &project.id, asked, false).await.map_err(|refusal| refusal.0).unwrap();
+    project.folder.keep_snapshot(&plan.ask.digest, &plan.snapshot).unwrap();
+    project.folder.update_walk(|walk| walk.walk.asks.push(plan.ask.clone())).unwrap();
+    plan.ask
+}
+
+/// An answer lands beside the one another computer's sync gave its number meanwhile, whether it finished or failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_never_takes_the_number_another_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let walk = Walk::new(&api, &project);
+    land(&walk, &project, turn(1, 1, None, "Hi"), "Hello.");
+    let (fine, failing) = (sent(&project, turn(2, 2, Some(1), "Mine"), false), sent(&project, turn(3, 3, Some(1), "Failing"), false));
+    project.folder.update_lock(|lock| {
+        let held = lock.asset_mut("chat", "text");
+        for (id, number) in [(8, 2), (9, 3)] {
+            held.list(turn(id, number, Some(1), "Theirs"));
+        }
+    }).unwrap();
+    walk.land(&fine, &ended(RunStatus::Completed, Some("My answer."))).unwrap();
+    walk.land(&failing, &ended(RunStatus::Failed, None)).unwrap_err();
+    let expected = [(1, 1, false), (2, 8, false), (3, 9, false), (4, 2, false), (5, 3, true)];
+    assert_eq!(listed(&project, "chat"), expected.map(|(number, id, failed)| (number, id_of(id), failed)));
+}
+
+/// An answer that lands after its box was deleted leaves no row in the way of Undo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_deleted_as_it_answers_comes_back_with_undo() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let walk = Walk::new(&api, &project);
+    land(&walk, &project, turn(1, 1, None, "Hi"), "Hello.");
+    // Over its routes, which keep the delete to be undone.
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
+    let routes = super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+    let http = reqwest::Client::new();
+    assert!(http.delete(format!("{at}/assets/chat")).send().await.unwrap().status().is_success());
+    // As `land` records it, the delete having committed since `land` first looked.
+    let recorded = walk.record(None, "chat", "text", turn(2, 2, Some(1), "Late"), "version", false, |_, _| {}).unwrap();
+    assert_eq!(recorded, None);
+    assert!(project.folder.lock().unwrap().asset("chat").is_none());
+    let undone = http.post(format!("{at}/history/undo")).send().await.unwrap();
+    assert!(undone.status().is_success(), "{}", undone.text().await.unwrap());
+    server.abort();
+    assert_eq!(listed(&project, "chat"), [(1, id_of(1), false)]);
+}
+
+/// A copied chat goes on by itself: what its answers go on from is the copy's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copied_chat_keeps_its_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let walk = Walk::new(&api, &project);
+    land(&walk, &project, turn(1, 1, None, "Hi"), "Hello.");
+    land(&walk, &project, turn(2, 2, Some(1), "Who are you?"), "A model.");
+    let (_, Json(copied)) = assets::copy(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"boxes": [{"from": "chat"}]}).to_string()))).await.unwrap();
+    let copy = &copied.made[0].name;
+    let versions = listed(&project, copy);
+    assert!(versions.iter().all(|(_, id, _)| *id != id_of(1) && *id != id_of(2)));
+    assert_eq!(said(&project, copy, &versions[1].1), ["Hi", "Hello.", "Who are you?", "A model."]);
+}
+
+/// A question is its render's, never its box's: it waits, and goes on from its answer, as it was asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_keeps_its_words_and_the_answer_it_goes_on_from() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({"prompt": "Half a thought"})).await;
+    let walk = Walk::new(&api, &project);
+    land(&walk, &project, turn(1, 1, None, "Hi"), "Hello.");
+    make(&api, &project, json!({"name": "other", "exact": true, "kind": "text", "tool": TOOL, "fields": {}})).await;
+    make(&api, &project, json!({"name": "note", "exact": true, "kind": "text", "fields": {"text": "Words."}})).await;
+    let refused = async |asked: Runs| planned(&api, &project.id, asked, false).await.err().expect("refused").0.code.clone();
+    assert_eq!(refused(asks(Some("  \n"), None)).await, "chat_empty");
+    assert_eq!(refused(Runs { names: vec!["chat".into(), "other".into()], ..asks(Some("Both?"), None) }).await, "chat_one");
+    assert_eq!(refused(Runs { names: vec!["note".into()], ..asks(Some("Hm?"), None) }).await, "chat_unknown");
+    // Another box's answer isn't this one's of that number.
+    assert_eq!(refused(asks(Some("And then?"), Some("<other.1>"))).await, "chat_no_answer");
+
+    let ask = queued(&api, &project, asks(Some("And then?"), Some("<chat.1>"))).await;
+    let long = "é".repeat(super::WORDS_MAX);
+    queued(&api, &project, asks(Some(&long), None)).await;
+    queued(&api, &project, asks(None, None)).await;
+    // A sync puts another conversation's answer at the number asked from.
+    project.folder.update_lock(|lock| {
+        lock.asset_mut("chat", "text").versions[0].number = 2;
+        lock.asset_mut("chat", "text").list(turn(7, 1, None, "Another conversation"));
+    }).unwrap();
+    let takes = takes_now(&project, &project.folder.walk_now().unwrap()).remove("chat").unwrap();
+    let shown: Vec<_> = takes.iter().map(|take| (take.asked.as_ref().unwrap().text.as_str(), take.asked.as_ref().unwrap().cut, take.after.clone())).collect();
+    assert_eq!(shown[0], ("And then?", false, Some(id_of(1))));
+    assert_eq!((shown[1].0.len(), shown[1].1), (super::WORDS_MAX, true));
+    assert_eq!(shown[2], ("Half a thought", false, None));
+    assert_eq!(said(&project, "chat", takes[0].after.as_ref().unwrap()), ["Hi", "Hello."]);
+    let written = project.folder.written().unwrap();
+    assert_eq!(written.get("chat").unwrap().get("prompt"), Some(&json!("Half a thought")), "the composer isn't written");
+    // Only what someone asked as a message is waited for.
+    let waits = project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes[0].chat.as_ref().unwrap().waited).collect::<Vec<_>>();
+    assert_eq!(waits, [true, true, false]);
+
+    // It ends before it has a run: its question stays, to be asked again.
+    let error = Error::new(Kind::NotFound, "file_missing", "chat: answer 1 isn't on this computer.");
+    walk.keep_question(&ask, &ask.takes[0].key, "chat", None, &error).unwrap();
+    project.folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
+    let Json(read) = state(State(api.clone()), Path(project.id.clone()), Query(Read { assets: true })).await.unwrap();
+    let row = read.assets.iter().find(|row| row.name == "chat").unwrap();
+    let kept = row.prefixes.last().unwrap();
+    assert_eq!((kept.id.as_str(), kept.after.as_deref()), (ask.takes[0].key.as_str(), Some(id_of(1).as_str())));
+    assert_eq!(kept.asked.as_ref().unwrap().text, "And then?");
+    let lock = project.folder.lock().unwrap();
+    assert_eq!(lock.asset("chat").unwrap().versions.last().unwrap().failure.as_ref().unwrap().code, "file_missing");
+}
+
+/// An answer someone stopped is one its chat goes on from, and nothing else takes for finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_answer_is_no_finished_one() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let walk = Walk::new(&api, &project);
+    let stands = || {
+        let lock = project.folder.lock().unwrap();
+        let doc = Doc::load(&project.folder).unwrap();
+        let i = doc.find("chat").unwrap();
+        (doc.stand(&lock)[i].version(), doc.assets[i].pin.clone())
+    };
+    let stop = |version: Version, words| {
+        let key = sent(&project, version, true);
+        walk.land(&key, &ended(RunStatus::Canceled, Some(words))).unwrap();
+    };
+    stop(turn(1, 1, None, "Hi"), "Hel");
+    assert_eq!(stands(), (None, None), "what waits on it ends unread");
+    land(&walk, &project, turn(2, 2, Some(1), "Go on"), "Hello.");
+    stop(turn(3, 3, Some(2), "And?"), "An");
+    assert_eq!(stands(), (Some(2), None));
+    assert_eq!(said(&project, "chat", &id_of(3)), ["Hi", "Hel", "Go on", "Hello.", "And?", "An"]);
+
+    // Asked again with the same seed, it isn't answered by the half it was stopped at.
+    let lock = project.folder.lock().unwrap();
+    let held = lock.asset("chat").unwrap();
+    assert!(held.version(1).unwrap().stopped());
+    assert!(held.made_of("inputs-Hi", None).is_none());
+    drop(lock);
+    land(&walk, &project, turn(4, 4, None, "Hi"), "Hello again.");
+    assert_eq!(project.folder.lock().unwrap().asset("chat").unwrap().made_of("inputs-Hi", None).map(|version| version.number), Some(4));
+}
+
+/// A Responses request's words are only words: `<title>` stays that in a project with a box called title.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_words_name_no_box() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    make(&api, &project, json!({"name": "title", "exact": true, "kind": "text", "fields": {"text": "Moby Dick"}})).await;
+    let interface = api::builtins::find("qwen3").unwrap().interface();
+    let write = interface.callables.iter().find(|callable| callable.name == "write").unwrap();
+    let clips = crate::runs::clip::Clips { dir: root.path().join("clips"), home: api.machines.hubs.home().clone() };
+    let prompt = |text: &str| json!({"text": text, "references": []});
+    let asked = json!({
+        "system": "Close <title>.",
+        "messages": [{"role": "user", "text": prompt("Fix <title>")}, {"role": "assistant", "text": prompt("<title>Page</title>")}],
+        "prompt": prompt("And <title> again"),
+    });
+    for (plain, sent) in [(true, "And <title> again"), (false, "And Moby Dick again")] {
+        let holding = super::Holding::new(api.calcifer.clone(), project.folder.dir.clone()).plain(plain);
+        let fields = asked.as_object().unwrap().clone();
+        let (payload, _, warnings, _) = holding.bound(TOOL, "qwen3", "Qwen", write, fields, &clips, &[], &[]).await.unwrap();
+        assert_eq!(payload["prompt"]["text"], sent);
+        if plain {
+            assert_eq!((&payload["system"], &payload["messages"], &payload["prompt"]), (&asked["system"], &asked["messages"], &asked["prompt"]));
+            assert_eq!(warnings, Vec::<String>::new());
+        }
+    }
+}
+
+/// Runs `test` on Calcifer's own stack size, which submitting a run and a walk need in a debug build (`serve::runtime`, cl-1069).
+fn deep(test: impl Future<Output = ()> + Send + 'static) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(32 << 20).enable_all().build().unwrap();
+    runtime.block_on(async { tokio::spawn(test).await.unwrap() });
+}
+
+/// An earlier response goes on in the project it was answered in, opened for the request, and in no other.
+#[test]
+fn an_earlier_response_is_its_own_projects() {
+    deep(response_in_its_project());
+}
+
+async fn response_in_its_project() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let mine = project.id.clone();
+    drop(project);
+    let other = {
+        let dir = root.path().join("other");
+        std::fs::create_dir(&dir).unwrap();
+        made_new(&api, &dir, "Other", false).unwrap();
+        api.projects.open(&api, &dir).unwrap().id.clone()
+    };
+    let response = {
+        let store = api.projects.store(&api, &mine).await.unwrap();
+        let payload = v1::Json::parse(r#"{"prompt": {"text": "The sky's colour?"}}"#).unwrap();
+        let spec = v1::RunSpec { payload: Some(payload), ..Default::default() };
+        let id = accept_run(&api.calcifer, &store, Some(mine.clone()), spec, &root.path().join("project"), 5, "k-mine");
+        let answer = v1::Json::parse(r#"{"text": "Blue."}"#).unwrap();
+        store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), result: Some(answer), ..Default::default() }, 1).unwrap();
+        format!("resp_{id}")
+    };
+    // A plain project closes a moment after its last request, no page having it open.
+    api.projects.close_lingering(std::time::Instant::now() + super::LINGER * 2);
+    assert!(api.projects.open_now(&mine).is_none());
+    let ask = async |project: Option<&str>| {
+        let mut headers = HeaderMap::new();
+        if let Some(project) = project {
+            headers.insert("OpenAI-Project", project.parse().unwrap());
+        }
+        let body = json!({"model": TOOL, "input": "And at night?", "previous_response_id": response, "stream": true});
+        let reply = crate::responses::create(State(api.clone()), headers, Ok(Bytes::from(body.to_string()))).await.into_response();
+        if reply.status().is_success() {
+            return Value::Null;
+        }
+        let said = axum::body::to_bytes(reply.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<Value>(&said).unwrap()["error"].take()
+    };
+    let unnamed = ask(None).await;
+    assert_eq!(unnamed["code"], "previous_response_not_found");
+    assert!(unnamed["message"].as_str().unwrap().contains("Name its project"), "{unnamed}");
+    assert_eq!(ask(Some(&mine)).await, Value::Null);
+    let store = api.projects.store(&api, &mine).await.unwrap();
+    // Open, it still isn't another project's to read.
+    assert!(api.projects.open_now(&mine).is_some());
+    assert_eq!(ask(Some(&other)).await["code"], "previous_response_not_found");
+    let asked = store.run_by_number(2).unwrap().unwrap().spec.payload.unwrap();
+    let asked: Value = serde_json::from_str(asked.get()).unwrap();
+    assert_eq!(asked["prompt"]["text"], "And at night?");
+    let said: Vec<&str> = asked["messages"].as_array().unwrap().iter().map(|message| message["text"]["text"].as_str().or(message["text"].as_str()).unwrap()).collect();
+    assert_eq!(said, ["The sky's colour?", "Blue."]);
+}
+
+/// Retry asks a failed follow-up's own question after the answer it was asked after, whatever the composer holds now.
+#[test]
+fn a_failed_follow_up_is_asked_again_where_it_was() {
+    deep(follow_up_asked_again());
+}
+
+async fn follow_up_asked_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({"prompt": "Something else"})).await;
+    let walk = Walk::new(&api, &project);
+    land(&walk, &project, turn(1, 1, None, "Hi"), "Hello.");
+    let store = api.projects.store(&api, &project.id).await.unwrap();
+    let run = accept_run(&api.calcifer, &store, Some(project.id.clone()), v1::RunSpec::default(), &project.root, 5, "k-failed");
+    store.settle(run.as_str(), &v1::Outcome { status: "failed".into(), ..Default::default() }, 1).unwrap();
+    let key = sent(&project, turn(2, 2, Some(1), "Who are you?"), false);
+    let run = api.calcifer.record(&store.run(run.as_str()).unwrap().unwrap()).unwrap();
+    walk.land(&key, &run).unwrap_err();
+
+    let id = Path((project.id.clone(), run.number.to_string()));
+    let response = super::retry(State(api.clone()), id, crate::api::IdempotencyKey("k-again".into())).await.map_err(|refusal| refusal.0).unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let asked: Value = serde_json::from_slice(&body).unwrap();
+    let take = asked["board"]["jobs"][0]["id"].as_str().unwrap();
+    // It waits, or it ended with nothing here to answer it: its question is there either way.
+    let Json(read) = state(State(api.clone()), Path(project.id.clone()), Query(Read { assets: true })).await.unwrap();
+    let row = read.assets.iter().find(|row| row.name == "chat").unwrap();
+    let waiting = row.takes.iter().map(|take| (&take.id, &take.asked, &take.after));
+    let ended = row.prefixes.iter().map(|version| (&version.id, &version.asked, &version.after));
+    let (_, question, after) = waiting.chain(ended).find(|(id, ..)| *id == take).expect("the take asked again");
+    assert_eq!((question.as_ref().unwrap().text.as_str(), after.as_deref()), ("Who are you?", Some(id_of(1).as_str())));
+    api.down().await.unwrap();
+}

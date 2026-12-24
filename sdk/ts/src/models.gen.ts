@@ -1119,7 +1119,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3",
     function: "write",
     title: "Qwen3",
-    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+    summary: "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1163,7 +1163,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3.5",
     function: "write",
     title: "Qwen3.5",
-    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+    summary: "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1251,7 +1251,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen4",
     function: "write",
     title: "Qwen4",
-    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
+    summary: "A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -2115,6 +2115,7 @@ export interface Qwen3AskRequest {
   messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   max_tokens?: number | null;
   temperature?: number | null;
@@ -2136,6 +2137,7 @@ export interface Qwen3AskRequest {
 export interface Qwen3CaptionRequest {
   prompt?: ModelPromptInput;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
   max_tokens?: number | null;
@@ -2155,10 +2157,13 @@ export interface Qwen3QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
+/** Request payload for `qwen3/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen3WriteRequest {
   prompt?: ModelPromptInput;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
   max_tokens?: number | null;
@@ -2167,6 +2172,7 @@ export interface Qwen3WriteRequest {
   top_k?: number | null;
   presence_penalty?: number | null;
   seed?: number | null;
+  schema?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2180,6 +2186,8 @@ export interface Qwen35AskRequest {
   messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
+  reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   max_tokens?: number | null;
   temperature?: number | null;
   top_p?: number | null;
@@ -2204,6 +2212,8 @@ export interface Qwen35CaptionRequest {
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
+  reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   max_tokens?: number;
   temperature?: number;
   top_p?: number;
@@ -2226,16 +2236,21 @@ export interface Qwen35QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
+/** Request payload for `qwen3.5/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen35WriteRequest {
   prompt?: ModelPromptInput;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
+  reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
   max_tokens?: number | null;
   temperature?: number | null;
   top_p?: number | null;
   presence_penalty?: number | null;
   seed?: number | null;
+  schema?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 
@@ -2312,6 +2327,8 @@ export interface Qwen4AskRequest {
   messages?: Array<{ role: "system" | "user" | "assistant"; text?: string; thinking?: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
+  reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   max_tokens?: number | null;
   temperature?: number | null;
   top_p?: number | null;
@@ -2336,6 +2353,8 @@ export interface Qwen4CaptionRequest {
   prompts?: Array<{ text: string; images?: ModelMediaInput[]; videos?: ModelMediaInput[] }>;
   system?: string;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
+  reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   max_tokens?: number;
   temperature?: number;
   top_p?: number;
@@ -2358,16 +2377,21 @@ export interface Qwen4QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
+/** Request payload for `qwen4/write`: A chat on a canvas: the answer to what the prompt says, about the pictures and videos it mentions, after what was said before. */
 export interface Qwen4WriteRequest {
   prompt?: ModelPromptInput;
+  /** What was said before `prompt`, oldest first: each earlier question as its prompt was, and its answer. Send it again with each new one. */
+  messages?: Array<{ role: "system" | "user" | "assistant"; text?: ModelPromptInput; thinking?: string }>;
   thinking?: boolean;
+  /** How long it may think: `minimal` 512 tokens, `low` 1,024, `medium` 4,096, `high` 16,384, or half of `max_tokens` if that is less, and up to an eighth more to finish a line; `xhigh` has no limit. At the limit it answers from what it has thought so far. Naming one turns `thinking` on; `thinking` alone is `medium`. */
+  reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
   max_tokens?: number | null;
   temperature?: number | null;
   top_p?: number | null;
   presence_penalty?: number | null;
   seed?: number | null;
+  schema?: Record<string, JsonValue> | null;
   draft_policy?: string | null;
 }
 

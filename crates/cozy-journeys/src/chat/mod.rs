@@ -8,6 +8,7 @@ mod judge;
 mod llama;
 mod pictures;
 mod report;
+mod schemas;
 
 use std::{
     path::{Path, PathBuf},
@@ -29,7 +30,7 @@ use crate::harness::{CozyEnv, CozyRunner, JourneyError, guard_environment, utc_s
 pub enum Size {
     /// Checks 1 and 2, and 3 with ten turns: before anything that touches the LLM path merges.
     Short,
-    /// All eleven checks, with the conversation of 50 turns.
+    /// All twelve checks, with the conversation of 50 turns.
     Full,
 }
 
@@ -39,8 +40,8 @@ pub struct ChatArgs {
     #[arg(long, value_enum, default_value_t = Size::Short)]
     size: Size,
 
-    /// Only these checks, 1 to 11, at `--size`'s length of conversation.
-    #[arg(long = "check", value_name = "N[,N...]", value_delimiter = ',', value_parser = clap::value_parser!(u8).range(1..=11))]
+    /// Only these checks, 1 to 12, at `--size`'s length of conversation.
+    #[arg(long = "check", value_name = "N[,N...]", value_delimiter = ',', value_parser = clap::value_parser!(u8).range(1..=12))]
     checks: Vec<u8>,
 
     /// The machine that answers.

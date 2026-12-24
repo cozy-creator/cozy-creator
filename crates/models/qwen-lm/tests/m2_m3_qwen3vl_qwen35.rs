@@ -3000,6 +3000,89 @@ fn qwen35_multiturn_reusable_prefix_cache_hits_and_matches_cold_oracle() {
 }
 
 #[test]
+fn qwen35_chat_drafts_from_its_saved_prefix_as_from_a_cold_start() {
+    use qwen_lm::qwen3_5;
+    use strassen::prelude::*;
+    let cfg = tiny_qwen35_config(true, true);
+    let store = Arc::new(CheckpointWeightStore::new());
+    populate_qwen35_weights(&store, "qwen35", &cfg, true);
+    let ask = |host: &mut SessionRequestHost<'_>, answers: &[String], draft: DraftPolicy| {
+        let asked = ["hello world", "followup question", "hello", "world question", "question", "world"];
+        let asked: Vec<_> = asked.iter().map(|q| [UserPart::Text(q)]).collect();
+        let said: Vec<_> = answers.iter().map(|a| [Part::Text(a.clone())]).collect();
+        let mut turns = vec![Turn::System("system")];
+        for (n, asked) in asked.iter().take(answers.len() + 1).enumerate() {
+            turns.push(Turn::User(asked));
+            turns.extend(said.get(n).map(|a| Turn::Assistant(a)));
+        }
+        let opts = GenerateOptions {
+            max_tokens: 8,
+            draft,
+            ..GenerateOptions::default()
+        };
+        with_request(host, |req| {
+            let chat = Chat {
+                turns: &turns,
+                generation_prompt: true,
+                reasoning: Reasoning::Off,
+                tools: None,
+            };
+            let prompt = req.template("qwen35", &qwen3_5::MODEL, &chat)?;
+            let mut s = req.session("qwen35").reusable();
+            block_on(req.generate(&mut s, &prompt, &qwen3_5::MODEL, &opts))
+        })
+        .unwrap()
+    };
+    fn host<'s>(session: &'s mut AuthorSession, cfg: &Qwen35Config) -> SessionRequestHost<'s> {
+        SessionRequestHost::new(session)
+            .with_slot_config("qwen35", cfg)
+            .unwrap()
+            .with_tokenizer("qwen35", make_vl_tokenizer())
+            .with_capture_draft_proposals()
+            .with_speculative_vram_headroom_bytes(Some(4 << 30))
+    }
+
+    let mut warm_session = make_cpu_session(Arc::clone(&store));
+    let mut warm = host(&mut warm_session, &cfg);
+    let fault = warm.speculative_repair_fault_injector();
+    let mut answers: Vec<String> = Vec::new();
+    for (turn, (draft, out_of_memory)) in [
+        (DraftPolicy::Auto, None),
+        (DraftPolicy::Auto, None),
+        (DraftPolicy::Off, None),
+        (DraftPolicy::Auto, None),
+        (DraftPolicy::Auto, Some("draft_rows_oom")),
+        (DraftPolicy::Auto, Some("target_verify_oom")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *fault.lock().unwrap() = out_of_memory;
+        warm.clear_draft_proposals_log();
+        let got = ask(&mut warm, &answers, draft);
+        let proposed = warm.draft_proposals_log().to_vec();
+
+        let mut cold_session = make_cpu_session(Arc::clone(&store));
+        let mut cold = host(&mut cold_session, &cfg);
+        let plain = ask(&mut cold, &answers, DraftPolicy::Off);
+        assert_eq!(got.tokens, plain.tokens, "turn {turn}");
+        assert_eq!(got.usage.cached > 0, turn > 0, "turn {turn}");
+        if out_of_memory == Some("target_verify_oom") {
+            assert_eq!((got.usage.drafted, got.usage.accepted), (2, 0), "turn {turn}");
+        } else if draft == DraftPolicy::Off || out_of_memory.is_some() {
+            assert_eq!(got.usage.drafted, 0, "turn {turn}");
+        } else {
+            let mut cold_session = make_cpu_session(Arc::clone(&store));
+            let mut cold = host(&mut cold_session, &cfg);
+            ask(&mut cold, &answers, draft);
+            assert!(got.usage.drafted > 0, "turn {turn}");
+            assert_eq!(proposed, cold.draft_proposals_log(), "turn {turn}");
+        }
+        answers.push(got.text);
+    }
+}
+
+#[test]
 fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_atomic_commit() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use strassen::ComputeHost;
@@ -3088,8 +3171,11 @@ fn codex_and_claude_generation_core_controls_schema_think_split_kernel_capacity_
             impl LlmLogitFilter for ForcedSeqFilter {
                 fn mask_logits(&mut self, logits: &mut [f32]) -> AuthorResult<()> {
                     let target = self.ids[self.step.min(self.ids.len() - 1)] as usize;
+                    // Only takes away, as a filter does: the schema must pick from what is left, not from its own favorite.
                     for (i, v) in logits.iter_mut().enumerate() {
-                        *v = if i == target { 10.0 } else { f32::NEG_INFINITY };
+                        if i != target {
+                            *v = f32::NEG_INFINITY;
+                        }
                     }
                     Ok(())
                 }

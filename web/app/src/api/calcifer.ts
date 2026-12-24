@@ -2708,6 +2708,15 @@ fingerprint: string,
 source: string, plan: { [key in string]: JsonValue }, };
 
 /**
+ * A chat's question: its words as its box said them, and the files it mentions, by hash, in order.
+ */
+export type Question = { text: string,
+/**
+ * Its text is longer than a read of the project says: this is how it begins, and its version's `fields` hold all of it.
+ */
+cut?: boolean, files?: Array<string>, };
+
+/**
  * One thing a project has to do: running, with its run's number once it has one, else queued.
  */
 export type Queued = { name: string, running: boolean, run?: number | null,
@@ -3398,9 +3407,13 @@ hub?: string,
  */
 approve?: boolean,
 /**
- * Pick up from here: one box's new take goes on from this take's frame.
+ * Pick up from here: one box's new take goes on from this take's frame, or a chat's from this answer (its frame is nothing).
  */
 pickup?: Pickup | null,
+/**
+ * What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
+ */
+question?: string | null,
 /**
  * Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
  */
@@ -3624,7 +3637,15 @@ preparing?: boolean, };
  * until its turn, then sent, with its run once that has a number (cl-945). One that fails is gone: its failure is its asset's, said
  * once as it happens (cl-1070).
  */
-export type TakeNow = { id: string, queued?: boolean, run?: number | null, };
+export type TakeNow = { id: string, queued?: boolean, run?: number | null,
+/**
+ * A chat's: the question it answers.
+ */
+asked?: Question | null,
+/**
+ * A chat's: the id of the answer it goes on from. None: it opens a conversation.
+ */
+after?: string | null, };
 
 /**
  * Bytes make_room took of one class (F, O, S, N, D, W, P).
@@ -4128,6 +4149,14 @@ id?: string, prefix: string,
  * The take it picked up from.
  */
 pickup?: Pickup | null,
+/**
+ * A chat's: the question it answers.
+ */
+asked?: Question | null,
+/**
+ * A chat's: the id of the answer it goes on from. None: it opens a conversation.
+ */
+after?: string | null,
 /**
  * The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
  */
