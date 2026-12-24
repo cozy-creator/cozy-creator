@@ -169,6 +169,9 @@ pub struct Asked {
     /// What it added to the walk; 0 with `joined` is no new work.
     #[serde(default)]
     pub added: u32,
+    /// The takes that answer it, by id: those it added, and those going already that it joined (`Runs::join`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<String>,
     /// What it added, each with what is ahead of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedNow>,
@@ -1343,6 +1346,9 @@ pub struct Runs {
     /// The new version is approved when it lands; only with `n` 1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub approve: bool,
+    /// A take already rendering that is what this asks for answers it, in place of a new one (`cozy render`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join: bool,
     /// Pick up from here: one box's new take goes on from this take's frame, or a chat's from this answer (its frame is nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pickup: Option<Pickup>,
@@ -1362,7 +1368,7 @@ pub struct Runs {
     /// With `on` `new[:sku]`, the price its asker agreed to (`POST /v1/projects/{id}/render-quotes`): one rental for all it sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreed: Option<crate::calcifer::Agreed>,
-    /// Per-render prompt enhancer override (`"auto"`, `"native"`, `"qwen4"`, `"off"`, or explicit model ref; Owner decision 2026-12-18).
+    /// This render's prompt enhancer (`"auto"`, `"native"`, `"qwen4"` or `"off"`; Owner decision 2026-12-18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
     /// Shorthand per-render opt-out of automatic prompt enhancement (`--no-enhance` / `--raw`; Owner decision 2026-12-18).

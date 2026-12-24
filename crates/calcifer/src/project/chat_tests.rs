@@ -49,8 +49,8 @@ pub(super) fn turn(id: u8, number: u32, after: Option<u8>, question: &str) -> Ve
 pub(super) fn sent(project: &Project, version: Version, approve: bool) -> String {
     let key = version.id.clone();
     let pending = Pending {
-        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42, approve,
-        words: Some("text".into()), target: folder::Target::default(), waited: true, verify_plan: false, stopped: false, take: None,
+        kind: "text".into(), job: String::new(), ask: String::new(), asset: "chat".into(), version, run: 42,
+        take: Some(Box::new(folder::Take { approve, ..Default::default() })), words: Some("text".into()), target: folder::Target::default(), stopped: false,
     };
     project.folder.update_walk(|walk| drop(walk.pending.insert(key.clone(), pending.clone()))).unwrap();
     key
@@ -281,9 +281,6 @@ fn an_earlier_response_is_its_own_projects() {
 async fn response_in_its_project() {
     let root = tempfile::tempdir().unwrap();
     let (api, project) = chat_in(root.path(), json!({})).await;
-    // Sent to this computer, it would hold the one store of the home while other tests want it.
-    super::plain_tests::rental(&api, root.path());
-    project.folder.set_machines(&["rental".into()]).unwrap();
     let mine = project.id.clone();
     drop(project);
     let other = {
@@ -474,7 +471,7 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
         let key = sent(&project, Version { id: take.key.clone(), ..turn(number, u32::from(number), None, question) }, false);
         project.folder.update_walk(|walk| {
             let pending = walk.pending.get_mut(&key).unwrap();
-            (pending.run, pending.ask, pending.take, pending.stopped) = (0, ask.to_owned(), Some(take.clone()), stopped);
+            (pending.run, pending.ask, pending.take, pending.stopped) = (0, ask.to_owned(), Some(Box::new(take.clone())), stopped);
             walk.walk.numbered.insert("chat".into(), pending.version.number);
             let mine = walk.walk.asks.iter_mut().find(|mine| mine.id == ask).unwrap();
             mine.sent.insert("chat".into());

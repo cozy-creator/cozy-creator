@@ -590,7 +590,11 @@ fn its_model_reads_what_each_call_did() {
         assert!(!json!(said).to_string().contains(&chat.root.path().display().to_string()));
 
         // Deleted, a box says what went with it, and undo brings its picture back too.
-        let looks = async || chat.calls("look_at", json!({"name": "sky"}), None).await;
+        let looks = async || {
+            let (status, shown) = chat.calls("look_at", json!({"name": "sky"}), None).await;
+            // How large it is comes a moment later.
+            (status, shown["file"].clone())
+        };
         let (before, held) = (looks().await, chat.boxes());
         assert_eq!(before.0, 200, "{before:?}");
         let (status, gone) = chat.calls("delete_box", json!({"name": "sky"}), None).await;

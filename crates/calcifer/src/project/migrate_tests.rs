@@ -666,13 +666,10 @@ async fn takes_and_queued_renders_keep_what_ran() {
             asset: "cello".into(),
             version,
             run: 0,
-            approve: false,
+            take: None,
             words: None,
             target: Default::default(),
-            waited: false,
-            verify_plan: false,
             stopped: false,
-            take: None,
         });
     }).unwrap();
 

@@ -10,7 +10,6 @@ use std::{
 };
 
 use api::{
-    canonical_prompt::EnhancerMode,
     calcifer::{
         node::{self, Applied, Apply, Changed, Conflict, Outcome, Said},
         project::{AssetPatch, Card, NewAsset, Splice},
@@ -205,10 +204,6 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 other => told.error(path, format!("collapsed is true or false, not {other}")),
             },
             REWRITER => match format::rewriter_choice(Some(value)) {
-                // A render would leave a word it doesn't know to Settings, and rewrite the prompt.
-                Ok(Some(word)) if EnhancerMode::parse_lenient(&word).is_none() => {
-                    told.error(path, format!("rewriter is off, qwen4, native or null, not {value}: off sends the prompt as you wrote it"));
-                }
                 Ok(choice) => wrote.rewriter = FieldPresence::from_option(choice),
                 Err(why) => told.error(path, why.into_message()),
             },

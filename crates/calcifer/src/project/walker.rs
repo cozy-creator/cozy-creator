@@ -3,7 +3,7 @@
 //! already on its way. Most jobs are one-offs running side by side, and assets come and go while they do. It reads a project only through
 //! `Frozen`, so neither its format nor where its versions are kept reach this. Nothing here walks the project per event: an event touches
 //! its job's readers, and a job's turn looks only at what it reads.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use super::graph::name_key;
 
@@ -15,12 +15,8 @@ pub(crate) struct Node {
     pub spec: String,
     /// What it reads, each before it in `Frozen::order`.
     pub reads: Vec<usize>,
-    /// Something makes it.
-    pub makes: bool,
     /// Calcifer makes it, free, with no machine, from what it reads has now.
     pub free: bool,
-    /// Its state is a file the text names, and nothing moves it.
-    pub pinned: bool,
     /// It makes a shot.
     pub shot: bool,
     /// What it makes is a video.
@@ -96,6 +92,8 @@ pub(crate) struct Named {
     pub key: String,
     pub asset: String,
     pub approve: bool,
+    /// The keys of the takes it is to read, of this render or going already (`folder::Take::reads`).
+    pub reads: BTreeSet<String>,
 }
 
 /// What a render owes as it stands: what it asked, less what it has sent.
@@ -200,8 +198,8 @@ impl Graph {
         id
     }
 
-    /// Render `ask`: a job for each take it names, each waiting for this render's takes of what it reads. A box it doesn't name is read as
-    /// it is: its approved version, else its newest.
+    /// Render `ask`: a job for each take it names, each waiting for those it is to read that haven't ended (`Named::reads`). Any other box is
+    /// read as it is: its approved version, else its newest.
     pub(crate) fn add(&mut self, ask: &str, frozen: &mut dyn Frozen, asked: &Asked) -> Vec<usize> {
         let nodes: Vec<Node> = frozen.nodes().to_vec();
         let order: Vec<usize> = frozen.order().to_vec();
@@ -212,21 +210,16 @@ impl Graph {
                 taken[i].push(take);
             }
         }
-        // What a reader of each node waits for in this render: its takes here, unless it's approved and none of them approves. A node with
-        // no operation (words, a file) passes on what it reads.
         let base = self.jobs.len() as u64 + 1;
-        let mut through: Vec<Vec<usize>> = vec![vec![]; nodes.len()];
         let mut made = vec![];
         for (place, &i) in order.iter().enumerate() {
             let node = &nodes[i];
-            let up = merged(node.reads.iter().map(|&read| &through[read]));
-            let mut own = vec![];
             for take in &taken[i] {
                 // Already going, as what a walker before this one sent.
                 if self.by_key.contains_key(&take.key) {
                     continue;
                 }
-                own.push(self.make(Job {
+                made.push(self.make(Job {
                     key: take.key.clone(),
                     ask: ask.to_owned(),
                     node: i,
@@ -238,22 +231,12 @@ impl Graph {
                     video: node.video,
                     approve: take.approve,
                     rank: base + place as u64,
-                    needs: up.clone(),
+                    needs: take.reads.iter().filter_map(|key| self.id(key)).collect(),
                     unmet: 0,
                     readers: vec![],
                     canceled: false,
                 }));
             }
-            made.extend(own.iter().copied());
-            // Going already, of this render, as what a walker before this one sent.
-            let going = self.open.get(&name_key(&node.name)).into_iter().flatten().copied().filter(|&id| self.jobs[id].ask == ask && self.jobs[id].state == State::Going);
-            own.extend(going);
-            let approving = own.iter().any(|&id| self.jobs[id].approve);
-            through[i] = match (own.is_empty(), node.pinned && !approving) {
-                (true, _) if !node.makes => up,
-                (true, _) | (false, true) => vec![],
-                (false, false) => own,
-            };
         }
         for &id in &made {
             self.linked(id);
@@ -437,15 +420,4 @@ const OWED: &str = "project-";
 /// Whether a run's key is a walk's: the run of a take.
 pub(crate) fn is_owed_key(key: &str) -> bool {
     key.starts_with(OWED)
-}
-
-fn merged<'a>(lists: impl Iterator<Item = &'a Vec<usize>>) -> Vec<usize> {
-    let mut all = vec![];
-    let mut seen = HashSet::new();
-    for &id in lists.flatten() {
-        if seen.insert(id) {
-            all.push(id);
-        }
-    }
-    all
 }
