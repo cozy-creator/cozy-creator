@@ -50,98 +50,13 @@ pub mod runner;
 pub mod story;
 pub mod video_vae;
 
-pub use plugin::{
-    MINIMAX_H3_PLUGIN_SPEC, MinimaxH3Inputs, MinimaxH3InputsFields, TAP_AUDIO_LATENT_FINAL,
-    TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_V_STEP0, TAP_V_STEP4_SPARSE,
-    TAP_VIDEO_FRAMES, video_package,
-};
-pub use plugin_image::{
-    H3_IMAGE_OUTPAINT_BLEND, H3_IMAGE_OUTPAINT_STRATEGY, MinimaxH3ImageInputs,
-    NormalizedMinimaxH3ImageRequest, image_package,
-};
-pub use plugin_p_h3::{
-    NormalizedPH3ImageRequest, PH3_IMAGE_OUTPAINT_BLEND, PH3_IMAGE_OUTPAINT_STRATEGY,
-    PH3ImageGenerateInputs, p_h3_image_package, p_h3_image_taps,
-};
-pub use plugin_video_exec::MinimaxH3Checkpoints;
-pub use plugin_video_req::{
-    H3LoraRequest, H3ReferenceInput, MediaSource, MinimaxH3PreparedRequest, MinimaxH3Request,
-    MinimaxH3UpscaleRequest, OrbitRequest,
-};
-
-pub use continuation::{
-    AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, CONTEXT_SCHEMA, Carry,
-    ContinuationPlan, DeliveredFrames, MAX_CONTEXT_BYTES, Rational, RenderProvenance, RetakePlan,
-    align_context_rows, detect_shot_changes, export_context, unprotect_carried,
-};
 pub use image_h3::{
-    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_DEFAULT_REF, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES,
-    H3_IMAGE_NOISE_AUG, H3_IMAGE_SIGMAS, H3_IMAGE_STEPS, H3ImagePackedLayout, H3ImagePeAssets,
-    H3ImagePePromptLoader, H3ImageRngDraws, MinimaxH3ImageConfig, MinimaxH3ImageModel,
-    bound_short_edge, build_h3_image_packed_layout, build_h3_image_packed_layout_with_offsets,
-    draw_h3_image_rng, forward_h3_image_dit_step, h3_image_adaln_table_layout,
-    h3_image_dit_weight_manifest, h3_image_sigmas_f32, h3_image_step_timesteps, h3_image_timesteps,
-    load_checkpoint_h3_image_pe_assets, looks_like_minimax_h3_image_component,
-    pack_h3_image_latents, reference_latent_grid, register_global_llm_prompt_loaders,
-    register_llm_prompt_loaders, unpatchify_h3_image_rows,
+    MinimaxH3ImageModel, looks_like_minimax_h3_image_component, register_global_llm_prompt_loaders,
 };
-pub use orbit::{
-    ORBIT_DURATION_S, ORBIT_GENERATED_FRAMES, ORBIT_KEYFRAME_INTERVAL, ORBIT_LOOP_FRAMES,
-    ORBIT_LORA_REF, ORBIT_TRIGGER, OrbitBackdrop, OrbitBridgedLoopPlan, OrbitLoopMode,
-    OrbitMetadata, OrbitMilestone, OrbitOrchestrationPlan, OrbitPinnedLoopPlan,
-    bridged_frame_picks, build_orbit_bridge_prompt, build_orbit_caption, classify_backdrop,
-    compute_seam_psnr_db, extract_orbit_extra_words, orbit_metadata_json, orbit_milestones,
-    orbit_mp4_config, plan_bridged_loop, plan_orbit_turn, plan_pinned_loop,
-};
-pub use p_h3_image::{
-    PH3_IMAGE_AUDIO_CHANNELS, PH3_IMAGE_AUDIO_LATENTS, PH3_IMAGE_DEFAULT_MEGAPIXELS,
-    PH3_IMAGE_DEFAULT_REF, PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
-    PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS, PH3_IMAGE_DUMMY_AUDIO_ROWS, PH3_IMAGE_GRID,
-    PH3_IMAGE_MAX_PICTURES, PH3_IMAGE_SHIFT, PH3_IMAGE_SIGMAS, PH3_IMAGE_STEPS,
-    PH3_IMAGE_TEXT_LAYERS, PH3_IMAGE_UPSCALE_PROMPT, PH3_UPSAMPLER_EDIT_MAX_TOKENS,
-    PH3_UPSAMPLER_IMAGE_PIXELS, PH3_UPSAMPLER_MEDIA_MARKER, PH3_UPSAMPLER_STOP_TOKENS,
-    PH3_UPSAMPLER_T2I_MAX_TOKENS, PH3_UPSAMPLER_TEMPERATURE, PH3_UPSAMPLER_TOP_P, PH3ImageConfig,
-    PH3ImageModel, PH3ImagePackedLayout, PH3ImageRngDraws, TextConnector, TextConnectorConfig,
-    build_ph3_image_packed_layout, build_ph3_image_packed_layout_with_offsets, draw_ph3_image_rng, finalize_ph3_image_latents,
-    format_ph3_upsampler_prompt, is_ph3_edit_prompt, looks_like_ph3_text_connector_component,
-    pack_ph3_image_latents, parse_ph3_upsampler_answer, ph3_image_adaln_table_layout,
-    ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps,
-    ph3_upsampler_aspect_ratio_label, ph3_upscale_first_step, ph3_upscale_noise_start,
-    size_at_area, size_in_range,
-};
-pub use pdd::{
-    AdalnPrunedHostTables, AdalnTableLayout, H3_PDD8_DEFAULT_REF, H3_PDD8_HEAD_ROW_CHUNK,
-    H3_PDD8_LORA_RANK, H3_PDD8_LORA_ROW_CHUNK, Pdd8Schedule, Pdd8TurboOverlay, PddOutputHeadBank,
-    PddOutputHeads,
-};
-pub use plates::{
-    H3_ORB360_DEFAULT_REF, H3_ORB360_TRIGGER, H3AdalnCurveDelta, H3AdapterKind, H3AdapterStack,
-    H3LoadedAdapter, H3LokrLayer, Orb360Spec, PlateMode, PlateSpec, inject_plate_trigger,
-    inject_prompt_trigger, load_h3_adapter_safetensors, load_h3_adapter_safetensors_prefixed,
-    plate_mode_registry,
-};
-pub use ref2va::{
-    AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
-    H3_MAX_AUDIO_REFERENCES, H3_MAX_IMAGE_REFERENCES, H3_MAX_REFERENCES, H3_MAX_VIDEO_REFERENCES,
-    QwenPresentation, QwenPresentationSegment, QwenRefSpec, RefKind, RefLayoutEntry,
-    RefPolicyFacts, Ref2VaPackedPlan, StepTimestepPlan, VisualConditionLatent,
-    build_ref2va_qwen_presentation, build_row_timesteps, clip_size, motion_size,
-    pack_ref2va_noised_latents, validate_reference_policy,
-};
-pub use regenerate::{
-    H3_LATENT_UPSCALER_DEFAULT_REF, H3_LATENT_UPSCALER_MAX_SCALE, H3_REGENERATE_2K_DEFAULT_REF,
-    H3_REGENERATE_OVERLAP, H3_REGENERATE_WINDOW_ROWS, LatentResizer3DConfig, Regenerate2kPlan,
-    RegeneratePreset, RegenerateResolution, TemporalWindow, blend_temporal_windows,
-    forward_latent_resizer_3d,
-};
-pub use runner::{
-    H3BlockProgress, forward_h3_dit_blocks, forward_h3_token_refiner, forward_h3_video_dit_step,
-};
-pub use story::{
-    KEEP_LOOK_RETENTION, STORY_SECTIONS, STORY_TASKS, SegmentCall, SegmentCallOptions,
-    StoryReference, StoryReferenceKind, encoder_prompt, fl2va_text, name_key,
-    normalize_prompt_headers, segment_call, starts_with_section_header, unique_names,
-};
+pub use p_h3_image::{PH3ImageModel, looks_like_ph3_text_connector_component};
+pub use plugin::video_package;
+pub use plugin_image::image_package;
+pub use plugin_p_h3::p_h3_image_package;
 
 use serde::{Deserialize, Serialize};
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
@@ -338,16 +253,6 @@ pub enum MinimaxH3Variant {
 }
 
 impl MinimaxH3Variant {
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "fl2va" | "t2va" | "transformer" | "base" => Ok(Self::Fl2va),
-            "ref2va" | "ref" | "transformer_ref" => Ok(Self::Ref2va),
-            other => Err(MinimaxH3Error::Config(format!(
-                "unknown MiniMax-H3 variant {other:?}; expected fl2va|ref2va"
-            ))),
-        }
-    }
-
     pub fn component_name(self) -> &'static str {
         match self {
             Self::Ref2va => "transformer_ref",
@@ -1257,44 +1162,6 @@ impl MinimaxH3Scheduler {
         self.timesteps.len()
     }
 
-    /// Exact data-ward rectified-flow Euler step matching `MiniMaxH3Scheduler.step`:
-    /// - `denoised = sample + (1 - timestep) * model_output`
-    /// - `ratio = sigma_next / sigma`
-    /// - `prev_sample = ratio * sample + (1 - ratio) * denoised`
-    pub fn step_slice(
-        &self,
-        step_index: usize,
-        sample: &mut [f32],
-        model_output: &[f32],
-    ) -> Result<()> {
-        if step_index >= self.timesteps.len() {
-            return Err(MinimaxH3Error::Schedule(format!(
-                "step_index {step_index} out of bounds for {} evaluations",
-                self.timesteps.len()
-            )));
-        }
-        if sample.len() != model_output.len() {
-            return Err(MinimaxH3Error::Schedule(format!(
-                "sample len ({}) != model_output len ({})",
-                sample.len(),
-                model_output.len()
-            )));
-        }
-        let sigma = self.sigmas[step_index];
-        if sigma <= 0.0 {
-            return Ok(());
-        }
-        let sigma_from_t = 1.0_f32 - self.timesteps[step_index];
-        let sigma_next = self.sigmas[step_index + 1];
-        let ratio = sigma_next / sigma;
-        let one_minus_ratio = 1.0_f32 - ratio;
-        for (x, &v) in sample.iter_mut().zip(model_output.iter()) {
-            let denoised = *x + sigma_from_t * v;
-            *x = ratio * (*x) + one_minus_ratio * denoised;
-        }
-        Ok(())
-    }
-
     /// Rectified-flow forward noising (`x_t = t * x_0 + (1 - t) * noise`), used for keyframe
     /// `noise_aug = 0.999` conditioning.
     pub fn scale_noise(clean: &[f32], noise: &[f32], timestep: f32) -> Result<Vec<f32>> {
@@ -1312,30 +1179,6 @@ impl MinimaxH3Scheduler {
             .map(|(&x0, &eps)| timestep * x0 + one_minus_t * eps)
             .collect())
     }
-}
-
-/// Compile-time-safe named-field classifier-free guidance blend on host F32 slices:
-/// `out[i] = uncond[i] + scale * (cond[i] - uncond[i])`, backed directly by
-/// [`strassen::toolkit::diffusion::cfg_blend_slice_f32`].
-pub fn apply_cfg_named(args: strassen::toolkit::diffusion::CfgArgs<'_, [f32]>) -> Result<Vec<f32>> {
-    let mut out = vec![0.0_f32; args.cond.len()];
-    strassen::toolkit::diffusion::cfg_blend_slice_f32(args, &mut out)
-        .map_err(|e| MinimaxH3Error::Schedule(e.to_string()))?;
-    Ok(out)
-}
-
-/// Optional classifier-free guidance blend (`uncond + guidance_scale * (cond - uncond)`).
-/// Official MiniMax-H3 checkpoints are guidance-distilled (`guidance_scale == 1.0`), so production
-/// runs execute a single forward pass per step.
-///
-/// Delegates to [`apply_cfg_named`] with explicit named `CfgArgs { cond, uncond, scale }` so
-/// positional `(cond, uncond)` ordering is guaranteed consistent with `strassen::toolkit::diffusion`.
-pub fn apply_cfg(cond: &[f32], uncond: &[f32], guidance_scale: f32) -> Result<Vec<f32>> {
-    apply_cfg_named(strassen::toolkit::diffusion::CfgArgs {
-        cond,
-        uncond,
-        scale: guidance_scale,
-    })
 }
 
 /// Paired video (`shift = 12.0`) and audio (`shift = 3.0`) MiniMax-H3 schedules.
@@ -1386,7 +1229,7 @@ impl H3DualSchedule {
     /// Build the exact Open-H3-Regenerate-2K refine schedule from a [`Regenerate2kPlan`]:
     /// video walks `plan.sigmas` / `plan.video_timesteps`, while clean silent audio is held fixed
     /// at `t = 1.0` (`sigma = 0.0`, `dt = 0.0`).
-    pub fn regenerate_2k(plan: &Regenerate2kPlan) -> Result<Self> {
+    pub fn regenerate_2k(plan: &crate::regenerate::Regenerate2kPlan) -> Result<Self> {
         let steps = plan.num_steps();
         let video = MinimaxH3Scheduler::from_explicit(
             plan.shift as f32,
@@ -1408,7 +1251,10 @@ impl H3DualSchedule {
 
     /// Build a single-step Regenerate-2K refine schedule for step `step_idx` (used when refining
     /// multi-window clips with temporal velocity blending between steps).
-    pub fn regenerate_2k_step(plan: &Regenerate2kPlan, step_idx: usize) -> Result<Self> {
+    pub fn regenerate_2k_step(
+        plan: &crate::regenerate::Regenerate2kPlan,
+        step_idx: usize,
+    ) -> Result<Self> {
         let steps = plan.num_steps();
         if step_idx >= steps {
             return Err(MinimaxH3Error::Schedule(format!(
@@ -1439,34 +1285,6 @@ impl H3DualSchedule {
             .num_evaluations()
             .min(self.audio.num_evaluations())
     }
-}
-
-/// Exact PDD head-fusion weighting matrix `[num_steps / block_size, num_steps]` matching
-/// `packages/minimax-h3/minimax_h3/preparation/turbo.py::pdd_head_plan`.
-pub fn pdd_head_plan(shift: f64, num_steps: usize, block_size: usize) -> Result<Vec<Vec<f64>>> {
-    if num_steps == 0 || block_size == 0 || !num_steps.is_multiple_of(block_size) {
-        return Err(MinimaxH3Error::Schedule(format!(
-            "PDD grid ({num_steps}) must be a positive multiple of block_size ({block_size})"
-        )));
-    }
-    let grid: Vec<f64> = (0..=num_steps)
-        .map(|i| {
-            let sigma = 1.0 - (i as f64) / (num_steps as f64);
-            1.0 - shift * sigma / (1.0 + (shift - 1.0) * sigma)
-        })
-        .collect();
-    let diffs: Vec<f64> = grid.windows(2).map(|w| w[1] - w[0]).collect();
-    let blocks = num_steps / block_size;
-    let mut plan = vec![vec![0.0_f64; num_steps]; blocks];
-    for (b, row) in plan.iter_mut().enumerate() {
-        let start = b * block_size;
-        let end = start + block_size;
-        let span_sum: f64 = diffs[start..end].iter().sum();
-        for i in start..end {
-            row[i] = diffs[i] / span_sum;
-        }
-    }
-    Ok(plan)
 }
 
 // ============================================================================
@@ -1530,130 +1348,6 @@ pub fn h3_block_is_exact_layer(
 }
 
 // ============================================================================
-// Low-VRAM Activation Striping Configuration & Accounting
-// ============================================================================
-
-/// Hard ceiling (`2.5 GiB`) for peak simultaneous live DiT activations in algorithmic low-VRAM
-/// striped mode (`cr-408` Finding #15), guaranteeing `>= 3.5 GiB` headroom for streamed weights,
-/// VAE tiles, and runtime overhead under a 6 GiB VRAM cap.
-pub const H3_LOW_VRAM_ACTIVATION_CAP_BYTES: u64 = 5 * (1u64 << 29);
-
-/// Tighter preferred ceiling (`1.75 GiB`) for peak simultaneous live DiT activations under a
-/// `<= 6.5 GiB` VRAM cap so 15s 768p runs reserve ample headroom for CUDA/cuBLAS/cuDNN baseline
-/// overhead, GPU memory pool safety slack, VMM scratch growth cushion, and double-buffered DiT blocks.
-pub const H3_TIGHT_6G_ACTIVATION_CAP_BYTES: u64 = 1792 * 1024 * 1024;
-
-/// Configuration for algorithmic low-VRAM DiT activation striping/tiling (`cr-408` Finding #15):
-/// - **Head-group striped K/V** (`head_group_size` heads materialized at a time instead of all 56);
-/// - **Query-chunked attention** (`query_chunk_tokens` query rows per native SDPA call);
-/// - **Host-staged `attn_out`** (`host_stage_attn_out == true` eliminates the full `1.458 GiB`
-///   device `attn_out` buffer during attention, streaming `[ffn_chunk, inner]` slices back during
-///   Phase 2);
-/// - **Chunked `to_out` + SwiGLU FFN** (`ffn_chunk_tokens` rows updated in-place on `packed_hidden`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct H3ActivationStripeConfig {
-    pub query_chunk_tokens: usize,
-    pub head_group_size: usize,
-    pub ffn_chunk_tokens: usize,
-    pub host_stage_attn_out: bool,
-}
-
-impl H3ActivationStripeConfig {
-    /// Validate that striping parameters are strictly positive and within `num_heads`.
-    pub fn validate(&self, num_heads: usize) -> Result<()> {
-        if self.query_chunk_tokens == 0 {
-            return Err(MinimaxH3Error::Config(
-                "H3ActivationStripeConfig::query_chunk_tokens must be >= 1".into(),
-            ));
-        }
-        if self.ffn_chunk_tokens == 0 {
-            return Err(MinimaxH3Error::Config(
-                "H3ActivationStripeConfig::ffn_chunk_tokens must be >= 1".into(),
-            ));
-        }
-        if self.head_group_size == 0 || self.head_group_size > num_heads.max(1) {
-            return Err(MinimaxH3Error::Config(format!(
-                "H3ActivationStripeConfig::head_group_size ({}) must be in 1..={}",
-                self.head_group_size,
-                num_heads.max(1)
-            )));
-        }
-        Ok(())
-    }
-
-    /// Number of sequential head groups needed to cover `num_heads` attention heads.
-    #[inline]
-    pub fn num_head_groups(&self, num_heads: usize) -> usize {
-        num_heads.div_ceil(self.head_group_size.max(1))
-    }
-}
-
-/// Exact Sol block-sparse attention device workspace bytes matching
-/// `crates/strassen-kernels/csrc/custom/attention_common.cuh::compute_workspace_layout`
-/// (`sparse_mode = 1`, 256-byte aligned sub-buffers).
-pub fn estimate_sol_sparse_workspace_bytes(
-    batch: u64,
-    heads: u64,
-    seq_q: u64,
-    seq_k: u64,
-    head_dim: u64,
-) -> u64 {
-    if batch == 0 || heads == 0 || seq_q == 0 || seq_k == 0 || head_dim == 0 {
-        return 0;
-    }
-    let align = |n: u64| n.saturating_add(255) & !255u64;
-    let q_cta = seq_q.div_ceil(128);
-    let q_blk = seq_q.div_ceil(64);
-    let k_blk = seq_k.div_ceil(64);
-    let k_words = k_blk.div_ceil(32);
-    let v_chunks = seq_k.div_ceil(512);
-    let sq_pad = q_cta.saturating_mul(128);
-    let sk_pad = k_blk.saturating_mul(64);
-    let bh = batch.saturating_mul(heads);
-    let parts = [
-        bh.saturating_mul(head_dim).saturating_mul(8),                  // k_sum (i64)
-        bh.saturating_mul(sq_pad).saturating_mul(head_dim),             // q_i8
-        bh.saturating_mul(sk_pad).saturating_mul(head_dim),             // k_i8
-        bh.saturating_mul(q_cta.saturating_mul(8)).saturating_mul(4),   // q_scale
-        bh.saturating_mul(k_blk).saturating_mul(4),                     // k_scale
-        bh.saturating_mul(v_chunks).saturating_mul(head_dim).saturating_mul(4), // v_amax_partial
-        bh.saturating_mul(head_dim).saturating_mul(sk_pad),             // v_i8_t
-        bh.saturating_mul(head_dim).saturating_mul(4),                  // v_scale
-        bh.saturating_mul(q_blk).saturating_mul(head_dim).saturating_mul(2), // q_c
-        bh.saturating_mul(k_blk).saturating_mul(head_dim).saturating_mul(2), // k_c
-        bh.saturating_mul(k_blk).saturating_mul(head_dim).saturating_mul(2), // v_m
-        bh.saturating_mul(q_blk).saturating_mul(4),                     // thresh
-        bh.saturating_mul(q_cta).saturating_mul(4),                     // exact_counts
-        bh.saturating_mul(q_cta).saturating_mul(k_blk).saturating_mul(4), // exact_indices
-        bh.saturating_mul(q_cta).saturating_mul(k_words).saturating_mul(4), // exact_bitmask
-    ];
-    parts.into_iter().fold(0u64, |off, sz| align(off.saturating_add(sz)))
-}
-
-/// Exact per-sub-phase live device tensor and host-staging byte accounting for [`H3ActivationStripeConfig`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct H3StripedActivationBreakdown {
-    pub packed_hidden_bytes: u64,
-    pub kv_group_bytes: u64,
-    pub kv_proj_chunk_bytes: u64,
-    pub q_sdpa_chunk_bytes: u64,
-    pub ffn_phase_chunk_bytes: u64,
-    pub device_attn_out_bytes: u64,
-    pub workspace_bytes: u64,
-    pub sol_workspace_bytes: u64,
-    pub kv_phase_peak_bytes: u64,
-    pub sdpa_phase_peak_bytes: u64,
-    pub sparse_phase_peak_bytes: u64,
-    pub ffn_phase_peak_bytes: u64,
-    pub peak_live_bytes: u64,
-    /// Peak simultaneous host RAM for 3× Q/K/V host staging (`3 * B * S * inner * 2` B).
-    pub host_staging_bytes: u64,
-    /// Host RAM for 1× output-only rechunked fallback (`1 * B * S * inner * 2` B).
-    pub host_output_only_staging_bytes: u64,
-    pub num_head_groups: usize,
-}
-
-// ============================================================================
 // Core MiniMaxH3Model Topology & `DitArchitecture` Implementation
 // ============================================================================
 
@@ -1706,257 +1400,6 @@ impl MinimaxH3Model {
     pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.manifest().to_expected_tensors()
     }
-
-    /// Estimate peak activation & scratch bytes for `total_tokens` with optional token-chunking
-    /// (`chunk_tokens`).
-    ///
-    /// Accurately tracks the two sequential block phases in `MinimaxH3Block::forward`:
-    /// - **Phase 2 (`attn`, inside `s.scope_mut`)**: `packed_hidden (S*H)` plus the full-sequence
-    ///   `q_full`/`k_full`/`v_full`/`attn_out` (`4*S*inner`) tensors remain simultaneously live
-    ///   (the current runner chunks `norm1`/`to_out` work buffers to `chunk*H` without yet striping
-    ///   `q_full`/`attn_out`), plus attention/quantization workspace.
-    /// - **Phase 3 (`ffn`, after `s_attn` rewinds Q/K/V/AttnOut)**: `packed_hidden (S*H)` plus
-    ///   chunked `n2`/`ff_out` (`2*ff_chunk*H`) and SwiGLU (`ff_chunk*3*FF`, `ff_chunk <= 8192`),
-    ///   plus workspace.
-    ///
-    /// Returns `max(attn_phase_bytes, ffn_phase_bytes)` so estimates never underreport below the
-    /// live 5-tensor attention peak (`2 * B * S * (4 * inner + H)`, e.g. `6.925 GiB` at 15s
-    /// `109,190` tokens before workspace and weights).
-    pub(crate) fn estimate_activation_bytes_chunked(
-        &self,
-        batch: u32,
-        total_tokens: usize,
-        chunk_tokens: Option<usize>,
-    ) -> u64 {
-        let b = u64::from(batch.max(1));
-        let s = total_tokens as u64;
-        let h = self.config.hidden_size;
-        let inner = self.config.attn_inner_dim();
-        let ff = self.config.ffn_dim;
-        let chunk = chunk_tokens.map_or(s, |c| (c as u64).clamp(1, s.max(1)));
-        let ff_chunk = chunk.min(8192);
-        let workspace_bytes = 48 * 1024 * 1024_u64;
-
-        // Phase 2 (`attn`): live `packed_hidden (S*H)` + `work_buf (chunk*H)` + full `Q/K/V/O (4*S*inner)`.
-        let attn_phase_bytes =
-            b * (s + chunk) * h * 2 + b * (4 * s) * inner * 2 + workspace_bytes;
-        // Phase 3 (`ffn`): after `s_attn` rewinds Q/K/V/O; `packed_hidden (S*H)` + `n2/ff_out (2*ff_chunk*H)` + `SwiGLU`.
-        let ffn_phase_bytes =
-            b * (s + 2 * ff_chunk) * h * 2 + b * ff_chunk * (3 * ff) * 2 + workspace_bytes;
-
-        attn_phase_bytes.max(ffn_phase_bytes)
-    }
-
-    /// Recommend an automatic activation `--chunk-tokens` size when VRAM is tight (`<= 8.5 GiB`)
-    /// and sequence length is long (`> 32k` tokens, e.g. 15s `109k` tokens).
-    pub fn recommended_chunk_tokens(
-        vram_budget_bytes: Option<u64>,
-        total_tokens: usize,
-    ) -> Option<usize> {
-        let budget = vram_budget_bytes?;
-        if total_tokens <= 32_768 {
-            return None;
-        }
-        const GIB: u64 = 1 << 30;
-        if budget <= 6 * GIB + 512 * (1 << 20) {
-            Some(2048)
-        } else if budget <= 8 * GIB + 512 * (1 << 20) {
-            Some(4096)
-        } else {
-            None
-        }
-    }
-
-    /// Exact live-device-tensor activation breakdown for the algorithmic low-VRAM striped DiT path
-    /// (head-group striped `K/V` + query-chunked SDPA + optional host-staged `attn_out` + chunked
-    /// `to_out`/SwiGLU FFN, `cr-408` Finding #15).
-    ///
-    /// Unlike the full-sequence attention path (`packed_hidden + q_full + k_full + v_full + attn_out`
-    /// = `6.925 GiB` on 15s `109,190` tokens), striped execution materializes at most ONE head group
-    /// (`head_group_size` heads out of `num_attention_heads`) of `K/V` at a time and chunks `Q`,
-    /// `to_out`, and `SwiGLU` projections — reducing 15s peak live activations from `~6.99 GiB`
-    /// down to `<= 2.5 GiB` (`~1.64–1.96 GiB` on 15s 768p; `<= 2.5 GiB` even on 15s 1080p!).
-    pub(crate) fn estimate_activation_breakdown_striped(
-        &self,
-        batch: u32,
-        total_tokens: usize,
-        stripe: H3ActivationStripeConfig,
-    ) -> H3StripedActivationBreakdown {
-        let b = u64::from(batch.max(1));
-        let s = total_tokens as u64;
-        let h = self.config.hidden_size;
-        let heads = self.config.num_attention_heads.max(1);
-        let hd = self.config.attention_head_dim;
-        let inner = self.config.attn_inner_dim();
-        let ff = self.config.ffn_dim;
-
-        let q_chunk = (stripe.query_chunk_tokens as u64).clamp(1, s.max(1));
-        let ffn_chunk = (stripe.ffn_chunk_tokens as u64).clamp(1, s.max(1)).min(8192);
-        let h_g = (stripe.head_group_size as u64).clamp(1, heads);
-        let group_dim = h_g * hd;
-        let sparse_h_g = (h_g / 2).max(1);
-        let dense_workspace_bytes = 48 * 1024 * 1024_u64;
-        let sol_workspace_bytes = estimate_sol_sparse_workspace_bytes(b, sparse_h_g, s, s, hd);
-        let workspace_bytes = sol_workspace_bytes.max(dense_workspace_bytes);
-
-        let packed_hidden_bytes = b * s * h * 2;
-        let device_attn_out_bytes = if stripe.host_stage_attn_out {
-            0
-        } else {
-            b * s * inner * 2
-        };
-        let host_output_only_staging_bytes = if stripe.host_stage_attn_out {
-            b * s * inner * 2
-        } else {
-            0
-        };
-        // Full-sequence host staging holds Q, K, and V simultaneously before group 0 releases K/V.
-        let host_staging_bytes = host_output_only_staging_bytes.saturating_mul(3);
-        let kv_group_bytes = b * 2 * s * group_dim * 2;
-        let kv_proj_chunk_bytes = b * q_chunk * (h + inner + group_dim) * 2;
-        let kv_phase_peak_bytes = packed_hidden_bytes
-            .saturating_add(device_attn_out_bytes)
-            .saturating_add(kv_group_bytes)
-            .saturating_add(kv_proj_chunk_bytes)
-            .saturating_add(dense_workspace_bytes);
-
-        let q_sdpa_chunk_bytes = b * q_chunk * (h + inner + 2 * group_dim) * 2;
-        let sdpa_phase_peak_bytes = packed_hidden_bytes
-            .saturating_add(device_attn_out_bytes)
-            .saturating_add(kv_group_bytes)
-            .saturating_add(q_sdpa_chunk_bytes)
-            .saturating_add(dense_workspace_bytes);
-
-        // Sol sparse phase (step >= 4): simultaneous full-seq q/k/v/o (`4 * S * sparse_h_g * hd`)
-        // plus exact Sol sparse workspace (note when `h_g == 1`, `sparse_h_g == 1` holds 4 tensors).
-        let sparse_phase_peak_bytes = packed_hidden_bytes
-            .saturating_add(device_attn_out_bytes)
-            .saturating_add(b * 4 * s * (sparse_h_g * hd) * 2)
-            .saturating_add(workspace_bytes);
-
-        let ffn_phase_chunk_bytes = b * ffn_chunk * (inner + 3 * h + 3 * ff) * 2;
-        let ffn_phase_peak_bytes = packed_hidden_bytes
-            .saturating_add(device_attn_out_bytes)
-            .saturating_add(ffn_phase_chunk_bytes)
-            .saturating_add(dense_workspace_bytes);
-
-        let peak_live_bytes = kv_phase_peak_bytes
-            .max(sdpa_phase_peak_bytes)
-            .max(sparse_phase_peak_bytes)
-            .max(ffn_phase_peak_bytes);
-
-        H3StripedActivationBreakdown {
-            packed_hidden_bytes,
-            kv_group_bytes,
-            kv_proj_chunk_bytes,
-            q_sdpa_chunk_bytes,
-            ffn_phase_chunk_bytes,
-            device_attn_out_bytes,
-            workspace_bytes,
-            sol_workspace_bytes,
-            kv_phase_peak_bytes,
-            sdpa_phase_peak_bytes,
-            sparse_phase_peak_bytes,
-            ffn_phase_peak_bytes,
-            peak_live_bytes,
-            host_staging_bytes,
-            host_output_only_staging_bytes,
-            num_head_groups: stripe.num_head_groups(heads as usize),
-        }
-    }
-
-    /// Peak simultaneous live device activation bytes under [`H3ActivationStripeConfig`].
-    pub(crate) fn estimate_activation_bytes_striped(
-        &self,
-        batch: u32,
-        total_tokens: usize,
-        stripe: H3ActivationStripeConfig,
-    ) -> u64 {
-        self.estimate_activation_breakdown_striped(batch, total_tokens, stripe)
-            .peak_live_bytes
-    }
-
-    /// Automatically recommend algorithmic low-VRAM activation striping when the full-sequence
-    /// chunked attention path would leave less than `3.5 GiB` of weight/VAE/runtime headroom under
-    /// `vram_budget_bytes` (e.g., 6 GiB or 8 GiB GPUs on 15s geometries).
-    ///
-    /// Under tight `<= 6.5 GiB` budgets, prefers a tighter `1.75 GiB` activation ceiling with
-    /// `<= 1024`-token chunks so `k_grp`/`v_grp` + scratch growth cushion leave generous headroom
-    /// for CUDA/cuBLAS/cuDNN baseline overhead and streamed DiT blocks, falling back to the
-    /// `2.5 GiB` ceiling only when `packed_hidden` itself exceeds `1.75 GiB` (e.g. unwindowed 1080p).
-    ///
-    /// Returns `None` whenever the full-speed fused CUDA Graph path already fits with ample
-    /// headroom (24–80+ GiB GPUs, or 5s clips on 8+ GiB GPUs) so high-VRAM throughput is untouched.
-    pub fn recommended_activation_striping(
-        &self,
-        vram_budget_bytes: Option<u64>,
-        total_tokens: usize,
-    ) -> Option<H3ActivationStripeConfig> {
-        let budget = vram_budget_bytes?;
-        if total_tokens == 0 {
-            return None;
-        }
-        const GIB: u64 = 1 << 30;
-        const MIB: u64 = 1 << 20;
-        const MIN_HEADROOM_FOR_UNSTRIPED: u64 = 3 * GIB + 512 * MIB;
-        let auto_chunk = Self::recommended_chunk_tokens(Some(budget), total_tokens);
-        let unstriped_peak = self.estimate_activation_bytes_chunked(1, total_tokens, auto_chunk);
-        if budget.saturating_sub(unstriped_peak) >= MIN_HEADROOM_FOR_UNSTRIPED {
-            return None;
-        }
-
-        let hard_cap = H3_LOW_VRAM_ACTIVATION_CAP_BYTES.min(budget / 2);
-        let (preferred_cap, chunk_candidates): (u64, &[usize]) = if budget <= 6 * GIB + 512 * MIB {
-            (H3_TIGHT_6G_ACTIVATION_CAP_BYTES.min(hard_cap), &[1024, 512, 256])
-        } else if budget <= 8 * GIB + 512 * MIB {
-            ((2 * GIB).min(hard_cap), &[1024, 512, 256])
-        } else {
-            (hard_cap, &[2048, 1024, 512, 256])
-        };
-
-        let heads = (self.config.num_attention_heads as usize).max(1);
-        let mut head_candidates: Vec<usize> = (1..=heads / 2)
-            .rev()
-            .filter(|&d| heads.is_multiple_of(d))
-            .collect();
-        if !head_candidates.contains(&1) {
-            head_candidates.push(1);
-        }
-
-        let caps = if preferred_cap < hard_cap {
-            [preferred_cap, hard_cap]
-        } else {
-            [hard_cap, hard_cap]
-        };
-        for target_peak in caps {
-            for &chunk in chunk_candidates {
-                let eff_chunk = chunk.min(total_tokens.max(1));
-                for &h_g in &head_candidates {
-                    let candidate = H3ActivationStripeConfig {
-                        query_chunk_tokens: eff_chunk,
-                        head_group_size: h_g,
-                        ffn_chunk_tokens: eff_chunk,
-                        host_stage_attn_out: true,
-                    };
-                    if self.estimate_activation_bytes_striped(1, total_tokens, candidate)
-                        <= target_peak
-                    {
-                        return Some(candidate);
-                    }
-                }
-            }
-            if preferred_cap == hard_cap {
-                break;
-            }
-        }
-
-        Some(H3ActivationStripeConfig {
-            query_chunk_tokens: 256.min(total_tokens.max(1)),
-            head_group_size: 1,
-            ffn_chunk_tokens: 256.min(total_tokens.max(1)),
-            host_stage_attn_out: true,
-        })
-    }
 }
 
 /// Implement `strassen`'s [`DitArchitecture`] trait cleanly via [`MinimaxH3Model::manifest`].
@@ -1982,57 +1425,6 @@ impl DitArchitecture for MinimaxH3Model {
     }
 }
 
-/// Summary statistics for a tensor (video or audio latent) used in telemetry & parity reports.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TensorStats {
-    pub elements: usize,
-    pub min: f32,
-    pub max: f32,
-    pub mean: f64,
-    pub l2_norm: f64,
-    pub non_finite: usize,
-}
-
-/// Compute summary stats over an `f32` slice.
-pub fn summarize_f32(values: &[f32]) -> TensorStats {
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut sum = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
-    let mut non_finite = 0usize;
-
-    for &v in values {
-        if v.is_finite() {
-            if v < min_v {
-                min_v = v;
-            }
-            if v > max_v {
-                max_v = v;
-            }
-            let vf = f64::from(v);
-            sum += vf;
-            sum_sq += vf * vf;
-        } else {
-            non_finite += 1;
-        }
-    }
-
-    let finite = values.len().saturating_sub(non_finite);
-    TensorStats {
-        elements: values.len(),
-        min: if finite > 0 { min_v } else { 0.0 },
-        max: if finite > 0 { max_v } else { 0.0 },
-        mean: if finite > 0 {
-            sum / (finite as f64)
-        } else {
-            0.0
-        },
-        l2_norm: sum_sq.sqrt(),
-        non_finite,
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2044,6 +1436,11 @@ mod tests {
     use strassen::exec::{AttentionMask, Sparsity, WeightEncoding, bind_cuda_plan};
     use strassen::prelude::*;
     use strassen::SmArch;
+
+    use crate::pdd::Pdd8Schedule;
+    use crate::story::{
+        encoder_prompt, fl2va_text, normalize_prompt_headers, starts_with_section_header,
+    };
 
     use super::*;
 
