@@ -37,8 +37,6 @@ pub struct Staged {
     pub document: Vec<u8>,
     pub files: Vec<StagedInput>,
     pub at: String,
-    /// What never goes, as people read it (`source_files`).
-    pub left: Vec<String>,
 }
 
 /// Source ownership can be checked before hashing, a digest memo, or any upload.
@@ -54,6 +52,11 @@ impl SourcePlan {
     /// The canonical package root.
     pub fn roots(&self) -> impl Iterator<Item = &Path> {
         self.roots.iter().map(PathBuf::as_path)
+    }
+
+    /// What never goes, as people read it (`source_files`).
+    pub fn left(&self) -> &[String] {
+        &self.left
     }
 
     /// Every file that would be sent, without reading or hashing its content.
@@ -138,7 +141,6 @@ impl SourcePlan {
             document,
             files,
             at,
-            left: self.left,
         })
     }
 }
@@ -377,7 +379,7 @@ pub fn plan(path: &Path) -> Result<SourcePlan, Error> {
 }
 
 /// The files a package's source is, relative to `root`, sorted: what publication and local code send.
-/// Cozy-owned project storage, credentials, keys, weights, bytecode and symlinks stay out and are said in `left`.
+/// Projects, Cozy-owned project storage, credentials, keys, weights, bytecode and symlinks stay out and are said in `left`.
 pub fn source_files(root: &Path, left: &mut Vec<String>) -> Result<Vec<PathBuf>, Error> {
     let mut files = vec![];
     walk(root, Path::new(""), &mut files, left)?;
@@ -394,15 +396,19 @@ fn walk(
     const SKIP: &str = ".git .hg .svn .jj __pycache__ .mypy_cache .ruff_cache .pytest_cache .tox";
     const SKIP_AT_ROOT: &str = ".venv venv node_modules .idea .vscode build dist";
     const PROJECT_DIRS: &str = ".cozy .vault-machine .vault-calcifer .vault-inputs .vault-journal .vault-runtime project.vault.data";
-    const PROJECT_FILES: &str = ".vault-local-execution.json .cozy-apfs-v1 project.vault.keys.json project.vault.journal-pending";
+    const PROJECT_FILES: &str = ".vault-local-execution.json .cozy-apfs-v1 project.vault.keys.json project.vault.journal-pending .vault-transition.json .vault-transition.verify.json .vault-kept.json";
     const REFUSED_SUFFIXES: &str = ".pyc .pyo .pickle .pkl .pt .ckpt .safetensors .onnx .gguf";
     let listed = |list: &str, name: &str| list.split(' ').any(|item| item == name);
     let unreadable = |e: std::io::Error| refuse("project_unreadable", e);
     let directory = root.join(rel);
-    let project = directory.join("project.db").is_file()
-        || directory.join("project.vault.keys.json").is_file()
-        || directory.join(crate::machine::LOCAL_PRIVATE_MARKER).is_file()
-        || (directory.join("project.yaml").is_file() && directory.join("project.lock").is_file());
+    let native = ["project.db", "project.vault.keys.json", ".vault-transition.json", crate::machine::LOCAL_PRIVATE_MARKER]
+        .iter().any(|name| directory.join(name).is_file());
+    // A project in the package's folder, or a copy of one, is no part of its source. A package that is itself a project's folder is.
+    if native && !rel.as_os_str().is_empty() {
+        left.push(format!("{} (a Cozy project)", rel.display()));
+        return Ok(());
+    }
+    let project = native || (directory.join("project.yaml").is_file() && directory.join("project.lock").is_file());
     for entry in fs::read_dir(&directory).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_string_lossy().to_lowercase();

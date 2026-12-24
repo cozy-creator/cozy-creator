@@ -65,6 +65,7 @@ crates/calcifer/src/project/mod.rs | heard_of | elapsed_cmp | HEARD_FOR | n | ca
 crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake purge loop when next undo/retention deadline arrives
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder
+crates/calcifer/src/project/vault.rs | end_moved | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before ending a moved project's view
 crates/calcifer/src/project/vault.rs | force_close | tokio::timeout | FORCE_ASK | e | bounded ask to close handles during forced vault lock
 crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
 crates/calcifer/src/project/vault.rs | lock_lapsed#2 | instant_deadline | LOCK_LAPSED_SLICE | n | poll slice while checking lapsed vault lock
@@ -82,7 +83,6 @@ crates/calcifer/src/project/vault.rs | relocate#2 | instant_deadline | LOCK_DRAI
 crates/calcifer/src/project/vault.rs | sync_supervisor | elapsed_cmp | 5s | n | periodic vault sync supervisor cadence
 crates/calcifer/src/project/vault.rs | try_transition | instant_deadline | LOCK_DRAIN | e | vault gate transition drain bound
 crates/calcifer/src/project/vault_operation.rs | Progress::report | elapsed_cmp | 250ms | n | UI progress report throttle interval
-crates/calcifer/src/project/vault_operation.rs | expire | elapsed_cmp | RESULT_LIFETIME | n | in-memory completed vault-operation status retention TTL
 crates/calcifer/src/rc.rs | Rc::now | elapsed_cmp | FRESH | n | RC update manifest cache freshness TTL
 crates/calcifer/src/rc.rs | Read::now | elapsed_cmp | FRESH | n | RC update read cache freshness TTL
 crates/calcifer/src/rc.rs | client | read_timeout | read_silence | a | per-call RC download read silence bound (resets on every byte)
