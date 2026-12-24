@@ -857,9 +857,17 @@ async fn a_change_under_way_is_left_alone_where_its_folder_moved() {
         change.join().unwrap();
 
         assert!(paths.iter().flatten().all(|path| operating(path).root == now && !converting(path) && !lock_waiting(path)));
-        recover_conversion(&now).unwrap();
+        recovered(&now);
         assert!(!now.join(&copied).exists() && !receipt_path(&now).exists() && project.original_is_whole(&now));
     }
+}
+
+/// [`recover_conversion`], which leaves a project the vault clock is looking at for the next time: here once it has looked.
+#[cfg(unix)]
+fn recovered(root: &FsPath) {
+    let _operation = operating(root);
+    let _access = (0..).find_map(|_| { std::thread::yield_now(); try_transition(root) });
+    recover_under_guards(root).unwrap();
 }
 
 /// `root` moved to a folder beside its own, or its own folder renamed (`above`), with a link left in its place if `linked`: where it is.
@@ -900,7 +908,7 @@ async fn a_change_whose_folder_moves_at_any_step_ends_whole() {
             assert!(held, "{step}");
             // A link in the project's own place isn't its folder: the change stops there, and is finished or undone where the folder is.
             assert!(outcome.is_ok() || !above, "{step}");
-            recover_conversion(&now).unwrap();
+            recovered(&now);
             if Keybag::load(&now.join(KEYBAG_FILE)).is_ok_and(|bag| bag.info().key_id == project.record.key_id) {
                 let saved = now.join(project.record.saved.file_name().unwrap());
                 assert!(now.join(BACKING).is_dir() && if outcome.is_ok() { !saved.exists() } else { project.original_is_whole(&saved) }, "{step}");
@@ -941,10 +949,10 @@ async fn a_recovery_where_a_folder_moved_leaves_its_open_view() {
     { let mut roots = ROOTS.lock().unwrap(); roots.retain(|_, root| root != &project.root); roots.insert(open.join("view"), project.root.clone()); }
     let now = moved(&project.root, true, true);
     let left = now.join(RUNTIME_DIR).join("one");
-    recover_conversion(&now).unwrap();
+    recovered(&now);
     assert!(left.is_dir() && receipt_path(&now).is_file());
     project.close();
-    recover_conversion(&now).unwrap();
+    recovered(&now);
     assert!(!left.exists());
 }
 
