@@ -79,7 +79,7 @@ export async function prepareCharacter(
   const task = edit ? "Generating " + look.name : "Preparing Character"
   const target = edit ? "_/character/look" : "_/character/prepare"
   const input = edit && base
-    ? { body: base.body, face: base.face, instruction: look.prompt.trim() }
+    ? { body: base.body, face: base.identity ?? base.face, instruction: look.prompt.trim() }
     : { images: sources }
   const { client } = connection
   signal.throwIfAborted()
@@ -105,6 +105,7 @@ export async function prepareCharacter(
     return {
       id: crypto.randomUUID(), prompt: look.prompt, sources, runIds: [run.id],
       body: sheet(edit ? "image" : "body"), face: edit && base ? base.face : sheet("face"),
+      identity: edit && base ? base.identity : sheet("identity"),
       description: edit ? look.prompt.trim() : generated,
     }
   } finally {
