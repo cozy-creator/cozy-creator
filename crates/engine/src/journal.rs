@@ -2740,17 +2740,19 @@ impl Journal {
 
     /// A restarted machine holds no preparation. A preparing run it kept the spec of prepares
     /// again, or waits for its access (`interrupted`). A child keeps none: its parent ended with
-    /// this restart, and it ends FAILED with its parent.
-    pub(crate) fn interrupt_preparations(&mut self) -> io::Result<()> {
+    /// this restart, and it ends FAILED with its parent: a project's (`project_id`) once the project opens, as nothing reads its
+    /// records before. Those `held` are this incarnation's.
+    pub(crate) fn interrupt_preparations(&mut self, project_id: Option<&str>, held: impl Fn(&str) -> bool) -> io::Result<()> {
         let preparing: Vec<i64> = {
             let mut statement = self
                 .connection
-                .prepare("SELECT id FROM executions WHERE state='queued' AND json_extract(record,'$.waiting_reason')=?1 AND id NOT IN (SELECT execution FROM run_specs)")
+                .prepare("SELECT id FROM executions WHERE state='queued' AND json_extract(record,'$.waiting_reason')=?1 AND id NOT IN (SELECT execution FROM run_specs)
+                    AND json_extract(invocation,'$.local_private.project_id') IS ?2")
                 .map_err(db_error)?;
-            let rows = statement.query_map([PREPARING], |row| row.get(0)).map_err(db_error)?;
+            let rows = statement.query_map(params![PREPARING, project_id], |row| row.get(0)).map_err(db_error)?;
             rows.collect::<Result<_, _>>().map_err(db_error)?
         };
-        for id in preparing {
+        for id in preparing.into_iter().map(|id| id.to_string()).filter(|id| !held(id)) {
             let failure = Failure {
                 status: 3,
                 cause: 7,
@@ -2758,7 +2760,7 @@ impl Journal {
                 code: "preparation_interrupted".into(),
                 message: "the machine restarted while this run was preparing; run it again".into(),
             };
-            self.end_preparation(&id.to_string(), Outcome::Failed(failure))?;
+            self.end_preparation(&id, Outcome::Failed(failure))?;
         }
         Ok(())
     }

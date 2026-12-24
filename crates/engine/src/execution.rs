@@ -380,7 +380,7 @@ impl Engine {
             platform::durable::sync_dir(root)?;
             let mut journal = Journal::open(root)?;
             journal.forget_lists()?;
-            journal.interrupt_preparations()?;
+            journal.interrupt_preparations(None, |_| false)?;
             let reader = Journal::open_reader(root)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
             journal.empty_wal();
@@ -1221,6 +1221,16 @@ impl Engine {
         runs.retain(|(id, _, _)| !owned.contains(&RunKey::new(scope.clone(), id)));
         owned.extend(runs.iter().map(|(id, _, _)| RunKey::new(scope.clone(), id)));
         Ok(runs)
+    }
+
+    /// The child preparations a restart interrupted in `project_id`, which just opened, end (`Journal::interrupt_preparations`).
+    pub(crate) fn interrupt_preparations(&self, project_id: &str) -> io::Result<()> {
+        let scope = self.current_vault_scope();
+        let owned = self.owned.lock();
+        self.with_journal(|j| j.interrupt_preparations(Some(project_id), |id| owned.contains(&RunKey::new(scope.clone(), id))))?;
+        drop(owned);
+        self.notify_activity();
+        Ok(())
     }
 
     /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
@@ -2961,6 +2971,48 @@ mod tests {
                 (Said::Answer, "I'll look. It's here.".to_owned())
             ]
         );
+    }
+
+    /// A project's records can't be read until it opens, which is after the engine starts.
+    #[test]
+    fn an_engine_starts_though_a_projects_child_was_preparing() {
+        let dir = tempfile::tempdir().unwrap();
+        let view = platform::durable::canonical(dir.path()).unwrap();
+        let project = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: project.clone(), token: "a".repeat(64) };
+        fs::write(view.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        let open = || {
+            let store = crate::storage::open(&view.join("store")).unwrap();
+            Engine::open(&view.join("engine"), store)
+        };
+        let accept = |engine: &Engine, id: &str, parent: &str, scope: Option<&api::machine::LocalPrivateStorage>| {
+            let invocation = Invocation { parent: parent.into(), local_private: scope.cloned(), ..Default::default() };
+            // A child keeps no spec.
+            let spec: &[u8] = if parent.is_empty() { b"{}" } else { b"" };
+            let run = crate::journal::Accepting { id, digest: "sha256:test", invocation, objects: &[], spec };
+            engine.accept_runs("actor", vec![run], true).unwrap().remove(0).unwrap().0.id
+        };
+
+        crate::private_io::register(&project, &marker.token, "actor").unwrap();
+        let engine = open().unwrap();
+        let outside = accept(&engine, "outside", "", None);
+        let outside_child = accept(&engine, "outside-child", &outside, None);
+        let parent = accept(&engine, "parent", "", Some(&project));
+        let child = accept(&engine, "child", &parent, Some(&project));
+        drop(engine);
+        crate::private_io::close(&project, "actor").unwrap();
+
+        let engine = open().expect("the engine starts while the project is closed");
+        assert_eq!(engine.get(&outside_child).unwrap().state, State::Failed);
+        crate::private_io::register(&project, &marker.token, "actor").unwrap();
+        let next = accept(&engine, "next", &parent, Some(&project));
+        engine.interrupt_preparations(&project.project_id).unwrap();
+        let ended = engine.get(&child).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert!(ended.failure.unwrap().contains("preparation_interrupted"));
+        for prepares in [&parent, &next] {
+            assert_eq!(engine.get(prepares).unwrap().state, State::Queued);
+        }
     }
 
     #[test]
