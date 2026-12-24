@@ -1213,7 +1213,7 @@ impl InProcessMachine {
         let token = token.clone();
         let actor = actor_id(self.actor);
         let fresh = tokio::task::spawn_blocking(move || {
-            crate::private_io::register(&checked, &token, &actor)
+            crate::private_io::admit(&checked, &token, &actor)
         })
         .await
         .map_err(|_| Error::internal("private_storage_stopped", "private workspace verification stopped"))?
@@ -3663,7 +3663,8 @@ mod tests {
         // A paired computer keeps its connection while the list of them can't be read.
         let peers = crate::machine::grant::peers_file(&home_b);
         let kept = std::fs::read(&peers).unwrap();
-        std::fs::write(&peers, b"[{").unwrap();
+        // Replaced whole, as Cozy writes it: the machine would read a file being rewritten as an empty list, which admits nobody.
+        platform::durable::replace(&peers, b"[{", 0o600).unwrap();
         host_b.sync_remote_listener().unwrap();
         assert!(host_b.reach().is_some(), "an unreadable list must not close the remote listener");
         std::fs::write(&peers, kept).unwrap();
