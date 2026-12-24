@@ -47,7 +47,7 @@ use crate::author::session::ReusableResultKey;
 use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
 };
-use crate::author::tool_calls::{self, CALL, CALL_END, CallForm, CallReader, Calls, Function, Tools};
+use crate::author::tool_calls::{self, CALL, CALL_END, CallForm, CallReader, Calls, Function, ToolChoice, Tools};
 use crate::exec::graph::{
     AttentionMask, CanonicalF32, DType, GraphFingerprint, Layout, OpGraph, PrecisionReq,
     TensorDesc, WeightEncoding,
@@ -3498,7 +3498,8 @@ pub(crate) fn render_chat_template(
         form => form.unwrap_or(CallForm::Json),
     };
     let calls = tools.map(|tools| Calls::new(tools, form)).transpose()?;
-    let functions = tools.map(|tools| tools.functions.as_slice());
+    // Told of functions it may not call, a model writes a call all the same, as words.
+    let functions = tools.filter(|tools| tools.choice != ToolChoice::None).map(|tools| tools.functions.as_slice());
     let trimmed = |s: &'_ str| -> String {
         if dialect.trims { s.trim().to_owned() } else { s.to_owned() }
     };
@@ -3506,7 +3507,7 @@ pub(crate) fn render_chat_template(
     let last_user_idx = chat.turns.iter().rposition(|t| matches!(t, Turn::User(_)));
     let mut out = PromptBuilder::new(tok);
     let mut system_prefix_len = 0usize;
-    let results = results_in_order(chat.turns, form);
+    let results = results_in_order(chat.turns);
     let write_parts = |out: &mut PromptBuilder<'_>, parts: &[UserPart<'_>]| -> AuthorResult<()> {
         for (i, part) in parts.iter().enumerate() {
             match part {
@@ -3703,8 +3704,9 @@ fn write_system(form: CallForm, effort: &str, functions: Option<&[Function]>, sa
     }
 }
 
-/// What each [`Turn::Tool`] holds. Qwen4 has results in the order of the calls before them, if each is one of theirs.
-fn results_in_order<'a>(turns: &[Turn<'a>], form: CallForm) -> Vec<&'a [UserPart<'a>]> {
+/// What each [`Turn::Tool`] holds, in the order of the calls before them where each is one of theirs: a prompt names no
+/// call beside its result, so a model takes the first for the first call's.
+fn results_in_order<'a>(turns: &[Turn<'a>]) -> Vec<&'a [UserPart<'a>]> {
     let mut results: Vec<&'a [UserPart<'a>]> = turns
         .iter()
         .map(|turn| match turn {
@@ -3712,9 +3714,6 @@ fn results_in_order<'a>(turns: &[Turn<'a>], form: CallForm) -> Vec<&'a [UserPart
             _ => &[],
         })
         .collect();
-    if form != CallForm::Qwen4 {
-        return results;
-    }
     let mut calls: Vec<&str> = Vec::new();
     let mut at = 0;
     while at < turns.len() {

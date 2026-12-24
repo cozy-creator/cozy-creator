@@ -720,7 +720,7 @@ mod tests {
         Tools { functions, choice: ToolChoice::Auto, allowed: Vec::new(), parallel: true }
     }
 
-    /// The `.txt` beside each published template is this conversation, rendered by Jinja.
+    /// The `.txt` beside each published template is this conversation, its results in the order of their calls, rendered by Jinja.
     #[test]
     fn each_checkpoint_is_given_functions_calls_and_results_as_its_own_template_writes_them() {
         let call = |id: &str, name: &str, arguments: &str| Part::ToolCall { id: id.into(), name: name.into(), arguments: arguments.into() };
@@ -750,6 +750,10 @@ mod tests {
             let chat = Chat { turns: &turns, generation_prompt: true, reasoning: Reasoning::On, tools: Some(&tools) };
             let prompt = render_chat_template("llm", &MODEL, &tok, None, &chat).unwrap();
             assert!(prompt.effective_prompt() == expected, "{name}:\n{}\nis not\n{expected}", prompt.effective_prompt());
+            let none = Tools { choice: ToolChoice::None, ..tools.clone() };
+            let chat = Chat { turns: &turns[..2], tools: Some(&none), ..chat };
+            let prompt = render_chat_template("llm", &MODEL, &tok, None, &chat).unwrap();
+            assert!(!prompt.effective_prompt().contains("get_weather"), "{name}");
         }
     }
 

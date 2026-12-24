@@ -69,10 +69,10 @@ None
 </tool_call><|im_end|>
 <|im_start|>user
 <tool_response>
-12:00
+{"sky": "<clear>"}
 </tool_response>
 <tool_response>
-{"sky": "<clear>"}
+12:00
 </tool_response><|im_end|>
 <|im_start|>assistant
 It's clear.<|im_end|>
