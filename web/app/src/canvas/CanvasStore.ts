@@ -3563,7 +3563,7 @@ export class CanvasStore {
 
   joins(name: string): boolean {
     const asset = this.get(name)?.asset
-    return Boolean(asset && !asset.tool && !asset.timeline && !asset.fields?.character && ["image", "video", "audio"].includes(asset.kind))
+    return Boolean(asset && !asset.tool && !asset.timeline && !asset.fields?.storyboard && !asset.fields?.character && ["image", "video", "audio"].includes(asset.kind))
   }
 
   joining(name: string): () => void {

@@ -5,7 +5,7 @@ import { madeHere } from "./shown"
  * Box-level metadata fields stored alongside tool inputs on Calcifer's `asset.fields`
  * that belong to the asset as a whole rather than to an individual draft take.
  */
-export const BOX_LEVEL_FIELDS: ReadonlySet<string> = new Set(["node_kind", "description", "character"])
+export const BOX_LEVEL_FIELDS: ReadonlySet<string> = new Set(["node_kind", "description", "storyboard", "character"])
 
 /** One independent, non-rendering draft take slot in the Focus takes rail (`cl-1406`). */
 export interface DraftTake {

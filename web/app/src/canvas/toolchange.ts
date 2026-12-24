@@ -1,7 +1,7 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { placingOf } from "./CanvasStore"
 import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
-import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
+import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, STORYBOARD_TOOL, TEXT_TOOL } from "./controls"
 import { isEditMention } from "./ranges"
 import { madeHere, toolName } from "./shown"
 import { mentionsIn, rowsIn, textsIn } from "./text"
@@ -339,6 +339,8 @@ const KIND_WORDS: Record<string, string> = { image: "images", video: "videos", a
 export function wontGoOn(tool: Tool, asset: Asset, name: string): string | null {
   if (tool.id === CHARACTER_TOOL.id) return "Place a Character on open canvas"
   if (asset.fields?.character) return "Open the Character to add references or create a Look"
+  if (tool.id === STORYBOARD_TOOL.id) return "Place a Storyboard on open canvas"
+  if (asset.fields?.storyboard) return "Open the Storyboard to add shots"
   if (tool.id === TEXT_TOOL.id) return "Text is a box of its own: let it go on open canvas"
   if (toolFitsNode(tool, asset) || readsBox(tool, asset)) return null
   if (tool.makes === asset.kind) return `${toolName(tool)} can't go on ${name}`

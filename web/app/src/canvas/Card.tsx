@@ -32,6 +32,7 @@ import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
 import { type NodeRecord, placingOf } from "./state"
 import { useNodeTake } from "./TakeDetails"
 import { canHaveTakeDetails } from "./takeDetailsData"
+import { Storyboard } from "./storyboard/Storyboard"
 import { VideoEditor } from "./timeline/VideoEditor"
 
 /** A button on a card does its one thing, and a field takes the click: neither selects it. Only those: a click on the card's panels
@@ -418,6 +419,7 @@ export function FocusedCard({ name, actionsSlot }: { name: string; actionsSlot?:
   const view = useElement(name)
   if (!view) return null
   if (view.asset?.fields?.character != null) return <CharacterFocus key={view.id} name={name} view={view} />
+  if (view.asset?.fields?.storyboard != null) return <Storyboard key={view.id} name={name} view={view} />
   return (
     <CardBody
       key={store.idOf(name) ?? name}
