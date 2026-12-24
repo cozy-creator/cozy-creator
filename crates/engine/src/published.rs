@@ -1250,7 +1250,7 @@ impl Publisher {
         let capability = request.source.as_ref().is_some_and(|source| source.capability.is_some());
         let skipped: Vec<String> = serde_json::from_slice::<Value>(&installation.interface)
             .ok()
-            .map(|iface| skipped_on_demand_slots(&iface, &request.entrypoint, &request.input).into_iter().collect())
+            .map(|iface| unneeded_slots(&iface, &request.entrypoint, &request.input).into_iter().collect())
             .unwrap_or_default();
         let mut key = json!({"rule":RESOLVE,"installation":alias,"package":package,"release":release,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
         if !skipped.is_empty() {
@@ -1908,7 +1908,7 @@ impl Publisher {
     ) -> Result<(Plan, Vec<String>), Failure> {
         // Read before its names: one read anew meanwhile moves it, and this plan stays under the old.
         let catalog = service.engine.read_journal(|j| j.catalog()).map_err(io_failure)?;
-        let Granted { grants, warnings: said, needs, unbound } = self.grants(service, gpu, installation, request, job)?;
+        let Granted { grants, warnings: said, needs, unbound, choices } = self.grants(service, gpu, installation, request, job)?;
         let warnings: Vec<String> = gpu.problems().into_iter().chain(said).collect();
         job.stage(match request.package.is_empty() {
             true => "preparing the plan".to_owned(),
@@ -1927,7 +1927,7 @@ impl Publisher {
             .prepare_root(
                 installation,
                 &request.entrypoint,
-                &request.choices,
+                &choices,
                 &grants,
                 unbound,
                 request.gpus,
@@ -1945,8 +1945,8 @@ impl Publisher {
             })
             .map_err(io_failure)?;
         // One that left a slot unbound due to a resolution failure is made again by the next run:
-        // a model published since binds then. Intentionally skipped `on_demand` slots whose `needs`
-        // predicate was false for this request are keyed in `resolution_key` and may be cached.
+        // a model published since binds then. The slots this request doesn't need are keyed in
+        // `resolution_key` and may be cached.
         if plan.unbound.values().all(|(code, _)| code == ON_DEMAND_UNNEEDED_CODE) {
             let key = Self::resolution_key(installation, request, &machine_row(gpu, multi_gpu_group), catalog).map_err(io_failure)?;
             let said = json!(Said { warnings: warnings.clone(), needs }).to_string();
@@ -1970,7 +1970,7 @@ impl Publisher {
         }
         let gpu = service.pool().ok_or(("capability_unavailable", "This machine is not configured to run models.".to_string()))?;
         let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.caller_id(&request.run), ..Default::default() };
-        let Granted { grants, unbound, .. } = self.grants(service, &gpu, installation, request, &job)?;
+        let Granted { grants, unbound, choices, .. } = self.grants(service, &gpu, installation, request, &job)?;
         let native_executor = installation_native_executor(service, installation);
         let multi_gpu_group = plan_supports_multi_gpu_group(
             service,
@@ -1984,7 +1984,7 @@ impl Publisher {
             .prepare_root(
                 installation,
                 &request.entrypoint,
-                &request.choices,
+                &choices,
                 &grants,
                 unbound,
                 request.gpus,
@@ -2021,33 +2021,25 @@ impl Publisher {
             && installation_supports_multi_gpu_group(service, gpu, installation);
         let degree = gpu.degree_capped(&entry, request.gpus, multi_gpu_group);
         let hardware = gpu.hardware(degree);
-        let skipped_on_demand = skipped_on_demand_slots(&interface, &request.entrypoint, &request.input);
-        let mut active_slots = Vec::with_capacity(slots.len());
+        let unneeded = unneeded_slots(&interface, &request.entrypoint, &request.input);
+        // Only a sandboxed package's calls are runs of their own; a native one's functions run in its process.
+        let native = matches!(
+            installation_native_executor(service, installation),
+            Some(crate::native_executor::NativeExecutor::Strassen(_) | crate::native_executor::NativeExecutor::StrassenMultiCall(_)),
+        );
+        let choices = root_choices((&installation.package, native), &entry, &slots, &unneeded, &request.choices)?;
+        let slots = bound_slots(&slots, &unneeded);
         let mut granted = Granted::default();
-        for slot in slots {
-            let skipped_param = (slot["on_demand"].as_bool() == Some(true))
-                .then(|| api::interface::slot_param(&slot))
-                .flatten()
-                .filter(|param| skipped_on_demand.contains(*param));
-            if let Some(param) = skipped_param {
-                granted.unbound.insert(
-                    param.to_owned(),
-                    (
-                        ON_DEMAND_UNNEEDED_CODE.to_owned(),
-                        format!("{param} is not needed by this request"),
-                    ),
-                );
-            } else {
-                active_slots.push(slot);
-            }
+        for param in unneeded {
+            let why = format!("{param} is not needed by this request");
+            granted.unbound.insert(param, (ON_DEMAND_UNNEEDED_CODE.to_owned(), why));
         }
-        let slots = active_slots;
         let main = main_model(&slots);
         // One slot's grant, its Hub checkpoint, its warnings, and optional free VRAM ceiling.
         let pick = |slot: &Value| -> Result<(ModelGrant, Option<(Named, Option<origin::Remote>)>, Vec<String>, Option<u64>), Failure> {
             let path = slot.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
             job.stage(format!("choosing the model for {path}"));
-            let choice = &slot_choice(slot, &request.choices).ok_or_else(|| choice_absent(&path, &installation.package))?;
+            let choice = &slot_choice(slot, &choices).ok_or_else(|| choice_absent(&path, &installation.package))?;
             if !choice.source.is_empty() {
                 return Ok((self.source_grant(installation, &path, choice, &request.providers, job)?, None, vec![], None));
             }
@@ -2144,11 +2136,11 @@ impl Publisher {
             if grant.components.is_empty() && !grant.model.is_empty() {
                 grant.components = self.components(&grant.manifest)?;
             }
-            if let Some(choice) = find_slot_choice(slot, &request.choices, |c| !c.adapters.is_empty()) {
+            if let Some(choice) = find_slot_choice(slot, &choices, |c| !c.adapters.is_empty()) {
                 // An adapter resolves for the run's hardware: `--lane` is the main model's.
                 let resolve = |source: &hub::Source, named| self.resolve(service, source, named, &hardware, job.order, crate::ahead::hidden(&job.caller));
                 // It adapts a component this call runs (`components=`; none declared: any).
-                let runs = find_slot_choice(slot, &request.choices, |c| !c.components.is_empty())
+                let runs = find_slot_choice(slot, &choices, |c| !c.components.is_empty())
                     .map(|c| c.components.clone())
                     .unwrap_or_else(|| slot_components(slot));
                 if !installation.generation.is_empty() {
@@ -2182,48 +2174,71 @@ impl Publisher {
                 // call only when its function reads it. A Hub that doesn't answer is waited for
                 // (`patiently`), and a cancel ends the plan.
                 Err(failure) if slot["on_demand"] == true && !matches!(failure.0, CANCELED | UNREACHABLE) => {
-                    let (parameter, refusal) = unbound_slot(slot, &request.choices, failure);
+                    let (parameter, refusal) = unbound_slot(slot, &choices, failure);
                     tracing::info!(slot = %parameter, code = %refusal.0, "an on-demand slot is unbound: {}", refusal.1);
                     granted.unbound.insert(parameter, refusal);
                 }
                 Err(failure) => return Err(failure),
             }
         }
+        granted.choices = choices;
         Ok(granted)
     }
 }
 
-/// Unbound reason code recorded for an `on_demand` model slot whose `needs` predicate evaluated
-/// to `false` for the request (skipped before Hub resolution and warnings).
+/// Unbound reason code of a slot whose `needs` rule is false for the request (`unneeded_slots`).
 const ON_DEMAND_UNNEEDED_CODE: &str = "on_demand_unneeded";
 
-/// Returns the parameter names of `on_demand` model slots on `entrypoint` whose `needs` rule
-/// evaluates to `false` for `input` (`Value::Null` skips nothing).
-fn skipped_on_demand_slots(interface: &Value, entrypoint: &str, input: &Value) -> BTreeSet<String> {
-    if input.is_null() {
-        return BTreeSet::new();
-    }
-    let Some(entry) = api::interface::entrypoint(interface, entrypoint) else {
+/// The slots of `entrypoint` a call with `input` never reads: their `needs` rule is false, and they are on demand or
+/// a child's a native parent promoted (H3 `generate` runs one of two trunks). `Value::Null` rules out none.
+fn unneeded_slots(interface: &Value, entrypoint: &str, input: &Value) -> BTreeSet<String> {
+    let Some(entry) = api::interface::entrypoint(interface, entrypoint).filter(|_| !input.is_null()) else {
         return BTreeSet::new();
     };
     let ruled = needs::answers(entry, input);
-    if ruled.unneeded.is_empty() {
-        return BTreeSet::new();
-    }
     api::interface::models(entry)
         .iter()
-        .filter(|slot| slot["on_demand"].as_bool() == Some(true))
-        .filter_map(|slot| {
-            let param = api::interface::slot_param(slot)?;
-            ruled.unneeded.contains(param).then(|| param.to_owned())
-        })
+        .filter(|slot| slot["on_demand"] == true || promoted_slot(slot))
+        .filter_map(api::interface::slot_param)
+        .filter(|param| ruled.unneeded.contains(*param))
+        .map(str::to_owned)
         .collect()
+}
+
+/// The unneeded slots a prepared plan left out, read back from why it did.
+pub(crate) fn left_unneeded(unbound: &BTreeMap<String, (String, String)>) -> BTreeSet<String> {
+    unbound.iter().filter(|(_, (code, _))| code == ON_DEMAND_UNNEEDED_CODE).map(|(slot, _)| slot.clone()).collect()
+}
+
+/// The slots a call binds, in order. An unneeded slot constructed up front gives its place to the needed sibling
+/// that shares its model: `--lane` and the plan's precision go by the first slot (`main_model`, `Plan::bits`).
+pub(crate) fn bound_slots(slots: &[Value], unneeded: &BTreeSet<String>) -> Vec<Value> {
+    let needed = |slot: &Value| api::interface::slot_param(slot).is_none_or(|param| !unneeded.contains(param));
+    let mut bound: Vec<Value> = vec![];
+    for slot in slots {
+        let slot = if needed(slot) {
+            slot.clone()
+        } else if slot["on_demand"] == true {
+            continue;
+        } else {
+            let Some(mut sibling) = slots.iter().find(|s| needed(s) && s["canonical_path"].is_string() && s["canonical_path"] == slot["path"]).cloned() else {
+                continue;
+            };
+            sibling.as_object_mut().map(|sibling| sibling.remove("on_demand"));
+            sibling
+        };
+        if !bound.iter().any(|held| held["path"] == slot["path"]) {
+            bound.push(slot);
+        }
+    }
+    bound
 }
 
 /// A function's model slots resolved (`Publisher::grants`): each bound one's grant, the on-demand ones that did not bind by
 /// parameter with why, their warnings, and the most VRAM one whose lane free VRAM picked needs.
 #[derive(Default)]
 struct Granted {
+    choices: Vec<stored::ModelChoice>,
     grants: Vec<ModelGrant>,
     warnings: Vec<String>,
     needs: Option<u64>,
@@ -2907,11 +2922,7 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
                 let param = if !used_params.contains(&raw_param) {
                     raw_param.clone()
                 } else {
-                    let prefix: String = callee_fn
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect();
-                    let disambiguated = format!("{prefix}_{raw_param}");
+                    let disambiguated = api::interface::child_param(&callee_fn, &raw_param);
                     if used_params.contains(&disambiguated) {
                         continue;
                     }
@@ -3010,6 +3021,100 @@ fn push_promoted_source_path(slot: &mut Value, orig_path: &str) {
         paths.push(Value::String(orig_path.to_owned()));
     }
     obj.insert("source_paths".into(), Value::Array(paths));
+}
+
+/// Whether `slot` is a child's that its native parent binds and runs itself (`promote_native_parent_entrypoint_models`).
+fn promoted_slot(slot: &Value) -> bool {
+    slot["source_path"].is_string()
+}
+
+/// The slot a choice's `parameter` names, without the package it may stand behind: `entry`'s own `package`, or that of a
+/// child it calls (`_/minimax-h3/ref2va_segment.models.base_model` of `orbit`).
+fn slot_named<'a>(package: &str, entry: &Value, parameter: &'a str) -> &'a str {
+    let Some((named, path)) = parameter.rsplit_once('/') else { return parameter };
+    let builtin = |package: &str| api::builtins::find(package).map(|builtin| builtin.package);
+    let called = path.split_once(".models.").is_some_and(|(function, _)| {
+        entry["calls"].as_array().into_iter().flatten().any(|call| {
+            call["function"] == function && builtin(named).is_some() && builtin(call["package"].as_str().unwrap_or_default()) == builtin(named)
+        })
+    });
+    if named == package || called { path } else { parameter }
+}
+
+/// Whether `name` is `slot`'s own: bare, by path, or by that of a child slot it was promoted from.
+fn names_slot(root: &str, slot: &Value, name: &str) -> bool {
+    api::interface::slot_param(slot) == Some(name)
+        || api::interface::full_slot_path(root, slot).is_ok_and(|path| path == name)
+        || slot_source_paths(slot).contains(&name)
+}
+
+/// Whether `choice` is for a slot of `entry` itself, not of a function it calls.
+pub(crate) fn names_root(package: &str, entry: &Value, choice: &stored::ModelChoice) -> bool {
+    let root = api::interface::name(entry).unwrap_or_default();
+    let name = slot_named(package, entry, &choice.parameter);
+    api::interface::models(entry).iter().any(|slot| names_slot(root, slot, name))
+}
+
+/// The run's choices as one for each slot `entry` binds, under that slot's path: those naming the slot, else those naming
+/// the sibling it shares a model with. A model and a LoRA list may come from two choices, never two that differ. Whatever
+/// reaches no slot this request reads is refused by name; a sandboxed package's calls take the choices addressed to them.
+fn root_choices(
+    (package, native): (&str, bool), entry: &Value, slots: &[Value], unneeded: &BTreeSet<String>, choices: &[stored::ModelChoice],
+) -> Result<Vec<stored::ModelChoice>, Failure> {
+    let root = api::interface::name(entry).unwrap_or_default();
+    let named: Vec<_> = choices.iter().map(|choice| (slot_named(package, entry, &choice.parameter), choice)).collect();
+    let sibling = |slot: &Value, name: &str| slot["canonical_path"] == name || slot["canonical_param"] == name;
+    let model_of = |choice: &stored::ModelChoice| {
+        stored::ModelChoice { parameter: String::new(), adapters: vec![], components: vec![], ..choice.clone() }
+    };
+    let bound = bound_slots(slots, unneeded);
+    let mut own = Vec::<stored::ModelChoice>::new();
+    for slot in &bound {
+        let picked = |wanted: fn(&stored::ModelChoice) -> bool| {
+            let by = |names: &dyn Fn(&str) -> bool| named.iter().filter(|(name, c)| names(name) && wanted(c)).map(|(_, c)| *c).collect::<Vec<_>>();
+            let exact = by(&|name| names_slot(root, slot, name));
+            if exact.is_empty() { by(&|name| sibling(slot, name)) } else { exact }
+        };
+        let (models, adapted, parts) = (picked(model_override), picked(|c| !c.adapters.is_empty()), picked(|c| !c.components.is_empty()));
+        let path = slot["path"].as_str().unwrap_or_default();
+        if models.iter().any(|c| model_of(c) != model_of(models[0]))
+            || adapted.iter().any(|c| c.adapters != adapted[0].adapters)
+            || parts.iter().any(|c| c.components != parts[0].components)
+        {
+            return Err(("model_choice_conflict", format!("Different choices address one model slot, {path}. Keep one of them.")));
+        }
+        let Some(first) = models.first().or(adapted.first()).or(parts.first()) else { continue };
+        own.push(stored::ModelChoice {
+            parameter: path.into(),
+            adapters: adapted.first().map(|c| c.adapters.clone()).unwrap_or_default(),
+            components: parts.first().map(|c| c.components.clone()).unwrap_or_default(),
+            ..(*first).clone()
+        });
+    }
+    for (name, choice) in named {
+        let reached: Vec<_> = slots.iter().filter(|slot| names_slot(root, slot, name) || sibling(slot, name)).collect();
+        // The package's own on-demand slot, which this request leaves out.
+        if reached.iter().any(|slot| !promoted_slot(slot) && !bound.contains(slot)) {
+            continue;
+        }
+        if reached.is_empty() {
+            match name.split_once(".models.") {
+                Some((function, _)) if function != root && native => {}
+                Some((function, _)) if function != root => continue,
+                _ => return Err(("model_choice_unused", format!("Unknown model slot '{}': this entrypoint does not declare that model.", choice.parameter))),
+            }
+        }
+        let model = (model_override(choice) && !own.iter().any(|c| model_of(c) == model_of(choice))).then_some(("model", &choice.source, &choice.model));
+        let adapter = choice.adapters.iter().find(|adapter| !own.iter().any(|c| c.adapters.contains(adapter))).map(|a| ("LoRA", &a.source, &a.model));
+        if let Some((kind, source, model)) = model.or(adapter) {
+            let what = if source.is_empty() { model } else { source };
+            let reads: Vec<_> = bound.iter().filter_map(api::interface::slot_param).collect();
+            return Err(("model_choice_unused", format!(
+                "This {root} request would not use the {kind} {what} chosen for {}: it reads {}. Remove that choice, or address one of those.", choice.parameter, reads.join(", "),
+            )));
+        }
+    }
+    Ok(own)
 }
 
 /// All child slot paths represented by a promoted native parent slot (its primary
@@ -3588,10 +3693,12 @@ fn unbound_slot(slot: &Value, choices: &[stored::ModelChoice], (code, why): Fail
 
 fn local_aliases(installation: &Installation, request: &Request) -> io::Result<bool> {
     let interface: Value = serde_json::from_slice(&installation.interface).map_err(io::Error::other)?;
-    Ok(model_slots(&interface, &request.entrypoint).map_err(|(_, reason)| io::Error::other(reason))?.unwrap_or_default().iter().any(|slot| {
-        slot_choice(slot, &request.choices).is_some_and(|choice| choice.source.is_empty()
-            && choice.manifest.is_none() && choice.model.starts_with("local/"))
-    }))
+    let slots = model_slots(&interface, &request.entrypoint).map_err(|(_, reason)| io::Error::other(reason))?.unwrap_or_default();
+    let local = |choice: &stored::ModelChoice| {
+        (choice.source.is_empty() && choice.manifest.is_none() && choice.model.starts_with("local/"))
+            || choice.adapters.iter().any(|adapter| adapter.source.is_empty() && adapter.model.starts_with("local/"))
+    };
+    Ok(request.choices.iter().any(local) || slots.iter().filter_map(|slot| default_choice(slot, "")).any(|choice| local(&choice)))
 }
 
 /// A slot with neither a choice nor a declared default.
@@ -4745,30 +4852,30 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(slot_choice(&slots[0], &[selected]).unwrap().model, "local/chosen");
-            assert!(skipped_on_demand_slots(&doc, "generate", &json!({})).contains("aux"));
+            assert!(unneeded_slots(&doc, "generate", &json!({})).contains("aux"));
         }
     }
 
     #[test]
-    fn skipped_on_demand_slots_skips_prompt_enhancers() {
+    fn unneeded_slots_are_the_enhancers_a_render_never_runs() {
         let h3 = api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin");
         let h3_iface = h3.interface_value();
 
         // A render never needs the enhancer slot (the Enhance step runs it, not the render).
-        let skipped_default = skipped_on_demand_slots(&h3_iface, "generate", &json!({}));
+        let skipped_default = unneeded_slots(&h3_iface, "generate", &json!({}));
         assert!(
             skipped_default.contains("expander"),
             "minimax-h3-image render must skip the on-demand expander: {skipped_default:?}"
         );
 
         // `Value::Null` (e.g. warm sets with no request input) skips nothing.
-        assert!(skipped_on_demand_slots(&h3_iface, "generate", &Value::Null).is_empty());
+        assert!(unneeded_slots(&h3_iface, "generate", &Value::Null).is_empty());
 
         // Fibo 2.0 default requests skip both `upsampler` and `edit_upsampler` on-demand slots.
         let fibo = api::builtins::find("fibo-2").expect("fibo-2 builtin");
         let fibo_iface = fibo.interface_value();
         for ep in ["generate", "generate_turbo", "image"] {
-            let skipped = skipped_on_demand_slots(&fibo_iface, ep, &json!({}));
+            let skipped = unneeded_slots(&fibo_iface, ep, &json!({}));
             assert!(
                 skipped.contains("upsampler") && skipped.contains("edit_upsampler"),
                 "fibo-2/{ep} default request must skip upsampler and edit_upsampler: {skipped:?}"

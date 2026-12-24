@@ -4037,6 +4037,8 @@ impl Pool {
         } else {
             self.degree_capped(entry, degree, multi_gpu_group)
         };
+        let models = crate::published::bound_slots(&models, &crate::published::left_unneeded(&unbound));
+        let slots = models.iter().map(slot_of).collect::<io::Result<Vec<_>>>()?;
         let (mut planned, mut sources) = (vec![], vec![]);
         for (model, (path, parameter, source_path, canonical_path, canonical_param)) in
             models.iter().zip(&slots)

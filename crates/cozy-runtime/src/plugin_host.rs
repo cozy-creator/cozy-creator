@@ -647,10 +647,10 @@ impl DeclaredTransformer {
                     .calls
                     .iter()
                     .filter(|call| spec.matches_id(call.package))
-                    .flat_map(|call| call.models);
+                    .flat_map(|call| call.models.iter().map(|slot| (call.function, slot)));
                 if direct_slots
                     .iter()
-                    .chain(promoted_slots.clone())
+                    .chain(promoted_slots.clone().map(|(_, slot)| slot))
                     .any(|slot| slot.primary_transformer_component().is_some())
                 {
                     required_by = Some((spec.id, entry.name));
@@ -659,7 +659,12 @@ impl DeclaredTransformer {
                 let components = if let Some(slot) = direct {
                     vec![slot.primary_transformer_component()?]
                 } else {
-                    let mut promoted = promoted_slots.filter(|slot| slot.name == name);
+                    let mut promoted = promoted_slots
+                        .filter(|(child, slot)| {
+                            slot.name == name
+                                || api::interface::child_param(child, slot.name) == name
+                        })
+                        .map(|(_, slot)| slot);
                     let first = promoted.next()?;
                     let mut cands = vec![first.primary_transformer_component()?];
                     for slot in promoted {
@@ -2348,18 +2353,21 @@ impl PluginHost {
 
             if let Some(resolve_custom) = pkg.resolve_request_adapters() {
                 let t_swap = Instant::now();
-                if let Some(resolved) = resolve_custom(
+                if let Some((resolved, caller)) = crate::lora_slots::request_adapters(
+                    spec.title,
+                    resolve_custom,
                     &call.hints,
+                    &mount_plan,
                     &run_weights,
-                    lease.custom_adapter_fingerprint.as_deref(),
-                )
-                .map_err(model_error_to_strassen)?
-                {
+                    lease.host.store().as_ref(),
+                    (&lease.active_adapters, lease.custom_adapter_fingerprint.as_deref()),
+                )? {
                     lease
                         .host
                         .sync_loras(&resolved.loras)
                         .map_err(model_error_to_strassen)?;
                     let inv = lease.host.last_weight_invalidation();
+                    lease.active_adapters = caller;
                     lease.custom_adapter_fingerprint = Some(resolved.fingerprint);
                     lease.active_loras = resolved.loras;
                     lease.custom_adapter_resources = resolved.resources;
@@ -2553,6 +2561,21 @@ impl PluginHost {
                         });
 
                 let mut meta = plugin_ctx.run_meta().clone();
+                let callers: Vec<_> = lease
+                    .active_loras
+                    .adapters()
+                    .iter()
+                    .filter(|a| a.name.starts_with("caller:"))
+                    .map(|a| {
+                        serde_json::json!({
+                            "name": a.name, "strength": a.strength, "targets": a.len(),
+                        })
+                    })
+                    .collect();
+                if !callers.is_empty() {
+                    meta.extra_doc_fields
+                        .insert("caller_adapters".into(), Value::Array(callers));
+                }
                 let emitted_images = plugin_ctx.take_emitted_images();
                 let emitted_videos = plugin_ctx.take_emitted_videos();
                 let emitted_sidecars = plugin_ctx.take_emitted_sidecars();
@@ -3000,6 +3023,25 @@ mod tests {
         assert_eq!((img.width(), img.height()), (8, 8));
         assert_eq!(ctx.run_meta().extra_doc_fields["steps"], json!(6));
         assert_eq!(ctx.take_emitted_images().len(), 1);
+    }
+
+    #[test]
+    fn h3_generate_loads_the_one_trunk_its_request_binds() {
+        let binding = |slot: &str| executor_api::Binding {
+            application: "h3:app".into(),
+            model_binding_path: format!("generate.models.{slot}"),
+            ..Default::default()
+        };
+        let text_encoder = binding("text_encoder");
+        for (slot, component) in
+            [("base_model", "transformer"), ("ref2va_segment_base_model", "transformer_ref")]
+        {
+            let declared =
+                DeclaredTransformer::selections(&[&binding(slot), &text_encoder], "").unwrap();
+            assert_eq!(declared.keys().collect::<Vec<_>>(), [&0], "{slot}");
+            assert_eq!(declared[&0].components.first(), Some(&component), "{slot}");
+        }
+        assert!(DeclaredTransformer::selections(&[&text_encoder], "").is_err());
     }
 
     #[test]

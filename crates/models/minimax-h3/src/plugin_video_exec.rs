@@ -469,19 +469,22 @@ impl BoundH3Plate<'_> {
                 "H3 edit LoRA {adapter_name:?}: checkpoint has no LoRA factors"
             ))
         })?;
+        let trunk = self
+            .primary
+            .component("transformer_ref")
+            .map_err(|e| Error::Weights(format!("missing H3 reference trunk: {e}")))?;
         for target in adapter.target_modules() {
             let layer = adapter.get(target).ok_or_else(|| {
                 Error::Weights(format!("invalid H3 edit adapter target {target:?}"))
             })?;
-            let base = self
-                .primary
-                .tensor("transformer_ref", &format!("{target}.weight"))
-                .map_err(|e| {
-                    Error::Weights(format!(
-                        "H3 edit adapter {} target {target:?} missing from transformer_ref: {e}",
-                        self.mode.as_str()
-                    ))
-                })?;
+            let base =
+                strassen::weights::resolve_component_tensor(trunk, &format!("{target}.weight"))
+                    .ok_or_else(|| {
+                        Error::Weights(format!(
+                            "H3 edit adapter {} target {target:?} missing from transformer_ref",
+                            self.mode.as_str()
+                        ))
+                    })?;
             if base.shape != [layer.out_features as u64, layer.in_features as u64] {
                 return Err(Error::Weights(format!(
                     "H3 edit adapter {} target {target:?} expects [{}, {}], got {:?}",
