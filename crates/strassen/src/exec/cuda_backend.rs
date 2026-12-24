@@ -48,7 +48,7 @@ use crate::exec::graph::{
 };
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
-    CapturedGraphlet, GraphletCache, GraphletKey, ScheduleSegment, digest_pinned_vas,
+    CapturedGraphlet, GraphletCache, GraphletKey, ScheduleSegment, digest_direct_inputs, digest_pinned_vas,
     digest_plan_layout, digest_ring_slot_vas, digest_staged_offsets, graphlet_slot_key,
     partition_schedule_into_segments,
 };
@@ -64,7 +64,7 @@ use crate::exec::schedule_opt::{
     FusedGdnQkL2Plan, FusedGgmlSwigluPlan, FusedLinearArgmaxPlan, FusedSiblingLinearMember,
     FusedSiblingLinearPlan, FusedSigmoidGatePlan, FusedSsmConvPlan, ParallelQkAttnPlan,
     ScheduleOptPlan, SegmentedSlice, WeightMirror, act_quant_layout,
-    estimate_full_resident_decode_scratch, weight_mirror,
+    estimate_decode_scratch, weight_mirror,
 };
 #[cfg(test)]
 use crate::exec::schedule_opt::{
@@ -3419,15 +3419,7 @@ impl LiveExecBackend {
                 } => {
                     self.cost_tracker.mark_compute_start();
                     let t_cmp = Instant::now();
-                    let has_direct_inputs = self
-                        .cuda_state
-                        .as_ref()
-                        .is_some_and(|s| !s.direct_device_input_ptrs.is_empty());
-                    if !capture_enabled
-                        || !capture_safe
-                        || (end_op - start_op) < 2
-                        || has_direct_inputs
-                    {
+                    if !capture_enabled || !capture_safe || (end_op - start_op) < 2 {
                         self.run_schedule_compute_range(graph, plan, start_op, end_op)?;
                     } else {
                         self.run_or_capture_graphlet(
@@ -3528,6 +3520,7 @@ impl LiveExecBackend {
                 pinned_vas_digest: digest_pinned_vas(used_pinned_keys, |k| {
                     s.pinned.get(k).map_or(0, PinnedWeightBuf::ptr)
                 }),
+                direct_inputs_digest: digest_direct_inputs(&s.direct_device_input_ptrs),
             }
         };
 
@@ -3550,6 +3543,11 @@ impl LiveExecBackend {
         // L1: Remember declined graphlet captures per `(plan_layout_digest, seg_idx)` so a segment
         // that declined once is executed eagerly on subsequent steps without re-recording!
         if self.is_capture_declined(plan_layout_digest, Some(seg_idx)) {
+            return self.run_schedule_compute_range(graph, plan, start_op, end_op);
+        }
+
+        let state = self.cuda_state.as_mut();
+        if state.is_some_and(|s| !s.direct_device_input_ptrs.is_empty() && !s.graphlets.met_before(&key)) {
             return self.run_schedule_compute_range(graph, plan, start_op, end_op);
         }
 
@@ -11846,7 +11844,7 @@ impl LiveExecBackend {
         }
 
         // 2c. Planner-owned `QuantActScratch` (`GEMINI-NEXT-9` §3.3, `#5423`) plus optional
-        //     `FullResident` LLM decode scratch buffers charged strictly against existing VMM
+        //     LLM decode scratch buffers charged strictly against existing VMM
         //     reservation slack (`arena_vmm_slack` + `mirror_room`) and `usable_budget_bytes`
         //     (`cr-454` Codex review item #4):
         //     - `quant_act_scratch`: planner-reserved INT8/FP8 + optional GGML `block_q8_1`
@@ -11856,14 +11854,14 @@ impl LiveExecBackend {
         // The planner's own numbers: were a fusion it planned to find less here, it would
         // start, and round otherwise, only once a longer prompt had grown the buffer.
         let planned = if decode_reserved > 0 {
-            estimate_full_resident_decode_scratch(graph, &plan.schedule)
+            estimate_decode_scratch(graph, &plan.schedule)
         } else {
             DecodeScratchPlan::default()
         };
         let required_fused_out = usize::try_from(planned.fused_out_bytes).unwrap_or(0);
         let required_kv_meta = usize::try_from(planned.kv_meta_bytes).unwrap_or(0);
         let extra_ggml_quant: usize =
-            if plan.residency_mode == ResidencyMode::FullResident {
+            if plan.residency_mode.merges_steps() {
                 let mut max_quant = planned.ggml_quant_bytes;
                 for op in &plan.schedule {
                     let ScheduleOp::ComputeNode { node_id, .. } = op else {
@@ -11947,7 +11945,7 @@ impl LiveExecBackend {
 
         room.turn(planned_quant_extra);
         let cur_quant_scratch = state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let req_quant_scratch = if plan.residency_mode == ResidencyMode::FullResident
+        let req_quant_scratch = if plan.residency_mode.merges_steps()
             && extra_ggml_quant > planned_quant_scratch
         {
             extra_ggml_quant
@@ -11959,13 +11957,13 @@ impl LiveExecBackend {
             && (req_quant_scratch > 0
                 || cur_quant_scratch == 0
                 || (can_retain_pinned_and_arena
-                    && plan.residency_mode == ResidencyMode::FullResident));
+                    && plan.residency_mode.merges_steps()));
         let keep_existing_quant = can_keep_existing_quant && {
             let keep_extra = cur_quant_scratch.saturating_sub(planned_quant_scratch) as u64;
             keep_extra == 0
                 // The current reservation pays only for `planned_quant_scratch`. Any larger
                 // retained buffer must fit the remaining grant and reservation slack.
-                || (plan.residency_mode == ResidencyMode::FullResident
+                || (plan.residency_mode.merges_steps()
                     && room.charge(keep_extra))
         };
         let keep_quant = keep_existing_quant || {
@@ -12038,12 +12036,12 @@ impl LiveExecBackend {
 
         room.turn(planned.fused_out_bytes);
         let cur_fused_out = state.fused_out_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let keep_fused = plan.residency_mode == ResidencyMode::FullResident
+        let keep_fused = plan.residency_mode.merges_steps()
             && cur_fused_out >= required_fused_out
             && cur_fused_out > 0
             && room.charge(cur_fused_out as u64);
         if !keep_fused {
-            let alloc_fused = if plan.residency_mode == ResidencyMode::FullResident
+            let alloc_fused = if plan.residency_mode.merges_steps()
                 && required_fused_out > 0
                 && room.charge(required_fused_out as u64) {
                 required_fused_out
@@ -12074,12 +12072,12 @@ impl LiveExecBackend {
 
         room.turn(planned.kv_meta_bytes);
         let cur_kv_meta = state.kv_meta_scratch.as_ref().map_or(0, DeviceBuf::bytes);
-        let keep_kv_meta = plan.residency_mode == ResidencyMode::FullResident
+        let keep_kv_meta = plan.residency_mode.merges_steps()
             && cur_kv_meta >= required_kv_meta
             && cur_kv_meta > 0
             && room.charge(cur_kv_meta as u64);
         if !keep_kv_meta {
-            let alloc_kv_meta = if plan.residency_mode == ResidencyMode::FullResident
+            let alloc_kv_meta = if plan.residency_mode.merges_steps()
                 && required_kv_meta > 0
                 && room.charge(required_kv_meta as u64) {
                 required_kv_meta
@@ -12120,7 +12118,7 @@ impl LiveExecBackend {
         let cur_f32_covers = cur_res >= req_f32_res
             && cur_lin >= req_f32_lin
             && cur_attn >= req_f32_attn;
-        let keep_f32 = plan.residency_mode == ResidencyMode::FullResident
+        let keep_f32 = plan.residency_mode.merges_steps()
             && cur_f32_covers
             && cur_f32_bytes > 0
             && room.charge(cur_f32_bytes);
@@ -12137,7 +12135,7 @@ impl LiveExecBackend {
                 .saturating_add(grow_lin)
                 .saturating_add(grow_attn);
             let (alloc_res, alloc_lin, alloc_attn, alloc_f32) =
-                if plan.residency_mode == ResidencyMode::FullResident && total_f32_req > 0 {
+                if plan.residency_mode.merges_steps() && total_f32_req > 0 {
                     if total_f32_grow > 0
                         && room.charge(total_f32_grow)
                     {
@@ -12181,12 +12179,12 @@ impl LiveExecBackend {
         mirror_room = room.left();
 
         // 3. Stage missing pinned weights one at a time through PinnedDmaRing (<= 128 MiB host
-        //    RAM, #5375, #5379 cancellation, atomic publish). Under FullResident, pack sibling
+        //    RAM, #5375, #5379 cancellation, atomic publish). Where steps are merged, pack sibling
         //    Linear weight groups (`[W_q; W_k; W_v]`, `[W_gate; W_up]`) contiguously inside ONE
         //    zero-extra-VRAM `DeviceBuf` slab so `M == 1` decode fuses them into a single GEMV.
         let mut slab_groups: Vec<(Vec<(WeightKey, u64)>, bool)> = Vec::new();
         let mut slab_claimed: BTreeSet<WeightKey> = BTreeSet::new();
-        if plan.residency_mode == ResidencyMode::FullResident {
+        if plan.residency_mode.merges_steps() {
             let mut silu_mul_inputs: BTreeSet<ValId> = BTreeSet::new();
             for op in &plan.schedule {
                 if let ScheduleOp::ComputeNode { node_id, .. } = op

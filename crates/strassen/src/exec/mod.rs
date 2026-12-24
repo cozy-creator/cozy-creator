@@ -74,7 +74,7 @@ pub use graph::{
     WeightFidelity, WeightFidelityMask, WeightRef, staged_weights_bytes,
 };
 pub use graphlets::{
-    DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,
+    DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_direct_inputs, digest_pinned_vas,
     digest_plan_layout, digest_ring_slot_vas, digest_staged_offsets,
     partition_schedule_into_segments,
 };
@@ -101,7 +101,7 @@ pub use schedule_opt::{
     FusedRmsNormQ81Plan, FusedSiblingLinearMember, FusedSiblingLinearPlan, FusedSigmoidGatePlan,
     FusedSsmConvPlan, ParallelQkAttnPlan, ScheduleOptPlan, SegmentOptEntry, SegmentedSlice,
     WeightMirror, ZeroCopyReshapeAliases, act_quant_layout, collect_zero_copy_reshape_aliases,
-    estimate_full_resident_decode_scratch, full_resident_decode_scratch, is_scratch_in_ptr_consumer,
+    estimate_decode_scratch, reserved_decode_scratch, is_scratch_in_ptr_consumer,
     plan_decode_fusions, plan_schedule_opt_range, plan_schedule_opt_range_for_mode,
     required_quant_act_scratch_bytes, sibling_linear_output_consumers_max_use, weight_mirror,
 };

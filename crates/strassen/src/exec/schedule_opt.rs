@@ -27,7 +27,7 @@ pub use decode::{
     FusedGgmlSwigluPlan, FusedLinearArgmaxPlan, FusedRmsNormQ81Plan, FusedSiblingLinearMember,
     FusedSiblingLinearPlan, FusedSigmoidGatePlan, FusedSsmConvPlan, ParallelQkAttnPlan,
     WeightMirror, ZeroCopyReshapeAliases, collect_zero_copy_reshape_aliases,
-    estimate_full_resident_decode_scratch, full_resident_decode_scratch, is_scratch_in_ptr_consumer,
+    estimate_decode_scratch, reserved_decode_scratch, is_scratch_in_ptr_consumer,
     plan_decode_fusions, sibling_linear_output_consumers_max_use, weight_mirror,
 };
 pub(crate) use decode::{ggml_weight_encoding_type, weight_dense_dtype};
@@ -245,6 +245,8 @@ pub(super) struct ScheduleAnalysis<'a> {
     last_use: BTreeMap<ValId, usize>,
     silu_mul_inputs: BTreeSet<ValId>,
     original_slices: BTreeMap<ValId, ArenaSlice>,
+    /// Weights copied in for the step. They have none of the small copies ([`weight_mirror`]) that a held one has.
+    copied_in: BTreeSet<(String, String)>,
 }
 
 impl<'a> ScheduleAnalysis<'a> {
@@ -259,8 +261,12 @@ impl<'a> ScheduleAnalysis<'a> {
         let mut last_use = BTreeMap::new();
         let mut silu_mul_inputs = BTreeSet::new();
         let mut original_slices = BTreeMap::new();
+        let mut copied_in = BTreeSet::new();
 
         for (idx, op) in schedule.iter().enumerate() {
+            if let ScheduleOp::WeightH2D { weights, .. } = op {
+                copied_in.extend(weights.iter().map(WeightRef::scoped_cache_key));
+            }
             let ScheduleOp::ComputeNode {
                 node_id,
                 input_slices,
@@ -303,6 +309,7 @@ impl<'a> ScheduleAnalysis<'a> {
             last_use,
             silu_mul_inputs,
             original_slices,
+            copied_in,
         }
     }
 }
@@ -1639,6 +1646,46 @@ mod tests {
         ExecTarget::Sm90
     }
 
+    #[test]
+    fn blocks_that_stay_merge_their_steps_while_others_are_copied_in() {
+        const D: usize = 2048;
+        const MIB: u64 = 1024 * 1024;
+        let mut gb = GraphBuilder::new();
+        let mut h = gb.input("x", TensorDesc::contiguous(vec![1, D], DType::Bf16));
+        for i in 0..6 {
+            let block = gb.block_enter(format!("blocks.{i}"));
+            let sum = push_add(&mut gb, &format!("b{i}.add"), h, h, vec![1, D]);
+            let scale = WeightRef::new("llm", format!("b{i}.norm"), (D * 4) as u64, WeightEncoding::F32);
+            let n = gb.rms_norm(format!("b{i}.norm"), sum, 1e-6, Some(scale), PrecisionReq::default());
+            let [q, k] = ["q", "k"].map(|p| {
+                let w = bf16_weight("llm", &format!("b{i}.{p}"), D * D);
+                gb.linear(format!("b{i}.{p}"), n, D, D, w, None, PrecisionReq::default())
+            });
+            h = push_add(&mut gb, &format!("b{i}.out"), q, k, vec![1, D]);
+            gb.block_exit(block);
+        }
+        gb.mark_output(h);
+        let graph = gb.finish().expect("six blocks");
+        let whole = compile_cuda_plan(&graph);
+        assert_eq!(whole.residency_mode, ResidencyMode::FullResident);
+        let merged = |plan: &crate::exec::planner::CompiledPlan| {
+            let fusions = plan.segment_opts.iter().map(|s| &s.plan.decode_fusions);
+            fusions.fold((0, 0), |(l, n), f| (l + f.fused_sibling_linear.len(), n + f.fused_add_rmsnorm_bf16.len()))
+        };
+        assert_eq!(merged(&whole), (6, 6));
+
+        let tight = HardwareBudget { usable_vram_bytes: whole.peak_total_vram_bytes - 20 * MIB, ..big_budget() };
+        let ladder = compile_cuda_ladder_within(&graph, &tight);
+        let part = ladder.primary().expect("primary plan");
+        verify_schedule(&graph, part).expect("a plan that copies blocks in verifies");
+        let ResidencyMode::PartialResidentPin { resident_blocks, .. } = part.residency_mode else {
+            panic!("expected some blocks to stay, got {}", part.residency_mode);
+        };
+        assert!(resident_blocks > 0 && resident_blocks < 6);
+        assert!(part.vmm_reservations.iter().any(|r| r.role == VmmHandleRole::DecodeScratch));
+        assert_eq!(merged(part), (resident_blocks, resident_blocks));
+    }
+
     fn int8_weight(slot: &str, key: &str, out_f: usize, in_f: usize) -> WeightRef {
         let bytes = WeightEncoding::Int8
             .quant_layout(&[out_f, in_f])
@@ -2490,8 +2537,8 @@ mod tests {
         );
         assert_eq!(df.fused_linear_argmax.len(), 1, "Pass F0 Linear->Argmax planned");
         // What they need beside the arena is the plan's own, and in its peak.
-        let need = full_resident_decode_scratch(&graph, &plan.arena);
-        assert_eq!(need, estimate_full_resident_decode_scratch(&graph, &plan.schedule));
+        let need = reserved_decode_scratch(&graph, &plan.arena);
+        assert_eq!(need, estimate_decode_scratch(&graph, &plan.schedule));
         assert!(need.mirror_bytes > 0 && need.fused_out_bytes > 0);
         let reserved: u64 = plan
             .vmm_reservations

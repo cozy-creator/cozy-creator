@@ -39,7 +39,7 @@ use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
 use crate::exec::schedule_opt::{
-    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, plan_analyzed_range,
+    ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, reserved_decode_scratch, plan_analyzed_range,
     required_quant_act_scratch_bytes,
 };
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
@@ -655,6 +655,13 @@ pub enum ResidencyMode {
     ActivationStriped { stripes: usize },
 }
 
+impl ResidencyMode {
+    /// Whether the plan has room for scratch that lets steps of a block that stays on the card be merged.
+    pub fn merges_steps(self) -> bool {
+        matches!(self, Self::FullResident | Self::PartialResidentPin { .. })
+    }
+}
+
 /// Scoped cross-stream synchronization event identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EventId(pub u32);
@@ -775,8 +782,8 @@ pub enum VmmHandleRole {
     /// Optional planner-owned quantized-activation scratch (`q`, `scales`) for fused INT8/FP8
     /// activation quantization reuse (`GEMINI-NEXT-9` §3.3).
     QuantActScratch,
-    /// The scratch and small weight copies a `FullResident` plan's merged decode steps need
-    /// ([`full_resident_decode_scratch`]).
+    /// The scratch and small weight copies the merged decode steps of blocks on the card need
+    /// ([`reserved_decode_scratch`]).
     DecodeScratch,
 }
 
@@ -1622,8 +1629,8 @@ pub fn plan_residency_ladder_with_policy(
             };
         // Paid for by the plan: from leftovers, a merged step could find its room gone and round otherwise.
         // Without that room the plan merges none of them.
-        let decode_scratch_vmm = if mode == ResidencyMode::FullResident {
-            let need = round_vmm_window(full_resident_decode_scratch(graph, tier_arena).total_bytes())?;
+        let decode_scratch_vmm = if mode.merges_steps() {
+            let need = round_vmm_window(reserved_decode_scratch(graph, tier_arena).total_bytes())?;
             (checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap).then_some(need)
         } else {
             None
@@ -1667,18 +1674,18 @@ pub fn plan_residency_ladder_with_policy(
     }
     let untiled_quant_scratch_vmm =
         round_vmm_window(required_quant_act_scratch_bytes(graph, arena))?;
-    let partial_max_k_with_scratch = if policy.allow_partial_resident_pin
-        && num_blocks >= 3
-        && untiled_quant_scratch_vmm > 0
-        && let Some(scratch_block_budget) = cap
-            .checked_sub(base_fixed_unstriped)
-            .and_then(|b| b.checked_sub(untiled_quant_scratch_vmm))
-    {
-        let k = find_max_resident(&staying_vmm, scratch_block_budget, 2)?;
-        (k >= 1 && num_blocks - k >= 2).then_some(k)
-    } else {
-        None
-    };
+    let decode_scratch_vmm = round_vmm_window(reserved_decode_scratch(graph, arena).total_bytes())?;
+    let mut partial_max_k_with_scratch = None;
+    if policy.allow_partial_resident_pin && num_blocks >= 3 {
+        // With room for both kinds of scratch if a block can stay beside them, else for the first alone.
+        for scratch in [untiled_quant_scratch_vmm.saturating_add(decode_scratch_vmm), untiled_quant_scratch_vmm] {
+            let left = cap.checked_sub(base_fixed_unstriped).and_then(|b| b.checked_sub(scratch));
+            if partial_max_k_with_scratch.is_none() && scratch > 0 && let Some(left) = left {
+                let k = find_max_resident(&staying_vmm, left, 2)?;
+                partial_max_k_with_scratch = (k >= 1 && num_blocks - k >= 2).then_some(k);
+            }
+        }
+    }
     let double_buf_fits_with_scratch = policy.allow_double_buffered
         && num_blocks >= 2
         && untiled_quant_scratch_vmm > 0

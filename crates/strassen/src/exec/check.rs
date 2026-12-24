@@ -40,7 +40,7 @@ use crate::exec::planner::{
 };
 use crate::exec::schedule_opt::{
     F32DecodeSlot, ScheduleOptPlan, act_quant_layout, collect_zero_copy_reshape_aliases,
-    estimate_full_resident_decode_scratch, ggml_weight_encoding_type, is_scratch_in_ptr_consumer, ranges_overlap, weight_dense_dtype,
+    estimate_decode_scratch, ggml_weight_encoding_type, is_scratch_in_ptr_consumer, ranges_overlap, weight_dense_dtype,
 };
 use crate::exec::ulysses::plan_graph_ulysses;
 use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
@@ -512,7 +512,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
-    let decode_scratch = estimate_full_resident_decode_scratch(graph, &plan.schedule).total_bytes();
+    let decode_scratch = estimate_decode_scratch(graph, &plan.schedule).total_bytes();
     if let Some(backing) = decode_scratch_backing
         && decode_scratch > backing
     {
@@ -2740,11 +2740,8 @@ fn verify_decode_fusions(
     for (&first_op, sib) in &df.fused_sibling_linear {
         let sub = format!("fused_sibling_linear[{first_op}]");
         claim_anchor(first_op, &sub)?;
-        if plan.residency_mode != ResidencyMode::FullResident {
-            return Err(err(
-                &sub,
-                "fused_sibling_linear requires ResidencyMode::FullResident".to_owned(),
-            ));
+        if !plan.residency_mode.merges_steps() {
+            return Err(err(&sub, "fused_sibling_linear needs blocks that stay on the card".to_owned()));
         }
         if !(2..=4).contains(&sib.members.len()) {
             return Err(err(

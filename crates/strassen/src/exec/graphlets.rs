@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, OpNode, SlotId, WeightRef};
+use crate::exec::graph::{GraphFingerprint, OpGraph, OpKind, OpNode, SlotId, ValId, WeightRef};
 use crate::exec::planner::{CompiledPlan, ResidencyMode, ScheduleOp};
 #[cfg(any(feature = "cuda", test))]
 use crate::engine::{GraphSlotKey, GraphSlotLease};
@@ -48,6 +48,8 @@ pub struct GraphletKey {
     pub ring_slot_vas_digest: u64,
     pub staged_offsets_digest: u64,
     pub pinned_vas_digest: u64,
+    /// Inputs the card reads and writes where they are, such as a chat's keys and values.
+    pub direct_inputs_digest: u64,
 }
 
 #[derive(Default)]
@@ -384,6 +386,12 @@ pub fn digest_plan_layout(plan: &CompiledPlan, exec_generation: u64) -> [u8; 32]
     out
 }
 
+/// Deterministic 64-bit digest of the addresses of a run's direct inputs.
+pub fn digest_direct_inputs(at: &BTreeMap<ValId, u64>) -> u64 {
+    let start = seed_digest(0x4449_5245_4354_0004, at.len());
+    finalize_digest(at.iter().fold(start, |h, (val, va)| mix_u64(mix_u64(h, u64::from(val.0)), *va)))
+}
+
 /// Deterministic 64-bit digest of the device base VAs of ring slots read by a `ComputeRun`.
 pub fn digest_ring_slot_vas(slots: &[SlotId], mut va_of: impl FnMut(SlotId) -> u64) -> u64 {
     if slots.is_empty() {
@@ -473,6 +481,7 @@ pub(crate) struct GraphletCache {
     max_entries: usize,
     tick: u64,
     entries: BTreeMap<(GraphFingerprint, usize), CacheEntry>,
+    met: BTreeMap<(GraphFingerprint, usize), GraphletKey>,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -489,7 +498,17 @@ impl GraphletCache {
             max_entries: max_entries.max(1),
             tick: 0,
             entries: BTreeMap::new(),
+            met: BTreeMap::new(),
         }
+    }
+
+    /// Whether the last run of this part had the same `key`. Recording a part costs more than running it, and
+    /// a prompt's passes run once.
+    pub(crate) fn met_before(&mut self, key: &GraphletKey) -> bool {
+        if self.met.len() >= 4 * self.max_entries {
+            self.met.clear();
+        }
+        self.met.insert((key.fingerprint, key.seg_idx), *key) == Some(*key)
     }
 
     #[cfg(test)]
@@ -711,6 +730,7 @@ mod tests {
             ring_slot_vas_digest: digest_ring_slot_vas(&slots, |_| 0x2000_0000),
             staged_offsets_digest: digest_staged_offsets(&slots, |_| Some(off_a.iter())),
             pinned_vas_digest: digest_pinned_vas(&pin, |_| 0x3000_0000),
+            direct_inputs_digest: digest_direct_inputs(&BTreeMap::from([(ValId(0), 0x4000_0000)])),
         };
         let (ours, theirs) = (Arc::new(()), Arc::new(()));
         let (ow, tw) = (Arc::downgrade(&ours), Arc::downgrade(&theirs));
@@ -724,12 +744,15 @@ mod tests {
             Some(lease.slot_idx)
         );
 
-        let mut bads = [key; 5];
+        let mut bads = [key; 6];
         bads[0].arena_va = 0x1000_2000;
         bads[1].ring_slot_vas_digest = digest_ring_slot_vas(&slots, |_| 0x2000_4000);
         bads[2].staged_offsets_digest = digest_staged_offsets(&slots, |_| Some(off_b.iter()));
         bads[3].pinned_vas_digest = digest_pinned_vas(&pin, |_| 0x3000_8000);
         bads[4].plan_layout_digest = layout_b;
+        bads[5].direct_inputs_digest = digest_direct_inputs(&BTreeMap::from([(ValId(0), 0x4000_8000)]));
+        assert!(!cache.met_before(&key) && cache.met_before(&key));
+        assert!(!cache.met_before(&bads[5]) && !cache.met_before(&key));
         for bad in bads {
             assert!(bad != key && cache.resolve_live(&bad, |l| t1.is_lease_live(l)).is_none());
         }

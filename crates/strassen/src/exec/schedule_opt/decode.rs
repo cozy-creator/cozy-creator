@@ -71,7 +71,7 @@ pub enum WeightMirror {
 const MAX_NORM_SOURCE_BYTES: u64 = 64 * 1024;
 const MAX_CONV_SOURCE_BYTES: u64 = 256 * 1024;
 
-/// The copy `op`'s weight gets under `FullResident`, and its size on the GPU.
+/// The copy `op`'s weight gets where it stays on the card, and its size there.
 pub fn weight_mirror(op: &OpKind) -> Option<(&WeightRef, WeightMirror, u64)> {
     let half = |w: &WeightRef| matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16);
     let (w, mirror, bytes) = match op {
@@ -669,8 +669,8 @@ impl DecodeFusionPlan {
     }
 }
 
-/// What the merged decode steps of a `FullResident` plan need beside its arena.
-pub fn estimate_full_resident_decode_scratch(
+/// What a plan's merged decode steps need beside its arena.
+pub fn estimate_decode_scratch(
     graph: &OpGraph,
     schedule: &[ScheduleOp],
 ) -> DecodeScratchPlan {
@@ -681,7 +681,7 @@ pub fn estimate_full_resident_decode_scratch(
 }
 
 /// The same before there is a schedule, for the plan's reservation. Zero on the CPU, which merges nothing.
-pub fn full_resident_decode_scratch(graph: &OpGraph, arena: &ArenaLayout) -> DecodeScratchPlan {
+pub fn reserved_decode_scratch(graph: &OpGraph, arena: &ArenaLayout) -> DecodeScratchPlan {
     if arena.target == ExecTarget::CpuRef {
         return DecodeScratchPlan::default();
     }
@@ -952,13 +952,14 @@ pub(super) fn plan_analyzed_fusions(
         consumers,
         last_use,
         silu_mul_inputs,
+        copied_in,
         ..
     } = analysis;
     let mut opt = DecodeFusionPlan::default();
     let is_full_resident = residency_mode == ResidencyMode::FullResident;
-    let has_scratch = is_full_resident && decode_scratch_reserved;
+    let has_scratch = residency_mode.merges_steps() && decode_scratch_reserved;
     let scratch_plan = if has_scratch {
-        estimate_full_resident_decode_scratch(graph, schedule)
+        estimate_decode_scratch(graph, schedule)
     } else {
         DecodeScratchPlan::default()
     };
@@ -1033,28 +1034,29 @@ pub(super) fn plan_analyzed_fusions(
         ws.is_some_and(|w| ranges_overlap(slice.offset, slice.len, w.offset, w.len))
     };
 
-    // Static mirror eligibility predicates matching `cuda_backend::prepare` under `FullResident`.
+    // Static mirror eligibility predicates matching `cuda_backend::prepare` where the plan reserved the scratch.
+    let held = |w: &WeightRef| has_scratch && !copied_in.contains(&w.scoped_cache_key());
     let can_have_bf16_norm_mirror = |w: &WeightRef| -> bool {
-        has_scratch
+        held(w)
             && w.encoding == WeightEncoding::F32
             && w.bytes >= 4
             && w.bytes <= 65_536
             && w.bytes.is_multiple_of(4)
     };
     let can_have_f32_norm_mirror = |w: &WeightRef| -> bool {
-        has_scratch
+        held(w)
             && matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16)
             && w.bytes >= 2
             && w.bytes <= 65_536
             && w.bytes.is_multiple_of(2)
     };
     let can_have_f32_conv_mirror = |w: &WeightRef| -> bool {
-        has_scratch
+        held(w)
             && matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16)
             && w.bytes <= MAX_CONV_SOURCE_BYTES
     };
     let can_have_gdn_a_log_mirror = |w: &WeightRef| -> bool {
-        has_scratch
+        held(w)
             && (w.key.ends_with(".ssm_a") || w.key == "ssm_a")
             && matches!(
                 w.encoding,
@@ -1393,7 +1395,7 @@ pub(super) fn plan_analyzed_fusions(
         );
     }
 
-    // Pass F1: `FullResident` `M == 1` contiguous sibling `Linear` slab fusion (`[W_q; W_k; W_v]`
+    // Pass F1: `M == 1` contiguous sibling `Linear` slab fusion (`[W_q; W_k; W_v]`
     // for BF16/FP16/GGML and `[W_gate; W_up]` for BF16/FP16) writing into `fused_out_scratch`.
     if fused_out_scratch_bytes > 0 {
         let mut by_input: BTreeMap<(ValId, usize, WeightEncoding), Vec<usize>> = BTreeMap::new();
