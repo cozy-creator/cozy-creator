@@ -22,6 +22,7 @@ metal = ["strassen-kernels/metal", "varena/metal", "dep:libloading"]
 cozy-inputs-derive.workspace = true
 cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
+platform = { workspace = true, features = ["seams-core"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 strassen-kernels = { workspace = true, default-features = false }
