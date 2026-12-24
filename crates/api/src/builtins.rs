@@ -56,6 +56,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/minimax-h3-image",
     "_/p-h3-image",
     "_/upscale-models",
+    "_/casting",
 ];
 
 /// Canonical native LLM package IDs served by `strassen-llm` / `qwen-lm`.

@@ -17,6 +17,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "anima/image",
     "anima/quantize",
     "birefnet/remove_background",
+    "casting/plan",
     "face-identity/extract_faces",
     "face-identity/refine_faces",
     "face-identity/swap_face",
@@ -133,6 +134,12 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         target: "birefnet/remove_background",
         package: "birefnet",
         function: "remove_background",
+        internal: false,
+    },
+    TargetSpec {
+        target: "casting/plan",
+        package: "casting",
+        function: "plan",
         internal: false,
     },
     TargetSpec {
@@ -702,6 +709,12 @@ pub mod anima {
 pub mod birefnet {
     pub const PACKAGE: &str = "birefnet";
     pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
+}
+
+/// Canonical endpoint targets for `_/casting`.
+pub mod casting {
+    pub const PACKAGE: &str = "casting";
+    pub const PLAN: &str = "casting/plan";
 }
 
 /// Canonical endpoint targets for `_/face-identity`.

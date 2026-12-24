@@ -21,6 +21,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "anima/image",
     "anima/quantize",
     "birefnet/remove_background",
+    "casting/plan",
     "face-identity/extract_faces",
     "face-identity/refine_faces",
     "face-identity/swap_face",
@@ -126,6 +127,11 @@ pub mod targets {
     pub mod birefnet {
         pub const PACKAGE: &str = "birefnet";
         pub const REMOVE_BACKGROUND: &str = "birefnet/remove_background";
+    }
+    /// Canonical endpoint targets for `_/casting`.
+    pub mod casting {
+        pub const PACKAGE: &str = "casting";
+        pub const PLAN: &str = "casting/plan";
     }
     /// Canonical endpoint targets for `_/face-identity`.
     pub mod face_identity {
@@ -427,6 +433,19 @@ pub struct BirefnetRemoveBackgroundRequest {
 
 impl ModelRequest for BirefnetRemoveBackgroundRequest {
     const TARGET: &'static str = "birefnet/remove_background";
+}
+
+/// Request payload for `casting/plan`: Find visual cues for two to four performers in an edit plate. Return one observation per source in the given order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CastingPlanRequest {
+    /// The exact clip to edit, already trimmed.
+    pub plate: MediaInput,
+    /// Distinct source performer descriptions in the caller's fixed replacement order.
+    pub roles: Vec<String>,
+}
+
+impl ModelRequest for CastingPlanRequest {
+    const TARGET: &'static str = "casting/plan";
 }
 
 /// Request payload for `face-identity/extract_faces`: Detect faces in reference images and return cropped, upscaled face portraits.
@@ -3299,6 +3318,11 @@ impl<'a> CozyModels<'a> {
         BirefnetModels { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/casting`.
+    pub fn casting(&self) -> CastingModels<'a> {
+        CastingModels { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/face-identity`.
     pub fn face_identity(&self) -> FaceIdentityModels<'a> {
         FaceIdentityModels { ctx: self.ctx }
@@ -3475,6 +3499,24 @@ impl<'a> BirefnetModels<'a> {
 
     /// Build a [`CallSpec`] for `birefnet/remove_background` (for `CozyCtx::join_all` or memoized calls).
     pub fn remove_background_spec(&self, req: &BirefnetRemoveBackgroundRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/casting`.
+#[derive(Clone, Copy)]
+pub struct CastingModels<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> CastingModels<'a> {
+    /// Invoke `casting/plan`.
+    pub async fn plan(&self, req: CastingPlanRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `casting/plan` (for `CozyCtx::join_all` or memoized calls).
+    pub fn plan_spec(&self, req: &CastingPlanRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }
