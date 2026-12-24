@@ -877,6 +877,16 @@ impl DeviceTensorStore {
         }
     }
 
+    /// Where the tensors on the GPU are, and the bytes of each.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_places(&self) -> BTreeSet<(CuDevicePtr, u64)> {
+        let place = |entry: &TensorEntry| match &entry.backing {
+            TensorBacking::CudaDevice(buf) => Some((buf.ptr(), entry.byte_len)),
+            _ => None,
+        };
+        self.entries.values().filter_map(place).collect()
+    }
+
     /// `handle`'s tensor under another shape that its memory has room for. `handle` is gone then.
     #[cfg(feature = "cuda")]
     pub(crate) fn reshape_cuda_device(

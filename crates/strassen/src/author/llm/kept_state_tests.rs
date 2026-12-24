@@ -1416,6 +1416,39 @@ fn an_answer_goes_on_while_its_state_grows() {
 }
 
 #[test]
+fn chats_that_take_turns_share_a_graph() {
+    const TURNS: usize = 12;
+    everywhere(|host, model| {
+        // Without the check, which captures.
+        host.session_mut().backend_mut().check_followed_graphs = false;
+        let answer = |host: &mut SessionRequestHost<'_>, prompts: [&[u32]; 2], tokens: usize| {
+            let before = host.session().backend().stats().clone();
+            let said = with_request(host, |req| {
+                let mut chats = prompts.map(|ids| (req.session("m"), ids.to_vec()));
+                for _ in 0..TURNS / tokens {
+                    for (s, ids) in &mut chats {
+                        let got = say(model, req, s, &*ids, tokens as u32, DraftPolicy::Off);
+                        ids.extend(got.unwrap().tokens);
+                    }
+                }
+                chats.map(|(_, ids)| ids)
+            });
+            let now = host.session().backend().stats();
+            let captured = now.cuda_graph_captures - before.cuda_graph_captures;
+            (said, captured, now.cuda_graph_follows - before.cuda_graph_follows)
+        };
+        let prompts: [&[u32]; 2] = [&[2, 9, 4, 11, 6], &[7, 3, 12, 5, 20, 8, 17]];
+        let (alone, ..) = answer(host, prompts, TURNS);
+        let (in_turns, captured, followed) = answer(host, prompts, 1);
+        assert_eq!(in_turns, alone);
+        if host.is_cuda_host() {
+            assert!(captured < TURNS as u64, "{captured} captures, {followed} changes");
+            assert!(followed >= TURNS as u64, "{captured} captures, {followed} changes");
+        }
+    });
+}
+
+#[test]
 #[cfg(feature = "cuda")]
 fn a_node_that_stays_as_it_was_is_noticed() {
     everywhere(|host, model| {

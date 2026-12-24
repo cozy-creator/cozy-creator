@@ -3679,13 +3679,15 @@ impl CudaEngineInner {
         self.runtime.lock().unwrap_or_else(|e| e.into_inner()).graph_reader()
     }
 
-    /// Lets nodes of the graph in `slot` launch something else from the next replay on.
+    /// Lets nodes of the graph in `slot` launch something else from the next replay on. With `both`
+    /// the graph it was made from says so too when it is read.
     pub(crate) fn set_launches<'a>(
         &self,
         slot: usize,
         nodes: impl Iterator<Item = (Node, &'a Launch)>,
+        both: bool,
     ) -> Result<()> {
-        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).set_launches(slot, nodes)
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).set_launches(slot, nodes, both)
     }
 
     /// Abort an actively open capture segment (called strictly when `segment_open == true`)

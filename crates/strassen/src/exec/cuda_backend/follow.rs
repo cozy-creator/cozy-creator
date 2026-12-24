@@ -2,7 +2,7 @@
 //! that read them launch again, into a graph that never runs, and those launches are set in the nodes
 //! of the graph that is there.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use super::residency::Places;
@@ -12,13 +12,10 @@ use super::{
 };
 use crate::cuda_ffi::{CapturedBlockGraph, CuDevicePtr, GraphReader};
 use crate::exec::executor::{ExecBackend as _, ExecError};
-use crate::exec::graph::{OpGraph, TensorDesc, ValId};
+use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::planner::CompiledPlan;
 use crate::exec::tensor_store::{ExecInput, ExecOutputBinding};
 use crate::graph_nodes::{Launch, Node, Stretch, Walk};
-
-/// How many earlier [`Places`] a graph can go back to without a capture: chats answer in turns.
-const EARLIER_PLACES: usize = 3;
 
 /// The in-place inputs bound for a run.
 #[derive(Default)]
@@ -123,14 +120,15 @@ struct Site {
 
 /// The operations of a captured graph that read where its in-place inputs are.
 pub(super) struct Sites {
-    /// CUDA changes a node of the executable graph through the one it was made from.
+    /// The executable graph's nodes are named by those of the one it was made from.
     _source: Mutex<CapturedBlockGraph>,
     reader: GraphReader,
     ends: Vec<Vec<Node>>,
     sites: Vec<Site>,
     scratch: BTreeMap<ValId, CuDevicePtr>,
-    /// What the nodes launched in the places before these.
-    earlier: VecDeque<(Places, Vec<Launch>)>,
+    /// What the nodes launched in other places, for each chat that still has its state there. So
+    /// chats that take turns share this graph, and the card's memory bounds how many there are.
+    earlier: BTreeMap<Places, Vec<Launch>>,
 }
 
 /// Finds the [`Site`]s while a graph is captured.
@@ -185,7 +183,7 @@ impl Trace {
             ends: self.ends,
             sites: self.sites,
             scratch: self.scratch,
-            earlier: VecDeque::new(),
+            earlier: BTreeMap::new(),
         }
     }
 }
@@ -243,16 +241,45 @@ impl LiveExecBackend {
         graph: &OpGraph,
         plan: &CompiledPlan,
     ) -> Result<bool, ExecError> {
-        let Some(state) = self.cuda_state.as_mut() else { return Ok(false) };
+        let Some(state) = self.cuda_state.as_ref() else { return Ok(false) };
         let places = state.direct_device_input_ptrs.places();
-        let Some(mut captured) = state.captured_plans.take_entry(plan.graph_fingerprint) else {
+        self.go_to(plan.graph_fingerprint, places, Some((graph, plan)))
+    }
+
+    /// Lets the graph captured as `of` work in `places` where it has been before, as it does when
+    /// chats take turns. `hash` is theirs. `false` if it hasn't been there: then nothing changes.
+    pub(super) fn follow_back(
+        &mut self,
+        of: GraphFingerprint,
+        places: Places,
+        hash: u64,
+    ) -> Result<bool, ExecError> {
+        let Some(state) = self.cuda_state.as_ref() else { return Ok(false) };
+        let known = state.captured_plans.sites(of).is_some_and(|s| s.earlier.contains_key(&places));
+        if self.check_followed_graphs || !known || !self.go_to(of, places, None)? {
+            return Ok(false);
+        }
+        let warm = self.cuda_state.as_mut().and_then(|s| s.warm_graph_fast_paths.get_mut(&of));
+        Ok(warm.map(|warm| warm.direct_va_hash = hash).is_some())
+    }
+
+    /// Without `run`, `places` must be known.
+    fn go_to(
+        &mut self,
+        of: GraphFingerprint,
+        places: Places,
+        run: Option<(&OpGraph, &CompiledPlan)>,
+    ) -> Result<bool, ExecError> {
+        let Some(mut captured) =
+            self.cuda_state.as_mut().and_then(|state| state.captured_plans.take_entry(of))
+        else {
             return Ok(false);
         };
         let followed = match captured.sites.as_mut() {
             _ if captured.places == places => Ok(true),
             Some(sites) => {
                 let slot = captured.lease.slot_idx;
-                self.move_sites(graph, plan, slot, sites, &captured.places, &places)
+                self.move_sites(run, slot, sites, &captured.places, &places)
             }
             None => Ok(false),
         };
@@ -327,19 +354,16 @@ impl LiveExecBackend {
 
     fn move_sites(
         &mut self,
-        graph: &OpGraph,
-        plan: &CompiledPlan,
+        run: Option<(&OpGraph, &CompiledPlan)>,
         slot: usize,
         sites: &mut Sites,
         from: &Places,
         to: &Places,
     ) -> Result<bool, ExecError> {
-        let known = sites.earlier.iter().position(|(places, _)| places == to);
-        let launches = match known.and_then(|at| sites.earlier.remove(at)) {
-            Some((_, launches)) => Some(launches),
-            None => self.launches_at(graph, plan, sites, from, to),
-        };
-        let Some(launches) = launches else { return Ok(false) };
+        let known = sites.earlier.remove(to);
+        let new = known.is_none();
+        let captured = || run.and_then(|(graph, plan)| self.launches_at(graph, plan, sites, from, to));
+        let Some(launches) = known.or_else(captured) else { return Ok(false) };
         let mut forget_one = std::mem::take(&mut self.inject_node_left_as_it_was);
         let nodes = sites.sites.iter().flat_map(|site| &site.launched.nodes);
         let changed = nodes
@@ -351,7 +375,7 @@ impl LiveExecBackend {
             .engine
             .cuda_inner()
             .map_err(|e| map_strassen_err("cuda_graph_follow", 0, e))?
-            .set_launches(slot, changed);
+            .set_launches(slot, changed, self.check_followed_graphs);
         if let Err(error) = set {
             tracing::warn!("a captured graph can't follow its inputs: {error}");
             return Ok(false);
@@ -361,10 +385,14 @@ impl LiveExecBackend {
             .zip(launches)
             .map(|(placed, launch)| std::mem::replace(&mut placed.launch, launch))
             .collect();
-        sites.earlier.push_front((from.clone(), before));
-        sites.earlier.truncate(EARLIER_PLACES);
+        sites.earlier.insert(from.clone(), before);
+        if new {
+            // A state that grew or is gone leaves places nobody comes back to.
+            let there = self.tensor_store.cuda_places();
+            sites.earlier.retain(|places, _| places.values().all(|place| there.contains(place)));
+        }
         self.stats.cuda_graph_follows = self.stats.cuda_graph_follows.saturating_add(1);
-        if self.check_followed_graphs {
+        if let Some((graph, plan)) = run.filter(|_| self.check_followed_graphs) {
             self.check_followed(graph, plan, sites)?;
         }
         Ok(true)

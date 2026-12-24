@@ -273,12 +273,13 @@ impl CudaBlockGraphRuntime {
         })
     }
 
-    /// Lets `nodes` of the graph that `block`'s executable one was made from do something else, in
-    /// both. Launches of it under way aren't affected. After an error neither is of use.
+    /// Lets nodes of `block`'s executable graph do something else, and with `both` those of the one
+    /// it was made from. Launches under way aren't affected. After an error neither is of use.
     pub(crate) fn set_launches<'a>(
         &self,
         block: usize,
         nodes: impl Iterator<Item = (Node, &'a Launch)>,
+        both: bool,
     ) -> Result<()> {
         let (Some(exec), Some(fns)) = (self.block_graph(block), self.driver.graph_nodes.as_ref())
         else {
@@ -314,10 +315,12 @@ impl CudaBlockGraphRuntime {
                             "cuGraphExecKernelNodeSetParams_v2",
                             (fns.set_exec_kernel)(exec, node, &params),
                         )?;
-                        check_cu(
-                            "cuGraphKernelNodeSetParams_v2",
-                            (fns.set_kernel)(node, &params),
-                        )?;
+                        if both {
+                            check_cu(
+                                "cuGraphKernelNodeSetParams_v2",
+                                (fns.set_kernel)(node, &params),
+                            )?;
+                        }
                     }
                 }
                 Launch::Copy(copy) => {
@@ -327,7 +330,9 @@ impl CudaBlockGraphRuntime {
                             "cuGraphExecMemcpyNodeSetParams",
                             (fns.set_exec_copy)(exec, node, &**copy, self.context),
                         )?;
-                        check_cu("cuGraphMemcpyNodeSetParams", (fns.set_copy)(node, &**copy))?;
+                        if both {
+                            check_cu("cuGraphMemcpyNodeSetParams", (fns.set_copy)(node, &**copy))?;
+                        }
                     }
                 }
                 Launch::Fill(fill) => {
@@ -337,7 +342,9 @@ impl CudaBlockGraphRuntime {
                             "cuGraphExecMemsetNodeSetParams",
                             (fns.set_exec_fill)(exec, node, fill, self.context),
                         )?;
-                        check_cu("cuGraphMemsetNodeSetParams", (fns.set_fill)(node, fill))?;
+                        if both {
+                            check_cu("cuGraphMemsetNodeSetParams", (fns.set_fill)(node, fill))?;
+                        }
                     }
                 }
                 Launch::Nothing => {}

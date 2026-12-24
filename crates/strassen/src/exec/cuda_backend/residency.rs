@@ -281,6 +281,11 @@ impl CapturedGraphCache {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    pub(super) fn sites(&self, fingerprint: GraphFingerprint) -> Option<&super::follow::Sites> {
+        self.entries.get(&fingerprint)?.sites.as_ref()
+    }
+
     pub(super) fn take_entry(
         &mut self,
         fingerprint: GraphFingerprint,

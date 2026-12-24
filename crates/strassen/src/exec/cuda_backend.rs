@@ -1012,7 +1012,7 @@ struct WarmGraphFastEntry {
     slot_idx: usize,
     check_receipt: crate::exec::check::CheckReceipt,
     host_input_slices: Vec<(ValId, ArenaSlice)>,
-    direct_input_vals: Vec<(ValId, u64)>,
+    direct_input_vals: Vec<ValId>,
     single_host_output: Option<ArenaSlice>,
 }
 
@@ -2868,7 +2868,7 @@ impl LiveExecBackend {
             }
             super::cancel::check()?;
 
-            let (slot_idx, out_slice) = {
+            let (slot_idx, out_slice, moved) = {
                 let Some(s) = self.cuda_state.as_ref() else {
                     return Ok(None);
                 };
@@ -2896,23 +2896,26 @@ impl LiveExecBackend {
                         return Ok(None);
                     }
                 }
-                let mut d_hash = NO_PLACES;
-                for (handle, &(val_id, expected_len)) in
-                    direct_handles.iter().zip(entry.direct_input_vals.iter())
-                {
-                    let Ok(ptr) = self
-                        .tensor_store
-                        .cuda_device_ptr_len_only(handle, expected_len)
-                    else {
-                        return Ok(None);
-                    };
-                    d_hash = hash_place(d_hash, val_id, ptr, expected_len);
-                }
-                if d_hash != entry.direct_va_hash {
+                let place = |(handle, &val): (&&DeviceTensorId, &ValId)| {
+                    let bytes = handle.byte_len();
+                    let ptr = self.tensor_store.cuda_device_ptr_len_only(handle, bytes).ok()?;
+                    Some((val, (ptr, bytes)))
+                };
+                let places = direct_handles.iter().zip(&entry.direct_input_vals).map(place);
+                let Some(places) = places.collect::<Option<Vec<_>>>() else {
                     return Ok(None);
-                }
-                (entry.slot_idx, out_slice)
+                };
+                let hash = places.iter().fold(NO_PLACES, |hash, &(val, (ptr, bytes))| {
+                    hash_place(hash, val, ptr, bytes)
+                });
+                let moved = (hash != entry.direct_va_hash).then_some((places, hash));
+                (entry.slot_idx, out_slice, moved)
             };
+            if let Some((places, hash)) = moved
+                && !self.follow_back(fingerprint, places.into_iter().collect(), hash)?
+            {
+                return Ok(None);
+            }
             // A chat that is answering is not idle: another's memory leaves before its.
             for handle in direct_handles {
                 self.tensor_store.touch_handle(handle);
@@ -3029,7 +3032,7 @@ impl LiveExecBackend {
                         continue;
                     };
                     d_hash = hash_place(d_hash, v, ptr, bytes);
-                    direct_input_vals.push((v, bytes));
+                    direct_input_vals.push(v);
                 }
                 Some(ExecInput::Device(_)) | None => others = true,
             }
