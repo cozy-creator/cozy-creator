@@ -633,6 +633,7 @@ where
     let lw = (pad_w * 4) / WAN_LQ_UNSHUFFLE_FACTOR;
     let ph = lh / cfg.wan.patch_size[1];
     let pw = lw / cfg.wan.patch_size[2];
+    let vram_budget_bytes = req.memory_phase(MemoryPhase::Inspect).vram_budget_bytes;
     let storage_mode = select_wan_kv_ring_storage_mode(
         &cfg.wan,
         cfg.wan.ring_keyframes,
@@ -640,7 +641,7 @@ where
         ph,
         pw,
         dtype,
-        req.vram_budget_bytes(),
+        vram_budget_bytes,
     );
 
     let static_state = wan_precompute_static_prompt(req, &cfg.wan, 1, dtype).await?;
