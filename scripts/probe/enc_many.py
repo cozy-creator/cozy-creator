@@ -188,7 +188,8 @@ def judge(p, side, kind, i, asked, saved, restart):
 def copied(p, tag, bad):
     """The project's folder copied by `cp -a`, open and then locked: does the copy work, and does each open on another computer (a home of its own), run, and take edits?"""
     from copy import copy
-    other = HOMES.setdefault("other", Home("home-other", h.binary)); other.start(); names, _ = boxes(p)
+    if "other" not in HOMES: HOMES["other"] = Home("home-other", h.binary); HOMES["other"].start(); installed(HOMES["other"], Project(HOMES["other"], "plain-other", True))
+    other = HOMES["other"]; names, _ = boxes(p)
     for how in ("open", "locked"):
         if how == "locked": p.lock()
         to = T / "copies" / f"{p.dir.name}-{how}"; to.parent.mkdir(exist_ok=True); c = subprocess.run(["cp", "-a", str(p.dir), str(to)], capture_output=True, text=True); lines = c.stderr.strip().splitlines()
