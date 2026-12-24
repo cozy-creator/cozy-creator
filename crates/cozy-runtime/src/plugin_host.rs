@@ -2494,6 +2494,7 @@ impl PluginHost {
             }
             let dense_attention = strassen::prelude::DenseAttention::from_policy(policy);
 
+            let elastic_join = run_ctx.elastic_join();
             let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
                 let mut progress_sink = IpcRunProgressSink::new(
@@ -2545,7 +2546,7 @@ impl PluginHost {
 
                 // Enforce full request policy validation BEFORE executing the entrypoint (`S4`).
                 let mut extra_resources = lease.custom_adapter_resources.clone();
-                if let Some(join_ctx) = run_ctx.elastic_join() {
+                if let Some(join_ctx) = elastic_join {
                     extra_resources.insert(
                         strassen::ELASTIC_JOIN_RESOURCE_KEY.to_owned(),
                         Arc::new(join_ctx),

@@ -232,7 +232,8 @@ pub(crate) struct GangGrant {
     pub(crate) yield_flag: Arc<AtomicBool>,
     preempt_paused: Arc<AtomicBool>,
     ranks: Vec<DispatchedRank>,
-    elastic_join_rx: Option<mpsc::Receiver<DispatchedRank>>,
+    elastic_join_tx: Option<mpsc::Sender<GangLoopEvent>>,
+    elastic_join_rx: Option<mpsc::Receiver<GangLoopEvent>>,
     inbox: mpsc::Sender<InboxMsg>,
     leases: Arc<WorkerLeaseTable>,
     finished: bool,
@@ -281,8 +282,9 @@ impl GangGrant {
     /// offset recorded strictly before `JobFinished` returns the worker to the scheduler.
     pub(crate) fn execute_gang_with_stderr_end(mut self, payload: GangInvokePayload) -> io::Result<(Frame, u64)> {
         self.finished = true;
-        let (ranks, join_rx, (tx, rx), stderr_end) = (
+        let (ranks, ev_tx, ev_rx, (tx, rx), stderr_end) = (
             std::mem::take(&mut self.ranks),
+            self.elastic_join_tx.take(),
             self.elastic_join_rx.take(),
             mpsc::channel(),
             AtomicU64::new(0),
@@ -290,7 +292,7 @@ impl GangGrant {
         execute_gang_job(
             self.job_id,
             ranks,
-            join_rx,
+            ev_tx.zip(ev_rx),
             payload,
             Arc::clone(&self.preempt_paused),
             tx,
@@ -697,7 +699,7 @@ struct ActiveJob {
     scope_id: executor_api::ScopeId,
     host_ram_credit_bytes: u64,
     vram_budget_bytes: u64,
-    elastic_join_tx: Option<mpsc::Sender<DispatchedRank>>,
+    elastic_join_tx: Option<mpsc::Sender<GangLoopEvent>>,
     yielded: Arc<AtomicBool>,
     preempt_paused: Arc<AtomicBool>,
 }
@@ -2426,7 +2428,7 @@ impl Reactor {
                             );
                             match join_rank {
                                 Ok((dr, tx)) => {
-                                    if tx.send(dr).is_ok() {
+                                    if tx.send(GangLoopEvent::JoinRank(Box::new(dr))).is_ok() {
                                         if let Some(a) = self.active_jobs.get_mut(&job_id) {
                                             a.active_rank_gpus.insert(gpu);
                                         }
@@ -2842,7 +2844,7 @@ impl Reactor {
         target_comm_id: Option<u64>,
         target_comm_gen: Option<u64>,
         step_idx: u64,
-    ) -> Result<(DispatchedRank, mpsc::Sender<DispatchedRank>), String> {
+    ) -> Result<(DispatchedRank, mpsc::Sender<GangLoopEvent>), String> {
         let active = self
             .active_jobs
             .get(&job_id)
@@ -2942,11 +2944,11 @@ impl Reactor {
             .cloned()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let preempt_paused = Arc::new(AtomicBool::new(false));
-        let (join_tx, join_rx) = match &pending.action {
-            JobAction::ExclusiveLease { .. } => (None, None),
+        let (join_tx_active, join_tx_grant, join_rx) = match &pending.action {
+            JobAction::ExclusiveLease { .. } => (None, None, None),
             JobAction::OnDispatch(_) | JobAction::GangInvoke { .. } => {
                 let (tx, rx) = mpsc::channel();
-                (Some(tx), Some(rx))
+                (Some(tx.clone()), Some(tx), Some(rx))
             }
         };
         self.active_jobs.insert(
@@ -2960,7 +2962,7 @@ impl Reactor {
                 scope_id,
                 host_ram_credit_bytes,
                 vram_budget_bytes,
-                elastic_join_tx: join_tx,
+                elastic_join_tx: join_tx_active,
                 yielded,
                 preempt_paused: Arc::clone(&preempt_paused),
             },
@@ -3023,6 +3025,7 @@ impl Reactor {
                     yield_flag,
                     preempt_paused,
                     ranks,
+                    elastic_join_tx: join_tx_grant,
                     elastic_join_rx: join_rx,
                     inbox: self.inbox_tx.clone(),
                     leases: Arc::clone(&self.leases),
@@ -3039,10 +3042,11 @@ impl Reactor {
                 }
                 let inbox = self.inbox_tx.clone();
                 let leases = Arc::clone(&self.leases);
+                let ev_chan = join_tx_grant.zip(join_rx);
                 if let Ok(handle) = std::thread::Builder::new()
                     .name(format!("gang-job-{}", job_id.0))
                     .spawn(move || {
-                        execute_gang_job(job_id, ranks, join_rx, *payload, preempt_paused, reply, inbox, leases, None)
+                        execute_gang_job(job_id, ranks, ev_chan, *payload, preempt_paused, reply, inbox, leases, None)
                     })
                 {
                     self.job_threads.push(handle);
@@ -3050,6 +3054,19 @@ impl Reactor {
             }
         }
     }
+}
+
+struct RankDone {
+    rank: u32,
+    pid: Option<u32>,
+    root_path: PathBuf,
+    stderr_from: u64,
+    res: io::Result<Frame>,
+}
+
+enum GangLoopEvent {
+    RankDone(RankDone),
+    JoinRank(Box<DispatchedRank>),
 }
 
 struct DispatchedRank {
@@ -3093,10 +3110,86 @@ fn cancel_gang_peers_live(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_gang_rank<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    r: DispatchedRank,
+    ev_tx: mpsc::Sender<GangLoopEvent>,
+    payload: &'env GangInvokePayload,
+    preempt_paused: &'env Arc<AtomicBool>,
+    gang_progress: &'env Arc<AtomicU64>,
+    aborted: &'env AtomicBool,
+    live_peers: &'env Mutex<Vec<(PhysicalGpuId, WorkerClient)>>,
+    inbox: &'env mpsc::Sender<InboxMsg>,
+    leases: &'env Arc<WorkerLeaseTable>,
+    stderr_end_out: Option<&'env AtomicU64>,
+) {
+    scope.spawn(move || {
+        let stderr_from = (!r.root_path.as_os_str().is_empty())
+            .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
+            .unwrap_or(0);
+        let res = run_single_rank(&r, payload, preempt_paused, gang_progress, inbox, leases, stderr_end_out);
+        let failed = match &res {
+            Err(e) => Some(e.to_string()),
+            Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
+                if !f.detail.is_empty() {
+                    f.detail.clone()
+                } else {
+                    "rank invoke failed".into()
+                },
+            ),
+            Ok(f)
+                if f.outcome
+                    .as_ref()
+                    .is_none_or(|o| o.terminal != "succeeded") =>
+            {
+                Some(
+                    f.outcome
+                        .as_ref()
+                        .map(|o| o.message.clone())
+                        .unwrap_or_else(|| "rank did not succeed".into()),
+                )
+            }
+            Ok(_) => None,
+        };
+        if let Some(reason) = failed {
+            let has_peers = live_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                > 1;
+            if !aborted.swap(true, Ordering::AcqRel) && (r.world_size > 1 || has_peers) {
+                if let (Some(comm_id), Some(comm_generation)) = (r.comm_id, r.comm_generation) {
+                    let _ = inbox.send(InboxMsg::CoreEvent(
+                        CoreEvent::NcclCommInvalidated {
+                            comm_id,
+                            comm_generation,
+                            gang_gpus: r.gang_gpus.clone(),
+                            reason: reason.clone(),
+                        },
+                    ));
+                }
+                cancel_gang_peers_live(live_peers, &r.client.gpu, &payload.request_id);
+            }
+        }
+        live_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(g, _)| *g != r.client.gpu);
+        let _ = ev_tx.send(GangLoopEvent::RankDone(RankDone {
+            rank: r.rank,
+            pid: r.pid,
+            root_path: r.root_path,
+            stderr_from,
+            res,
+        }));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_gang_job(
     job_id: JobId,
     ranks: Vec<DispatchedRank>,
-    elastic_join_rx: Option<mpsc::Receiver<DispatchedRank>>,
+    ev_channel: Option<(mpsc::Sender<GangLoopEvent>, mpsc::Receiver<GangLoopEvent>)>,
     payload: GangInvokePayload,
     preempt_paused: Arc<AtomicBool>,
     reply_tx: mpsc::Sender<io::Result<Frame>>,
@@ -3104,14 +3197,6 @@ fn execute_gang_job(
     leases: Arc<WorkerLeaseTable>,
     stderr_end_out: Option<&AtomicU64>,
 ) {
-    struct RankDone {
-        rank: u32,
-        pid: Option<u32>,
-        root_path: PathBuf,
-        stderr_from: u64,
-        res: io::Result<Frame>,
-    }
-
     let aborted = AtomicBool::new(false);
     let gang_progress = Arc::new(AtomicU64::new(0));
     let live_peers: Mutex<Vec<(PhysicalGpuId, WorkerClient)>> = Mutex::new(
@@ -3120,88 +3205,18 @@ fn execute_gang_job(
             .map(|r| (r.client.gpu.clone(), r.client.clone()))
             .collect(),
     );
+    let (ev_tx, ev_rx) = ev_channel.unwrap_or_else(mpsc::channel);
 
     let results: Vec<RankDone> = std::thread::scope(|scope| {
-        let (done_tx, done_rx) = mpsc::channel::<RankDone>();
-        let spawn_rank = |r: DispatchedRank,
-                          done_tx: mpsc::Sender<RankDone>,
-                          payload_ref: &GangInvokePayload,
-                          paused_ref: &Arc<AtomicBool>,
-                          gang_progress_ref: &Arc<AtomicU64>,
-                          aborted_ref: &AtomicBool,
-                          live_peers_ref: &Mutex<Vec<(PhysicalGpuId, WorkerClient)>>,
-                          inbox_ref: &mpsc::Sender<InboxMsg>,
-                          leases_ref: &Arc<WorkerLeaseTable>| {
-            scope.spawn(move || {
-                let stderr_from = (!r.root_path.as_os_str().is_empty())
-                    .then(|| std::fs::metadata(r.root_path.join("stderr.log")).map_or(0, |m| m.len()))
-                    .unwrap_or(0);
-                let res = run_single_rank(&r, payload_ref, paused_ref, gang_progress_ref, inbox_ref, leases_ref, stderr_end_out);
-                let failed = match &res {
-                    Err(e) => Some(e.to_string()),
-                    Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
-                        if !f.detail.is_empty() {
-                            f.detail.clone()
-                        } else {
-                            "rank invoke failed".into()
-                        },
-                    ),
-                    Ok(f)
-                        if f.outcome
-                            .as_ref()
-                            .is_none_or(|o| o.terminal != "succeeded") =>
-                    {
-                        Some(
-                            f.outcome
-                                .as_ref()
-                                .map(|o| o.message.clone())
-                                .unwrap_or_else(|| "rank did not succeed".into()),
-                        )
-                    }
-                    Ok(_) => None,
-                };
-                if let Some(reason) = failed {
-                    let has_peers = live_peers_ref
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .len()
-                        > 1;
-                    if !aborted_ref.swap(true, Ordering::AcqRel) && (r.world_size > 1 || has_peers) {
-                        if let (Some(comm_id), Some(comm_generation)) = (r.comm_id, r.comm_generation) {
-                            let _ = inbox_ref.send(InboxMsg::CoreEvent(
-                                CoreEvent::NcclCommInvalidated {
-                                    comm_id,
-                                    comm_generation,
-                                    gang_gpus: r.gang_gpus.clone(),
-                                    reason: reason.clone(),
-                                },
-                            ));
-                        }
-                        cancel_gang_peers_live(live_peers_ref, &r.client.gpu, &payload_ref.request_id);
-                    }
-                }
-                live_peers_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(g, _)| *g != r.client.gpu);
-                let _ = done_tx.send(RankDone {
-                    rank: r.rank,
-                    pid: r.pid,
-                    root_path: r.root_path,
-                    stderr_from,
-                    res,
-                });
-            });
-        };
-
         let mut active_threads = 0usize;
         let mut rank0_done = false;
         let mut collected = Vec::with_capacity(ranks.len());
         for r in ranks {
             active_threads += 1;
-            spawn_rank(
+            spawn_gang_rank(
+                scope,
                 r,
-                done_tx.clone(),
+                ev_tx.clone(),
                 &payload,
                 &preempt_paused,
                 &gang_progress,
@@ -3209,21 +3224,23 @@ fn execute_gang_job(
                 &live_peers,
                 &inbox,
                 &leases,
+                stderr_end_out,
             );
         }
 
         while active_threads > 0 {
-            if let Some(ref jrx) = elastic_join_rx {
-                if !rank0_done {
-                    while let Ok(jr) = jrx.try_recv() {
+            match ev_rx.recv() {
+                Ok(GangLoopEvent::JoinRank(jr)) => {
+                    if !rank0_done {
                         live_peers
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push((jr.client.gpu.clone(), jr.client.clone()));
                         active_threads += 1;
-                        spawn_rank(
-                            jr,
-                            done_tx.clone(),
+                        spawn_gang_rank(
+                            scope,
+                            *jr,
+                            ev_tx.clone(),
                             &payload,
                             &preempt_paused,
                             &gang_progress,
@@ -3231,28 +3248,21 @@ fn execute_gang_job(
                             &live_peers,
                             &inbox,
                             &leases,
+                            stderr_end_out,
                         );
                     }
                 }
-            }
-            let next = if elastic_join_rx.is_some() && !rank0_done {
-                match done_rx.recv_timeout(Duration::from_millis(15)) {
-                    Ok(done) => Some(done),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(GangLoopEvent::RankDone(done)) => {
+                    if done.rank == 0 {
+                        rank0_done = true;
+                    }
+                    active_threads = active_threads.saturating_sub(1);
+                    collected.push(done);
                 }
-            } else {
-                done_rx.recv().ok()
-            };
-            if let Some(done) = next {
-                if done.rank == 0 {
-                    rank0_done = true;
-                }
-                active_threads = active_threads.saturating_sub(1);
-                collected.push(done);
+                Err(_) => break,
             }
         }
-        drop(done_tx);
+        drop(ev_tx);
         collected
     });
 
