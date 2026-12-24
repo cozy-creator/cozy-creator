@@ -86,6 +86,8 @@ pub(crate) struct Job {
     pub needs: Vec<usize>,
     unmet: usize,
     readers: Vec<usize>,
+    /// Canceled as it went: it never waits for another turn.
+    canceled: bool,
 }
 
 /// One new version a render asked by name.
@@ -192,6 +194,7 @@ impl Graph {
             needs: vec![],
             unmet: 0,
             readers: vec![],
+            canceled: false,
         });
         self.ready.remove(&(0, id));
         id
@@ -238,6 +241,7 @@ impl Graph {
                     needs: up.clone(),
                     unmet: 0,
                     readers: vec![],
+                    canceled: false,
                 }));
             }
             made.extend(own.iter().copied());
@@ -291,8 +295,11 @@ impl Graph {
         }
     }
 
-    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is.
+    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. One canceled meanwhile is over.
     pub(crate) fn put_back(&mut self, id: usize) {
+        if self.jobs[id].canceled || matches!(self.jobs[id].state, State::Ended(_)) {
+            return self.end(id, End::Dropped);
+        }
         self.jobs[id].state = State::Waiting;
         self.ready.insert((self.jobs[id].rank, id));
     }
@@ -360,6 +367,7 @@ impl Graph {
         let named: Vec<usize> = (0..self.jobs.len()).filter(|&id| !matches!(self.jobs[id].state, State::Ended(_)) && wanted(&self.jobs[id].asset, &self.jobs[id].key)).collect();
         let (going, dropped): (Vec<usize>, Vec<usize>) = named.into_iter().partition(|&id| self.jobs[id].state == State::Going);
         dropped.iter().for_each(|&id| self.end(id, End::Dropped));
+        going.iter().for_each(|&id| self.jobs[id].canceled = true);
         (dropped, going)
     }
 

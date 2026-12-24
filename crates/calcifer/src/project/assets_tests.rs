@@ -412,6 +412,11 @@ async fn typed_nodes(root: std::path::PathBuf) {
         });
         assert!(graph.jobs[jobs[0]].needs.is_empty(), "a selected image does not wait for a background generation");
         assert_eq!(graph.turn(jobs[0], &mut Now { reading: &mut reading, lock: &lock }), Turn::Go);
+        // Canceled between its turn and its quote, it doesn't wait for another turn, and its render is over.
+        graph.go(jobs[0]);
+        assert_eq!(graph.cancel(|name, _| name == reader), (vec![], jobs.clone()));
+        graph.put_back(jobs[0]);
+        assert!(!graph.has_ready() && !graph.owes(&video.id));
     }
 
     // Landing a same-byte replacement must not even change the frozen version number.
