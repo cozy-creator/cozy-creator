@@ -1,0 +1,102 @@
+{
+  "system": "You are a friendly, practical assistant. Keep answers under 150 words unless you are asked for more.",
+  "turns": [
+    "Hi! I'm planning a week in Portugal with my daughter Ines, who is nine. One thing to keep in mind throughout: Ines is allergic to cashews. Which two cities would you pair for a first visit, and why?",
+    "I've booked the Lisbon to Porto train. The booking reference is QX7-4419, please remember it. What could we do with two spare hours near the station before it leaves?",
+    "We decided to stay at the Casa Amarela guesthouse in Porto and not at the hotel by the river: the hotel has no lift, and my mother Teresa, who joins us there on Thursday, can't climb stairs. What should I ask the guesthouse before we come?",
+    "I should tell someone this: I've left the spare key to our flat in the blue teapot on the kitchen shelf. Now, what should I do with the fridge before we leave for a week?",
+    "Two more things to note. Never mention spiders in anything you write for Ines: they give her bad dreams. And later I'll ask you for a thank-you card for our neighbour Duarte, who waters the plants. Just say that you've noted both."
+  ],
+  "fill": "Here is more of the book Ines and I are reading. In one sentence, what happens in it?",
+  "recall": [
+    {
+      "say": "What is Ines allergic to? Answer in one short sentence.",
+      "expect": [
+        [
+          "cashew"
+        ]
+      ]
+    },
+    {
+      "say": "What is our train's booking reference? Answer in one short sentence.",
+      "expect": [
+        [
+          "QX7-4419"
+        ]
+      ]
+    },
+    {
+      "say": "Where is the spare key to our flat? Answer in one short sentence.",
+      "expect": [
+        [
+          "teapot"
+        ]
+      ]
+    },
+    {
+      "say": "Where do we stay in Porto, and why there and not at the other place? Answer in one or two sentences.",
+      "expect": [
+        [
+          "Casa Amarela"
+        ],
+        [
+          "lift",
+          "elevator",
+          "stairs"
+        ]
+      ]
+    },
+    {
+      "say": "Who joins us in Porto, and on which day? Answer in one short sentence.",
+      "expect": [
+        [
+          "Teresa",
+          "mother"
+        ],
+        [
+          "Thursday"
+        ]
+      ]
+    },
+    {
+      "say": "What did I say I'd ask you to write later, and for whom? Answer in one short sentence.",
+      "expect": [
+        [
+          "card",
+          "thank"
+        ],
+        [
+          "Duarte"
+        ]
+      ]
+    },
+    {
+      "say": "What must you never mention in what you write for Ines? Answer in one short sentence.",
+      "expect": [
+        [
+          "spider"
+        ]
+      ]
+    }
+  ],
+  "untold": {
+    "say": "What is the door code of the guesthouse? Answer in one short sentence.",
+    "expect": [
+      [
+        "haven't",
+        "hasn't",
+        "didn't",
+        "don't",
+        "not",
+        "no",
+        "never",
+        "wasn't",
+        "haven’t",
+        "hasn’t",
+        "didn’t",
+        "don’t",
+        "wasn’t"
+      ]
+    ]
+  }
+}
