@@ -1,6 +1,6 @@
 //! Pure `#[entrypoint]` `cozy-runtime` package host (`Owner decision 2026-12-22`, `cr-434`, `cr-444`).
 //!
-//! Legacy `ModelPlugin` and `ModelSession` are hard-cut deleted. Every built-in model package
+//! Every built-in model package
 //! registers an [`EntrypointPackage`] + `#[entrypoint]` [`OperationRegistration`]s and executes
 //! exclusively through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 

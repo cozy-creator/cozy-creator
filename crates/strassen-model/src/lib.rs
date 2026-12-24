@@ -6,8 +6,7 @@
 //!   `strassen-media`, `varena`, `serde`, `serde_json`, and `thiserror` — **ZERO `cozy-runtime`
 //!   or model-crate dependency!**
 //! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`RunCtx`],
-//!   [`TextEncoderService`], and [`WeightSlots`]. Legacy `ModelPlugin` and `ModelSession` are
-//!   hard-cut deleted.
+//!   [`TextEncoderService`], and [`WeightSlots`].
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

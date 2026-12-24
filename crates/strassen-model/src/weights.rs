@@ -37,7 +37,7 @@ pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
 /// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
 pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
 
-/// One active bound adapter/overlay checkpoint passed from the host into a [`crate::ModelPlugin`].
+/// One active bound adapter/overlay checkpoint passed from the host into a package run.
 #[derive(Clone)]
 pub struct AdapterCheckpointSlot {
     pub slot_name: String,
@@ -54,7 +54,7 @@ impl std::fmt::Debug for AdapterCheckpointSlot {
 }
 
 /// One resolved runtime LoRA slot loaded by the host with its source checkpoint and [`LoraSet`],
-/// delivered to [`crate::ModelSession::set_adapter_slots`] for slot-aware adapter hot-swaps.
+/// for slot-aware adapter hot-swaps.
 #[derive(Clone)]
 pub struct LoadedAdapterSlot {
     pub slot_name: String,
@@ -95,7 +95,7 @@ impl std::fmt::Debug for BoundWeightSlot {
 }
 
 /// Named collection of bound weight slots, TensorFS checkpoints, and host-shared sub-model
-/// resources (such as a pooled shared VAE) available to a [`crate::ModelPlugin`].
+/// resources (such as a pooled shared VAE) available to a package run.
 #[derive(Clone, Default)]
 pub struct WeightSlots {
     slots: BTreeMap<String, BoundWeightSlot>,

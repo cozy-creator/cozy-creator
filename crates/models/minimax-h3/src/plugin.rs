@@ -1,6 +1,6 @@
 //! Pure typed `#[entrypoint]` + `TypedEntrypointPackage` implementation for **MiniMax-H3**
 //! (`_/minimax-h3` + companion `_/orbit`) on ONE unified host & weight store
-//! (ZERO `ModelPlugin`, ZERO `ModelSession`, ZERO raw request JSON, ZERO `resolved_slot_configs`
+//! (ZERO raw request JSON, ZERO `resolved_slot_configs`
 //! round-trips, ZERO synthetic JSON dispatch payloads!).
 
 #![forbid(unsafe_code)]

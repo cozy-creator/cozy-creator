@@ -1126,7 +1126,7 @@ fn register_host_session_reclaim_hook(
 ///
 /// Wraps [`AuthorSession`], [`CheckpointWeightStore`], [`BakedWeightCache`], [`ArtifactStore`],
 /// and a `varena::HookPriority::WarmCache` reclaim hook so models run end-to-end through
-/// [`Request<'r>`] with **zero** `ModelPlugin`/`ModelSession` boilerplate and zero direct access
+/// [`Request<'r>`] with zero direct access
 /// to `CudaExecBackend`, `HardwareBudget`, `OomStepDownRunner`, or `PlanLadder`.
 ///
 /// Field drop order is load-bearing: `_reclaim_guard` MUST drop BEFORE `session` so the

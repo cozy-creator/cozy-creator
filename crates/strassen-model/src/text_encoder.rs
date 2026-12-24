@@ -80,7 +80,7 @@ pub enum TextEncodeRefMedia {
     Image(TextEncodeRgbImage),
     Video(TextEncodeVideoClip),
 }
-/// Model-agnostic text-encoding request issued by a [`crate::ModelPlugin`].
+/// Model-agnostic text-encoding request issued by a model package.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextEncodeRequest {
     pub prompt: String,

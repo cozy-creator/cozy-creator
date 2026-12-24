@@ -1,6 +1,6 @@
 //! Pure typed `#[entrypoint]` + `TypedEntrypointPackage` implementation of **Upscale Models / DAT2**
 //! (`_/upscale-models`, alias `_/upscale-dat2`, entrypoint alias `upscale`): ZERO raw request JSON
-//! parsing, ZERO legacy `ModelPlugin`/`ModelSession`, declarative `req.tile_map` (`ALIGN = 32`,
+//! parsing, declarative `req.tile_map` (`ALIGN = 32`,
 //! `edge = overlap * scale`, `Accum::F64`), and RGBA-by-default output (`Owner decision 2026-12-23`).
 
 #![forbid(unsafe_code)]
@@ -314,8 +314,7 @@ fn upscale_dat2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
 }
 
 /// Declarative typed [`TypedEntrypointPackage`] registering DAT2's `#[entrypoint]`
-/// (`upscale_image`, alias `upscale`) with ZERO raw request JSON parsing and ZERO
-/// `ModelPlugin`/`ModelSession`.
+/// (`upscale_image`, alias `upscale`) with ZERO raw request JSON parsing.
 pub fn package() -> TypedEntrypointPackage {
     TypedEntrypointPackage::new(&UPSCALE_MODELS_SPEC)
         .with_entrypoint(&UPSCALE_IMAGE_REGISTRATION, prepare_upscale_image)

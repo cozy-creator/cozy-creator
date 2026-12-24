@@ -15,8 +15,7 @@ use crate::plugin_host::PluginRegistry;
 /// Wired multi-GPU Ulysses `(family, entrypoints)` pairs.
 ///
 /// Supported parallelism degrees for each wired family are derived strictly from the single
-/// authoritative catalog [`cozy_model_catalog::ALL_SPECS`] `spec.parallel_degrees` (which
-/// [`strassen_model::ModelPlugin::parallel_degrees`] inherits verbatim without diverging).
+/// authoritative catalog [`cozy_model_catalog::ALL_SPECS`] `spec.parallel_degrees`.
 const ULYSSES_WIRED_FAMILIES: &[(&str, &[&str])] = &[
     (
         "minimax-h3",

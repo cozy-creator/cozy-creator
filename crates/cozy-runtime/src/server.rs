@@ -5629,7 +5629,7 @@ impl ExecutorSession {
             ));
         }
 
-        // RT-6 (`cr-378`): every `ModelPlugin` `Invoke` must match a prior `PrepareRequest` for
+        // RT-6 (`cr-378`): every package `Invoke` must match a prior `PrepareRequest` for
         // the same `request_id` and `construction`; never synthesize an empty `{}` request.
         let mut prepared_app = match prepared_app {
             Some(p) if p.construction == invoke.construction => p,
@@ -8597,7 +8597,7 @@ fn write_invoke_outputs_with_format(
     Ok((result_ref, outputs))
 }
 
-/// Probe the target GPU device and sidecar/metallib path for a unified [`ModelPlugin`] invoke.
+/// Probe the target GPU device and sidecar/metallib path for a package invoke.
 #[allow(unused_variables)]
 fn probe_plugin_device(
     loaded: &LoadedConstruction,
@@ -8633,7 +8633,7 @@ fn probe_plugin_device(
     }
 }
 
-/// Unified host spool writer for [`AppOutputs`] returned by Strassen v1 [`ModelPlugin`]s.
+/// Writes a package run's [`AppOutputs`] to its spool.
 fn write_plugin_spool_outputs(
     invoke: &executor_api::Invoke,
     schema: &OutputSchema,
@@ -10271,8 +10271,8 @@ fn invoke_source_stores(
     candidate_stores
 }
 
-/// Open per-invoke `weights: true` checkpoints from an [`AppBinding`] (shared by migrated
-/// `ModelPlugin` prompt expanders such as `flux3-klein` and `qwen-image-2`).
+/// Open per-invoke `weights: true` checkpoints from an [`AppBinding`] (shared by
+/// prompt expanders such as `flux3-klein` and `qwen-image-2`).
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 pub(crate) fn open_invoke_source_checkpoints_from_binding(
     bind: &AppBinding<'_>,

@@ -1,8 +1,7 @@
 //! Dual Aggregation Transformer v2 (`_/upscale-models`, alias `_/upscale-dat2`) image
 //! super-resolution package authored purely on `strassen::prelude::*` `#[entrypoint]` +
 //! `TypedEntrypointPackage` + `Ops<'g>` + `Request::tile_map` (`ALIGN = 32`,
-//! `edge = overlap * scale`, `Accum::F64`) with ZERO `ModelPlugin` / `ModelSession` boilerplate
-//! and ZERO raw request JSON parsing.
+//! `edge = overlap * scale`, `Accum::F64`) with ZERO raw request JSON parsing.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
