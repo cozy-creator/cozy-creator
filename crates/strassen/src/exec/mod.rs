@@ -100,10 +100,10 @@ pub use schedule_opt::{
     FusedGdnOutGatePlan, FusedGdnQkL2Plan, FusedGgmlSwigluPlan, FusedLinearArgmaxPlan,
     FusedRmsNormQ81Plan, FusedSiblingLinearMember, FusedSiblingLinearPlan, FusedSigmoidGatePlan,
     FusedSsmConvPlan, ParallelQkAttnPlan, ScheduleOptPlan, SegmentOptEntry, SegmentedSlice,
-    ZeroCopyReshapeAliases, act_quant_layout, collect_zero_copy_reshape_aliases,
-    estimate_full_resident_decode_scratch, is_scratch_in_ptr_consumer, plan_decode_fusions,
-    plan_schedule_opt_range, plan_schedule_opt_range_for_mode, required_quant_act_scratch_bytes,
-    sibling_linear_output_consumers_max_use,
+    WeightMirror, ZeroCopyReshapeAliases, act_quant_layout, collect_zero_copy_reshape_aliases,
+    estimate_full_resident_decode_scratch, full_resident_decode_scratch, is_scratch_in_ptr_consumer,
+    plan_decode_fusions, plan_schedule_opt_range, plan_schedule_opt_range_for_mode,
+    required_quant_act_scratch_bytes, sibling_linear_output_consumers_max_use, weight_mirror,
 };
 pub use tensor_store::{
     BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,

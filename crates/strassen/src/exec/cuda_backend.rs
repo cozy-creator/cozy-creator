@@ -61,11 +61,12 @@ use crate::exec::planner::{
 };
 #[cfg(feature = "cuda")]
 use crate::exec::schedule_opt::{
-    DecodeFusionPlan, F32DecodeSlot, FusedActPrologueKind, FusedActPrologueSpec,
+    DecodeFusionPlan, DecodeScratchPlan, F32DecodeSlot, FusedActPrologueKind, FusedActPrologueSpec,
     FusedAddRmsNormPlan, FusedAddRmsNormQ81Plan, FusedGdnDecayBetaPlan, FusedGdnOutGatePlan,
     FusedGdnQkL2Plan, FusedGgmlSwigluPlan, FusedLinearArgmaxPlan, FusedSiblingLinearMember,
     FusedSiblingLinearPlan, FusedSigmoidGatePlan, FusedSsmConvPlan, ParallelQkAttnPlan,
-    ScheduleOptPlan, SegmentedSlice, act_quant_layout, estimate_full_resident_decode_scratch,
+    ScheduleOptPlan, SegmentedSlice, WeightMirror, act_quant_layout,
+    estimate_full_resident_decode_scratch, weight_mirror,
 };
 #[cfg(test)]
 use crate::exec::schedule_opt::{
@@ -749,6 +750,8 @@ struct PinnedWeightBuf {
     f32_norm: Option<DeviceBuf>,
     f32_conv: Option<DeviceBuf>,
     gdn_a_log: Option<DeviceBuf>,
+    // Loaded by a plan that had room for its copy, so a missing one can't be had.
+    copy_settled: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -772,6 +775,7 @@ impl PinnedWeightBuf {
         f32_norm: Option<DeviceBuf>,
         f32_conv: Option<DeviceBuf>,
         gdn_a_log: Option<DeviceBuf>,
+        copy_settled: bool,
     ) -> Self {
         Self {
             buf: Arc::new(buf),
@@ -781,6 +785,7 @@ impl PinnedWeightBuf {
             f32_norm,
             f32_conv,
             gdn_a_log,
+            copy_settled,
         }
     }
 
@@ -794,6 +799,7 @@ impl PinnedWeightBuf {
             f32_norm: None,
             f32_conv: None,
             gdn_a_log: None,
+            copy_settled: false,
         }
     }
 
@@ -7666,6 +7672,70 @@ fn quant_act_scratch_reservation(plan: &CompiledPlan) -> Result<usize, ExecError
     })
 }
 
+/// The room that a plan's scratch buffers and weight copies share. What the plan still needs is held back, so that a
+/// larger buffer kept from an earlier plan only ever takes what is left over.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct ScratchRoom {
+    /// Left over in the arena's reservation, and spent first.
+    arena: u64,
+    /// The plan's own reservation, and what is left over in the weights'.
+    spare: u64,
+    /// Left of the whole grant.
+    budget: u64,
+    /// The grant holds all that is kept with room to spare, so the reservations don't bind.
+    roomy: bool,
+    /// Needed by the plan and not made yet.
+    owed: u64,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl ScratchRoom {
+    /// The next buffer's turn: its `need` is no longer owed to a later one.
+    fn turn(&mut self, need: u64) {
+        self.owed = self.owed.saturating_sub(need);
+    }
+
+    fn charge(&mut self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let all = bytes.saturating_add(self.owed);
+        if all > self.budget || (!self.roomy && all > self.arena.saturating_add(self.spare)) {
+            return false;
+        }
+        self.budget -= bytes;
+        let spilled = bytes.saturating_sub(self.arena);
+        self.arena = self.arena.saturating_sub(bytes);
+        self.spare = self.spare.saturating_sub(spilled);
+        true
+    }
+
+    /// For the weight copies, which come last.
+    fn left(&self) -> u64 {
+        if self.roomy { self.budget } else { self.arena.saturating_add(self.spare).min(self.budget) }
+    }
+}
+
+#[test]
+fn a_buffer_kept_from_an_earlier_plan_never_takes_what_this_one_needs() {
+    const MIB: u64 = 1 << 20;
+    // This plan needs 1 MiB of scratch and 2 of copies, which it reserved; 20 MiB more are left over.
+    let room = ScratchRoom { arena: 0, spare: 23 * MIB, budget: 4096 * MIB, roomy: false, owed: 3 * MIB };
+    let after = |kept: u64| {
+        let mut room = room;
+        room.turn(MIB);
+        let kept = room.charge(kept);
+        assert!(kept || room.charge(MIB));
+        (kept, room.left() >= 2 * MIB)
+    };
+    assert_eq!(after(20 * MIB), (true, true));
+    assert_eq!(after(22 * MIB), (false, true));
+    let mut roomy = ScratchRoom { roomy: true, ..room };
+    roomy.turn(MIB);
+    assert!(roomy.charge(200 * MIB) && roomy.left() >= 2 * MIB);
+}
+
 /// Active subset of planner-verified [`DecodeFusionPlan`] entries whose runtime preconditions
 /// (physical VRAM slab contiguity, allocated optional scratch capacity, optional weight mirrors,
 /// and sidecar kernel availability) hold for the current execution (`GEMINI-NEXT-11` §2 #2).
@@ -8772,7 +8842,7 @@ impl ExecBackend for LiveExecBackend {
                         <= cap
             });
         if !can_retain_pinned {
-            let (evicted, freed_bytes) = self.cpu_pinned.evict_all_non_required(&required_keys);
+            let (evicted, freed_bytes) = self.cpu_pinned.evict_where(|k| !required_keys.contains(k));
             self.stats.pinned_weights_evicted_total = self
                 .stats
                 .pinned_weights_evicted_total
@@ -11558,11 +11628,38 @@ impl LiveExecBackend {
                 missing_bytes = missing_bytes.saturating_add(size);
             }
         }
+        let decode_reserved = plan
+            .vmm_reservations
+            .iter()
+            .find(|r| r.role == VmmHandleRole::DecodeScratch)
+            .map_or(0, |r| r.aligned_bytes);
+        mirror_room = mirror_room.saturating_add(decode_reserved);
+        let copies: BTreeMap<WeightKey, (WeightMirror, WeightEncoding)> = if decode_reserved > 0 {
+            graph
+                .nodes
+                .iter()
+                .filter_map(|node| weight_mirror(&node.op))
+                .map(|(w, mirror, _)| (w.scoped_cache_key(), (mirror, w.encoding)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let mut mirrors_held = 0u64;
         let mut required_keys = BTreeSet::new();
-        for key in required_pinned.keys() {
+        // Loaded by a plan with no room for their copies: loaded again, with them.
+        let mut without_copy = BTreeSet::new();
+        for (key, weight) in required_pinned {
+            if copies.contains_key(key) && state.pinned.get(key).is_some_and(|held| !held.copy_settled) {
+                missing_bytes = missing_bytes.saturating_add(weight.bytes.max(256));
+                without_copy.insert(key.clone());
+                continue;
+            }
             let charge = state.pinned.get(key).map_or(0, PinnedWeightBuf::mirror_bytes);
             if charge <= mirror_room {
                 mirror_room -= charge;
+                if copies.contains_key(key) {
+                    mirrors_held = mirrors_held.saturating_add(charge);
+                }
                 required_keys.insert(key.clone());
             } else {
                 // Under pressure, evict the pair and restage the source alone.
@@ -11633,10 +11730,13 @@ impl LiveExecBackend {
 
         // 1. Hold exactly this plan's reservations (#5331), unless cross-plan retention is enabled
         //    and all pinned weights + missing weights + required arena fit comfortably within VRAM budget.
-        if !can_retain_pinned && state.pinned.keys_any(|k| !required_keys.contains(k)) {
+        let evicts = |k: &WeightKey| {
+            without_copy.contains(k) || (!can_retain_pinned && !required_keys.contains(k))
+        };
+        if state.pinned.keys_any(evicts) {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
-            let (evicted, freed_bytes) = state.pinned.evict_all_non_required(&required_keys);
+            let (evicted, freed_bytes) = state.pinned.evict_where(evicts);
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_paths.clear();
             let evicted: BTreeSet<WeightKey> = evicted.into_iter().collect();
@@ -11691,18 +11791,18 @@ impl LiveExecBackend {
         //     - `fused_out_scratch`: fused `[Q|K|V]` / `[Gate|Up]` / F32 SwiGLU `M == 1` outputs
         //     - `kv_meta_scratch`: deduplicated `ggml_set_kv_max` (`mask_f16` + `kv_max`)
         //     - `f32_decode_scratch`: `[res_f32 | lin_f32 | attn_f32]` for GGML `M == 1` decode
-        let (
-            extra_ggml_quant,
-            required_fused_out,
-            required_kv_meta,
-            required_f32_dims,
-        ): (usize, usize, usize, (u64, u64, u64)) =
+        // The planner's own numbers: were a fusion it planned to find less here, it would
+        // start, and round otherwise, only once a longer prompt had grown the buffer.
+        let planned = if decode_reserved > 0 {
+            estimate_full_resident_decode_scratch(graph, &plan.schedule)
+        } else {
+            DecodeScratchPlan::default()
+        };
+        let required_fused_out = usize::try_from(planned.fused_out_bytes).unwrap_or(0);
+        let required_kv_meta = usize::try_from(planned.kv_meta_bytes).unwrap_or(0);
+        let extra_ggml_quant: usize =
             if plan.residency_mode == ResidencyMode::FullResident {
-                // The planner's own numbers: were a fusion it planned to find less here, it would
-                // start, and round otherwise, only once a longer prompt had grown the buffer.
-                let planned = estimate_full_resident_decode_scratch(graph, &plan.schedule);
                 let mut max_quant = planned.ggml_quant_bytes;
-                let mut max_kv_meta: u64 = 0;
                 for op in &plan.schedule {
                     let ScheduleOp::ComputeNode { node_id, .. } = op else {
                         continue;
@@ -11749,82 +11849,41 @@ impl LiveExecBackend {
                                 }
                             }
                         }
-                        OpKind::KvAttention {
-                            head_dim,
-                            has_prefix: true,
-                            has_new_kv: true,
-                            has_kv_len: true,
-                            scatter_into_prefix: true,
-                            has_scatter_pos,
-                            ..
-                        } => {
-                            if let (Some((&[1, seq_q, _, _], q_dtype)), Some((&[_, p_cap, _, _], _))) =
-                                (input_shape(0), input_shape(3))
-                                && (seq_q == 1 || (*has_scatter_pos && (1..=8).contains(&seq_q)))
-                                && matches!(*head_dim, 64 | 128 | 256)
-                                && matches!(q_dtype, DType::Bf16 | DType::Fp16)
-                                && p_cap.is_multiple_of(128)
-                            {
-                                let mask = ((seq_q * p_cap * 2) as u64).next_multiple_of(256);
-                                max_kv_meta = max_kv_meta.max(mask.saturating_add(512));
-                            }
-                        }
                         _ => {}
                     }
                 }
-                (
-                    usize::try_from(max_quant).unwrap_or(0),
-                    usize::try_from(planned.fused_out_bytes).unwrap_or(0),
-                    usize::try_from(max_kv_meta).unwrap_or(0),
-                    planned.f32_caps(),
+                usize::try_from(max_quant).unwrap_or(0)
+            } else {
+                0
+            };
+        // Every buffer below is paid for by the plan's reservations and its grant, never by activations or KV
+        // (`cr-454` Codex review item #4).
+        let planned_quant_extra = planned.ggml_quant_bytes.saturating_sub(planned_quant_scratch as u64);
+        let mut room = ScratchRoom {
+            arena: arena_vmm_slack,
+            spare: mirror_room,
+            budget: if usable_budget_bytes > 0 {
+                usable_budget_bytes.saturating_sub(
+                    state
+                        .pinned
+                        .total_bytes()
+                        .saturating_add(missing_bytes)
+                        .saturating_add(post_arena_bytes)
+                        .saturating_add(ring_slots_bytes)
+                        .saturating_add(planned_quant_scratch as u64),
                 )
             } else {
-                (0, 0, 0, (0, 0, 0))
-            };
-        // Charge all optional non-arena scratch buffers strictly against existing VMM reservation
-        // slack (`arena_vmm_slack` + `mirror_room`) AND the remaining VRAM grant
-        // (`usable_budget_bytes` after pinned weights, arena, and mandatory `planned_quant_scratch`),
-        // never exceeding the plan's grant or double-counting slack shared with `bf16_norm` mirrors
-        // (`cr-454` Codex review item #4).
-        let mut scratch_arena_slack = arena_vmm_slack;
-        let mut scratch_budget_room = if usable_budget_bytes > 0 {
-            usable_budget_bytes.saturating_sub(
-                state
-                    .pinned
-                    .total_bytes()
-                    .saturating_add(missing_bytes)
-                    .saturating_add(post_arena_bytes)
-                    .saturating_add(ring_slots_bytes)
-                    .saturating_add(planned_quant_scratch as u64),
-            )
-        } else {
-            u64::MAX
-        };
-        let charge_optional_scratch = |bytes: u64,
-                                       arena_slack: &mut u64,
-                                       m_room: &mut u64,
-                                       b_room: &mut u64|
-         -> bool {
-            if bytes == 0 {
-                return true;
-            }
-            if bytes > *b_room {
-                return false;
-            }
-            if !can_retain_pinned_and_arena && bytes > arena_slack.saturating_add(*m_room) {
-                return false;
-            }
-            *b_room = b_room.saturating_sub(bytes);
-            if bytes <= *arena_slack {
-                *arena_slack -= bytes;
-            } else {
-                let spill = bytes - *arena_slack;
-                *arena_slack = 0;
-                *m_room = m_room.saturating_sub(spill);
-            }
-            true
+                u64::MAX
+            },
+            roomy: can_retain_pinned_and_arena,
+            owed: planned
+                .total_bytes()
+                .saturating_sub(planned.ggml_quant_bytes)
+                .saturating_add(planned_quant_extra)
+                .saturating_sub(mirrors_held),
         };
 
+        room.turn(planned_quant_extra);
         let cur_quant_scratch = state.quant_act_scratch.as_ref().map_or(0, DeviceBuf::bytes);
         let req_quant_scratch = if plan.residency_mode == ResidencyMode::FullResident
             && extra_ggml_quant > planned_quant_scratch
@@ -11845,21 +11904,11 @@ impl LiveExecBackend {
                 // The current reservation pays only for `planned_quant_scratch`. Any larger
                 // retained buffer must fit the remaining grant and reservation slack.
                 || (plan.residency_mode == ResidencyMode::FullResident
-                    && charge_optional_scratch(
-                        keep_extra,
-                        &mut scratch_arena_slack,
-                        &mut mirror_room,
-                        &mut scratch_budget_room,
-                    ))
+                    && room.charge(keep_extra))
         };
         let keep_quant = keep_existing_quant || {
             if req_quant_scratch > planned_quant_scratch
-                && charge_optional_scratch(
-                    (req_quant_scratch - planned_quant_scratch) as u64,
-                    &mut scratch_arena_slack,
-                    &mut mirror_room,
-                    &mut scratch_budget_room,
-                )
+                && room.charge((req_quant_scratch - planned_quant_scratch) as u64)
             {
                 target_quant_scratch = req_quant_scratch;
             }
@@ -11925,25 +11974,16 @@ impl LiveExecBackend {
             }
         }
 
+        room.turn(planned.fused_out_bytes);
         let cur_fused_out = state.fused_out_scratch.as_ref().map_or(0, DeviceBuf::bytes);
         let keep_fused = plan.residency_mode == ResidencyMode::FullResident
             && cur_fused_out >= required_fused_out
             && cur_fused_out > 0
-            && charge_optional_scratch(
-                cur_fused_out as u64,
-                &mut scratch_arena_slack,
-                &mut mirror_room,
-                &mut scratch_budget_room,
-            );
+            && room.charge(cur_fused_out as u64);
         if !keep_fused {
             let alloc_fused = if plan.residency_mode == ResidencyMode::FullResident
                 && required_fused_out > 0
-                && charge_optional_scratch(
-                    required_fused_out as u64,
-                    &mut scratch_arena_slack,
-                    &mut mirror_room,
-                    &mut scratch_budget_room,
-                ) {
+                && room.charge(required_fused_out as u64) {
                 required_fused_out
             } else {
                 0
@@ -11970,25 +12010,16 @@ impl LiveExecBackend {
             }
         }
 
+        room.turn(planned.kv_meta_bytes);
         let cur_kv_meta = state.kv_meta_scratch.as_ref().map_or(0, DeviceBuf::bytes);
         let keep_kv_meta = plan.residency_mode == ResidencyMode::FullResident
             && cur_kv_meta >= required_kv_meta
             && cur_kv_meta > 0
-            && charge_optional_scratch(
-                cur_kv_meta as u64,
-                &mut scratch_arena_slack,
-                &mut mirror_room,
-                &mut scratch_budget_room,
-            );
+            && room.charge(cur_kv_meta as u64);
         if !keep_kv_meta {
             let alloc_kv_meta = if plan.residency_mode == ResidencyMode::FullResident
                 && required_kv_meta > 0
-                && charge_optional_scratch(
-                    required_kv_meta as u64,
-                    &mut scratch_arena_slack,
-                    &mut mirror_room,
-                    &mut scratch_budget_room,
-                ) {
+                && room.charge(required_kv_meta as u64) {
                 required_kv_meta
             } else {
                 0
@@ -12015,10 +12046,9 @@ impl LiveExecBackend {
             }
         }
 
-        let (req_f32_res, req_f32_lin, req_f32_attn) = required_f32_dims;
-        let total_f32_req = req_f32_res
-            .saturating_add(req_f32_lin)
-            .saturating_add(req_f32_attn);
+        let (req_f32_res, req_f32_lin, req_f32_attn) = planned.f32_caps();
+        let total_f32_req = planned.f32_bytes();
+        room.turn(total_f32_req);
         let (cur_res, cur_lin, cur_attn, cur_f32_bytes) = state
             .f32_decode_scratch
             .as_ref()
@@ -12031,12 +12061,7 @@ impl LiveExecBackend {
         let keep_f32 = plan.residency_mode == ResidencyMode::FullResident
             && cur_f32_covers
             && cur_f32_bytes > 0
-            && charge_optional_scratch(
-                cur_f32_bytes,
-                &mut scratch_arena_slack,
-                &mut mirror_room,
-                &mut scratch_budget_room,
-            );
+            && room.charge(cur_f32_bytes);
         if !keep_f32 {
             // Grow monotonically via `.max(cur)` within the plan grant so alternating MTP
             // draft/verify graphs do not ping-pong `(lin, attn)` dimensions and wipe captured
@@ -12052,20 +12077,10 @@ impl LiveExecBackend {
             let (alloc_res, alloc_lin, alloc_attn, alloc_f32) =
                 if plan.residency_mode == ResidencyMode::FullResident && total_f32_req > 0 {
                     if total_f32_grow > 0
-                        && charge_optional_scratch(
-                            total_f32_grow,
-                            &mut scratch_arena_slack,
-                            &mut mirror_room,
-                            &mut scratch_budget_room,
-                        )
+                        && room.charge(total_f32_grow)
                     {
                         (grow_res, grow_lin, grow_attn, total_f32_grow)
-                    } else if charge_optional_scratch(
-                        total_f32_req,
-                        &mut scratch_arena_slack,
-                        &mut mirror_room,
-                        &mut scratch_budget_room,
-                    ) {
+                    } else if room.charge(total_f32_req) {
                         (req_f32_res, req_f32_lin, req_f32_attn, total_f32_req)
                     } else {
                         (0, 0, 0, 0)
@@ -12100,6 +12115,8 @@ impl LiveExecBackend {
                 }
             }
         }
+
+        mirror_room = room.left();
 
         // 3. Stage missing pinned weights one at a time through PinnedDmaRing (<= 128 MiB host
         //    RAM, #5375, #5379 cancellation, atomic publish). Under FullResident, pack sibling
@@ -12277,77 +12294,6 @@ impl LiveExecBackend {
             }
             Ok(out_entries)
         })();
-        let mut f32_rmsnorm_keys: BTreeSet<WeightKey> = BTreeSet::new();
-        let mut bf16_rmsnorm_keys: BTreeMap<WeightKey, WeightEncoding> = BTreeMap::new();
-        let mut f32_conv_keys: BTreeMap<WeightKey, WeightEncoding> = BTreeMap::new();
-        let mut gdn_a_log_keys: BTreeMap<WeightKey, WeightEncoding> = BTreeMap::new();
-        if plan.residency_mode == ResidencyMode::FullResident {
-            for op in &plan.schedule {
-                if let ScheduleOp::ComputeNode { node_id, .. } = op
-                    && let Some(node) = graph.node(*node_id)
-                {
-                    match &node.op {
-                        OpKind::RmsNorm {
-                            weight: Some(w), ..
-                        } if w.encoding == WeightEncoding::F32
-                            && w.bytes >= 4
-                            && w.bytes <= 65_536
-                            && w.bytes.is_multiple_of(4) =>
-                        {
-                            f32_rmsnorm_keys.insert(w.scoped_cache_key());
-                        }
-                        OpKind::RmsNorm {
-                            weight: Some(w), ..
-                        } if matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16)
-                            && w.bytes >= 2
-                            && w.bytes <= 65_536
-                            && w.bytes.is_multiple_of(2) =>
-                        {
-                            bf16_rmsnorm_keys.insert(w.scoped_cache_key(), w.encoding);
-                        }
-                        OpKind::Conv2d {
-                            in_channels,
-                            out_channels,
-                            kernel: [1, 4],
-                            stride: [1, 1],
-                            padding: [0, 0],
-                            groups,
-                            weight: w,
-                            bias: None,
-                        } if *groups == *in_channels
-                            && *groups == *out_channels
-                            && *in_channels >= 128
-                            && (*in_channels).is_multiple_of(128)
-                            && matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16)
-                            && w.bytes <= 512 * 1024 =>
-                        {
-                            f32_conv_keys.insert(w.scoped_cache_key(), w.encoding);
-                        }
-                        OpKind::WeightConst { weight: w }
-                            if (w.key.ends_with(".ssm_a") || w.key == "ssm_a")
-                                && matches!(
-                                    w.encoding,
-                                    WeightEncoding::F32 | WeightEncoding::Bf16 | WeightEncoding::F16
-                                )
-                                && w.bytes >= 2
-                                && w.bytes <= 4096 =>
-                        {
-                            gdn_a_log_keys.insert(w.scoped_cache_key(), w.encoding);
-                        }
-                        OpKind::WeightConst { weight: w }
-                            if (w.key.ends_with(".ssm_norm.weight") || w.key == "ssm_norm.weight")
-                                && matches!(w.encoding, WeightEncoding::Bf16 | WeightEncoding::F16)
-                                && w.bytes >= 2
-                                && w.bytes <= 65_536
-                                && w.bytes.is_multiple_of(2) =>
-                        {
-                            bf16_rmsnorm_keys.insert(w.scoped_cache_key(), w.encoding);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
         let pending = if slab_pending.is_ok() {
             pinned::stage_missing_payloads(
                 &missing_keys,
@@ -12396,7 +12342,7 @@ impl LiveExecBackend {
                         // GGUF) or as zero-centered `1.0_f32 + bf16(v - 1.0_f32)` (`zc_exact`,
                         // e.g. 100% of Qwen3.5 GGUF norm weights). Non-BF16-exact F32 weights
                         // (e.g. `2.1_f32`) create NO mirror so F32 precision is 100% preserved.
-                        if f32_rmsnorm_keys.contains(key)
+                        if matches!(copies.get(key), Some((WeightMirror::Bf16Norm, _)))
                             && let Some((bf16_bytes, zc_exact)) = data.try_exact_bf16_norm_bytes()
                         {
                             let bf16_alloc = bf16_bytes.len().max(256);
@@ -12425,7 +12371,7 @@ impl LiveExecBackend {
                                 bf16_norm_zero_centered = zc_exact;
                             }
                         }
-                        if let Some(&enc) = bf16_rmsnorm_keys.get(key)
+                        if let Some(&(WeightMirror::F32Norm, enc)) = copies.get(key)
                             && let Some(raw) = data.read_small_bytes(65_536)
                             && raw.len().is_multiple_of(2)
                         {
@@ -12463,7 +12409,7 @@ impl LiveExecBackend {
                                 f32_norm = Some(f32_buf);
                             }
                         }
-                        if let Some(&enc) = f32_conv_keys.get(key)
+                        if let Some(&(WeightMirror::F32Conv, enc)) = copies.get(key)
                             && let Some(raw) = data.read_small_bytes(262_144)
                             && raw.len().is_multiple_of(2)
                         {
@@ -12501,7 +12447,7 @@ impl LiveExecBackend {
                                 f32_conv = Some(f32_buf);
                             }
                         }
-                        if let Some(&enc) = gdn_a_log_keys.get(key)
+                        if let Some(&(WeightMirror::GdnALog, enc)) = copies.get(key)
                             && let Some(raw) = data.read_small_bytes(65_536)
                         {
                             let vals_f32: Option<Vec<f32>> = match enc {
@@ -12590,6 +12536,7 @@ impl LiveExecBackend {
                             f32_norm,
                             f32_conv,
                             gdn_a_log,
+                            copies.contains_key(key),
                         ),
                         charged as u64,
                     ))

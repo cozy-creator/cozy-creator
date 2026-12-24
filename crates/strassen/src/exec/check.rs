@@ -39,7 +39,7 @@ use crate::exec::planner::{
 };
 use crate::exec::schedule_opt::{
     F32DecodeSlot, ScheduleOptPlan, act_quant_layout, collect_zero_copy_reshape_aliases,
-    ggml_weight_encoding_type, is_scratch_in_ptr_consumer, ranges_overlap, weight_dense_dtype,
+    estimate_full_resident_decode_scratch, ggml_weight_encoding_type, is_scratch_in_ptr_consumer, ranges_overlap, weight_dense_dtype,
 };
 use crate::exec::ulysses::plan_graph_ulysses;
 use crate::exec::ggml_types::{GGML_MMVQ_MAX_BATCH_SIZE, GgmlType};
@@ -427,6 +427,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut has_ulysses_comm_res = false;
     let mut quant_act_scratch_backing: u64 = 0;
     let mut has_quant_act_scratch_res = false;
+    let mut decode_scratch_backing: Option<u64> = None;
 
     for res in &plan.vmm_reservations {
         if !seen_handles.insert(res.handle_id) {
@@ -499,7 +500,25 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 has_quant_act_scratch_res = true;
                 quant_act_scratch_backing = res.aligned_bytes;
             }
+            VmmHandleRole::DecodeScratch => {
+                if decode_scratch_backing.replace(res.aligned_bytes).is_some() {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: "duplicate DecodeScratch reservation".to_owned(),
+                    });
+                }
+            }
         }
+    }
+
+    let decode_scratch = estimate_full_resident_decode_scratch(graph, &plan.schedule).total_bytes();
+    if let Some(backing) = decode_scratch_backing
+        && decode_scratch > backing
+    {
+        return Err(CheckError::BackingOutOfBounds {
+            context: "DecodeScratch".to_owned(),
+            required_bytes: decode_scratch,
+            reservation_bytes: backing,
+        });
     }
 
     if plan.quant_act_scratch_bytes > quant_act_scratch_backing {
