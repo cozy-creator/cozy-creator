@@ -75,6 +75,8 @@ struct Ours {
     /// Where the last write to a log ended, and how far the log reached then.
     next: i64,
     room: i64,
+    /// Whether a database's index was asked for before.
+    mapped: bool,
 }
 
 unsafe fn ours(file: *mut ffi::sqlite3_file) -> *mut Ours {
@@ -111,6 +113,7 @@ unsafe extern "C" fn open_file(
                 name,
                 next: -1,
                 room: 0,
+                mapped: false,
             });
             (*file).pMethods = &raw const (*ours(file)).methods;
         }
@@ -127,13 +130,15 @@ unsafe extern "C" fn index(
     extend: c_int,
     out: *mut *mut c_void,
 ) -> c_int {
-    // SAFETY: SQLite's own call, on its own methods, which are there (`open_file`). It holds no lock on the index before its first
-    // part is mapped, and nothing of it is mapped when that fails, so unmapping it leaves nothing of SQLite's behind.
+    // SAFETY: SQLite's own call, on its own methods, which are there (`open_file`). Unmapping the index lets go of this connection's
+    // locks on it, and SQLite wouldn't know. So that is only done at the connection's first call: `xShmLock` refuses every lock before
+    // it. Later calls may hold one: SQLite extends the index under its write lock.
     unsafe {
         let own = &*(*ours(file)).own;
         let map = own.xShmMap.expect("it maps");
+        let first = !std::mem::replace(&mut (*ours(file)).mapped, true);
         let mut done = map(file, region, size, extend, out);
-        if region != 0 || done & 0xff != ffi::SQLITE_IOERR {
+        if !first || extend != 0 || done & 0xff != ffi::SQLITE_IOERR {
             return done;
         }
         let mut level = ffi::SQLITE_LOCK_NONE;

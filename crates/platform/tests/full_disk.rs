@@ -106,7 +106,36 @@ extern "C" fn write(file: c_int, from: *const c_void, amount: usize) -> isize {
 extern "C" fn write_at(file: c_int, from: *const c_void, amount: usize, at: libc::off_t) -> isize {
     look(&WRITES);
     // SAFETY: SQLite's own call.
-    unsafe { libc::pwrite(file, from, amount, at) }
+    let written = unsafe { libc::pwrite(file, from, amount, at) };
+    if written < amount as isize && number(file) == SEALED.load(Ordering::Relaxed) {
+        let block = at as u64 / BLOCK;
+        let _ = TORN.compare_exchange(WHOLE, block, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    written
+}
+
+extern "C" fn read_at(file: c_int, to: *mut c_void, amount: usize, at: libc::off_t) -> isize {
+    let (torn, at_block) = (TORN.load(Ordering::Relaxed), at as u64 / BLOCK);
+    let broken = number(file) == SEALED.load(Ordering::Relaxed)
+        && (at_block..=(at as u64 + amount as u64 - 1) / BLOCK).contains(&torn);
+    // SAFETY: SQLite's own call, or one that fails.
+    unsafe { libc::pread(if broken { -1 } else { file }, to, amount, at) }
+}
+
+/// The one file, by its number, of which a write cut short breaks the block it began in, as in an encrypted folder: that block can't be
+/// read again until it's cut away. And how often it was.
+static SEALED: AtomicU64 = AtomicU64::new(0);
+static TORN: AtomicU64 = AtomicU64::new(WHOLE);
+static CLEARED: AtomicUsize = AtomicUsize::new(0);
+const WHOLE: u64 = u64::MAX;
+
+fn number(file: c_int) -> u64 {
+    // SAFETY: only asks about an open file.
+    unsafe {
+        let mut about: libc::stat = std::mem::zeroed();
+        libc::fstat(file, &raw mut about);
+        about.st_ino as u64
+    }
 }
 
 /// The one file that can't be cut, by its number: a broken block at its beginning, as an encrypted folder has it.
@@ -114,13 +143,17 @@ static BROKEN: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn cut(file: c_int, size: libc::off_t) -> c_int {
     look(&CUTS);
-    // SAFETY: SQLite's own call, or one that fails.
-    unsafe {
-        let mut about: libc::stat = std::mem::zeroed();
-        libc::fstat(file, &raw mut about);
-        let broken = about.st_ino as u64 == BROKEN.load(Ordering::Relaxed);
-        libc::ftruncate(if broken { -1 } else { file }, size)
+    let torn = TORN.load(Ordering::Relaxed);
+    if number(file) == SEALED.load(Ordering::Relaxed)
+        && torn != WHOLE
+        && size as u64 <= torn * BLOCK
+    {
+        TORN.store(WHOLE, Ordering::Relaxed);
+        CLEARED.fetch_add(1, Ordering::Relaxed);
     }
+    let broken = number(file) == BROKEN.load(Ordering::Relaxed);
+    // SAFETY: SQLite's own call, or one that fails.
+    unsafe { libc::ftruncate(if broken { -1 } else { file }, size) }
 }
 
 /// `look` before each call by which SQLite writes a file or cuts it.
@@ -139,6 +172,8 @@ fn look_at_every_step() {
     set(c"write", write as *const c_void);
     set(c"pwrite", write_at as *const c_void);
     set(c"pwrite64", write_at as *const c_void);
+    set(c"pread", read_at as *const c_void);
+    set(c"pread64", read_at as *const c_void);
     set(c"ftruncate", cut as *const c_void);
 }
 
@@ -186,6 +221,37 @@ fn what_a_log_held_stays_at_every_step() {
     }
     let steps = [&WRITES, &CUTS, &LOST].map(|steps| steps.load(Ordering::Relaxed));
     assert!(steps[0] > 50 && steps[1] >= 8 && steps[2] == 0, "{steps:?}");
+}
+
+/// In an encrypted folder a write cut short takes the block along that it began in: what the log held of it is written again.
+#[test]
+fn a_block_that_breaks_is_put_back() {
+    let _one = limited();
+    look_at_every_step();
+    let dir = tempfile::tempdir().unwrap();
+    let (path, log) = (dir.path().join("a.db"), dir.path().join("a.db-wal"));
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch(TABLE).unwrap();
+    save(&other).unwrap();
+    let held = std::fs::read(&log).unwrap();
+    assert_ne!(held.len() as u64 % BLOCK, 0);
+    let database = sealed::open(&path, OpenFlags::default()).unwrap();
+    database
+        .execute_batch("PRAGMA wal_autocheckpoint=0")
+        .unwrap();
+    SEALED.store(std::fs::metadata(&log).unwrap().ino(), Ordering::Relaxed);
+    at_most(Some(held.len() as u64 + 1_000));
+    save(&database).unwrap_err();
+    at_most(None);
+    assert_eq!(
+        CLEARED.load(Ordering::Relaxed),
+        2,
+        "once for each step it tried"
+    );
+    assert!(std::fs::read(&log).unwrap() == held);
+    save(&database).unwrap();
+    assert_eq!(count(&database), 2);
+    SEALED.store(0, Ordering::Relaxed);
 }
 
 /// SQLite empties the index a crash left before it uses it. One it can't empty would keep the database shut for good.
