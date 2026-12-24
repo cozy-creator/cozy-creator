@@ -261,7 +261,7 @@ Strassen replaces ad-hoc per-model VRAM estimates with the D1 deterministic thre
 2. **`DevicePrepPlan`:** Resolves the tape against `GpuMemoryManager`'s hard memory limit (including 6 GiB cap mode) to pick the optimal `ExecutionRegime`, compute exact scratch slab reservations and stripe counts, and emit the upcoming weight-region order (`set_upcoming_region_order`) for `varena`'s Rung 2 Belady eviction.
 3. **`StepVerifier`:** Observes real execution against the planned envelope and reports unexpected spillovers or regime mismatches during development and `cozy-journeys`.
 
-[CUDA schedule analysis](../crates/strassen/src/exec/schedule_opt.rs) runs once per concrete, untiled schedule before verification (cr-488). All compute segments and decode fusion passes read the same producer, consumer, last-use and original slice information. That keeps readers across copy boundaries visible. Alias and fusion decisions belong to each segment. The analysis is dropped after planning each residency tier.
+[CUDA schedule analysis](../crates/strassen/src/exec/schedule_opt.rs) runs once per concrete, untiled schedule before verification (cr-488). All compute segments and decode fusion passes read the same producer, consumer, last-use and original slice information. That keeps readers across copy boundaries visible. Alias and fusion decisions belong to each segment. The analysis is dropped after planning each residency tier. A graph's tiers are chosen first, then planned side by side. A plan is verified the first time it runs and keeps that receipt; a clone of it starts unverified (cl-1481).
 
 ### 2.5 Built-In `ModelPlugin` Inventory (All 23 Strassen Plugins + 4 Native LLMs)
 
