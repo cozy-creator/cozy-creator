@@ -347,6 +347,7 @@ impl Service {
         if pool.width() > 0 {
             pool.watch_faults();
             pool.watch_stuck();
+            pool.watch_free_memory();
             // Before this run's first GPU process: what is in use now isn't its own.
             pool.foreign_at_start();
         }
