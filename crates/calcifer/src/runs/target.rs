@@ -65,7 +65,7 @@ fn is_portable_tree_path(path: &str) -> bool {
 /// If `code` names a `.wasm` file uploaded in the content tree (`cozy run ./my-pkg.wasm[/fn]`),
 /// parse the uploaded tree manifest from Calcifer's content-addressed file store (`runs::files::held`)
 /// and resolve ONLY exact, verified tree members (never joining user-supplied `code.at` onto the host
-/// filesystem). Returns `Ok(None)` when `code` is not a `.wasm` target.
+/// filesystem). Returns `Ok(None)` when `code` is a folder with no built module.
 fn resolve_local_wasm(
     code: &LocalCode,
     function: Option<String>,
@@ -81,15 +81,18 @@ fn resolve_local_wasm_with(
     function: Option<String>,
     held: impl Fn(&api::ids::Digest) -> Option<std::path::PathBuf>,
 ) -> Result<Option<Resolved>, Error> {
-    if !code.at.ends_with(".wasm") {
-        return Ok(None);
-    }
-    if !is_portable_tree_path(&code.at) {
+    // A folder runs the module `cozy package build` left in it, by its manifest.
+    let (at, folder) = match code.at.as_str() {
+        at if at.ends_with(".wasm") => (at.to_owned(), false),
+        "" => ("module.wasm".to_owned(), true),
+        at => (format!("{at}/module.wasm"), true),
+    };
+    if !is_portable_tree_path(&at) {
         return Err(Error::validation(
             "wasm_path_invalid",
             format!(
                 "Invalid .wasm tree path {:?}: must be a portable relative path inside the uploaded tree.",
-                code.at
+                at
             ),
         ));
     }
@@ -108,10 +111,18 @@ fn resolve_local_wasm_with(
             format!("Uploaded local code tree {} is invalid: {e}", code.tree),
         )
     })?;
-    let wasm_member = members.get(&code.at).ok_or_else(|| {
+    let (dir_prefix, filename) = match at.rsplit_once('/') {
+        Some((dir, file)) => (format!("{dir}/"), file),
+        None => (String::new(), at.as_str()),
+    };
+    let manifest = format!("{dir_prefix}manifest.json");
+    if folder && !(members.contains_key(&at) && members.contains_key(&manifest)) {
+        return Ok(None);
+    }
+    let wasm_member = members.get(&at).ok_or_else(|| {
         Error::not_found(
             "wasm_file_not_found",
-            format!("Uploaded .wasm file {:?} was not found in local code tree.", code.at),
+            format!("Uploaded .wasm file {at:?} was not found in local code tree."),
         )
     })?;
     let wasm_digest: api::ids::Digest = format!("sha256:{}", wasm_member.sha256)
@@ -122,19 +133,16 @@ fn resolve_local_wasm_with(
             "wasm_file_not_found",
             format!(
                 "Uploaded .wasm blob {} for {:?} is not held on this computer.",
-                wasm_digest, code.at
+                wasm_digest, at
             ),
         )
     })?;
 
-    let (dir_prefix, filename) = match code.at.rsplit_once('/') {
-        Some((dir, file)) => (format!("{dir}/"), file),
-        None => (String::new(), code.at.as_str()),
-    };
     let stem = filename.strip_suffix(".wasm").unwrap_or("plugin");
     let sibling_candidates = [
         format!("{dir_prefix}{stem}.interface.json"),
         format!("{dir_prefix}interface.json"),
+        manifest,
     ];
     let sibling_iface = sibling_candidates.iter().find_map(|key| {
         let member = members.get(key)?;

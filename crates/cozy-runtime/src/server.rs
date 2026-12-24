@@ -5093,7 +5093,7 @@ impl ExecutorSession {
                     request_id: invoke.request_id,
                     quiescent: true,
                     outcome: Some(Outcome {
-                        terminal: "completed".into(),
+                        terminal: "succeeded".into(),
                         origin: String::new(),
                         code: String::new(),
                         message: String::new(),
