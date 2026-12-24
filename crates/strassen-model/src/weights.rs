@@ -1,4 +1,4 @@
-//! Named weight-slot & shared-resource container exposed on [`crate::RunCtx::weights`].
+//! Named weight-slot & shared-resource container exposed on [`crate::InvocationEnv::weights`].
 
 #![forbid(unsafe_code)]
 

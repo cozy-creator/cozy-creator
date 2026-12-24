@@ -4987,7 +4987,7 @@ fn concat_device_rows_axis0(
         .zip(items.iter())
         .map(|(n, (_, d))| (n.as_str(), d.clone()))
         .collect();
-    let slot_configs_owned = host.slot_configs_map().cloned();
+    let slot_configs_owned = host.slot_configs_map().map(std::borrow::Cow::into_owned);
     let graph = Ops::record_multi_with_context(
         role,
         host.ulysses_rank(),
@@ -5101,7 +5101,7 @@ fn encode_media_spans_on_device(
     };
     let act_dtype = probe_slot_activation_dtype(host, role);
     let store_arc = host.artifact_store()?;
-    let slot_configs_owned = host.slot_configs_map().cloned();
+    let slot_configs_owned = host.slot_configs_map().map(std::borrow::Cow::into_owned);
 
     let mut primary_parts: Vec<(u64, TensorDesc)> = Vec::new();
     let mut ds_parts: BTreeMap<usize, Vec<(u64, TensorDesc)>> = BTreeMap::new();
@@ -5970,7 +5970,7 @@ where
     let mut window_reqs: Vec<(usize, u32)> = Vec::new();
     let mut ple_reqs: Vec<RecordedPleEmbedSpec> = Vec::new();
     let seq_layout = SeqLayout::new().seg("text", graph_len, SegKind::Causal);
-    let slot_configs_owned = host.slot_configs_map().cloned();
+    let slot_configs_owned = host.slot_configs_map().map(std::borrow::Cow::into_owned);
     let graph_res = Ops::record_multi_with_context(
         role,
         host.ulysses_rank(),
@@ -6618,7 +6618,7 @@ fn record_step<'r>(
         inputs.iter().map(|(name, desc)| (name.as_str(), desc.clone())).collect();
 
     let seq_layout = SeqLayout::new().seg("text", n, SegKind::Causal);
-    let slot_configs = host.slot_configs_map().cloned();
+    let slot_configs = host.slot_configs_map().map(std::borrow::Cow::into_owned);
     let (mut kept, mut ple_specs, mut windows) = (Vec::new(), Vec::new(), Vec::new());
     let (mut in_place, mut has_hidden) = (false, false);
     let (mut logits_dtype, mut vocab) = (DType::I32, 0);

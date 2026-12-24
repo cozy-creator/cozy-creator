@@ -1265,10 +1265,10 @@ mod tests {
 
         let mut harness = LocalRunHarness::new();
         let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::new(CheckpointWeightStore::new())).unwrap();
-        let mut ctx = harness.ctx().unwrap();
+        let mut env = harness.env();
 
         let single_out = host
-            .run_request(&mut ctx, H3_IMAGE_STEPS, move |req| {
+            .run_request(&mut env, H3_IMAGE_STEPS, move |req| {
                 Box::pin(async move {
                     let x0 = req.import(HostTensor::from_f32(&[1.0, 2.0, 3.0, 4.0], [2, 2])?).await?;
                     let fin = req
@@ -1294,7 +1294,7 @@ mod tests {
 
         let coupled_sampler = build_h3_times_sampler(&ph3_sigs[5..], dummy_pairs(PH3_IMAGE_STEPS - 5, [2, 2], [2]), None).unwrap();
         let coupled_out = host
-            .run_request(&mut ctx, PH3_IMAGE_STEPS - 5, move |req| {
+            .run_request(&mut env, PH3_IMAGE_STEPS - 5, move |req| {
                 Box::pin(async move {
                     let flat0 = req.import(HostTensor::from_f32(&[1.0, -2.0, 3.0, -4.0, 0.5, -0.5], [6])?).await?;
                     let fin = req
@@ -1563,7 +1563,7 @@ mod tests {
             if pause_after.is_some() {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
-            let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+            let mut env = harness.env().with_invoke_meta(InvokeMeta {
                 pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
@@ -1575,7 +1575,7 @@ mod tests {
             let (txt_c, cond_c, tgt_c, z0_c, kw_c, gate_c) = (
                 h3_text_ht.clone(), h3_cond.clone(), h3_target.clone(), h3_z0.clone(), h3_kw.clone(), Arc::clone(&gate),
             );
-            let res = host.run_request(&mut ctx, H3_IMAGE_STEPS, move |req| {
+            let res = host.run_request(&mut env, H3_IMAGE_STEPS, move |req| {
                 Box::pin(async move {
                     let (refined_text, input, start_step) =
                         if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
@@ -1701,7 +1701,7 @@ mod tests {
             if pause_after.is_some() {
                 harness.yield_gate = Some(Arc::clone(&gate));
             }
-            let mut ctx = harness.ctx().unwrap().with_invoke_meta(InvokeMeta {
+            let mut env = harness.env().with_invoke_meta(InvokeMeta {
                 pause_checkpoint_path: Some(ckpt_path.clone()),
                 resume_checkpoint: resume.map(Arc::from),
                 ..Default::default()
@@ -1713,7 +1713,7 @@ mod tests {
             let (txt_c, tgt_c, aud_c, gate_c) = (
                 h3_text_ht.clone(), h3_target.clone(), ph3_audio.clone(), Arc::clone(&gate),
             );
-            let res = host.run_request(&mut ctx, ph3_active_steps, move |req| {
+            let res = host.run_request(&mut env, ph3_active_steps, move |req| {
                 Box::pin(async move {
                     let (refined_text, input, start_step) =
                         if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {

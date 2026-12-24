@@ -1273,8 +1273,8 @@ mod tests {
         let mut session = crate::plugin_host::WarmEntrypointSession::new(host);
         let mut harness = strassen_model::LocalRunHarness::new().with_engine(engine);
         let mut run = |session: &mut crate::plugin_host::WarmEntrypointSession, loras: &Arc<LoraSet>| {
-            let mut ctx = harness.ctx().unwrap().with_loras(Arc::clone(loras));
-            let out = session.host_mut().run_request(&mut ctx, 1, |req| Box::pin(async move {
+            let mut env = harness.env().with_loras(Arc::clone(loras));
+            let out = session.host_mut().run_request(&mut env, 1, |req| Box::pin(async move {
                 let x = req.import(strassen::author::HostTensor::from_f32(&[1.0; 8], [1, 8])?).await?;
                 let y = req.compute(&x, |ops, v| ops.linear("mode_blocks.image.0.ff.linear_in", v, 8)).await?;
                 req.readback(&y).await
