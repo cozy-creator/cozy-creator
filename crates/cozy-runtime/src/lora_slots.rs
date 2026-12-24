@@ -636,8 +636,10 @@ fn load_composed_view_loras_for_component(
             .map_or(fallback_strength, |l| l.strength as f32);
         let eff_strength = raw_strength * strength_scale;
         if !eff_strength.is_finite() {
+            let name = if reference.is_empty() { &alias } else { &reference };
             return Err(Error::Weights(format!(
-                "{model_label} composed adapter {alias:?} has non-finite strength {eff_strength}"
+                "{model_label} can't use LoRA {name} at strength {:?}. Render with a smaller strength.",
+                entries.first().map_or(f64::from(fallback_strength), |l| l.strength)
             )));
         }
 
@@ -1179,6 +1181,25 @@ mod tests {
         assert_eq!(comp_deltas.len(), 1);
         assert!((comp_deltas[0].strength - 0.85).abs() < 1e-6);
         assert!((comp_deltas[0].effective_scale - 6.8).abs() < 1e-5); // strength 0.85 * alpha 16 / rank 2
+
+        // A strength no f32 holds is refused with the LoRA's name.
+        let mut strong = graph.clone();
+        strong["adapters"][0]["strength"] = json!(1e39);
+        strong["layers"][0]["strength"] = json!(1e39);
+        let mut comp = composed_ck.component("transformer").unwrap().clone();
+        comp.assets.insert(
+            COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            store.put_bytes(&serde_json::to_vec(&strong).unwrap()).unwrap(),
+        );
+        let refused = load_transformer_lora_set("test", &[("model".into(), make_ck(comp), 1.0)])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        let named = format!(
+            "LoRA {} at strength 1e39",
+            strong["adapters"][0]["ref"].as_str().unwrap()
+        );
+        assert!(refused.contains(&named), "{refused}");
 
         // A package-owned adapter and an engine-composed caller adapter may
         // legitimately target the same projection of the selected reference trunk.

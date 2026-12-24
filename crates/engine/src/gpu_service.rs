@@ -288,6 +288,13 @@ impl Plan {
             degree,
         }
     }
+    /// `message` with each of its LoRAs by the name the run gave it: a worker knows them by checkpoint.
+    pub(crate) fn named(&self, message: &str) -> String {
+        let loras = self.slots.iter().filter_map(|slot| slot.view.as_ref().zip(slot.adapted.as_ref()));
+        loras
+            .flat_map(|(view, adapted)| view.selections.iter().zip(&adapted.adapters))
+            .fold(message.to_owned(), |message, (chosen, lora)| message.replace(&chosen.checkpoint, &lora.model))
+    }
     /// The plan a journaled preparation binds.
     pub(crate) fn of(preparation: &Preparation) -> io::Result<Self> {
         let mut plan: Plan =
@@ -5588,7 +5595,7 @@ impl Pool {
                         &outcome.terminal,
                         &outcome.origin,
                         &outcome.code,
-                        &outcome.message,
+                        &plan.named(&outcome.message),
                     )),
                 )?;
                 if crate::machine::local_sidecars::is_sidecar_error(&msg) {
@@ -6416,7 +6423,7 @@ impl Pool {
                         &outcome.terminal,
                         &outcome.origin,
                         &outcome.code,
-                        &outcome.message,
+                        &plan.named(&outcome.message),
                     )),
                 )?;
                 Ok(None)
@@ -8447,6 +8454,34 @@ mod option_b_pool_tests {
     use super::*;
     use super::test_helpers::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_failure_names_a_lora_as_the_run_did() {
+        let mut plan = Plan::weightless("generation", "application", "generate", 1);
+        plan.slots = vec![PlanSlot {
+            binding: Binding::default(),
+            lane: String::new(),
+            precision: String::new(),
+            selected_encoded_bytes: 0,
+            on_demand: false,
+            placeable: vec![],
+            adapted: Some(Adapted {
+                model: "org/base".into(),
+                adapters: vec![Applied { model: "org/lora@1.0".into(), strength: 1.0, components: vec![], layers: 1 }],
+            }),
+            view: Some(crate::adapter::Recipe {
+                base: "sha256:aa".into(),
+                selections: vec![crate::adapter::Chosen {
+                    checkpoint: "sha256:bb".into(),
+                    component: String::new(),
+                    source_component: String::new(),
+                    strength: 1.0,
+                    runs: vec![],
+                }],
+            }),
+        }];
+        assert_eq!(plan.named("merging LoRA sha256:bb into dit:x failed"), "merging LoRA org/lora@1.0 into dit:x failed");
+    }
 
     #[test]
     fn loading_models_stage_reports_count_size_and_gpu_lane() {
