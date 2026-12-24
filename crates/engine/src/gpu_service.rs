@@ -4995,6 +4995,13 @@ impl Pool {
             .map(|d| d.entry.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let record = engine.get(id)?;
+        let actor = record
+            .submission
+            .as_ref()
+            .map(|s| s.actor.clone())
+            .unwrap_or_default();
+        let installed_for_actor = engine.installations(&actor).unwrap_or_default();
         let interface_path = self.shared_interface_file(held)?;
         let wasm = held
             .record
@@ -5005,7 +5012,7 @@ impl Pool {
             devices: "0".into(),
             application: held.record.application.clone(),
             package_interface: interface_path.clone(),
-            call_interfaces: crate::calls::call_interfaces(held),
+            call_interfaces: crate::calls::call_interfaces_for(held, &installed_for_actor),
             constructions: constructions(plan),
             memo: self.memo.as_ref().map(|_| executor_api::MemoSettings {
                 process_bytes: -1,
@@ -5020,12 +5027,6 @@ impl Pool {
             wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
         };
 
-        let record = engine.get(id)?;
-        let actor = record
-            .submission
-            .as_ref()
-            .map(|s| s.actor.clone())
-            .unwrap_or_default();
         let store_root = self.store.root().to_string_lossy().into_owned();
         let load_sel: Vec<_> = plan
             .selections()
@@ -5969,12 +5970,18 @@ impl Pool {
                 .native_executor
                 .as_ref()
                 .and_then(|n| n.wasm_module());
+            let installed_for_actor = engine
+                .get(id)
+                .ok()
+                .and_then(|r| r.submission.map(|s| s.actor))
+                .and_then(|actor| engine.installations(&actor).ok())
+                .unwrap_or_default();
             let started = command_ok(worker.executor.command(
                 &Command::Start(Start {
                     devices: if degree > 0 { "0".into() } else { String::new() },
                     application: held.record.application.clone(),
                     package_interface: interface_path.clone(),
-                    call_interfaces: crate::calls::call_interfaces(held),
+                    call_interfaces: crate::calls::call_interfaces_for(held, &installed_for_actor),
                     constructions: constructions(plan),
                     memo: worker.executor.memo_settings(),
                     gpu_memory_limit: self.config.gpu_memory_limit,

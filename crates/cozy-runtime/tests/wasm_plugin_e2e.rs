@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use cozy_model_catalog::models::qwen3_5::AskInput;
 use cozy_plugin_spec::ModelInputs;
-use cozy_runtime::server::{ServerConfig, resolve_builtin_target, serve_listen_once};
+use cozy_runtime::server::{ServerConfig, parse_child_call_target, serve_listen_once};
 use cozy_wasm_host::WIT_PLUGIN_CONTRACT_VERSION;
 use executor_api::{
-    Answer, Binding, Cancel, Command, Event, Frame, InputFile, Invoke, Json, Kind, Load,
-    PrepareRequest, RESULT_DOCUMENT, Start, read_frame, write_frame,
+    Answer, Binding, CallInterface, Cancel, Command, Event, Frame, InputFile, Invoke, Json, Kind,
+    Load, PrepareRequest, RESULT_DOCUMENT, Start, read_frame, write_frame,
 };
 use platform::ipc::{LocalListener, LocalStream};
 use serde_json::{Value, json};
@@ -595,41 +595,265 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
 }
 
 #[test]
-fn resolve_builtin_target_enforces_strict_builtin_allowlist() {
-    assert_eq!(
-        resolve_builtin_target("flux.3-klein/generate").unwrap(),
-        ("flux_3_klein".into(), "generate".into())
-    );
-    assert_eq!(
-        resolve_builtin_target("_/flux.3-klein/generate").unwrap(),
-        ("flux_3_klein".into(), "generate".into())
-    );
-    assert_eq!(
-        resolve_builtin_target("flux-3-klein/generate").unwrap(),
-        ("flux_3_klein".into(), "generate".into())
-    );
-    assert_eq!(
-        resolve_builtin_target("flux_3_klein:generate").unwrap(),
-        ("flux_3_klein".into(), "generate".into())
-    );
+fn parse_child_call_target_accepts_builtins_and_wasm_packages_while_rejecting_malformed() {
+    let wasm_child_hash = "0123456789abcdef";
+    let call_interfaces = vec![CallInterface {
+        module: "acme/child-filter".into(),
+        export: "apply".into(),
+        package: "acme/child-filter".into(),
+        schema_hash: wasm_child_hash.into(),
+        self_call: false,
+        builtin: None,
+    }];
 
+    // Built-ins still normalize cleanly and carry verified non-zero schema hashes.
+    for target in [
+        "flux.3-klein/generate",
+        "_/flux.3-klein/generate",
+        "flux-3-klein/generate",
+        "flux_3_klein:generate",
+    ] {
+        let (module, export, hash) = parse_child_call_target(target, &call_interfaces, None)
+            .unwrap_or_else(|e| panic!("expected {target:?} to parse: {e}"));
+        assert_eq!((module.as_str(), export.as_str()), ("flux_3_klein", "generate"));
+        assert_ne!(hash, 0, "built-in target {target:?} must carry verified schema_hash");
+    }
+
+    // `.wasm` targets in `Start.call_interfaces` resolve with their canonical schema_hash.
+    let (m, e, h) = parse_child_call_target("acme/child-filter/apply", &call_interfaces, None)
+        .expect("wasm target in call_interfaces must parse");
+    assert_eq!((m.as_str(), e.as_str()), ("acme/child-filter", "apply"));
+    assert_eq!(format!("{h:016x}"), wasm_child_hash);
+
+    // Non-builtin `.wasm` targets outside `describe::default_registry()` are forwarded uniformly
+    // to Engine (never refused locally by a builtin-only allowlist).
+    let (m2, e2, _) = parse_child_call_target("acme/other-wasm/transform", &[], None)
+        .expect("non-builtin wasm target must pass through to Engine");
+    assert_eq!((m2.as_str(), e2.as_str()), ("acme/other-wasm", "transform"));
+
+    let (m3, e3, _) = parse_child_call_target("acme/other-wasm:transform", &[], None)
+        .expect("colon-form non-builtin target must pass through to Engine");
+    assert_eq!((m3.as_str(), e3.as_str()), ("acme/other-wasm", "transform"));
+
+    // Syntactically malformed or traversal targets are rejected loudly.
     for bad in [
         "",
         "   ",
         ":generate",
         "flux_3_klein:",
-        "sdxl/generate",
-        "sdxl:generate",
-        "evil:exec",
-        "demo_wasm:run",
-        "self:invoke",
-        "acme/evil/run",
-        "flux.3-klein/nonexistent_entrypoint",
+        "bare_no_separator",
+        "a/b/c/d",
         "../flux.3-klein/generate",
+        "acme/../evil/run",
+        "acme/child/..",
+        "acme/child/with space",
     ] {
         assert!(
-            resolve_builtin_target(bad).is_err(),
-            "expected non-builtin target {bad:?} to be rejected"
+            parse_child_call_target(bad, &call_interfaces, None).is_err(),
+            "expected malformed target {bad:?} to be rejected"
         );
     }
+}
+
+#[test]
+fn wasm_to_wasm_child_call_dispatches_via_ipc_child_dispatcher_with_schema_hash() {
+    let child_hash = "fedcba9876543210";
+    let wasm_bytes = compile_component_wat(
+        r#"
+(component
+  (import "cozy:plugin/host@0.2.0" (instance $host
+    (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
+    (export "error" (type $err (eq $err_t)))
+    (export "call" (func (param "function" string) (param "request-json" string) (result (result string (error $err)))))
+  ))
+  (alias export $host "error" (type $herr))
+
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "cabi_realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get $new_sz) (i32.const 7)) (i32.const -8))))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
+
+  (alias export $host "call" (func $f_call))
+  (core func $c_call (canon lower (func $f_call) (memory $mem) (realloc $realloc)))
+  (core instance $host_core (export "call" (func $c_call)))
+
+  (core module $plugin_core
+    (import "mem" "memory" (memory 2))
+    (import "host" "call" (func $call_child (param i32 i32 i32 i32 i32)))
+
+    (data (i32.const 100) "acme/child-wasm/apply")
+    (data (i32.const 200) "{\"strength\":0.5}")
+    (data (i32.const 400) "err")
+
+    (func (export "invoke") (param $ep_ptr i32) (param $ep_len i32) (param $req_ptr i32) (param $req_len i32) (result i32)
+      (call $call_child (i32.const 100) (i32.const 21) (i32.const 200) (i32.const 16) (i32.const 2080))
+      (if (i32.ne (i32.load8_u (i32.const 2080)) (i32.const 0))
+        (then
+          (i32.store8 (i32.const 4200) (i32.const 1))
+          (i32.store (i32.const 4204) (i32.const 400))
+          (i32.store (i32.const 4208) (i32.const 3))
+          (i32.store (i32.const 4212) (i32.const 400))
+          (i32.store (i32.const 4216) (i32.const 3))
+          (i32.store8 (i32.const 4220) (i32.const 0))
+          (return (i32.const 4200))
+        )
+      )
+      (i32.store8 (i32.const 4200) (i32.const 0))
+      (i32.store (i32.const 4204) (i32.load (i32.const 2084)))
+      (i32.store (i32.const 4208) (i32.load (i32.const 2088)))
+      (i32.const 4200)
+    )
+  )
+
+  (core instance $plugin_inst (instantiate $plugin_core
+    (with "mem" (instance $mem_inst))
+    (with "host" (instance $host_core))
+  ))
+  (alias core export $plugin_inst "invoke" (core func $c_invoke))
+  (func (export "invoke") (param "entrypoint" string) (param "request-json" string) (result (result string (error $herr)))
+    (canon lift (core func $c_invoke) (memory $mem) (realloc $realloc))
+  )
+)
+"#,
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wasm_path = tmp.path().join("parent.wasm");
+    fs::write(&wasm_path, &wasm_bytes).unwrap();
+    let spool = tmp.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+
+    let sock = tmp.path().join("wasm-to-wasm.sock");
+    let listener = LocalListener::bind(&sock).unwrap();
+    let server_thread = std::thread::spawn(move || {
+        serve_listen_once(&listener, ServerConfig::default()).unwrap();
+    });
+
+    let mut client = LocalStream::connect(&sock).unwrap();
+    write_frame(
+        &mut client,
+        &Command::Start(Start {
+            application: "wasm:app".into(),
+            wasm_module: Some(wasm_path),
+            call_interfaces: vec![CallInterface {
+                module: "acme/child-wasm".into(),
+                export: "apply".into(),
+                package: "acme/child-wasm".into(),
+                schema_hash: child_hash.into(),
+                self_call: false,
+                builtin: None,
+            }],
+            ..Start::default()
+        }),
+    )
+    .unwrap();
+    let start_r: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+    assert!(start_r.ok, "start failed: {start_r:?}");
+
+    write_frame(
+        &mut client,
+        &Command::Load(Box::new(Load {
+            construction: "c0".into(),
+            tensorfs: None,
+            actor: "actor".into(),
+            devices: String::new(),
+            models: vec![],
+            attention_pin: String::new(),
+            store_leases: Vec::new(),
+        })),
+    )
+    .unwrap();
+    let load_r: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event == Some(Event::ResidencyReport) { continue; }
+        break f;
+    };
+    assert!(load_r.ok);
+
+    write_frame(
+        &mut client,
+        &Command::Invoke(Box::new(Invoke {
+            tensorfs: None,
+            max_output_bytes: 1024 * 1024,
+            request_id: "w2w-req-1".into(),
+            construction: "c0".into(),
+            entrypoint: "run".into(),
+            spool: spool.clone(),
+            deadline_s: None,
+            attention_kernel: String::new(),
+            attention_capture: String::new(),
+            bits: 0,
+            inputs: BTreeMap::new(),
+            trees: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            unbound: BTreeMap::new(),
+            weights: BTreeMap::new(),
+            destination: String::new(),
+            actor: "actor".into(),
+            operation: String::new(),
+            family: String::new(),
+            display_limit: vec![],
+            scratch: None,
+            store: None,
+            target_devices: Vec::new(),
+            project_scope: None,
+            job_id: None,
+            attempt_id: None,
+            scope_id: None,
+            worker_incarnation: 0,
+            gpus: Vec::new(),
+            group_generation: 0,
+            vram_budget: None,
+            host_ram_credit_bytes: None,
+            nccl_bootstrap: None,
+            store_leases: Vec::new(),
+            verify_plan: false,
+            resume_checkpoint: None,
+        })),
+    )
+    .unwrap();
+
+    let mut observed_call: Option<Value> = None;
+    let invoke_reply: Frame = loop {
+        let raw = read_frame(&mut client).unwrap().unwrap();
+        let val: Value = serde_json::from_slice(&raw).unwrap();
+        if val.get("event").and_then(Value::as_str) == Some("request") {
+            let seq = val["seq"].as_u64().unwrap();
+            assert_eq!(val["kind"].as_str(), Some("child_call"));
+            observed_call = Some(val);
+            let mut ans = Answer::ok(seq);
+            ans.state = "succeeded".into();
+            ans.result = json!({ "from": "acme/child-wasm", "ok": true }).to_string();
+            write_frame(&mut client, &ans).unwrap();
+            continue;
+        }
+        let frame: Frame = serde_json::from_value(val).unwrap();
+        if frame.event == Some(Event::ResidencyReport) { continue; }
+        break frame;
+    };
+
+    let call = observed_call.expect("parent wasm must emit child_call via IpcChildDispatcher");
+    assert_eq!(call["module"].as_str(), Some("acme/child-wasm"));
+    assert_eq!(call["export"].as_str(), Some("apply"));
+    assert_eq!(call["typed"].as_bool(), Some(true));
+    assert_eq!(call["schema_hash"].as_str(), Some(child_hash));
+
+    assert!(invoke_reply.ok);
+    let outcome = invoke_reply.outcome.expect("outcome");
+    assert_eq!(outcome.terminal, "completed", "outcome={outcome:?}");
+    let doc: Value = serde_json::from_slice(&fs::read(spool.join(RESULT_DOCUMENT)).unwrap()).unwrap();
+    assert_eq!(doc["from"], "acme/child-wasm");
+    assert_eq!(doc["ok"], true);
+
+    drop(client);
+    server_thread.join().unwrap();
 }

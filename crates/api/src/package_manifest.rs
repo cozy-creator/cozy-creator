@@ -1004,12 +1004,49 @@ impl PackageManifest {
             let mut declared_names = std::collections::HashSet::new();
             if let Some(fields) = field_list {
                 for f in fields {
+                    let field_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
                     if let Some(name) = f.get("name").and_then(Value::as_str) {
                         declared_names.insert(name.to_owned());
                     }
-                    if let Some(ty) = f.get("type") {
-                        validate_prompt_types_in_json(fn_name, ty, &mut errors);
+                    if f.get("required").is_some() {
+                        errors.push(format!(
+                            "function {fn_name:?} field {field_name:?}: invalid key \"required\"; use \"wire\": \"required\" | \"optional\" | \"omissible\""
+                        ));
                     }
+                    if let Some(wire_val) = f.get("wire").filter(|v| !v.is_null()) {
+                        match wire_val.as_str() {
+                            Some("required" | "optional" | "omissible") => {}
+                            Some(other) => errors.push(format!(
+                                "function {fn_name:?} field {field_name:?}: unknown wire mode {other:?} (expected \"required\", \"optional\", or \"omissible\")"
+                            )),
+                            None => errors.push(format!(
+                                "function {fn_name:?} field {field_name:?}: \"wire\" must be a string"
+                            )),
+                        }
+                    }
+                    if let Some(ty) = f.get("type") {
+                        validate_field_type_in_json(fn_name, field_name, ty, &mut errors);
+                    }
+                }
+            }
+            if let Some(res_fields) = func
+                .get("result")
+                .and_then(|r| r.get("fields"))
+                .and_then(Value::as_array)
+            {
+                for f in res_fields {
+                    let field_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
+                    if let Some(ty) = f.get("type") {
+                        validate_field_type_in_json(fn_name, field_name, ty, &mut errors);
+                    }
+                }
+            }
+            if let Some(raw_hash) = func.get("schema_hash").filter(|v| !v.is_null()) {
+                match raw_hash.as_str().and_then(crate::registry::normalize_schema_hash) {
+                    Some(_) => {}
+                    None => errors.push(format!(
+                        "function {fn_name:?}: invalid schema_hash {raw_hash} (expected non-zero 16-hex string)"
+                    )),
                 }
             }
 
@@ -1187,37 +1224,94 @@ pub fn is_valid_function_ident(name: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn validate_prompt_types_in_json(fn_name: &str, ty: &Value, errors: &mut Vec<String>) {
-    let Some(obj) = ty.as_object() else {
-        return;
-    };
-    if let Some(prompt_val) = obj.get("prompt") {
-        if let Some(spec_obj) = prompt_val.as_object() {
-            match serde_json::from_value::<PromptSpec>(Value::Object(spec_obj.clone())) {
-                Ok(spec) => {
-                    if let Err(err) = spec.validate() {
-                        errors.push(format!("function {fn_name:?}: {err}"));
+fn validate_field_type_in_json(
+    fn_name: &str,
+    field_name: &str,
+    ty: &Value,
+    errors: &mut Vec<String>,
+) {
+    match ty {
+        Value::String(s) => {
+            if !crate::interface::is_valid_primitive_type(s) {
+                let hint = match s.as_str() {
+                    "string" => " (use \"str\")",
+                    "integer" => " (use \"int\")",
+                    "number" => " (use \"float\")",
+                    "boolean" => " (use \"bool\")",
+                    _ => " (expected one of: \"str\", \"int\", \"float\", \"bool\", \"null\")",
+                };
+                errors.push(format!(
+                    "function {fn_name:?} field {field_name:?}: unknown primitive type {s:?}{hint}"
+                ));
+            }
+        }
+        Value::Object(obj) => {
+            let before = errors.len();
+            if let Some(prompt_val) = obj.get("prompt") {
+                if let Some(spec_obj) = prompt_val.as_object() {
+                    match serde_json::from_value::<PromptSpec>(Value::Object(spec_obj.clone())) {
+                        Ok(spec) => {
+                            if let Err(err) = spec.validate() {
+                                errors.push(format!("function {fn_name:?}: {err}"));
+                            }
+                        }
+                        Err(err) => errors.push(format!(
+                            "function {fn_name:?}: invalid prompt spec: {err}"
+                        )),
                     }
                 }
-                Err(err) => errors.push(format!(
-                    "function {fn_name:?}: invalid prompt spec: {err}"
-                )),
+            }
+            if let Some(branches) = obj.get("union").and_then(Value::as_array) {
+                for b in branches {
+                    validate_field_type_in_json(fn_name, field_name, b, errors);
+                }
+            }
+            if let Some(item) = obj.get("list") {
+                validate_field_type_in_json(fn_name, field_name, item, errors);
+            }
+            if let Some(map_val) = obj.get("map").and_then(|m| m.get("value")) {
+                validate_field_type_in_json(fn_name, field_name, map_val, errors);
+            }
+            if let Some(fields) = obj.get("fields").and_then(Value::as_array) {
+                for f in fields {
+                    let sub_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
+                    if let Some(ft) = f.get("type") {
+                        validate_field_type_in_json(
+                            fn_name,
+                            &format!("{field_name}.{sub_name}"),
+                            ft,
+                            errors,
+                        );
+                    }
+                }
+            }
+            if let Some(pickup_fields) = obj
+                .get("pickup")
+                .and_then(|p| p.get("fields"))
+                .and_then(Value::as_array)
+            {
+                for f in pickup_fields {
+                    let sub_name = f.get("name").and_then(Value::as_str).unwrap_or("<unnamed>");
+                    if let Some(ft) = f.get("type") {
+                        validate_field_type_in_json(
+                            fn_name,
+                            &format!("{field_name}.{sub_name}"),
+                            ft,
+                            errors,
+                        );
+                    }
+                }
+            }
+            if errors.len() == before && crate::interface::Type::read(ty) == crate::interface::Type::Unknown {
+                errors.push(format!(
+                    "function {fn_name:?} field {field_name:?}: unrecognized field type object {ty}"
+                ));
             }
         }
-    }
-    if let Some(branches) = obj.get("union").and_then(Value::as_array) {
-        for b in branches {
-            validate_prompt_types_in_json(fn_name, b, errors);
-        }
-    }
-    if let Some(item) = obj.get("list") {
-        validate_prompt_types_in_json(fn_name, item, errors);
-    }
-    if let Some(fields) = obj.get("fields").and_then(Value::as_array) {
-        for f in fields {
-            if let Some(ft) = f.get("type") {
-                validate_prompt_types_in_json(fn_name, ft, errors);
-            }
+        other => {
+            errors.push(format!(
+                "function {fn_name:?} field {field_name:?}: invalid field type {other} (expected canonical primitive string or type object)"
+            ));
         }
     }
 }
@@ -1473,5 +1567,44 @@ mod tests {
                 .expect("cozy.package/1 manifest parses into Interface");
             assert!(!iface.callables.is_empty(), "{pkg}: callables must be non-empty");
         }
+    }
+
+    #[test]
+    fn static_checks_reject_unknown_primitive_types_and_legacy_required_key() {
+        let bad = json!({
+            "format": "cozy.package/1",
+            "package": "acme/bad-types",
+            "release": "0.1.0",
+            "module": {
+                "sha256": "a".repeat(64),
+                "length": 64,
+                "world": "cozy:plugin@0.2.0"
+            },
+            "functions": [{
+                "name": "run",
+                "request": {
+                    "fields": [
+                        { "name": "a", "type": "string", "required": true },
+                        { "name": "b", "type": "integer" },
+                        { "name": "c", "type": "number" },
+                        { "name": "d", "type": "boolean" },
+                        { "name": "e", "type": { "list": "string" } }
+                    ]
+                },
+                "result": {
+                    "fields": [
+                        { "name": "out", "type": "number" }
+                    ]
+                }
+            }]
+        });
+        let errs = PackageManifest::validate_for_publish(&bad).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("field \"a\"") && e.contains("\"string\"") && e.contains("\"str\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"a\"") && e.contains("\"required\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"b\"") && e.contains("\"integer\"") && e.contains("\"int\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"c\"") && e.contains("\"number\"") && e.contains("\"float\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"d\"") && e.contains("\"boolean\"") && e.contains("\"bool\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"e\"") && e.contains("\"string\"")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("field \"out\"") && e.contains("\"number\"")), "{errs:?}");
     }
 }
