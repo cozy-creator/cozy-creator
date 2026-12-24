@@ -3496,8 +3496,6 @@ mod tests {
     #[test]
     fn preview_refuses_explicitly_when_host_sink_disables_previews() {
         let engine = strassen::Engine::cpu(strassen::SmArch::Sm89);
-        let step_ctx =
-            strassen::StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
         let weights = crate::weights::WeightSlots::new();
         let staged = cozy_plugin_spec::StagedInputs::default();
         let mut sink = NoopProgressSink;
@@ -3505,7 +3503,6 @@ mod tests {
         let te = MultimodalEchoEncoder;
         let mut ctx = RunCtx::new(
             Arc::clone(&engine),
-            step_ctx,
             &weights,
             &te,
             &staged,

@@ -19,7 +19,6 @@ cuda = [
     "strassen-components/cuda",
     "strassen-model/cuda",
     "qwen-lm/cuda",
-    "steppe-h3-video/cuda",
 ]
 
 [dependencies]
@@ -27,7 +26,6 @@ base64.workspace = true
 cozy-model-catalog.workspace = true
 cozy-plugin-spec.workspace = true
 rayon = "1.12.0"
-steppe-h3-video = { path = "../steppe-h3-video" }
 strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 qwen-lm = { path = "../qwen-lm" }

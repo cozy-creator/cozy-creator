@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cozy_plugin_spec::{ImageFormat, MediaKind, ResolvedStagedMedia, StagedInputs};
 use serde_json::json;
 use strassen::author::{CheckpointWeightStore, Ops, WeightSlot, encode_f32_slice};
-use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::exec::{
     ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
@@ -185,10 +184,8 @@ fn tile_grid_seam_ramp_multitile_parity_and_cancellation() {
     let weights = WeightSlots::new();
     let text_enc = NullTextEncoder;
     let staged = StagedInputs::default();
-    let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
     let mut cancel_ctx = RunCtx::new(
         Arc::clone(&engine),
-        step_ctx,
         &weights,
         &text_enc,
         &staged,

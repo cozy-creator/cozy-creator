@@ -19,7 +19,6 @@ use cozy_model_catalog::models::minimax_h3::{
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
 use cozy_plugin_spec::{AspectRatio, MediaKind, PromptReference, StagedMedia};
-use steppe_h3_video::SteppeUpscaleOptions;
 use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload};
 use strassen::{DenoiseGeometry, Error, Result, SmArch};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
@@ -214,7 +213,6 @@ pub struct MinimaxH3Request {
     pub export_av_context: bool,
     pub successor_carry_frames: u32,
     pub successor_carry_audio: bool,
-    pub steppe_upscale: Option<SteppeUpscaleOptions>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     pub warnings: Vec<String>,
@@ -822,7 +820,6 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         export_av_context: plan.export_av_context,
         successor_carry_frames: plan.successor_carry_frames,
         successor_carry_audio: plan.successor_carry_audio,
-        steppe_upscale: None,
         profile,
         attention_backend: None,
         warnings,
@@ -1231,7 +1228,6 @@ impl MinimaxH3Request {
             export_av_context: true,
             successor_carry_frames: 22,
             successor_carry_audio: true,
-            steppe_upscale: None,
             profile: InferenceProfile::Fast,
             attention_backend: None,
             warnings: call.warnings,
@@ -1308,9 +1304,6 @@ impl MinimaxH3Request {
         }
         if let Some(ref ar) = self.aspect_ratio {
             hints.set_feature("aspect_ratio", ar.as_str());
-        }
-        if let Some(ref steppe) = self.steppe_upscale {
-            hints.set_feature("steppe_upscale", steppe.upscale_mode.as_str());
         }
     }
 

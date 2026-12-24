@@ -2521,7 +2521,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "steppe-h3-video",
  "strassen",
  "strassen-components",
  "strassen-media",
@@ -4020,19 +4019,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "steppe-h3-video"
-version = "0.30.0-dev"
-dependencies = [
- "cozy-plugin-spec",
- "serde",
- "serde_json",
- "strassen",
- "strassen-model",
- "tensorfs",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "str0m"

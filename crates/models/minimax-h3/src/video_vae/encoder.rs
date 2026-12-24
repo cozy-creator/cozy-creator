@@ -612,7 +612,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use strassen::author::CheckpointWeightStore;
-    use strassen::ctx::StepCtx;
     use strassen::engine::Engine;
     use strassen::SmArch;
     use strassen_model::{HostAuthorSession, LocalRunHarness, ModelError, RunCtx, RunProgressSink};
@@ -740,10 +739,8 @@ mod tests {
         let ncthw = vec![0.1_f32; 3 * 35 * 2 * 2];
 
         let res = {
-            let step_ctx = StepCtx::with_engine(Arc::clone(&harness.engine), 4 * 1024 * 1024).unwrap();
             let mut ctx = RunCtx::new(
                 Arc::clone(&harness.engine),
-                step_ctx,
                 &harness.weights,
                 harness.text_encoder.as_ref(),
                 &harness.staged_inputs,
