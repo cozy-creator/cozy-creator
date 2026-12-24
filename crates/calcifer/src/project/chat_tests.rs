@@ -488,13 +488,20 @@ async fn a_question_noted_as_sent_without_a_run_is_owed_again() {
         let take = ask.takes[0].clone();
         keys.push((noted(number, question, &ask.id, &take, false), take, ask.id));
     }
-    accept_run(&api.calcifer, &store, Some(project.id.clone()), v1::RunSpec::default(), &project.root, 5, &keys[0].0);
+    let run = accept_run(&api.calcifer, &store, Some(project.id.clone()), v1::RunSpec::default(), &project.root, 5, &keys[0].0);
+    let number = store.run(run.as_str()).unwrap().unwrap().number;
     super::owe_unsent(&store).unwrap();
     let walk = project.folder.walk_now().unwrap();
     assert_eq!(walk.pending.keys().collect::<Vec<_>>(), [&keys[0].0]);
     let owed: Vec<_> = walk.walk.asks.iter().map(|ask| (ask.takes.clone(), ask.sent.len())).collect();
     assert_eq!(owed, [(vec![], 1), (vec![keys[1].1.clone()], 0)]);
     assert_eq!(walk.walk.numbered["chat"], 1);
+
+    // The recorded one has its number again (cl-1513), so a cancel reaches it.
+    assert_eq!(walk.pending[&keys[0].0].run, number);
+    assert_eq!(super::stop_jobs(&api, &project, &|name, _| name == "chat", &|_| "canceled".into()).unwrap().1, [number]);
+    assert!(store.run(run.as_str()).unwrap().unwrap().cancel_requested);
+
     // One a person stopped isn't asked again.
     noted(2, "Not recorded?", &keys[1].2, &keys[1].1, true);
     super::owe_unsent(&store).unwrap();

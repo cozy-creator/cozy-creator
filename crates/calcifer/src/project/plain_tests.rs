@@ -56,6 +56,9 @@ pub(super) async fn first_run(api: &Arc<Api>, project: &Project) -> (String, Val
         if let Some(row) = rows.into_iter().next() {
             return (row.target, serde_json::from_str(row.spec.payload.as_ref().unwrap().get()).unwrap());
         }
+        if let Some(error) = project.jobs.board().ended.and_then(|ended| ended.error) {
+            panic!("the render ended without a run: {}", error.message);
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

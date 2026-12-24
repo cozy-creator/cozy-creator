@@ -550,6 +550,18 @@ Model authors use [Strassen](../crates/strassen/src/) for typed operations, grap
 
 To add an LLM family, implement [`LlmArchSpec`](../crates/strassen-model/src/llm_arch.rs) in the model crate, register its architecture tags and parsers, and build each catalog package with `llm_package`. Register the packages and architectures during [runtime setup](../crates/cozy-runtime/src/plugin_host.rs). The host selects the architecture when it mounts the checkpoint. The typed session carries the model, configuration and prompt formatter into execution. No registry lookup runs in the token loop.
 
+**What a model keeps between steps (`cr-503`)** is declared where the forward uses it, through `Kv`, by the target and by its draft head alike. There are two kinds. One has a row for each token (K/V, the sparse-attention keys and pools, `kv.rows`): taking tokens back moves its end, and what is left past the end is written again before it is read. The other is what the last token left (Gated DeltaNet, `kv.history`, `kv.recurrent`): taking tokens back needs a copy of it. Saving a prompt, forking, taking back a rejected draft, making room and measuring are written once over those two, so a model with state of its own, and a draft head if it has one, gets all of them by declaring it:
+
+```rust
+let seen = kv.rows(o, layer, "gate", gate)?; // every token's row so far, and where this step's start
+let y = kv.recurrent(o, layer, "average", desc, |last| {
+    let next = o.add(o.scale(last, 0.9)?, o.scale(mean, 0.1)?)?;
+    Ok((next, o.add(x, next)?))
+})?;
+```
+
+A buffer that a fork or a saved prompt also holds is copied before the next write. When part of a draft is rejected, a `recurrent` value is put back and the kept tokens are read again: right for any step, but slower than a kernel that leaves a copy after each token, as those of `history` and `delta_net` do.
+
 - [Shared LLM entrypoints](../crates/strassen-model/src/llm_entrypoint.rs) handle conversations, interleaved media, video sampling, draft policy, streaming and completion metadata. Changes to chat preparation and streaming belong here.
 - [Qwen LM](../crates/models/qwen-lm/src/) owns Qwen3, Qwen3-VL, Qwen3.5 and Qwen4 architectures, checkpoint key mappings, reasoning defaults and three typed package registrations. Architecture tests and benchmarks live in that crate’s `tests/` and `examples/` directories. The former `strassen-llm` crate was removed. Its name remains in the response backend field for wire compatibility.
 - FLUX.3 Klein, Qwen Image 2 and MiniMax H3 use the same Qwen text encoder. Each owns its layer selection and prompt rules. H3 registers its checkpoint prompt assets with the host.
@@ -595,9 +607,9 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **Greedy Sampling** | Multi-SM `strassen_argmax_f32` | `sk_exact` | Two-stage 152k-vocab argmax in `15.4 µs` inside the graph; 4 B D2H per step |
 
 - **Zero-Spill Hybrid Kernels (`cr-401` M2C):** All five Qwen4 hybrid kernels (`kv_scatter`, `strassen_ggml_qsa_sparse_mask`, `strassen_gdn_decay_gate`, `moe_weighted_sum`, `strassen_ple_gather_conv_f32`) compile in `sk_exact` with 0 B `ptxas` register spills.
-- **Tokenizer & Atomic Rollback State Machine (`cr-417`, `cr-418`):**
+- **Tokenizer and rollback (`cr-417`, `cr-418`):**
   - `tokenizer.rs` implements HF-parity Split-regex and standalone GGUF BPE tokenization natively in Rust.
-  - `state_machine.rs` (`DecodeStateMachine`, `ChatSessionState`) enforces atomic draft/verify/commit/rollback transactions across KV + GDN recurrent state + QSA + PLE + MTP buffers, canonical sampling order (`logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max(seed, abs_pos)`), single-use rollback guards, and safe prefix snapshots (refusing to snapshot uncommitted or overrun positions).
+  - `llm.rs` decides a round of drafts before any of it shows: it is said and kept whole, or the state goes back to before it. Canonical sampling order (`logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max(seed, abs_pos)`); no snapshot while a token said hasn't been read.
 
 ### 7.3 Stock `llama.cpp` Benchmark Baseline (D3)
 
@@ -653,6 +665,7 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 - **Full:** `--size full` makes the conversation 50 turns and at least 32,000 tokens, and adds: every turn again from an empty cache (4), time to first word (5), streaming byte for byte (6), slow and returning readers (7), an answer stopped, asked for again, or its question changed (8), two chats around an image render (9), 16, 12, 8 and 6 GiB (10; at 6 only short chats), the drafted answers again without MTP (11), and answers under a JSON schema, alone and in a conversation, never drafted, with drafting back after them (12). `--check 6,7` runs any of them alone.
 - **Against stock `llama.cpp`:** `--llama-url <llama-server on the same GGUF>` compares prompt lengths, then walks `llama.cpp` along our greedy answers: a token it wouldn't have picked must be within 0.5 in log-probability of the one it would. `--score chat.json --llama-url …` does it later, when both don't fit on one GPU. Answers about pictures are only shown side by side.
 - **Drafted and undrafted words part (`cr-454`):** a step that checks two drafted tokens reads three at once, in BF16 where a one-token step keeps F32, so about half of the greedy answers part at a near-tie. Measured over check 11's answers (`qwen3.5-9b` `q8_0`, RTX 5090, 10,869 positions held to the undrafted words): the drafted logits are to the last bit those of reading three at once with no draft head. Where an answer first parts, the undrafted gap between the two tokens is 0.057 at the median and 0.221 at most; reading three at once moves the gap of a close pair (within 2) by 0.286 at p99 and 0.509 at most. Owner decision (2026-12-23): "as long as quality doesn't go down that's fine". So check 11 reports how many answers part and `llama.cpp`'s gap there, and fails when a known answer goes wrong, when a gap is over 0.5, or when nothing has judged the words that differ.
+- **Qwen4 parts more often (`cr-503`):** `qwen4-35b-a3b` at 4 bits, RTX 5090. Reading the same words three at a time instead of one, with no draft head, changes the best word at 383 of 10,329 places; the gap there is 0.5 at the median and 1.375 at p90, and over 2.6 at one place. Drafted answers part at gaps up to 2.625, and the drafted logits are again to the last bit those of reading three at once. Of 370 questions with one right answer 306 are right undrafted and 304 drafted, in the same words with a 4-bit head as with an 8-bit one. So check 11's 0.5 holds for `qwen3.5-9b` only.
 
 **Answers under a JSON schema (`cr-463`):** `strassen/src/author/json_schema.rs` is the one reader of a schema: it refuses keywords it can't follow and rules no value can meet before the model runs, compares numbers without rounding, allows a token only if an answer that fits can still follow, and lets the answer end only when it is complete. `run_llm_plan` adds the schema to the last message, so the model knows its fields and the saved conversation before it stays usable. Sampled answers keep the model's published presence penalty under a schema too: without it a list can repeat one item to the token limit.
 

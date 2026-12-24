@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::HostTensor;
 use crate::author::llm::{
-    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, RecordedLmGraph,
+    CachedPrefixEntry, LlmPrefixCache, LlmPrefixQuery, LmBucketKey, ModelState, RecordedLmGraph,
 };
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
@@ -1220,7 +1220,7 @@ impl AuthorSession {
     pub(crate) fn lookup_llm_prefix(
         &mut self,
         query: &LlmPrefixQuery,
-    ) -> Option<crate::author::llm::CachedPrefixHit> {
+    ) -> Option<(usize, ModelState<DeviceTensorId>)> {
         self.llm_prefix_cache.lookup_best(query)
     }
 
@@ -1869,20 +1869,13 @@ impl AuthorSession {
         fingerprint: GraphFingerprint,
         host_inputs: &[&[u8]],
         direct_handles: &[&DeviceTensorId],
-        recurrent_in_handles: &[&DeviceTensorId],
-        recurrent_out_handles: &[&DeviceTensorId],
     ) -> AuthorResult<Option<Vec<u8>>> {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
         self.sync_store_if_mutated();
-        let out = self.backend.try_replay_warm_decode_graph(
-            fingerprint,
-            host_inputs,
-            direct_handles,
-            recurrent_in_handles,
-            recurrent_out_handles,
-        )?;
+        let out =
+            self.backend.try_replay_warm_decode_graph(fingerprint, host_inputs, direct_handles)?;
         if out.is_some() {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
         }
