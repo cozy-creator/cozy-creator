@@ -130,6 +130,22 @@ async fn serve(api: &Arc<Api>, project: &Project) -> String {
     at
 }
 
+fn picture() -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==").unwrap()
+}
+
+/// `picture` put on a new box `name`: its hash.
+fn put(chat: &Chat, name: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let path = chat.root.path().join("sky.png");
+    std::fs::write(&path, picture()).unwrap();
+    let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(picture())));
+    let kept = chat.project.folder.take_held(&path, &sha256).unwrap();
+    super::element(&chat.project, &chat.project.id, name, None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
+    sha256
+}
+
 fn calling(calls: &[(&str, Value)]) -> super::Run {
     let calls: Vec<Value> = calls.iter().enumerate().map(|(i, (name, arguments))| json!({"id": format!("call_{i}"), "name": name, "arguments": arguments.to_string()})).collect();
     let mut run = ended(RunStatus::Completed, Some(""));
@@ -467,16 +483,10 @@ fn a_render_is_a_persons_to_agree_to() {
 /// Its model reads what each call did, in the calls' order: a picture as a file, and a render by the takes it made.
 #[test]
 fn its_model_reads_what_each_call_did() {
-    use base64::Engine as _;
-    use sha2::{Digest as _, Sha256};
     deep(async {
         let mut chat = Chat::new().await;
-        let bytes = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==").unwrap();
-        let path = chat.root.path().join("sky.png");
-        std::fs::write(&path, &bytes).unwrap();
-        let sha256 = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
-        let kept = chat.project.folder.take_held(&path, &sha256).unwrap();
-        super::element(&chat.project, &chat.project.id, "sky", None, None, kept, true, BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let sha256 = put(&chat, "sky");
+        let bytes = picture();
         // A client gets the picture by the path it's told.
         let (status, shown) = chat.calls("look_at", json!({"name": "sky"}), None).await;
         let got = chat.http.get(format!("{}/{}", chat.at, shown["file"]["path"].as_str().unwrap())).send().await.unwrap();
@@ -495,7 +505,10 @@ fn its_model_reads_what_each_call_did() {
         chat_work::go_on(&chat.api, &chat.project);
         chat.till(|chat| chat.went_on(&id)).await;
         let mut payload = Map::from_iter([("prompt".to_owned(), json!({"text": ""}))]);
-        chat::turn(&chat.project.folder, &chat.project.folder.lock().unwrap(), "chat", "prompt", &mut payload, Some(&id), &[]).unwrap();
+        let lock = chat.project.folder.lock().unwrap();
+        let (next, _) = chat::turn(&chat.project.folder, &lock, "chat", "prompt", &mut payload, Some(&id), &[]).unwrap();
+        assert!(chat::seen(&lock, "chat", &next).contains(&sha256));
+        drop(lock);
         let said = payload["messages"].as_array().unwrap();
         let roles: Vec<_> = said.iter().map(|said| said["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "assistant", "tool", "tool", "tool"]);
@@ -549,6 +562,12 @@ fn a_question_names_the_boxes_there_are() {
         assert_eq!(words(&third["prompt"]), format!("{}, note (text)]\n\nAnd now?", boxes.trim_end_matches(']')));
         let (before, said) = (second["messages"].as_array().unwrap(), third["messages"].as_array().unwrap());
         assert_eq!((&said[..before.len()], &said[before.len()]), (&before[..], &json!({"role": "user", "text": second["prompt"]})));
+        // A picture its model hasn't looked at is said to be one, if it could look.
+        let sky = put(&chat, "sky");
+        let told = |chosen: &[&str], seen: &[&str]| functions::told(&chat.project.folder, &chosen.iter().map(ToString::to_string).collect(), &seen.iter().map(ToString::to_string).collect()).unwrap();
+        for (chosen, seen, said) in [(&["list_boxes", "look_at"][..], &[][..], "sky (image, not looked at)"), (&["list_boxes", "look_at"], &[sky.as_str()], "sky (image)"), (&["list_boxes"], &[], "sky (image)")] {
+            assert!(told(chosen, seen).contains(said), "{}", told(chosen, seen));
+        }
         // The person's own words stay as they wrote them.
         let lock = chat.project.folder.lock().unwrap();
         assert_eq!(chat::asked(lock.asset("chat").unwrap().version(1).unwrap()).unwrap().text, "Which is best?");

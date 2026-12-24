@@ -6715,7 +6715,7 @@ impl Walk {
                     turn.again = asked.is_some_and(|asked| asked.again);
                     turn.functions = functions::offered(&name, &mut input, turn.asks())?;
                     if turn.asks() {
-                        let told = functions::told(self.folder(), &turn.functions)?;
+                        let told = functions::told(self.folder(), &turn.functions, &chat::seen(&now, &name, &turn))?;
                         chat::tells(&now, &name, prompt, &mut input, &mut turn, told);
                     }
                     // A range cut for this question is a file of the project's from here, as later turns send it again.

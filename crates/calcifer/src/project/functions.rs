@@ -42,6 +42,7 @@ use super::{
     history, keyed,
     nodes::{self, Shown},
     planned, render_scoped, vault,
+    written::Boxed,
 };
 use crate::{
     api::{Api, Refusal, parse},
@@ -75,8 +76,9 @@ struct Function {
     asks: bool,
     /// What it does, for a person: `{}` is the box it names.
     does: &'static str,
-    /// What it says of the project beside a person's question, so that a model knows it without a call.
-    tells: Option<fn(&folder::Folder) -> Result<String, Error>>,
+    /// What it says of the project beside a person's question, so that a model knows it without a call, given the files it has seen, if it
+    /// can look at one.
+    tells: Option<fn(&folder::Folder, Option<&BTreeSet<String>>) -> Result<String, Error>>,
     run: Run,
 }
 
@@ -186,10 +188,11 @@ fn function(name: &str) -> Result<&'static Function, Error> {
     })
 }
 
-/// What those of Cozy's functions a chat may call, `chosen`, say of the project beside a question.
-pub(super) fn told(folder: &folder::Folder, chosen: &BTreeSet<String>) -> Result<String, Error> {
+/// What those of Cozy's functions a chat may call, `chosen`, say of the project beside a question, its model having seen files `seen`.
+pub(super) fn told(folder: &folder::Folder, chosen: &BTreeSet<String>, seen: &BTreeSet<String>) -> Result<String, Error> {
+    let seen = chosen.contains("look_at").then_some(seen);
     let tells = FUNCTIONS.iter().filter(|function| chosen.contains(function.name)).filter_map(|function| function.tells);
-    Ok(tells.map(|tells| tells(folder)).collect::<Result<Vec<_>, _>>()?.join("\n"))
+    Ok(tells.map(|tells| tells(folder, seen)).collect::<Result<Vec<_>, _>>()?.join("\n"))
 }
 
 /// Those of Cozy's own that `tools`, a chat box's, lists by name.
@@ -710,11 +713,27 @@ fn list_boxes(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     Ok(Doing::read(output, if find.is_empty() { "Listed the boxes".into() } else { "Searched the boxes".into() }))
 }
 
-/// Each box's name and kind.
-fn names_now(folder: &folder::Folder) -> Result<String, Error> {
+/// Each box's name and kind, how many takes it has, and whether its model has yet to look at what it shows now: one that isn't told so says
+/// what must be in a picture it never saw.
+fn names_now(folder: &folder::Folder, seen: Option<&BTreeSet<String>>) -> Result<String, Error> {
     let read = folder.node_snapshot()?;
     let boxes = &read.written.boxes;
-    let named = boxes.iter().take(NAMED).map(|boxed| format!("{} ({})", boxed.name, nodes::view(boxed, &read.lock, folder).kind)).collect::<Vec<_>>().join(", ");
+    let named = |boxed: &Boxed| {
+        let mut said = vec![nodes::view(boxed, &read.lock, folder).kind];
+        let shown = shown(folder, &read, boxed, None).ok().filter(|(_, sha256)| read.lock.files.get(sha256).and_then(|file| file.media()).is_some_and(|kind| kind != TEXT));
+        if let Some((_, sha256)) = shown {
+            match read.lock.asset(&boxed.name).map_or(0, |held| held.succeeded_versions().count()) {
+                0 => {}
+                1 => said.push("1 take".into()),
+                takes => said.push(format!("{takes} takes")),
+            }
+            if seen.is_some_and(|seen| !seen.contains(&sha256)) {
+                said.push("not looked at".into());
+            }
+        }
+        format!("{} ({})", boxed.name, said.join(", "))
+    };
+    let named = boxes.iter().take(NAMED).map(named).collect::<Vec<_>>().join(", ");
     let more = match boxes.len().saturating_sub(NAMED) {
         0 => String::new(),
         more => format!(", and {more} more that list_boxes lists"),
@@ -806,13 +825,10 @@ fn take_said(take: &Value) -> Value {
     Value::Object(said)
 }
 
-fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
-    let folder = &at.project.folder;
-    let read = folder.node_snapshot()?;
-    let (name, number) = nodes::named(&read.written, args.name("name")?)?;
-    let boxed = read.written.get(&name).expect("a box just named");
-    let held = read.lock.asset(&name);
-    let (version, sha256) = match args.count("take").or(number).or_else(|| nodes::view(boxed, &read.lock, folder).approved) {
+/// The file `boxed` shows, and the take that made it: take `number`, else the one it stands on.
+fn shown<'a>(folder: &folder::Folder, read: &'a folder::NodeSnapshot, boxed: &Boxed, number: Option<u32>) -> Result<(Option<&'a folder::Version>, String), Error> {
+    let (name, held) = (&boxed.name, read.lock.asset(&boxed.name));
+    Ok(match number.or_else(|| nodes::view(boxed, &read.lock, folder).approved) {
         Some(number) => {
             let version = held.and_then(|held| held.version(number)).filter(|version| !version.is_failed());
             (version, version.and_then(folder::Version::main).ok_or_else(|| wrong(format!("{name} has no take {number}.")))?.clone())
@@ -822,7 +838,15 @@ fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
             // A picture put on the box, which no take is.
             None => (None, format::approved_file(boxed.get("approved"), &read.lock).ok_or_else(|| wrong(format!("{name} has no take to look at yet. read_box says what it's to show.")))?),
         },
-    };
+    })
+}
+
+fn look_at(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
+    let folder = &at.project.folder;
+    let read = folder.node_snapshot()?;
+    let (name, number) = nodes::named(&read.written, args.name("name")?)?;
+    let boxed = read.written.get(&name).expect("a box just named");
+    let (version, sha256) = shown(folder, &read, boxed, args.count("take").or(number))?;
     let what = version.map_or_else(|| name.clone(), |version| format!("{name} take {}", version.number));
     let file = read.lock.files.get(&sha256).filter(|file| !folder.missing(file)).ok_or_else(|| wrong(format!("The file of {what} isn't on this computer.")))?;
     let said = format!("Looked at {what}");

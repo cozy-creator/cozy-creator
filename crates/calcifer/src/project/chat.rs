@@ -329,11 +329,20 @@ pub(crate) fn turn(folder: &Folder, lock: &Lock, name: &str, prompt: &str, paylo
     Ok((turn, cut.then(|| format!("{name}: an earlier answer was deleted, so the model doesn't see what came before it."))))
 }
 
+/// The turns of box `name` that `turn` goes on from, the last first.
+fn before<'a>(lock: &'a Lock, name: &str, turn: &Turn) -> Vec<(&'a folder::Version, &'a Turn)> {
+    let held = lock.asset(name);
+    held.zip(turn.after.as_ref()).and_then(|(held, after)| Some(line(held, held.by_id(after)?).0)).unwrap_or_default()
+}
+
+/// The files its model has been given by the time it reads `turn` of box `name`.
+pub(crate) fn seen(lock: &Lock, name: &str, turn: &Turn) -> BTreeSet<String> {
+    before(lock, name, turn).into_iter().flat_map(|(_, turn)| turn.kept()).chain(turn.kept()).cloned().collect()
+}
+
 /// `turn` of box `name`, told `told` before its question unless the conversation says that already.
 pub(crate) fn tells(lock: &Lock, name: &str, prompt: &str, payload: &mut Map<String, Value>, turn: &mut Turn, told: String) {
-    let held = lock.asset(name);
-    let before = held.zip(turn.after.as_ref()).and_then(|(held, after)| Some(line(held, held.by_id(after)?).0)).unwrap_or_default();
-    if before.iter().find(|(_, turn)| !turn.told.is_empty()).is_none_or(|(_, turn)| turn.told != told) {
+    if before(lock, name, turn).iter().find(|(_, turn)| !turn.told.is_empty()).is_none_or(|(_, turn)| turn.told != told) {
         turn.told = told;
         payload.insert(prompt.to_owned(), turn.question());
     }

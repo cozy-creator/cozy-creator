@@ -181,7 +181,7 @@ helper:
       functions: [list_boxes, read_box, look_at, write_box, render]
 ```
 
-The switch in its Settings gives it all of them; a shorter list is a chat that can do less. It has none until someone says so. One that has `list_boxes` is also told the names and kinds of the boxes with a question, whenever they have changed since the last. Every render waits for its person's yes, and every edit is undone like any other. An app's own functions can stand in the same list, written out, and wait for that app. The same functions are open to any program at `/v1/projects/<id>/functions` (`CALCIFER-API.md`).
+The switch in its Settings gives it all of them; a shorter list is a chat that can do less. It has none until someone says so. One that has `list_boxes` is also told the names and kinds of the boxes with a question, and which pictures it hasn't looked at, whenever that has changed since the last. Every render waits for its person's yes, and every edit is undone like any other. An app's own functions can stand in the same list, written out, and wait for that app. The same functions are open to any program at `/v1/projects/<id>/functions` (`CALCIFER-API.md`).
 
 ## Edits and frames
 
