@@ -21,7 +21,7 @@ pub use executor_api::{
     read_frame, write_frame,
 };
 use executor_api::{
-    Answer, ByteGrant, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts,
+    Answer, CheckpointItem, Command, Event, Frame, Hello, Kind, Level, LoadFacts,
     Metrics, Outcome, Output, PausedCheckpoint, RESULT_DOCUMENT, Residency, ResidencyTier,
     ResidentModel, ResultRef, StagePhase, SubstepProgress, SEALED_ENV_NAMES,
 };

@@ -1349,7 +1349,7 @@ mod tests {
             "module": {
                 "sha256": "a".repeat(64),
                 "length": 64,
-                "world": "cozy:plugin@0.2.0"
+                "world": "cozy:package@0.3.0"
             },
             "functions": [{
                 "name": "run",

@@ -4905,7 +4905,7 @@ mod model_need_tests {
             "format": "cozy.package/1",
             "package": "acme/parent-wf",
             "release": "0.1.0",
-            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:package@0.3.0" },
             "functions": [{
                 "name": "orchestrate",
                 "accelerator": false,
@@ -4929,7 +4929,7 @@ mod model_need_tests {
             "format": "cozy.package/1",
             "package": "acme/child-filter",
             "release": "0.2.0",
-            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:package@0.3.0" },
             "functions": [
                 {
                     "name": "apply",
@@ -4950,7 +4950,7 @@ mod model_need_tests {
             "format": "cozy.package/1",
             "package": "bob/private-tool",
             "release": "0.1.0",
-            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 8, "world": "cozy:package@0.3.0" },
             "functions": [{
                 "name": "run",
                 "accelerator": false,

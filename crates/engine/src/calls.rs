@@ -2633,7 +2633,7 @@ mod wasm_invocable_tests {
             "format": "cozy.package/1",
             "package": "acme/demo-wasm",
             "release": "0.1.0",
-            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:package@0.3.0" },
             "functions": [{
                 "name": "run",
                 "accelerator": false,
@@ -2645,7 +2645,7 @@ mod wasm_invocable_tests {
             "format": "cozy.package/1",
             "package": "acme/child-wasm",
             "release": "0.2.0",
-            "module": { "sha256": "b".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "b".repeat(64), "length": 16, "world": "cozy:package@0.3.0" },
             "functions": [
                 {
                     "name": "apply",
@@ -2737,7 +2737,7 @@ mod wasm_invocable_tests {
             "format": "cozy.package/1",
             "package": "acme/multi",
             "release": "0.1.0",
-            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:plugin@0.2.0" },
+            "module": { "sha256": "a".repeat(64), "length": 16, "world": "cozy:package@0.3.0" },
             "functions": [
                 {
                     "name": "entry_a",
