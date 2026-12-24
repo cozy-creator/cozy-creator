@@ -548,6 +548,18 @@ Model authors use [Strassen](../crates/strassen/src/) for typed operations, grap
 
 To add an LLM family, implement [`LlmArchSpec`](../crates/strassen-model/src/llm_arch.rs) in the model crate, register its architecture tags and parsers, and build each catalog package with `llm_package`. Register the packages and architectures during [runtime setup](../crates/cozy-runtime/src/plugin_host.rs). The host selects the architecture when it mounts the checkpoint. The typed session carries the model, configuration and prompt formatter into execution. No registry lookup runs in the token loop.
 
+**What a model keeps between steps (`cr-503`)** is declared where the forward uses it, through `Kv`, by the target and by its draft head alike. There are two kinds. One has a row for each token (K/V, the sparse-attention keys and pools, `kv.rows`): taking tokens back moves its end, and what is left past the end is written again before it is read. The other is what the last token left (Gated DeltaNet, `kv.history`, `kv.recurrent`): taking tokens back needs a copy of it. Saving a prompt, forking, taking back a rejected draft, making room and measuring are written once over those two, so a model with state of its own, and a draft head if it has one, gets all of them by declaring it:
+
+```rust
+let seen = kv.rows(o, layer, "gate", gate)?; // every token's row so far, and where this step's start
+let y = kv.recurrent(o, layer, "average", desc, |last| {
+    let next = o.add(o.scale(last, 0.9)?, o.scale(mean, 0.1)?)?;
+    Ok((next, o.add(x, next)?))
+})?;
+```
+
+A buffer that a fork or a saved prompt also holds is copied before the next write. When part of a draft is rejected, a `recurrent` value is put back and the kept tokens are read again: right for any step, but slower than a kernel that leaves a copy after each token, as those of `history` and `delta_net` do.
+
 - [Shared LLM entrypoints](../crates/strassen-model/src/llm_entrypoint.rs) handle conversations, interleaved media, video sampling, draft policy, streaming and completion metadata. Changes to chat preparation and streaming belong here.
 - [Qwen LM](../crates/models/qwen-lm/src/) owns Qwen3, Qwen3-VL, Qwen3.5 and Qwen4 architectures, checkpoint key mappings, reasoning defaults and three typed package registrations. Architecture tests and benchmarks live in that crate’s `tests/` and `examples/` directories. The former `strassen-llm` crate was removed. Its name remains in the response backend field for wire compatibility.
 - FLUX.3 Klein, Qwen Image 2 and MiniMax H3 use the same Qwen text encoder. Each owns its layer selection and prompt rules. H3 registers its checkpoint prompt assets with the host.
@@ -593,9 +605,9 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **Greedy Sampling** | Multi-SM `strassen_argmax_f32` | `sk_exact` | Two-stage 152k-vocab argmax in `15.4 µs` inside the graph; 4 B D2H per step |
 
 - **Zero-Spill Hybrid Kernels (`cr-401` M2C):** All five Qwen4 hybrid kernels (`kv_scatter`, `strassen_ggml_qsa_sparse_mask`, `strassen_gdn_decay_gate`, `moe_weighted_sum`, `strassen_ple_gather_conv_f32`) compile in `sk_exact` with 0 B `ptxas` register spills.
-- **Tokenizer & Atomic Rollback State Machine (`cr-417`, `cr-418`):**
+- **Tokenizer and rollback (`cr-417`, `cr-418`):**
   - `tokenizer.rs` implements HF-parity Split-regex and standalone GGUF BPE tokenization natively in Rust.
-  - `state_machine.rs` (`DecodeStateMachine`, `ChatSessionState`) enforces atomic draft/verify/commit/rollback transactions across KV + GDN recurrent state + QSA + PLE + MTP buffers, canonical sampling order (`logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max(seed, abs_pos)`), single-use rollback guards, and safe prefix snapshots (refusing to snapshot uncommitted or overrun positions).
+  - `llm.rs` decides a round of drafts before any of it shows: it is said and kept whole, or the state goes back to before it. Canonical sampling order (`logits -> grammar mask -> penalties -> temperature -> top-k/top-p -> Gumbel-max(seed, abs_pos)`); no snapshot while a token said hasn't been read.
 
 ### 7.3 Stock `llama.cpp` Benchmark Baseline (D3)
 

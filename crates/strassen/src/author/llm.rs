@@ -6453,6 +6453,15 @@ struct Step<'a, 'r> {
     carry: Option<&'a Tensor<'r>>,
 }
 
+impl Step<'_, '_> {
+    /// Its positions for some of its tokens, on every axis there is.
+    fn positions_of(&self, tokens: std::ops::Range<usize>) -> Vec<i32> {
+        let axes = self.positions.chunks(self.ids.len());
+        axes.flat_map(|axis| &axis[tokens.clone()]).copied().collect()
+    }
+}
+
+#[derive(Default)]
 struct StepOut<'r> {
     logits: Option<Vec<f32>>,
     argmax: Option<Vec<u32>>,
@@ -6919,6 +6928,7 @@ fn keep_step<'r>(
 }
 
 /// Reads the session's own text up to `end`, pictures included, and returns what `want` asks for.
+/// `then` gets the step that was read, while its pictures are still there.
 fn read_text<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
@@ -6926,6 +6936,12 @@ fn read_text<'r>(
     end: usize,
     want: Step<'_, 'r>,
     wrap: &Wrap<'_, 'r>,
+    then: impl FnOnce(
+        &mut (dyn RequestHost + '_),
+        &mut Session<'r>,
+        &Step<'_, 'r>,
+        &StepOut<'r>,
+    ) -> AuthorResult<()>,
 ) -> AuthorResult<StepOut<'r>> {
     let start = session.consumed;
     let ids = session.history.ids()[start..end].to_vec();
@@ -6940,13 +6956,15 @@ fn read_text<'r>(
         media: media.as_ref(),
         ..want
     };
-    let out = run_step(host, session, model, &step, wrap);
+    let read = run_step(host, session, model, &step, wrap).and_then(|out| {
+        session.consumed = end;
+        then(host, session, &step, &out)?;
+        Ok(out)
+    });
     if let Some(em) = media {
         em.release_all(host);
     }
-    let out = out?;
-    session.consumed = end;
-    Ok(out)
+    read
 }
 
 /// Rows `start..start + count` of a `[rows, d]` or `[1, rows, d]` tensor, after `first` if given.
@@ -6983,22 +7001,20 @@ fn rows_of<'r>(
     Ok(out)
 }
 
-/// The draft head reads `ids`, which start at `start` and for which the target returned `hidden`,
+/// The draft head reads the first `stay` tokens of `step`, for which the target returned `hidden`,
 /// but for the first `skip` that it has read already. That leaves it level with the target.
 #[allow(clippy::too_many_arguments)]
 fn head_reads<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
-    ids: &[u32],
-    positions: &[i32],
-    start: usize,
+    step: &Step<'_, 'r>,
+    stay: usize,
     skip: usize,
     hidden: &Tensor<'r>,
     wrap: &Wrap<'_, 'r>,
 ) -> AuthorResult<()> {
-    let n = ids.len();
-    if session.state.head.is_none() && start == 0 {
+    if session.state.head.is_none() && step.cursor == 0 {
         // Nothing comes before the first token.
         let mut row = hidden.desc().clone();
         let axis = usize::from(row.shape.len() >= 3);
@@ -7006,26 +7022,28 @@ fn head_reads<'r>(
         let carry = wrap(host.create_zeros(row)?, None);
         session.state.head = Some(Head { state: State::default(), carry });
     }
-    if skip < n {
+    if skip < stay {
         let first = session.state.head.as_ref().map(|h| h.carry.clone()).filter(|_| skip == 0);
         let carry = rows_of(
             host,
             first.as_ref(),
             hidden,
             skip.saturating_sub(1),
-            n - skip.max(1),
+            stay - skip.max(1),
             wrap,
         )?;
-        let step = Step {
-            ids: &ids[skip..],
-            positions: &positions[skip..],
-            cursor: start + skip,
+        let read = Step {
+            ids: &step.ids[skip..stay],
+            positions: &step.positions_of(skip..stay),
+            mrope_4d: step.mrope_4d,
+            cursor: step.cursor + skip,
+            media: step.media,
             carry: Some(&carry),
             ..Step::default()
         };
-        run_step(host, session, model, &step, wrap)?;
+        run_step(host, session, model, &read, wrap)?;
     }
-    let last = rows_of(host, None, hidden, n - 1, 1, wrap)?;
+    let last = rows_of(host, None, hidden, stay - 1, 1, wrap)?;
     if let Some(head) = &mut session.state.head {
         head.carry = last;
     }
@@ -7055,11 +7073,9 @@ fn take_back<'r>(
         Undo::Before(latest) => {
             target.extend(latest.clone().kept);
             if stay > 0 && !latest.kept.is_empty() {
-                let axes = step.positions.chunks(step.ids.len());
-                let positions: Vec<i32> = axes.flat_map(|axis| &axis[..stay]).copied().collect();
                 let again = Step {
                     ids: &step.ids[..stay],
-                    positions: &positions,
+                    positions: &step.positions_of(0..stay),
                     mrope_4d: step.mrope_4d,
                     cursor: step.cursor,
                     undo: true,
@@ -7416,8 +7432,7 @@ pub(crate) fn start_generate<'s, 'r>(
             return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit });
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
-        // refuse missing draft heads or unsupported multimodal speculation cleanly without touching
-        // any prior session state!
+        // refuse missing draft heads cleanly without touching any prior session state!
         let has_active_filter = opts.grammar.is_some() || h.has_logit_filter();
         if !has_active_filter
             && let DraftPolicy::Force(k) = opts.draft
@@ -7441,12 +7456,6 @@ pub(crate) fn start_generate<'s, 'r>(
                 return Err(AuthorError::Unsupported {
                     op: "Request::generate(DraftPolicy::Force)".into(),
                     detail: "checkpoint config declares has_mtp_draft=false; no draft head available".into(),
-                });
-            }
-            if !prompt.media_spans().is_empty() {
-                return Err(AuthorError::Unsupported {
-                    op: "Request::generate(DraftPolicy::Force)".into(),
-                    detail: "speculative ShiftedOwnKv drafting on multimodal prompts is not yet qualified; use DraftPolicy::Off".into(),
                 });
             }
         }
@@ -7609,8 +7618,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     // Owner decision (2026-12-22): `DraftPolicy::Auto` enables adaptive MTP
                     // speculation (`AutoDraftController`) when ALL safety gates pass:
                     // ShiftedOwnKv draft head + `has_mtp_draft == true` + no grammar/logit filter
-                    // + text-only prompt + ample VRAM headroom (`>= 1.5 GiB`, zero host-spilled
-                    // KV/recurrent handles) + `max_tokens > 2`. Otherwise `Auto` silently falls
+                    // + ample VRAM headroom (`>= 1.5 GiB`, zero host-spilled KV/recurrent
+                    // handles) + `max_tokens > 2`. Otherwise `Auto` silently falls
                     // back to lockstep (`k = 0`) without failing the request.
                     // Whenever ANY grammar or stateful host logit filter is active, stay strictly
                     // lockstep so uncommitted speculative groups can never mutate filter cursors!
@@ -7624,7 +7633,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             model.draft,
                             Some(Draft { mode: DraftMode::ShiftedOwnKv, .. })
                         )
-                        && self.prompt.media_spans().is_empty()
                         && self.opts.max_tokens > 2
                         && auto_draft_vram_ok(host, self.session);
                     tried_drafting = auto_eligible;
@@ -7794,22 +7802,65 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     if drafting {
                         host.maybe_inject_speculative_repair_fault("draft_rows_oom")?;
                     }
-                    // Where each read piece starts, and its hidden rows: what the draft head reads.
-                    let mut read_rows: Vec<(usize, Option<Tensor<'r>>)> = Vec::new();
-                    for &boundary in &checkpoint_ends {
-                        let start = self.session.consumed;
+                    let mut last = StepOut::default();
+                    for end in checkpoint_ends.iter().copied().chain([full_n]) {
                         // Without logits a model returns a text encoder's output, not the head's rows.
-                        let want = Step { logits: drafting, hidden: drafting, ..Step::default() };
-                        let out = read_text(host, self.session, model, boundary, want, &wrap_tensor)?;
-                        read_rows.push((start, out.hidden));
-                        // Hold the boundary privately through suffix execution and validation.
-                        staged_prefixes.push(self.session.shared_state());
+                        let want = Step {
+                            logits: drafting || end == full_n,
+                            hidden: drafting,
+                            ..Step::default()
+                        };
+                        let mut undrafted = None;
+                        last = read_text(
+                            host,
+                            self.session,
+                            model,
+                            end,
+                            want,
+                            &wrap_tensor,
+                            |host, session, step, out| {
+                                if !drafting {
+                                    return Ok(());
+                                }
+                                // The weights and the target's state are there by now.
+                                let evicted = host.is_cuda_host()
+                                    && host.backend_residency_counters().1 > pinned_evicted_before;
+                                if is_auto_draft && (evicted || !auto_draft_vram_ok(host, session)) {
+                                    undrafted = Some("too little GPU memory is free".to_owned());
+                                    return Ok(());
+                                }
+                                let hidden = out.hidden.as_ref().ok_or_else(|| AuthorError::InvalidOp {
+                                    op: "Request::generate(draft)".into(),
+                                    detail: "the target returned no hidden rows to draft from".into(),
+                                });
+                                let read = hidden.and_then(|hidden| {
+                                    host.maybe_inject_speculative_repair_fault("draft_prefill")?;
+                                    let n = step.ids.len();
+                                    head_reads(host, session, model, step, n, 0, hidden, &wrap_tensor)
+                                });
+                                match read {
+                                    // Drafting is only a speed-up: `Auto` answers without it.
+                                    Err(err) if is_auto_draft && !matches!(err, AuthorError::Cancelled) => {
+                                        undrafted = Some(err.to_string());
+                                        Ok(())
+                                    }
+                                    read => read,
+                                }
+                            },
+                        )?;
+                        if let Some(why) = undrafted {
+                            tracing::warn!("this answer isn't drafted: {why}");
+                            drafting = false;
+                            active_draft_k = 0;
+                            auto_controller = None;
+                            self.session.state.head = None;
+                        }
+                        if end < full_n {
+                            // Hold the boundary privately through suffix execution and validation.
+                            staged_prefixes.push(self.session.shared_state());
+                        }
                     }
-                    let start = self.session.consumed;
-                    let want = Step { logits: true, hidden: drafting, ..Step::default() };
-                    let out = read_text(host, self.session, model, full_n, want, &wrap_tensor)?;
-                    read_rows.push((start, out.hidden));
-                    let next_logits = out.logits.ok_or_else(|| AuthorError::InvalidOp {
+                    let next_logits = last.logits.ok_or_else(|| AuthorError::InvalidOp {
                         op: "Request::generate".into(),
                         detail: "prefill produced no logits".into(),
                     })?;
@@ -7818,62 +7869,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         host.record_prefill_logits(next_logits.clone());
                     }
 
-                    // Post-prefill VRAM headroom / host-spill / weight-eviction re-check for
-                    // `DraftPolicy::Auto`: catches cold-start tight-VRAM caps (e.g. 8 GiB cap on
-                    // Qwen3.5-9B) once trunk weights and KV/GDN buffers are materialized, BEFORE
-                    // allocating any draft KV or uploading MTP draft weights!
-                    if auto_controller.is_some() {
-                        let pinned_evicted_after = host.backend_residency_counters().1;
-                        let evicted_during_prefill =
-                            host.is_cuda_host() && pinned_evicted_after > pinned_evicted_before;
-                        if evicted_during_prefill || !auto_draft_vram_ok(host, self.session) {
-                            active_draft_k = 0;
-                            auto_controller = None;
-                            drafting = false;
-                            self.session.state.head = None;
-                        }
-                    }
-
-                    // 2b. The draft head reads the same pieces, before it proposes anything.
-                    if drafting {
-                        let ends = checkpoint_ends.iter().copied().chain([full_n]);
-                        let caught_up = (|| -> AuthorResult<()> {
-                            host.maybe_inject_speculative_repair_fault("draft_prefill")?;
-                            for (n, ((start, hidden), end)) in read_rows.iter().zip(ends).enumerate() {
-                                let hidden = hidden.as_ref().ok_or_else(|| AuthorError::InvalidOp {
-                                    op: "Request::generate(draft)".into(),
-                                    detail: "the target returned no hidden rows to draft from".into(),
-                                })?;
-                                head_reads(
-                                    host,
-                                    self.session,
-                                    model,
-                                    &self.prompt.ids()[*start..end],
-                                    &self.prompt.positions()[*start..end],
-                                    *start,
-                                    0,
-                                    hidden,
-                                    &wrap_tensor,
-                                )?;
-                                if let Some(saved) = staged_prefixes.get_mut(n) {
-                                    let saved: &mut Session<'r> = saved;
-                                    saved.state.head = self.session.state.head.clone();
-                                }
-                            }
-                            Ok(())
-                        })();
-                        if let Err(err) = caught_up {
-                            // Drafting is only a speed-up: `Auto` answers without it.
-                            if auto_controller.is_none() || matches!(err, AuthorError::Cancelled) {
-                                return Err(err);
-                            }
-                            tracing::warn!("this answer isn't drafted: {err}");
-                            active_draft_k = 0;
-                            auto_controller = None;
-                            self.session.state.head = None;
-                        }
-                    }
-                    drop(read_rows);
                     let prompt_count = self.prompt.len() as u32;
 
                     let stream_acc = StreamAccumulator::new(
@@ -8017,7 +8012,15 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 ..Step::default()
                             };
                             let end = self.session.history.len();
-                            match read_text(host, self.session, model, end, want, &wrap_tensor) {
+                            match read_text(
+                                host,
+                                self.session,
+                                model,
+                                end,
+                                want,
+                                &wrap_tensor,
+                                |_, _, _, _| Ok(()),
+                            ) {
                                 Ok(out) => {
                                     *pending_fast_tok = out.argmax.map(|best| best[0]);
                                     *next_logits = out.logits;
@@ -8234,6 +8237,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             .positions()
                             .last()
                             .unwrap_or(&(self.session.consumed as i32));
+                        let mrope_4d = self.session.history.mrope_positions().is_some();
+                        let positions =
+                            |all: Vec<i32>| if mrope_4d { pack_mrope_1d_slice(&all) } else { all };
                         // The head runs ahead of the target while it proposes: what brings it back
                         // to where both are now, and to just after the last token said.
                         let head_before =
@@ -8259,7 +8265,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             for j in 0..k {
                                 let step = Step {
                                     ids: &[cur_tok],
-                                    positions: &[base_pos + j as i32],
+                                    positions: &positions(vec![base_pos + j as i32]),
+                                    mrope_4d,
                                     cursor: self.session.consumed + j,
                                     logits: true,
                                     argmax: draft_use_argmax,
@@ -8366,13 +8373,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         let mut verify_ids = Vec::with_capacity(1 + k);
                         verify_ids.push(anchor);
                         verify_ids.extend_from_slice(&proposals);
-                        let verify_pos_1d: Vec<i32> = (0..=k).map(|j| base_pos + j as i32).collect();
-                        let mrope_4d = self.session.history.mrope_positions().is_some();
-                        let verify_pos: Vec<i32> = if mrope_4d {
-                            pack_mrope_1d_slice(&verify_pos_1d)
-                        } else {
-                            verify_pos_1d.clone()
-                        };
+                        let verify_pos = positions((0..=k).map(|j| base_pos + j as i32).collect());
                         let out_rows: Vec<i32> = (0..=k as i32).collect();
                         let verify = Step {
                             ids: &verify_ids,
@@ -8597,9 +8598,8 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                             host,
                                             self.session,
                                             model,
-                                            &verify_ids[..consumed_in_round],
-                                            &verify_pos_1d[..consumed_in_round],
-                                            pre_c,
+                                            &verify,
+                                            consumed_in_round,
                                             usize::from(read),
                                             &hidden,
                                             &wrap_tensor,
@@ -9388,7 +9388,7 @@ mod mtp_auto_tests {
     }
 
     #[test]
-    fn draft_policy_auto_gating_vram_spill_multimodal_and_force_errors() {
+    fn draft_policy_auto_gating_vram_spill_and_force_errors() {
         let head = peaked_head(5, 4.0);
         let store = make_weights(head.clone(), head);
         let prompt = Tokens::from_ids(&[2, 3, 4]);
@@ -9444,35 +9444,12 @@ mod mtp_auto_tests {
         assert_eq!(auto_log.first().copied(), Some(AUTO_DRAFT_K));
 
         // 2. Silently falls back to Off on: has_mtp_draft=false, missing key, tight VRAM cap,
-        //    host-spilled KV, grammar active, max_tokens <= 2, and multimodal prompt.
-        let mut art_store = ArtifactStore::new();
-        let img = art_store.register_image_rgb8(2, 2, vec![128u8; 12]).unwrap();
-        let mm_toks = Tokens::from_parts(
-            vec![2, 3, 4],
-            vec![MediaSpan {
-                media_index: 0,
-                media: Media::Image(img),
-                start: 1,
-                len: 1,
-                digest: [0u8; 32],
-            }],
-            vec![TokenKind::Text, TokenKind::Special, TokenKind::Text],
-            vec![0, 1, 2],
-            Vec::new(),
-            Some("m".to_owned()),
-            None,
-            None,
-            String::new(),
-            String::new(),
-            0,
-        );
-
+        //    host-spilled KV, grammar active and max_tokens <= 2.
         let fallback_cases: Vec<(&str, serde_json::Value, u64, Option<u64>, bool, Tokens, GenerateOptions)> = vec![
             ("has_mtp_draft=false", cfg_false.clone(), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
             ("has_mtp_draft_absent", serde_json::json!({}), 4 << 30, None, false, prompt.clone(), opts_auto.clone()),
             ("tight_vram_cap", cfg_true.clone(), 4 << 30, Some(512 << 20), false, prompt.clone(), opts_auto.clone()),
             ("host_spilled_kv", cfg_true.clone(), 4 << 30, None, true, prompt.clone(), opts_auto.clone()),
-            ("multimodal_prompt", cfg_true.clone(), 4 << 30, None, false, mm_toks.clone(), opts_auto.clone()),
             (
                 "grammar_active",
                 cfg_true.clone(),
@@ -9509,8 +9486,7 @@ mod mtp_auto_tests {
             assert_eq!(out.tokens, base.tokens[..opts.max_tokens as usize]);
         }
 
-        // 3. Explicit Force(2) STILL returns explicit Unsupported errors on has_mtp_draft=false
-        //    and multimodal prompts!
+        // 3. Explicit Force(2) STILL returns an explicit Unsupported error on has_mtp_draft=false!
         let opts_force = GenerateOptions {
             max_tokens: 4,
             draft: DraftPolicy::Force(2),
@@ -9518,8 +9494,6 @@ mod mtp_auto_tests {
         };
         let (err_no_mtp, _) = run_case(cfg_false, 4 << 30, None, false, &prompt, &opts_force);
         assert!(matches!(err_no_mtp, Err(AuthorError::Unsupported { .. })));
-        let (err_mm, _) = run_case(cfg_true, 4 << 30, None, false, &mm_toks, &opts_force);
-        assert!(matches!(err_mm, Err(AuthorError::Unsupported { .. })));
     }
 
     #[test]

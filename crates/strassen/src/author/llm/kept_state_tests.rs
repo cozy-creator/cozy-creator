@@ -85,7 +85,12 @@ fn out<'g>(o: &Ops<'g>, h: Value<'g>, p: &Pos<'g>, head: &str) -> AuthorResult<L
 }
 
 fn forward<'g>(o: &Ops<'g>, t: &Toks<'g>, p: &Pos<'g>, kv: &mut Kv<'g>) -> AuthorResult<LmOut<'g>> {
-    out(o, block(o, t.embed(o, "emb", 1.0)?, p, kv)?, p, "lm_head")
+    out(
+        o,
+        block(o, t.embed(o, "token_embd", 1.0)?, p, kv)?,
+        p,
+        "lm_head",
+    )
 }
 
 fn draft<'g>(
@@ -95,14 +100,60 @@ fn draft<'g>(
     p: &Pos<'g>,
     kv: &mut Kv<'g>,
 ) -> AuthorResult<LmOut<'g>> {
-    let e = t.embed(o, "emb", 1.0)?;
+    let e = t.embed(o, "token_embd", 1.0)?;
     let x = o.add(e, o.scale(o.reshape(target, o.shape(e)?)?, 0.1)?)?;
     out(o, block(o, x, p, kv)?, p, "draft_head")
 }
 
+/// One token for a picture of 16 by 16: its first pixels.
+fn picture_layout(_: &SlotFacts, _: &MediaInfo) -> AuthorResult<MediaLayout> {
+    let transform = MediaTransform {
+        width: 16,
+        height: 16,
+        mean: [0.0; 3],
+        std: [1.0; 3],
+        patch_size: 8,
+        temporal_patch_size: 2,
+        merge_size: 2,
+    };
+    let positions = MediaPositions {
+        dims: [1; 3],
+        temporal: vec![0],
+        height: vec![0],
+        width: vec![0],
+    };
+    let source = SourceRange {
+        start: 0,
+        end: 1,
+        times: vec![0.0],
+    };
+    let piece = MediaPiece::Span {
+        source,
+        transform,
+        positions,
+        rows: 1,
+    };
+    Ok(MediaLayout {
+        pieces: vec![piece],
+    })
+}
+
+fn picture_rows<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
+    let n = o.shape(a.data)?.iter().product::<usize>();
+    let first = o.slice(o.reshape(a.data, [n])?, 0, 0, D)?;
+    let primary = o.cast(o.reshape(first, [1, D])?, DType::F32)?;
+    Ok(MediaRows {
+        primary,
+        deepstack: Vec::new(),
+    })
+}
+
 static MIXED: Lm = Lm {
     forward,
-    media: None,
+    media: Some(MediaModel {
+        layout: picture_layout,
+        encode: picture_rows,
+    }),
     draft: Some(Draft {
         run: draft,
         mode: DraftMode::ShiftedOwnKv,
@@ -118,7 +169,7 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>)) {
             .collect()
     };
     store
-        .insert_f32("m", "emb.weight", [VOCAB, D], &table(3))
+        .insert_f32("m", "token_embd.weight", [VOCAB, D], &table(3))
         .unwrap();
     // Each token calls for another, unless what came before weighs more; the head is often right.
     let mut says = vec![0.0; VOCAB * D];
@@ -165,20 +216,30 @@ fn everywhere(check: impl Fn(&mut SessionRequestHost<'_>)) {
         let spec = RequestSpec::new(1, OperationId::new("test", "kept_state"), budget);
         let mut session = AuthorSession::new(engine, spec);
         session.rebind_weights(Arc::clone(&store));
+        session.backend_mut().set_retain_pinned_within_budget(true); // as the app does
         let mut host = SessionRequestHost::new(&mut session)
             .with_resolver(store.as_ref())
             .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
             .unwrap()
             .with_tokenizer("m", Tokenizer::from_whitespace_vocab(&names))
+            .with_artifact_store(Arc::default())
             .with_speculative_vram_headroom_bytes(Some(4 << 30));
         check(&mut host);
+    }
+}
+
+struct Prompt(Tokens);
+
+impl<T: AsRef<[u32]>> From<T> for Prompt {
+    fn from(ids: T) -> Self {
+        Self(Tokens::from_ids(ids.as_ref()))
     }
 }
 
 fn say<'r>(
     req: &mut Request<'r>,
     s: &mut Session<'r>,
-    ids: &[u32],
+    prompt: impl Into<Prompt>,
     max_tokens: u32,
     draft: DraftPolicy,
 ) -> AuthorResult<Generated> {
@@ -187,7 +248,7 @@ fn say<'r>(
         draft,
         ..GenerateOptions::default()
     };
-    block_on(req.generate(s, &Tokens::from_ids(ids), &MIXED, &opts))
+    block_on(req.generate(s, &prompt.into().0, &MIXED, &opts))
 }
 
 /// Every value kept for the tokens read so far, the draft head's too.
@@ -221,14 +282,15 @@ fn kept<'r>(req: &mut Request<'r>, s: &Session<'r>) -> Vec<(StateKey, Vec<f32>)>
 
 /// `s` keeps what a session that read its tokens at once does.
 fn assert_as_if_read_once<'r>(req: &mut Request<'r>, s: &Session<'r>, what: &str) {
-    let ids = s.tokens()[..s.consumed].to_vec();
+    let mut read = s.history.clone();
+    read.truncate_preserving_media(s.consumed).unwrap();
     let mut fresh = req.session("m");
     let head = if s.state.head.is_some() {
         DraftPolicy::Force(1)
     } else {
         DraftPolicy::Off
     };
-    say(req, &mut fresh, &ids, 0, head).unwrap();
+    say(req, &mut fresh, Prompt(read), 0, head).unwrap();
     let (got, want) = (kept(req, s), kept(req, &fresh));
     assert!(
         !want.is_empty() && got.len() == want.len(),
@@ -246,7 +308,7 @@ fn assert_as_if_read_once<'r>(req: &mut Request<'r>, s: &Session<'r>, what: &str
         assert!(
             off < 1e-2,
             "{what}: {key:?} is off by {off} after {} tokens",
-            ids.len()
+            s.consumed
         );
     }
 }
@@ -310,9 +372,9 @@ fn forks_of_one_prefix_go_their_own_ways() {
             ];
             for turn in 0..3 {
                 for (s, ids) in forks.iter_mut().zip(&mut texts) {
-                    let got = say(req, s, ids, 5, DraftPolicy::Force(2)).unwrap();
+                    let got = say(req, s, &*ids, 5, DraftPolicy::Force(2)).unwrap();
                     let mut fresh = req.session("m");
-                    let want = say(req, &mut fresh, ids, 5, DraftPolicy::Off).unwrap();
+                    let want = say(req, &mut fresh, &*ids, 5, DraftPolicy::Off).unwrap();
                     assert_eq!(got.tokens, want.tokens);
                     ids.extend(got.tokens);
                     ids.push(24 + turn);
@@ -427,5 +489,74 @@ fn a_step_that_fails_halfway_leaves_no_half() {
                 }
             }
         }
+    });
+}
+
+#[test]
+fn an_answer_about_a_picture_is_drafted() {
+    everywhere(|host| {
+        let store = Arc::clone(host.artifact_store());
+        let about = [3u8, 5].map(|shade| {
+            let rgb = (0..16 * 16 * 3)
+                .map(|i| shade.wrapping_mul(i as u8))
+                .collect();
+            let picture = store
+                .lock()
+                .unwrap()
+                .register_image_rgb8(16, 16, rgb)
+                .unwrap();
+            let media = Media::Image(picture);
+            let facts = SlotFacts::new("m", serde_json::json!({}));
+            let layout = picture_layout(&facts, &media_to_info(&media)).unwrap();
+            let span = MediaSpan {
+                media_index: 0,
+                media,
+                start: 3,
+                len: 1,
+                digest: [shade; 32],
+            };
+            let mut kinds = vec![TokenKind::Text; 7];
+            kinds[3] = TokenKind::Vision;
+            Tokens::from_parts(
+                vec![2, 9, 4, 11, 6, 13, 8],
+                vec![span],
+                kinds,
+                (0..7).collect(),
+                Vec::new(),
+                Some("m".into()),
+                None,
+                None,
+                String::new(),
+                String::new(),
+                0,
+            )
+            .with_media_mrope(vec![layout], None, 7)
+        });
+        let [one, other] = with_request(host, |req| {
+            about.map(|prompt| {
+                let mut plain = req.session("m");
+                let want = say(
+                    req,
+                    &mut plain,
+                    Prompt(prompt.clone()),
+                    13,
+                    DraftPolicy::Off,
+                );
+                let mut s = req.session("m");
+                let got = say(req, &mut s, Prompt(prompt), 13, DraftPolicy::Auto).unwrap();
+                assert_eq!(got.tokens, want.unwrap().tokens);
+                assert!(got.usage.drafted > 0);
+                assert_as_if_read_once(req, &s, "about a picture");
+                let head = &s.state.head.as_ref().unwrap().state.kept;
+                let rows = block_on(req.readback(&head[&(0, "seen")].1)).unwrap();
+                rows.to_f32().unwrap()
+            })
+        });
+        assert_eq!(one[..3 * D], other[..3 * D], "the words before the picture");
+        assert_ne!(
+            one[3 * D..4 * D],
+            other[3 * D..4 * D],
+            "the head sees the picture too"
+        );
     });
 }
