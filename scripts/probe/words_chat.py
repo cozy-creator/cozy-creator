@@ -68,6 +68,24 @@ class Chat(Reader):
     def read(s):
         with sync_playwright() as pw:
             b = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); page = b.new_page(viewport=dict(width=1400, height=900))
+            page.add_init_script("""(() => {
+              const real = window.fetch; window.wire = []
+              const say = (...what) => window.wire.push([Date.now() % 1000000, ...what])
+              window.fetch = async (...asked) => {
+                const url = String(asked[0]?.url ?? asked[0]).replace(location.origin, ''), init = asked[1] ?? {}, method = init.method ?? asked[0]?.method ?? 'GET'
+                const started = Date.now() % 1000000
+                try {
+                  const answer = await real(...asked)
+                  if (url.startsWith('/v1/events') && method === 'GET' && answer.body) {
+                    say('events', answer.status); const [one, two] = answer.body.tee()
+                    void (async () => { const reader = two.pipeThrough(new TextDecoderStream()).getReader(); try { for (;;) { const { value, done } = await reader.read(); if (done) break; say('heard', value.length > 900 ? value.slice(0, 600) + ' … ' + value.slice(-300) : value) } } catch (e) { say('events broke', String(e)) } say('events ended') })()
+                    return new Response(one, { status: answer.status, headers: answer.headers })
+                  }
+                  answer.clone().text().then((text) => say(method, url, 'asked', started, answer.status, typeof init.body === 'string' ? init.body.slice(0, 300) : '', text.slice(0, 260)), () => {})
+                  return answer
+                } catch (e) { say(method, url, 'asked', started, String(e)); throw e }
+              }
+            })()""")
             try:
                 page.goto(s.p.cozy("open", "--json").json()["url"]); page.locator(".canvas-root").wait_for(timeout=30000)
                 page.wait_for_function("() => document.querySelector('.canvas-root')?.canvasInspection?.resources().graphics?.state === 'ready'", timeout=30000)
@@ -91,7 +109,9 @@ class Chat(Reader):
                         s.log.append((round(time.time() - t, 2), len(text), writing, note)); s.writing, s.note = writing, note
                     if said: moved = time.time()
                     elif went and s.writing and not s.still and time.time() - moved > 8:
-                        s.still = page.inner_text("body")[:1500]; s.log.append(("still", s.still, page.url))
+                        s.still = page.inner_text("body")[:1500]; s.log.append(("still", len(s.still), page.url))
+                        wire = page.evaluate("() => window.wire"); broke = next((i for i, w in enumerate(wire) if w[1] in ("events ended", "events broke")), 0)
+                        for w in wire[max(0, broke - 4):broke + 120]: say("wire", json.dumps(w)[:900])
                         say("the page 8 s after its last change:", json.dumps(s.still), "in the page now:", page.evaluate("() => [document.querySelectorAll('.chat-turn').length, document.querySelector('.chat-answer .md')?.innerText.length]"))
                     elif s.still and time.time() - moved > 20: break
                     if said: quiet = None
