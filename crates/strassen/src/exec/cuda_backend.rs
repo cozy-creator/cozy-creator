@@ -30935,6 +30935,12 @@ mod cr444_runtime_safety_tests {
                     "{pools} pools, {run}: row and column"
                 );
             }
+            let stats = gpu.stats();
+            assert_eq!(
+                (stats.cuda_graph_captures, stats.cuda_graph_replays > 0, stats.cuda_graph_fallbacks),
+                (1, true, 0),
+                "{pools} pools: a graph was captured and replayed"
+            );
         }
     }
 }

@@ -255,8 +255,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 248);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 248);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 247);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 247);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -1753,7 +1753,6 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(missing_slots.contains(&"strassen_gdn_decay_gate"));
         assert!(missing_slots.contains(&"strassen_ggml_add_rms_norm_q8_1"));
         assert!(missing_slots.contains(&"strassen_ggml_kv_scatter"));
-        assert!(missing_slots.contains(&"strassen_ggml_qsa_sparse_mask"));
         assert!(missing_slots.contains(&"strassen_ggml_rms_norm_q8_1"));
         assert!(missing_slots.contains(&"strassen_moe_weighted_sum_f32"));
         assert!(missing_slots.contains(&"strassen_ple_gather_conv_f32"));
