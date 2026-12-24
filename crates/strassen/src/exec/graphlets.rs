@@ -256,13 +256,10 @@ pub fn digest_plan_layout(plan: &CompiledPlan, exec_generation: u64) -> [u8; 32]
     }
     match plan.residency_mode {
         ResidencyMode::FullResident => mix_u64(&mut state, 1),
-        ResidencyMode::PartialResidentPin {
-            pinned_prefix_blocks,
-            tail_ring_slots,
-        } => {
+        ResidencyMode::PartialResidentPin { resident_blocks, ring_slots } => {
             mix_u64(&mut state, 2);
-            mix_u64(&mut state, pinned_prefix_blocks as u64);
-            mix_u64(&mut state, tail_ring_slots as u64);
+            mix_u64(&mut state, resident_blocks as u64);
+            mix_u64(&mut state, ring_slots as u64);
         }
         ResidencyMode::FullDoubleBuffered { ring_slots } => {
             mix_u64(&mut state, 3);
@@ -652,20 +649,20 @@ mod tests {
         let partial = ladder
             .plans
             .iter()
-            .find(|p| p.pinned_prefix_blocks == 2 && p.ring_slots == 2)
+            .find(|p| p.streamed_blocks == [0, 2, 4] && p.ring_slots == 2)
             .unwrap();
         assert!(matches!(
             partial.residency_mode,
             ResidencyMode::PartialResidentPin {
-                pinned_prefix_blocks: 2,
-                tail_ring_slots: 2
+                resident_blocks: 2,
+                ring_slots: 2
             }
         ));
         let pr = runs_of(partial, &g);
-        assert_eq!(pr.len(), 4);
-        assert_eq!((pr[0].0, pr[0].3, pr[0].4, pr[0].5), (0, true, 0, 2));
-        for (i, r) in pr.iter().enumerate().skip(1) {
-            assert!((r.0, r.3, r.4, r.5) == (i, true, 1, 0) && r.2 - r.1 >= 2);
+        assert_eq!(pr.len(), 5);
+        for (i, r) in pr.iter().enumerate() {
+            let streamed = 1 - i % 2;
+            assert!((r.0, r.3, r.4, r.5) == (i, true, streamed, 1 - streamed) && r.2 - r.1 >= 2);
         }
 
         // Non-capture-safe op disables only its own ComputeRun.
@@ -674,12 +671,12 @@ mod tests {
             nc.arena.kernel_choices[node_id.index()].capture_safe = false;
         }
         let flags: Vec<_> = runs_of(&nc, &g).into_iter().map(|r| r.3).collect();
-        assert_eq!(flags, [true, true, false, true]);
+        assert_eq!(flags, [true, true, false, true, true]);
 
         let full = ladder
             .plans
             .iter()
-            .find(|p| p.pinned_prefix_blocks == 0 && p.ring_slots == 2)
+            .find(|p| p.streamed_blocks.len() == 5 && p.ring_slots == 2)
             .unwrap();
         assert!(matches!(
             full.residency_mode,

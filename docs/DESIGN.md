@@ -221,7 +221,7 @@ The execution engine captures and replays CUDA graphs itself ([`exec/graphlets.r
 
 A model's `forward()` is recorded into an `OpGraph`, and everything after that works from the recording:
 
-1. **Plan** ([`exec/planner.rs`](../crates/strassen/src/exec/planner.rs)): a liveness allocator places every activation and workspace in one arena, and the planner emits a `PlanLadder` of residency tiers, fastest first: `FullResident`, `PartialResidentPin`, `FullDoubleBuffered`, `SingleSlot`, `ActivationStriped`. It refuses upfront only when the smallest workable plan does not fit the cap.
+1. **Plan** ([`exec/planner.rs`](../crates/strassen/src/exec/planner.rs)): a liveness allocator places every activation and workspace in one arena, and the planner emits a `PlanLadder` of residency tiers, fastest first: `FullResident`, `PartialResidentPin`, `FullDoubleBuffered`, `SingleSlot`, `ActivationStriped`. It refuses upfront only when the smallest workable plan does not fit the cap. Blocks that don't fit leave in a fixed order, the last, the middle, the middles of the halves and so on (`leaving_order`), so the card computes the ones it keeps while the next one is copied, and a tighter plan only drops more. What is copied in every step comes from page-locked RAM from the second time on, if RAM has room (cr-527).
 2. **Check** ([`exec/check.rs`](../crates/strassen/src/exec/check.rs)): `verify_schedule` checks weight bindings, kernel choices, arena overlap and the events between the compute and copy streams before anything runs.
 3. **Run** ([`exec/executor.rs`](../crates/strassen/src/exec/executor.rs)): `OomStepDownRunner` starts at the fastest tier and moves to the next one only on out-of-memory. Nothing is allocated between `Ready` and `TerminalJoin`.
 

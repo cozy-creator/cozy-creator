@@ -2237,7 +2237,7 @@ impl ExecutorSession {
                     primary_decision.varena_regime,
                     act_bytes,
                     weight_bytes,
-                    primary_decision.tail_ring_slots.max(1),
+                    primary_decision.ring_slots.max(1),
                 ) {
                     clear_cancel_flag(&self.cancelled_ids, &req_id);
                     let variant_name = self
@@ -6951,7 +6951,7 @@ impl ExecutorSession {
             let primary_regime = primary_decision.varena_regime;
             let primary_activation_bytes = primary_decision.activation_reservation_bytes();
             let primary_weight_bytes = primary_decision.weight_reservation_bytes();
-            let primary_stream_slots = primary_decision.tail_ring_slots.max(1);
+            let primary_stream_slots = primary_decision.ring_slots.max(1);
             tracing::debug!(
                 construction = %invoke.construction,
                 request_id = %invoke.request_id,
@@ -6959,7 +6959,7 @@ impl ExecutorSession {
                 regime = execution_regime_name(primary_regime),
                 min_floor_mib = primary_decision.min_floor_bytes >> 20,
                 activation_mib = primary_activation_bytes >> 20,
-                pinned_prefix_blocks = primary_decision.pinned_prefix_blocks,
+                resident_blocks = primary_decision.resident_blocks,
                 stream_slots = primary_stream_slots,
                 "live strassen::exec + varena admission granted"
             );

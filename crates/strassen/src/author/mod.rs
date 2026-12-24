@@ -684,8 +684,8 @@ mod tests {
 
         // Part A: 5-block MiniDit under 12 MiB cap:
         //   arena (2 MiB) + pinned final_proj (2 MiB) + 5 blocks (10 MiB) = 14 MiB (> 12 MiB)
-        //   => planner selects PartialResidentPin { pinned_prefix_blocks: 2, tail_ring_slots: 2 }
-        //      (2 + 2 + 2*2 + 2*2 = 12 MiB): 2 prefix blocks permanently pinned, tail streamed in
+        //   => planner selects PartialResidentPin { resident_blocks: 2, ring_slots: 2 }
+        //      (2 + 2 + 2*2 + 2*2 = 12 MiB): 2 blocks stay, the others are streamed through
         //      a 2-slot async ring!
         let (resolver_5, mut backend_5) = populate_mini_dit_weights(5, dim, head_dim);
         let budget_partial = HardwareBudget {
@@ -722,8 +722,8 @@ mod tests {
             assert_eq!(
                 mode,
                 ResidencyMode::PartialResidentPin {
-                    pinned_prefix_blocks: 2,
-                    tail_ring_slots: 2,
+                    resident_blocks: 2,
+                    ring_slots: 2,
                 }
             );
         }
@@ -771,7 +771,7 @@ mod tests {
 
         // Part B: 4-block MiniDit OOM-catch step-down test!
         // FullResident = arena(2 MiB) + pinned(2 MiB) + 4*2 MiB = 12 MiB.
-        // Tier 1 PartialResidentPin { pinned_prefix_blocks: 1, tail_ring_slots: 2 } = 10 MiB.
+        // Tier 1 PartialResidentPin { resident_blocks: 1, ring_slots: 2 } = 10 MiB.
         // Inject `oom_limit_bytes = 10 MiB` so optimistic FullResident hits OOM, drains cleanly,
         // steps down to PartialResidentPin, and matches unthrottled FullResident bit-for-bit!
         let (resolver_4, mut backend_full) = populate_mini_dit_weights(4, dim, head_dim);
@@ -839,8 +839,8 @@ mod tests {
             out_oom.residency_modes.iter().all(|m| matches!(
                 m,
                 ResidencyMode::PartialResidentPin {
-                    pinned_prefix_blocks: 1,
-                    tail_ring_slots: 2,
+                    resident_blocks: 1,
+                    ring_slots: 2,
                 }
             )),
             "expected PartialResidentPin step-down, got {:?}",
