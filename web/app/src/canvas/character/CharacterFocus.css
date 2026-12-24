@@ -1,0 +1,116 @@
+/* Character Focus shares the reference and take columns with ordinary media. */
+.card.focus-card.character-focus {
+  grid-template-rows: minmax(0, 1fr);
+}
+.character-focus .focus-ref-row {
+  display: flex;
+  align-items: center;
+}
+.character-focus .focus-ref-card {
+  min-width: 0;
+}
+.character-focus .focus-references .tb {
+  justify-content: center;
+}
+.character-main {
+  grid-column: 2;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  gap: 14px;
+}
+.character-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+}
+.character-tabs > * {
+  flex: none;
+}
+.character-tabs .tb[aria-selected=true] {
+  border-color: var(--ember);
+  background: color-mix(in srgb, var(--ember) 12%, var(--card));
+}
+.character-sheets, .character-draft {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.character-sheet h3 {
+  margin: 0 0 8px;
+  font: 600 var(--body) / 1.4 var(--sans);
+  color: var(--mute);
+}
+.character-sheet + .character-sheet {
+  margin-top: 18px;
+}
+.character-sheet button {
+  display: block;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border-radius: var(--round2);
+  cursor: zoom-in;
+}
+.character-sheet button[aria-pressed=true] {
+  width: 200%;
+  cursor: zoom-out;
+}
+.character-sheet img {
+  display: block;
+  width: 100%;
+}
+.character-draft {
+  grid-row: 2 / -1;
+  align-self: center;
+  justify-self: center;
+  max-height: 100%;
+  width: min(100%, 520px);
+  display: grid;
+  gap: 16px;
+}
+.character-draft h2, .character-draft p {
+  margin: 0;
+}
+.character-draft p, .character-draft summary {
+  color: var(--mute);
+}
+.character-draft summary {
+  cursor: pointer;
+}
+.character-draft form, .character-draft label {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+.character-draft .tb {
+  justify-self: start;
+}
+.character-focus :is(textarea, input:not([hidden]), select) {
+  padding: 8px 10px;
+  background: var(--well);
+  border: 1px solid var(--line);
+  border-radius: var(--round);
+  color: var(--ink);
+  font: var(--body) / 1.4 var(--sans);
+  min-width: 0;
+  max-width: 100%;
+}
+.character-caption {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 8px;
+}
+.character-caption label {
+  font-weight: 600;
+}
+.character-focus textarea {
+  grid-column: 1 / -1;
+  resize: vertical;
+  max-height: 25vh;
+  width: 100%;
+}

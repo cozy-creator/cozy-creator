@@ -67,6 +67,7 @@ import {
   stripRolePrefix,
 } from "./ranges"
 import { orbitOf } from "./Orbit"
+import { characterOf, resolveLook } from "./character/model"
 import { asName, freeName, nameKey } from "./names"
 import {
   bodyBox,
@@ -3477,7 +3478,7 @@ export class CanvasStore {
 
   joins(name: string): boolean {
     const asset = this.get(name)?.asset
-    return Boolean(asset && !asset.tool && !asset.timeline && ["image", "video", "audio"].includes(asset.kind))
+    return Boolean(asset && !asset.tool && !asset.timeline && !asset.fields?.character && ["image", "video", "audio"].includes(asset.kind))
   }
 
   joining(name: string): () => void {
@@ -4689,6 +4690,16 @@ export class CanvasStore {
           .map((suffix) => `${prefix}${base}:${suffix}`)
       }
     }
+    // Dotted look selectors share the prompt editor with ordinary file versions.
+    const selector = /^([^.]+)\.([^.]*)$/.exec(query)
+    if (selector && !prefix) {
+      const base = this.nameOf(selector[1])
+      const character = base && characterOf(this.valueOf(base, "character"))
+      if (character) {
+        return character.looks.filter((look) => look.approved && nameKey(look.name).startsWith(nameKey(selector[2])))
+          .map((look) => base + "." + look.name)
+      }
+    }
     const version = /^(.+)\.(\d*)$/.exec(query)
     if (version) {
       const of = isSelf(version[1]) ? besides : this.nameOf(version[1])
@@ -4785,7 +4796,7 @@ export class CanvasStore {
     return null
   }
 
-  mentionOf(said: string, asset: string): { name: string; number?: number; gone?: boolean } | null {
+  mentionOf(said: string, asset: string): { name: string; number?: number; gone?: boolean; look?: string } | null {
     const mention = baseOf(said)
     const name = this.nameOf(mention)
     if (name) return { name }
@@ -4793,7 +4804,14 @@ export class CanvasStore {
     const of = version && (this.nameOf(version.name) ?? (isSelf(version.name) ? asset : null))
     if (of && version) return { name: of, number: version.number, gone: !numbersOf(this.get(of)?.asset).includes(version.number) }
     const dotted = mention.includes(".") ? this.nameOf(asName(mention)) : null
-    return dotted ? { name: dotted } : null
+    if (dotted) return { name: dotted }
+    const selector = /^([^.]+)\.([^.]+)$/.exec(mention)
+    const base = selector && this.nameOf(selector[1])
+    const character = base && characterOf(this.valueOf(base, "character"))
+    if (!character || !selector || !base) return null
+    const look = resolveLook(character, selector[2])
+    return { name: base, look: selector[2], gone: !look?.approved }
+
   }
 
   fileOf(mention: string, asset: string): Shown | null {

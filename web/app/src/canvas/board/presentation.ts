@@ -1,3 +1,4 @@
+import { characterOf } from "../character/model"
 import type { Machine, Operation, Run, Tool, ToolField } from "../../api/calcifer"
 import { COLLAPSED_BODY_HEIGHT, isPlainTextNode } from "../attach"
 import {
@@ -128,6 +129,9 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
   if (glimpse?.media === "image" && view.ui.viewed === undefined && (!shown || (shown.absent && shown.run !== undefined && glimpse.number === shown.run))) {
     return { kind: "image", glimpse }
   }
+  const look = characterOf(valueIn(view, "character"))?.looks[0]
+  const take = look?.takes.find((item) => item.id === look.approved)
+  if (take) return { sha256: take.face, kind: "image" }
   const first = view.asset?.timeline?.tracks[0]?.clips.find((clip) => clip.sha256 && !clip.missing)
   if (!shown && first?.sha256) return { sha256: first.sha256, kind: "video" }
   return undefined
@@ -229,6 +233,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   let note = ""
   if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
+  else if (!output && asset?.fields?.character) note = "Character"
   else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)

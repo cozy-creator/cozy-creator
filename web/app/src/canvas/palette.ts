@@ -1,6 +1,6 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
 import { AUTO_TOOL, AUTO_TOOL_HINT, AUTO_TOOL_LABEL, autoToolForKind, isAutoEligibleKind, isAutoTool } from "./autoRoute"
-import { EDIT, TEXT_TOOL } from "./controls"
+import { CHARACTER_TOOL, EDIT, TEXT_TOOL } from "./controls"
 import { madeHere, namesItsPackage } from "./shown"
 
 // A picture, a video or a sound comes in as a file dropped, or a tool that makes it; words come in as Text. There's no list of blank
@@ -8,6 +8,7 @@ import { madeHere, namesItsPackage } from "./shown"
 export const OPERATIONS = [
   { key: "image", label: "Image", makes: "image" },
   { key: "upscale_image", label: "Upscale Image", makes: "image" },
+  { key: "character", label: "Character", makes: "image" },
   { key: "video", label: "Video", makes: "video" },
   { key: "upscale_video", label: "Upscale Video", makes: "video" },
   { key: "timeline", label: "Video Timeline", makes: "video" },
@@ -16,7 +17,7 @@ export const OPERATIONS = [
 ] as const
 
 /** The tools listed, the Video Timeline among them, with Text, which is the page's. */
-export const withBuiltIns = (tools: Tool[]): Tool[] => [TEXT_TOOL, ...tools.filter((tool) => tool.id !== TEXT_TOOL.id)]
+export const withBuiltIns = (tools: Tool[]): Tool[] => [TEXT_TOOL, CHARACTER_TOOL, ...tools.filter((tool) => tool.id !== TEXT_TOOL.id && tool.id !== CHARACTER_TOOL.id)]
 
 export type Operation = typeof OPERATIONS[number]["key"]
 export interface PaletteEntry {
@@ -44,6 +45,7 @@ const changes = (tool: Tool) => /edit|inpaint|outpaint|vid2vid/.test(nameOf(tool
  *  (Paul, 11-16: "eliminate the Edit Video section, and instead place it inside of 'Video' section"). */
 export function operationOf(tool: Tool): Operation | null {
   if (tool.id === EDIT) return "timeline"
+  if (tool.id === CHARACTER_TOOL.id) return "character"
   if (tool.id === TEXT_TOOL.id) return "text"
   if (isAutoTool(tool.id)) return null
   if (madeHere(tool.id)) return null
@@ -101,7 +103,7 @@ export function paletteEntries(tools: Tool[]): PaletteEntry[] {
 
 /** A tool attaches to the kind it produces. Timeline is a removable video tool; `cozy/auto` fits image, video, and audio nodes. */
 export function toolFitsNode(tool: Tool, asset: Pick<Asset, "kind">): boolean {
-  if (tool.id === "text") return false
+  if (tool.id === TEXT_TOOL.id || tool.id === CHARACTER_TOOL.id) return false
   if (isAutoTool(tool.id)) return isAutoEligibleKind(asset.kind)
   if (FACE_IDENTITY_TOOL.test(tool.package) || FACE_IDENTITY_TOOL.test(tool.id)) return false
   return (!madeHere(tool.id) || tool.id === EDIT) && tool.makes === asset.kind
