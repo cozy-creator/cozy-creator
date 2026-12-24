@@ -198,7 +198,9 @@ pub(crate) fn descriptor_for_mounted(
         token: hex::encode(bytes),
     };
     let path = view.join(LOCAL_PRIVATE_MARKER);
-    if path.exists() {
+    // A copy with an id of its own holds its original's marker until its own first run.
+    let copy = storage.ordinary && crate::project::vault::plain_project_id(&view).as_deref() == Some(project_id);
+    if path.exists() && !copy {
         let old = read_marker(&view)?;
         if old.storage.project_id != project_id {
             return Err(error(
@@ -221,8 +223,7 @@ pub(crate) fn descriptor_for_mounted(
     Ok(scope)
 }
 
-/// A plain project's folder renamed (cl-1097): its marker names where it is now, its token and namespace kept. Its machine side was
-/// closed before the move, so nothing holds the old place.
+/// A plain project's folder is at `to` now: its marker says so, its token and namespace kept.
 pub(crate) fn moved(from: &Path, to: &Path) -> Result<(), Error> {
     SCOPES.lock().unwrap().remove(from);
     if !to.join(LOCAL_PRIVATE_MARKER).exists() { return Ok(()); }
@@ -255,16 +256,18 @@ fn read_marker(view: &Path) -> Result<LocalPrivateMarker, Error> {
     serde_json::from_slice(&bytes).map_err(|_| error("the private execution marker is invalid"))
 }
 
-/// A decrypted project retains its execution closure and namespace. The caller first
-/// obtains `project_id` from its canonical document, never from the marker itself.
+/// An unencrypted project that has had a run keeps its execution namespace, wherever its folder is: moved, or a copy opened on
+/// another computer, it takes the place it's in now. The caller first obtains `project_id` from its canonical document, never from
+/// the marker itself, and refuses a project still working in its old place.
 pub(crate) fn retained_scope(root: &Path, project_id: &str) -> Result<Option<Scope>, Error> {
     if !root.join(LOCAL_PRIVATE_MARKER).exists() { return Ok(None); }
-    let marker = read_marker(root)?;
+    let mut marker = read_marker(root)?;
     if marker.storage.project_id != project_id { return Ok(None); }
     validate_retained(&marker, project_id)?;
     let view = platform::durable::canonical(root).map_err(|_| error("the retained project is unavailable"))?;
     if marker.storage.view_root != view {
-        return Err(error("This project moved while its runs were open on this computer's machine. Let them finish, then open it again."));
+        moved(&marker.storage.view_root, &view)?;
+        marker.storage.view_root.clone_from(&view);
     }
     let scope = Scope { storage: marker.storage, token: marker.token };
     SCOPES.lock().unwrap().insert(view, scope.clone());
@@ -365,6 +368,7 @@ pub(crate) async fn close_private_project(
 ) -> Result<Sealed, Error> {
     let view = crate::project::vault::resolve_path(root)?;
     if !view.join(".vault-machine").exists() { let mut scopes = SCOPES.lock().unwrap(); scopes.remove(root); scopes.remove(&view); return Ok(Sealed::Closed); }
+    if unused_copy(root, &view) { return Ok(Sealed::Closed); }
     if !api.machines.local.running() {
         api.machines.local_up().await.map_err(|why| Error::new(Kind::Unavailable, "project_seal_pending",
             format!("This computer's machine couldn't start, so Cozy couldn't secure the project's work: {}", why.message)).next("cozy doctor"))?;
@@ -412,6 +416,12 @@ pub(crate) async fn close_private_project(
     scopes.remove(root);
     scopes.remove(&scope.storage.view_root);
     Ok(sealed)
+}
+
+/// An unencrypted copy that has had no run of its own: the marker in it is its original's, and the machine has nothing of the copy.
+fn unused_copy(root: &Path, view: &Path) -> bool {
+    crate::project::vault::plain_project_id(&crate::project::vault::logical(root))
+        .is_some_and(|id| read_marker(view).is_ok_and(|marker| marker.storage.project_id != id))
 }
 
 /// How a project's private storage closed on `local`.

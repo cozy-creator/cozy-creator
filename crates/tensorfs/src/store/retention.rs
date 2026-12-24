@@ -580,6 +580,19 @@ mod tests {
     }
 
     #[test]
+    fn a_record_of_use_that_cannot_be_read_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let object = store.put_bytes(b"kept").unwrap();
+        let record = store.root().join("uses").join(&object.sha256);
+        store.used(&object.sha256, [&object]).unwrap();
+        fs::write(&record, [0xff]).unwrap();
+        assert!(store.uses(&BTreeSet::new(), false).unwrap().is_empty());
+        store.used(&object.sha256, [&object]).unwrap();
+        assert_eq!(fs::read_to_string(&record).unwrap(), format!("{}\n", object.sha256));
+    }
+
+    #[test]
     fn old_models_and_partials_survive_when_disk_has_room_and_evict_lru_under_pressure() {
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = super::super::test_store(dir.path());

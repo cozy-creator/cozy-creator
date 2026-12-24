@@ -50,6 +50,8 @@ mod migrate_tests;
 mod chat_tests;
 #[cfg(test)]
 mod chat_work_tests;
+#[cfg(test)]
+mod copied_tests;
 mod nodes;
 mod remote;
 mod render_plan;
@@ -523,10 +525,7 @@ impl Projects {
             let moved = self.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade)
                 .filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
             if let Some(open) = moved {
-                if *open.walking.lock().expect("walking lock") {
-                    let said = format!("Project {id} was moved out of {} while it was rendering. Move it back, or wait until its renders finish before moving it.", open.folder.dir.display());
-                    return Err(Error::new(Kind::Conflict, "project_busy", said));
-                }
+                if *open.walking.lock().expect("walking lock") { return Err(moved_busy(&open)); }
                 self.open.lock().expect("projects lock").remove(id);
             }
             Ok(identified)
@@ -786,6 +785,9 @@ fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
         }
     }
     let mut named: Vec<_> = indexed.into_iter().filter(|entry| entry.name.eq_ignore_ascii_case(text)).collect();
+    // Its folder went while it works: where it is now, it's refused too.
+    let is = |open: &Project| open.id == text || code::parse(text).as_ref() == Some(&open.code) || folder_name(&open.root).eq_ignore_ascii_case(text);
+    if named.is_empty() && let Some(open) = api.projects.now_open().into_iter().find(|open| is(open) && at_work(api, open)) { return Err(moved_busy(&open)); }
     match named.len() {
         // One whose folder went is known by its folder alone (cl-1031): opened from it again, it is back as it was.
         0 => Err(Error::new(Kind::NotFound, "project_unknown", format!("There's no project called {text} on this computer."))
@@ -992,7 +994,7 @@ pub(crate) struct Landed<'a> {
 }
 
 /// What's measured of a file: a picture's or video's size, a video's rate and frames, a picture's alpha, a sound's length.
-pub(crate) use folder::File as Facts;
+pub(crate) use folder::{File as Facts, sent_here};
 
 /// What's measured of the picture, video or sound at `path`, as a project measures its files, with ffprobe (and ffmpeg, for a picture's
 /// alpha) from `tools`, else PATH's. None of anything else, or with no ffprobe here.
@@ -1104,12 +1106,48 @@ enum Keep<'a> {
     Key { key: &'a str, fresh: bool },
 }
 
+/// The project another folder in the index still holds by `id`: the one in `dir` is a copy of it. A path that leads to `dir` itself (a
+/// symlink, a second mount, its name in another case) holds no other project.
+fn original(store: &crate::store::Store, id: &str, dir: &FsPath) -> Option<crate::state::KnownProject> {
+    use platform::durable::FileId;
+    let known = store.known_project(id).ok().flatten().filter(|known| known.path != dir)?;
+    if FileId::at(&known.path).is_ok_and(|other| FileId::at(dir).is_ok_and(|here| here == other)) { return None; }
+    let holds = if vault::encrypted(&known.path) {
+        project_vault::Keybag::load(&known.path.join(project_vault::KEYBAG_FILE)).is_ok_and(|keybag| keybag.info().project_id == id)
+    } else { kept_identity(&known.path).is_some_and(|(held, _)| held == id) };
+    holds.then_some(known)
+}
+
+/// The turn to give a new copy in `dir` its own id, from before its identity is read until it's written: opened twice at once, it gets
+/// one. None for a folder that has its own.
+struct CopyTurn { original: String, _gate: Option<vault::Read> }
+
+static COPYING: std::sync::LazyLock<(Mutex<HashSet<String>>, std::sync::Condvar)> = std::sync::LazyLock::new(Default::default);
+
+fn copy_turn(api: &Api, dir: &FsPath, kept: Option<(String, String)>) -> Result<Option<CopyTurn>, Error> {
+    let logical = vault::logical(dir);
+    let Some((id, _)) = kept.filter(|(id, _)| original(api.calcifer.store(), id, &logical).is_some()) else { return Ok(None) };
+    // Its gate first, which writing the id waits for: what holds the project alone may open it, and would wait for this turn.
+    let gate = vault::read_for_writer(&logical)?;
+    let (taken, freed) = &*COPYING;
+    freed.wait_while(taken.lock().expect("copying lock"), |taken| taken.contains(&id)).expect("copying lock").insert(id.clone());
+    Ok(Some(CopyTurn { original: id, _gate: gate }))
+}
+
+impl Drop for CopyTurn {
+    fn drop(&mut self) {
+        COPYING.0.lock().expect("copying lock").remove(&self.original);
+        COPYING.1.notify_all();
+    }
+}
+
 fn identify(api: &Api, dir: &FsPath) -> Result<Identified, Error> {
     let path = dir.join(db::DB);
     if !path.is_file() {
         return Err(Folder::not_a_project(dir));
     }
     let mut conn = db::open(&path)?;
+    let _turn = copy_turn(api, dir, db::identity(&conn))?;
     let kept = db::identity(&conn);
     let code = db::meta(&conn, "code");
     let keys = db::keys(&conn);
@@ -1121,6 +1159,7 @@ fn identify(api: &Api, dir: &FsPath) -> Result<Identified, Error> {
 }
 
 fn identify_loaded(api: &Api, dir: &FsPath, folder: &Folder) -> Result<Identified, Error> {
+    let _turn = copy_turn(api, dir, folder.canonical_identity()?)?;
     identify_with(api, dir, folder.canonical_identity()?, folder.public_code()?, folder.keys()?, folder.key_review()?, |keep| match keep {
         Keep::Identity { id, name, code } => folder.set_identity(id, name, code),
         Keep::Key { key, fresh } => folder.set_key_now(key, fresh).map(drop),
@@ -1132,14 +1171,6 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     let logical = vault::logical(dir);
     refuse_own_folder(&logical)?;
     let encrypted = vault::encrypted(&logical);
-    // The project another folder in the index still holds by this id.
-    let original = |id: &str| store.known_project(id).ok().flatten().filter(|known| known.path != logical).filter(|known| {
-        if vault::encrypted(&known.path) {
-            project_vault::Keybag::load(&known.path.join(project_vault::KEYBAG_FILE))
-                .is_ok_and(|keybag| keybag.info().project_id == id)
-        } else { kept_identity(&known.path).is_some_and(|(held, _)| held == id) }
-    });
-    let copied = |id: &str| original(id).is_some();
     // An encrypted project's keybag's code: empty for one kept before codes were.
     let mut sealed = None;
     if encrypted {
@@ -1149,17 +1180,20 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
         if kept.as_ref().is_none_or(|(id, _)| id != &keybag.info().project_id) {
             return Err(Error::new(Kind::Conflict, "vault_identity", "This locked project's id doesn't match its key file."));
         }
-        if copied(&keybag.info().project_id) {
+        if original(store, &keybag.info().project_id, &logical).is_some() {
             return Err(Error::new(Kind::Conflict, "vault_copy", "Another folder already holds this locked project. Open that one, or move its folder here instead."));
         }
     }
     let (id, copy_of) = match &kept {
-        Some((id, _)) => match original(id) {
+        Some((id, _)) => match original(store, id, &logical) {
             None => (id.clone(), None),
             Some(original) => (fresh_id(), Some(original)),
         },
         None => return Err(Error::new(Kind::Validation, "project_identity", format!("{} has no project id, so Cozy can't open it as a project.", dir.join(db::DB).display()))),
     };
+    let elsewhere = api.projects.open.lock().expect("projects lock").get(&id).and_then(Weak::upgrade).filter(|open| open.root != logical);
+    if let Some(open) = elsewhere
+        && at_work(api, &open) { return Err(moved_busy(&open)); }
     // Its name is its folder's (cl-1097): the index lists it so, and a folder renamed, here or by hand, renames it.
     let name = unique_name(api, &id, dir, folder_name(&logical))?;
     if let Some(original) = copy_of {
@@ -1191,6 +1225,19 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     }
     vault::register_plain_root(&logical, &id)?;
     Ok(Identified { id, name, code, key })
+}
+
+/// Whether anything of it goes on where it was opened: a render, a run, or a chat's calls between two answers.
+fn at_work(api: &Api, open: &Project) -> bool {
+    *open.walking.lock().expect("walking lock") || api.calcifer.has_runs(&open.id) || !open.working.lock().expect("working lock").is_empty()
+}
+
+/// A project moved by hand while it works isn't taken up in its new place: its runs land in the old one.
+fn moved_busy(open: &Project) -> Error {
+    let said = format!("{} was moved out of {} while it had runs going.", folder_name(&open.root), open.root.display());
+    Error::new(Kind::Conflict, "project_busy", said)
+        .remedy("Move it back and they finish, or restart Cozy to open it where it is now. What was running may have to be run again there.")
+        .next("cozy restart")
 }
 
 /// What the first open of a folder found to be a copy tells, once: its new identity, and the project it was a copy of.
@@ -2063,7 +2110,7 @@ async fn state(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked)
     state.covered = covered;
     state.unsent = project.unsent.lock().expect("unsent lock").clone();
     state.warnings.extend(project.said.lock().expect("said lock").drain(..).map(ProjectWarning::of_project));
-    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).chain(vault::damaged_logs(&project.folder.dir)).map(ProjectWarning::of_project));
+    state.warnings.extend(loosened(&project.root).into_iter().chain(vault::kept_copies(&project.root)).map(ProjectWarning::of_project));
     copy_told(&project.root);
     Ok(Json(state))
 }

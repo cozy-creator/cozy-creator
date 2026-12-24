@@ -5,11 +5,13 @@ use platform::durable::sealed;
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::{
     ffi::{c_char, c_int, c_void},
+    fs::File,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
     ptr,
     sync::{
         Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -69,7 +71,6 @@ fn a_full_disk_leaves_the_log_whole() {
             saved > 0 && log % BLOCK == 0 && log <= limit && limit - log < BLOCK,
             "{saved} saved, {log} bytes of log, {limit} at most"
         );
-        assert!(!sealed::failed(&path));
         assert_eq!(
             count(&sealed::open(&path, OpenFlags::default()).unwrap()),
             saved
@@ -108,10 +109,18 @@ extern "C" fn write_at(file: c_int, from: *const c_void, amount: usize, at: libc
     unsafe { libc::pwrite(file, from, amount, at) }
 }
 
+/// The one file that can't be cut, by its number: a broken block at its beginning, as an encrypted folder has it.
+static BROKEN: AtomicU64 = AtomicU64::new(0);
+
 extern "C" fn cut(file: c_int, size: libc::off_t) -> c_int {
     look(&CUTS);
-    // SAFETY: SQLite's own call.
-    unsafe { libc::ftruncate(file, size) }
+    // SAFETY: SQLite's own call, or one that fails.
+    unsafe {
+        let mut about: libc::stat = std::mem::zeroed();
+        libc::fstat(file, &raw mut about);
+        let broken = about.st_ino as u64 == BROKEN.load(Ordering::Relaxed);
+        libc::ftruncate(if broken { -1 } else { file }, size)
+    }
 }
 
 /// `look` before each call by which SQLite writes a file or cuts it.
@@ -174,8 +183,38 @@ fn what_a_log_held_stays_at_every_step() {
         save(&database).unwrap();
         assert_eq!(count(&database), saved + 1);
         *HELD.lock().unwrap() = None;
-        assert!(!sealed::failed(&path));
     }
     let steps = [&WRITES, &CUTS, &LOST].map(|steps| steps.load(Ordering::Relaxed));
     assert!(steps[0] > 50 && steps[1] >= 8 && steps[2] == 0, "{steps:?}");
+}
+
+/// SQLite empties the index a crash left before it uses it. One it can't empty would keep the database shut for good.
+#[test]
+fn a_broken_index_is_made_anew() {
+    let _one = limited();
+    look_at_every_step();
+    let dir = tempfile::tempdir().unwrap();
+    let used = Connection::open(dir.path().join("a.db")).unwrap();
+    used.execute_batch(TABLE).unwrap();
+    save(&used).unwrap();
+    for (name, flags) in [
+        ("b.db", OpenFlags::SQLITE_OPEN_READ_WRITE),
+        ("c.db", OpenFlags::SQLITE_OPEN_READ_ONLY),
+    ] {
+        for end in ["", "-wal", "-shm"] {
+            let to = dir.path().join(format!("{name}{end}"));
+            std::fs::copy(dir.path().join(format!("a.db{end}")), to).unwrap();
+        }
+        // Open for as long as its number stands for it.
+        let index = File::open(dir.path().join(format!("{name}-shm"))).unwrap();
+        BROKEN.store(index.metadata().unwrap().ino(), Ordering::Relaxed);
+        let path = dir.path().join(name);
+        let refused =
+            Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM saved", [], |row| row.get::<_, i64>(0));
+        assert!(refused.is_err());
+        assert_eq!(count(&sealed::open(&path, flags).unwrap()), 1);
+        BROKEN.store(0, Ordering::Relaxed);
+    }
 }

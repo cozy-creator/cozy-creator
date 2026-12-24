@@ -12,7 +12,7 @@ use std::{
 };
 
 use infer::MatcherType;
-use platform::{durable, durable::sealed, paths::Home};
+use platform::{durable, paths::Home};
 use api::{
     calcifer::On,
     error::{Error, Kind},
@@ -31,6 +31,8 @@ use super::{
 
 /// The board the last render ended on.
 const BOARD: &str = "board";
+/// The Calcifer that sent the project's runs last.
+const RUNS_OF: &str = "runs_calcifer";
 /// The machines the project's runs go to (cl-873), as a JSON list of names.
 const MACHINES: &str = "machines";
 /// How the page looks with it open (cl-1097), as JSON: none, as everywhere.
@@ -739,6 +741,10 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     let path = dir.join("id");
     let id = match std::fs::read_to_string(&path) {
         Ok(id) if !id.trim().is_empty() => id.trim().to_owned(),
+        // A new id ends every run still going in every project.
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Error::new(Kind::Unavailable, "calcifer_id", format!("Cozy couldn't read {}: {why}.", path.display())));
+        }
         _ => {
             let id = super::new_key();
             durable::replace(&path, id.as_bytes(), 0o600).map_err(io)?;
@@ -747,6 +753,12 @@ pub(crate) fn bind_calcifer(dir: &Path) -> Result<(), Error> {
     };
     let _ = CALCIFER.set(id);
     Ok(())
+}
+
+/// A project's run is recorded in `tx`, for this Calcifer to go on with.
+pub(crate) fn sent_here(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let Some(calcifer) = CALCIFER.get() else { return Ok(()) };
+    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [RUNS_OF, calcifer]).map(drop)
 }
 
 impl WalkFile {
@@ -1601,8 +1613,6 @@ impl Folder {
     /// network or a worker, and rings as it ends, so this waits for them (up to `until`) rather than tries and refuses; past `until`,
     /// `project_busy`. A use that asks for the project's gate mid-operation is refused behind a closing transition, and ends at an
     /// encrypt's or a rotate's bound, so this never waits in a circle (`vault::Gate`).
-    ///
-    /// A database whose log, or its index, couldn't be read or written, now or before, is mended before anything opens it again (cl-1527).
     pub(crate) fn close_connections(&self, checkpoint: bool, until: Instant) -> Result<(), Error> {
         let busy = || Error::new(api::error::Kind::Conflict, "project_busy", "Cozy is still working on this project's database. Try again in a moment.");
         // In the one order every path takes them, writing, held, reading, journal (`held()` takes held then reading, a write writing
@@ -1625,44 +1635,30 @@ impl Folder {
         drop(journal);
         let reading = reader.take();
         drop(reading);
-        let database = self.shared.key.1.join(db::DB);
         if checkpoint {
-            let checkpointed = || {
-                let extra;
-                let conn = match writer.as_ref() {
-                    Some(conn) => conn,
-                    None => {
-                        extra = db::connect(&database, false)?;
-                        &extra
-                    }
-                };
-                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))
-                    .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}.")))
+            let extra;
+            let conn = match writer.as_ref() {
+                Some(conn) => conn,
+                None => {
+                    extra = rusqlite::Connection::open_with_flags(self.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                        .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't open the project to save it: {e}.")))?;
+                    &extra
+                }
             };
-            match checkpointed() {
-                Ok(0) => {}
-                Ok(_) => return Err(busy()),
-                Err(_) if sealed::failed(&database) => {}
-                Err(error) => return Err(error),
-            }
+            let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(|e| Error::new(api::error::Kind::Unavailable, "vault_database", format!("Cozy couldn't save the project before closing it: {e}.")))?;
+            if occupied != 0 { return Err(busy()); }
         }
         let writing = writer.take();
         self.shared.durable.reset_dir_sync();
         *held = None;
-        drop(writing);
-        let mended = if sealed::failed(&database) { super::vault::mend(&self.shared.key.0, &database) } else { Ok(()) };
         drop(reader);
         drop(held);
         drop(writer);
+        drop(writing);
         *self.shared.book.lock().expect("history cache") = None;
         self.shared.films.lock().expect("film cache").clear();
-        mended
-    }
-
-    /// The database, if its log couldn't be read or written, closed and mended for whoever uses it next (cl-1527).
-    fn mended(&self) -> Result<(), Error> {
-        if !sealed::failed(&self.shared.key.1.join(db::DB)) { return Ok(()); }
-        self.close_connections(false, Instant::now() + db::WAIT)
+        Ok(())
     }
 
     /// `stamp` of the project in `dir` while anything holds it. Of one nothing does, its transactions' count, read with nothing opened:
@@ -1693,7 +1689,6 @@ impl Folder {
     /// copy must receive its own identity before deciding whether its inherited walk belongs here.
     pub(crate) fn open_with<T>(dir: &Path, home: &Home, inspect: impl FnOnce(&Self) -> Result<T, Error>) -> Result<(Self, T), Error> {
         let folder = Self { dir: dir.to_owned(), tools: home.tools(), shared: shared(dir), unsaved: Mutex::default() };
-        folder.mended()?;
         drop(folder.held()?);
         let inspected = inspect(&folder)?;
         folder.unbind_elsewhere()?;
@@ -2131,7 +2126,6 @@ impl Folder {
     fn writer_turn(&self) -> Result<WriterTurn<'_>, Error> {
         let root = self.shared.key.0.clone();
         let read = super::vault::read_for_writer(&root)?;
-        self.mended()?;
         let guard = self.shared.writing.lock();
         WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
         Ok(WriterTurn { guard: Some(guard), root, _read: read })
@@ -2592,9 +2586,26 @@ impl Folder {
         Some(Bound { project, calcifer: calcifer.clone() })
     }
 
-    /// A walk of another project (this is a copy) or another Calcifer's doesn't go on here: what it owes is dropped.
+    /// What another project (this is a copy) or another Calcifer was doing doesn't go on here: its unended runs end, and what its walk owes
+    /// is dropped.
     fn unbind_elsewhere(&self) -> Result<(), Error> {
         let Some(here) = self.bound() else { return Ok(()) };
+        // The runs to end, and whether an earlier build left some to go on without saying whose they are.
+        let runs = |conn: &rusqlite::Connection| {
+            let sent = db::meta(conn, RUNS_OF);
+            let copied = crate::store::copied_runs(conn, &here.project, sent.as_ref().is_some_and(|sent| *sent != here.calcifer))?;
+            let unsaid = sent.is_none() && crate::store::copied_runs(conn, &here.project, true)?.len() > copied.len();
+            Ok((copied, unsaid))
+        };
+        let failed = |e: crate::store::StoreError| Error::new(Kind::Unavailable, "project_db", e.to_string());
+        let (copied, unsaid) = self.journal_read(runs).map_err(failed)?;
+        if unsaid || !copied.is_empty() {
+            self.journal_write(|tx| {
+                let (copied, unsaid) = runs(tx)?;
+                if unsaid { sent_here(tx)?; }
+                copied.iter().try_for_each(|id| crate::store::end_copied(tx, id))
+            }).map_err(failed)?;
+        }
         let elsewhere = self.reading_walk(|walk| walk.bound.as_ref().is_some_and(|bound| bound.elsewhere(&here)))?;
         if !elsewhere {
             return Ok(());

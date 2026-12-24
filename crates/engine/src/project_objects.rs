@@ -8,11 +8,8 @@ use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     io,
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    path::Path,
+    sync::{Arc, Mutex},
 };
 use tensorfs::format::ObjectRef;
 
@@ -32,27 +29,16 @@ fn now_ms() -> i64 {
 /// machine journal name (`private_journal`). Its verified scope keeps the one connection (`private_io::records`), which locks the
 /// file for itself: WAL then needs no shared memory, which an encrypted view may not map.
 pub(crate) struct Records {
-    path: PathBuf,
-    /// None once its scope closed, and while a log that broke can't be mended (`on`).
+    /// None once its scope closed.
     connection: Mutex<Option<Connection>>,
-    closed: AtomicBool,
     durable: Durable,
 }
 
 impl Records {
     pub(crate) fn open(area: &Path) -> io::Result<Self> {
         let path = area.join("objects.sqlite3");
-        let durable = Durable::on_disk(path.clone());
-        Ok(Self { connection: Mutex::new(Some(Self::connect(&path, &durable)?)), path, closed: AtomicBool::new(false), durable })
-    }
-
-    /// Opens the database, which nothing has open, put right first if the end of its log can't be read (cl-1527).
-    fn connect(path: &Path, durable: &Durable) -> io::Result<Connection> {
-        if let Some(kept) = sealed::mend(path)? {
-            tracing::warn!("the end of a project's object bookkeeping couldn't be read, so it goes on from the last whole write before it; that log is kept: {}", kept.display());
-        }
-        durable.reset_dir_sync();
-        let mut connection = sealed::open(path, OpenFlags::default()).map_err(failed)?;
+        let mut connection = sealed::open(&path, OpenFlags::default()).map_err(failed)?;
+        let durable = Durable::on_disk(path);
         connection
             .busy_timeout(std::time::Duration::from_secs(30))
             .map_err(failed)?;
@@ -75,8 +61,8 @@ impl Records {
             .map_err(failed)?;
         connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
-        crate::private_journal::adopt_files(&mut connection, path.parent().expect("it is in its area"))?;
-        Ok(connection)
+        crate::private_journal::adopt_files(&mut connection, area)?;
+        Ok(Self { connection: Mutex::new(Some(connection)), durable })
     }
 
     /// Leaves its file no room to grow, or gives it room again.
@@ -93,7 +79,6 @@ impl Records {
     pub(crate) fn close(&self) -> io::Result<()> {
         let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         let flushed = self.durable.wait(self.durable.committed());
-        self.closed.store(true, Ordering::Release);
         *connection = None;
         flushed
     }
@@ -105,20 +90,10 @@ pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connecti
     let records = crate::private_io::records(scope)?;
     let (done, commit) = {
         let mut open = records.connection.lock().unwrap_or_else(|e| e.into_inner());
-        if records.closed.load(Ordering::Acquire) {
-            return Err(io::Error::other("the project is closed"));
-        }
-        if open.is_none() || sealed::failed(&records.path) {
-            *open = None;
-            *open = Some(Records::connect(&records.path, &records.durable).map_err(|error| crate::journal::not_written(&error))?);
-        }
-        let connection = open.as_mut().expect("opened");
+        let connection = open.as_mut().ok_or_else(|| io::Error::other("the project is closed"))?;
         let before = connection.total_changes();
         let done = work(connection);
-        let commit = (connection.total_changes() != before).then(|| records.durable.committed());
-        // It's mended before the next try, which may go through.
-        let done = if sealed::failed(&records.path) { done.map_err(|error| crate::journal::not_written(&error)) } else { done };
-        (done, commit)
+        (done, (connection.total_changes() != before).then(|| records.durable.committed()))
     };
     let done = done?;
     if let Some(commit) = commit {

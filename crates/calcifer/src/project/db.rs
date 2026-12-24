@@ -190,7 +190,7 @@ fn json<T: serde::Serialize>(value: &T) -> String {
 }
 
 /// How long a write waits on another program's write lock before it's `file_held`.
-pub(super) const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A connection to `path` that waits `WAIT` on another's lock, as every one to a project.db does (cl-885: rusqlite's own 5 s wait
 /// refused a run while the project's last connection checkpointed its WAL as it closed).
@@ -199,6 +199,11 @@ pub(crate) fn connect(path: &Path, read_only: bool) -> Result<Connection, Error>
         true => rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         false => rusqlite::OpenFlags::default() & !rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
     };
+    // A power loss as a project's first open gives it its WAL leaves a rollback journal. SQLite lets no read-only connection put the
+    // database back from it, and every open begins with one (cl-1532).
+    if read_only && path.with_extension("db-journal").exists() {
+        connect(path, false)?.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(())).map_err(|error| sql(path, error))?;
+    }
     let conn = platform::durable::sealed::open(path, flags).map_err(|error| sql(path, error))?;
     conn.busy_timeout(WAIT).map_err(|error| sql(path, error))?;
     Ok(conn)
