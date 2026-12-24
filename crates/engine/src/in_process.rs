@@ -722,8 +722,8 @@ impl InProcessHost {
                         move || stop_service.stop(),
                         move || {
                             let has_pairing = pairing_for_idle.has_active();
-                            let authorized = crate::machine::grant::authorized(&home_for_idle);
-                            if !has_pairing && !authorized {
+                            let shared = !crate::machine::grant::unshared(&home_for_idle);
+                            if !has_pairing && !shared {
                                 close_remote_listener_if_unused(
                                     &home_for_idle,
                                     &pairing_for_idle,
@@ -734,7 +734,7 @@ impl InProcessHost {
                             }
                             let swapped = crate::machine::binary::launch()
                                 .is_some_and(|launch| launch.swapped());
-                            (authorized || warm.keeps_warm() || has_pairing) && !swapped
+                            (shared || warm.keeps_warm() || has_pairing) && !swapped
                         },
                         move || {
                             if let Some(callback) = on_idle_stop {
@@ -861,9 +861,10 @@ impl InProcessHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let has_pairing = live.identity.pairing.has_active();
-        let authorized = crate::machine::grant::authorized(&self.home);
-        let want_listener = has_pairing || authorized;
-        if !want_listener {
+        if !has_pairing && !crate::machine::grant::authorized(&self.home) {
+            if !crate::machine::grant::unshared(&self.home) {
+                return Ok(());
+            }
             if let Some(handle) = remote.take() {
                 handle.abort();
             }
@@ -914,7 +915,7 @@ impl InProcessHost {
                 Ok(offer) => offer,
                 Err(err) => {
                     let still_needed = live.identity.pairing.has_active()
-                        || crate::machine::grant::authorized(&self.home);
+                        || !crate::machine::grant::unshared(&self.home);
                     if !still_needed {
                         if let Some(handle) = remote.take() {
                             handle.abort();
@@ -1115,9 +1116,9 @@ fn close_remote_listener_if_unused(
     reach_addresses: &std::sync::RwLock<Vec<String>>,
 ) -> bool {
     let mut remote = remote_listener.lock().unwrap_or_else(|e| e.into_inner());
-    // Check `has_active()` BEFORE `authorized(home)`: `claim` writes `peers.json` before removing
+    // Check `has_active()` BEFORE `unshared(home)`: `claim` writes `peers.json` before removing
     // the active offer, so checking in this order never observes a transient false-false gap.
-    if pairing.has_active() || crate::machine::grant::authorized(home) {
+    if pairing.has_active() || !crate::machine::grant::unshared(home) {
         return false;
     }
     let had = remote
@@ -3658,6 +3659,14 @@ mod tests {
             host_b.live().is_some_and(|l| l.identity.pairing.has_active()),
             host_b.is_stopped(),
         );
+
+        // A paired computer keeps its connection while the list of them can't be read.
+        let peers = crate::machine::grant::peers_file(&home_b);
+        let kept = std::fs::read(&peers).unwrap();
+        std::fs::write(&peers, b"[{").unwrap();
+        host_b.sync_remote_listener().unwrap();
+        assert!(host_b.reach().is_some(), "an unreadable list must not close the remote listener");
+        std::fs::write(&peers, kept).unwrap();
 
         assert!(host_b.unshare("peer-a-2").unwrap());
         assert!(
