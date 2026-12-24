@@ -58,6 +58,7 @@ impl Authority {
         let actor = VerifiedActor {
             public_key: signer.actor_bytes(),
             owner: self.keys.granted(&signer),
+            owns_machine: self.keys.owns(&signer.actor_bytes()),
         };
         Ok((grant, actor))
     }
@@ -412,4 +413,6 @@ pub(crate) struct VerifiedActor {
     /// A key the grant names: on a rental its owner's (each device the account signed in on, and
     /// the order's own key), so it reads every run on the machine, whichever of them sent it.
     pub owner: bool,
+    /// The machine owner's key (`Keys::owns`), never a paired peer's: what's kept for the owner alone asks this.
+    pub owns_machine: bool,
 }

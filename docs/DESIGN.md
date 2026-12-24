@@ -48,6 +48,7 @@ This document is the single authoritative architectural reference for Cozy Creat
 Cozy Creator ships as a **single native Rust binary (`cozy`)** combining:
 - **CLI & Studio Frontend (`crates/cli`, `crates/calcifer`, `web/app`):** Command-line interface, local HTTP/SSE studio server, embedded React + PixiJS canvas UI, and encrypted local project storage (`crates/project-vault`, `crates/project-mount`).
 - **Zero-CUDA Machine Control Plane (`crates/engine`, `crates/tensorfs`):** Deterministic multi-GPU scheduler, single-writer checkpoint store, remote control-plane API, and peer/rental lifecycle manager.
+  - **A paired peer is not the machine's owner:** a run is given Hugging Face and Civitai tokens only on the account's own machines, and only a machine's owner may write its `local/` models or upload them. A peer uploads an import only if its source serves it to that peer.
 - **Strassen v1 Native Inference Stack (`crates/strassen`, `crates/strassen-kernels`, `crates/strassen-model`, `crates/models/*`, `crates/cozy-runtime`):** Zero-Python, zero-PyTorch, zero-Triton GPU execution stack targeting NVIDIA CUDA (`sm_80`–`sm_121`) and Apple Silicon Metal (`apple7`–`apple9+`).
 
 ```text
