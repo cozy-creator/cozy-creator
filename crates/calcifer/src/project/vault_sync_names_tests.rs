@@ -208,7 +208,6 @@ async fn a_mention_keeps_its_box_whoever_merges() {
             assert_eq!(boxed(&c, &shot(whose)).1, format!("{whose} <{name}>"), "{merge}");
         }
         assert!(read_boxes(&c)["one"].starts_with("look at <hero>"), "{merge}: {}", read_boxes(&c)["one"]);
-        println!("{merge}: {:?}", opened(&c).conflicts);
         // Those that merge the same changes at once write one change: no two values of a name are left for the person to choose from.
         assert!(!["both at once", "three at once"].contains(&merge) || opened(&c).conflicts.is_empty(), "{merge}: {:?}", opened(&c).conflicts);
     }
