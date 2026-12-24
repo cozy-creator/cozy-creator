@@ -36,6 +36,7 @@ pub(crate) mod journal;
 pub(crate) mod key;
 pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
+mod media_refs;
 mod view;
 pub(crate) mod model;
 mod migrate;
@@ -2550,6 +2551,7 @@ fn orphans(doc: &Doc, folder: &Folder, lock: &Lock) -> Vec<Orphan> {
 fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     let mut kept: BTreeSet<String> = lock.named(|key| doc.find(key).is_some()).into_iter().map(str::to_owned).collect();
     kept.extend(doc.assets.iter().filter_map(|asset| asset.pin.clone()));
+    media_refs::retain(doc, lock, &mut kept);
     let clips = lock.assets.iter().filter(|(key, _)| doc.find(key).is_some()).flat_map(|(_, held)| &held.versions).flat_map(|version| &version.clips);
     kept.extend(clips.filter_map(|clip| clip.sha256.clone()));
     for (key, numbers) in doc.versions_named() {

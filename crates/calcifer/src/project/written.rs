@@ -354,8 +354,15 @@ pub(crate) enum Start {
 /// Renames affect authored references only. A label like `<image1>` inside Enhanced
 /// identifies a position in the model's inputs, independent of the asset's name.
 pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
-    if key != ENHANCED {
-        mentions_renamed(value, renamed);
+    match key {
+        ENHANCED => {}
+        "storyboard" if value.get("shots").is_some_and(Value::is_array) => {}
+        "character" if value.get("looks").is_some_and(Value::is_array) => {
+            if let Some(raws) = value.get_mut("raws") {
+                mentions_renamed(raws, renamed);
+            }
+        }
+        _ => mentions_renamed(value, renamed),
     }
 }
 

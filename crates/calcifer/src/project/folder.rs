@@ -3209,7 +3209,10 @@ impl Folder {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
-            let named = lock.recorded();
+            let mut named = lock.recorded();
+            if sha256s.iter().any(|digest| !named.contains(digest)) {
+                super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
+            }
             let unused: Vec<String> = sha256s.iter().filter(|sha256| !named.contains(sha256.as_str())).cloned().collect();
             if unused.is_empty() {
                 return Ok(vec![]);
