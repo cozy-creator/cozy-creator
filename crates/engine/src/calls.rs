@@ -581,7 +581,9 @@ impl Calls {
         spool: &Path,
     ) -> Caller {
         let key = self.run_key(&record.id);
-        let callables = invocables(&held.record, &record.invocation.module, document).1;
+        let callables = invocables_for(
+            &held.record, &record.invocation.module, document, Some(&record.invocation.entrypoint),
+        ).1;
         let allow_untyped_calls = match held.record.native_executor.as_ref() {
             Some(
                 crate::native_executor::NativeExecutor::Strassen { .. }
@@ -1347,10 +1349,57 @@ fn pure_callables(generation: &crate::catalog::Generation) -> std::collections::
 /// None names an export owned by different Apps: only that call is refused.
 type Callee = (String, String, Option<String>, Option<String>);
 type Callables = HashMap<(String, String), Option<Callee>>;
+
+/// Cross-package authority comes only from the *compiled* caller's declarations.
+/// Neither an installation card nor a guest-provided module name can add a target.
+/// The Start interface lists the union; each run gets only its entrypoint's subset.
+pub(crate) fn declared_children(
+    package: &str,
+    caller: Option<&str>,
+) -> std::collections::BTreeSet<(&'static str, &'static str)> {
+    let mut targets = std::collections::BTreeSet::new();
+    let Some(parent) = api::builtins::find(package).filter(|p| p.package == package && p.servable().is_ok()) else {
+        return targets;
+    };
+    for entry in parent.spec.entrypoints.iter().filter(|ep| caller.is_none_or(|name| ep.name == name)) {
+        for call in entry.calls {
+            let Some(child) = api::builtins::find(call.package) else { continue };
+            if child.application == parent.application || child.servable().is_err() {
+                continue;
+            }
+            if child.spec.entrypoints.iter().any(|ep| ep.name == call.function && !ep.internal) {
+                targets.insert((child.application, call.function));
+            }
+        }
+    }
+    targets
+}
+
+pub(crate) fn native_children(
+    generation: &crate::catalog::Generation,
+    caller: Option<&str>,
+) -> std::collections::BTreeSet<(&'static str, &'static str)> {
+    if generation.native_executor.as_ref().is_some_and(|executor| !executor.is_wasm())
+        && api::builtins::find(&generation.package).is_some_and(|p| p.application == generation.application)
+    {
+        declared_children(&generation.package, caller)
+    } else {
+        Default::default()
+    }
+}
 fn invocables(
     generation: &crate::catalog::Generation,
     application: &str,
     own: &Value,
+) -> (Vec<CallInterface>, Callables) {
+    invocables_for(generation, application, own, None)
+}
+
+fn invocables_for(
+    generation: &crate::catalog::Generation,
+    application: &str,
+    own: &Value,
+    caller: Option<&str>,
 ) -> (Vec<CallInterface>, Callables) {
     let mut rows = vec![];
     let mut callables: Callables = HashMap::new();
@@ -1358,9 +1407,11 @@ fn invocables(
         .native_executor
         .as_ref()
         .is_some_and(crate::native_executor::NativeExecutor::is_wasm);
-    let wasm_builtins: Vec<(String, Value)> = if is_wasm {
+    let native = native_children(generation, caller);
+    let builtins: Vec<(String, Value)> = if is_wasm || !native.is_empty() {
         api::builtins::all()
             .iter()
+            .filter(|b| is_wasm || native.iter().any(|(app, _)| *app == b.application))
             .map(|b| (b.application.to_owned(), b.interface_value()))
             .collect()
     } else {
@@ -1368,17 +1419,15 @@ fn invocables(
     };
     // Sandboxed `.wasm` generations may ONLY call public built-in Strassen/LLM packages —
     // never themselves or arbitrary sibling callees — preventing self-recursion / call bombs.
-    let apps: Vec<(&str, &Value, bool)> = if is_wasm {
-        wasm_builtins
-            .iter()
-            .map(|(app, iface)| (app.as_str(), iface, true))
-            .collect()
+    let mut apps: Vec<(&str, &Value, bool)> = if is_wasm {
+        vec![]
     } else {
         vec![
             (application, own, false),
             (generation.application.as_str(), &generation.interface, false),
         ]
     };
+    apps.extend(builtins.iter().map(|(app, iface)| (app.as_str(), iface, true)));
     let mut runtime_registry: Option<Option<Arc<api::registry::Registry>>> = None;
     for (owner, interface, builtin) in apps {
         let own = !is_wasm && owner == application;
@@ -1397,7 +1446,8 @@ fn invocables(
                 continue;
             };
             // Another package's internal callable is its own business.
-            if !own && api::interface::internal(entry) {
+            if (!own && api::interface::internal(entry))
+                || (builtin && !is_wasm && !native.contains(&(owner, name))) {
                 continue;
             }
             let files = api::interface::files_parameter(entry).map(String::from);

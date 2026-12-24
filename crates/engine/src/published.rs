@@ -2686,6 +2686,15 @@ pub(crate) fn promote_native_parent_entrypoint_models(package: &str, interface: 
             .and_then(Value::as_array)
             .is_some_and(|c| !c.is_empty());
         let is_cpu = api::interface::cpu(entry);
+        // A weightless orchestrator runs its declared public operations as real
+        // child requests. Hoisting the children's models here would turn that
+        // parent into a GPU job and load all of their weights twice. Legacy
+        // wrappers over internal segments still require slot promotion.
+        if is_cpu && existing_models.is_empty() && has_calls
+            && !crate::calls::declared_children(package, Some(&parent_name)).is_empty()
+        {
+            continue;
+        }
         // Promote onto CPU-orchestrated parents (`accelerator: false`) with `calls` even when they
         // already declare optional/`weights: true` slots (e.g. `_/moss-image/generate`,
         // `_/moss-image/image`, `_/minimax-h3/edit`), as well as any non-internal parent with no

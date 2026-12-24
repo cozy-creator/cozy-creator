@@ -2526,7 +2526,7 @@ impl Runs {
             ));
         }
         let spec =
-            self.child_spec(&actor, &parent.id, application, entrypoint, input, inputs, intent, &passed)?;
+            self.child_spec(&actor, parent, application, entrypoint, input, inputs, intent, &passed)?;
         self.submit(&actor, request, spec)
     }
 
@@ -2549,7 +2549,7 @@ impl Runs {
     fn child_spec(
         &self,
         actor: &str,
-        parent: &str,
+        caller_run: &Execution,
         application: &str,
         entrypoint: &str,
         input: Value,
@@ -2557,6 +2557,7 @@ impl Runs {
         digest: &str,
         passed: &[stored::ModelChoice],
     ) -> Result<Spec, Refused> {
+        let parent = caller_run.id.as_str();
         let parent_key = self.service.engine.run_key(parent);
         let context = self.contexts.lock().unwrap().get(&parent_key).cloned().ok_or_else(|| {
             refused("child_call_refused", "The parent run's setup context is no longer available. Retry the run.")
@@ -2564,20 +2565,22 @@ impl Runs {
         let installed_parent = self.service.engine.installation(actor, &context.installation)?
             .ok_or_else(|| refused("child_call_refused", "The parent run's package installation is no longer available. Retry the run."))?;
         let caller = installed_parent.package.clone();
-        let parent_is_wasm = self
-            .service
-            .catalog
-            .record(&installed_parent.generation)
-            .ok()
-            .and_then(|rec| rec.native_executor)
-            .is_some_and(|native| native.is_wasm());
-        let (installed, child_source, child_application) = if parent_is_wasm {
+        let generation = self.service.catalog.record(&installed_parent.generation)?;
+        let parent_is_wasm = generation.native_executor.as_ref().is_some_and(|e| e.is_wasm());
+        let external = !application.is_empty() && generation.application != application;
+        let (installed, child_source, child_application) = if parent_is_wasm || external {
+            if !parent_is_wasm && (generation.package != caller_run.invocation.package
+                || !crate::calls::native_children(&generation, Some(&caller_run.invocation.entrypoint))
+                    .contains(&(application, entrypoint)))
+            {
+                return Err(refused("child_undeclared", format!("{application}/{entrypoint} is not a declared public child of {caller}")));
+            }
             // Sandboxed `.wasm` parents may ONLY invoke registered built-in Strassen/LLM packages,
             // never themselves or arbitrary installations.
             let builtin = api::builtins::find_by_application(application).ok_or_else(|| {
                 refused(
                     "child_undeclared",
-                    format!("sandboxed wasm package may only call built-in packages, not {application}"),
+                    format!("cross-package calls may only target built-in packages, not {application}"),
                 )
             })?;
             let iface_bytes = serde_json::to_vec(&builtin.interface_value()).map_err(io::Error::other)?;
@@ -2589,7 +2592,7 @@ impl Runs {
             };
             let src = Source::Release {
                 package: builtin.package.to_owned(),
-                release: String::new(),
+                release: if parent_is_wasm { String::new() } else { builtin.release.to_owned() },
                 digest: String::new(),
                 card: String::new(),
             };
@@ -2681,7 +2684,7 @@ impl Runs {
             return crate::private_io::within(scope, || self.prefetch(parent, application, entrypoint, passed));
         }
         let actor = parent.submission.as_ref().map(|s| s.actor.clone()).unwrap_or_default();
-        let spec = self.child_spec(&actor, &parent.id, application, entrypoint,
+        let spec = self.child_spec(&actor, parent, application, entrypoint,
             json!({}), vec![], "", &passed)?;
         let Some(gpu) = self.service.gpu() else {
             return Ok(());
