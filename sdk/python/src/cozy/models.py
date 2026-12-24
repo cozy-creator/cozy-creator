@@ -2532,10 +2532,18 @@ class Qwen3AskPromptsItem(TypedDict, total=False):
     videos: Sequence[MediaInput]
 
 
+class Qwen3AskMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen3AskMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: str
     thinking: str
+    calls: Sequence[Qwen3AskMessagesItemCallsItem]
+    call: str
     images: Sequence[MediaInput]
     videos: Sequence[MediaInput]
 
@@ -2564,6 +2572,7 @@ class Qwen3AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2592,10 +2601,18 @@ class Qwen3QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen3WriteMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen3WriteMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: PromptInput
     thinking: str
+    calls: Sequence[Qwen3WriteMessagesItemCallsItem]
+    call: str
 
 
 class Qwen3WriteRequest(TypedDict, total=False):
@@ -2613,6 +2630,7 @@ class Qwen3WriteRequest(TypedDict, total=False):
     presence_penalty: float | None
     seed: int | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2622,10 +2640,18 @@ class Qwen35AskPromptsItem(TypedDict, total=False):
     videos: Sequence[MediaInput]
 
 
+class Qwen35AskMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen35AskMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: str
     thinking: str
+    calls: Sequence[Qwen35AskMessagesItemCallsItem]
+    call: str
     images: Sequence[MediaInput]
     videos: Sequence[MediaInput]
 
@@ -2654,6 +2680,7 @@ class Qwen35AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2696,10 +2723,18 @@ class Qwen35QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen35WriteMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen35WriteMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: PromptInput
     thinking: str
+    calls: Sequence[Qwen35WriteMessagesItemCallsItem]
+    call: str
 
 
 class Qwen35WriteRequest(TypedDict, total=False):
@@ -2716,6 +2751,7 @@ class Qwen35WriteRequest(TypedDict, total=False):
     presence_penalty: float | None
     seed: int | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2804,10 +2840,18 @@ class Qwen4AskPromptsItem(TypedDict, total=False):
     videos: Sequence[MediaInput]
 
 
+class Qwen4AskMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen4AskMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: str
     thinking: str
+    calls: Sequence[Qwen4AskMessagesItemCallsItem]
+    call: str
     images: Sequence[MediaInput]
     videos: Sequence[MediaInput]
 
@@ -2836,6 +2880,7 @@ class Qwen4AskRequest(TypedDict, total=False):
     max_edge: int | None
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -2878,10 +2923,18 @@ class Qwen4QuantizeRequest(TypedDict, total=False):
     recipe: str
 
 
+class Qwen4WriteMessagesItemCallsItem(TypedDict, total=False):
+    id: str
+    name: str
+    arguments: str
+
+
 class Qwen4WriteMessagesItem(TypedDict, total=False):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     text: PromptInput
     thinking: str
+    calls: Sequence[Qwen4WriteMessagesItemCallsItem]
+    call: str
 
 
 class Qwen4WriteRequest(TypedDict, total=False):
@@ -2898,6 +2951,7 @@ class Qwen4WriteRequest(TypedDict, total=False):
     presence_penalty: float | None
     seed: int | None
     schema: Mapping[str, JsonValue] | None
+    tools: Mapping[str, JsonValue] | None
     draft_policy: str | None
 
 
@@ -6564,6 +6618,7 @@ __all__: list[str] = [
     "QWEN_IMAGE_2_QUANTIZE",
     "QWEN_IMAGE_2_UPSCALE",
     "Qwen35AskMessagesItem",
+    "Qwen35AskMessagesItemCallsItem",
     "Qwen35AskPromptsItem",
     "Qwen35AskRequest",
     "Qwen35CaptionPromptsItem",
@@ -6571,6 +6626,7 @@ __all__: list[str] = [
     "Qwen35Models",
     "Qwen35QuantizeRequest",
     "Qwen35WriteMessagesItem",
+    "Qwen35WriteMessagesItemCallsItem",
     "Qwen35WriteRequest",
     "Qwen36AskPromptsItem",
     "Qwen36AskRequest",
@@ -6580,14 +6636,17 @@ __all__: list[str] = [
     "Qwen36QuantizeRequest",
     "Qwen36WriteRequest",
     "Qwen3AskMessagesItem",
+    "Qwen3AskMessagesItemCallsItem",
     "Qwen3AskPromptsItem",
     "Qwen3AskRequest",
     "Qwen3CaptionRequest",
     "Qwen3Models",
     "Qwen3QuantizeRequest",
     "Qwen3WriteMessagesItem",
+    "Qwen3WriteMessagesItemCallsItem",
     "Qwen3WriteRequest",
     "Qwen4AskMessagesItem",
+    "Qwen4AskMessagesItemCallsItem",
     "Qwen4AskPromptsItem",
     "Qwen4AskRequest",
     "Qwen4CaptionPromptsItem",
@@ -6595,6 +6654,7 @@ __all__: list[str] = [
     "Qwen4Models",
     "Qwen4QuantizeRequest",
     "Qwen4WriteMessagesItem",
+    "Qwen4WriteMessagesItemCallsItem",
     "Qwen4WriteRequest",
     "QwenImage2GenerateEditFrame",
     "QwenImage2GenerateRequest",

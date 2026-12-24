@@ -543,6 +543,11 @@ export type Call = { run: string, index: number, function: string, label?: strin
 memo_basis?: string, };
 
 /**
+ * A function a chat's answer calls, its `arguments` as JSON. Cozy runs none: who asked does, and says what it returned.
+ */
+export type Called = { id: string, name: string, arguments: string, };
+
+/**
  * `GET /v1/projects/{id}/canvas`: each element's row, by name. A name with no row isn't listed, and the page places it.
  */
 export type Canvas = {
@@ -879,7 +884,7 @@ line: string, rent: RentFor, };
 /**
  * The control a box draws for a field.
  */
-export type FieldType = "words" | "prompt" | "toggle" | "number" | "choice" | "shape" | "slot" | "group" | "seed" | "timeline";
+export type FieldType = "words" | "prompt" | "toggle" | "number" | "choice" | "shape" | "slot" | "group" | "seed" | "timeline" | "mapping";
 
 /**
  * One attached file: `name` is an input's field path (`image`, `frames.0`) or a label, absent for
@@ -2714,7 +2719,11 @@ export type Question = { text: string,
 /**
  * Its text is longer than a read of the project says: this is how it begins, and its version's `fields` hold all of it.
  */
-cut?: boolean, files?: Array<string>, };
+cut?: boolean, files?: Array<string>,
+/**
+ * What the calls of the answer it goes on from returned.
+ */
+returned?: Array<Returned>, };
 
 /**
  * One thing a project has to do: running, with its run's number once it has one, else queued.
@@ -3099,6 +3108,11 @@ replayed_reasoning?: number | null,
 why: string, };
 
 /**
+ * What the call of id `call` returned.
+ */
+export type Returned = { call: string, output: string, };
+
+/**
  * One run as Calcifer holds it.
  */
 export type Run = {
@@ -3414,6 +3428,10 @@ pickup?: Pickup | null,
  * What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
  */
 question?: string | null,
+/**
+ * What each function the answer in `pickup` called returned: the model goes on from there, `question` or none.
+ */
+returned?: Array<Returned>,
 /**
  * Explicit per-take seeds (`cozy render --seed A,B,C`), overriding any seed saved on the node.
  */
@@ -4157,6 +4175,10 @@ asked?: Question | null,
  * A chat's: the id of the answer it goes on from. None: it opens a conversation.
  */
 after?: string | null,
+/**
+ * A chat's: the functions its answer calls.
+ */
+calls?: Array<Called>,
 /**
  * The machine keeping its latents, when one does: the box warns before a pickup if that machine is gone.
  */

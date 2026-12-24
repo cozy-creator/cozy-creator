@@ -1021,7 +1021,7 @@ fn m1_prefix_cache_full_hit_dropped_thinking_miss_and_fork_cow_isolation() {
                 Turn::Assistant(&a1),
                 Turn::Tool {
                     id: "t1",
-                    content: "ok",
+                    content: &[UserPart::Text("ok")],
                 },
             ];
             let p1 = req.template(

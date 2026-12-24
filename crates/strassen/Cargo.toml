@@ -23,7 +23,7 @@ cozy-inputs-derive.workspace = true
 cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 strassen-kernels = { workspace = true, default-features = false }
 strassen-media = { workspace = true, default-features = false }
 tensorfs = { workspace = true, default-features = false }

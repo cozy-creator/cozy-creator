@@ -753,7 +753,7 @@ fn format_param_ranges(fields: &[CatalogToolField], full_fields: Option<&[ToolFi
     for f in fields {
         if matches!(
             f.ty,
-            FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group
+            FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group | FieldType::Mapping
         ) || matches!(
             f.field.as_str(),
             "prompt" | "negative_prompt" | "seed"
@@ -1147,7 +1147,7 @@ fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {
         f.field == key
             && !matches!(
                 f.ty,
-                FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group
+                FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group | FieldType::Mapping
             )
     })
 }
@@ -1227,7 +1227,7 @@ fn sanitize_param_value(
             }
         }
         FieldType::Words => val.as_str().map(|s| Value::String(s.to_owned())),
-        FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group => None,
+        FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group | FieldType::Mapping => None,
     }
 }
 
