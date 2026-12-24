@@ -1,10 +1,10 @@
 //! Lock-free, CUDA-graph-accurate runtime kernel & graph dispatch telemetry (`strassen::telemetry`).
 //!
 //! Records every actual GPU attention backend launch, exact-layer override, cuDNN/policy fallback,
-//! GEMM backend dispatch, and `StepGraph` warmup/capture/replay/invalidation/fallback event using
+//! GEMM backend dispatch, and graph warmup/capture/replay/invalidation/fallback event using
 //! relaxed atomics so steady-state execution incurs zero locks and zero heap allocations.
 //!
-//! Captured `StepGraph` entries record the exact delta of attention and GEMM dispatches executed
+//! Captured graphs record the exact delta of attention and GEMM dispatches executed
 //! during stream capture and credit them back on every `CUgraphExec` replay so telemetry stays
 //! accurate even when 98% of steps replay captured CUDA graphs.
 
@@ -57,7 +57,7 @@ pub struct DispatchSnapshot {
     pub gemm_cublas_bf16: u64,
     pub gemm_cublas_fp16: u64,
     pub gemm_cublas_f32: u64,
-    // StepGraph lifecycle events
+    // Graph lifecycle events
     pub graph_warmups: u64,
     pub graph_captures: u64,
     pub graph_replays: u64,
@@ -78,144 +78,6 @@ pub struct DispatchSnapshot {
     /// Stage-2 planned vendor/SDPA kernel counts bound to the active invocation (`B1`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub planned_kernel_counts: BTreeMap<String, usize>,
-}
-
-/// Subset of `DispatchSnapshot` representing GPU kernels inside a captured `StepGraph`
-/// (credited back on every graph replay).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct CapturedKernelOps {
-    pub attn_cudnn9: u64,
-    pub attn_cudnn9_gqa: u64,
-    pub attn_cudnn9_causal: u64,
-    pub attn_cudnn9_fallback_fa2: u64,
-    pub attn_fa2_mma: u64,
-    pub attn_fa2_causal_d128: u64,
-    pub attn_fa2_fp16: u64,
-    pub attn_fa2_scalar: u64,
-    pub attn_tiled_single_head: u64,
-    pub attn_conv_vae_sdpa: u64,
-    pub attn_int8_dense: u64,
-    pub attn_sage2_fp8: u64,
-    pub attn_fp8_dense: u64,
-    pub attn_sol_int8: u64,
-    pub attn_sol_wgmma: u64,
-    pub attn_sol_fp8: u64,
-    pub attn_na3d: u64,
-    pub attn_exact_layer_overrides: u64,
-    pub attn_prefix_exact_calls: u64,
-    pub attn_policy_fallbacks: u64,
-    pub gemm_int8_mma_sync: u64,
-    pub gemm_int8_tma_wgmma: u64,
-    pub gemm_int8_tma_tcgen05: u64,
-    pub gemm_int8_gemv: u64,
-    pub gemm_fp8_rowwise_tma: u64,
-    pub gemm_fp8_rowwise_mma: u64,
-    pub gemm_fp8_rowwise_cublas: u64,
-    pub gemm_fp8_tensorwise: u64,
-    pub gemm_svdq_nvfp4: u64,
-    pub gemm_nvfp4: u64,
-    pub gemm_w4a8_fused: u64,
-    pub gemm_cublas_bf16: u64,
-    pub gemm_cublas_fp16: u64,
-    pub gemm_cublas_f32: u64,
-}
-
-impl CapturedKernelOps {
-    pub(crate) fn from_delta(before: DispatchSnapshot, after: DispatchSnapshot) -> Self {
-        let d = after.saturating_sub(before);
-        Self {
-            attn_cudnn9: d.attn_cudnn9,
-            attn_cudnn9_gqa: d.attn_cudnn9_gqa,
-            attn_cudnn9_causal: d.attn_cudnn9_causal,
-            attn_cudnn9_fallback_fa2: d.attn_cudnn9_fallback_fa2,
-            attn_fa2_mma: d.attn_fa2_mma,
-            attn_fa2_causal_d128: d.attn_fa2_causal_d128,
-            attn_fa2_fp16: d.attn_fa2_fp16,
-            attn_fa2_scalar: d.attn_fa2_scalar,
-            attn_tiled_single_head: d.attn_tiled_single_head,
-            attn_conv_vae_sdpa: d.attn_conv_vae_sdpa,
-            attn_int8_dense: d.attn_int8_dense,
-            attn_sage2_fp8: d.attn_sage2_fp8,
-            attn_fp8_dense: d.attn_fp8_dense,
-            attn_sol_int8: d.attn_sol_int8,
-            attn_sol_wgmma: d.attn_sol_wgmma,
-            attn_sol_fp8: d.attn_sol_fp8,
-            attn_na3d: d.attn_na3d,
-            attn_exact_layer_overrides: d.attn_exact_layer_overrides,
-            attn_prefix_exact_calls: d.attn_prefix_exact_calls,
-            attn_policy_fallbacks: d.attn_policy_fallbacks,
-            gemm_int8_mma_sync: d.gemm_int8_mma_sync,
-            gemm_int8_tma_wgmma: d.gemm_int8_tma_wgmma,
-            gemm_int8_tma_tcgen05: d.gemm_int8_tma_tcgen05,
-            gemm_int8_gemv: d.gemm_int8_gemv,
-            gemm_fp8_rowwise_tma: d.gemm_fp8_rowwise_tma,
-            gemm_fp8_rowwise_mma: d.gemm_fp8_rowwise_mma,
-            gemm_fp8_rowwise_cublas: d.gemm_fp8_rowwise_cublas,
-            gemm_fp8_tensorwise: d.gemm_fp8_tensorwise,
-            gemm_svdq_nvfp4: d.gemm_svdq_nvfp4,
-            gemm_nvfp4: d.gemm_nvfp4,
-            gemm_w4a8_fused: d.gemm_w4a8_fused,
-            gemm_cublas_bf16: d.gemm_cublas_bf16,
-            gemm_cublas_fp16: d.gemm_cublas_fp16,
-            gemm_cublas_f32: d.gemm_cublas_f32,
-        }
-    }
-
-    pub(crate) fn credit_replay(&self) {
-        self.credit_to(&GLOBAL);
-        ACTIVE_SCOPE.with(|cell| {
-            if let Some(ref scope) = *cell.borrow() {
-                self.credit_to(scope);
-            }
-        });
-    }
-
-    fn credit_to(&self, target: &AtomicCounters) {
-        macro_rules! add_if_nz {
-            ($atomic:expr, $val:expr) => {
-                if $val > 0 {
-                    $atomic.fetch_add($val, Ordering::Relaxed);
-                }
-            };
-        }
-        add_if_nz!(target.attn_cudnn9, self.attn_cudnn9);
-        add_if_nz!(target.attn_cudnn9_gqa, self.attn_cudnn9_gqa);
-        add_if_nz!(target.attn_cudnn9_causal, self.attn_cudnn9_causal);
-        add_if_nz!(target.attn_cudnn9_fallback_fa2, self.attn_cudnn9_fallback_fa2);
-        add_if_nz!(target.attn_fa2_mma, self.attn_fa2_mma);
-        add_if_nz!(target.attn_fa2_causal_d128, self.attn_fa2_causal_d128);
-        add_if_nz!(target.attn_fa2_fp16, self.attn_fa2_fp16);
-        add_if_nz!(target.attn_fa2_scalar, self.attn_fa2_scalar);
-        add_if_nz!(target.attn_tiled_single_head, self.attn_tiled_single_head);
-        add_if_nz!(target.attn_conv_vae_sdpa, self.attn_conv_vae_sdpa);
-        add_if_nz!(target.attn_int8_dense, self.attn_int8_dense);
-        add_if_nz!(target.attn_sage2_fp8, self.attn_sage2_fp8);
-        add_if_nz!(target.attn_fp8_dense, self.attn_fp8_dense);
-        add_if_nz!(target.attn_sol_int8, self.attn_sol_int8);
-        add_if_nz!(target.attn_sol_wgmma, self.attn_sol_wgmma);
-        add_if_nz!(target.attn_sol_fp8, self.attn_sol_fp8);
-        add_if_nz!(target.attn_na3d, self.attn_na3d);
-        add_if_nz!(
-            target.attn_exact_layer_overrides,
-            self.attn_exact_layer_overrides
-        );
-        add_if_nz!(target.attn_prefix_exact_calls, self.attn_prefix_exact_calls);
-        add_if_nz!(target.attn_policy_fallbacks, self.attn_policy_fallbacks);
-        add_if_nz!(target.gemm_int8_mma_sync, self.gemm_int8_mma_sync);
-        add_if_nz!(target.gemm_int8_tma_wgmma, self.gemm_int8_tma_wgmma);
-        add_if_nz!(target.gemm_int8_tma_tcgen05, self.gemm_int8_tma_tcgen05);
-        add_if_nz!(target.gemm_int8_gemv, self.gemm_int8_gemv);
-        add_if_nz!(target.gemm_fp8_rowwise_tma, self.gemm_fp8_rowwise_tma);
-        add_if_nz!(target.gemm_fp8_rowwise_mma, self.gemm_fp8_rowwise_mma);
-        add_if_nz!(target.gemm_fp8_rowwise_cublas, self.gemm_fp8_rowwise_cublas);
-        add_if_nz!(target.gemm_fp8_tensorwise, self.gemm_fp8_tensorwise);
-        add_if_nz!(target.gemm_svdq_nvfp4, self.gemm_svdq_nvfp4);
-        add_if_nz!(target.gemm_nvfp4, self.gemm_nvfp4);
-        add_if_nz!(target.gemm_w4a8_fused, self.gemm_w4a8_fused);
-        add_if_nz!(target.gemm_cublas_bf16, self.gemm_cublas_bf16);
-        add_if_nz!(target.gemm_cublas_fp16, self.gemm_cublas_fp16);
-        add_if_nz!(target.gemm_cublas_f32, self.gemm_cublas_f32);
-    }
 }
 
 struct AtomicCounters {
@@ -472,16 +334,6 @@ pub fn current_scope() -> Option<TelemetryScopeHandle> {
             .map(|c| TelemetryScopeHandle {
                 counters: Arc::clone(c),
             })
-    })
-}
-
-/// Snapshot the current thread's active telemetry scope when present, falling back to [`GLOBAL`]
-/// when no invocation scope is active (used by `StepGraph` capture deltas so concurrent lanes
-/// never pollute each other's `CapturedKernelOps`).
-pub fn snapshot_current() -> DispatchSnapshot {
-    ACTIVE_SCOPE.with(|cell| match *cell.borrow() {
-        Some(ref scope) => scope.snapshot(),
-        None => GLOBAL.snapshot(),
     })
 }
 
@@ -767,16 +619,6 @@ pub(crate) fn inc_attn_fa2_scalar() {
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]
-pub(crate) fn inc_attn_tiled_single_head() {
-    bump_counter(|c| &c.attn_tiled_single_head, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_attn_conv_vae_sdpa() {
-    bump_counter(|c| &c.attn_conv_vae_sdpa, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
 pub(crate) fn inc_attn_int8_dense() {
     bump_counter(|c| &c.attn_int8_dense, 1);
 }
@@ -810,117 +652,6 @@ pub(crate) fn inc_attn_sol_fp8() {
 
 pub(crate) fn inc_attn_na3d() {
     bump_counter(|c| &c.attn_na3d, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_attn_exact_layer_override() {
-    bump_counter(|c| &c.attn_exact_layer_overrides, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_attn_prefix_exact() {
-    bump_counter(|c| &c.attn_prefix_exact_calls, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_attn_policy_fallback() {
-    bump_counter(|c| &c.attn_policy_fallbacks, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_int8_mma_sync() {
-    bump_counter(|c| &c.gemm_int8_mma_sync, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_int8_tma_wgmma() {
-    bump_counter(|c| &c.gemm_int8_tma_wgmma, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_int8_tma_tcgen05() {
-    bump_counter(|c| &c.gemm_int8_tma_tcgen05, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_int8_gemv() {
-    bump_counter(|c| &c.gemm_int8_gemv, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_fp8_rowwise_tma() {
-    bump_counter(|c| &c.gemm_fp8_rowwise_tma, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_fp8_rowwise_mma() {
-    bump_counter(|c| &c.gemm_fp8_rowwise_mma, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_fp8_rowwise_cublas() {
-    bump_counter(|c| &c.gemm_fp8_rowwise_cublas, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_fp8_tensorwise() {
-    bump_counter(|c| &c.gemm_fp8_tensorwise, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_svdq_nvfp4() {
-    bump_counter(|c| &c.gemm_svdq_nvfp4, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_nvfp4() {
-    bump_counter(|c| &c.gemm_nvfp4, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_w4a8_fused() {
-    bump_counter(|c| &c.gemm_w4a8_fused, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_cublas_bf16() {
-    bump_counter(|c| &c.gemm_cublas_bf16, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_cublas_fp16() {
-    bump_counter(|c| &c.gemm_cublas_fp16, 1);
-}
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[inline]
-pub(crate) fn inc_gemm_cublas_f32() {
-    bump_counter(|c| &c.gemm_cublas_f32, 1);
-}
-#[inline]
-pub(crate) fn inc_graph_warmup() {
-    bump_counter(|c| &c.graph_warmups, 1);
-}
-#[inline]
-pub(crate) fn inc_graph_capture() {
-    bump_counter(|c| &c.graph_captures, 1);
-}
-#[inline]
-pub(crate) fn inc_graph_replay() {
-    bump_counter(|c| &c.graph_replays, 1);
-}
-#[inline]
-pub(crate) fn inc_graph_eager() {
-    bump_counter(|c| &c.graph_eager_runs, 1);
-}
-#[inline]
-pub(crate) fn inc_graph_invalidation(n: u64) {
-    if n > 0 {
-        bump_counter(|c| &c.graph_invalidations, n);
-    }
-}
-#[inline]
-pub(crate) fn inc_graph_capture_fallback() {
-    bump_counter(|c| &c.graph_capture_fallbacks, 1);
 }
 /// Record admitted Stage-2 `planned_kernel_counts` in the active telemetry scope (`B1`).
 pub fn record_planned_kernel_counts(counts: &BTreeMap<String, usize>) {
@@ -960,7 +691,6 @@ mod tests {
         assert_eq!((warm.cudnn_compile_ms(), warm.cudnn_cache_hits, warm.cudnn_compiles), (0.0, 1, 0));
         record_cudnn_compile(12_500, 1, 0, 0); let cold = scope.snapshot();
         assert!((cold.cudnn_compile_ms() - 12.5).abs() < 1e-6 && cold.cudnn_compiles == 1);
-        CapturedKernelOps::from_delta(warm.clone(), cold.clone()).credit_replay();
         let other = std::thread::spawn(|| { let s = enter_scope(); record_cudnn_compile(50_000, 0, 0, 1); s.snapshot() }).join().unwrap();
         assert!((other.cudnn_compile_ms() - 50.0).abs() < 1e-6 && other.cudnn_disk_hits == 1 && scope.snapshot().cudnn_compile_us == cold.cudnn_compile_us);
     }

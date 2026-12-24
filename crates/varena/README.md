@@ -49,7 +49,7 @@ ever calling `cuCtxSynchronize()`:
    plan first (Belady `LoopPlan`, fallback LRU), with active-loop fence pacing before disturbing
    caches.
 3. **`Rung3IdleScratchAndEphemera`:** Trim idle unprotected `ScratchArena` tails and invoke
-   `HookPriority::WarmCache` hooks registered by `cozy-runtime` (`GraphCache`, cuDNN scratch, cuBLAS
+   `HookPriority::WarmCache` hooks registered by `cozy-runtime` (captured graphs, cuDNN scratch, cuBLAS
    workspace, LoRA caches, shared VAE).
 4. **`Rung4FenceWaitAndRetry`:** Wait on individual in-flight retirement fences (quarantining on any
    driver event error) and invoke `HookPriority::LastResort` hooks.

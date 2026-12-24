@@ -8,7 +8,6 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use strassen::WeightLoader;
 use tensorfs::store::Checkpoint;
 
 use crate::error::{ModelError, Result};
@@ -79,7 +78,6 @@ impl std::fmt::Debug for LoadedAdapterSlot {
 #[derive(Clone)]
 pub struct BoundWeightSlot {
     pub name: String,
-    pub loader: Option<Arc<WeightLoader>>,
     pub checkpoint: Option<Arc<Checkpoint>>,
     pub component: Option<String>,
     pub path: Option<PathBuf>,
@@ -89,7 +87,6 @@ impl std::fmt::Debug for BoundWeightSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoundWeightSlot")
             .field("name", &self.name)
-            .field("has_loader", &self.loader.is_some())
             .field("has_checkpoint", &self.checkpoint.is_some())
             .field("component", &self.component)
             .field("path", &self.path)
@@ -119,24 +116,6 @@ impl WeightSlots {
         Self::default()
     }
 
-    /// Attach a live [`WeightLoader`] under `slot_name`.
-    pub fn insert_loader(
-        &mut self,
-        slot_name: impl Into<String>,
-        loader: Arc<WeightLoader>,
-    ) -> &mut Self {
-        let name = slot_name.into();
-        let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
-            name,
-            loader: None,
-            checkpoint: None,
-            component: None,
-            path: None,
-        });
-        entry.loader = Some(loader);
-        self
-    }
-
     /// Attach a live TensorFS [`Checkpoint`] (with optional default component name) under `slot_name`.
     pub fn insert_checkpoint(
         &mut self,
@@ -147,7 +126,6 @@ impl WeightSlots {
         let name = slot_name.into();
         let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
             name,
-            loader: None,
             checkpoint: None,
             component: None,
             path: None,
@@ -201,7 +179,6 @@ impl WeightSlots {
         let name = slot_name.into();
         let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
             name,
-            loader: None,
             checkpoint: None,
             component: None,
             path: None,
@@ -210,7 +187,7 @@ impl WeightSlots {
         self
     }
 
-    /// Attach a host-managed shared sub-model resource (e.g., shared `Flux2Vae` + `Engine`).
+    /// Attach a host-managed shared sub-model resource (e.g. a tokenizer).
     pub fn insert_resource<T: Any + Send + Sync + 'static>(
         &mut self,
         key: impl Into<String>,
@@ -230,18 +207,6 @@ impl WeightSlots {
     /// Whether `slot_name` is bound.
     pub fn has_slot(&self, slot_name: &str) -> bool {
         self.slots.contains_key(slot_name)
-    }
-
-    /// Look up a slot's live [`WeightLoader`].
-    pub fn loader(&self, slot_name: &str) -> Option<&Arc<WeightLoader>> {
-        self.slots.get(slot_name).and_then(|s| s.loader.as_ref())
-    }
-
-    /// Require a slot's live [`WeightLoader`], failing loudly if absent.
-    pub fn require_loader(&self, slot_name: &str) -> Result<&Arc<WeightLoader>> {
-        self.loader(slot_name).ok_or_else(|| {
-            ModelError::Weights(format!("required weight slot `{slot_name}` is not loaded"))
-        })
     }
 
     /// Look up a slot's TensorFS [`Checkpoint`].
@@ -330,36 +295,6 @@ impl WeightSlots {
                     && k.rsplit('.').next().unwrap_or(k.as_str()) == leaf
             })
             .and_then(|(_, v)| v.checkpoint.as_ref().map(|ck| (ck, v.component.as_deref())))
-    }
-}
-
-/// Open the live loader under the host-provided quantization policy.
-pub fn open_component_loader(
-    engine: &Arc<strassen::Engine>,
-    checkpoint: &Arc<Checkpoint>,
-    component: &str,
-    policy: strassen::adapter::QuantPolicy,
-) -> Result<WeightLoader> {
-    if checkpoint.header().component(component).is_none() {
-        return Err(ModelError::Weights(format!(
-            "missing checkpoint component `{component}`"
-        )));
-    }
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    {
-        Ok(WeightLoader::from_checkpoint_live(
-            Arc::clone(engine),
-            Arc::clone(checkpoint),
-            component,
-            policy,
-        )?)
-    }
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    {
-        let _ = (engine, policy);
-        Err(ModelError::Weights(
-            "live checkpoint loading requires CUDA or Metal".into(),
-        ))
     }
 }
 

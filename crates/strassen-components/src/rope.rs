@@ -1,43 +1,4 @@
-//! Shared 3D/4D RoPE position builders, persistent [`RopeTable`] cloning, and aliasing checks.
-
-use strassen::ctx::StepCtx;
-use strassen::nn::{self, RopeLayout, RopeTable};
-use strassen::tensor::{StorageRef, Tensor};
-
-use crate::{Error, Result};
-
-/// Build row-major 3D `(t, y, x)` RoPE coordinate vectors for `frames × (0..height) × (0..width)`.
-pub fn grid_3d_positions(frames: &[f32], height: usize, width: usize) -> Result<Vec<Vec<f32>>> {
-    let total = frames
-        .len()
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(width))
-        .ok_or_else(|| Error::Config("grid_3d_positions token count overflow".into()))?;
-    let mut positions = Vec::with_capacity(total);
-    for &t in frames {
-        for y in 0..height {
-            let yf = y as f32;
-            for x in 0..width {
-                positions.push(vec![t, yf, x as f32]);
-            }
-        }
-    }
-    Ok(positions)
-}
-
-/// Build a 3D `(t, y, x)` multi-axis [`RopeTable`] over `frames × (0..height) × (0..width)`.
-pub fn build_3d_grid_rope(
-    ctx: &StepCtx,
-    frames: &[f32],
-    height: usize,
-    width: usize,
-    axes_dims: [usize; 3],
-    theta: f64,
-    layout: RopeLayout,
-) -> Result<RopeTable> {
-    let positions = grid_3d_positions(frames, height, width)?;
-    RopeTable::from_nd_axes(ctx, &positions, &axes_dims, theta, layout)
-}
+//! The 4D position builders of FLUX.2, FLUX.3 Klein and MOSS-Image.
 
 /// FLUX.2 4D RoPE position IDs `(t, h, w, l)` for a packed image latent grid: `[time, r, c, 0]`.
 pub fn flux2_grid_positions(rows: u32, cols: u32, time: u32) -> Vec<[u32; 4]> {
@@ -267,60 +228,12 @@ pub fn moss_reference_positions(ref_grids: &[(usize, usize)]) -> Vec<[f32; 4]> {
     out
 }
 
-/// Copy a scratch-allocated tensor into a persistent buffer that survives `ctx.begin_step()`.
-pub fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
-    src.validate_live()?;
-    let src_c = nn::contiguous(ctx, src)?;
-    let mut dst = ctx.alloc_persistent(src_c.dim_vec(), src_c.dtype())?;
-    nn::copy_into(ctx, &src_c, &mut dst)?;
-    Ok(dst.with_layout(src.layout()))
-}
-
-/// Copy a scratch-allocated [`RopeTable`] into persistent buffers that survive `ctx.begin_step()`.
-pub fn persist_rope(ctx: &StepCtx, rope: &RopeTable) -> Result<RopeTable> {
-    let cos_p = persist_tensor(ctx, rope.cos())?;
-    let sin_p = persist_tensor(ctx, rope.sin())?;
-    RopeTable::from_cos_sin(cos_p, sin_p, rope.rotary_dim(), rope.layout())
-}
-
-fn persistent_tensors_alias(a: &Tensor, b: &Tensor) -> bool {
-    if a.shape() != b.shape()
-        || a.strides() != b.strides()
-        || a.dtype() != b.dtype()
-        || a.view_byte_offset() != b.view_byte_offset()
-    {
-        return false;
-    }
-    match (a.storage(), b.storage()) {
-        (StorageRef::Persistent(ha), StorageRef::Persistent(hb)) => ha.id() == hb.id(),
-        _ => false,
-    }
-}
-
-/// Return `true` iff `a` and `b` alias the exact same persistent `cos` and `sin` storage buffers.
-pub fn rope_tables_alias(a: &RopeTable, b: &RopeTable) -> bool {
-    a.seq_len() == b.seq_len()
-        && a.rotary_dim() == b.rotary_dim()
-        && a.layout() == b.layout()
-        && persistent_tensors_alias(a.cos(), b.cos())
-        && persistent_tensors_alias(a.sin(), b.sin())
-}
-
 #[cfg(test)]
 mod tests {
-    use strassen::SmArch;
-    use strassen::engine::Engine;
-
     use super::*;
 
     #[test]
-    fn grid_3d_and_named_4d_position_builders_match_exact_layouts() {
-        let g3 = grid_3d_positions(&[-1.0, 0.0], 2, 2).unwrap();
-        assert_eq!(g3.len(), 8);
-        assert_eq!(g3[0], vec![-1.0, 0.0, 0.0]);
-        assert_eq!(g3[3], vec![-1.0, 1.0, 1.0]);
-        assert_eq!(g3[4], vec![0.0, 0.0, 0.0]);
-
+    fn named_4d_position_builders_match_exact_layouts() {
         let f2 = flux2_4d_positions(2, 2, 3, &[(1, 2)], 10);
         assert_eq!(f2.len(), 3 + 4 + 2);
         assert_eq!(f2[2], [0, 0, 0, 2]);
@@ -351,34 +264,5 @@ mod tests {
         let moss_ref = moss_reference_positions(&[(1, 3)]);
         assert_eq!(moss_ref[0], [1.0, 0.0, 0.0, -1.0]);
         assert_eq!(moss_ref[2], [1.0, 0.0, 0.0, 1.0]);
-    }
-
-    #[test]
-    fn build_3d_grid_rope_persist_and_alias_round_trip() {
-        let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
-        let scratch = build_3d_grid_rope(
-            &ctx,
-            &[0.0, 1.0],
-            2,
-            2,
-            [16, 24, 24],
-            10_000.0,
-            RopeLayout::Interleaved,
-        )
-        .unwrap();
-        assert_eq!(scratch.seq_len(), 8);
-        assert_eq!(scratch.rotary_dim(), 64);
-
-        let p1 = persist_rope(&ctx, &scratch).unwrap();
-        let p2 = p1.clone();
-        let p3 = persist_rope(&ctx, &scratch).unwrap();
-        assert!(rope_tables_alias(&p1, &p2));
-        assert!(!rope_tables_alias(&p1, &p3));
-        assert!(!rope_tables_alias(&scratch, &p1));
-
-        // Persistent table survives begin_step().
-        ctx.begin_step();
-        assert_eq!(ctx.to_host_f32(p1.cos()).unwrap().len(), 8 * 32);
     }
 }

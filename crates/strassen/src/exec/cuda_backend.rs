@@ -22576,8 +22576,8 @@ fn dequantize_ggml_row_f32(
 }
 
 /// `gemm_int8_mma`, `gemm_fp8_tma`, `cublaslt_matmul_fp8`, or `gemm_nvfp4` over a weight packed per
-/// [`WeightEncoding::quant_layout`]. Int8 and fp8 first quantize `x` per row into `ws`, as the
-/// v1 `linear_int8_best` / `linear_fp8` did; the GEMM's own scratch is the engine's workspace.
+/// [`WeightEncoding::quant_layout`]. Int8 and fp8 first quantize `x` per row into `ws`;
+/// the GEMM's own scratch is the engine's workspace.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_cuda_quant_linear(
@@ -22632,7 +22632,7 @@ fn dispatch_cuda_quant_linear(
     };
     let (w, w_scale) = (part("weight")?, part("scale")?);
     let gemm_ws = cuda.cublas_workspace();
-    // Auto tile selection, as `DEFAULT_AUTO_GEMM_CONFIG`.
+    // Auto tile selection.
     let config = -1;
     match kernel_id {
         "gemm_int8_mma" => {

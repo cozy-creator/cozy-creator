@@ -1696,7 +1696,7 @@ impl MinimaxH3Model {
     }
 
     /// Build the authoritative [`WeightManifest`] purely via `Ops::record` +
-    /// `derive_manifest_from_graphs` (single source of truth, zero `WeightLoader`).
+    /// `derive_manifest_from_graphs` (single source of truth).
     pub fn manifest(&self) -> WeightManifest {
         crate::runner::derive_h3_video_dit_manifest(&self.config)
             .expect("MinimaxH3Model manifest derivation must succeed")

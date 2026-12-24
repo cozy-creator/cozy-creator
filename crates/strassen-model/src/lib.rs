@@ -134,7 +134,7 @@ pub use crate::weights::{
     INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WeightSlots, align_checkpoint_tensors_on_store, load_checkpoint_tokenizer,
-    open_component_loader, prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
+    prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
 };
 
 #[cfg(test)]

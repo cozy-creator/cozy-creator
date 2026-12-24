@@ -1203,16 +1203,6 @@ mod tests {
             &crate::load_checkpoint_tokenizer(&ck, &weights, "model", Some("required")).unwrap()
         ));
         assert!(crate::load_checkpoint_tokenizer(&ck, &weights, "model", Some("absent")).is_err());
-        let harness = crate::LocalRunHarness::new();
-        assert!(
-            crate::open_component_loader(
-                &harness.engine,
-                &ck,
-                "absent",
-                strassen::adapter::QuantPolicy::auto()
-            )
-            .is_err()
-        );
     }
 
     #[test]

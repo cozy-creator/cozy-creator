@@ -620,8 +620,7 @@ impl StepYieldGate {
     }
 
     /// Context-threading variant of [`Self::maybe_yield_at_step_boundary`] that passes `&mut C`
-    /// sequentially to `on_suspend` and then `on_resume` (avoiding double-mutable-borrow conflicts
-    /// when both closures need mutable access to `StreamedBlocks`).
+    /// to `on_suspend` and then `on_resume`, for closures that both need it.
     #[inline]
     pub fn maybe_yield_at_step_boundary_with<C>(
         &self,

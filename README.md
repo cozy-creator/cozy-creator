@@ -224,9 +224,8 @@ Strassen, `varena`, and Cozy's native models draw on ideas from the following re
   [*Gaussian Elimination is not Optimal*](https://doi.org/10.1007/BF02165411), *Numerische Mathematik* 13, 354–356.
 - **Breakable CUDA graphs:** Frederik Gossen (Meta, 2026), *Breakable CUDA Graphs*, PyTorch Conference
   North America 2026 ([`meta-pytorch/breakable-cuda-graphs`](https://github.com/meta-pytorch/breakable-cuda-graphs),
-  building on SGLang's breakable CUDA graphs) — inspired `StepCtx::no_graph` and Strassen's segmented
-  `StepGraph` replay tape, allowing eager ops (multi-GPU collectives, dynamic planning, host syncs) to
-  interleave with captured CUDA graph segments over a shared memory pool.
+  building on SGLang's breakable CUDA graphs) — inspired Strassen's segmented graph
+  replay, where weight copies and multi-GPU collectives interleave with captured CUDA graph segments.
 - **CUDA graph memory safety & NCCL resilience:** Frank Lin (NVIDIA, 2026), *Memory Management in CUDA Graphs*,
   and Bruce Chang (NVIDIA, 2026), *Resilient PyTorch Distributed with NCCL Shrink and Revoke*, PyTorch
   Conference North America 2026 — informed Strassen's cross-stream lifetime rules, graph-aware pinned host

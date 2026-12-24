@@ -3661,18 +3661,17 @@ pub mod varena_bind {
     use varena::chunk_slab::{ChunkSha256, HostChunkPool, HostSlab, SlabPoolStats};
 
     use super::{
-        BlockRegionLayout, BoundTensor, DirectChunkPlan, PinnedBackingPayload, QuantLane,
-        ResolvedModelWeights, SharedPinnedHostCacheStats, SharedPinnedHostWeightCache,
+        BlockRegionLayout, DirectChunkPlan, PinnedBackingPayload, ResolvedModelWeights,
+        SharedPinnedHostCacheStats, SharedPinnedHostWeightCache,
         SharedPinnedRegionKey, SharedPinnedSlot, compute_region_content_sha256,
         direct_pinned_owner_tag, global_host_bytes_pool,
     };
     use crate::cuda_ffi::varena_bridge::{
-        VarenaUploadContext, map_varena_err, prefetch_region_on, release_pin_fenced, use_region_on,
+        VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
     };
     use crate::cuda_ffi::{
         CuDevicePtr, CudaBlockGraphRuntime, PinnedHostBuf, StreamHandle,
     };
-    use crate::diffusion::f32_to_bf16_bits;
     use crate::{Error, Result};
 
     /// Default process-wide upper ceiling for pinned host-RAM weight caches (`16 GiB`).
@@ -4045,9 +4044,6 @@ pub mod varena_bind {
     pub struct BoundBlockRegion {
         pub layout: BlockRegionLayout,
         pub stable_va: CuDevicePtr,
-        tensor_offsets: BTreeMap<String, u64>,
-        tensor_part_offsets: BTreeMap<(String, String), u64>,
-        tensor_lanes: BTreeMap<String, QuantLane>,
         backing: RegionBacking,
         direct_pinned_capture: Option<Arc<DirectPinnedCaptureHandle>>,
     }
@@ -4067,8 +4063,6 @@ pub mod varena_bind {
             layout: BlockRegionLayout,
             set_name: &str,
         ) -> Result<(Self, u64)> {
-            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
-                build_tensor_maps(&layout);
             let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
                 Error::Weights(format!(
                     "region {:?} size {} exceeds usize",
@@ -4149,145 +4143,11 @@ pub mod varena_bind {
                 Self {
                     layout,
                     stable_va,
-                    tensor_offsets,
-                    tensor_part_offsets,
-                    tensor_lanes,
                     backing: RegionBacking::Varena(region),
                     direct_pinned_capture,
                 },
                 disk_bytes_read,
             ))
-        }
-
-        /// Build a `varena`-backed region backed by pre-generated pinned deterministic synthetic
-        /// weights (matching `from_synthetic_standalone` bit-for-bit, with zero CPU work on refills).
-        pub fn from_synthetic_varena(
-            runtime: &CudaBlockGraphRuntime,
-            device: &Arc<varena::GpuMemoryManager>,
-            upload: Arc<VarenaUploadContext>,
-            layout: BlockRegionLayout,
-            seed: u64,
-            set_name: &str,
-        ) -> Result<Self> {
-            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
-                build_tensor_maps(&layout);
-            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "region {:?} size {} exceeds usize",
-                    layout.name, layout.aligned_bytes
-                ))
-            })?;
-            let alloc_len = aligned_len.max(256);
-            let (tile, overrides) = build_synthetic_pinned_plan(runtime, &layout, alloc_len, seed)?;
-
-            let source = Arc::new(SyntheticRegionSource {
-                upload,
-                tile,
-                overrides,
-            });
-            let region = device
-                .weight_region(alloc_len, source, Some(set_name), None)
-                .map_err(map_varena_err)?;
-            let stable_va = region.ptr();
-            Ok(Self {
-                layout,
-                stable_va,
-                tensor_offsets,
-                tensor_part_offsets,
-                tensor_lanes,
-                backing: RegionBacking::Varena(region),
-                direct_pinned_capture: None,
-            })
-        }
-
-        /// Build a `varena`-backed GPU weight region from in-memory host weight tensors (e.g.
-        /// load-time weight-norm folded FP32 `Conv1d`/`ConvTranspose1d` tensors for `H3AudioVae`).
-        #[allow(clippy::too_many_arguments)]
-        pub fn from_host_bytes_varena(
-            runtime: &CudaBlockGraphRuntime,
-            device: &Arc<varena::GpuMemoryManager>,
-            upload: Arc<VarenaUploadContext>,
-            layout: BlockRegionLayout,
-            host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
-            fallback_seed: Option<u64>,
-            set_name: &str,
-        ) -> Result<Self> {
-            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
-                build_tensor_maps(&layout);
-            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "region {:?} size {} exceeds usize",
-                    layout.name, layout.aligned_bytes
-                ))
-            })?;
-            let alloc_len = aligned_len.max(256);
-            let host_region = pack_host_map_region_host(
-                runtime,
-                &layout,
-                alloc_len,
-                host_tensors,
-                fallback_seed,
-                true,
-            )?;
-            let source = Arc::new(CheckpointRegionSource {
-                upload,
-                host: RegionHostBacking::Packed(DedupHostRegion::Owned(host_region)),
-                stop_ahead: AtomicBool::new(false),
-            });
-            let region = device
-                .weight_region(alloc_len, source, Some(set_name), None)
-                .map_err(map_varena_err)?;
-            let stable_va = region.ptr();
-            Ok(Self {
-                layout,
-                stable_va,
-                tensor_offsets,
-                tensor_part_offsets,
-                tensor_lanes,
-                backing: RegionBacking::Varena(region),
-                direct_pinned_capture: None,
-            })
-        }
-
-        /// Return the stable GPU virtual address for tensor `key`'s primary payload (`""` or `"weight"`).
-        pub fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
-            let off = self.tensor_offsets.get(key).copied().ok_or_else(|| {
-                Error::Weights(format!(
-                    "tensor {key:?} not bound in region {:?}",
-                    self.layout.name
-                ))
-            })?;
-            Ok(self.stable_va + off)
-        }
-
-        /// Return the stable GPU virtual address for a named encoded part (`role`, e.g. `"scale"`).
-        pub fn tensor_part_va(&self, key: &str, role: &str) -> Result<CuDevicePtr> {
-            let off = self
-                .tensor_part_offsets
-                .get(&(key.to_owned(), role.to_owned()))
-                .copied()
-                .ok_or_else(|| {
-                    Error::Weights(format!(
-                        "tensor {key:?} part {role:?} not bound in region {:?}",
-                        self.layout.name
-                    ))
-                })?;
-            Ok(self.stable_va + off)
-        }
-
-        /// Return the quantization lane of tensor `key` inside this region.
-        pub fn tensor_lane(&self, key: &str) -> Option<QuantLane> {
-            self.tensor_lanes.get(key).copied()
-        }
-
-        /// Return the physical byte length of tensor `key`'s primary payload (`""` or `"weight"`).
-        pub fn tensor_primary_bytes(&self, key: &str) -> Option<u64> {
-            let t = self.layout.tensors.iter().find(|t| t.key == key)?;
-            t.parts
-                .iter()
-                .find(|p| p.role.is_empty() || p.role == "weight")
-                .or_else(|| t.parts.first())
-                .map(|p| p.length)
         }
 
         /// Ensure this region's physical pages are resident and pinned for `stream`.
@@ -4298,21 +4158,6 @@ pub mod varena_bind {
                 pin: Some(pin),
                 stream,
             })
-        }
-
-        /// Opportunistically prefetch this region asynchronously for `stream` outside CUDA graph
-        /// capture (`varena::Region::use_ahead`), returning `Ok(Some(ActiveRegionPin))` when
-        /// admitted and ordered on `stream`, or `Ok(None)` when already resident or declined
-        /// (`cr-373`).
-        pub fn try_prefetch_pin(&self, stream: StreamHandle) -> Result<Option<ActiveRegionPin>> {
-            let RegionBacking::Varena(region) = &self.backing;
-            let Some(pin) = prefetch_region_on(region, stream)? else {
-                return Ok(None);
-            };
-            Ok(Some(ActiveRegionPin {
-                pin: Some(pin),
-                stream,
-            }))
         }
 
         /// Lock-free check whether this region already holds or has prefetched GPU contents.
@@ -4326,13 +4171,6 @@ pub mod varena_bind {
         pub fn is_pinned_ready(&self) -> bool {
             let RegionBacking::Varena(region) = &self.backing;
             region.state() == varena::RegionState::Pinned
-        }
-
-        /// Mark this region as high priority (kept resident ahead of streamed blocks).
-        pub fn set_high(&self, high: bool) -> Result<()> {
-            let RegionBacking::Varena(region) = &self.backing;
-            region.set_high(high);
-            Ok(())
         }
 
         /// Clone the underlying `Arc<varena::Region>` when backed by `varena` VMM.
@@ -4400,38 +4238,6 @@ pub mod varena_bind {
                 let _ = handle.attach_pinned_buf(buf);
             }
         }
-    }
-
-    type TensorMaps = (
-        BTreeMap<String, u64>,
-        BTreeMap<(String, String), u64>,
-        BTreeMap<String, QuantLane>,
-    );
-
-    fn build_tensor_maps(layout: &BlockRegionLayout) -> TensorMaps {
-        let mut primary = BTreeMap::new();
-        let mut parts = BTreeMap::new();
-        let mut lanes = BTreeMap::new();
-        for t in &layout.tensors {
-            lanes.insert(t.key.clone(), t.lane);
-            for p in &t.parts {
-                parts.insert((t.key.clone(), p.role.clone()), p.region_offset);
-            }
-            if let Some(p) = t
-                .parts
-                .iter()
-                .find(|p| p.role.is_empty() || p.role == "weight")
-            {
-                primary.insert(t.key.clone(), p.region_offset);
-            } else if let Some(p) = t.parts.first() {
-                primary.insert(t.key.clone(), p.region_offset);
-            }
-        }
-        (primary, parts, lanes)
-    }
-
-    fn primary_part_offset(tensor: &BoundTensor) -> Result<usize> {
-        super::primary_part_offset(tensor)
     }
 
     /// Either a content-addressed deduplicated host-RAM slab or a unique per-region host buffer.
@@ -4590,317 +4396,6 @@ pub mod varena_bind {
         let disk_bytes_read =
             super::pack_checkpoint_region_bytes(checkpoint, component, layout, &mut vec)?;
         Ok((PackedHostRegion::Pageable(Arc::new(vec)), disk_bytes_read))
-    }
-
-    fn pack_host_map_region_host(
-        runtime: &CudaBlockGraphRuntime,
-        layout: &BlockRegionLayout,
-        alloc_len: usize,
-        host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
-        fallback_seed: Option<u64>,
-        allow_pinned: bool,
-    ) -> Result<PackedHostRegion> {
-        let pinned_opt = if allow_pinned {
-            runtime
-                .try_alloc_pinned_host_uninit_budgeted(alloc_len)
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        if let Some(uninit_pinned) = pinned_opt {
-            let (pinned, ()) = uninit_pinned.try_init_proven(|dst| {
-                fill_host_map_region_bytes_uninit(layout, dst, host_tensors, fallback_seed)
-            })?;
-            return Ok(PackedHostRegion::Pinned(Arc::new(pinned)));
-        }
-
-        let mut vec = vec![0u8; alloc_len];
-        fill_host_map_region_bytes(layout, &mut vec, host_tensors, fallback_seed)?;
-        Ok(PackedHostRegion::Pageable(Arc::new(vec)))
-    }
-
-    fn fill_host_map_region_bytes_uninit(
-        layout: &BlockRegionLayout,
-        dst: crate::cuda_ffi::UninitByteSlice<'_>,
-        host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
-        fallback_seed: Option<u64>,
-    ) -> Result<((), crate::cuda_ffi::InitProof)> {
-        use crate::cuda_ffi::InitProof;
-
-        let total_len = dst.len();
-        let mut ordered: Vec<(usize, usize, usize)> = Vec::with_capacity(layout.tensors.len());
-        for (idx, tensor) in layout.tensors.iter().enumerate() {
-            let off = primary_part_offset(tensor)?;
-            let expected_len = usize::try_from(tensor.logical_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "tensor {:?} logical_bytes {} exceeds usize",
-                    tensor.key, tensor.logical_bytes
-                ))
-            })?;
-            let end = off.checked_add(expected_len).ok_or_else(|| {
-                Error::Weights(format!("tensor {:?} host-map offset overflow", tensor.key))
-            })?;
-            if end > total_len {
-                return Err(Error::Weights(format!(
-                    "tensor {:?} range [{off}..{end}) exceeds region {total_len} B",
-                    tensor.key
-                )));
-            }
-            ordered.push((off, end, idx));
-        }
-        ordered.sort_unstable_by_key(|&(off, end, _)| (off, end));
-
-        let mut proof = InitProof::empty();
-        let mut rest = dst;
-        let mut cursor = 0usize;
-        for (off, end, idx) in ordered {
-            if off < cursor {
-                return Err(Error::Weights(format!(
-                    "region {:?} has overlapping host-map ranges: previous end {cursor} > next offset {off}",
-                    layout.name
-                )));
-            }
-            if off > cursor {
-                let (gap, tail) = rest.split_at(off - cursor);
-                proof = proof.combine(gap.zero());
-                rest = tail;
-            }
-            let expected_len = end - off;
-            let (slot, tail) = rest.split_at(expected_len);
-            rest = tail;
-            cursor = end;
-
-            let tensor = &layout.tensors[idx];
-            if let Some(bytes) = host_tensors.get(&tensor.key) {
-                if bytes.len() != expected_len {
-                    return Err(Error::Weights(format!(
-                        "host weight {:?} byte length {} != expected {} B (dtype={}, shape={:?})",
-                        tensor.key,
-                        bytes.len(),
-                        expected_len,
-                        tensor.logical_dtype,
-                        tensor.logical_shape
-                    )));
-                }
-                proof = proof.combine(slot.copy_from(bytes));
-            } else if let Some(seed) = fallback_seed {
-                let is_one_byte_dtype = tensor.logical_dtype.eq_ignore_ascii_case("i8")
-                    || tensor.logical_dtype.eq_ignore_ascii_case("u8")
-                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e4m3")
-                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e5m2");
-                if tensor.logical_shape.len() == 1 && !is_one_byte_dtype {
-                    let elems = tensor.logical_shape[0] as usize;
-                    let fill = if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
-                        f32_constant_bytes(1.0, elems)
-                    } else {
-                        bf16_constant_bytes(1.0, elems)
-                    };
-                    if fill.len() == expected_len {
-                        proof = proof.combine(slot.copy_from(&fill));
-                        continue;
-                    }
-                }
-                if is_one_byte_dtype || !expected_len.is_multiple_of(2) {
-                    let tile = build_synthetic_i8_tile(seed, expected_len);
-                    proof = proof.combine(slot.copy_from(&tile[..expected_len]));
-                } else {
-                    let tile = build_synthetic_bf16_tile(seed, expected_len);
-                    proof = proof.combine(slot.copy_from(&tile[..expected_len]));
-                }
-            } else {
-                return Err(Error::Weights(format!(
-                    "host weight map is missing required tensor {:?}",
-                    tensor.key
-                )));
-            }
-        }
-        if !rest.is_empty() {
-            proof = proof.combine(rest.zero());
-        }
-        Ok(((), proof))
-    }
-
-    pub(super) fn fill_host_map_region_bytes(
-        layout: &BlockRegionLayout,
-        dst: &mut [u8],
-        host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
-        fallback_seed: Option<u64>,
-    ) -> Result<()> {
-        for tensor in &layout.tensors {
-            let off = primary_part_offset(tensor)?;
-            let expected_len = usize::try_from(tensor.logical_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "tensor {:?} logical_bytes {} exceeds usize",
-                    tensor.key, tensor.logical_bytes
-                ))
-            })?;
-            let end = off.checked_add(expected_len).ok_or_else(|| {
-                Error::Weights(format!("tensor {:?} host-map offset overflow", tensor.key))
-            })?;
-            if end > dst.len() {
-                return Err(Error::Weights(format!(
-                    "tensor {:?} range [{off}..{end}) exceeds region {} B",
-                    tensor.key,
-                    dst.len()
-                )));
-            }
-            if let Some(bytes) = host_tensors.get(&tensor.key) {
-                if bytes.len() != expected_len {
-                    return Err(Error::Weights(format!(
-                        "host weight {:?} byte length {} != expected {} B (dtype={}, shape={:?})",
-                        tensor.key,
-                        bytes.len(),
-                        expected_len,
-                        tensor.logical_dtype,
-                        tensor.logical_shape
-                    )));
-                }
-                dst[off..end].copy_from_slice(bytes);
-            } else if let Some(seed) = fallback_seed {
-                let is_one_byte_dtype = tensor.logical_dtype.eq_ignore_ascii_case("i8")
-                    || tensor.logical_dtype.eq_ignore_ascii_case("u8")
-                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e4m3")
-                    || tensor.logical_dtype.eq_ignore_ascii_case("fp8_e5m2");
-                if tensor.logical_shape.len() == 1 && !is_one_byte_dtype {
-                    let elems = tensor.logical_shape[0] as usize;
-                    let fill = if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
-                        f32_constant_bytes(1.0, elems)
-                    } else {
-                        bf16_constant_bytes(1.0, elems)
-                    };
-                    if fill.len() == expected_len {
-                        dst[off..end].copy_from_slice(&fill);
-                        continue;
-                    }
-                }
-                if is_one_byte_dtype || !expected_len.is_multiple_of(2) {
-                    let tile = build_synthetic_i8_tile(seed, expected_len);
-                    dst[off..end].copy_from_slice(&tile[..expected_len]);
-                } else {
-                    let tile = build_synthetic_bf16_tile(seed, expected_len);
-                    dst[off..end].copy_from_slice(&tile[..expected_len]);
-                }
-            } else {
-                return Err(Error::Weights(format!(
-                    "host weight map is missing required tensor {:?}",
-                    tensor.key
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    type SyntheticPinnedPlan = (Arc<PinnedHostBuf>, Vec<(usize, Arc<PinnedHostBuf>)>);
-
-    fn build_synthetic_pinned_plan(
-        runtime: &CudaBlockGraphRuntime,
-        layout: &BlockRegionLayout,
-        alloc_len: usize,
-        seed: u64,
-    ) -> Result<SyntheticPinnedPlan> {
-        let tile_size = alloc_len.min(4 * 1024 * 1024);
-        let tile_bytes = if layout.dominant_lane == QuantLane::Int8ConvRot {
-            build_synthetic_i8_tile(seed, tile_size)
-        } else {
-            build_synthetic_bf16_tile(seed, tile_size)
-        };
-        let mut pinned_tile = runtime.alloc_pinned_host(tile_bytes.len())?;
-        pinned_tile.as_mut_slice().copy_from_slice(&tile_bytes);
-        let tile = Arc::new(pinned_tile);
-
-        let mut overrides: Vec<(usize, Arc<PinnedHostBuf>)> = Vec::new();
-        for tensor in &layout.tensors {
-            if tensor.logical_shape.len() == 1 {
-                let elems = tensor.logical_shape[0] as usize;
-                let ones_opt = if tensor.logical_dtype.eq_ignore_ascii_case("bf16") {
-                    Some(bf16_constant_bytes(1.0, elems))
-                } else if tensor.logical_dtype.eq_ignore_ascii_case("f32") {
-                    Some(f32_constant_bytes(1.0, elems))
-                } else {
-                    None
-                };
-                if let Some(ones) = ones_opt {
-                    let off = primary_part_offset(tensor)?;
-                    let mut p = runtime.alloc_pinned_host(ones.len())?;
-                    p.as_mut_slice().copy_from_slice(&ones);
-                    overrides.push((off, Arc::new(p)));
-                }
-            } else if matches!(tensor.lane, QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot)
-                && let Some(scale_part) = tensor.parts.iter().find(|p| p.role == "scale")
-            {
-                let elems = scale_part.shape.first().copied().unwrap_or(0) as usize;
-                let scales = f32_constant_bytes(0.00025, elems);
-                let off = usize::try_from(scale_part.region_offset).map_err(|_| {
-                    Error::Weights(format!("scale offset overflow for {:?}", tensor.key))
-                })?;
-                let mut p = runtime.alloc_pinned_host(scales.len())?;
-                p.as_mut_slice().copy_from_slice(&scales);
-                overrides.push((off, Arc::new(p)));
-            } else if tensor.lane == QuantLane::Nvfp4
-                && let Some(scale2_part) = tensor.parts.iter().find(|p| p.role == "scale_2")
-            {
-                let scales = f32_constant_bytes(0.00025, 1);
-                let off = usize::try_from(scale2_part.region_offset).map_err(|_| {
-                    Error::Weights(format!("scale_2 offset overflow for {:?}", tensor.key))
-                })?;
-                let mut p = runtime.alloc_pinned_host(scales.len())?;
-                p.as_mut_slice().copy_from_slice(&scales);
-                overrides.push((off, Arc::new(p)));
-            }
-        }
-        Ok((tile, overrides))
-    }
-
-    fn bf16_constant_bytes(value: f32, elems: usize) -> Vec<u8> {
-        let bits = f32_to_bf16_bits(value).to_le_bytes();
-        let mut out = Vec::with_capacity(elems * 2);
-        for _ in 0..elems {
-            out.extend_from_slice(&bits);
-        }
-        out
-    }
-
-    fn f32_constant_bytes(value: f32, elems: usize) -> Vec<u8> {
-        let bits = value.to_le_bytes();
-        let mut out = Vec::with_capacity(elems * 4);
-        for _ in 0..elems {
-            out.extend_from_slice(&bits);
-        }
-        out
-    }
-
-    fn build_synthetic_bf16_tile(seed: u64, byte_len: usize) -> Vec<u8> {
-        let elems = byte_len / 2;
-        let mut out = Vec::with_capacity(elems * 2);
-        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        for _ in 0..elems {
-            // Deterministic xorshift64* small zero-mean BF16 values in [-0.008, +0.008]
-            // so 56-layer synthetic matmuls remain finite and non-trivial.
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-            let unit = ((sample >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
-            let bits = f32_to_bf16_bits(unit * 0.008).to_le_bytes();
-            out.extend_from_slice(&bits);
-        }
-        out
-    }
-
-    fn build_synthetic_i8_tile(seed: u64, byte_len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(byte_len);
-        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        for _ in 0..byte_len {
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            let sample = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
-            // Small zero-mean signed int8 values in [-32, +31].
-            let val = (((sample >> 58) as i32) - 32) as i8;
-            out.push(val as u8);
-        }
-        out
     }
 
     struct ClearStopOnDrop<'a>(&'a AtomicBool);
@@ -5071,35 +4566,6 @@ pub mod varena_bind {
 
         fn stop(&self) {
             self.stop_ahead.store(true, Ordering::Release);
-        }
-    }
-
-    struct SyntheticRegionSource {
-        upload: Arc<VarenaUploadContext>,
-        tile: Arc<PinnedHostBuf>,
-        overrides: Vec<(usize, Arc<PinnedHostBuf>)>,
-    }
-
-    impl varena::Source for SyntheticRegionSource {
-        fn fill(
-            &self,
-            fill: varena::Fill,
-            consumer: Option<u64>,
-        ) -> varena::Result<Option<varena::Pin>> {
-            self.upload.fill_from_tiled_pinned(
-                fill,
-                Arc::clone(&self.tile),
-                &self.overrides,
-                consumer,
-            )
-        }
-
-        fn ahead(&self) -> bool {
-            self.upload.is_ahead_enabled()
-        }
-
-        fn reads(&self) -> bool {
-            false
         }
     }
 }
@@ -6289,7 +5755,7 @@ pub(crate) fn permute_channels_last_conv_weight_bytes(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype, Encoding, Header, Location, Metadata, ObjectRef,
@@ -6609,6 +6075,65 @@ mod tests {
         Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap()
     }
 
+    fn adapter_lookup_header(
+        exact: Option<Dtype>,
+        alias: Dtype,
+        alias_first: bool,
+        composed: bool,
+    ) -> Header {
+        let mut component = Component { name: "transformer".into(), ..Default::default() };
+        if composed {
+            component.assets.insert(
+                COMPOSED_ADAPTER_GRAPH_ASSET.into(),
+                ObjectRef { sha256: "c".repeat(64), length: 4 },
+            );
+        }
+        let mut push = |key: &str, dtype: Dtype, shape: Vec<u64>| {
+            let offset = (component.tensors.len() as u64) * 4096;
+            let length = dtype.byte_len(&shape).unwrap();
+            component.tensors.push(Tensor {
+                key: key.into(), dtype, shape,
+                body: Body::Data(Location { chunk: 0, offset, length }),
+            });
+        };
+        push("proj.base_layer.weight", alias.clone(), vec![8, 4]);
+        push("proj.base_layer.bias", alias, vec![8]);
+        if let Some(dtype) = exact {
+            push("proj.weight", dtype.clone(), vec![4, 8]);
+            push("proj.bias", dtype, vec![4]);
+        }
+        if !alias_first {
+            component.tensors.reverse();
+        }
+        Header::new(
+            vec![ObjectRef { sha256: "b".repeat(64), length: 16384 }],
+            None, vec![component], Metadata::new(),
+        ).unwrap()
+    }
+
+    #[test]
+    fn adapter_lookup_prefers_the_exact_tensor_and_needs_a_composed_view_to_fall_back() {
+        for alias_first in [true, false] {
+            let header = adapter_lookup_header(Some(Dtype::BF16), Dtype::F16, alias_first, true);
+            for key in ["proj.weight", "proj.bias"] {
+                let stored =
+                    resolve_component_tensor(header.component("transformer").unwrap(), key).unwrap();
+                assert_eq!(stored.key, key);
+                assert_eq!(resolve_header_tensor(&header, "transformer", key), Some(stored));
+            }
+        }
+        for composed in [false, true] {
+            let header = adapter_lookup_header(None, Dtype::F16, true, composed);
+            for key in ["proj.weight", "proj.bias"] {
+                let physical = resolve_header_tensor(&header, "transformer", key);
+                assert_eq!(
+                    physical.map(|t| t.key.clone()),
+                    composed.then(|| base_layer_alias_key(key).unwrap())
+                );
+            }
+        }
+    }
+
     #[test]
     fn resolves_dit_across_bf16_int8_fp8_and_nvfp4_with_256b_alignment() {
         let model = TestDitArch { blocks: 8 };
@@ -6780,77 +6305,6 @@ mod tests {
         let err = convert_packed_tensor_bytes("decoded_bf16", "F32", f32_raw, 8, "w.mismatch")
             .unwrap_err();
         assert!(err.to_string().contains("planned part length"), "unexpected error: {err}");
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn host_map_region_fill_handles_odd_length_2d_synthetic_fallback() {
-        use std::sync::Arc;
-
-        // Regression test: odd-length 2D tensor (`[3, 3]` u8 -> 9 bytes) with synthetic fallback
-        // must never panic by slicing an even-length BF16 tile (which previously yielded 8 bytes).
-        let layout = BlockRegionLayout {
-            name: "odd_test".into(),
-            kind: BlockGroupKind::PinnedShared,
-            aligned_bytes: 512,
-            raw_stored_bytes: 17,
-            logical_bytes: 17,
-            dominant_lane: QuantLane::Bf16,
-            tensors: vec![
-                BoundTensor {
-                    key: "explicit.f32".into(),
-                    logical_dtype: "f32".into(),
-                    logical_shape: vec![2],
-                    lane: QuantLane::Bf16,
-                    stored_bytes: 8,
-                    logical_bytes: 8,
-                    parts: vec![BoundPart {
-                        role: String::new(),
-                        dtype: "f32".into(),
-                        shape: vec![2],
-                        region_offset: 0,
-                        length: 8,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    }],
-                },
-                BoundTensor {
-                    key: "missing.u8_2d".into(),
-                    logical_dtype: "u8".into(),
-                    logical_shape: vec![3, 3],
-                    lane: QuantLane::Bf16,
-                    stored_bytes: 9,
-                    logical_bytes: 9,
-                    parts: vec![BoundPart {
-                        role: String::new(),
-                        dtype: "u8".into(),
-                        shape: vec![3, 3],
-                        region_offset: 256,
-                        length: 9,
-                        chunk: 0,
-                        chunk_offset: 0,
-                    }],
-                },
-            ],
-        };
-
-        let mut host = BTreeMap::new();
-        let explicit_bytes: Vec<u8> = [1.5f32, -2.25f32]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        host.insert("explicit.f32".to_owned(), Arc::new(explicit_bytes.clone()));
-
-        let mut dst = vec![0u8; 512];
-        varena_bind::fill_host_map_region_bytes(&layout, &mut dst, &host, Some(42)).unwrap();
-        assert_eq!(&dst[0..8], explicit_bytes.as_slice());
-        assert!(dst[256..265].iter().any(|&b| b != 0));
-
-        // Without fallback_seed (strict mode), missing tensor fails loudly.
-        let mut strict_dst = vec![0u8; 512];
-        assert!(
-            varena_bind::fill_host_map_region_bytes(&layout, &mut strict_dst, &host, None).is_err()
-        );
     }
 
     #[test]
@@ -8572,7 +8026,7 @@ mod tests {
         let mib = 1024usize * 1024;
         let budget = GlobalPinnedHostBudget::with_limit(10 * mib);
 
-        // Simulate 3 independent WeightLoaders sharing one process-wide pinned host budget.
+        // Simulate 3 independent loaders sharing one process-wide pinned host budget.
         let loader_a_1 = budget
             .try_reserve(4 * mib)
             .expect("loader A block 1 fits (4/10 MiB)");

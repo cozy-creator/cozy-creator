@@ -1,6 +1,6 @@
 //! Pure, stateless [`Net`] causal 2D Audio VAE (`cr-436` Phase 3), matching
 //! `AutoencoderKLLTX2Audio` (102 strict-FP32 tensors, `ltx-2.5`) and GroupNorm/non-causal 2D
-//! audio VAE variants with zero weight structs, zero `WeightLoader`, and zero `StepCtx`.
+//! audio VAE variants.
 
 #![forbid(unsafe_code)]
 
