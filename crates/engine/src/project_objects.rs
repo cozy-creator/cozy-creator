@@ -29,7 +29,8 @@ fn now_ms() -> i64 {
 /// machine journal name (`private_journal`). Its verified scope keeps the one connection (`private_io::records`), which locks the
 /// file for itself: WAL then needs no shared memory, which an encrypted view may not map.
 pub(crate) struct Records {
-    connection: Mutex<Connection>,
+    /// None once its scope closed.
+    connection: Mutex<Option<Connection>>,
     durable: Durable,
 }
 
@@ -61,7 +62,15 @@ impl Records {
         connection.pragma_update(None, "synchronous", durable.synchronous()).map_err(failed)?;
         ensure_objects_client_sealed_column(&connection)?;
         crate::private_journal::adopt_files(&mut connection, area)?;
-        Ok(Self { connection: Mutex::new(connection), durable })
+        Ok(Self { connection: Mutex::new(Some(connection)), durable })
+    }
+
+    /// After the work in hand: everything on disk and the file let go, so its folder can be unmounted, copied or moved.
+    pub(crate) fn close(&self) -> io::Result<()> {
+        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let flushed = self.durable.wait(self.durable.committed());
+        *connection = None;
+        flushed
     }
 }
 
@@ -70,9 +79,10 @@ impl Records {
 pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connection) -> io::Result<T>) -> io::Result<T> {
     let records = crate::private_io::records(scope)?;
     let (done, commit) = {
-        let mut connection = records.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = records.connection.lock().unwrap_or_else(|e| e.into_inner());
+        let connection = open.as_mut().ok_or_else(|| io::Error::other("the project is closed"))?;
         let before = connection.total_changes();
-        let done = work(&mut connection);
+        let done = work(connection);
         (done, (connection.total_changes() != before).then(|| records.durable.committed()))
     };
     let done = done?;

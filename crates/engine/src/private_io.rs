@@ -316,22 +316,21 @@ pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result
     if scope.actor != actor || scope.descriptor.generation != descriptor.generation {
         return Err(denied());
     }
-    let (mut store, mut records) = (scope.store.lock().unwrap(), scope.records.lock().unwrap());
-    if store.as_ref().is_some_and(|store| Arc::strong_count(store) > 1)
-        || records.as_ref().is_some_and(|records| Arc::strong_count(records) > 1)
-    {
+    let mut store = scope.store.lock().unwrap();
+    if store.as_ref().is_some_and(|store| Arc::strong_count(store) > 1) {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
             "private input/output handles are still in use",
         ));
     }
     *scope.roots.lock().unwrap() = crate::storage::Roots::default();
-    (*store, *records) = (None, None);
-    drop((store, records));
+    *store = None;
+    drop(store);
+    let records = scope.records.lock().unwrap().take();
     all.remove(&descriptor.project_id);
     drop(all);
     forget_births(&descriptor.view_root);
-    Ok(())
+    records.map_or(Ok(()), |records| records.close())
 }
 
 /// HTTP blocking work carries the verified scope. Background work reads its immutable

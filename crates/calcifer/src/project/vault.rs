@@ -3621,7 +3621,13 @@ pub(super) fn relocate(api: &Arc<Api>, root: &FsPath, to: &Relocation) -> Result
             }
             None
         }
-        Relocation::Trash => platform::trash::put(root).map_err(|e| Error::new(Kind::Unavailable, "project_trash", format!("Couldn't move {} to the trash: {e}", root.display())))?,
+        Relocation::Trash => {
+            // What the machine holds open there keeps the folder in place on Windows; a run still ending is no reason to refuse.
+            if !encrypted(root) && api.machines.local.running() {
+                if let Err(e) = tokio::runtime::Handle::current().block_on(crate::private_io::close_private_project(api, root)) { tracing::warn!("{}: {}", root.display(), e.message); }
+            }
+            platform::trash::put(root).map_err(|e| Error::new(Kind::Unavailable, "project_trash", format!("Couldn't move {} to the trash: {e}", root.display())))?
+        }
     };
     drop(transition);
     Ok(moved)
