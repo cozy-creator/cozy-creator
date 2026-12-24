@@ -970,7 +970,7 @@ pub struct PackagePublish {
     pub root: bool,
 }
 
-/// `cozy/package_publish`'s result: the release, its status, bytes uploaded and the Hub's warnings.
+/// `cozy/package_publish`'s result: the release, its status and the bytes uploaded.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Published {
     pub package: String,
