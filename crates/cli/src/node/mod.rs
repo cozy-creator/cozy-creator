@@ -547,7 +547,7 @@ pub(crate) fn render_lineage_guide_markdown(guide: &LineageGuide) -> String {
     if !guide.styles.is_empty() {
         out.push_str(&format!("- **Styles:** {}\n", guide.styles.join(", ")));
     }
-    out.push_str("\nTo have a prompt sent as you write it, set `rewriter: off` on the node. Mention a picture or a video by its node's name (`<hero>`), also where these rules, written for the model that rewrites prompts, give it another label.\n");
+    out.push_str("\nTo have a prompt sent as you write it, set `rewriter: off` on the node. Mention a picture or a video by its node's name: `<hero>`, or `<edit:hero>` for the picture to edit in place. Do so also where these rules, written for the model that rewrites prompts, give it another label.\n");
     out.push_str("\n## Prompting Rules\n\n");
     out.push_str(&guide.prompting.rules);
     out.push('\n');
