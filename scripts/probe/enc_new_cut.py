@@ -100,7 +100,7 @@ def logs(h):
         for l in open(f, errors="replace"):
             if re.search("can't be written|isn't on the disk|wasn't written|panicked|not written|couldn't save", l): say(f.name, l.strip()[:300])
 
-watchdog(600)
+
 def fill(rid=None, seconds=5):
     f = os.open(T / "projects/fill", os.O_CREAT | os.O_WRONLY)
     os.posix_fallocate(f, 0, shutil.disk_usage(T / "projects").free - (8 << 20)); os.lseek(f, 0, os.SEEK_END)
@@ -169,7 +169,7 @@ def unreadable(root):
         except OSError as e: bad[str(f.relative_to(root))] = str(e)
     return bad
 
-AGES = {}; OLD = {"old0", "old1", "old2"}; KINDS = ("a new project", "an existing one encrypted", "a new key")
+AGES = {}; OLD = {"old0", "old1", "old2"}; KINDS = ("a new project", "an existing one encrypted", "a new key", "decrypted")
 def ready(side, name, kind):
     """What the change starts from, on the disk whole: nothing, a plain project, or an encrypted one."""
     if kind == KINDS[0]: return None
@@ -179,7 +179,7 @@ def change(side, name, kind, p):
     """The change itself, and whether it said it was done."""
     try:
         if kind == KINDS[0]: p = Project(HOMES[side], name); return p, p.new.code == 0 and note(p, "old0", 3000)[0] == 0
-        o = p.cozy("vault", "encrypt", "--passphrase-file", p.passfile, "--recovery-out", T / f"{name}.new", "--json", timeout=120) if kind == KINDS[1] else p.cozy("vault", "rotate", "--passphrase-file", p.passfile, "--recovery-out", T / f"{name}.new", "--json", timeout=120)
+        o = p.cozy("vault", *(["decrypt"] if kind == KINDS[3] else [("encrypt", "rotate")[KINDS.index(kind) - 1], "--passphrase-file", p.passfile, "--recovery-out", T / f"{name}.new"]), "--json", timeout=120)
         if o.code: say(f"  {name}: {kind}: {o.code}", (o.err or o.out)[-250:].strip())
         return p, o.code == 0
     except Exception as e: say(f"  {name}: {kind}: {e!r}"[:300]); return p, False
@@ -188,8 +188,8 @@ for side in os.environ.get("SIDES", "rc mine").split():
     for i in range(int(os.environ.get("REPEATS", 6))):
         h.start(); todo = [(kind, f"{side}-{i}-{n}-{k}") for n in range(3) for k, kind in enumerate(KINDS)]; first = {name: ready(side, name, kind) for kind, name in todo}; subprocess.run(["sync"]); ends = {}
         def do(kind, name): began = time.time(); r = change(side, name, kind, first[name]); ends[name] = (began, time.time(), *r)
-        for kind, name in todo[:6]: do(kind, name); time.sleep(random.uniform(0, 3))
-        last = [threading.Thread(target=do, args=a) for a in todo[6:]]; [t.start() for t in last]; time.sleep(random.uniform(0.05, 3.5)); at = time.time(); cut(); h.kill()
+        for kind, name in todo[:2 * len(KINDS)]: do(kind, name); time.sleep(random.uniform(0, 3))
+        last = [threading.Thread(target=do, args=a) for a in todo[2 * len(KINDS):]]; [t.start() for t in last]; time.sleep(random.uniform(0.05, 3.5)); at = time.time(); cut(); h.kill()
         for t in last: t.join(130)
         for pid, cmd in processes("securefs", str(T / "projects")) + processes("__cozy_vault_supervisor"):
             try: os.kill(pid, signal.SIGKILL)
