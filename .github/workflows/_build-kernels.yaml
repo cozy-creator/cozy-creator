@@ -78,6 +78,8 @@ jobs:
       need_macos: ${{ steps.plan.outputs.need_macos }}
       need_cuda_runtime: ${{ steps.plan.outputs.need_cuda_runtime }}
       cuda_runtime_matrix: ${{ steps.plan.outputs.cuda_runtime_matrix }}
+      need_cpu: ${{ steps.plan.outputs.need_cpu }}
+      cpu_matrix: ${{ steps.plan.outputs.cpu_matrix }}
       linux_cuda_image: ${{ steps.plan.outputs.linux_cuda_image }}
       windows_runner: ${{ steps.plan.outputs.windows_runner }}
       macos_runner: ${{ steps.plan.outputs.macos_runner }}
@@ -251,9 +253,11 @@ jobs:
           need_windows="false"
           need_macos="false"
           need_cuda_runtime="false"
+          need_cpu="false"
           linux_matrix='{"include":[]}'
           windows_matrix='[]'
           cuda_runtime_matrix='{"include":[]}'
+          cpu_matrix='{"include":[]}'
 
           if [ -z "$missing_tsv" ] && [ "$verified_pins" != "none" ]; then
             cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- \
@@ -266,11 +270,19 @@ jobs:
             linux_rows=""
             win_rows=""
             runtime_rows=""
+            cpu_rows=""
             while IFS=$'\t' read -r target os arch sm local_name; do
               [ -n "$target" ] || continue
               if [ "$sm" = "cuda-runtime" ]; then
                 runtime_rows+="$(jq -cn --arg target "$target" --arg os "$os" --arg arch "$arch" \
                   '{target:$target,os:$os,arch:$arch,slug:"\($os)-\($arch)"}')"$'\n'
+                continue
+              fi
+              if [ "$sm" = "cpu-avx2" ]; then
+                runner="ubuntu-24.04"
+                [ "$os" = "windows" ] && runner="$windows_runner"
+                cpu_rows+="$(jq -cn --arg target "$target" --arg os "$os" --arg name "$local_name" --arg runner "$runner" \
+                  '{target:$target,os:$os,local_name:$name,runner:$runner}')"$'\n'
                 continue
               fi
               sm_num="${sm#sm}"
@@ -306,6 +318,10 @@ jobs:
               cuda_runtime_matrix="$(printf '%s' "$runtime_rows" | jq -cs '{include: .}')"
               need_cuda_runtime="true"
             fi
+            if [ -n "$cpu_rows" ]; then
+              cpu_matrix="$(printf '%s' "$cpu_rows" | jq -cs '{include: .}')"
+              need_cpu="true"
+            fi
           fi
 
           {
@@ -323,6 +339,8 @@ jobs:
             echo "need_macos=$need_macos"
             echo "need_cuda_runtime=$need_cuda_runtime"
             echo "cuda_runtime_matrix=$cuda_runtime_matrix"
+            echo "need_cpu=$need_cpu"
+            echo "cpu_matrix=$cpu_matrix"
             echo "linux_cuda_image=$linux_cuda_image"
             echo "windows_runner=$windows_runner"
             echo "macos_runner=$macos_runner"
@@ -337,7 +355,7 @@ jobs:
             echo "### Kernel Pins Plan (\`platform_set=$PLATFORM_SET\`)"
             echo "- \`kernel_input_hash\`: \`$kernel_input_hash\` (\`$release_tag\`)"
             echo "- \`schema_hash\`: \`$schema_hash\` (ABI \`v$abi_version\`)"
-            echo "- \`cache_hit\`: \`$cache_hit\` (linux=\`$need_linux\`, windows=\`$need_windows\`, macos=\`$need_macos\`, cuda_runtime=\`$need_cuda_runtime\`)"
+            echo "- \`cache_hit\`: \`$cache_hit\` (linux=\`$need_linux\`, windows=\`$need_windows\`, macos=\`$need_macos\`, cuda_runtime=\`$need_cuda_runtime\`, cpu=\`$need_cpu\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload cached kernel-pins.toml artifact (HIT)
@@ -927,10 +945,73 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The kernels a processor runs (`csrc/cpu`): upstream's ggml-cpu for AVX2 and a bridge.
+  build-cpu:
+    name: kernel (${{ matrix.os }}-x86_64 cpu)
+    needs: [plan]
+    if: ${{ needs.plan.outputs.need_cpu == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.cpu_matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Checkout pinned ggml-org llama.cpp
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.plan.outputs.llama_cpp_ref }}
+          path: third_party/llama.cpp
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Build the processor's kernels and compare them with exact results
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS: ${{ matrix.os }}
+          LOCAL_NAME: ${{ matrix.local_name }}
+          HASH12: ${{ needs.plan.outputs.hash12 }}
+        run: |
+          set -euo pipefail
+          bash crates/strassen-kernels/scripts/build_cpu_kernels.sh "$PWD/third_party/llama.cpp"
+          rm -rf dist
+          mkdir -p dist
+          asset_name="${LOCAL_NAME%.*}-${OS}-x86_64-${HASH12}.${LOCAL_NAME##*.}"
+          cp "crates/strassen-kernels/build/cpu/${LOCAL_NAME}" "dist/${asset_name}"
+          digest="$(sha256sum "dist/${asset_name}" | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$digest" "$asset_name" > "dist/${asset_name}.sha256"
+          printf '%s|%s|%s|%s|%s|%s|%s\n' \
+            "$TARGET" "$OS" "x86_64" "cpu-avx2" "$LOCAL_NAME" "$asset_name" "$digest" > dist/pin.meta
+
+      - name: Attest the processor's kernels
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            dist/*.so
+            dist/*.dll
+
+      - name: Upload the processor's kernel unit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kernel-unit-${{ matrix.os }}-x86_64-cpu-${{ needs.plan.outputs.hash12 }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
   publish-pins:
     name: publish kernel blobs & pins (${{ needs.plan.outputs.hash12 }})
-    needs: [plan, build-linux, build-windows, build-macos, build-cuda-runtime]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cache_hit != 'true' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-cuda-runtime.result == 'success' || needs.build-cuda-runtime.result == 'skipped') }}
+    needs: [plan, build-linux, build-windows, build-macos, build-cuda-runtime, build-cpu]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.cache_hit != 'true' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-cuda-runtime.result == 'success' || needs.build-cuda-runtime.result == 'skipped') && (needs.build-cpu.result == 'success' || needs.build-cpu.result == 'skipped') }}
     concurrency:
       group: kernel-blobs-${{ needs.plan.outputs.hash12 }}
       cancel-in-progress: false

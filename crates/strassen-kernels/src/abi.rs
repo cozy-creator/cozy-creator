@@ -348,8 +348,8 @@ pub type FnKernelTable = unsafe extern "C" fn() -> *const RawKernelTable;
 /// `link_map` while this library remains loaded. Field order guarantees `dlclose` runs BEFORE
 /// `close(fd)`.
 #[cfg(feature = "cuda")]
-struct OpenSidecarLib {
-    lib: Library,
+pub(crate) struct OpenSidecarLib {
+    pub(crate) lib: Library,
     _backing_file: Option<std::fs::File>,
 }
 
@@ -843,7 +843,7 @@ pub struct SidecarProbeInfo {
 }
 
 #[cfg(feature = "cuda")]
-fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLib> {
+pub(crate) fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLib> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd as _;
@@ -866,7 +866,7 @@ fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLi
     }
 }
 
-fn open_and_hash_sidecar(path: &Path) -> Result<(std::fs::File, String)> {
+pub(crate) fn open_and_hash_sidecar(path: &Path) -> Result<(std::fs::File, String)> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| Error::Kernel(format!("failed to open Strassen kernel sidecar {}: {e}", path.display())))?;
     let sha256 = crate::pins::sha256_reader(&mut file)

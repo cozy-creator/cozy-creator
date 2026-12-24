@@ -51,6 +51,8 @@ commit = "6790357d4f99d81e3ead72b4e7f64e33467d6066"
 license = "MIT"
 used_by = [
     "CMakeLists.txt",
+    "csrc/cpu/CMakeLists.txt",
+    "csrc/cpu/ggml_cpu_bridge.cpp",
     "csrc/shims/ggml_cuda_bridge.cu",
     "csrc/shims/ggml_cuda_stubs.cpp",
     "csrc/shims/ggml/mmvq_inst.cu",
