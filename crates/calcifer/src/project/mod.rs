@@ -37,6 +37,7 @@ mod inspect;
 mod jobs;
 pub(crate) mod journal;
 pub(crate) mod key;
+pub(crate) use db::BusyTimeoutGuard;
 pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod view;

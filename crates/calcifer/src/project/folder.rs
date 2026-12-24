@@ -1240,7 +1240,12 @@ pub(crate) struct WriterTurn<'a> {
     _read: Option<super::vault::Read>,
 }
 
-impl WriterTurn<'_> {
+impl<'a> WriterTurn<'a> {
+    fn began(guard: UsedGuard<'a, Option<rusqlite::Connection>>, root: PathBuf, read: Option<super::vault::Read>) -> Self {
+        WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
+        Self { guard: Some(guard), root, _read: read }
+    }
+
     /// Releases `self.shared.writing` (and `WRITING` thread-local) while keeping the vault read
     /// lease (`_read`) alive so a group-commit `fdatasync` runs without holding the writer lock
     /// or letting a vault unmount race with the flush.
@@ -2071,9 +2076,7 @@ impl Folder {
     fn writer_turn(&self) -> Result<WriterTurn<'_>, Error> {
         let root = self.shared.key.0.clone();
         let read = super::vault::read_for_writer(&root)?;
-        let guard = self.shared.writing.lock();
-        WRITING.with(|writing| writing.borrow_mut().push(root.clone()));
-        Ok(WriterTurn { guard: Some(guard), root, _read: read })
+        Ok(WriterTurn::began(self.shared.writing.lock(), root, read))
     }
 
     fn writer<'t>(&self, turn: &'t mut Option<rusqlite::Connection>) -> Result<&'t mut rusqlite::Connection, Error> {
@@ -2359,6 +2362,26 @@ impl Folder {
                 let commit = self.shared.durable.committed();
                 self.flush_turn(turn, commit)?;
             }
+            Ok(value)
+        })
+    }
+
+    /// [`Self::journal_write_ephemeral`] now or not at all: `project_busy` while a transition, another write here or another program
+    /// has the database. For what must never hold up who asks (`RunJournal::journal_now`).
+    pub(crate) fn journal_write_now<T>(&self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::store::Result<T>) -> crate::store::Result<T> {
+        let busy = || crate::store::StoreError::Locked("project_busy".into());
+        crate::store::blocking(|| {
+            if self.acting_here() { return Err(busy()); }
+            let root = self.shared.key.0.clone();
+            let read = super::vault::try_read_gate(&root).ok_or_else(busy)?;
+            let mut turn = WriterTurn::began(self.shared.writing.try_lock().ok_or_else(busy)?, root, Some(read));
+            let conn = self.writer(&mut turn).map_err(|error| crate::store::StoreError::Protected(error.code.to_string()))?;
+            let _now = db::BusyTimeoutGuard::zero(conn)?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let (seen, value) = (self.version(), write(&tx)?);
+            tx.commit()?;
+            if let Some(held) = self.shared.held.lock().as_mut().filter(|held| held.seen == seen) { held.seen = self.version(); }
+            self.checkpoint_beside();
             Ok(value)
         })
     }

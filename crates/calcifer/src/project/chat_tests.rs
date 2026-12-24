@@ -259,6 +259,28 @@ async fn an_answer_that_failed_partway_keeps_its_words() {
     assert_eq!(said(&project, "chat", &id_of(1)), ["Hi", "Hel"]);
 }
 
+/// Words are told whatever has the project's database: another program, or an edit here. The next after it lets go writes them all down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_never_wait_for_the_database() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = chat_in(root.path(), json!({})).await;
+    let store = api.projects.store(&api, &project.id).await.unwrap();
+    let id = accept_run(&api.calcifer, &store, Some(project.id.clone()), Default::default(), &project.root, 8, "k-held");
+    let say = |text| api.calcifer.push_words_for_test(&id, 1, text);
+    let kept = || store.words(id.as_str()).unwrap().1.into_values().collect::<String>();
+    say("The fox");
+    let other = rusqlite::Connection::open(project.folder.db()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (mut events, began) = (api.calcifer.subscribe(), std::time::Instant::now());
+    say("The fox is quick");
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "it waited {:?}", began.elapsed());
+    assert!(matches!(events.try_recv().unwrap().1, api::calcifer::Event::OutputTextDelta { delta, .. } if delta == " is quick"));
+    assert_eq!(kept(), "The fox");
+    other.execute_batch("ROLLBACK").unwrap();
+    say("The fox is quick.");
+    assert_eq!(kept(), "The fox is quick.");
+}
+
 /// A Responses request's words are only words: `<title>` stays that in a project with a box called title.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_words_name_no_box() {

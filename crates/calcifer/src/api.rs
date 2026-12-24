@@ -1428,22 +1428,27 @@ pub(crate) mod follow_tests {
         }
     }
 
-    /// A canceled run keeps what it had said when its machine is gone, or never answers how it ended.
+    /// A run that ends with no outcome of its machine's keeps every word its Calcifer heard, those not written down yet too: canceled
+    /// as its machine is gone or never answers, canceled back in the queue, or lost with its last attempt.
     #[tokio::test]
-    async fn a_canceled_run_keeps_its_words_without_its_machine() {
-        for lost in [true, false] {
+    async fn a_run_keeps_its_words_without_its_machine() {
+        for (how, status) in [("gone", Status::Canceled), ("silent", Status::Canceled), ("queued", Status::Canceled), ("lost", Status::Failed)] {
             let dir = tempfile::tempdir().unwrap();
             let calcifer = Calcifer::open(dir.path()).unwrap();
             let id = accept_test_run(&calcifer, dir.path(), 6, "k-stopped");
-            attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox"), (false, " is")], None).await;
+            attempt(&calcifer, &id, &[(true, "Hm."), (false, "The fox is quick"), (false, ".")], None).await;
             let store = calcifer.maintenance_store();
-            store.request_cancel(id.as_str()).unwrap();
-            match lost {
-                true => drop(calcifer.machine_ended("pod-test", "gone").unwrap()),
-                false => drop(store.cancel_unanswered(id.as_str(), "pod-test", "internal", "no", &calcifer.unfinished()).unwrap()),
+            assert_eq!(store.words(id.as_str()).unwrap().1[&("text".to_owned(), 0, false)], "The fox is quick");
+            let lose = || drop(store.requeue_machine("pod-test", "it was lost", &calcifer.unfinished()).unwrap());
+            let cancel = || drop(store.request_cancel(id.as_str()).unwrap());
+            match how {
+                "gone" => { cancel(); calcifer.machine_ended("pod-test", "gone").unwrap(); }
+                "silent" => { cancel(); store.cancel_unanswered(id.as_str(), "pod-test", "internal", "no", &calcifer.unfinished()).unwrap(); }
+                "queued" => { lose(); cancel(); }
+                _ => { lose(); take(store, &id); lose(); }
             }
             let run = calcifer.record(&store.run(id.as_str()).unwrap().unwrap()).unwrap();
-            assert_eq!((run.status, run.result), (Status::Canceled, Some(serde_json::json!({"text": "The fox is"}))));
+            assert_eq!((run.status, run.result), (status, Some(serde_json::json!({"text": "The fox is quick."}))), "{how}");
         }
     }
 

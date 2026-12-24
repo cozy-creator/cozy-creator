@@ -786,8 +786,15 @@ pub(crate) fn key_digest(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
-/// What each running run had said, by its id, as its result would hold it.
-pub(crate) type Unfinished = std::collections::HashMap<String, v1::Json>;
+/// What a run said that its journal hasn't: each piece from the byte it begins at, after what is kept, or with `anew` in its place.
+pub(crate) struct Unkept {
+    pub(crate) attempt: u32,
+    pub(crate) anew: bool,
+    pub(crate) pieces: Vec<(Speaker, usize, String)>,
+}
+
+/// What each running run said that its journal hasn't, by its id.
+pub(crate) type Unfinished = std::collections::HashMap<String, Unkept>;
 
 /// Shared run-journal operations across maintenance (`Store`), project (`ProjectStore`),
 /// routed (`RunStore`), and vault-transition (`SealingStore`) journals.
@@ -798,6 +805,8 @@ pub(crate) trait RunJournal {
     /// `journal_write` of what is read again from the run's machine, past the cursor kept with it, if a power loss took it: seen
     /// at once, on disk with the next write that waits.
     fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T>;
+    /// `journal_observe` now or not at all: an error while anything else has the database.
+    fn journal_now<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T>;
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()>;
     fn journal_require_machine(&self, name: &str) -> Result<()>;
     fn journal_keep_machine(&self, machine: &MachineRow) -> Result<()>;
@@ -1432,23 +1441,10 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// Keeps what run `id` said while it goes, until it ends (`end`): `pieces`, each from the byte it begins at, after what is kept, or
-    /// with `anew` in its place.
-    fn keep_words(&self, id: &str, attempt: u32, anew: bool, pieces: &[(Speaker, usize, String)]) -> Result<()> {
-        self.journal_observe(|tx| {
-            if anew {
-                tx.execute("DELETE FROM run_words WHERE run = ?1", [id])?;
-            }
-            let mut keep = tx.prepare(
-                "INSERT INTO run_words (run, attempt, output, idx, thinking, at, text)
-                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM runs WHERE id = ?1 AND state <> 'settled'",
-            )?;
-            for ((output, index, thinking), at, text) in pieces {
-                let at = *at as i64;
-                keep.execute(params![id, attempt, output, index, thinking, at, seal_run_text(tx, id, &words_context(id, output, *index, *thinking, at), text)?])?;
-            }
-            Ok(())
-        })
+    /// Keeps what run `id` said while it goes, until it ends (`end`). `now`: at once or not at all.
+    fn keep_words(&self, id: &str, words: &Unkept, now: bool) -> Result<()> {
+        let keep = |tx: &Transaction<'_>| keep_in(tx, id, words);
+        if now { self.journal_now(keep) } else { self.journal_observe(keep) }
     }
 
     /// What run `id` has said so far, and the attempt that said it.
@@ -1562,7 +1558,7 @@ pub(crate) trait RunJournal {
     }
 
     /// Returns run `id` to Calcifer's queue, its machine lost, saying `why` (`requeue_in`, cl-1132). `unsent`: only one never sent,
-    /// as a machine that doesn't answer may hold one it was sent. `said`: what a canceled one had said.
+    /// as a machine that doesn't answer may hold one it was sent. `said`: what its journal hasn't of its words.
     fn requeue(&self, id: &str, why: &str, unsent: bool, said: &Unfinished) -> Result<Vec<Event>> {
         self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && (!unsent || row.state == State::Queued) => {
@@ -1578,8 +1574,9 @@ pub(crate) trait RunJournal {
     fn cancel_unanswered(&self, id: &str, machine: &str, code: &str, message: &str, said: &Unfinished) -> Result<Vec<Event>> {
         self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && row.cancel_requested => {
+                keep_said(tx, id, said)?;
                 let message = format!("canceled, though {machine} wouldn't answer: {code}: {message}");
-                end_canceled(tx, id, message, said)
+                end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message, ..Default::default() }))
             }
             _ => Ok(vec![]),
         })
@@ -1649,7 +1646,7 @@ pub(crate) trait RunJournal {
     }
 
     /// Returns every unsettled run on `machine` to Calcifer's queue, saying `why` (`requeue_in`, cl-1132): it ended, or is no machine
-    /// here. `said`: what each canceled one had said. Answers the events, by run.
+    /// here. `said`: what each one's journal hasn't of its words. Answers the events, by run.
     fn requeue_machine(&self, machine: &str, why: &str, said: &Unfinished) -> Result<Vec<(RunId, Event)>> {
         self.journal_write(|tx| {
             let mut statement = tx.prepare(&format!(
@@ -2279,6 +2276,22 @@ impl Store {
         blocking(|| {
             let mut conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+    }
+
+    /// [`Self::write_ephemeral`] now or not at all (`RunJournal::journal_now`).
+    pub(crate) fn write_now<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+        blocking(|| {
+            let conn = match self.writer.try_lock() {
+                Ok(conn) => conn,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(StoreError::Locked("store_busy".into())),
+            };
+            let _now = crate::project::BusyTimeoutGuard::zero(&conn)?;
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             tx.commit()?;
             Ok(value)
@@ -3326,11 +3339,13 @@ fn retried(tx: &Transaction, id: &str, why: &str) -> Result<()> {
 /// machine's own job (an install, a warm set, an update: it was for that machine, and what asked for it places its work again), or a
 /// call its caller pinned to the machine (`--on <machine>`: it measures that machine, and another may be another session's: cl-1316),
 /// it fails in one line. A pin is to a machine: a rental whose order never filled (it never served) was none yet, so a call asked of
-/// it is placed again, as `--on new`'s is (Paul 11-19). One its asker canceled ends canceled, with what it had `said`.
+/// it is placed again, as `--on new`'s is (Paul 11-19). One its asker canceled ends canceled. What it `said` goes into its journal first,
+/// for whichever end it comes to, now or from the queue.
 fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: &Unfinished) -> Result<Vec<Event>> {
     let id = row.id.as_str();
+    keep_said(tx, id, said)?;
     if row.cancel_requested {
-        return end_canceled(tx, id, format!("canceled; {why}"), said);
+        return end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message: format!("canceled; {why}"), ..Default::default() }));
     }
     let run = match run_name(tx, row) {
         name if name.is_empty() => row.target.clone(),
@@ -3376,14 +3391,25 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: &Un
     Ok(vec![log_event(seq, at_ms, "warning".to_owned(), text), lifecycle(tx, id)?])
 }
 
-/// Ends run `id` canceled with no outcome of its machine's: what it had `said` stands as its result, as it does with one.
-fn end_canceled(tx: &Transaction, id: &str, message: String, said: &Unfinished) -> Result<Vec<Event>> {
-    if let Some(result) = said.get(id) {
-        let outcome = v1::Outcome { status: "canceled".into(), result: Some(result.clone()), ..Default::default() };
-        let sealed = seal_run(tx, id, &run_context(id, "outcome"), &serde_json::to_vec(&outcome).expect("serializes"))?;
-        tx.execute("UPDATE runs SET outcome = ?2 WHERE id = ?1", params![id, sealed])?;
+/// `words` of run `id` into its journal: a piece written before, and grown since, in its own place.
+fn keep_in(tx: &Transaction, id: &str, words: &Unkept) -> Result<()> {
+    if words.anew {
+        tx.execute("DELETE FROM run_words WHERE run = ?1", [id])?;
     }
-    end(tx, id, Status::Canceled, Some(Reason { code: "canceled".into(), message, ..Default::default() }))
+    let mut keep = tx.prepare(
+        "INSERT INTO run_words (run, attempt, output, idx, thinking, at, text)
+         SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM runs WHERE id = ?1 AND state <> 'settled'
+         ON CONFLICT DO UPDATE SET attempt = excluded.attempt, text = excluded.text WHERE length(excluded.text) > length(run_words.text)",
+    )?;
+    for ((output, index, thinking), at, text) in &words.pieces {
+        let at = *at as i64;
+        keep.execute(params![id, words.attempt, output, index, thinking, at, seal_run_text(tx, id, &words_context(id, output, *index, *thinking, at), text)?])?;
+    }
+    Ok(())
+}
+
+fn keep_said(tx: &Transaction, id: &str, said: &Unfinished) -> Result<()> {
+    said.get(id).map_or(Ok(()), |words| keep_in(tx, id, words))
 }
 
 fn lifecycle(tx: &Transaction, id: &str) -> Result<Event> {
@@ -3406,7 +3432,11 @@ fn words_in(conn: &Connection, id: &str) -> Result<(u32, Words)> {
         let (output, index, thinking, at): (String, u32, bool, i64) = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
         let piece = open_text(&words_context(id, &output, index, thinking, at), &row.get::<_, String>(5)?)?;
         attempt = row.get(0)?;
-        words.entry((output, index, thinking)).or_default().push_str(&piece);
+        let said: &mut String = words.entry((output, index, thinking)).or_default();
+        // A piece may begin with words had already. One past a gap isn't joined on: what is kept is always how the answer began.
+        if let Some(new) = said.len().checked_sub(at as usize).and_then(|had| piece.get(had..)) {
+            said.push_str(new);
+        }
     }
     Ok((attempt, words))
 }
@@ -3807,6 +3837,9 @@ impl RunJournal for Store {
     fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write_ephemeral(f)
     }
+    fn journal_now<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write_now(f)
+    }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
         if new.project.is_some() {
             return Err(StoreError::Protected("project_store_required".into()));
@@ -3851,6 +3884,9 @@ impl RunJournal for crate::project::ProjectStore {
     }
     fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write_ephemeral(f)
+    }
+    fn journal_now<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write_now(f)
     }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
         self.admit_submission(new)
@@ -3899,6 +3935,12 @@ impl RunJournal for RunStore<'_> {
             Self::Project(store) => store.journal_observe(f),
         }
     }
+    fn journal_now<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Maintenance(store) => store.journal_now(f),
+            Self::Project(store) => store.journal_now(f),
+        }
+    }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
         match self {
             Self::Maintenance(store) => store.journal_admit_submission(new),
@@ -3942,6 +3984,9 @@ impl RunJournal for crate::project::journal::SealingStore<'_> {
         self.write(f)
     }
     fn journal_observe<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write(f)
+    }
+    fn journal_now<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.write(f)
     }
     fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {

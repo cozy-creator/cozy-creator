@@ -373,6 +373,12 @@ impl ProjectStore {
         self.project.folder.journal_write_ephemeral(write)
     }
 
+    /// [`Self::write_ephemeral`] now or not at all (`Folder::journal_write_now`).
+    pub(crate) fn write_now<T>(&self, write: impl FnOnce(&Transaction<'_>) -> store::Result<T>) -> store::Result<T> {
+        self.validate()?;
+        self.project.folder.journal_write_now(write)
+    }
+
     /// `write` of what the project's held rows keep too (`Folder::journal_write_held`).
     pub(crate) fn write_held<T>(&self, write: impl FnOnce(&Transaction<'_>) -> store::Result<T>) -> store::Result<T> {
         self.validate()?;

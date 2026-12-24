@@ -230,17 +230,18 @@ pub(super) fn inspect(path: &Path) -> Result<(String, Stored), Error> {
     Ok((id, load(&tx, path)?))
 }
 
-/// Temporarily sets `busy_timeout(Duration::ZERO)` on `conn` and unconditionally restores `WAIT`
+/// Temporarily sets `busy_timeout(Duration::ZERO)` on `conn` and unconditionally restores what it was
 /// on drop (even if the guarded work panics or returns early).
-struct BusyTimeoutGuard<'a> {
+pub(crate) struct BusyTimeoutGuard<'a> {
     conn: &'a Connection,
     restore: Option<std::time::Duration>,
 }
 
 impl<'a> BusyTimeoutGuard<'a> {
-    fn zero(conn: &'a Connection) -> rusqlite::Result<Self> {
+    pub(crate) fn zero(conn: &'a Connection) -> rusqlite::Result<Self> {
+        let was = conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))?;
         conn.busy_timeout(std::time::Duration::ZERO)?;
-        Ok(Self { conn, restore: Some(WAIT) })
+        Ok(Self { conn, restore: Some(std::time::Duration::from_millis(was.into())) })
     }
 
     fn restore(mut self) -> rusqlite::Result<()> {

@@ -1184,22 +1184,6 @@ mod tests {
             .collect()
     }
 
-    /// An answer whose machine died partway keeps its words and says it isn't whole, and why.
-    #[tokio::test]
-    async fn an_answer_cut_by_its_machine_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let (api, id, mut answering) = asked(dir.path(), true).await;
-        attempt(&api.calcifer, &id, &[(false, "The fox")], None).await;
-        let reason = Some(::api::machine::Reason { code: "machine_stopped".into(), ..Default::default() });
-        let died = ::api::machine::Outcome { status: "failed".into(), reason, ..Default::default() };
-        api.calcifer.maintenance_store().settle(id.as_str(), &died, 9).unwrap();
-        answering.caught_up();
-        let end = answering.pending.pop_back().unwrap();
-        let (response, item) = (&end["response"], &end["response"]["output"][0]);
-        assert_eq!((&end["type"], &response["status"], &response["error"]["code"]), (&json!("response.failed"), &json!("failed"), &json!("machine_stopped")));
-        assert_eq!((&item["status"], &item["content"][0]["text"]), (&json!("incomplete"), &json!("The fox")));
-    }
-
     /// A stream that just ended would read as a whole answer (cl-1500). Its run isn't canceled: it goes on.
     #[tokio::test]
     async fn a_stream_cut_by_a_stop_says_so() {
