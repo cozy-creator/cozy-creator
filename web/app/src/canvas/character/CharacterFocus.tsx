@@ -12,7 +12,8 @@ import { projectMediaCandidates } from "../mediaPicker"
 import { nameKey } from "../names"
 import { collectFocusReferences } from "../referenceColumn"
 import { hexOf, valueIn } from "../shown"
-import { addRaw, appendTake, editLook, generate, importRaws, jobKey, pending, update } from "./edit"
+import { addRaw, appendTake, editLook, generate, importRaws, jobKey, pending, removeRaw, update } from "./edit"
+import { rawPin } from "./references"
 import { canName, characterOf, type Character, type Look } from "./model"
 import "./CharacterFocus.css"
 
@@ -30,7 +31,12 @@ function References({ name, view, character }: Props & { character: Character })
   const pick = useRef<HTMLInputElement>(null)
   useSignal(store.names)
   const tools = useSignal(store.tools)
-  const refs = collectFocusReferences(store, name, view, tools, { fields: { raws: character.raws } })
+  const refs = collectFocusReferences(store, name, view, tools, { fields: { raws: character.raws } }).map((item) => {
+    const raw = `<${item.mention}>`
+    const pin = character.rawPins?.[character.raws.indexOf(raw)]
+    if (!pin || rawPin(store, name, raw, pin)) return item
+    return { ...item, missing: true, clickable: false, sha256: undefined }
+  })
   const sources = projectMediaCandidates({
     names: store.namesLike("", name),
     kindOf: (source) => store.kindOf(source, name),
@@ -42,8 +48,7 @@ function References({ name, view, character }: Props & { character: Character })
     return character.raws.includes(raw) ? [] : [raw]
   })
   return (
-    <FocusReferences refs={refs} remove={(mention) => void update(store, view.id,
-      (c) => ({ ...c, raws: c.raws.filter((r) => r !== `<${mention}>`) }))}>
+    <FocusReferences refs={refs} remove={(mention) => removeRaw(store, view.id, `<${mention}>`)}>
       <button type="button" className="tb" onClick={() => pick.current?.click()}>
         <Icon name="plus" /> Add files
       </button>
@@ -148,7 +153,8 @@ function Focus({ name, view, character }: Props & { character: Character }) {
     if (id) setViewed((v) => v[look.id] && v[look.id] !== picked ? v : { ...v, [look.id]: id })
   }
 
-  const images = character.raws.flatMap((ref) => {
+  const images = character.raws.flatMap((ref, i) => {
+    if (!rawPin(store, name, ref, character.rawPins?.[i])) return []
     const file = store.fileOf(ref.slice(1, -1), name)
     return file?.field === "image" && !file.absent ? [{ label: ref.slice(1, -1), sha: "sha256:" + hexOf(file.sha256), path: (file.width ?? Infinity) > 2048 ? file.path : undefined }] : []
   })
@@ -233,6 +239,10 @@ function Focus({ name, view, character }: Props & { character: Character }) {
                   <form key={look.id} onSubmit={async (e) => {
                     e.preventDefault()
                     const data = new FormData(e.currentTarget)
+                    if (["body", "face"].some((key) => !character.raws.some((r, i) =>
+                      rawPin(store, name, r, character.rawPins?.[i])?.sha256 === data.get(key)))) {
+                      return say("A reference changed. Choose the sheets again.")
+                    }
                     const id = crypto.randomUUID()
                     if (await appendTake(store, view, look.id, {
                       id, body: String(data.get("body")), face: String(data.get("face")), prompt: look.prompt, description: "",
