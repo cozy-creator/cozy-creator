@@ -2999,10 +2999,8 @@ mod tests {
         prompting: PromptingSpec {
             dialect: "plain",
             edit_first: false,
-            native_rewriter: None,
-            supports_negative: false,
+            ..PromptingSpec::NONE
         },
-        prompting_profiles: &[],
         prompt_guide: None,
         recipes: &[],
         retired_fields: &[],

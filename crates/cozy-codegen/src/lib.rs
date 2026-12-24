@@ -159,9 +159,9 @@ mod tests {
     };
 
     #[test]
-    fn generates_all_27_models_with_unique_identifiers() {
+    fn generates_all_12_models_with_unique_identifiers() {
         let specs = sorted_specs(ALL_SPECS);
-        assert_eq!(specs.len(), 27);
+        assert_eq!(specs.len(), 12);
 
         let mut targets = HashSet::new();
         let mut req_names = HashSet::new();

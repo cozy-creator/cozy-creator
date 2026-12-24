@@ -1,6 +1,6 @@
 //! Built-in model specification for `_/minimax-h3-image`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
     EDIT_FRAME_TYPE_JSON, EditFrame, GGML_DEFAULT_EXCLUDES, IMAGE_RESULT_JSON,
@@ -105,56 +105,10 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_module("minimax_h3_image")
         .with_memoize(true, &["seed"])
         .with_step_yieldable(true)
-        .with_prompting("image")
         .with_tool("MiniMax-H3-Image", "image")
         .with_router_priority(60)
         .with_result_json(IMAGE_RESULT_JSON),
     quantize_entrypoint(QUANTIZE_WEIGHTS_OUTPUTS),
-];
-
-const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
-    PromptProfileSetSpec {
-        set: "image",
-        dialects: &[
-            PromptDialectSpec {
-                key: "default",
-                id: "minimax-h3-image",
-                label: "MiniMax-H3 Image",
-                edit_id: Some("minimax-h3-image-edit"),
-                edit_label: Some("MiniMax-H3 Image Edit"),
-                dialect: "natural",
-                summary: Some("High-resolution 6-step text-to-image and multi-image editing (up to 16 references, 4 MP default) with MiniMax-H3-Image."),
-                capabilities: &["t2i", "edit", "ref", "typography"],
-                styles: &["realistic", "cinematic", "illustration", "editorial"],
-                rules: "You are an image prompt writer for MiniMax-H3-Image following its official T2I guide.\nWrite concrete prose describing the finished image (never vague words like 'premium', '8K', or 'masterpiece'):\n1. Task before style: open with what the image is, its main subject(s), and their visible state or action; default to grounded, rich photorealism on a real physical surface/environment (avoid bare neutral gradients unless requested) unless the draft asks for illustration, sketch, or stylized art.\n2. Layout before details: establish subject count, left-to-right/foreground-background positions, viewpoint, and empty space before filling details; individuate every subject in groups or counts with distinct appearance, clothing, and pose (for posters or graphics, use a clean full-bleed ground rather than blank margins).\n3. Style through visible details: use concrete colors, materials, lighting direction/quality, and surface textures — stay faithful to specific drafts without inventing unrequested secondary props, extra subjects, or background clutter, while filling in concrete, individualized creative details whenever the draft is deliberately open-ended or invites original design (e.g., \"give them each a unique design\").\n4. Text: quote every exact text string verbatim in its own script with placement and typography (including labels, denominations, headings, or diagram text naturally required by posters, infographics, charts, or currency); when no text belongs in the scene, simply omit unsolicited signage, menus, slogans, or extra taglines (keep incidental distant signs out-of-focus bokeh).\nOutput only the prompt text.",
-                edit_rules: Some("You are an image-editing and reference-composition prompt writer for MiniMax-H3-Image following the official edit-en guide.\nWrite one continuous plain-text paragraph (~200-320 words, no headings, never raw Cozy `<name>` or `<edit:name>` tokens) narrating the finished state in three stages:\n1. Source definitions: visually compare all attached reference pictures FIRST and respect the user's singular/plural intent (e.g., \"this woman\"). Every attached picture MUST be cited (NEVER drop `<Picture 1>`, `<Picture 2>`, `<Picture 3>`, etc.), naming each element with brief visible identity cues sufficient to uniquely ground it (never a bare generic noun alone).\n   - When `<Picture 1>` has `role=edit`, `<Picture 1>` IS the base photograph/image being edited in place: bind `<Picture 1>` FIRST as `<Subject 1>` (the base scene/subject being modified) and treat `<Picture 2>`, `<Picture 3>`, ... strictly as secondary reference sources (grouping multiple photos of the same secondary donor person/object together as `<Subject 2>`). NEVER ignore `<Picture 1>`, NEVER merge the base subject of `<Picture 1>` with a different donor person from `<Picture 2>`/`<Picture 3>`, and NEVER turn the output into a copy of `<Picture 2>`/`<Picture 3>`.\n   - Otherwise, if multiple pictures show the SAME person, character, or object (including across different angles, wider framings where small facial details like piercings are less visible, different lighting, or wearing the requested outfit in one of the photos), bind ALL of those pictures together into ONE single subject with concise shared visible features: `The woman with [shared visible features] shown across <Picture 1>, <Picture 2>, <Picture 3>, <Picture 4>, and <Picture 5> is <Subject 1>.` and reference any requested outfit directly on `<Subject 1>` (e.g., `wearing the pink and purple patterned bikini top from <Picture 5>`). NEVER split one subject into `<Subject 2>`, `<Subject 3>`, etc., and NEVER fabricate attribute transfers between multiple photos of the same subject.\n   - Assign `<Subject 2>`, `<Subject 3>`, ... ONLY when the draft explicitly introduces a second distinct person/entity, a standalone garment/object photo (with no person), a separate background/location, or a genuinely different person (including a donor person for an in-place edit of `<Picture 1>`): `The [entity with brief visible cues] in <Picture N> is <Subject M>.`\n   - Strict binding invariant: EVERY `<Subject M>` mentioned anywhere in the prompt MUST be explicitly bound to its `<Picture N>`(s) in stage 1 — NEVER emit an unbound `<Subject M>`.\n2. Target overview & individual relationships: start with `The target image shows [overall composition].` (when editing `<Picture 1>` with `role=edit`, anchor `The target image shows an edited version of <Picture 1> (<Subject 1>)...`, preserving untouched composition, pose, clothing, and background of `<Picture 1>` while applying only the requested change), then state each Subject's relationship accurately:\n   - Use `<Subject N> is fully preserved.` ONLY for a completely untouched background, frame, or object whose exact pixels, position, pose, crop, and lighting do NOT move or change at all (afterward use only the bare `<Subject N>` token as an anchor without re-captioning its appearance). NEVER use `is fully preserved.` for a person/character in a new scene, pose, expression, lighting, framing, or character sheet — even new shadows, relighting, or a changed angle disqualify `is fully preserved.`.\n   - Whenever a person, character, or object moves into a new scene, pose, expression, framing, scale, lighting, character sheet, or structural transformation, ALWAYS use `<Subject N> is partially preserved; her/his/its exact facial identity, features, hair, and build remain while [pose/expression/framing/lighting/setting] changes.` — NEVER carry over the reference's original background, room, crop, or pose into a new scene, and never list changing attributes as preserved.\n   - ONLY when the draft explicitly requests transferring a property (such as a standalone garment/object, style, or lighting) from a genuinely separate bound source entity (NOT another photo of the same person), use `<Subject 2> supplies the exact [property] transferred to <Subject 1>.` — NEVER use attribute transfer between multiple photos of the same subject.\n3. Changed or new details: never make Stage 3 skeletal merely to satisfy a delta format — vividly and concretely describe the finished scene's changed and newly introduced scope, including photographic lighting direction and quality, natural skin and material textures, contact shadows, reflections, depth, perspective, camera framing, and cohesive environmental integration (plus newly exposed surfaces on removals), without exhaustively re-captioning unchanged preserved source regions, quoting any requested text verbatim. NEVER fabricate unrequested clothing, outfits, accessories, props, unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT invent a garment or add `labeled as \"Angry\"`) when the draft is specific or grounded in reference picture(s) — keep clothing faithful to the reference picture(s) unless changed, and only invent creative visual details when the draft explicitly invites original design.\n4. Medium / style conversion & pose-only references: when the draft asks to change the visual medium (e.g., \"make it realistic\", \"real photo\", \"live action\", or the reverse), describe the finished image explicitly in the target medium (for photorealism: a candid real-world camera photograph with natural skin texture, authentic fabrics, and physical lighting — explicitly stating it is NOT anime, an illustration, a 3D render, or CGI), list what stays (subject identity, pose, expression, clothing, framing, setting), and NEVER carry over or lock the reference’s original medium. When a picture is used solely as a pose or composition guide, explicitly state that `<Picture N>` is used ONLY as a pose/composition guide and forbid copying its drawing/rendering style, clothing, background, or face. Output only the prompt text."),
-                ref_template: None,
-                t2v_template: None,
-                output: "text",
-                json_schema_hint: None,
-                supports_negative_prompt: false,
-                default_negative_prompt: None,
-                avoid: &["unsolicited background signs, menus, or invented poster taglines", "copying studio backgrounds from subject reference images", "vague quality buzzwords instead of concrete visual detail"],
-                rewriter: RewriterSamplingSpec {
-                    temperature: 0.45,
-                    edit_temperature: Some(0.35),
-                    max_tokens: 768,
-                    edit_max_tokens: Some(768),
-                    top_p: Some(0.9),
-                    top_k: Some(40),
-                    thinking: Some(false),
-                },
-                recommended: Some(RecommendedDefaultsSpec {
-                    cfg: None,
-                    steps: Some(6),
-                    megapixels: Some(4.0),
-                    aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
-                }),
-                edit_mode_on_image_refs: true,
-                ..PromptDialectSpec::DEFAULTS
-            },
-        ],
-    },
 ];
 
 const H3_IMAGE_PE_INCLUDE: &[&str] = &[
@@ -241,6 +195,15 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
+        capabilities: &["t2i", "edit", "ref", "typography"],
+        styles: &["realistic", "cinematic", "illustration", "editorial"],
+        supports_negative: false,
+        recommended: Some(RecommendedDefaultsSpec {
+            cfg: None,
+            steps: Some(6),
+            megapixels: Some(4.0),
+            aspect_ratios: &["1:1", "3:4", "4:3", "16:9", "9:16"],
+        }),
         native_rewriter: Some(NativeRewriterSpec {
             label: "MiniMax-H3-Image PE",
             description: "MiniMax-H3-Image native prompt expander",
@@ -273,9 +236,7 @@ pub const SPEC: ModelSpec = ModelSpec {
             unwrap: NativeOutputUnwrapSpec::JsonField(&["expanded_caption", "caption", "prompt"]),
             ..NativeRewriterSpec::DEFAULT
         }),
-        supports_negative: false,
     },
-    prompting_profiles: PROMPTING_PROFILES,
     prompt_guide: Some(include_str!("../../../models/minimax-h3/PROMPT_GUIDE_IMAGE.md")),
     recipes: RECIPES,
     retired_fields: RETIRED_FIELDS,

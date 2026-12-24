@@ -6713,11 +6713,13 @@ impl Walk {
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             };
             let maker_named = format!("{}/{}", package.name, maker.function);
-            if !package.is_wasm
-                && let Err(why) = ::api::builtins::servable(&maker_named)
-            {
-                return Err(crate::runs::unservable_builtin_error(&maker_named, why));
-            }
+            crate::runs::check_native_servable(
+                &package.name,
+                &maker_named,
+                package.document(),
+                package.is_wasm || package.has_wasm_artifact,
+                false,
+            )?;
             let now = self.folder().lock()?;
             let explicit_seed = next.take.as_ref().and_then(|take| take.seed);
             let pickup = next.take.as_ref().and_then(|take| take.pickup.clone());

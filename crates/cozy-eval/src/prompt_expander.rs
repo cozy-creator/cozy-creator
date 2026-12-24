@@ -362,8 +362,8 @@ fn parse_tool_parts(tool: &str) -> (String, String) {
     }
 }
 
-/// Derive the expected Calcifer enhance profile ID directly from Cozy's single manifest source
-/// (`api::guides::resolve_profile_for_tool`, `xs-251`) — zero duplicate lookup tables.
+/// Derive the expected prompt profile / lineage ID directly from Cozy's single manifest source
+/// (`api::guides::for_tool`), falling back to explicit dialect tags or the normalized package slug.
 pub fn infer_dry_run_profile_id(
     tool_target: &str,
     _model_override: Option<&str>,
@@ -372,19 +372,21 @@ pub fn infer_dry_run_profile_id(
 ) -> String {
     let (pkg, func) = parse_tool_parts(tool_target);
     let edit = has_edit || matches!(func.as_str(), "edit" | "retake");
-    if let Some(profile) = api::guides::resolve_profile_for_tool(tool_target, model_tags) {
-        if edit && profile.edit_rules.is_some() {
-            return profile
-                .edit_id
-                .unwrap_or_else(|| format!("{}-edit", profile.id));
+    for tag in model_tags {
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower.starts_with("dialect-") {
+            return lower;
         }
-        return profile.id;
     }
-    let base = if pkg.is_empty() {
-        "default".to_owned()
-    } else {
-        crate::manifest::canonical_model_name(&pkg)
-    };
+    let base = api::guides::for_tool(tool_target, None, None)
+        .map(|guide| guide.lineage.clone())
+        .unwrap_or_else(|| {
+            if pkg.is_empty() {
+                "default".to_owned()
+            } else {
+                crate::manifest::canonical_model_name(&pkg)
+            }
+        });
     if edit {
         format!("{base}-edit")
     } else {
@@ -6397,7 +6399,7 @@ pub(crate) mod tests {
 
     #[test]
     fn lineage_inference_self_judge_and_presets_work() {
-        // 1. Authoritative `api::guides::resolve_profile_for_tool` on active models
+        // 1. Authoritative `api::guides::for_tool` on active models
         assert_eq!(
             infer_dry_run_profile_id("qwen-image-2/generate", None, &[], false),
             "qwen-image-2"
@@ -6408,11 +6410,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             infer_dry_run_profile_id("flux.3-klein/generate_turbo", None, &[], false),
-            "flux-2"
+            "flux-3-klein"
         );
         assert_eq!(
             infer_dry_run_profile_id("flux.3-klein/generate_turbo", None, &[], true),
-            "flux-2-edit"
+            "flux-3-klein-edit"
         );
         assert_eq!(
             infer_dry_run_profile_id("minimax-h3/generate", None, &[], false),
