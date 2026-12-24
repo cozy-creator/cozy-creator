@@ -36,12 +36,13 @@ use super::{
     apply::{self, Worked},
     assets,
     chat::{Did, Looked, Saw},
-    folder::{self, Ask},
+    folder::{self, Ask, NodeSnapshot},
     format::{self, TEXT},
     graph::{self, name_key},
     history, keyed,
     nodes::{self, Shown},
     planned, render_scoped, vault,
+    written::Boxed,
 };
 use crate::{
     api::{Api, Refusal, parse},
@@ -65,7 +66,7 @@ const ABOUT: [&str; 2] = ["description", TEXT];
 pub(super) const CHANGED: &str = "function_changed";
 
 /// One of Cozy's functions.
-struct Function {
+pub(super) struct Function {
     name: &'static str,
     /// What a model reads of it.
     description: &'static str,
@@ -179,7 +180,7 @@ static FUNCTIONS: LazyLock<Vec<Function>> = LazyLock::new(|| {
     ]
 });
 
-fn function(name: &str) -> Result<&'static Function, Error> {
+pub(super) fn function(name: &str) -> Result<&'static Function, Error> {
     FUNCTIONS.iter().find(|function| function.name == name).ok_or_else(|| {
         let near = node::near(name, FUNCTIONS.iter().map(|function| function.name)).map_or_else(String::new, |near| format!(" Did you mean {near}?"));
         Error::new(Kind::NotFound, "function_unknown", format!("Cozy has no function called {name}.{near}"))
@@ -209,20 +210,17 @@ pub(super) fn offered(name: &str, payload: &mut Map<String, Value>, asked: bool)
     let mut listed = BTreeSet::new();
     let mut functions = vec![];
     for held in tools["functions"].as_array_mut().into_iter().flatten() {
-        let called = held.as_str().or_else(|| held["name"].as_str()).unwrap_or_default().to_owned();
-        if !listed.insert(called.clone()) && chosen.contains(&called) {
-            if held.is_string() {
-                continue;
+        let Some(own) = held.as_str() else {
+            if let Some(called) = held["name"].as_str().filter(|called| chosen.contains(*called)) {
+                return Err(Error::new(Kind::Validation, "function_taken", format!("{name} lists Cozy's {called} and another function of that name. Call the other something else.")));
             }
-            return Err(Error::new(Kind::Validation, "function_taken", format!("{name} lists Cozy's {called} and another function of that name. Call the other something else.")));
+            functions.push(held.take());
+            continue;
+        };
+        let Function { name, description, parameters, .. } = function(own)?;
+        if listed.insert(*name) {
+            functions.push(json!({"name": name, "description": description, "parameters": parameters}));
         }
-        functions.push(match held.as_str() {
-            Some(own) => {
-                let Function { name, description, parameters, .. } = function(own)?;
-                json!({"name": name, "description": description, "parameters": parameters})
-            }
-            None => held.take(),
-        });
     }
     tools["functions"] = Value::Array(functions);
     if !asked && tools["choice"] == "required" {
@@ -396,6 +394,13 @@ pub(super) fn meant(name: &str, arguments: &Value) -> String {
     function(name).map_or("do that", |function| function.does).replace("{}", named.unwrap_or("a box"))
 }
 
+/// What a call was `given`, its box `from`, as its `name` or `names` say it, called `to` now.
+pub(super) fn renamed(given: &mut Value, from: &str, to: &str) {
+    let names = |given: &mut Value| if given.as_str().is_some_and(|named| name_key(plainly(named)) == name_key(from)) { *given = to.into() };
+    given.get_mut("name").into_iter().for_each(names);
+    given.get_mut("names").and_then(Value::as_array_mut).into_iter().flatten().for_each(names);
+}
+
 impl Doing {
     fn read(output: String, said: String) -> Self {
         Self { did: Did { output, said, ..Did::default() }, asks: None, then: Then::Read }
@@ -544,7 +549,7 @@ fn wrong(said: impl Into<String>) -> Error {
 }
 
 /// A call's arguments, those left null left out.
-struct Args<'a> {
+pub(super) struct Args<'a> {
     of: &'a str,
     given: Map<String, Value>,
 }
@@ -590,7 +595,7 @@ fn unfit(schema: &Value, given: &Value) -> Option<String> {
 
 impl<'a> Args<'a> {
     /// `arguments`, held to the schema of `function` whoever wrote them.
-    fn of(function: &'a Function, arguments: &Value) -> Result<Self, Error> {
+    pub(super) fn of(function: &'a Function, arguments: &Value) -> Result<Self, Error> {
         let given = object(arguments).ok_or_else(|| wrong(format!("{}: the arguments aren't a JSON object.", function.name)))?;
         let known = &function.parameters["properties"];
         for (key, value) in &given {
@@ -889,6 +894,15 @@ fn not_own(at: &At<'_>, name: &str, verb: &str) -> Result<(), Error> {
     }
 }
 
+/// Refuses a chat a box that may call functions of Cozy's itself: told what to do there, it would do what this chat may not.
+fn not_working(at: &At<'_>, held: Option<&Boxed>, verb: &str) -> Result<(), Error> {
+    let works = |held: &&Boxed| held.get(FIELD).is_some_and(|tools| chosen(tools).map_or(true, |own| !own.is_empty()));
+    match held.filter(|_| at.chat().is_some()).filter(works) {
+        Some(held) => Err(wrong(format!("{} works on this project itself, so only the person can {verb} it.", held.name))),
+        None => Ok(()),
+    }
+}
+
 /// Every string in `value`.
 fn strings<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
     match value {
@@ -956,8 +970,16 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     if args.words(TEXT).is_some() && ["tool", "fields"].iter().any(|other| args.given.contains_key(*other)) {
         return Err(wrong("`text` is a box of words' own: write it without `tool` or `fields`."));
     }
-    let read = folder.node_snapshot()?;
+    write_onto(at, args, folder.node_snapshot()?).await
+}
+
+/// `write_box` of the project as `read`, which others may have changed by the time a tool is found and the write is worked out.
+pub(super) async fn write_onto(at: &At<'_>, args: &Args<'_>, read: NodeSnapshot) -> Result<Doing, Error> {
+    let folder = &at.project.folder;
+    let named = args.name("name")?;
+    let fields = args.given.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
     let held = read.written.get(named);
+    not_working(at, held, "change")?;
     let name = held.map_or(named, |held| held.name.as_str()).to_owned();
     let has = held.and_then(|held| held.get("tool")?.as_str()).map(str::trim).filter(|tool| !tool.is_empty());
     let same = |asked: &str| has.is_some_and(|has| has == asked || node::plain(has) == node::plain(asked));
@@ -992,7 +1014,7 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
         return Err(wrong("Say what to change: `fields`, `text`, `description`, `tool` or `approved`."));
     }
     // What a chat knows of the box is what it edits: its own last edit, or its last read, which a person's edit since merges with or refuses.
-    let mut merges = false;
+    let mut knew = None;
     if let Some(held) = held {
         let now = node::rev_of(&read.heads);
         let rev = match at.by {
@@ -1002,18 +1024,24 @@ async fn write_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
                 if let Some(field) = touched.iter().find(|field| !seen.knows(field)) {
                     return Err(wrong(format!("You haven't read {field} of {name} as it is. Read this field first: read_box with name {name} and field {field}.")));
                 }
-                merges = held.etag() != seen.etag;
-                let held = |rev: &String| folder.document().ok().flatten().is_some_and(|document| document.heads_of(rev).is_some());
-                if merges { seen.rev.clone().filter(held).ok_or_else(|| changed(&name))? } else { now }
+                knew = Some(seen.etag.clone());
+                let still = |rev: &String| folder.document().ok().flatten().is_some_and(|document| document.heads_of(rev).is_some());
+                if held.etag() != seen.etag { seen.rev.clone().filter(still).ok_or_else(|| changed(&name))? } else { now }
             }
         };
         node.insert("rev".into(), rev.into());
     }
-    let made = held.is_none();
-    let unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(made.then_some(name.as_str())));
+    let id = held.map(|held| held.id.clone());
+    let unnamed = unnamed(args.given.get("fields"), read.written.boxes.iter().map(|held| held.name.as_str()).chain(id.is_none().then_some(name.as_str())));
     drop(read);
     let worked = apply::worked(at.api, at.project, &Apply { nodes: Map::from_iter([(name.clone(), Value::Object(node))]), ..Apply::default() }).await?;
-    let answer = &worked.answer;
+    // The box it was worked out on, which its write holds for: a person may have changed it since `read`.
+    let (answer, on) = (&worked.answer, worked.on());
+    not_working(at, on, "change")?;
+    if at.chat().is_some() && on.map(|on| &on.id) != id.as_ref() {
+        return Err(changed(&name));
+    }
+    let (merges, made) = (on.zip(knew).is_some_and(|(on, knew)| on.etag() != knew), on.is_none());
     if !answer.conflicts.is_empty() {
         let paths = answer.conflicts.iter().map(|conflict| conflict.path.as_str()).collect::<Vec<_>>().join(", ");
         return Err(wrong(format!("Someone changed {paths} since you read it, so nothing was written. Read {name} again.")));
@@ -1078,7 +1106,9 @@ fn delete_box(at: &At<'_>, args: &Args<'_>) -> Result<Doing, Error> {
     }
     let folder = &at.project.folder;
     let held = folder.node_snapshot()?;
-    let view = nodes::view(held.written.get(&name).ok_or_else(|| changed(&name))?, &held.lock, folder);
+    let boxed = held.written.get(&name).ok_or_else(|| changed(&name))?;
+    not_working(at, Some(boxed), "delete")?;
+    let view = nodes::view(boxed, &held.lock, folder);
     let takes = match held.lock.asset(&name).map_or(0, |held| held.succeeded_versions().count()) {
         0 => String::new(),
         1 => " with 1 take".into(),

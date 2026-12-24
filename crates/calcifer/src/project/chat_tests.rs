@@ -132,7 +132,7 @@ async fn a_chat_deleted_as_it_answers_comes_back_with_undo() {
     let http = reqwest::Client::new();
     assert!(http.delete(format!("{at}/assets/chat")).send().await.unwrap().status().is_success());
     // As `land` records it, the delete having committed since `land` first looked.
-    let recorded = walk.record(None, "chat", "text", turn(2, 2, Some(1), "Late"), "version", false, |_, _| {}).unwrap();
+    let recorded = walk.record(None, "chat", "text", turn(2, 2, Some(1), "Late"), "version", false, |_, _, _| {}).unwrap();
     assert_eq!(recorded, None);
     assert!(project.folder.lock().unwrap().asset("chat").is_none());
     let undone = http.post(format!("{at}/history/undo")).send().await.unwrap();

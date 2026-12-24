@@ -315,7 +315,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         files: folder::Files::from([("image".to_owned(), hash.clone())]),
         fields: Some(original_fields),
         tool: Some("fixture/image".to_owned()), ..Default::default()
-    }, "version", false, |_, _| {}).unwrap();
+    }, "version", false, |_, _, _| {}).unwrap();
     let doc = Doc::load(&series.folder).unwrap();
     assert_eq!(doc.stand(&series.folder.lock().unwrap())[at].version(), Some(1));
     series.folder.update_lock(|lock| assert_eq!(lock.number(&original.name, "image"), 3)).unwrap();
@@ -325,7 +325,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     assert_eq!(Doc::load(&series.folder).unwrap().stand(&series.folder.lock().unwrap())[at].version(), Some(1));
     landing.record(None, &original.name, "image", folder::Version {
         files: folder::Files::from([("image".to_owned(), hash.clone())]), ..Default::default()
-    }, "version", true, |_, _| {}).unwrap();
+    }, "version", true, |_, _, _| {}).unwrap();
     assert_eq!(Doc::load(&series.folder).unwrap().stand(&series.folder.lock().unwrap())[at].version(), Some(4));
     let _ = super::super::unpin(State(api.clone()), Path(series.id.clone()), Ok(Bytes::from(json!({"name":original.name}).to_string()))).await.unwrap();
     let unpinned = series.folder.written().unwrap();
@@ -347,7 +347,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     let first = make(&api, &series.id, json!({"name":"first-output","kind":"image","fields":{}})).await;
     landing.record(None, &first, "image", folder::Version {
         files: folder::Files::from([("image".to_owned(), hash.clone())]), ..Default::default()
-    }, "version", false, |_, _| {}).unwrap();
+    }, "version", false, |_, _, _| {}).unwrap();
     // A box's first take is its state, not approved (cl-908).
     let first_doc = Doc::load(&series.folder).unwrap();
     assert_eq!(first_doc.stand(&series.folder.lock().unwrap())[first_doc.find(&first).unwrap()].version(), Some(1));
@@ -388,7 +388,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         files: folder::Files::from([("image".to_owned(), hash.clone())]),
         fields: Some(serde_json::from_value(json!({"prompt":format!("Use <{hint}>"),"notes":[{"description":format!("Keep <{hint}>")}]})).unwrap()),
         ..Default::default()
-    }, "version", false, |_, _| {}).unwrap();
+    }, "version", false, |_, _, _| {}).unwrap();
     let snapshot_number = series.folder.lock().unwrap().asset(&original.name).unwrap().versions.last().unwrap().number;
     super::super::rename_now(&series, &series.id, api::calcifer::project::Rename { from: hint, to: "renamed_hint".into() }).unwrap();
     let Json(history) = read(State(api.clone()), Path((series.id.clone(), original.name.clone())), Query(Asked { call: false })).await.unwrap();
@@ -415,7 +415,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
         // Canceled between its turn and its quote, it doesn't wait for another turn, and its render is over.
         graph.go(jobs[0]);
         assert_eq!(graph.cancel(|name, _| name == reader), (vec![], jobs.clone()));
-        graph.put_back(jobs[0]);
+        assert!(!graph.put_back(jobs[0]));
         assert!(!graph.ready(usize::MAX).contains(&jobs[0]) && !graph.owes(&video.id));
     }
 

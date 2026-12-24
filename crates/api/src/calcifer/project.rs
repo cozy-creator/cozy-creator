@@ -384,8 +384,9 @@ pub struct WorkAsks {
 #[serde(tag = "say", rename_all = "snake_case")]
 pub enum WorkSay {
     /// Yes to what it asks, as they were shown it; a render, on these machines, at this price, as `Runs` says them. What would come to
-    /// something else by now is asked again.
+    /// something else by now is asked again. `answer` is the one whose call asks (`WorkNow::answer`), as a box may hold several conversations.
     Agree {
+        answer: String,
         asked: WorkAsks,
         #[serde(default)]
         on: Vec<On>,
@@ -393,7 +394,7 @@ pub enum WorkSay {
         agreed: Option<crate::calcifer::Agreed>,
     },
     /// No to it.
-    Refuse { call: String },
+    Refuse { answer: String, call: String },
     /// It goes on from answer `answer`, where it had stopped (`VersionPrefix::ended`).
     GoOn {
         answer: String,

@@ -203,11 +203,12 @@ impl Turn {
         self.own().find(|call| !self.did.contains_key(&call.id))
     }
 
-    /// No more of them will be done, as `why` says.
-    pub(crate) fn halted(&mut self, why: &str) {
+    /// No more of them will be done, as its model reads by `why` and a person by `said`.
+    pub(crate) fn halted(&mut self, why: &str, said: &str) {
         for call in self.calls.iter().filter(|call| call.own) {
             self.did.entry(call.id.clone()).or_insert_with(|| Did::failed(format!("Not done: {why}."), "Not done"));
         }
+        said.clone_into(&mut self.ended);
     }
 
     /// Its answer's calls as a read of the project says them.

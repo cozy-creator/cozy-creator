@@ -20,7 +20,7 @@ const listing = (names: readonly string[]) => (names.length < 2 ? names.join() :
 /** Whether a chat's model can call functions at all. */
 export const canWork = (fields: readonly { field: string }[] | undefined) => Boolean(fields?.some((field) => field.field === "tools"))
 
-/** Gives chat `name` all of Cozy's functions, or none. A file can give it some. */
+/** Gives chat `name` all of Cozy's functions, or those it had, or none. A file can give it some. */
 export function LetsWork({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const { client } = useConnection()
@@ -53,8 +53,8 @@ export function Did({ calls, working }: { calls: readonly Called[]; working: boo
   )
 }
 
-/** What a chat asks its person before it does it: what that is and, of a render, where and what that costs. */
-export function Asks({ name, asks }: { name: string; asks: WorkAsks }) {
+/** What answer `answer` of a chat asks its person before it does it: what that is and, of a render, where and what that costs. */
+export function Asks({ name, answer, asks }: { name: string; answer: string; asks: WorkAsks }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const { data } = useQuery(machinesQuery(client))
@@ -71,9 +71,9 @@ export function Asks({ name, asks }: { name: string; asks: WorkAsks }) {
     const now = await store.sayToChat(name, said)
     setSaying(false)
     // It would come to something else by now: nothing was done, and it asks again.
-    setChanged(Boolean(now?.some((work) => work.asks?.call === asks.call)))
+    setChanged(Boolean(now?.some((work) => work.answer === answer && work.asks?.call === asks.call)))
   }
-  const agree = (on: string[], agreed?: Agreed) => void say({ say: "agree", asked: asks, on, ...(agreed && { agreed }) })
+  const agree = (on: string[], agreed?: Agreed) => void say({ say: "agree", answer, asked: asks, on, ...(agreed && { agreed }) })
   const where = machines.map((machine) => {
     const held = data?.machines.find((other) => other.name === machine)
     const price = held?.rental ? ` (rented, ${usd(held.rental.usd_micros_per_hour)}/h)` : ""
@@ -89,7 +89,7 @@ export function Asks({ name, asks }: { name: string; asks: WorkAsks }) {
         {homeless
           ? <NewRental quote={quote} onAgree={(on, agreed) => agree([on], agreed)} />
           : <button type="button" className="tb primary canvas-control" disabled={saying} onClick={() => agree([])}>{renders.length ? "Render" : "Yes"}</button>}
-        <button type="button" className="tb canvas-control" disabled={saying} onClick={() => void say({ say: "refuse", call: asks.call })}>Don't</button>
+        <button type="button" className="tb canvas-control" disabled={saying} onClick={() => void say({ say: "refuse", answer, call: asks.call })}>Don't</button>
       </div>
     </div>
   )

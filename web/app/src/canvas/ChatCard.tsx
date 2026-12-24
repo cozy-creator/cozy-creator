@@ -258,6 +258,14 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
     compose(words)
     focusComposer()
   }
+  /** Lets it go on from `answer`, where its work stopped. */
+  const goOn = (answer: string) => (
+    <button type="button" className="tb canvas-control" onClick={() => {
+      doing.current++
+      atEnd.current = true
+      void store.sayToChat(name, { say: "go_on", answer, on: [] })
+    }}>Go on</button>
+  )
   const leaveEdit = () => {
     doing.current++
     if (editing) compose(editing.typed)
@@ -325,7 +333,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 {thought && <Thoughts text={thought} live={turn === live && !answer} />}
                 {answer && <Markdown text={answer} />}
                 {own.length > 0 && <Did calls={own} working={Boolean(working && !working.asks)} />}
-                {working?.asks && <Asks key={working.asks.call} name={name} asks={working.asks} />}
+                {working?.asks && <Asks key={`${working.answer} ${working.asks.call}`} name={name} answer={working.answer} asks={working.asks} />}
                 {theirs.length > 0 && <Calls calls={theirs} onReturn={turn === last && answered(turn) && !work ? (returned) => {
                   doing.current++
                   atEnd.current = true
@@ -336,17 +344,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
-                {turn.cut && <p className="chat-note">{CUT[turn.cut]}</p>}
-                {turn.ended && (
-                  <p className="chat-note">
-                    {turn.ended}
-                    {turn === last && !work && <button type="button" className="tb canvas-control" onClick={() => {
-                      doing.current++
-                      atEnd.current = true
-                      void store.sayToChat(name, { say: "go_on", answer: turn.id, on: [] })
-                    }}>Go on</button>}
-                  </p>
-                )}
+                {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
+                {turn.ended && !goesOn && <p className="chat-note">{turn.ended}{turn === last && !work && goOn(turn.id)}</p>}
               </div>
               {turn !== live && (among.length > 1 || (turn === last ? !work : !goesOn)) && (
                 <div className="chat-actions">

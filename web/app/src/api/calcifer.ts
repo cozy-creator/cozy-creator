@@ -4334,7 +4334,7 @@ renders?: boolean, };
  * `POST /v1/projects/{id}/assets/{name}/work`: what a person says to chat `name` as its calls are done, answered with what it's doing
  * then (`Asset::work`).
  */
-export type WorkSay = { "say": "agree", asked: WorkAsks, on: Array<On>, agreed?: Agreed | null, } | { "say": "refuse", call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
+export type WorkSay = { "say": "agree", answer: string, asked: WorkAsks, on: Array<On>, agreed?: Agreed | null, } | { "say": "refuse", answer: string, call: string, } | { "say": "go_on", answer: string, on: Array<On>, };
 
 /** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

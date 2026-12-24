@@ -295,13 +295,16 @@ impl Graph {
         }
     }
 
-    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. One canceled meanwhile is over.
-    pub(crate) fn put_back(&mut self, id: usize) {
+    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. False: canceled meanwhile, it's
+    /// over.
+    pub(crate) fn put_back(&mut self, id: usize) -> bool {
         if self.jobs[id].canceled || matches!(self.jobs[id].state, State::Ended(_)) {
-            return self.end(id, End::Dropped);
+            self.end(id, End::Dropped);
+            return false;
         }
         self.jobs[id].state = State::Waiting;
         self.ready.insert((self.jobs[id].rank, id));
+        true
     }
 
     /// What the jobs not ended of the renders `asks` names are, now their text is read knowing more.

@@ -49,7 +49,7 @@ async function done(page: Page) {
   await expect(turns(page).last().locator(".chat-answer .md")).toBeVisible()
 }
 
-test("@gpu UI-7: a chat box works on its project: it changes a box, asks before it renders, looks at the result, and is undone, refused and stopped", async ({ page }, testInfo) => {
+test("@gpu UI-7: a chat box works on its project: it changes a box, asks before it renders, looks at the result, and is undone, refused and stopped, each conversation for itself", async ({ page }, testInfo) => {
   test.setTimeout(1_200_000)
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-7", testInfo)
@@ -121,7 +121,28 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     expect(takes("shot_1")).toBe(0)
     await shots.snap(page, "refused")
 
-    // 7. Stop ends the answer and everything after it.
+    // 7. Two conversations each wait for their own answer.
+    const fresh = chat(page).getByRole("button", { name: "New conversation" })
+    for (const shot of ["shot_1", "shot_2"]) {
+      await fresh.click()
+      await expect(question(page)).toHaveCount(0)
+      await ask(page, `Render ${shot}.`)
+      await expect(question(page)).toContainText(`render ${shot}`, { timeout: 300_000 })
+    }
+    await shots.snap(page, "second_asks")
+    await question(page).getByRole("button", { name: "Don't" }).click()
+    await expect(did(page).filter({ hasText: "You said no" })).toHaveCount(1)
+    await done(page)
+    await chat(page).getByRole("button", { name: "Previous conversation" }).click()
+    await expect(question(page)).toContainText("render shot_1")
+    await expect(chat(page)).not.toContainText("You said no")
+    await shots.snap(page, "first_still_asks")
+    await question(page).getByRole("button", { name: "Render" }).click()
+    await expect(did(page).filter({ hasText: "Rendered shot_1" })).toHaveCount(1, { timeout: 600_000 })
+    await done(page)
+    expect([takes("shot_1"), takes("shot_2")]).toEqual([1, 1])
+
+    // 8. Stop ends the answer and everything after it, till it's let go on.
     const notes = () => (runCozy(["get"], proj.projectDir).match(/note_\d+/g) ?? []).length
     await ask(page, "Write ten boxes of words, note_1 to note_10, one call at a time, each a different four-line poem about the lake.")
     await expect(did(page).filter({ hasText: /^Made note_/ })).not.toHaveCount(0, { timeout: 300_000 })
@@ -131,9 +152,15 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     await page.waitForTimeout(5000)
     expect(notes()).toBe(made)
     expect(made).toBeLessThan(10)
+    const goOn = chat(page).getByRole("button", { name: "Go on" })
+    await expect(goOn).toBeVisible()
     await shots.snap(page, "stopped")
+    await goOn.click()
+    await expect(chat(page).getByRole("button", { name: "Stop" })).toBeVisible()
+    await expect(chat(page).getByRole("button", { name: "Stop" })).toHaveCount(0, { timeout: 300_000 })
+    await shots.snap(page, "went_on")
 
-    // 8. Turned off, it only talks. A file gives it some.
+    // 9. Turned off, it only talks. A file gives it some.
     await chat(page).getByRole("button", { name: "Settings" }).click()
     await lets.click()
     await expect(lets).not.toBeChecked()
@@ -152,7 +179,13 @@ test("@gpu UI-7: a chat box works on its project: it changes a box, asks before 
     const looker = await readInspection(page, (insp) => insp.pointFor("looker", "body"))
     await page.mouse.dblclick(looker!.x, looker!.y)
     await chat(page).getByRole("button", { name: "Settings" }).click()
-    await expect(chat(page).locator(".chat-lets")).toContainText("It has only these of Cozy's functions: list_boxes and look_at.")
+    const some = "It has only these of Cozy's functions: list_boxes and look_at."
+    await expect(chat(page).locator(".chat-lets")).toContainText(some)
+    // Off and on again, those are what it has.
+    await lets.click()
+    await expect(lets).not.toBeChecked()
+    await lets.click()
+    await expect(chat(page).locator(".chat-lets")).toContainText(some)
     await shots.snap(page, "some_of_them")
     health.assertClean("UI-7")
   } finally {

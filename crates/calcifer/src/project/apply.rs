@@ -1962,6 +1962,11 @@ pub(super) async fn worked(api: &Arc<Api>, project: &Arc<Project>, asked: &Apply
 pub(super) const RACED: &str = "apply_raced";
 
 impl Worked {
+    /// The box an apply of one node was worked out on. None: there was none, or it's refused.
+    pub(super) fn on(&self) -> Option<&Boxed> {
+        self.planned.first()?.on.as_ref()
+    }
+
     fn wrote(&self) -> impl Iterator<Item = &Planned> {
         self.planned.iter().filter(|planned| planned.write.is_some())
     }

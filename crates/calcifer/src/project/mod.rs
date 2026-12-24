@@ -2961,7 +2961,8 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let from_key = name_key(&from);
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
-            || lock.walk.numbered.contains_key(&from_key);
+            || lock.walk.numbered.contains_key(&from_key)
+            || !lock.walk.works.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
             .any(|fields| fields.iter().any(|(key, value)| key != format::ENHANCED
@@ -3560,7 +3561,7 @@ fn begin(api: &Arc<Api>, plan: Plan, how: &Terms<'_>) -> Result<Asked, Refusal> 
         how.with.map(|with| with(&ask)).transpose()?;
         // A chat asked on from an answer does no more of what that one called for.
         for next in ask.takes.iter().filter_map(|take| take.chat.as_ref()) {
-            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead")).transpose()?;
+            next.after.as_ref().map(|after| chat_work::halted(&project.folder, after, "the person wrote instead", "")).transpose()?;
         }
         project.folder.keep_snapshot(&digest, &snapshot)?;
         project.folder.update_walk(|walk| {
@@ -3735,7 +3736,7 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     let wanted = |name: &str, take: &str| all || keys.contains(&name_key(name)) || takes.iter().any(|id| id == take);
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
-    chat_work::stopped(folder, &wanted).map_err(Refusal)?;
+    chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
     project.asked.notify_one();
     sync_jobs(project, numbered(api, &project.id)).map_err(Refusal)?;
     // `all` stops what its machines have ready ahead for it too; the walker drops what fewer leave unneeded from their lists.
@@ -6063,7 +6064,9 @@ impl Walk {
                 }
                 end(id, End::Failed);
             }
-            Act::Held { id } | Act::Quoting { id } => self.project.walker.lock().expect("walker lock").graph.put_back(id),
+            Act::Held { id } | Act::Quoting { id } => {
+                self.project.walker.lock().expect("walker lock").graph.put_back(id);
+            }
             Act::Send { id, key, ask, doc, stand, lock, next } => {
                 let (name, kind, inputs) = (doc.assets[next.i].name.clone(), doc.assets[next.i].kind.clone(), stand[next.i].inputs.clone());
                 // Where its quote sent it, else its one machine.
@@ -6149,7 +6152,10 @@ impl Walk {
                                 mine.takes.push(take.clone());
                             }
                         })?;
-                        self.project.walker.lock().expect("walker lock").graph.put_back(id);
+                        // Listed first, so a cancel from here on takes it off again, and one before is found here.
+                        if !self.project.walker.lock().expect("walker lock").graph.put_back(id) {
+                            self.folder().update_walk(|walk| walk.walk.asks.iter_mut().for_each(|mine| mine.takes.retain(|held| held.key != key)))?;
+                        }
                     }
                     Err(error) => {
                         self.keep_question(&ask, &key, &name, inputs.as_deref(), &error)?;
@@ -7512,15 +7518,14 @@ impl Walk {
         // On its way, its version is listed: a restart follows it from here.
         let (id, take) = (version.id.clone(), version.files.contains_key("video"));
         let on_its_way = |number| coming.then(|| Coming { name: name.clone(), id: id.clone(), number, take });
-        // What its answer calls of Cozy's own is done from here, unless someone stopped it.
-        let halted = stopped || pending.stopped;
-        if halted {
-            version.turn.iter_mut().for_each(|turn| turn.halted("the person stopped it"));
-        }
-        let works = version.turn.as_ref().is_some_and(|turn| turn.undone().is_some());
-        let list_away = |lock: &mut Lock, number: u32| {
-            if works {
-                lock.walk.works.insert(id.clone(), chat_work::Work::of(&pending, run));
+        // What its answer calls of Cozy's own is done from here, unless someone stopped it, by the time it's listed.
+        let calls = version.turn.as_ref().is_some_and(|turn| turn.undone().is_some());
+        let list_away = |lock: &mut Lock, listed: &mut Version, sent: Option<&Pending>| {
+            let number = listed.number;
+            match &mut listed.turn {
+                Some(turn) if calls && (stopped || sent.is_some_and(|sent| sent.stopped)) => turn.halted(chat_work::STOPPED.0, chat_work::STOPPED.1),
+                Some(_) if calls => drop(lock.walk.works.insert(id.clone(), chat_work::Work::of(&pending, run))),
+                _ => {}
             }
             away.iter().for_each(|(sha256, machine, length, name)| lock.away(sha256, machine, *length, name.as_deref()));
             if let (Some(row), Some(coming)) = (lock.walk.runs.get_mut(&run.number), on_its_way(number)) {
@@ -7541,7 +7546,7 @@ impl Walk {
         if let Some(sha256) = selected {
             self.select_asked(&pending.ask, &name, number, &sha256)?;
         }
-        if works {
+        if calls {
             chat_work::go_on(&self.host.api(), &self.project);
         }
         Ok(on_its_way(number))
@@ -7892,7 +7897,7 @@ impl Walk {
     /// `approve` (`--approve`) approves it: a new take never changes what's approved, and a box with none approved stays so (cl-908). The
     /// number it took. None: its box was deleted, which a new row would keep from being undone.
     #[allow(clippy::too_many_arguments)]
-    fn record(&self, key: Option<&str>, name: &str, kind: &str, mut version: Version, noun: &str, approve: bool, settle: impl Fn(&mut Lock, u32)) -> Result<Option<u32>, Error> {
+    fn record(&self, key: Option<&str>, name: &str, kind: &str, mut version: Version, noun: &str, approve: bool, settle: impl Fn(&mut Lock, &mut Version, Option<&Pending>)) -> Result<Option<u32>, Error> {
         let number = std::cell::Cell::new(version.number);
         let version_id = std::cell::RefCell::new(None::<String>);
         let listed = self.folder().act(|| {
@@ -7901,16 +7906,14 @@ impl Walk {
                 return Ok(false);
             }
             self.folder().update_lock(|lock| {
-                if let Some(key) = key {
-                    lock.pending.remove(key);
-                }
+                let sent = key.and_then(|key| lock.pending.remove(key));
                 let given = if version.number == 0 { lock.number(name, kind) } else { lock.number_for(name, &version) };
-                settle(lock, given);
+                let mut listed = version.clone();
+                listed.number = given;
+                settle(lock, &mut listed, sent.as_ref());
                 number.set(given);
                 let held = lock.asset_mut(name, kind);
                 held.numbered = held.numbered.max(given);
-                let mut listed = version.clone();
-                listed.number = given;
                 held.list(listed);
                 *version_id.borrow_mut() = held.version(given).filter(|v| !v.id.is_empty()).map(|v| v.id.clone());
                 held.tried = None;
