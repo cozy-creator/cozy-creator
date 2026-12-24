@@ -168,7 +168,7 @@ impl CallForm {
         out.text("\n");
         if self == Self::Json {
             let arguments = if arguments.trim().is_empty() { "{}" } else { arguments };
-            out.text(&format!("{{\"name\": \"{name}\", \"arguments\": {arguments}}}\n"));
+            out.text(&format!("{{\"name\": {}, \"arguments\": {arguments}}}\n", python_json(&name.into())));
             out.control(CALL_END);
             return Ok(());
         }
@@ -296,8 +296,11 @@ impl Calls {
         if let Some(name) = tools.allowed.iter().find(|name| !tools.functions.iter().any(|function| function.name == **name)) {
             return Err(invalid(format!("no function is named '{name}'")));
         }
+        if tools.choice == ToolChoice::Required && tools.functions.is_empty() {
+            return Err(invalid("a call is required, but there is no function to call".into()));
+        }
         let rules = tools.functions.iter().map(|function| {
-            if function.strict == Some(false) && tools.choice != ToolChoice::Required {
+            if function.strict == Some(false) {
                 return Ok(None);
             }
             let schema = match &function.parameters {
@@ -339,6 +342,10 @@ impl Calls {
         Reading { calls: self, answer, at, function: 0, given: Vec::new(), made: 0 }
     }
 
+    fn callable(&self) -> bool {
+        self.tools.choice != ToolChoice::None && !self.tools.functions.is_empty()
+    }
+
     fn allows(&self, name: &str) -> bool {
         self.tools.allowed.is_empty() || self.tools.allowed.iter().any(|one| one == name)
     }
@@ -365,19 +372,23 @@ impl Calls {
                 let function = self.tools.functions.iter().find(|function| function.name == name.trim());
                 let schema = function.map_or(&Value::Null, |function| &function.parameters);
                 let mut given = Map::new();
+                // A held value ends where [`Way`] does; any other, wherever a tag ends it.
+                let held = self.held();
+                let tag = if held { VALUE_END } else { VALUE_END.trim_start() };
                 loop {
                     rest = rest.trim_start();
                     if let Some(after) = rest.strip_prefix("</function>") {
                         return after.trim().is_empty().then(|| (name.trim().to_owned(), python_json(&Value::Object(given))));
                     }
                     let (key, value) = rest.strip_prefix("<parameter=")?.split_once('>')?;
-                    let (end, after) = value.match_indices("</parameter>").map(|(at, tag)| (at, &value[at + tag.len()..])).find(|(_, after)| {
+                    let (end, after) = value.match_indices(tag).map(|(at, tag)| (at, &value[at + tag.len()..])).find(|(_, after)| {
                         let after = after.trim_start();
                         after.starts_with("<parameter=") || after.starts_with("</function>")
                     })?;
                     let value = &value[..end];
                     let value = value.strip_prefix("\r\n").or_else(|| value.strip_prefix('\n')).unwrap_or(value);
-                    let value = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).unwrap_or(value);
+                    let bare = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).filter(|_| !held);
+                    let value = bare.unwrap_or(value);
                     given.insert(key.to_owned(), json_schema::unquoted(schema, key, value));
                     rest = after;
                 }
@@ -412,10 +423,8 @@ enum At<'s> {
     /// The next parameter, or the call's end.
     Parameter(Vec<u8>),
     ParameterName(Vec<u8>),
-    /// A value that may be any words of `least` to `most` characters, and ends with the first `end` bytes of [`VALUE_END`].
-    AnyValue { least: u64, most: u64, chars: u64, end: usize },
-    /// A value that is one of these words, or else JSON.
-    Value { spelled: Vec<String>, json: Option<json_schema::Reading<'s>>, written: Vec<u8> },
+    /// In a value, along every way it can still go on.
+    Value(Vec<Way<'s>>),
     CallEnd,
     Done,
 }
@@ -431,11 +440,63 @@ enum Then {
     Called,
 }
 
+/// What a parameter's value, which stands without quotes, may be, up to the [`VALUE_END`] after it.
+#[derive(Clone)]
+enum Way<'s> {
+    /// Any words of `least` to `most` characters: there are `chars`, of which the last `end` are the tag's first.
+    Any { least: u64, most: u64, chars: u64, end: usize },
+    /// This word, of which, with the tag, `at` bytes are there.
+    Word { word: &'s str, at: usize },
+    /// JSON that isn't a string.
+    Json { json: json_schema::Reading<'s>, begun: bool },
+}
+
+impl Way<'_> {
+    fn step(self, byte: u8) -> Option<Self> {
+        Some(match self {
+            Self::Any { least, most, chars, end } => {
+                let chars = chars + u64::from(byte & 0xc0 != 0x80);
+                let end = follows(VALUE_END, end, byte);
+                let said = chars - end as u64;
+                // Too few words for the tag to end them: then they have to have room for its beginning.
+                let more = chars <= most && end < VALUE_END.len();
+                (said <= most && (said >= least || more)).then_some(Self::Any { least, most, chars, end })?
+            }
+            Self::Word { word, at } => {
+                let next = word.as_bytes().get(at).or_else(|| VALUE_END.as_bytes().get(at - word.len()));
+                (next == Some(&byte)).then_some(Self::Word { word, at: at + 1 })?
+            }
+            // It would be a string that begins with a quote or a blank.
+            Self::Json { begun: false, .. } if matches!(byte, b'"' | b' ' | b'\n' | b'\r' | b'\t') => return None,
+            Self::Json { json, .. } if byte == b'\n' && json.complete() => Self::Word { word: "", at: 1 },
+            Self::Json { json, .. } => Self::Json { json: json.then(byte)?, begun: true },
+        })
+    }
+
+    fn ended(&self) -> bool {
+        match self {
+            Self::Any { end, .. } => *end == VALUE_END.len(),
+            Self::Word { word, at } => *at == word.len() + VALUE_END.len(),
+            Self::Json { .. } => false,
+        }
+    }
+}
+
 impl<'s> Reading<'s> {
-    /// With `bytes` added, or `None` if they can't come next. `tags`: they may hold `<tool_call>` and `</tool_call>`, which
-    /// ordinary tokens never spell where the vocabulary has a token for each.
+    /// With `bytes` added, or `None` if they can't come next. `tags`: they may spell `<tool_call>` and `</tool_call>`, which
+    /// ordinary tokens don't where the vocabulary has a token for each: see [`Self::opens`] and [`Self::closes`].
     pub(crate) fn with(&self, bytes: &[u8], tags: bool) -> Option<Self> {
         bytes.iter().try_fold(self.clone(), |reading, &byte| reading.step(byte, tags))
+    }
+
+    /// Whether a call may begin here.
+    pub(crate) fn opens(&self) -> bool {
+        self.calls.callable() && matches!(self.at, At::Words { .. } | At::Between { .. })
+    }
+
+    /// Whether a call is whole here but for its closing tag.
+    pub(crate) fn closes(&self) -> bool {
+        matches!(self.at, At::CallEnd)
     }
 
     /// Whether the answer may end here.
@@ -463,16 +524,18 @@ impl<'s> Reading<'s> {
         self.at = match std::mem::replace(&mut self.at, At::Done) {
             At::Words { tag } => match follows(CALL, tag, byte) {
                 tag if tag < CALL.len() => At::Words { tag },
-                _ if tags && self.calls.tools.choice != ToolChoice::None => self.then(Then::Call),
+                _ if tags && self.calls.callable() => self.then(Then::Call),
                 _ => return None,
             },
             At::Between { lines } => match self.answer {
                 _ if byte == b'\n' && lines < 2 => At::Between { lines: lines + 1 },
-                Some(answer) if self.made == 0 && byte != b'<' => At::Answer(answer.begin().with(&[byte])?),
-                _ if self.calls.tools.choice == ToolChoice::None => return None,
-                _ => tag(CALL, Then::Call)?,
+                Some(answer) if self.made == 0 && byte != b'<' && self.calls.tools.choice != ToolChoice::Required => {
+                    At::Answer(answer.begin().then(byte)?)
+                }
+                _ if self.calls.callable() => tag(CALL, Then::Call)?,
+                _ => return None,
             },
-            At::Answer(answer) => At::Answer(answer.with(&[byte])?),
+            At::Answer(answer) => At::Answer(answer.then(byte)?),
             At::Next(left, then) => match left.as_bytes() {
                 [only] if *only == byte => self.then(then),
                 [first, ..] if *first == byte => At::Next(&left[1..], then),
@@ -500,7 +563,7 @@ impl<'s> Reading<'s> {
             At::Parameter(mut written) => {
                 written.push(byte);
                 let rules = self.rules().map(|(_, rules)| rules);
-                let more = rules.is_none_or(|rules| json_schema::may_have_another(rules, &self.given, ""));
+                let more = rules.is_none_or(|rules| json_schema::may_have_another(rules, &self.given, b""));
                 let whole = rules.is_none_or(|rules| json_schema::may_end(rules, &self.given));
                 match written.as_slice() {
                     b"<parameter=" if more => At::ParameterName(Vec::new()),
@@ -522,38 +585,20 @@ impl<'s> Reading<'s> {
                     At::Next("\n", Then::Value)
                 } else {
                     written.push(byte);
-                    // A character's first bytes can't be told from another's, but its last can.
-                    let begins = std::str::from_utf8(&written);
-                    let known = begins.is_ok_and(|begins| rules.is_none_or(|rules| json_schema::may_have_another(rules, &self.given, begins)));
-                    if byte == b'\n' || !(known || begins.is_err_and(|e| e.error_len().is_none())) {
+                    let text = std::str::from_utf8(&written).map_or_else(|e| e.error_len().is_none(), |_| byte != b'\n');
+                    let named = rules.is_none_or(|rules| json_schema::may_have_another(rules, &self.given, &written));
+                    if !(text && named) {
                         return None;
                     }
                     At::ParameterName(written)
                 }
             }
-            At::AnyValue { least, most, chars, end } => {
-                let chars = chars.saturating_add(u64::from(byte & 0xc0 != 0x80));
-                let end = follows(VALUE_END, end, byte);
-                let said = chars.saturating_sub(end as u64);
-                match end == VALUE_END.len() {
-                    true if said >= least => At::Next("\n", Then::Parameter),
-                    false if said <= most => At::AnyValue { least, most, chars, end },
-                    _ => return None,
-                }
-            }
-            At::Value { mut spelled, json, mut written } => {
-                let whole = json.as_ref().is_some_and(json_schema::Reading::complete)
-                    || spelled.iter().any(|one| one.as_bytes() == written);
-                // A quote would begin a string, which stands here without them.
-                let json = json.filter(|_| byte != b'"' || !written.trim_ascii().is_empty()).and_then(|json| json.then(byte));
-                written.push(byte);
-                spelled.retain(|one| one.as_bytes().starts_with(&written));
-                if json.is_some() || !spelled.is_empty() {
-                    At::Value { spelled, json, written }
-                } else if whole && byte == b'\n' {
-                    At::Next("</parameter>\n", Then::Parameter)
-                } else {
-                    return None;
+            At::Value(ways) => {
+                let ways: Vec<_> = ways.into_iter().filter_map(|way| way.step(byte)).collect();
+                match ways.iter().any(Way::ended) {
+                    true => At::Next("\n", Then::Parameter),
+                    false if ways.is_empty() => return None,
+                    false => At::Value(ways),
                 }
             }
             At::CallEnd => tag(CALL_END, Then::Called)?,
@@ -581,14 +626,20 @@ impl<'s> Reading<'s> {
 
     /// Before the value of the parameter named last.
     fn value(&self) -> At<'s> {
+        let any = |least, most| Way::Any { least, most, chars: 0, end: 0 };
         let named = |(schema, rules)| Some((schema, json_schema::property(rules, self.given.last()?)?));
         let Some((schema, rules)): Option<(&JsonSchema, _)> = self.rules().and_then(named) else {
-            return At::AnyValue { least: 0, most: u64::MAX, chars: 0, end: 0 };
+            return At::Value(vec![any(0, u64::MAX)]);
         };
-        match schema.strings(rules) {
-            Strings::Any { least, most } => At::AnyValue { least, most, chars: 0, end: 0 },
-            Strings::These(spelled) => At::Value { spelled, json: Some(schema.begin_at(rules)), written: Vec::new() },
+        let mut ways: Vec<_> = schema.strings(rules).into_iter().map(|strings| match strings {
+            Strings::Any { least, most } => any(least, most),
+            Strings::One(word) => Way::Word { word, at: 0 },
+        }).collect();
+        // Words without a limit may be any JSON too.
+        if !ways.iter().any(|way| matches!(way, Way::Any { least: 0, most: u64::MAX, .. })) {
+            ways.push(Way::Json { json: schema.begin_at(rules), begun: false });
         }
+        At::Value(ways)
     }
 }
 
@@ -597,7 +648,6 @@ fn follows(tag: &str, at: usize, byte: u8) -> usize {
     let tag = tag.as_bytes();
     if tag[at] == byte { at + 1 } else { usize::from(tag[0] == byte) }
 }
-
 
 /// Reads the calls out of an answer that comes in pieces. What can't be read as a call is words, as the model wrote it.
 #[derive(Clone)]
@@ -609,7 +659,7 @@ pub(crate) struct CallReader {
     held: String,
     /// In a call: the blanks before it, which its template writes itself.
     call: Option<String>,
-    /// Whether anything but blanks came before.
+    /// Whether anything but blanks came since the last call.
     spoke: bool,
     made: usize,
 }
@@ -651,7 +701,7 @@ impl CallReader {
                 self.held.drain(..end);
                 self.call = None;
                 self.made += 1;
-                self.spoke = true;
+                self.spoke = false;
                 heard.push(Part::ToolCall { id: format!("call_{}", self.made), name, arguments });
             } else if let Some(end) = over() {
                 let words: String = self.held.drain(..end).collect();
@@ -866,17 +916,185 @@ mod tests {
             assert!(!may(&named, &write(form, &[("look_up", "{}"), ("look_up", "{}")]).trim_start().to_owned()));
             let none = tools(ToolChoice::None, &[], true);
             assert!(may(&none, "Words.") && !may(&none, &good));
+            let free = Tools { functions: vec![function("look", "", schema.clone(), Some(false))], ..must.clone() };
+            let other = one("look", r#"{"city": 5}"#);
+            assert!(may(&free, &other) && !may(&free, "Words.") && !may(&must, &other), "{form:?}");
 
             // An ordinary token can't spell a call's tag, and an answer under a schema may be one or the other.
             let calls = Calls::new(&auto, form).unwrap();
             assert!(calls.begin(None).with(b"a <tool_call", false).is_some_and(|read| read.with(b">", false).is_none()));
             let answer = JsonSchema::parse(r#"{"type": "object", "properties": {"a": {"type": "integer"}}}"#).unwrap();
-            let fits = |text: &str| calls.begin(Some(&answer)).with(text.as_bytes(), true).is_some_and(|read| read.complete());
-            assert!(fits(r#"{"a": 1}"#) && fits(&good) && !fits("Words.") && !fits(&format!(r#"{{"a": 1}}{good}"#)));
+            let fits = |tools: &Tools, text: &str| {
+                let calls = Calls::new(tools, form).unwrap();
+                calls.begin(Some(&answer)).with(text.as_bytes(), true).is_some_and(|read| read.complete())
+            };
+            let said = r#"{"a": 1}"#;
+            assert!(fits(&auto, said) && fits(&auto, &good) && !fits(&auto, "Words.") && !fits(&auto, &format!("{said}{good}")));
+            assert!(fits(&must, &good) && !fits(&must, said) && !fits(&named, said), "{form:?}");
+            assert!(fits(&none, said) && !fits(&none, &good));
         }
         let pattern = json!({"type": "object", "properties": {"a": {"type": "string", "pattern": "x"}}});
         let with = |strict| Tools { functions: vec![function("f", "", pattern.clone(), strict)], ..weather(None) };
         assert!(Calls::new(&with(Some(true)), CallForm::Json).is_err());
         assert!(Calls::new(&with(None), CallForm::Json).is_ok_and(|calls| !calls.held()));
+        assert_eq!(write(CallForm::Json, &[("a\"b", "{}")]), "\n<tool_call>\n{\"name\": \"a\\\"b\", \"arguments\": {}}\n</tool_call>");
+    }
+
+    /// Tools with the function `f` of these parameters, and another whose name begins the same.
+    fn two(parameters: &Value, choice: ToolChoice) -> Tools {
+        Tools { functions: vec![function("f", "", parameters.clone(), None), function("f_g", "", Value::Null, None)], choice, ..weather(None) }
+    }
+
+    #[test]
+    fn a_value_is_any_its_rules_allow() {
+        for (rules, good, bad) in [
+            (json!({"enum": ["", "a"]}), vec![json!(""), json!("a")], json!(" ")),
+            (json!({"type": "string", "const": ""}), vec![json!("")], json!("\n")),
+            (json!({"enum": ["", 1, null, "ab"]}), vec![json!(""), json!(1), json!(null), json!("ab")], json!("a")),
+            (json!({"enum": ["a", "a\nb", "</parameter>", "\"q\""]}), vec![json!("a"), json!("a\nb"), json!("</parameter>"), json!("\"q\"")], json!("q")),
+            (json!({"type": "string", "minLength": 5, "maxLength": 5}), vec![json!("ab\n</"), json!("12345")], json!("1234")),
+            (json!({"type": ["string", "null"], "maxLength": 3}), vec![json!(null), json!("abc")], json!("abcd")),
+            (json!({"anyOf": [{"type": "string", "minLength": 6}, {"enum": ["auto"]}, {"type": "integer"}]}),
+                vec![json!("longer"), json!("auto"), json!(7)], json!("short")),
+        ] {
+            let schema = json!({"type": "object", "properties": {"p": rules}, "required": ["p"], "additionalProperties": false});
+            for form in FORMS {
+                let calls = Arc::new(Calls::new(&two(&schema, ToolChoice::Required), form).unwrap());
+                // What is held is JSON's `null`, also where the template writes `None`.
+                let form = if form == (CallForm::Xml { python: true }) { CallForm::Xml { python: false } } else { form };
+                let may = |value: &Value| {
+                    let text = write(form, &[("f", &json!({"p": value}).to_string())]).trim_start().to_owned();
+                    let whole = calls.begin(None).with(text.as_bytes(), true).is_some_and(|read| read.complete());
+                    whole.then(|| read(&calls, &[&text]))
+                };
+                for value in &good {
+                    let made = may(value).unwrap_or_else(|| panic!("{form:?}: {rules} allows {value}"));
+                    let [Part::ToolCall { arguments, .. }] = made.as_slice() else { panic!("{form:?}: {made:?}") };
+                    assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), json!({"p": value}), "{form:?}");
+                }
+                assert!(may(&bad).is_none(), "{form:?}: {rules} doesn't allow {bad}");
+            }
+        }
+    }
+
+    /// Numbers that look random, and are the same each time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % sides as u64) as usize
+        }
+    }
+
+    /// Whatever may come next is taken at random, over and over.
+    #[test]
+    fn no_byte_is_allowed_that_leaves_no_answer() {
+        const WALKS: usize = 1000;
+        const LONGEST: usize = 4000;
+        let closed = |named: Value, required: Value| json!({"type": "object", "properties": named, "required": required, "additionalProperties": false});
+        let schemas = [
+            Value::Null,
+            json!({"type": "object"}),
+            closed(json!({"unit": {"type": "string", "enum": ["c", "f"]}, "none": {"const": ""}, "some": {"enum": ["", 1, null, "ab"]}}), json!(["unit", "some"])),
+            closed(json!({"words": {"enum": ["</parameter>", "\n</parameter", "a", "a\nb", "<tool_call>", "\"q\"", " "]}}), json!(["words"])),
+            closed(json!({"code": {"type": "string", "minLength": 5, "maxLength": 5}, "short": {"type": "string", "maxLength": 2}}), json!(["code"])),
+            closed(json!({"maybe": {"type": ["string", "null"], "maxLength": 3}, "long": {"anyOf": [{"type": "string", "minLength": 6}, {"type": "integer"}]}}), json!(["long"])),
+            closed(json!({"größe": {"type": "integer", "minimum": 7, "maximum": 12}, "gr": {"type": "boolean"}, "city": {"type": "number"}}), json!(["größe"])),
+            json!({"type": "object", "properties": {"a": {}}, "required": ["a", "é"], "additionalProperties": {"type": "integer"}, "maxProperties": 3}),
+            closed(json!({"a": {"type": "boolean"}, "b": {"type": "null"}, "c": {"type": "string"}}), json!([])),
+            json!({"type": "object", "properties": {"a": {"type": "boolean"}, "b": {}}, "minProperties": 1, "maxProperties": 1}),
+            closed(json!({"list": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"$ref": "#/$defs/one"}}}), json!(["list"])).as_object().map(|rules| {
+                let one = json!({"anyOf": [{"type": "string", "maxLength": 3}, closed(json!({"x": {"$ref": "#/$defs/one"}, "y": {"type": "number", "exclusiveMinimum": 0}}), json!(["y"]))]});
+                rules.clone().into_iter().chain([("$defs".to_owned(), json!({"one": one}))]).collect::<Map<_, _>>().into()
+            }).unwrap(),
+        ];
+        let answer = JsonSchema::parse(&schemas[4].to_string()).unwrap();
+        let ends = ["\n</parameter>\n", "\n", "</function>\n", "\"", "}", "]", "1", ":", CALL_END];
+        let other = ["<parameter=", "f_g", CALL, "{", "[", ",", ".", "-", " ", "a", "ab", "\\u00e9", "é", "null", "true", "</parameter>\n", "größe", "words"];
+        let nothing = json!({"type": "object", "maxProperties": 0});
+        let mut likely = [schemas.iter().map(Value::to_string).collect(), ends.concat(), other.concat()].concat().into_bytes();
+        likely.sort_unstable();
+        likely.dedup();
+        let mut dice = Dice(0x1480);
+        let mut wrong = std::collections::BTreeMap::new();
+        for walk in 0..WALKS {
+            let form = FORMS[walk % 4];
+            let schema = &schemas[dice.below(schemas.len())];
+            let choice = [ToolChoice::Auto, ToolChoice::None, ToolChoice::Required][dice.below(3)];
+            let allowed = [&[][..], &["f"], &["f_g"]][dice.below(3)].iter().map(|&name: &&str| name.to_owned()).collect();
+            let tools = Tools { allowed, parallel: dice.below(2) == 0, ..two(schema, choice) };
+            let calls = Arc::new(Calls::new(&tools, form).unwrap());
+            assert!(calls.rules.iter().all(Option::is_some), "{schema}");
+            let answer = (dice.below(3) == 0).then_some(&answer);
+            let (mut read, mut written, free) = (calls.begin(answer), Vec::new(), dice.below(60));
+            let mut say = |what: &str, written: &[u8]| {
+                wrong.entry(format!("{form:?} {choice:?} {schema}")).or_insert(format!("{what} after {:?}", String::from_utf8_lossy(written)));
+            };
+            for step in 0.. {
+                if step >= free && read.complete() {
+                    break;
+                }
+                let next = match (&read.at, dice.below(8)) {
+                    (At::Next(left, _), _) => left.as_bytes(),
+                    (_, 0) => &[dice.below(256) as u8][..],
+                    _ if step < free && dice.below(2) == 0 => other[dice.below(other.len())].as_bytes(),
+                    _ => ends[dice.below(ends.len())].as_bytes(),
+                };
+                let from = dice.below(likely.len());
+                let mut took = 0;
+                for &byte in next {
+                    let Some(after) = read.with(&[byte], true) else { break };
+                    (read, took) = (after, took + 1);
+                    written.push(byte);
+                }
+                if took == 0 {
+                    let any = likely[from..].iter().chain(&likely[..from]).copied().chain(0..=255);
+                    let any = any.into_iter().find_map(|byte| Some((byte, read.with(&[byte], true)?)));
+                    match any {
+                        Some((byte, after)) => {
+                            read = after;
+                            written.push(byte);
+                        }
+                        None if read.complete() => break,
+                        None => {
+                            say("nothing may come", &written);
+                            break;
+                        }
+                    }
+                }
+                if step > LONGEST {
+                    say("no end came", &written);
+                    break;
+                }
+            }
+            let Some(text) = String::from_utf8(written).ok().filter(|_| read.complete()) else { continue };
+            let mut heard = super::tests::read(&calls, &[&text]);
+            let fits = |value: &str, schema: &Value| {
+                let schema = if schema.is_null() { &nothing } else { schema };
+                serde_json::from_str(value).is_ok_and(|value| json_schema::fits(schema, schema, &value))
+            };
+            let made = heard.extract_if(.., |part| matches!(part, Part::ToolCall { .. })).collect::<Vec<_>>();
+            let fine = made.iter().all(|call| {
+                let Part::ToolCall { name, arguments, .. } = call else { return false };
+                calls.allows(name) && fits(arguments, if name == "f" { schema } else { &Value::Null })
+            });
+            let said = match (heard.as_slice(), answer) {
+                ([], _) => !made.is_empty() || answer.is_none(),
+                ([Part::Text(text)], Some(_)) => made.is_empty() && fits(text, &schemas[4]),
+                (_, answer) => answer.is_none(),
+            };
+            let kept = match choice {
+                ToolChoice::None => made.is_empty(),
+                ToolChoice::Required => !made.is_empty() && heard.is_empty(),
+                ToolChoice::Auto => true,
+            };
+            if !(fine && said && kept) {
+                say("this was read otherwise:", text.as_bytes());
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {WALKS}: {wrong:#?}", wrong.len());
     }
 }

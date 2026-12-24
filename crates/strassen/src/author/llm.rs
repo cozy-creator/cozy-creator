@@ -4008,7 +4008,7 @@ enum Held<'s> {
 }
 
 impl Held<'_> {
-    /// `tags`: `bytes` may hold the tags of a call.
+    /// `tags`: `bytes` may spell the tags of a call.
     fn with(&self, bytes: &[u8], tags: bool) -> Option<Self> {
         Some(match self {
             Self::Schema(read) => Self::Schema(read.with(bytes)?),
@@ -4035,8 +4035,8 @@ fn keep_to(
     /// Past these, a token matters only if none of them is legal.
     const LIKELY: usize = 1024;
     let (op, tags) = match held {
-        Held::Schema(_) => ("Grammar::JsonSchema", [None, None]),
-        Held::Calls(_) => ("Grammar::Calls", [CALL, CALL_END].map(|tag| tok.token_to_id(tag))),
+        Held::Schema(_) => ("Grammar::JsonSchema", None),
+        Held::Calls(_) => ("Grammar::Calls", tok.token_to_id(CALL).zip(tok.token_to_id(CALL_END))),
     };
     let refuse = |detail: &str| AuthorError::InvalidOp { op: op.into(), detail: detail.into() };
     let written = stream.written();
@@ -4057,9 +4057,13 @@ fn keep_to(
         if ends.contains(id) {
             return read.complete();
         }
-        let tag = tags.contains(&Some(*id));
-        (tag || !tok.is_special_token(*id))
-            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && fits(&b, tag || tags[0].is_none()))
+        if let (Some((open, close)), Held::Calls(read)) = (tags, &read)
+            && [open, close].contains(id)
+        {
+            return if *id == open { read.opens() } else { read.closes() };
+        }
+        !tok.is_special_token(*id)
+            && tok.decode_token_bytes(*id).is_some_and(|b| !b.is_empty() && fits(&b, tags.is_none()))
     };
     let mut ids: Vec<u32> = (0..logits.len() as u32).filter(|&id| logits[id as usize].is_finite()).collect();
     let falling = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
@@ -12932,5 +12936,41 @@ Reasoning effort is set to xhigh. Please think carefully through the task
         let off25 = render(&test_tokenizer(Some(QWEN25_NON_THINKING_TEMPLATE)), &turns, Reasoning::Off);
         assert!(off25.effective_prompt().ends_with("<|im_start|>assistant\n"));
         assert_eq!(off25.generation_prefix(), "");
+    }
+
+    /// Each has a token of its own, which is a tag only there; words that look like one are spelled with others.
+    #[test]
+    fn a_calls_tags_may_come_only_where_it_begins_and_ends() {
+        let tok = Tokenizer::from_whitespace_vocab(&["<unk>", "</s>", CALL, CALL_END, "a", "\n", "<"]);
+        let parameters = serde_json::json!({"type": "object", "properties": {"s": {"type": "string"}}});
+        let may = |choice, form, answer: Option<&serde_json::Value>, written: &str| {
+            let function = Function { name: "f".into(), description: String::new(), parameters: parameters.clone(), strict: None };
+            let tools = Tools { functions: vec![function], choice, allowed: Vec::new(), parallel: true };
+            let mut stream = StreamAccumulator::new(0, "<think></think>", Vec::new(), false);
+            stream.calls = Some(CallReader::new(Arc::new(Calls::new(&tools, form).unwrap())));
+            stream.emit_chunk(written, false, None);
+            let mut logits = vec![0.0; tok.vocab_size()];
+            let grammar = Grammar::Calls(answer.map(ToString::to_string));
+            apply_grammar_mask(&mut logits, Some(&grammar), &tok, &stream, 0).unwrap();
+            [CALL, CALL_END].map(|tag| logits[tok.token_to_id(tag).unwrap() as usize].is_finite())
+        };
+        let (nowhere, begins, ends) = ([false; 2], [true, false], [false, true]);
+        for (form, value, whole) in [
+            (CallForm::Json, "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"s\": \"a", "\"}}\n"),
+            (CallForm::Qwen4, "<tool_call>\n<function=f>\n<parameter=s>\na", "\n</parameter>\n</function>\n"),
+        ] {
+            for (choice, answer, written, expected) in [
+                (ToolChoice::Auto, None, "a", begins),
+                (ToolChoice::None, None, "a", nowhere),
+                (ToolChoice::Required, None, "", begins),
+                (ToolChoice::Auto, None, value, nowhere),
+                (ToolChoice::Auto, None, &format!("{value}{whole}"), ends),
+                (ToolChoice::Auto, None, &format!("{value}{whole}{CALL_END}"), begins),
+                (ToolChoice::Auto, Some(&parameters), "", begins),
+                (ToolChoice::Auto, Some(&parameters), "{\"s\": \"a", nowhere),
+            ] {
+                assert_eq!(may(choice, form, answer, written), expected, "{form:?} {choice:?} {written:?}");
+            }
+        }
     }
 }

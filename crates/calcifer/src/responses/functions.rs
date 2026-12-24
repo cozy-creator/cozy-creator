@@ -41,7 +41,7 @@ fn unsupported(message: String) -> Refusal {
 
 fn function(tool: &Value, namespace: Option<&Value>) -> Result<Value, Refusal> {
     let words = |value: &Value| value.as_str().unwrap_or_default().trim().to_owned();
-    let (within, about) = namespace.map_or((None, String::new()), |namespace| (namespace["name"].as_str(), words(&namespace["description"])));
+    let (within, about) = namespace.map_or((None, String::new()), |namespace| (Some(namespace["name"].as_str().unwrap_or_default()), words(&namespace["description"])));
     let name = tool["name"].as_str().unwrap_or_default();
     if let Some(name) = [Some(name), within].into_iter().flatten().find(|name| !plain(name)) {
         return Err(invalid("invalid_tool", format!("A function's name is letters, digits, `_` and `-`, not {name:?}.")));

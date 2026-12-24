@@ -1286,6 +1286,11 @@ mod tests {
             assert!(alone(json!({"type": kind, "name": "x"}), json!("auto")).is_err(), "{kind}");
         }
         assert!(alone(function("a.b"), json!("auto")).is_err());
+        for name in [Value::Null, json!(""), json!(5), json!("a b")] {
+            let refused = alone(json!({"type": "namespace", "name": name, "tools": [function("get_goal")]}), json!("auto")).err();
+            assert!(refused.is_some_and(|refused| refused.0.code == "invalid_tool"), "{name}");
+        }
+        assert!(alone(json!({"type": "namespace", "tools": [function("get_goal")]}), json!("auto")).is_err());
     }
 
     /// A picture goes where it stands, whatever its message says itself.

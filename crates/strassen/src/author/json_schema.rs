@@ -69,24 +69,24 @@ impl JsonSchema {
         }
     }
 
-    /// The strings `rules` allow, which may be the only thing they do.
-    pub(crate) fn strings(&self, rules: &Value) -> Strings {
-        let mut listed = Vec::new();
+    /// The strings `rules` allow, beside what else they do.
+    pub(crate) fn strings<'s>(&'s self, rules: &'s Value) -> Vec<Strings<'s>> {
+        let mut found = Vec::new();
         for rules in choices(&self.0, rules).into_iter().filter(|rules| types(rules).any(|kind| kind == "string")) {
-            let Some(all) = listed_values(&self.0, rules) else {
-                let limit = |key: &str| rules.get(key).and_then(Value::as_u64);
-                return Strings::Any { least: limit("minLength").unwrap_or(0), most: limit("maxLength").unwrap_or(u64::MAX) };
-            };
-            listed.extend(all.into_iter().filter_map(Value::as_str).map(str::to_owned));
+            let limit = |key: &str| rules.get(key).and_then(Value::as_u64);
+            match listed_values(&self.0, rules) {
+                Some(all) => found.extend(all.into_iter().filter_map(Value::as_str).map(Strings::One)),
+                None => found.push(Strings::Any { least: limit("minLength").unwrap_or(0), most: limit("maxLength").unwrap_or(u64::MAX) }),
+            }
         }
-        Strings::These(listed)
+        found
     }
 }
 
-pub(crate) enum Strings {
+pub(crate) enum Strings<'s> {
     /// Any of `least` to `most` characters.
     Any { least: u64, most: u64 },
-    These(Vec<String>),
+    One(&'s str),
 }
 
 /// What `text`, a string without its quotes or else JSON, is as the property `name` of an object of `root`. Any schema
@@ -638,7 +638,7 @@ fn spellings(root: &Value, rules: &Value) -> Option<Vec<String>> {
 }
 
 /// Whether `value`, whole, meets every rule.
-fn fits(root: &Value, rules: &Value, value: &Value) -> bool {
+pub(crate) fn fits(root: &Value, rules: &Value, value: &Value) -> bool {
     choices(root, rules).into_iter().any(|rules| {
         let sized = |size: usize, least: &str, most: &str| {
             let limit = |key: &str| rules.get(key).and_then(Value::as_u64);
@@ -686,10 +686,10 @@ fn compare(a: &Number, b: &Number) -> Ordering {
     place(a).partial_cmp(&place(b)).unwrap_or(Ordering::Equal)
 }
 
-/// Whether an object with the properties `seen` may have another whose name begins like `begins`.
-pub(crate) fn may_have_another(rules: &Value, seen: &[String], begins: &str) -> bool {
+/// Whether an object with the properties `seen` may have another whose name begins with the bytes `begins`.
+pub(crate) fn may_have_another(rules: &Value, seen: &[String], begins: &[u8]) -> bool {
     (others(rules).is_some() && has_room(rules, seen))
-        || names(rules).any(|name| name.starts_with(begins) && !seen.iter().any(|s| s == name) && room_for(rules, seen, name))
+        || names(rules).any(|name| name.as_bytes().starts_with(begins) && !seen.iter().any(|s| s == name) && room_for(rules, seen, name))
 }
 
 /// The rules of the property `name`, if an object with the properties `seen` may have it.
