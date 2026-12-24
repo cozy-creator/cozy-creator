@@ -95,15 +95,26 @@ fn block<'g>(
             mask_dtype: DType::Fp16,
         },
     )?;
-    let q = o.reshape(o.cast(x, DType::Bf16)?, [1, n, 1, D])?;
+    // Two query heads, of which one asks for the opposite, share the one of keys and values.
+    let kv_rows = o.reshape(o.cast(x, DType::Bf16)?, [1, n, 1, D])?;
+    let q = o.cast(o.concat(&[x, o.scale(x, -1.0)?], 1)?, DType::Bf16)?;
     let attn = Attn {
         causal: Causal::BottomRight,
         bias: Some(Bias::Key(mask)),
-        ..Attn::new(1, 1, D)
+        ..Attn::new(2, 1, D)
     };
-    let y =
-        kv.attend_with_dense_threshold(o, 0, Cache::Full, q, Some((q, q)), &attn, 2 * POOL - 1)?;
-    let y = o.add(x, o.reshape(o.cast(y, DType::F32)?, [n, D])?)?;
+    let y = kv.attend_with_dense_threshold(
+        o,
+        0,
+        Cache::Full,
+        o.reshape(q, [1, n, 2, D])?,
+        Some((kv_rows, kv_rows)),
+        &attn,
+        2 * POOL - 1,
+    )?;
+    let y = o.reshape(o.cast(y, DType::F32)?, [n, 2 * D])?;
+    let both = o.add(o.slice(y, 1, 0, D)?, o.scale(o.slice(y, 1, D, D)?, 0.1)?)?;
+    let y = o.add(x, both)?;
     o.reshape(y, [1, n, D])
 }
 
