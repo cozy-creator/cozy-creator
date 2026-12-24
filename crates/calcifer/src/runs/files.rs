@@ -287,16 +287,26 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
             drop(now);
             return Ok(StoreHandle::from_shared(shared));
         }
-        if let Some(standalone) = now.standalone.as_ref().filter(|(at, ..)| *at == root).and_then(|(_, open, _)| open.upgrade()) {
-            drop(now);
-            return Ok(StoreHandle::from_standalone(standalone));
+        if let Some((at, open, closed)) = now.standalone.as_ref()
+            && *at == root
+        {
+            if let Some(standalone) = open.upgrade() {
+                drop(now);
+                return Ok(StoreHandle::from_standalone(standalone));
+            }
+            if !*closed.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                let closed = Arc::clone(closed);
+                drop(now);
+                wait_closed(&closed);
+                now = writing();
+                continue;
+            }
         }
         if !*now.moving.borrow() {
             break;
         }
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
-    if let Some((at, _, closed)) = now.standalone.as_ref() && *at == root { wait_closed(closed); }
     let handle = open_active_writer(root.clone())?;
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });

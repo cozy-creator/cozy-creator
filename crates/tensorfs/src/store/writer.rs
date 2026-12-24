@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -61,9 +61,105 @@ pub struct StoreWriterOptions {
     pub take_over_holder: Option<String>,
 }
 #[derive(Debug)]
-pub(crate) struct OwnerLock(File);
+pub(crate) struct ReleaseSignal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ReleaseSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn mark_released(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn is_released(&self) -> bool {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Non-owning observer for an in-process [`OwnerLock`] on `<root>/owner.lock`.
+///
+/// Coordinates same-process shutdown draining via a process-local condvar instead of opening a
+/// second OS `flock(2)` file description on `<root>/owner.lock` (which deadlocks on Linux when
+/// this process still holds the exclusive lock on another open file description).
+#[derive(Clone, Debug)]
+pub struct OwnerRelease {
+    real: PathBuf,
+    owner: Weak<OwnerLock>,
+    signal: Arc<ReleaseSignal>,
+}
+
+impl OwnerRelease {
+    pub(crate) fn of(owner: &Arc<OwnerLock>) -> Self {
+        Self {
+            real: owner.real.clone(),
+            owner: Arc::downgrade(owner),
+            signal: Arc::clone(&owner.released),
+        }
+    }
+
+    /// Canonical store root protected by this owner lock.
+    pub fn root(&self) -> &Path {
+        &self.real
+    }
+
+    /// True once the owning [`OwnerLock`] has unlocked and closed `<root>/owner.lock` and
+    /// unregistered from the process-local open-store table.
+    pub fn is_released(&self) -> bool {
+        self.signal.is_released()
+    }
+
+    /// Number of live in-process strong handles (`StoreWriter`, `Store`, `WriterHandle`,
+    /// `Partial`, `Admission`) still retaining this owner lock.
+    pub fn active_holders(&self) -> usize {
+        self.owner.strong_count()
+    }
+
+    /// Waits on the process-local condvar until this [`OwnerLock`] drops and releases the OS lock.
+    pub fn wait(&self) {
+        self.signal.wait();
+    }
+
+    /// Waits on the process-local condvar up to `timeout` until this [`OwnerLock`] drops and
+    /// releases the OS lock. Returns `true` if released, `false` if timed out while handles in
+    /// this process remain alive.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let done = self.signal.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, _) = self
+            .signal
+            .cv
+            .wait_timeout_while(done, timeout, |released| !*released)
+            .unwrap_or_else(PoisonError::into_inner);
+        *done
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OwnerLock {
+    id: u64,
+    real: PathBuf,
+    file: Option<File>,
+    registered: AtomicBool,
+    released: Arc<ReleaseSignal>,
+}
+
 impl OwnerLock {
     pub(crate) fn acquire(real: &Path, take_over_holder: Option<&str>) -> Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let lock_path = real.join(OWNER_LOCK);
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(&lock_path).map_err(fail("open", &lock_path))?;
@@ -76,10 +172,43 @@ impl OwnerLock {
             }
             return Err(Error::StoreBusy { path: real.to_path_buf() });
         }
-        Ok(Self(file))
+        Ok(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            real: real.to_path_buf(),
+            file: Some(file),
+            registered: AtomicBool::new(false),
+            released: ReleaseSignal::new(),
+        })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn mark_registered(&self) {
+        self.registered.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn release_signal(&self) -> Arc<ReleaseSignal> {
+        Arc::clone(&self.released)
     }
 }
-impl Drop for OwnerLock { fn drop(&mut self) { let _ = self.0.unlock(); } }
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // Release the OS lock and close the descriptor BEFORE unregistering from `OPEN` and
+        // waking waiting same-process openers so a concurrent open never observes `EWOULDBLOCK`
+        // against this process's own still-closing descriptor.
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        if self.registered.load(Ordering::Acquire) {
+            super::unregister_owner(&self.real, self.id);
+        }
+        self.released.mark_released();
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct LeaseGate {
@@ -255,25 +384,55 @@ impl StoreWriter {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(platform("resolve", &root))?;
-        // Held across taking `owner.lock` and registering, so `Store::shared` here finds this store.
-        let mut open = super::open_stores();
-        let owner_lock = Arc::new(OwnerLock::acquire(&real, options.take_over_holder.as_deref())?);
-        let persisted = if options.zero_trace { BTreeMap::new() } else {
-            let dir = real.join(LEASES_DIR);
-            fs::create_dir_all(&dir).map_err(fail("create", &dir))?;
-            load_persisted_leases(&dir)?
-        };
-        let gate = Arc::new(Mutex::new(LeaseGate::reconciling(persisted)));
-        let reconciling = Arc::new(AtomicBool::new(true));
-        let store = Store::open_with_gate(&real, Arc::clone(&gate), reconciling, Arc::clone(&owner_lock))?;
-        open.insert(real, super::Shared::of(&store));
-        drop(open);
-        Ok(Self { store, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Arc::new(Mutex::new(Vec::new())), _owner_lock: owner_lock })
+        loop {
+            // Held across checking in-process ownership, taking `owner.lock`, and registering,
+            // so `Store::shared` here finds this store and we never open a competing `flock(2)`
+            // file description on a path this process already owns.
+            let mut open = super::open_stores();
+            if let Some(entry) = open.get(&real) {
+                if entry.shared.is_live() {
+                    if let Some(h) = options.take_over_holder.as_deref() {
+                        tracing::warn!(
+                            "tensorfs: {} owner.lock is still exclusively held in this process ({h}); refusing unlocked takeover",
+                            real.display()
+                        );
+                    }
+                    return Err(Error::StoreBusy { path: real });
+                }
+                // Previous handle's refcount hit 0 and `OwnerLock::drop` is actively unlocking
+                // and closing `<real>/owner.lock`. Wait for that release before taking the OS lock.
+                let released = Arc::clone(&entry.released);
+                drop(open);
+                released.wait();
+                continue;
+            }
+            let owner_lock = Arc::new(OwnerLock::acquire(&real, options.take_over_holder.as_deref())?);
+            let persisted = if options.zero_trace { BTreeMap::new() } else {
+                let dir = real.join(LEASES_DIR);
+                fs::create_dir_all(&dir).map_err(fail("create", &dir))?;
+                load_persisted_leases(&dir)?
+            };
+            let gate = Arc::new(Mutex::new(LeaseGate::reconciling(persisted)));
+            let reconciling = Arc::new(AtomicBool::new(true));
+            let store = Store::open_with_gate(&real, Arc::clone(&gate), reconciling, Arc::clone(&owner_lock))?;
+            owner_lock.mark_registered();
+            open.insert(
+                real,
+                super::OpenStore {
+                    id: owner_lock.id(),
+                    shared: super::Shared::of(&store),
+                    released: owner_lock.release_signal(),
+                },
+            );
+            drop(open);
+            return Ok(Self { store, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Arc::new(Mutex::new(Vec::new())), _owner_lock: owner_lock });
+        }
     }
 
     fn gate(&self) -> MutexGuard<'_, LeaseGate> { self.gate.lock().unwrap_or_else(PoisonError::into_inner) }
     pub fn root(&self) -> &Path { self.store.root() }
     pub fn store(&self) -> &Store { &self.store }
+    pub fn owner_release(&self) -> OwnerRelease { self.store.owner_release() }
     pub fn handle(&self) -> WriterHandle {
         WriterHandle {
             store: self.store.clone(),
@@ -1138,5 +1297,120 @@ mod tests {
         }
         let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
         assert_eq!(handle.disk_budget().unwrap().model_bytes, 0);
+    }
+
+    #[test]
+    fn same_process_concurrent_and_nested_open_drop_reopen_never_deadlocks_and_blocks_other_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        let alias = {
+            let link = dir.path().join("store-symlink");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let alias = root.join(".");
+
+        // 1. Nested same-process opens via canonical path, `.` spelling, and symlink all share
+        //    the single process-local OwnerLock without opening competing flock fds.
+        let mut writer = StoreWriter::open_exclusive(&root).unwrap();
+        writer.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let release = writer.owner_release();
+        let nested_a = Store::shared(&root).unwrap();
+        let nested_b = Store::shared(root.join(".")).unwrap();
+        let nested_c = Store::shared(&alias).unwrap();
+        assert!(Arc::ptr_eq(&writer.store()._owner_lock, &nested_a._owner_lock));
+        assert!(Arc::ptr_eq(&nested_a._owner_lock, &nested_b._owner_lock));
+        assert!(Arc::ptr_eq(&nested_b._owner_lock, &nested_c._owner_lock));
+        assert!(!release.is_released());
+        assert!(release.active_holders() >= 4);
+
+        // Second StoreWriter on any path alias fails loudly from process-local state without deadlocking.
+        assert!(matches!(StoreWriter::open_exclusive(&alias), Err(Error::StoreBusy { .. })));
+
+        // Same-thread bounded wait on OwnerRelease never deadlocks even while this thread holds handles.
+        assert!(!release.wait_timeout(Duration::from_millis(20)));
+
+        // Cross-process exclusion remains enforced via OS flock while in-process handles live.
+        #[cfg(target_os = "linux")]
+        {
+            use std::process::Command;
+            let lock = root.join(OWNER_LOCK);
+            let other_takes_it = || {
+                Command::new("flock").arg("-n").arg(&lock).arg("true").status().unwrap().success()
+            };
+            assert!(
+                !other_takes_it(),
+                "external process must be refused while same-process nested handles live"
+            );
+        }
+
+        // Dropping the remaining handles on another thread immediately wakes OwnerRelease::wait().
+        let release_bg = release.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            release_bg.wait();
+            let _ = tx.send(release_bg.is_released());
+        });
+        drop((writer, nested_a, nested_b, nested_c));
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).expect("OwnerRelease::wait must wake immediately"),
+            "OwnerRelease must report released once the last handle drops"
+        );
+        waiter.join().unwrap();
+        assert!(release.is_released());
+        assert_eq!(release.active_holders(), 0);
+
+        // 2. High-concurrency same-process open/drop/reopen stress across 8 threads must NEVER
+        //    hit a spurious StoreBusy race between Arc::drop and OwnerLock::drop's unlock().
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let path = if t % 2 == 0 { root.clone() } else { alias.clone() };
+                scope.spawn(move || {
+                    for i in 0..40usize {
+                        let s = Store::shared(&path).unwrap_or_else(|e| {
+                            panic!("thread {t} iter {i}: spurious same-process Store::shared failure: {e}")
+                        });
+                        if i % 10 == 0 {
+                            let obj = s.put_bytes(format!("t{t}-i{i}").as_bytes()).unwrap();
+                            assert_eq!(s.read(&obj).unwrap(), format!("t{t}-i{i}").as_bytes());
+                        }
+                        drop(s);
+                    }
+                });
+            }
+        });
+
+        // 3. After all same-process threads drop their handles, OS owner.lock is immediately free
+        //    for another process, and while another process holds it, this process is refused.
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::BufRead as _;
+            use std::process::{Command, Stdio};
+            let lock = root.join(OWNER_LOCK);
+            assert!(
+                Command::new("flock").arg("-n").arg(&lock).arg("true").status().unwrap().success(),
+                "owner.lock must be unlocked after all same-process handles drop"
+            );
+            let mut holder = Command::new("flock")
+                .arg("-n")
+                .arg(&lock)
+                .args(["sh", "-c", "echo held; cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(holder.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "held");
+            assert!(matches!(Store::shared(&root), Err(Error::StoreBusy { .. })));
+            assert!(matches!(StoreWriter::open_exclusive(&alias), Err(Error::StoreBusy { .. })));
+            drop(holder.stdin.take());
+            assert!(holder.wait().unwrap().success());
+            let w = StoreWriter::open_exclusive(&root).unwrap();
+            drop(w);
+        }
     }
 }
