@@ -2154,29 +2154,41 @@ impl DeviceBuf {
         len: usize,
         stream: StreamHandle,
     ) -> Result<()> {
+        self.download_at_to_pinned_async(byte_offset, dst, len, stream)?;
+        // SAFETY: `stream` was checked by the call above.
+        unsafe { self.driver.stream_synchronize(stream.raw()) }
+    }
+
+    /// Download `len` bytes from `self[byte_offset..]` into `dst` on `stream` without waiting.
+    /// The caller must wait for `stream` to pass this point before reading or dropping `dst`.
+    pub fn download_at_to_pinned_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut PinnedHostBuf,
+        len: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
         if byte_offset.checked_add(len).is_none_or(|e| e > self.bytes)
             || len > dst.len()
             || stream.raw().is_null()
         {
             return Err(Error::Kernel(
-                "DeviceBuf::download_at_to_pinned_sync invalid bounds or stream".into(),
+                "DeviceBuf::download_at_to_pinned_async invalid bounds or stream".into(),
             ));
         }
         if len == 0 {
             return Ok(());
         }
         // SAFETY: Bounds and non-null stream verified above; `dst` is page-locked host memory
-        // (`CU_MEMHOSTALLOC_PORTABLE`) and `stream_synchronize` completes before returning.
+        // (`CU_MEMHOSTALLOC_PORTABLE`) that the caller keeps until `stream` completes.
         unsafe {
             self.driver.memcpy_dtoh_async(
                 dst.as_mut_slice().as_mut_ptr().cast(),
                 self.ptr + byte_offset as u64,
                 len,
                 stream.raw(),
-            )?;
-            self.driver.stream_synchronize(stream.raw())?;
+            )
         }
-        Ok(())
     }
 
     /// Asynchronously zero-fill the buffer on `stream`.
@@ -6034,24 +6046,6 @@ impl StrassenKernelOps {
             Some(avail_fn) => unsafe { avail_fn() != 0 },
             None => false,
         }
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_fp8_rowwise`.
-    #[inline]
-    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
-        self.sidecar.has_lora_bake_fp8_rowwise()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_int8_hadamard`.
-    #[inline]
-    pub fn has_lora_bake_int8_convrot(&self) -> bool {
-        self.sidecar.has_lora_bake_int8_convrot()
-    }
-
-    /// Whether the loaded sidecar exports `lora_bake_nvfp4`.
-    #[inline]
-    pub fn has_lora_bake_nvfp4(&self) -> bool {
-        self.sidecar.has_lora_bake_nvfp4()
     }
 
     /// Whether the loaded sidecar exports `lokr_expand_chunk`.
@@ -10196,6 +10190,88 @@ impl StrassenKernelOps {
         Ok(())
     }
 
+    /// Returns `true` if the loaded per-SM sidecar exports `window_attention_3d`
+    /// (`comfy-kitchen` `ops/na3d.cu` fused 3D windowed / local GQA attention).
+    #[inline]
+    pub fn has_window_attention_na3d(&self) -> bool {
+        self.sidecar.attn_sol().window_attention_na3d.is_some()
+    }
+
+    /// Execute fused 3D windowed / local grouped-query attention over stacked key planes
+    /// (`comfy-kitchen` `ops/na3d.cu` via `window_attention_3d`).
+    ///
+    /// Layout:
+    /// - `q`, `out`: contiguous `(batch, tq, h_size, w_size, num_heads, head_dim)`
+    /// - `k`, `v`: contiguous `(batch, tk, h_size, w_size, kv_heads, head_dim)`
+    /// - `dtype_code`: `1 = FP16`, `2 = BF16`
+    /// - `clamp`: `true` = shifted-inward (`WanVSR`), `false` = half-open truncated (`FlashVSR`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_attention_na3d(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        tq: i32,
+        tk: i32,
+        h_size: i32,
+        w_size: i32,
+        num_heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        kh: &[i32],
+        kw: &[i32],
+        temporal_window: i32,
+        clamp: bool,
+        scale: f32,
+        dtype_code: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().window_attention_na3d else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing window_attention_3d; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        if kh.is_empty() || kh.len() != kw.len() || kh.len() > 8 {
+            return Err(Error::Config(format!(
+                "window_attention_3d invalid window table lengths: kh={}, kw={} (expected 1..=8 and equal)",
+                kh.len(),
+                kw.len()
+            )));
+        }
+        // SAFETY: Caller supplies valid contiguous FP16/BF16 Q/K/V/O device buffers matching
+        // `(batch, tq/tk, h_size, w_size, num_heads/kv_heads, head_dim)`; `kh` and `kw` are
+        // host slices copied synchronously into kernel-arg structs before launch returns.
+        check_cu("window_attention_3d", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                tq,
+                tk,
+                h_size,
+                w_size,
+                num_heads,
+                kv_heads,
+                head_dim,
+                kh.as_ptr(),
+                kw.as_ptr(),
+                kh.len() as c_int,
+                temporal_window,
+                c_int::from(clamp),
+                scale,
+                dtype_code,
+                stream.raw(),
+            )
+        })?;
+        crate::telemetry::inc_attn_na3d();
+        Ok(())
+    }
+
     /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/adaln.cu`
     /// (`ck_adaln_layer_norm_bf16` and `ck_adaln_rms_norm_bf16`).
     #[inline]
@@ -12333,6 +12409,10 @@ impl StrassenConvVaeOps {
         self.cv().bilinear_interpolate_nchw_bf16.is_some()
     }
 
+    pub fn has_bicubic_interpolate_bf16(&self) -> bool {
+        self.cv().bicubic_interpolate_nchw_bf16.is_some()
+    }
+
     pub fn has_mul_spatial_gate_bf16(&self) -> bool {
         self.cv().mul_spatial_gate_nchw_bf16.is_some()
     }
@@ -13156,6 +13236,63 @@ impl StrassenConvVaeOps {
             other => {
                 return Err(Error::Unsupported(format!(
                     "CUDA bilinear_interpolate_nchw requires BF16, FP16, or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid NCHW src/dst device buffers matching `dtype`.
+        check_cu(name, unsafe {
+            f(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                in_h as c_int,
+                in_w as c_int,
+                out_h as c_int,
+                out_w as c_int,
+                c_int::from(align_corners),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bicubic_interpolate_nchw(
+        &self,
+        dtype: crate::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        in_h: usize,
+        in_w: usize,
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::DType::Bf16 => (
+                "interpolate_bicubic_bf16",
+                self.cv()
+                    .bicubic_interpolate_nchw_bf16
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_bf16"))?,
+            ),
+            crate::DType::Fp16 => (
+                "interpolate_bicubic_f16",
+                self.cv()
+                    .bicubic_interpolate_nchw_f16
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_f16"))?,
+            ),
+            crate::DType::F32 => (
+                "interpolate_bicubic_f32",
+                self.cv()
+                    .bicubic_interpolate_nchw_f32
+                    .ok_or_else(|| Self::missing_sym("interpolate_bicubic_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA bicubic_interpolate_nchw requires BF16, FP16, or F32 (got {other})"
                 )));
             }
         };

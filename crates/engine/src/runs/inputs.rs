@@ -471,7 +471,7 @@ fn non_file_branch_matches(ty: &Type, value: &Value) -> bool {
         (Type::Literal(members), value) => members.iter().any(|m| m == value),
         (Type::List(_), Value::Array(_)) => true,
         (Type::Map(_) | Type::Struct(_) | Type::Pickup(_), Value::Object(_)) => true,
-        (Type::Model | Type::Unknown, _) => true,
+        (Type::Model | Type::Json | Type::Unknown, _) => true,
         _ => false,
     }
 }
@@ -692,6 +692,7 @@ fn check_value(
         | Type::Shape
         | Type::Seed
         | Type::Model
+        | Type::Json
         | Type::Unknown => Ok(()),
     }
 }

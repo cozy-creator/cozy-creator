@@ -139,6 +139,8 @@ impl PluginRegistry {
             .expect("built-in qwen3 EntrypointPackage registration must never collide");
         reg.register_package(qwen_lm::qwen4_package())
             .expect("built-in qwen4 EntrypointPackage registration must never collide");
+        reg.register_package(relayvsr::package())
+            .expect("built-in relayvsr EntrypointPackage registration must never collide");
         reg.register_package(upscale_dat2::package())
             .expect("built-in upscale_dat2 EntrypointPackage registration must never collide");
         reg
@@ -843,6 +845,14 @@ fn try_resolve_non_dit_component(comp: &Component) -> Result<Option<ResolvedChec
         return Ok(Some(ResolvedCheckpoint::non_dit(
             "upscale-dat2",
             variant,
+            comp.name.clone(),
+        )));
+    }
+    if relayvsr::looks_like_wan_vsr_component(comp) {
+        let _ = relayvsr::WanVsrConfig::from_component(comp)?;
+        return Ok(Some(ResolvedCheckpoint::non_dit(
+            "relay-vsr",
+            "relayvsr-wan5b-flash-s",
             comp.name.clone(),
         )));
     }
