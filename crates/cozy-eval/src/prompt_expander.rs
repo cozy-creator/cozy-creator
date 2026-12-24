@@ -2894,7 +2894,7 @@ pub struct ArmOutcome {
     /// Rewrite profile ID applied in Arm 3 (or the model's own enhancer in Arm 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expander_label: Option<String>,
-    /// Wall-clock rewrite latency in milliseconds (populated for Arm 3).
+    /// Wall-clock rewrite latency in milliseconds (Arms 2 and 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite_latency_ms: Option<u64>,
     /// Wall-clock target model render time in seconds.

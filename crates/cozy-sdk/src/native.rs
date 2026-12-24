@@ -1055,7 +1055,7 @@ impl NativeBackend {
 
     /// As in a workflow on a machine (`WorkflowDispatcher::rewrite`): a prompt is rewritten in its box, and here there is none.
     pub(crate) async fn rewrite(&self, _req: RewriteRequest) -> Result<RewriteResponse, CozyError> {
-        Err(CozyError::host("unsupported", "prompt enhancement is being rebuilt in cl-1454", false))
+        Err(CozyError::host("unsupported", "only a render of a box rewrites a prompt; write the full prompt in the request", false))
     }
 
     pub(crate) fn memo_get(&self, key: &str) -> Result<Option<Vec<u8>>, CozyError> {
