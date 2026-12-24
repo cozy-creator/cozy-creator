@@ -1149,7 +1149,7 @@ struct Shared {
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
     /// writers share a flush.
-    durable: crate::store::Durable,
+    durable: platform::durable::Durable,
     /// Durable flushes in flight outside `writing` (while still holding the vault read lease):
     /// `close_connections` waits for this to hit 0 before checkpointing or unmounting.
     flushing: AtomicUsize,
@@ -1443,7 +1443,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         return held;
     }
     let ended = Arc::new(Ring::default());
-    let durable = crate::store::Durable::for_path(key.1.join(db::DB), false);
+    let durable = platform::durable::Durable::for_path(key.1.join(db::DB), false);
     let held = Arc::new(Shared {
         key: key.clone(),
         writing: Used::new(None, &ended),
@@ -2089,11 +2089,11 @@ impl Folder {
     fn flush_turn(&self, mut turn: WriterTurn<'_>, commit: u64) -> crate::store::Result<()> {
         let _flushing = FlushGuard::begin(&self.shared);
         turn.release_writer();
-        self.shared.durable.wait(commit)
+        crate::store::flushed(&self.shared.durable, commit)
     }
 
     #[cfg(test)]
-    pub(crate) fn durable(&self) -> &crate::store::Durable {
+    pub(crate) fn durable(&self) -> &platform::durable::Durable {
         &self.shared.durable
     }
 

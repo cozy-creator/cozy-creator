@@ -2066,7 +2066,6 @@ mod tests {
                             objects: std::slice::from_ref(&input_obj),
                             spec: spec.as_bytes(),
                         }],
-                        false,
                     )?;
                     assert_eq!(accepted.len(), 1);
                     j.mark_outputs_saved(

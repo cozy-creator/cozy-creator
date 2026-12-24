@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-use crate::storage::Store;
+use crate::{project_objects::Records, storage::Store};
 use api::machine::{LOCAL_PRIVATE_MARKER, LocalPrivateMarker, LocalPrivateStorage};
 use sha2::{Digest, Sha256};
 
@@ -21,6 +21,7 @@ struct Verified {
     actor: String,
     token_hash: [u8; 32],
     store: Mutex<Option<Arc<Store>>>,
+    records: Mutex<Option<Arc<Records>>>,
     roots: Mutex<crate::storage::Roots>,
 }
 
@@ -214,6 +215,7 @@ pub(crate) fn register(
             actor: actor.to_owned(),
             token_hash,
             store: Mutex::new(None),
+            records: Mutex::new(None),
             roots: Mutex::default(),
         }),
     );
@@ -273,6 +275,19 @@ pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> 
     Ok(store)
 }
 
+/// The project's own database, opened once a scope and closed with it.
+pub(crate) fn records(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Records>> {
+    let scope = verified_scope(descriptor)?;
+    let area = root(&scope.descriptor)?;
+    let mut held = scope.records.lock().unwrap();
+    if let Some(records) = held.as_ref() {
+        return Ok(records.clone());
+    }
+    let records = Arc::new(Records::open(&area)?);
+    *held = Some(records.clone());
+    Ok(records)
+}
+
 pub(crate) fn retain(
     descriptor: &LocalPrivateStorage,
     objects: &[tensorfs::format::ObjectRef],
@@ -301,10 +316,9 @@ pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result
     if scope.actor != actor || scope.descriptor.generation != descriptor.generation {
         return Err(denied());
     }
-    let mut store = scope.store.lock().unwrap();
-    if store
-        .as_ref()
-        .is_some_and(|store| Arc::strong_count(store) > 1)
+    let (mut store, mut records) = (scope.store.lock().unwrap(), scope.records.lock().unwrap());
+    if store.as_ref().is_some_and(|store| Arc::strong_count(store) > 1)
+        || records.as_ref().is_some_and(|records| Arc::strong_count(records) > 1)
     {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
@@ -312,8 +326,8 @@ pub(crate) fn close(descriptor: &LocalPrivateStorage, actor: &str) -> io::Result
         ));
     }
     *scope.roots.lock().unwrap() = crate::storage::Roots::default();
-    *store = None;
-    drop(store);
+    (*store, *records) = (None, None);
+    drop((store, records));
     all.remove(&descriptor.project_id);
     drop(all);
     forget_births(&descriptor.view_root);
