@@ -115,6 +115,29 @@ pub(super) fn talk(full: bool) -> Result<Talk, JourneyError> {
     Ok(talk)
 }
 
+/// A chat told what to remember, then filled with a book until its model can't read all of it, and asked for what it was told.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Outgrown {
+    pub(super) system: String,
+    pub(super) turns: Vec<String>,
+    /// Said before each piece of the book.
+    pub(super) fill: String,
+    pub(super) recall: Vec<Said>,
+    /// Something it was never told.
+    pub(super) untold: Said,
+}
+
+pub(super) fn outgrown() -> Result<Outgrown, JourneyError> {
+    Ok(serde_json::from_str(include_str!("../../chat/outgrown.json"))?)
+}
+
+/// The words of all passages, from the start again once they end.
+pub(super) fn book() -> impl Iterator<Item = &'static str> {
+    let lines = include_str!("../../chat/passages.txt").lines();
+    let told: Vec<&str> = lines.filter(|line| !line.starts_with("== ")).flat_map(str::split_whitespace).collect();
+    told.into_iter().cycle()
+}
+
 /// A passage of *Alice's Adventures in Wonderland* (Lewis Carroll, 1865, public domain) as one line.
 pub(super) fn passage(name: &str) -> Result<String, JourneyError> {
     let mut lines = include_str!("../../chat/passages.txt")
