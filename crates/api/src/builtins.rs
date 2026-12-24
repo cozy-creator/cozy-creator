@@ -55,6 +55,7 @@ pub const SERVABLE_STRASSEN_PACKAGES: &[&str] = &[
     "_/orbit",
     "_/minimax-h3-image",
     "_/p-h3-image",
+    "_/relayvsr",
     "_/upscale-models",
 ];
 

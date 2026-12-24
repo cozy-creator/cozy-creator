@@ -46,6 +46,8 @@ pub const COZY_ARCH_MINIMAX_H3_LATENT_UPSCALER: &str = "cozy.minimax_h3.latent_u
 pub const COZY_ARCH_AUTOENCODER_KL: &str = "cozy.autoencoder_kl.vae/1";
 pub const COZY_ARCH_BIREFNET: &str = "cozy.birefnet/1";
 pub const COZY_ARCH_UPSCALE_DAT2: &str = "cozy.upscale_dat2/1";
+pub const COZY_ARCH_RELAYVSR_WAN: &str = "cozy.relayvsr.wan/1";
+pub const COZY_ARCH_RELAYVSR_FLASH: &str = "cozy.relayvsr.flash/1";
 pub const COZY_ARCH_QWEN3_LM: &str = "cozy.qwen3.lm/1";
 pub const COZY_ARCH_QWEN3_VL_LM: &str = "cozy.qwen3_vl.lm/1";
 pub const COZY_ARCH_QWEN3_VL_VISION: &str = "cozy.qwen3_vl.vision/1";
@@ -2132,6 +2134,23 @@ fn detect_cozy_arch(
         return Ok(COZY_ARCH_UPSCALE_DAT2);
     }
 
+    // 8c. RelayVSR (`kopper/relayvsr@0.2.1` — `wan` keyframe denoiser + `flash` streaming decoder)
+    if has("patch_embedding.weight")
+        && has("lq_proj.conv1.weight")
+        && has("lq_proj.out_proj.weight")
+        && has("prompt_embeds")
+        && has("blocks.0.scale_shift_table")
+    {
+        return Ok(COZY_ARCH_RELAYVSR_WAN);
+    }
+    if has("lr_encoder.layers.0.weight")
+        && has("condition_encoder.projection.weight")
+        && has("video_type_embedding")
+        && has("residual_projection.weight")
+    {
+        return Ok(COZY_ARCH_RELAYVSR_FLASH);
+    }
+
     // 9. Qwen4 / Qwen3.5 / Qwen3-VL / Qwen3 LLMs & Vision
     let cfg_arch = comp
         .config
@@ -4033,6 +4052,13 @@ fn target_arch_hints(model_id: &str) -> Vec<String> {
     }
     if m.contains("dat2") {
         return vec![COZY_ARCH_UPSCALE_DAT2.into()];
+    }
+    if m.contains("relayvsr") {
+        return vec![
+            COZY_ARCH_RELAYVSR_WAN.into(),
+            COZY_ARCH_RELAYVSR_FLASH.into(),
+            COZY_ARCH_METADATA.into(),
+        ];
     }
     if m.contains("h3-latent-upscaler") {
         return vec![

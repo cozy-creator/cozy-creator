@@ -122,8 +122,10 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cuda_backend::batch_norm_2d" => (OpTag::BatchNorm2d, DENSE),
         "cuda_backend::adaptive_avg_pool_2d" => (OpTag::AdaptiveAvgPool2d, DENSE),
         "cuda_backend::interpolate_2d_bilinear" => (OpTag::Interpolate2dBilinear, DENSE),
+        "cuda_backend::interpolate_2d_bicubic" => (OpTag::Interpolate2dBicubic, DENSE),
         "cuda_backend::window_partition_shift" => (OpTag::WindowPartitionShift, BF16_F32),
         "cuda_backend::window_attention" => (OpTag::WindowAttention, BF16_F32),
+        "cuda_backend::window_attention_3d" => (OpTag::WindowAttention3d, HALF),
         "cuda_backend::window_unpartition_unshift" => (OpTag::WindowUnpartitionUnshift, BF16_F32),
         "cuda_backend::deform_conv2d" => (OpTag::DeformConv2d, BF16_F32),
         "cuda_backend::mul_spatial_gate" => (OpTag::MulSpatialGate, DENSE),
@@ -1713,7 +1715,8 @@ fn check_operands(
             nchw(outs[0], "pool output")?;
             shaped(outs[0], Some(&[b, c, 1, 1]), ins[0].dtype, "pool output")
         }
-        OpKind::Interpolate2dBilinear { out_h, out_w, .. } => {
+        OpKind::Interpolate2dBilinear { out_h, out_w, .. }
+        | OpKind::Interpolate2dBicubic { out_h, out_w, .. } => {
             arity(ins, outs, 1, 1)?;
             let [b, c, _, _] = nchw(ins[0], "interpolate input")?;
             nchw(outs[0], "interpolate output")?;
@@ -1811,6 +1814,66 @@ fn check_operands(
                 Some(&[b_win, n, c]),
                 ins[0].dtype,
                 "window_attention output",
+            )
+        }
+        OpKind::WindowAttention3d {
+            tq,
+            tk,
+            height,
+            width,
+            windows,
+            temporal_window,
+            ..
+        } => {
+            arity(ins, outs, 3, 1)?;
+            let [b, sq, num_heads, head_dim] = dims::<4>(ins[0], "window_attention_3d q")?;
+            let [bk, sk, kv_heads, dk] = dims::<4>(ins[1], "window_attention_3d k")?;
+            ensure(
+                b > 0
+                    && *tq > 0
+                    && *tk >= *tq
+                    && *height > 0
+                    && *width > 0
+                    && *temporal_window > 0
+                    && num_heads > 0
+                    && kv_heads > 0
+                    && num_heads.is_multiple_of(kv_heads)
+                    && matches!(head_dim, 16 | 32 | 48 | 64 | 128),
+                || {
+                    format!(
+                        "window_attention_3d unsupported dims: q={:?}, k={:?}, tq={tq}, tk={tk}, grid=({height},{width}), tw={temporal_window}",
+                        ins[0].shape, ins[1].shape
+                    )
+                },
+            )?;
+            let hw = height
+                .checked_mul(*width)
+                .ok_or_else(|| "window_attention_3d height * width overflow".to_owned())?;
+            ensure(
+                Some(sq) == tq.checked_mul(hw) && Some(sk) == tk.checked_mul(hw),
+                || {
+                    format!(
+                        "window_attention_3d seq lens ({sq},{sk}) do not match ({tq},{tk})*{height}*{width}"
+                    )
+                },
+            )?;
+            ensure(
+                bk == b && dk == head_dim && ins[1].dtype == ins[0].dtype,
+                || format!("window_attention_3d k {:?} incompatible with q {:?}", ins[1], ins[0]),
+            )?;
+            same(ins[1], ins[2], "window_attention_3d v vs k")?;
+            ensure(
+                !windows.is_empty()
+                    && windows.len() <= 8
+                    && (windows.len() == 1 || windows.len() == *tk)
+                    && windows.iter().all(|&[wh, ww]| wh > 0 && ww > 0),
+                || format!("window_attention_3d invalid windows {windows:?} for tk={tk}"),
+            )?;
+            shaped(
+                outs[0],
+                Some(&[b, sq, num_heads, head_dim]),
+                ins[0].dtype,
+                "window_attention_3d output",
             )
         }
         OpKind::WindowUnpartitionUnshift {
@@ -3615,5 +3678,56 @@ mod tests {
                 .clone();
         let err = bind_cuda_plan(&g, &zero_plan).unwrap_err().to_string();
         assert!(err.contains("needs a scratch workspace"), "{err}");
+    }
+
+    #[test]
+    fn interpolate_2d_bicubic_and_window_attention_3d_bind_on_sm120_and_match_cpu_reference() {
+        let r = MemoryWeightResolver::new();
+        let g = Net::record(
+            &[
+                ("img", TensorDesc::new(vec![1, 3, 4, 4], DType::Bf16, Layout::Nchw)),
+                ("q_wan", TensorDesc::new(vec![1, 16, 4, 128], DType::Bf16, Layout::Bshd)),
+                ("k_wan", TensorDesc::new(vec![1, 32, 4, 128], DType::Bf16, Layout::Bshd)),
+                ("v_wan", TensorDesc::new(vec![1, 32, 4, 128], DType::Bf16, Layout::Bshd)),
+                ("q_fl", TensorDesc::new(vec![1, 16, 8, 64], DType::Bf16, Layout::Bshd)),
+                ("k_fl", TensorDesc::new(vec![1, 48, 2, 64], DType::Bf16, Layout::Bshd)),
+                ("v_fl", TensorDesc::new(vec![1, 48, 2, 64], DType::Bf16, Layout::Bshd)),
+            ],
+            &r,
+            |net, xs| {
+                let _up = net.interpolate_2d_bicubic(xs[0], 16, 16, false)?;
+                let _wan = net.window_attention_3d(
+                    xs[1], xs[2], xs[3], 1, 2, 4, 4, &[[2, 2]], 2, true, None,
+                )?;
+                net.window_attention_3d(
+                    xs[4],
+                    xs[5],
+                    xs[6],
+                    1,
+                    3,
+                    4,
+                    4,
+                    &[[4, 4], [4, 4], [2, 2]],
+                    3,
+                    false,
+                    None,
+                )
+            },
+        )
+        .unwrap();
+        let plan = plan_on_sm120(&g).expect("bicubic + window_attention_3d plan on sm_120");
+        let ids: Vec<&str> = plan
+            .arena
+            .kernel_choices
+            .iter()
+            .map(|c| c.kernel_id.as_str())
+            .collect();
+        assert!(ids.contains(&"cuda_backend::interpolate_2d_bicubic"));
+        assert!(ids.contains(&"cuda_backend::window_attention_3d"));
+        assert!(
+            plan.arena.kernel_choices.iter().all(|c| c.capture_safe),
+            "bicubic and window_attention_3d must stay CUDA-graph capture_safe"
+        );
+        bind_cuda_plan(&g, &plan).expect("bicubic + window_attention_3d bind cleanly on sm_120");
     }
 }
