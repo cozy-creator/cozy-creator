@@ -1938,7 +1938,9 @@ fn execute_in_process_scoped(
         shared_for_cancel.cancel_signal.cancel();
         shared_for_cancel.cancel_active_children();
     });
+    // The pool's stop cancels what is registered by then; what registers after it sees `stopping` here.
     if run_stop.is_cancelled()
+        || pool.stopping()
         || shared.cancel_signal.is_cancelled()
         || engine.get(id)?.cancel_actor.is_some()
     {

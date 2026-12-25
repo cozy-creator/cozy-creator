@@ -6,9 +6,6 @@ use std::process::Command;
 use cozy_eval::manifest::{
     BenchmarkSuite, ChangeKind, EvalItem, EvalLane, EvalTrack, ReferenceAsset,
 };
-use cozy_eval::prompt_expander::{
-    PROMPT_EXPANDER_SCHEMA_VERSION, PromptExpanderCorpus, PromptExpanderItem,
-};
 use cozy_eval::report::{EvalReport, save_json_report};
 use cozy_eval::validity::{
     EvalProtocol, GateThresholds, ItemEvalScore, aggregate_report, evaluate_gate,
@@ -144,113 +141,6 @@ fn sample_video_suite() -> BenchmarkSuite {
                 geneval_constraints: Vec::new(),
                 source_dataset: "test/cli-smoke".to_owned(),
                 source_id: "vid_vsr_1".to_owned(),
-            },
-        ],
-    }
-}
-
-fn sample_pe_corpus() -> PromptExpanderCorpus {
-    let ref_asset = |rel: &str| {
-        Some(ReferenceAsset {
-            path: Some(rel.to_owned()),
-            url: None,
-            sha256: None,
-            width: None,
-            height: None,
-        })
-    };
-    PromptExpanderCorpus {
-        schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
-        corpus_name: "cli-smoke-pe-corpus".to_owned(),
-        description: "Minimal inline CLI smoke prompt-expander fixture".to_owned(),
-        items: vec![
-            PromptExpanderItem {
-                id: "pe_t2i_01".to_owned(),
-                track: EvalTrack::TextToImage,
-                category: "terse_draft".to_owned(),
-                draft_prompt: "rainy neon ramen alley at night".to_owned(),
-                intent_plain: "A rainy neon ramen alley at night.".to_owned(),
-                reference: None,
-                extra_references: Vec::new(),
-                aspect_ratio: Some("1:1".to_owned()),
-                duration_s: None,
-                expect_audio: false,
-                seed: 4201,
-                is_human: false,
-                expect_scene_change: false,
-                expected_text: Vec::new(),
-                expected_checks: vec!["rainy alley".to_owned()],
-                dialect_tags: Vec::new(),
-                dpg_questions: Vec::new(),
-                geneval_constraints: Vec::new(),
-                absence_checks: Vec::new(),
-                forbid_unsolicited_text: false,
-            },
-            PromptExpanderItem {
-                id: "pe_edit_01".to_owned(),
-                track: EvalTrack::ImageEdit,
-                category: "image_edit".to_owned(),
-                draft_prompt: "replace background of <edit:ref1> with a sunset beach".to_owned(),
-                intent_plain: "Replace background with a sunset beach.".to_owned(),
-                reference: ref_asset("images/ref/sample.png"),
-                extra_references: Vec::new(),
-                aspect_ratio: Some("3:4".to_owned()),
-                duration_s: None,
-                expect_audio: false,
-                seed: 4202,
-                is_human: false,
-                expect_scene_change: true,
-                expected_text: Vec::new(),
-                expected_checks: vec!["sunset beach".to_owned()],
-                dialect_tags: Vec::new(),
-                dpg_questions: Vec::new(),
-                geneval_constraints: Vec::new(),
-                absence_checks: Vec::new(),
-                forbid_unsolicited_text: false,
-            },
-            PromptExpanderItem {
-                id: "pe_ref_01".to_owned(),
-                track: EvalTrack::ReferenceIdentity,
-                category: "reference_identity".to_owned(),
-                draft_prompt: "<ref1> reading in a sunlit cafe".to_owned(),
-                intent_plain: "Reference subject reading in a sunlit cafe.".to_owned(),
-                reference: ref_asset("images/ref/sample.png"),
-                extra_references: Vec::new(),
-                aspect_ratio: Some("3:4".to_owned()),
-                duration_s: None,
-                expect_audio: false,
-                seed: 4203,
-                is_human: true,
-                expect_scene_change: true,
-                expected_text: Vec::new(),
-                expected_checks: vec!["sunlit cafe".to_owned()],
-                dialect_tags: Vec::new(),
-                dpg_questions: Vec::new(),
-                geneval_constraints: Vec::new(),
-                absence_checks: Vec::new(),
-                forbid_unsolicited_text: false,
-            },
-            PromptExpanderItem {
-                id: "pe_vid_01".to_owned(),
-                track: EvalTrack::VideoGeneration,
-                category: "video_motion_audio".to_owned(),
-                draft_prompt: "steam train crossing a stone viaduct at dawn".to_owned(),
-                intent_plain: "A steam train crossing a stone viaduct at dawn.".to_owned(),
-                reference: None,
-                extra_references: Vec::new(),
-                aspect_ratio: Some("16:9".to_owned()),
-                duration_s: Some(5),
-                expect_audio: true,
-                seed: 4204,
-                is_human: false,
-                expect_scene_change: false,
-                expected_text: Vec::new(),
-                expected_checks: vec!["steam train".to_owned()],
-                dialect_tags: Vec::new(),
-                dpg_questions: Vec::new(),
-                geneval_constraints: Vec::new(),
-                absence_checks: Vec::new(),
-                forbid_unsolicited_text: false,
             },
         ],
     }
@@ -601,29 +491,17 @@ fn cli_vlm_judge_requests_and_dishonest_rubric_presets_fail_loudly() {
     let dir = tempfile::tempdir().unwrap();
 
     // Judge-by-default runs without `--vlm-url` refuse before any work.
-    for argv in [
-        vec![
-            "bench",
-            "rc",
-            "--machine",
-            "test-pod",
-            "--version",
-            "0.30.0-rc.1",
-        ],
-        vec!["prompt-expander", "--machine", "test-pod"],
-    ] {
-        let out = Command::new(bin)
-            .current_dir(dir.path())
-            .args(&argv)
-            .output()
-            .expect("run cozy-eval with a VLM judge request");
-        assert!(!out.status.success(), "{argv:?} must fail loudly");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("VLM judge unavailable: cozy-llama removed; native judge pending"),
-            "expected judge-unavailable refusal for {argv:?}, got: {stderr}"
-        );
-    }
+    let out = Command::new(bin)
+        .current_dir(dir.path())
+        .args(["bench", "rc", "--machine", "test-pod", "--version", "0.30.0-rc.1"])
+        .output()
+        .expect("run cozy-eval with a VLM judge request");
+    assert!(!out.status.success(), "bench rc must fail loudly");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("VLM judge unavailable: cozy-llama removed; native judge pending"),
+        "expected judge-unavailable refusal, got: {stderr}"
+    );
 
     for dishonest in ["unified-reward", "hpsv3"] {
         let out = Command::new(bin)
@@ -1160,110 +1038,6 @@ fn cli_score_dinov2_weights_roundtrip() {
 }
 
 #[test]
-fn cli_prompt_expander_requires_dataset_and_supports_corpus_file_and_sharding() {
-    let bin = env!("CARGO_BIN_EXE_cozy-eval");
-    let dir = tempfile::tempdir().unwrap();
-
-    // 1. Invoking `prompt-expander` without `--dataset` or `--corpus-file` must fail cleanly.
-    let missing = Command::new(bin)
-        .current_dir(dir.path())
-        .args(["prompt-expander", "--dry-run"])
-        .output()
-        .expect("run cozy-eval prompt-expander without dataset");
-    assert!(!missing.status.success());
-    let missing_err = String::from_utf8_lossy(&missing.stderr);
-    assert!(
-        missing_err.contains("--dataset") && missing_err.contains("--corpus-file"),
-        "expected dataset requirement error, got: {missing_err}"
-    );
-
-    // 2. Removed `--corpus-preset` flag must be rejected cleanly.
-    let removed_preset = Command::new(bin)
-        .current_dir(dir.path())
-        .args(["prompt-expander", "--corpus-preset", "large-n", "--dry-run"])
-        .output()
-        .expect("run cozy-eval prompt-expander with removed --corpus-preset");
-    assert!(!removed_preset.status.success());
-
-    // 3. Offline `--dry-run` using `--corpus-file` across 3-arm official-PE, video, and SDXL models
-    let corpus_path = dir.path().join("corpus.json");
-    sample_pe_corpus().save_to_path(&corpus_path).unwrap();
-
-    let out_dir = dir.path().join("pe_report");
-    let dry = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "prompt-expander",
-            "--corpus-file",
-            corpus_path.to_str().unwrap(),
-            "--models",
-            "qwen-image-2,flux.3-klein,minimax-h3-image,p-h3-image,minimax-h3",
-            "--out-dir",
-            out_dir.to_str().unwrap(),
-            "--dry-run",
-        ])
-        .output()
-        .expect("run cozy-eval prompt-expander --dry-run");
-    assert!(
-        dry.status.success(),
-        "prompt-expander --dry-run failed: {}",
-        String::from_utf8_lossy(&dry.stderr)
-    );
-
-    let report_json_path = out_dir.join("prompt_expander_report.json");
-    let report_html_path = out_dir.join("prompt_expander_report.html");
-    let report_md_path = out_dir.join("prompt_expander_report.md");
-    assert!(report_json_path.is_file());
-    assert!(report_html_path.is_file());
-    assert!(report_md_path.is_file());
-
-    let report: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&report_json_path).unwrap()).unwrap();
-    assert_eq!(report["models"].as_array().unwrap().len(), 5);
-    assert_eq!(report["overall_ordering_verdict"], "unjudged");
-
-    let html = std::fs::read_to_string(&report_html_path).unwrap();
-    assert!(html.contains("Enter Blind A/B/C Mode"));
-    assert!(html.contains("qwen-image-2"));
-    assert!(html.contains("flux.3-klein"));
-    assert!(html.contains("minimax-h3"));
-
-    let md = std::fs::read_to_string(&report_md_path).unwrap();
-    assert!(md.contains("Prompt-Expander 3-Arm Benchmark Scorecard"));
-
-    // 4. Offline sharded `--dry-run` with `--corpus` alias and `pe-large-n` model preset
-    let shard_out = dir.path().join("pe_shard_report");
-    let dry_shard = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "prompt-expander",
-            "--corpus",
-            corpus_path.to_str().unwrap(),
-            "--models",
-            "pe-large-n",
-            "--shard",
-            "1/4",
-            "--out-dir",
-            shard_out.to_str().unwrap(),
-            "--dry-run",
-        ])
-        .output()
-        .expect("run cozy-eval prompt-expander --corpus --shard 1/4 --dry-run");
-    assert!(
-        dry_shard.status.success(),
-        "sharded dry-run failed: {}",
-        String::from_utf8_lossy(&dry_shard.stderr)
-    );
-    let shard_report: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(shard_out.join("prompt_expander_report.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(shard_report["models"].as_array().unwrap().len(), 4);
-    assert_eq!(shard_report["corpus_name"], "cli-smoke-pe-corpus");
-    assert!(shard_report["by_track"].is_object());
-}
-
-#[test]
 fn cli_retired_pickscore_and_clip_text_flags_fail_loudly() {
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
@@ -1384,11 +1158,12 @@ fn cli_ev025_pruned_subcommands_abort_early_flags_and_bench_rc_with_comfyui_dry_
         .expect("run cozy-eval --help");
     assert!(top_help.status.success());
     let top_out = String::from_utf8_lossy(&top_help.stdout);
-    for kept in ["run", "score", "compare", "list-models", "prompt-expander", "bench"] {
+    for kept in ["run", "score", "compare", "list-models", "bench"] {
         assert!(top_out.contains(kept), "expected kept subcommand `{kept}` in --help:\n{top_out}");
     }
     for pruned in [
         "arena",
+        "prompt-expander",
         "sheet",
         "edit-probe",
         "identity-probe",

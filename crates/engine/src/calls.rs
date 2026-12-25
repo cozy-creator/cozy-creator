@@ -1919,6 +1919,10 @@ fn invocables(
         if pkg.is_empty() || pkg == own_pkg {
             continue;
         }
+        // An installed built-in may be from before an update: this Cozy's own stands for it (3).
+        if api::builtins::is_builtin(&pkg) && !iface["module"].is_object() {
+            continue;
+        }
         let app = api::interface::application(&iface)
             .unwrap_or("wasm:app")
             .to_owned();
@@ -2692,7 +2696,23 @@ mod wasm_invocable_tests {
             environment: String::new(),
         };
 
-        let (rows, callables) = invocables(&gen, "wasm:app", &own_iface, Some("run"), &[child_inst]);
+        // A built-in installed before an update, whose function had another schema then.
+        let klein = api::builtins::find("_/flux.3-klein").unwrap();
+        let mut klein_before = klein.interface_value();
+        for function in klein_before["functions"].as_array_mut().unwrap() {
+            function["schema_hash"] = json!("1122334455667788");
+        }
+        let klein_inst = crate::journal::Installation {
+            actor: "alice".into(),
+            alias: "inst-klein".into(),
+            package: klein.package.into(),
+            interface: serde_json::to_vec(&klein_before).unwrap(),
+            ..Default::default()
+        };
+        let (rows, callables) = invocables(&gen, "wasm:app", &own_iface, Some("run"), &[child_inst, klein_inst]);
+        let klein_callee = callables[&("_/flux.3-klein".into(), "generate_turbo".into())].as_ref().unwrap();
+        assert_eq!(klein_callee.installation, None);
+        assert_ne!(klein_callee.schema_hash.as_deref(), Some("1122334455667788"));
         let own_callee = callables
             .get(&("acme/demo-wasm".into(), "run".into()))
             .and_then(Option::as_ref)
@@ -3268,7 +3288,7 @@ mod wasm_invocable_tests {
         let native_gen = crate::catalog::Generation {
             identity: "gen-native-test".into(),
             package: klein.package.into(),
-            version: klein.release.into(),
+            version: api::RELEASE.into(),
             application: klein.application.into(),
             native_executor: Some(crate::native_executor::NativeExecutor::Strassen(script.clone())),
             dependencies: vec![],

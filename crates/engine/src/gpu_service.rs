@@ -48,7 +48,7 @@ use std::{
 use crate::storage::Store;
 
 mod load_ahead;
-mod prewarm;
+mod stage_next;
 mod residency;
 pub(crate) use load_ahead::Predicted;
 use residency::{ConstructionLaneKey, ResidentLevel};
@@ -834,12 +834,12 @@ struct SpawnerCtx {
 }
 
 impl SpawnerCtx {
-    fn executor_environment_with_sidecars(&self) -> (BTreeMap<String, String>, Option<PathBuf>) {
+    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>)> {
         let mut environment = self.config.environment.clone();
         let mut sidecar_dir = self.config.sidecar_dir.clone();
         let healer = self.sidecar_healer.lock().unwrap().clone();
         if let Some(healer) = healer {
-            match healer.ensure_ready() {
+            match healer.ensure_ready().map_err(io::Error::other)? {
                 Some(provisioned) => {
                     crate::machine::local_sidecars::apply_executor_env_refresh(
                         &mut environment,
@@ -852,7 +852,7 @@ impl SpawnerCtx {
                 }
             }
         }
-        (environment, sidecar_dir)
+        Ok((environment, sidecar_dir))
     }
 
     fn ephemeral_tmp(&self) -> io::Result<Option<PathBuf>> {
@@ -977,7 +977,7 @@ impl WorkerSpawner for PoolWorkerSpawner {
         seal.multi_gpu = multi_gpu;
         seal.tensorfs_home = Some(self.ctx.store.root().to_path_buf());
         seal.ephemeral_tmp = self.ctx.ephemeral_tmp()?;
-        let (environment, sidecar_dir) = self.ctx.executor_environment_with_sidecars();
+        let (environment, sidecar_dir) = self.ctx.executor_environment_with_sidecars()?;
         let config = ExecutorConfig {
             native: native.clone(),
             root: root.clone(),
@@ -1337,7 +1337,7 @@ pub(crate) struct Pool {
     ledger_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Predicted requests whose weights it puts on a GPU while idle (`cl-1123`).
     ahead: load_ahead::Ahead,
-    prewarm: prewarm::Prewarm,
+    stage_next: stage_next::StageNext,
     /// Optional single-flight on-demand sidecar self-healer checked before spawning native workers.
     sidecar_healer: Arc<Mutex<Option<Arc<crate::machine::local_sidecars::SidecarHealer>>>>,
     /// Stamp-keyed cache of the active on-disk GPU kernel sidecar's real SHA-256 & ABI schema hash.
@@ -1881,7 +1881,7 @@ impl Pool {
                 #[cfg(target_os = "linux")]
                 ledger_threads: Mutex::default(),
                 ahead: Default::default(),
-                prewarm: Default::default(),
+                stage_next: Default::default(),
                 sidecar_healer,
                 active_sidecar_cache,
                 strassen_capabilities,
@@ -1999,15 +1999,6 @@ impl Pool {
             return Some(("deviceless", vec![]));
         }
         self.scheduler.release_host_ram().map(|(_, models)| ("gpu", models))
-    }
-
-    /// Current minimum driver free bytes, used for diagnostics and prewarm VRAM margin checks.
-    fn free(&self, lane: &std::ops::Range<usize>) -> Option<u64> {
-        lane.clone()
-            .map(|index| self.devices.get(index)?.memory.as_ref()?.free())
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .min()
     }
 
     fn end_idle_deviceless(&self, which: impl Fn(&StandaloneWorker) -> bool) -> bool {
@@ -2471,8 +2462,9 @@ impl Pool {
     }
 
     /// The GPUs `stuck` holds memory on go out of service: those the driver charges it on, else
-    /// (a container, whose pids aren't the driver's) its executor's lane. Back once it exits.
-    fn lose(self: &Arc<Self>, stuck: platform::contain::Stuck) {
+    /// (a container, whose pids aren't the driver's) its executor's lane. Back once it exits, which may be never: the pool, whose
+    /// store a stop waits for, isn't held until then.
+    fn lose(self: Arc<Self>, stuck: platform::contain::Stuck) {
         let pid = stuck.pid;
         let tenant = self.tenants.lock().unwrap().get(&pid).map(|t| (t.start..t.start + t.width.max(1), t.exact.try_clone()));
         let readings: Vec<Option<platform::gpu::Reading>> = self.devices.iter()
@@ -2508,6 +2500,8 @@ impl Pool {
             Some(exact) => Some(exact),
             None => Birth::of(pid).ok().and_then(|birth| Exact::open(&birth).ok().flatten()),
         };
+        let pool = Arc::downgrade(&self);
+        drop(self);
         match exact {
             Some(exact) if exact.wait().is_ok() => (),
             // Unwatchable: looked for once a second.
@@ -2515,7 +2509,9 @@ impl Pool {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             },
         }
-        self.found(pid);
+        if let Some(pool) = pool.upgrade() {
+            pool.found(pid);
+        }
     }
 
     /// `pid` exited: the GPUs no other stuck process holds are back in service.
@@ -3622,7 +3618,7 @@ impl Pool {
             seal.group = false;
             seal.tensorfs_home = Some(self.store.root().to_path_buf());
             seal.ephemeral_tmp = self.ephemeral_tmp()?;
-            let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
+            let (environment, sidecar_dir) = self.executor_environment_with_sidecars()?;
             let native = if multi_call {
                 crate::native_executor::NativeExecutor::StrassenMultiCall(canonical_path.clone())
             } else {
@@ -4278,7 +4274,6 @@ impl Pool {
                     components,
                     snapshot: grant.manifest.clone(),
                     tree: grant.tree.clone(),
-                    release: format!("{}@{}", installed.package, installed.release),
                     package: installed.package.clone(),
                     model: format!("{}@{}", grant.model, grant.release),
                     ..Default::default()
@@ -4418,8 +4413,7 @@ impl Pool {
         true
     }
 
-    /// Background page-cache staging & out-of-band `Command::Prewarm` coordination for the next
-    /// queued GPU root once the active GPU call has stepped (`stage_queued_next`).
+    /// Background page-cache staging for the next queued GPU root once the active GPU call has stepped (`stage_queued_next`).
     pub(crate) fn lookahead(
         self: &Arc<Self>,
         engine: &Arc<Engine>,
@@ -5933,7 +5927,7 @@ impl Pool {
         seal.multi_gpu = self.devices.len() > 1 && degree > 0;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
         seal.ephemeral_tmp = self.spawner_ctx.ephemeral_tmp()?;
-        let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
+        let (environment, sidecar_dir) = self.executor_environment_with_sidecars()?;
         let native = held.record.native_executor.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7062,6 +7056,10 @@ impl Pool {
         Ok(())
     }
 
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub(crate) fn stop(&self) -> io::Result<()> {
         self.stopped.store(true, Ordering::Release);
         self.wasm_packages.cancel_all();
@@ -7102,7 +7100,7 @@ impl Pool {
         self.spawner_ctx.ephemeral_tmp()
     }
 
-    fn executor_environment_with_sidecars(&self) -> (BTreeMap<String, String>, Option<PathBuf>) {
+    fn executor_environment_with_sidecars(&self) -> io::Result<(BTreeMap<String, String>, Option<PathBuf>)> {
         self.spawner_ctx.executor_environment_with_sidecars()
     }
 
@@ -8494,7 +8492,6 @@ pub(crate) mod test_helpers {
                             sealed,
                             previews: 1,
                             releases: 1,
-                            prewarms: 1,
                             option_b_worker: config.multi_lane,
                             parallel_capabilities: config.parallel_capabilities.clone(),
                             worker_incarnation,
@@ -8516,7 +8513,7 @@ pub(crate) mod test_helpers {
                     resident_models: Some(Vec::new()),
                     ..Frame::default()
                 }),
-                "cancel" | "release" | "preview" | "prewarm" => None,
+                "cancel" | "release" | "preview" => None,
                 other => Some(Frame {
                     reply: other.to_owned(),
                     ok: false,
@@ -9068,7 +9065,6 @@ mod option_b_pool_tests {
                     store: String::new(),
                     snapshot: "sha256:1111".into(),
                     tree: None,
-                    release: "1.0".into(),
                     package: "acme/pkg".into(),
                     model: "acme/model@1.0".into(),
                     view: None,
@@ -9098,6 +9094,38 @@ mod option_b_pool_tests {
             model_bytes + ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES,
             "isolated custom-GPU-kernel worker must account for +400 MiB context overhead"
         );
+    }
+
+    /// A stop waits for whoever has the store, and a process stuck in the kernel may never exit.
+    #[test]
+    fn a_stuck_process_keeps_its_gpu_and_not_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu { device_index: 0, device_name: "Mock GPU 0".into(), device_uuid: "GPU-stuck-0".into(), driver_version: "570.0".into(), memory_bytes: 24 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into() }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).unwrap();
+        let mut process = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = process.id();
+        let exact = Exact::open(&Birth::of(pid).unwrap()).unwrap().unwrap();
+        pool.tenants.lock().unwrap().insert(pid, Tenant { plan: "p".into(), start: 0, width: 1, exact });
+        let stuck = platform::contain::Stuck { pid, command: "sleep".into(), wchan: String::new(), since_unix_ms: 0, resident_bytes: 0 };
+        let waiting = std::thread::spawn({ let pool = pool.clone(); move || pool.lose(stuck) });
+        while pool.lost().is_empty() && !waiting.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pool.lost().contains_key(&pid));
+        pool.stop().unwrap();
+        let release = store.owner_release();
+        drop((pool, store));
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while !release.is_released() && Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (released, still_stuck) = (release.is_released(), !waiting.is_finished());
+        process.kill().unwrap();
+        process.wait().unwrap();
+        waiting.join().unwrap();
+        assert!(released && still_stuck, "released: {released}, still stuck: {still_stuck}");
     }
 
     #[test]

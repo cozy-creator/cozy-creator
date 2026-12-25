@@ -180,9 +180,6 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/minimax-h3-image",
     aliases: &[],
-    release: "0.3.0",
-    revision: 2,
-    updated_at: "2026-12-18T00:00:00Z",
     title: "MiniMax-H3-Image",
     summary: "MiniMax-H3-Image, MiniMax's image model: text to image, or an edit of up to 16 pictures, at 4 MP (up to 20 MP) in 6 steps",
     runtime: RuntimeKind::Strassen,

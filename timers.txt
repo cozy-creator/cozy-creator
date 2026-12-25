@@ -32,6 +32,7 @@ crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::probe_
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status | timeout | STATUS_WAIT | a | single-call machine status probe bound
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status#2 | timeout | STATUS_WAIT | a | single-call machine status probe bound
 crates/calcifer/src/machine_client.rs | Machine::ensure_spki_id | timeout | STATUS_WAIT | a | single-call TLS SPKI identity pre-probe bound
+crates/calcifer/src/machines.rs | Machines::cut_off | elapsed_cmp | CUT_OFF | n | freshness of the last failed connection: a quote believes it that long instead of trying again
 crates/calcifer/src/machines.rs | Machines::follow_status | instant_deadline | hub_pause | n | next Hub refresh wake target
 crates/calcifer/src/machines.rs | Machines::follow_status | tokio::sleep_until | hub_at | n | sleep until next Hub refresh cadence
 crates/calcifer/src/machines.rs | Machines::leave_peer | tokio::timeout | 3s | e | best-effort peer departure notification grace
@@ -89,8 +90,6 @@ crates/calcifer/src/rentals.rs | Machines::end_once | elapsed_cmp | dyn | e | re
 crates/calcifer/src/runs/target.rs | Releases::fresh | elapsed_cmp | FRESH | n | release catalog cache freshness TTL
 crates/calcifer/src/runs/target.rs | Releases::fresh | tokio::timeout | CACHED_REFRESH_PREFERENCE | a | short Hub refresh preference falling back to cached release catalog
 crates/calcifer/src/runs/target.rs | Releases::kept | elapsed_cmp | RECENT | n | recent release lookup cache TTL
-crates/calcifer/src/runs/target.rs | Releases::refresh_builtin_in_background | tokio::timeout | BUILTIN_REFRESH_TIMEOUT | a | background Hub builtin refresh bound with local fallback
-crates/calcifer/src/runs/target.rs | Releases::refresh_builtin_in_background#2 | tokio::timeout | BUILTIN_REFRESH_TIMEOUT | a | background Hub builtin refresh bound with local fallback
 crates/calcifer/src/serve.rs | serve | instant_deadline | STOP_WITHIN | e | Calcifer graceful shutdown drain bound after stop signal
 crates/calcifer/src/serve.rs | shutdown_after_signal | elapsed_cmp | 5s | e | shutdown progress reporting/grace check after stop signal
 crates/calcifer/src/toolbox.rs | download_wasm_bounded | read_timeout | WASM_READ_SILENCE | a | per-call wasm download read silence bound (resets on every byte)
@@ -120,16 +119,14 @@ crates/cli/src/update.rs | after_update | elapsed_cmp | 30s | n | post-update st
 crates/cli/src/update.rs | offer | tokio::timeout | 3s | a | best-effort daily CLI update check bound
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case | timeout | timeout | b | caller-configured cozy-eval fal.ai HTTP request timeout
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case#2 | timeout | dl_timeout | b | caller-configured cozy-eval fal.ai media download timeout
-crates/cozy-eval/src/bench/runners.rs | PromptRewriter::connect | timeout | timeout | b | caller-configured cozy-eval Calcifer scratch project open timeout
 crates/cozy-eval/src/bench/serve.rs | handle_connection | tokio::timeout | 10s | a | per-connection HTTP request read silence bound for local cozy-eval report server
+crates/cozy-eval/src/calcifer.rs | Asking::new | timeout | timeout | b | caller-configured cozy-eval Calcifer HTTP client timeout
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | elapsed_cmp | 250ms | n | liveness sampling cadence while running ffprobe/ffmpeg metric helper
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#2 | recv_timeout | 2s | e | pipe drain grace after ffmpeg/ffprobe exits
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#3 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/video.rs | run_tool_bounded#4 | recv_timeout | 250ms | n | sampling cadence slice for metric helper stdout/stderr
 crates/cozy-eval/src/metrics/vlm_judge.rs | HttpVlmJudge::complete | timeout | timeout | b | cozy-eval VLM judge HTTP request timeout (120 s per call)
-crates/cozy-eval/src/prompt_expander.rs | CalciferRewriteHttpClient::render_box | instant_deadline | timeout_secs | b | caller-configured cozy-eval box render budget
-crates/cozy-eval/src/prompt_expander.rs | build_calcifer_http_client | timeout | timeout | b | caller-configured cozy-eval Calcifer HTTP client timeout
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | elapsed_cmp | 250ms | n | liveness sampling cadence while running eval command
 crates/cozy-eval/src/runner.rs | run_command_with_timeout | recv_timeout | 2s | e | pipe drain grace after eval command exits
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#2 | recv_timeout | 2s | e | pipe drain grace after eval command exits
@@ -165,7 +162,6 @@ crates/engine/src/hub.rs | Capability::current | tokio::timeout_at | until | a |
 crates/engine/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::granted | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::renew | wait_timeout | wait | c | sleep until next Hub capability lease renewal window
-crates/engine/src/in_process.rs | InProcessHost::shutdown | wait_timeout | STORE_RELEASE_DRAIN | e | post-stop drain grace for lingering in-process store handles without self-deadlocking on owner.lock
 crates/engine/src/journal.rs | Journal::accept_runs | elapsed_cmp | 100ms | n | journal flush/coalesce cadence
 crates/engine/src/journal.rs | Journal::open_reader | busy_timeout | 5s | a | per-statement SQLite busy_timeout for journal reader
 crates/engine/src/journal.rs | Journal::at_once | busy_timeout | ZERO | a | disable SQLite busy_timeout while a run's record is written, or asked whether it could be, without waiting
@@ -247,5 +243,4 @@ crates/tensorfs/src/fetch/grant.rs | unrouted | elapsed_cmp | UNROUTED | n | sho
 crates/tensorfs/src/fetch/net.rs | Answer::frame | tokio::timeout | STALL | a | per-frame body read silence bound (range retries from held bytes)
 crates/tensorfs/src/fetch/net.rs | http | connect_timeout | CONNECT | a | per-call TCP/TLS connect silence bound
 crates/tensorfs/src/session/load.rs | LoadTicket::wait_until | tokio::sleep_until | dyn | n | ticket backoff wake sleep
-crates/tensorfs/src/store/writer.rs | OwnerRelease::wait_timeout | wait_timeout_while | timeout | b | caller-supplied bounded drain wait for in-process owner.lock release
 crates/varena/src/ledger/table.rs | Table::serve | instant_deadline | CADENCE | n | VRAM ledger table periodic publish cadence

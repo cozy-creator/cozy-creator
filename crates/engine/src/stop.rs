@@ -75,6 +75,13 @@ impl Stop {
             notified.await;
         }
     }
+    /// What `work` answers; none once stopped.
+    pub(crate) async fn unless<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            answer = work => Some(answer),
+            () = self.cancelled() => None,
+        }
+    }
     /// `wake` runs on a cancel while the returned guard lives: a wait on another condition (a condvar of its own) looks at
     /// this stop when woken. A wait must look at `is_cancelled` under its own lock, and `wake` take that lock before it
     /// notifies, so a cancel between the look and the wait isn't missed.

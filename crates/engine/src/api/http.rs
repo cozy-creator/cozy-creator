@@ -4836,8 +4836,6 @@ mod tests {
                 "packages": [{
                     "aliases": ["_/flux-3-klein"],
                     "application": "flux_3_klein:app",
-                    "revision": 1,
-                    "updated_at": "2026-12-23T00:00:00Z",
                     "interface": {
                         "format": "cozy.package/1",
                         "package": "_/flux.3-klein",

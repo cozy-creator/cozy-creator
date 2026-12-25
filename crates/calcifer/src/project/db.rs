@@ -282,7 +282,7 @@ pub(crate) fn open(path: &Path) -> Result<Connection, Error> {
     drop(checked);
     let mut conn = connect(path, false)?;
     require_current(&conn, path)?;
-    configure(&mut conn, path)?;
+    configure(&mut conn, path, "FULL")?;
     Ok(conn)
 }
 
@@ -307,7 +307,7 @@ fn identity_rows(conn: &Connection, id: &str, name: &str) -> rusqlite::Result<()
 fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
     let e = |error| sql(at, error);
     fn decode<T: serde::de::DeserializeOwned>(at: &Path, record: String) -> Result<T, Error> {
-        serde_json::from_str(&record).map_err(|error| err(at, error))
+        serde_json::from_str(&record).map_err(|error| err(at, super::unparsed(&error)))
     }
     let mut lock = Lock::default();
     let mut rows = conn.prepare("SELECT key, record FROM lock_assets").map_err(e)?;
@@ -394,10 +394,11 @@ fn require_current(conn: &Connection, path: &Path) -> Result<(), Error> {
     }
 }
 
-fn configure(conn: &mut Connection, path: &Path) -> Result<(), Error> {
+/// `synchronous`: SQLite's word for what it flushes, `FULL` for every database somebody may open.
+fn configure(conn: &mut Connection, path: &Path, synchronous: &str) -> Result<(), Error> {
     let e = |error| sql(path, error);
+    conn.pragma_update(None, "synchronous", synchronous).map_err(e)?;
     conn.pragma_update(None, "journal_mode", "WAL").map_err(e)?;
-    conn.pragma_update(None, "synchronous", "FULL").map_err(e)?;
     conn.execute_batch(super::journal::UNSEEN_SCHEMA).map_err(e)?;
     conn.execute_batch(super::journal::PLACEMENTS).map_err(e)?;
     conn.execute_batch(super::journal::RETRIES).map_err(e)?;
@@ -681,7 +682,7 @@ fn put(tx: &Transaction, digest: &mut Digest, table: &str, statement: &str, row:
 /// The document as its row says it stands: its heads, and its stream's length (SQLite reads it from the row's header).
 fn document_at(conn: &Connection, at: &Path) -> Result<(std::collections::BTreeSet<String>, i64), Error> {
     let (heads, bytes): (String, i64) = conn.query_row("SELECT heads, length(snapshot) FROM crdt_document WHERE id = 1", [], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| sql(at, e))?;
-    let heads: Vec<String> = serde_json::from_str(&heads).map_err(|error| err(at, error))?;
+    let heads: Vec<String> = serde_json::from_str(&heads).map_err(|error| err(at, super::unparsed(&error)))?;
     Ok((heads.into_iter().collect(), bytes))
 }
 
@@ -780,7 +781,7 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
         }
         Ok(found)
     };
-    let value = |sql: &Sql| serde_json::from_str::<serde_json::Value>(&text(sql)?).map_err(|error| err(at, error));
+    let value = |sql: &Sql| serde_json::from_str::<serde_json::Value>(&text(sql)?).map_err(|error| err(at, super::unparsed(&error)));
     let mut head = Vec::new();
     for row in read(HEAD, "SELECT key, ord, value FROM head ORDER BY ord")? {
         head.push((text(&row[0])?, value(&row[2])?));
@@ -816,7 +817,7 @@ fn read_rows(conn: &Connection, at: &Path) -> Result<(Stored, Digest), Error> {
     if let Some(kept) = &kept {
         digest.flip(CONFLICTS, &[Sql::Text(kept.clone())]);
     }
-    let conflicts: Vec<String> = kept.map(|text| serde_json::from_str(&text).map_err(|error| err(at, error))).transpose()?.unwrap_or_default();
+    let conflicts: Vec<String> = kept.map(|text| serde_json::from_str(&text).map_err(|error| err(at, super::unparsed(&error)))).transpose()?.unwrap_or_default();
     // In the order the document gives them: a change hash orders as its hex.
     let heads: Vec<String> = document_at(conn, at)?.0.into_iter().collect();
     let stored = Stored { written: Arc::new(written), canvas: Arc::new(canvas), heads: Arc::new(heads), conflicts: Arc::new(conflicts), rows_held: true, ..Default::default() };
@@ -1272,17 +1273,18 @@ pub(crate) fn keep_answer(conn: &Connection, key: &str, digest: &str, status: u1
 
 /// Exclusively create a fresh current database. Existing paths, including incomplete stages, are preserved.
 pub(crate) fn create(path: &Path, stored: &Stored, ops: &[OpRow], asked: &[(String, String)]) -> Result<(), Error> {
-    create_with_key(path,stored,ops,asked,None)
+    whole(create_with_key(path,stored,ops,asked,None)?, path)
 }
 
-pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(String,String)],key:Option<&(String,String)>)->Result<(),Error> {
+/// Nothing of it is flushed until it's `whole`: nobody opens it before.
+pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(String,String)],key:Option<&(String,String)>)->Result<Connection,Error> {
     OpenOptions::new().write(true).create_new(true).open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             Error::new(Kind::Conflict, "project_db_exists", format!("{} already exists. Keep it, and choose a new path for the database.", path.display()))
         } else { err(path, error) }
     })?;
     let mut conn = connect(path, false)?;
-    configure(&mut conn, path)?;
+    configure(&mut conn, path, "OFF")?;
     initialize_current(&mut conn, path,key)?;
     let mut fresh = stored.clone();
     crdt::identify(&Stored::default(), &mut fresh);
@@ -1291,9 +1293,17 @@ pub(super) fn create_with_key(path:&Path,stored:&Stored,ops:&[OpRow],asked:&[(St
     let extra = Extra { asked: asked.iter().map(|(digest, text)| (digest.clone(), Some(text.clone()))).collect(), ops, ..Default::default() };
     fresh.seq = 0;
     commit(&mut conn, path, &Stored::default(), &mut fresh, &extra, vec![], || (), || ())?;
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| err(path, e))?;
-    drop(conn);
-    Ok(())
+    Ok(conn)
+}
+
+/// The database `create_with_key` made at `path`, closed: all in its one file, and that on the disk.
+pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
+    let occupied: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0)).map_err(|e| sql(path, e))?;
+    conn.close().map_err(|(_, e)| sql(path, e))?;
+    if occupied != 0 {
+        return Err(Error::new(Kind::Unavailable, "project_db", format!("{} is held by another program.", path.display())));
+    }
+    OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()).map_err(|e| err(path, e))
 }
 
 /// What the WAL holds moved into the database, from a connection of its own, as far as readers let it: writes go on meanwhile.
@@ -1723,7 +1733,7 @@ pub(super) fn create_from_synced(
         })?;
     let e = |error: rusqlite::Error| sql(path, error);
     let mut conn = connect(path, false)?;
-    configure(&mut conn, path)?;
+    configure(&mut conn, path, "FULL")?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(e)?;

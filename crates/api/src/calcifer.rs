@@ -1546,7 +1546,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it.
+    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.
@@ -2913,7 +2913,7 @@ pub struct CalciferActivity {
     pub pages: u32,
     /// Runs not yet settled, Calcifer's own among them (`here`).
     pub runs: u32,
-    /// Calcifer's own runs not yet settled: an upload, a publish.
+    /// Runs not yet settled that a restart would cut off: Calcifer's own (an upload, a publish) and those on this computer.
     pub here: u32,
     /// Requests it is serving now, other than this one: an upload, a submission, a page's write.
     pub requests: u32,

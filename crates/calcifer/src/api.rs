@@ -891,8 +891,11 @@ async fn provision_sidecars(
 async fn activity(State(api): State<Arc<Api>>, headers: axum::http::HeaderMap) -> Result<Json<CalciferActivity>, Refusal> {
     // Calcifer's own runs and each open project's, from their journals.
     let counts = api.calcifer.each_store(|store| Ok((store.unsettled()?.len(), store.unsettled_here()?.len()))).map_err(store_refusal)?;
-    let here: usize = counts.iter().map(|(_, here)| here).sum();
-    let runs = counts.iter().map(|(runs, _)| runs).sum::<usize>() + here;
+    let own: usize = counts.iter().map(|(_, here)| here).sum();
+    let runs = counts.iter().map(|(runs, _)| runs).sum::<usize>() + own;
+    // `local`'s engine runs in this process. A run not sent to it yet outlives a restart.
+    let local: u32 = api.calcifer.each_store(|store| store.working("local")).map_err(store_refusal)?.into_iter().sum();
+    let here = own + local as usize;
     let asker = headers.get(PROCESS_HEADER).and_then(|value| value.to_str().ok()).unwrap_or_default();
     Ok(Json(CalciferActivity {
         version: ::api::VERSION.into(),
@@ -981,9 +984,10 @@ pub(crate) struct Resume {
 }
 
 /// The run's events from `starting_after`: what the store holds after it, the latest live
-/// events, then the broadcast as it happens. The stream ends after the run's terminal event once
-/// each of its outputs has landed or carries an `export_error`; Calcifer stopping ends it without
-/// one (reconnect from the last `id:`, as `Last-Event-ID` or `?starting_after=`).
+/// events, then the broadcast as it happens. Durable events go out in the store's order, whatever order
+/// they were announced in, so the last `id:` says that everything up to it was sent. The stream ends after the
+/// run's terminal event once each of its outputs has landed or carries an `export_error`; Calcifer
+/// stopping ends it without one (reconnect from the last `id:`, as `Last-Event-ID` or `?starting_after=`).
 pub(crate) async fn events(
     State(api): State<Arc<Api>>,
     Path(path): Path<RunPath>,
@@ -1058,10 +1062,10 @@ struct Follow {
 impl Follow {
     fn store(&self)->crate::store::Result<crate::store::RunStore<'_>> {match &self.owner {Some(owner)=>owner.store().map(crate::store::RunStore::Project),None=>Ok(crate::store::RunStore::Maintenance(self.calcifer.maintenance_store()))}}
 
-    /// Recovers missed durable events and live streamed text after `RecvError::Lagged` without
-    /// losing or duplicating `output_text.delta` bytes.
-    fn recover_after_lag(&mut self) -> crate::store::Result<()> {
+    /// The durable events after the last one sent and before `before`, in the store's order.
+    fn stored(&self, before: u64) -> crate::store::Result<Vec<Event>> {
         let mut events = self.store()?.events_after(self.id.as_str(), self.last)?;
+        events.retain(|event| event.sequence_number().is_some_and(|n| n < before));
         for event in &mut events {
             if let Event::Created { run, .. }
                 | Event::Queued { run, .. }
@@ -1070,6 +1074,13 @@ impl Follow {
                 self.calcifer.live_gpu(run);
             }
         }
+        Ok(events)
+    }
+
+    /// Recovers missed durable events and live streamed text after `RecvError::Lagged` without
+    /// losing or duplicating `output_text.delta` bytes.
+    fn recover_after_lag(&mut self) -> crate::store::Result<()> {
+        let mut events = self.stored(u64::MAX)?;
         let terminal_pos = events.iter().position(Event::is_terminal);
         match terminal_pos {
             None => {
@@ -1143,11 +1154,16 @@ impl Follow {
                 return Some((id, event));
             }
             if self.inert { return None; }
-            // An ended run's stream waits only for its outputs to land (or a store it cannot read).
+            // An ended run's stream waits only for its outputs to land (or a store it cannot read), and says what is stored
+            // but not announced yet.
             if self.ended {
                 let owed = self.store().and_then(|store| store.outputs_to_export(self.id.as_str()));
                 if !owed.is_ok_and(|outputs| !outputs.is_empty()) {
-                    return None;
+                    self.pending.extend(self.stored(u64::MAX).unwrap_or_default());
+                    if self.pending.is_empty() {
+                        return None;
+                    }
+                    continue;
                 }
             }
             let received = tokio::select! {
@@ -1167,7 +1183,20 @@ impl Follow {
                 _ = self.stop.wait_for(|stop| *stop) => return None,
             };
             match received {
-                Ok((id, event)) if id == self.id => self.pending.push_back(event),
+                Ok((id, event)) if id == self.id => {
+                    // Two tasks can announce in another order than they stored: a file can land before the run's end is
+                    // announced (cr-571). What this event skips goes first.
+                    if let Some(n) = event.sequence_number().filter(|n| *n > self.last + 1) {
+                        match self.stored(n) {
+                            Ok(skipped) => self.pending.extend(skipped),
+                            Err(e) => {
+                                warn!(run = %self.id, "the event stream cannot catch up: {e}");
+                                return None;
+                            }
+                        }
+                    }
+                    self.pending.push_back(event);
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     if let Err(e) = self.recover_after_lag() {
@@ -1681,5 +1710,74 @@ pub(crate) mod follow_tests {
         }
         assert!(saw_completed, "expected Completed terminal event");
         assert_contiguous(&deltas, "Hello 🌍 world! 🎉✨ ok done!");
+    }
+
+    /// A follower reads the run's end and its saved file in the store's order, to the stream's own end, however the two tasks that
+    /// announce them come out (cr-571): over HTTP, as `cozy run` and the SDKs read it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_follower_reads_the_end_and_the_saved_file_in_whatever_order_they_are_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("cozy"));
+        home.open().unwrap();
+        std::fs::create_dir_all(home.calcifer()).unwrap();
+        let calcifer = Calcifer::open(&home.calcifer()).unwrap();
+        let config = ::api::config::Config {
+            hub_url: ::api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+            ..Default::default()
+        };
+        let machines = crate::machines::Machines::start(calcifer.clone(), home, dir.path(), &config);
+        let app = router(Api::new(calcifer.clone(), machines, "follow-test")).into_make_service_with_connect_info::<crate::loopback::Peer>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let open = async |id: &RunId, after: u64| {
+            let url = format!("{base}/v1/runs/{id}/events?starting_after={after}");
+            client.get(url).bearer_auth("follow-test").send().await.unwrap().error_for_status().unwrap()
+        };
+        // Each event's number and type, to the stream's end.
+        let read = async |mut stream: reqwest::Response| {
+            let mut text = String::new();
+            let all = async { while let Some(bytes) = stream.chunk().await.unwrap() { text.push_str(std::str::from_utf8(&bytes).unwrap()) } };
+            tokio::time::timeout(std::time::Duration::from_secs(20), all).await.expect("the stream never ended");
+            let events = text.lines().filter_map(|line| line.strip_prefix("data:")).map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap());
+            events.filter_map(|event| Some((event["sequence_number"].as_u64()?, event["type"].as_str()?.to_owned()))).collect::<Vec<_>>()
+        };
+        let mut wrong = vec![];
+        for (byte, steps) in [
+            (21, ["store end", "say end", "store file", "say file"]),
+            (22, ["store end", "store file", "say end", "say file"]),
+            (23, ["store end", "store file", "say file", "say end"]),
+        ] {
+            let id = accept_test_run(&calcifer, dir.path(), byte, &format!("k-{byte}"));
+            let stream = open(&id, 0).await;
+            let outcome = v1::Outcome {
+                status: "succeeded".into(),
+                outputs: vec![v1::Product {
+                    output: "image".into(), rev: 1, length: 3, digest: format!("sha256:{}", "c".repeat(64)),
+                    media_type: "image/png".into(), ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let store = calcifer.maintenance_store();
+            let (mut ended, mut saved) = (vec![], vec![]);
+            for step in steps {
+                match step {
+                    "store end" => ended = store.settle(id.as_str(), &outcome, 1).unwrap(),
+                    "store file" => saved = store.exported(id.as_str(), "image", 0, 1, &dir.path().join("image.png"), Default::default()).unwrap(),
+                    "say end" => calcifer.publish(&id, ended.clone()),
+                    _ => calcifer.publish(&id, saved.clone()),
+                }
+            }
+            let events = read(stream).await;
+            let last: Vec<&str> = events.iter().rev().take(2).rev().map(|(_, kind)| kind.as_str()).collect();
+            // Its last number covers all of it: a follower that comes back has nothing left to read.
+            let again = read(open(&id, events.last().unwrap().0).await).await;
+            if last != ["run.completed", "output_item.landed"] || !events.is_sorted_by(|a, b| a.0 < b.0) || !again.is_empty() {
+                wrong.push(format!("{steps:?}: {events:?}, then {again:?}"));
+            }
+        }
+        server.abort();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

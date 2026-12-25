@@ -1,8 +1,7 @@
 //! BiRefNet (`_/birefnet`) high-resolution dichotomous image segmentation / background removal
 //! package (`Swin-L` backbone + `ASPPDeformable` DCNv2 + `BiRefNet` decoder with `SimpleConvs`
 //! input patch injectors and `gdt_convs` gradient attention gates) authored purely on
-//! `strassen::prelude::*` `#[entrypoint]` + `TypedEntrypointPackage` with ZERO `ModelPlugin` /
-//! `ModelSession` boilerplate and ZERO raw request JSON parsing.
+//! `strassen::prelude::*` `#[entrypoint]` + `TypedEntrypointPackage` with ZERO raw request JSON parsing.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]

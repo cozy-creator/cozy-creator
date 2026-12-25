@@ -15,7 +15,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -23,10 +22,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use api::calcifer::{
-    PROCESS_HEADER as CALCIFER_PROCESS_HEADER,
-    project::{Open as CalciferProjectOpen, Opened as CalciferProjectOpened},
-};
 use base64::Engine as _;
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -37,9 +32,7 @@ use super::schema::{
     CacheRecord, KernelTelemetry, ModelBenchSpec, PromptCase, compare_semver_versions,
     find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
 };
-use crate::prompt_expander::{
-    CalciferRewriteHttpClient, discover_calcifer_holder,
-};
+use crate::calcifer::{CalciferProject, discover_calcifer_holder, run_async};
 use crate::runner::{
     find_exported_image, find_exported_video, validate_plan_verification_measurements,
 };
@@ -114,28 +107,6 @@ pub fn is_fatal_preflight_error(err: &EvalError) -> bool {
                 || msg.contains("requires reference images")
         }
         _ => false,
-    }
-}
-
-/// Run an async future synchronously without panicking if already inside a Tokio runtime.
-fn run_async<F, T>(fut: F) -> Result<T>
-where
-    F: Future<Output = Result<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    let exec = || -> Result<T> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| EvalError::Runner(format!("tokio runtime init failed: {e}")))?;
-        rt.block_on(fut)
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        thread::spawn(exec)
-            .join()
-            .map_err(|_| EvalError::Runner("async worker thread panicked".into()))?
-    } else {
-        exec()
     }
 }
 
@@ -222,7 +193,7 @@ pub struct RewriteOutcome {
 /// Rewrites prompts with Calcifer's own rewriter, in boxes of a disposable project.
 #[derive(Debug, Clone)]
 pub struct PromptRewriter {
-    client: CalciferRewriteHttpClient,
+    project: CalciferProject,
     _scratch_dir: Arc<tempfile::TempDir>,
 }
 
@@ -264,52 +235,8 @@ impl PromptRewriter {
         let scratch_path = scratch_dir.path().to_path_buf();
         assert_scratch_project_path(&scratch_path)?;
 
-        let url_clone = resolved_url.clone();
-        let tok_clone = resolved_token.clone();
-        let timeout = Duration::from_secs(timeout_secs.max(15));
-        let project_id = run_async(async move {
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| EvalError::Runner(format!("Calcifer HTTP client init failed: {e}")))?;
-            let open_url = format!("{url_clone}/v1/projects");
-            let open_body = CalciferProjectOpen {
-                path: scratch_path,
-                starter: false,
-                unencrypted: true,
-                passphrase: None,
-            };
-            let mut req = client
-                .post(&open_url)
-                .header(CALCIFER_PROCESS_HEADER, std::process::id().to_string())
-                .json(&open_body);
-            if let Some(ref tok) = tok_clone
-                && !tok.trim().is_empty()
-            {
-                req = req.bearer_auth(tok.trim());
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| EvalError::Runner(format!("Calcifer POST {open_url} failed: {e}")))?;
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(EvalError::Runner(format!(
-                    "Calcifer POST {open_url} returned {status}: {text}"
-                )));
-            }
-            let opened: CalciferProjectOpened = serde_json::from_str(&text).map_err(|e| {
-                EvalError::Runner(format!("invalid Calcifer Opened JSON: {e}"))
-            })?;
-            Ok(opened.id)
-        })?;
-
         Ok(Self {
-            client: CalciferRewriteHttpClient::new(resolved_url, project_id)
-                .with_bearer_token(resolved_token.unwrap_or_default())
-                .with_timeout_secs(timeout_secs.max(30)),
+            project: CalciferProject::open(&resolved_url, resolved_token.as_deref(), scratch_path, Duration::from_secs(timeout_secs.max(30)))?,
             _scratch_dir: Arc::new(scratch_dir),
         })
     }
@@ -332,7 +259,7 @@ impl PromptRewriter {
             return Err(EvalError::Manifest(format!("case `{}` lists its pictures in another order than its prompt mentions them", case.id)));
         }
         for (path, nth) in case.ref_paths.iter().zip(1..=mentioned.len()) {
-            self.client.stage_reference_asset(&format!("ref{nth}"), &cache.blob_abs_path(path), None)?;
+            self.project.stage_picture(&format!("ref{nth}"), &cache.blob_abs_path(path))?;
         }
         let mut fields = Map::from_iter([(primary_prompt_field_for_target(target).to_owned(), json!(prompt))]);
         if let Some(aspect_ratio) = &case.aspect_ratio
@@ -340,8 +267,8 @@ impl PromptRewriter {
         {
             fields.insert("aspect_ratio".to_owned(), json!(aspect_ratio));
         }
-        let rewrite = self.client.rewrite_in_box("rewrite", target, fields, rewriter_mode, machine);
-        let deleted = self.client.delete_reference_asset("rewrite");
+        let rewrite = self.project.rewrite_in_box("rewrite", target, fields, rewriter_mode, machine);
+        let deleted = self.project.delete("rewrite");
         let rewrite = rewrite?;
         deleted?;
         Ok(RewriteOutcome { rewritten_prompt: rewrite.prompt, profile_id: rewrite.rewriter_label, rewrite_s: round3(rewrite.latency.as_secs_f64()) })
@@ -2424,7 +2351,6 @@ mod tests {
     /// nothing and saves nothing, never the raw prompt as that arm's. `cozy` here is a script that keeps the request it's given.
     #[test]
     fn a_rewritten_arm_runs_its_rewrite_or_fails() {
-        use crate::prompt_expander::tests::{LoopbackMockServer, MockHttpReq};
         use std::sync::Mutex;
 
         const REWRITTEN: &str = "Relight the mug in image 1 at dusk.";
@@ -2465,7 +2391,7 @@ esac
         // The mode it was asked for, and what it answers: by default a rewrite, as long as it has the picture.
         let (modes, note, staged) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None::<&str>)), Arc::new(Mutex::new(false)));
         let (modes_srv, note_srv) = (Arc::clone(&modes), Arc::clone(&note));
-        let calcifer = LoopbackMockServer::start(Arc::new(move |req: &MockHttpReq| {
+        let calcifer = LoopbackServer::start(Arc::new(move |req: &Asked| {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
             let mut staged = staged.lock().unwrap();
             let said = match (req.method.as_str(), req.target.as_str()) {
@@ -2513,6 +2439,61 @@ esac
         assert!(rewriter.rewrite(&model, &case, "qwen4", None, &cache).unwrap_err().to_string().contains("another order"));
     }
 
+    struct Asked {
+        method: String,
+        target: String,
+        body: Vec<u8>,
+    }
+
+    type Answers = Arc<dyn Fn(&Asked) -> (u16, &'static str, Vec<u8>) + Send + Sync>;
+
+    /// A Calcifer's side of HTTP: one answer for each connection.
+    struct LoopbackServer {
+        url: String,
+        stop: Arc<AtomicBool>,
+        serving: Option<JoinHandle<()>>,
+    }
+
+    impl LoopbackServer {
+        fn start(answers: Answers) -> Self {
+            use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            let serving = thread::spawn(move || {
+                for stream in listener.incoming().map_while(std::result::Result::ok) {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut reader = BufReader::new(stream);
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") && reader.read_until(b'\n', &mut head).is_ok_and(|n| n > 0) {}
+                    let head = String::from_utf8(head).unwrap();
+                    let mut words = head.split_whitespace().map(str::to_owned);
+                    let (Some(method), Some(target)) = (words.next(), words.next()) else { continue };
+                    let length = head.lines().filter_map(|line| line.split_once(':')).find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+                    let mut body = vec![0; length.map_or(0, |(_, length)| length.trim().parse().unwrap())];
+                    reader.read_exact(&mut body).unwrap();
+                    let (status, kind, said) = answers(&Asked { method, target, body });
+                    let head = format!("HTTP/1.1 {status} -\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", said.len());
+                    let mut stream = reader.into_inner();
+                    stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&said)).unwrap();
+                }
+            });
+            Self { url, stop, serving: Some(serving) }
+        }
+    }
+
+    impl Drop for LoopbackServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
+            let _ = self.serving.take().map(JoinHandle::join);
+        }
+    }
+
     fn synthetic_test_cases() -> Vec<PromptCase> {
         vec![
             PromptCase {
@@ -2534,6 +2515,7 @@ esac
                 expect_scene_change: false,
                 expected_text: Vec::new(),
                 expected_outputs: Vec::new(),
+                item: None,
             },
             PromptCase {
                 id: "poster".to_owned(),
@@ -2554,6 +2536,7 @@ esac
                 expect_scene_change: false,
                 expected_text: vec!["HELLO".to_owned()],
                 expected_outputs: Vec::new(),
+                item: None,
             },
             PromptCase {
                 id: "edit".to_owned(),
@@ -2574,6 +2557,7 @@ esac
                 expect_scene_change: true,
                 expected_text: Vec::new(),
                 expected_outputs: Vec::new(),
+                item: None,
             },
             PromptCase {
                 id: "multi_char".to_owned(),
@@ -2597,6 +2581,7 @@ esac
                 expect_scene_change: true,
                 expected_text: Vec::new(),
                 expected_outputs: Vec::new(),
+                item: None,
             },
             PromptCase {
                 id: "same_subject".to_owned(),
@@ -2617,6 +2602,7 @@ esac
                 expect_scene_change: true,
                 expected_text: Vec::new(),
                 expected_outputs: Vec::new(),
+                item: None,
             },
             PromptCase {
                 id: "h3_turbo_15s".to_owned(),
@@ -2637,6 +2623,7 @@ esac
                 expect_scene_change: false,
                 expected_text: Vec::new(),
                 expected_outputs: Vec::new(),
+                item: None,
             },
         ]
     }
@@ -2687,6 +2674,7 @@ esac
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
+            item: None,
         };
         let video_case = PromptCase {
             id: "upscale_video".to_owned(),
@@ -2712,6 +2700,7 @@ esac
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
+            item: None,
         };
 
         let expected_servable: Vec<String> = api::builtins::all()
@@ -3156,6 +3145,7 @@ esac
             expect_scene_change: false,
             expected_text: Vec::new(),
             expected_outputs: Vec::new(),
+            item: None,
         };
         for (alias, canonical, expected_target) in [
             ("relay-vsr", "relayvsr", "relayvsr/upscale"),

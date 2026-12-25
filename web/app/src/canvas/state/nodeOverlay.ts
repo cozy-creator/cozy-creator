@@ -50,6 +50,7 @@ export type OverlayEvent =
       readonly type: "user_overlay_patch"
       readonly patchId: number
       readonly row: Readonly<Partial<Asset>>
+      readonly adds?: number
       readonly baseRev: string | null
     }
   | {
@@ -86,6 +87,8 @@ export type OverlayEvent =
       readonly asset?: Asset
       readonly prevAssetEtag?: string | null
       readonly snapshotSeq: MutationSeq
+      /** When this very row was read. */
+      readonly rowSeq: MutationSeq
       readonly wholeSnapshotSeq: MutationSeq
       readonly oldNamePresent?: boolean
       readonly oldNameReusedByOther?: boolean
@@ -218,7 +221,7 @@ function applyWriteMutation(
       }
     }
     case "user_overlay_patch": {
-      const nextPatch: OverlayPatch = { id: event.patchId, row: event.row, seq: NOT_YET }
+      const nextPatch: OverlayPatch = { id: event.patchId, row: event.row, seq: NOT_YET, adds: event.adds }
       return {
         ...current,
         baseRev: current.baseRev ?? event.baseRev,
@@ -299,7 +302,9 @@ function reconcileWriteSnapshot(
     return { overlay: { kind: "idle" }, effects: [{ type: "remove_node", id }], dropRecord: true }
   }
   const asset = event.asset
-  const patches = w.patches.filter((p) => p.seq >= event.snapshotSeq)
+  const patches = w.patches.filter(
+    (p) => p.seq >= event.snapshotSeq || (p.adds !== undefined && p.seq >= event.rowSeq && !asset.prefixes?.some((held) => held.number === p.adds)),
+  )
   const maxPatchSeq = w.patches.reduce((max, p) => Math.max(max, p.seq), -1)
   const effectiveSeq = Math.max(w.seq, maxPatchSeq)
   const stale = effectiveSeq >= 0 && event.snapshotSeq <= effectiveSeq

@@ -10,7 +10,7 @@
 //!   canonical HF→GGUF key mapping, and failure rollback).
 //! - Lock-free residency telemetry atomics ([`ResidencyAtomics`]) and deterministic idle
 //!   reclamation (`WarmCacheReclaimGuard`, [`reclaim_idle_session`], `forget_project`,
-//!   `release_scratch`, `demote`, `reclaim_idle_with_vmm`).
+//!   `release_scratch`, `demote`, `reclaim_idle`).
 //! - Base [`SessionRequestHost`] builder and staged media registration.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero `cozy-runtime` dependency.
@@ -120,27 +120,15 @@ pub struct IdleReclaimReport {
     pub retired_arena_bytes: usize,
     /// Cached LLM prefix / device tensor bytes released from `DeviceTensorStore` (`before - after`).
     pub retired_tensor_bytes: usize,
-    /// VMM weight bytes unmapped synchronously via `Engine::reclaim_own_vmm_weights*`.
-    pub reclaimed_vmm_bytes: usize,
 }
 
 impl IdleReclaimReport {
-    /// Total bytes released across backend pinned/arena/tensor storage and VMM weight regions.
+    /// Total bytes released across backend pinned/arena/tensor storage.
     #[inline]
     pub const fn total_released_bytes(&self) -> usize {
         self.retired_pinned_bytes
             .saturating_add(self.retired_arena_bytes)
             .saturating_add(self.retired_tensor_bytes)
-            .saturating_add(self.reclaimed_vmm_bytes)
-    }
-
-    /// Bytes already physically unmapped outside `varena::PersistentPool` for direct crediting by
-    /// `varena::GpuMemoryManager` inside a `HookPriority::WarmCache` callback (`DeviceBuf` drops
-    /// enqueue stream-fenced `PersistentPool` retirements polled and credited by `varena` right
-    /// after the hook returns, matching `var-050` proportional reclaim).
-    #[inline]
-    pub const fn direct_varena_freed_bytes(&self) -> usize {
-        self.reclaimed_vmm_bytes
     }
 }
 
@@ -763,7 +751,7 @@ impl ExecHostCore {
 
     #[inline]
     pub fn has_mapped_gpu_weights(&self) -> bool {
-        self.resident_gpu_bytes() > 0 || self.engine.vmm_weight_vram_bytes() > 0
+        self.resident_gpu_bytes() > 0
     }
 
     /// Whether this host keeps anything in host RAM besides GPU residency (`cr-514`):
@@ -880,18 +868,17 @@ impl ExecHostCore {
         self.baked_cache.invalidate_source(self.store.source_id());
     }
 
-    /// Demote all resident GPU weights, ephemeral buffers, VMM weight pages, and pending
-    /// `PersistentPool` fences back to host RAM.
+    /// Demote all resident GPU weights, ephemeral buffers and pending `PersistentPool` fences
+    /// back to host RAM.
     pub fn demote(&mut self) {
         self.drain_all();
-        self.engine.release_ephemeral_buffers();
-        let _ = self.engine.reclaim_own_vmm_weights();
+        self.engine.trim_vram();
         let _ = self.engine.flush_pending_persistent_vram();
     }
 
-    /// Deterministically reclaim idle pinned weights, arena/scratch buffers, cached prefix
-    /// tensors, and VMM weights, returning the exact freed-byte breakdown.
-    pub fn reclaim_idle_with_vmm(&mut self, target_bytes: usize) -> IdleReclaimReport {
+    /// Deterministically reclaim idle pinned weights, arena/scratch buffers and cached prefix
+    /// tensors, returning the exact freed-byte breakdown.
+    pub fn reclaim_idle(&mut self, target_bytes: usize) -> IdleReclaimReport {
         if target_bytes == 0 {
             return IdleReclaimReport::default();
         }
@@ -899,7 +886,6 @@ impl ExecHostCore {
         let pinned_before = sess.backend().resident_pinned_bytes() as usize;
         let arena_before = sess.backend().idle_scratch_bytes();
         let tensors_before = sess.tensor_store().resident_tensor_bytes() as usize;
-        let vmm_before = self.engine.vmm_weight_vram_bytes() as usize;
         if pinned_before > 0 || arena_before > 0 || tensors_before > 0 {
             sess.reclaim_idle_storage(target_bytes);
         }
@@ -909,23 +895,11 @@ impl ExecHostCore {
         let retired_pinned_bytes = pinned_before.saturating_sub(pinned_after);
         let retired_arena_bytes = arena_before.saturating_sub(arena_after);
         let retired_tensor_bytes = tensors_before.saturating_sub(tensors_after);
-        let backend_retired = retired_pinned_bytes
-            .saturating_add(retired_arena_bytes)
-            .saturating_add(retired_tensor_bytes);
-        let reclaimed_vmm_bytes = if vmm_before == 0 {
-            0
-        } else if target_bytes == usize::MAX {
-            self.engine.reclaim_own_vmm_weights()
-        } else {
-            self.engine
-                .reclaim_own_vmm_weights_up_to(target_bytes.saturating_sub(backend_retired))
-        };
         self.residency.sync_from_session(&sess);
         IdleReclaimReport {
             retired_pinned_bytes,
             retired_arena_bytes,
             retired_tensor_bytes,
-            reclaimed_vmm_bytes,
         }
     }
 

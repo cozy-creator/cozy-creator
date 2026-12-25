@@ -131,7 +131,7 @@ impl Written {
 
     /// What `snapshot` kept.
     pub(crate) fn of_snapshot(json: &str) -> Result<Self, Error> {
-        serde_json::from_str(json).map_err(|e| Error::new(Kind::Internal, "snapshot_unreadable", format!("a render's snapshot of the project: {e}")))
+        serde_json::from_str(json).map_err(|e| Error::new(Kind::Internal, "snapshot_unreadable", format!("a render's snapshot of the project: {}", super::unparsed(&e))))
     }
 
     /// Box `name`'s fields set, a null cleared, and what was said doing so. Setting what it holds changes nothing. A text is kept with

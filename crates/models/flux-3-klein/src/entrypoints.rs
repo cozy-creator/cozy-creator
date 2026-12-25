@@ -1,6 +1,6 @@
 //! Pure typed `#[entrypoint]` + `req.sample` implementation of FLUX.3 Image Klein (`_/flux.3-klein`):
-//! ZERO raw request JSON, ZERO double-parsing, ZERO `resolved_slot_configs` round-trip, ZERO
-//! `ModelPlugin`/`ModelSession`, and ONE immutable resolved layout shared by admission & execution
+//! ZERO raw request JSON, ZERO double-parsing, ZERO `resolved_slot_configs` round-trip,
+//! and ONE immutable resolved layout shared by admission & execution
 //! (`Owner decision 2026-12-22`, `cr-455`, `GEMINI-NEXT-11` §6).
 
 #![forbid(unsafe_code)]

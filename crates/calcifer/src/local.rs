@@ -64,6 +64,8 @@ pub(crate) struct Local {
     /// before `self.hosted` is populated), so `external_running()` never misclassifies our own
     /// in-flight boot as an external `cozy machine serve`.
     booting: AtomicBool,
+    /// What it downloads for its graphics card and how far that is, while it does (`InProcessHost::boot_local_telling`).
+    pub(crate) downloads: tokio::sync::watch::Sender<Option<String>>,
     /// Live or shutting-down in-process Engine host. Remains populated until `host.shutdown()`
     /// finishes releasing `agent.lock`, so `external_running()` never misclassifies our own
     /// shutting-down host as an external `cozy machine serve`.
@@ -95,6 +97,7 @@ impl Local {
             starting: tokio::sync::Mutex::new(()),
             next_generation: AtomicU64::new(1),
             booting: AtomicBool::new(false),
+            downloads: tokio::sync::watch::Sender::new(None),
             hosted: Mutex::default(),
         }
     }
@@ -326,6 +329,7 @@ impl Local {
         &self,
         key: PathBuf,
         make_hooks: impl FnOnce(u64) -> (Arc<dyn Fn(i32) + Send + Sync>, Arc<dyn Fn() + Send + Sync>),
+        downloads: Arc<dyn Fn(Option<String>) + Send + Sync>,
     ) -> Result<StartedLocal, Error> {
         // Finish tearing down any previously idle-stopped host first so its `agent.lock` is
         // cleanly released before checking `external_running()` or booting a new host.
@@ -371,7 +375,7 @@ impl Local {
             false => None,
         };
         let began = Instant::now();
-        let host = InProcessHost::boot_local(LocalBootOptions {
+        let host = InProcessHost::boot_local_telling(LocalBootOptions {
             home: self.home.clone(),
             config: self.effective_config(),
             actor_public_key,
@@ -379,7 +383,7 @@ impl Local {
             enable_remote_listener: true,
             on_restart: Some(on_restart),
             on_idle_stop: Some(on_idle_stop),
-        })
+        }, downloads)
         .await
         .map_err(|e| failed(e.to_string()))?;
         info!(
@@ -595,6 +599,14 @@ mod tests {
 
         let calcifer = Calcifer::open(&home.calcifer()).unwrap();
         let machines = Machines::start(calcifer.clone(), home.clone(), dir.path(), &cfg);
+
+        // Before it ever ran, its row says what it downloads for its graphics card, as long as it does.
+        let words = "downloading NVIDIA's libraries, 312 of 858 MB, because libcudnn_engines_tensor_ir.so.9 is missing here";
+        machines.local.downloads.send_replace(Some(words.into()));
+        let starting = machines.show("local").await.unwrap();
+        assert_eq!((starting.state, starting.boot.as_deref()), (api::calcifer::MachineState::Booting, Some(words)));
+        machines.local.downloads.send_replace(None);
+        assert_eq!(machines.show("local").await.unwrap().boot, None);
 
         // Boot `local` directly inside Calcifer with zero child process and zero loopback HTTP.
         machines.local_up().await.unwrap();

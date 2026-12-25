@@ -656,6 +656,11 @@ fn db_file(dir: &FsPath) -> Option<(u64, u64)> {
     }
 }
 
+/// What kind of piece of a record can't be read, and where it is.
+pub(crate) fn unparsed(error: &serde_json::Error) -> String {
+    format!("{:?} at line {}, column {}", error.classify(), error.line(), error.column())
+}
+
 /// Where a run of the project in `dir` lands its outputs.
 pub(crate) fn landing(dir: &FsPath) -> PathBuf {
     vault::logical(dir).join(folder::RUNS)
@@ -1988,18 +1993,37 @@ fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Result<PathBu
     let written = if starter { format::starter() } else { written::Written::default() };
     let canonical = platform::durable::canonical(dir).map_err(io)?;
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
-    new_database(&canonical, &id, &name, written)?;
+    // Its code and key are in it from its first moment. The index has them first, and keeps a folder that's changing.
+    let _changing = vault::Converting::begin(&canonical);
+    new_database_with(&canonical, written, |conn, part| {
+        identify_with(api, &canonical, Some((id, name)), None, vec![], false, |keep| match keep {
+            Keep::Identity { id, name, code } => db::set_identity(conn, part, id, name, Some(code)),
+            Keep::Key { key, fresh } => db::set_key(conn, part, key, fresh),
+        }).map(drop)
+    })?;
     crate::events::project_changed(&canonical);
     Ok(canonical)
 }
 
-fn new_database(dir: &FsPath, id: &str, name: &str, mut written: written::Written) -> Result<(), Error> {
+fn new_database(dir: &FsPath, id: &str, name: &str, written: written::Written) -> Result<(), Error> {
+    new_database_with(dir, written, |conn, part| db::set_identity(conn, part, id, name, None))
+}
+
+/// A project.db made whole under another name, with what `identified` writes, flushed once, then named.
+fn new_database_with(dir: &FsPath, mut written: written::Written, identified: impl FnOnce(&mut rusqlite::Connection, &FsPath) -> Result<(), Error>) -> Result<(), Error> {
     written.stamp_vocab();
     let part = dir.join(format!("{}.new", db::DB));
     let creation=keyed::claimed();
-    db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[],creation.as_ref())?;
-    db::set_identity(&mut db::open(&part)?, &part, id, name, None)?;
-    std::fs::rename(&part, dir.join(db::DB)).map_err(|e| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display())))?;
+    let io = |e: std::io::Error| Error::new(Kind::Unavailable, "project_io", format!("Cozy couldn't set up a project in {}: {e}.", dir.display()));
+    let made = db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[], creation.as_ref())
+        .and_then(|mut conn| identified(&mut conn, &part).and_then(|()| db::whole(conn, &part)))
+        .and_then(|()| std::fs::rename(&part, dir.join(db::DB)).map_err(io));
+    // One that couldn't be finished goes, so the folder can be tried again. One that was there before isn't this one's to remove.
+    made.inspect_err(|error| if error.code != "project_db_exists" {
+        for end in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(dir.join(format!("{}.new{end}", db::DB)));
+        }
+    })?;
     platform::durable::sync_dir(dir).map_err(|e| Error::new(Kind::Unavailable, "project_io", e.to_string()))
 }
 
@@ -2319,7 +2343,7 @@ fn heard_of(api: &Arc<Api>, with: &str, dir: &FsPath) -> Option<Arc<Package>> {
         tokio::spawn(async move {
             let found = match local {
                 true => Host::new(&api).described(&with, &dir).await,
-                false => Host::new(&api).published("", &with, None).await,
+                false => Host::new(&api).published("", &with, &[]).await,
             };
             if let Ok(package) = found {
                 api.projects.heard.lock().expect("heard lock").entry(key).or_default().package = Some(Arc::new(package));
@@ -2829,10 +2853,10 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Refused while a run that only what's unread of the walk may know of is going, or its file has yet to land.
-fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
+/// What's unread of the walk. Refused while a run that only that may know of is going, or its file has yet to land.
+fn kept_landed(api: &Api, project: &Project) -> Result<Vec<Value>, Refusal> {
     let walk = project.folder.walk_now().map_err(Refusal)?;
-    if walk.unread.is_empty() { return Ok(()); }
+    if walk.unread.is_empty() { return Ok(vec![]); }
     let store = api.calcifer.project_store(&project.id)?;
     // In this order: a run owes its files here before it settles.
     let going = store.unsettled()?.into_iter().chain(store.exports_owed()?.into_iter().map(|(id, _)| id));
@@ -2843,7 +2867,7 @@ fn kept_landed(api: &Api, project: &Project) -> Result<(), Refusal> {
         let said = format!("Run {run} started before Cozy lost its record of what was rendering, and what it makes isn't here yet. Wait for it to finish, or cancel it.");
         return Err(Refusal(Error::new(Kind::Conflict, "project_busy", said).next(format!("cozy run watch {run}"))));
     }
-    Ok(())
+    Ok(walk.unread.clone())
 }
 
 /// `DELETE /v1/projects/{id}/warnings/{warning}`: its person has seen it. No file goes with it.
@@ -2853,8 +2877,8 @@ async fn dismiss(State(api): State<Arc<Api>>, Path((id, warning)): Path<(String,
         return Err(Refusal(Error::new(Kind::NotFound, "warning_unknown", "This project has no such warning to dismiss.")));
     }
     blocking(|| {
-        kept_landed(&api, &project)?;
-        project.folder.dismiss_unread().map_err(Refusal)
+        let landed = kept_landed(&api, &project)?;
+        project.folder.dismiss_unread(&landed).map_err(Refusal)
     })?;
     Ok(Json(json!({})))
 }
@@ -4032,7 +4056,7 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
         for (key, pending) in &mut walk.pending {
             if pending.run > 0 && wanted(&pending.asset, pending.job_of(key)) {
                 // The worker may have settled while Calcifer still owes local assembly.
-                if pending.take.as_ref().is_some_and(|take| take.video_span.is_some()) {
+                if pending.interval().is_some() {
                     pending.stopped = true;
                 }
                 running.push(pending.run);
@@ -4718,11 +4742,7 @@ fn predicted(renderer: &Renderer, made: &Map<String, Value>, request: Option<Val
     let called = renderer.target();
     let mut choices = Choices::new(&called, &renderer.function, &renderer.slots, renderer.call_slots());
     choices.take(&mut payload)?;
-    let mut chosen = choices.into_choices();
-    if let Some(builtin) = renderer.builtin_override {
-        crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
-    }
-    let models = choices::wire(&chosen)?;
+    let models = choices::wire(&choices.into_choices())?;
     let payload = v1::Json::parse(Value::Object(payload).to_string()).map_err(|e| Error::new(Kind::Internal, "payload", e.to_string()))?;
     Ok(v1::RunSpec { kind: v1::RunKind::Call, source: Some(source), entrypoint: renderer.function.clone(), payload: Some(payload), models, ..Default::default() })
 }
@@ -5127,8 +5147,8 @@ impl Walk {
         }
     }
 
-    /// Build `v1::Source::Release` for `renderer`, staging locally installed `.wasm`, embedded
-    /// built-in, or locally cached Hub built-in cards so Engine can run completely offline.
+    /// Build `v1::Source::Release` for `renderer`, staging a locally installed `.wasm` so Engine
+    /// can run completely offline.
     fn release_source(
         &self,
         hub: &str,
@@ -5146,36 +5166,11 @@ impl Walk {
                 card: card_digest,
             }));
         }
-        if let Some(builtin) = renderer.builtin_card {
-            let (card_digest, card_input) = crate::runs::target::stage_builtin_card(builtin)?;
-            staged.push(card_input);
-            return Ok(v1::Source::Release(v1::Release {
-                package: renderer.package.clone(),
-                release: renderer.release.clone(),
-                digest: String::new(),
-                card: card_digest,
-            }));
-        }
-        let pinned = self.pinned(hub, renderer)?;
-        let mut card_digest = String::new();
-        if let Some(builtin) = api::builtins::find(&renderer.package) {
-            let hub_origin = crate::runs::hub(&host_api, hub);
-            let root = host_api.machines.hubs.home().root();
-            if let Some(cached) =
-                api::hub::cards::kept(root, &hub_origin, builtin.package, &renderer.release)
-                && !cached.has_wasm_artifact()
-                && (pinned.is_empty() || cached.digest().unwrap_or_default() == pinned)
-            {
-                let (digest, card_input) = crate::runs::target::stage_release_card(&cached)?;
-                staged.push(card_input);
-                card_digest = digest;
-            }
-        }
         Ok(v1::Source::Release(v1::Release {
             package: renderer.package.clone(),
             release: renderer.release.clone(),
-            digest: pinned,
-            card: card_digest,
+            digest: self.pinned(hub, renderer)?,
+            card: String::new(),
         }))
     }
 
@@ -7337,11 +7332,7 @@ impl Walk {
             message: format!("{name}: {replaced}"),
         }));
         warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
-        let mut chosen = choices.into_choices();
-        if let Some(builtin) = renderer.builtin_override {
-            crate::runs::apply_builtin_default_overrides(builtin, &renderer.function, &renderer.slots, &mut chosen);
-        }
-        let models = choices::wire(&chosen).map_err(named)?;
+        let models = choices::wire(&choices.into_choices()).map_err(named)?;
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
         let (mut inputs, mut staged, mut held, mut holder) = (vec![], vec![], vec![], None);
@@ -7605,7 +7596,7 @@ impl Walk {
         let landed = async {
             let Some(run) = self.host.sent(&key)? else { return Ok(None) };
             let interval = self.folder().walk_now()?.pending.get(&key)
-                .and_then(|pending| pending.take.as_ref()).is_some_and(|take| take.video_span.is_some());
+                .is_some_and(|pending| pending.interval().is_some());
             // A generated interval is intermediate footage. Only the locally assembled
             // movie may become a take or be used by a downstream request.
             let ended = if interval { self.host.wait(&run.id).await? } else { self.host.ended(&run.id).await? };
@@ -7786,7 +7777,7 @@ impl Walk {
         // Every file the run saved, by its output's name (a list's items as `<name>-<n>`).
         let (mut saved, mut stayed, mut coming, mut away) = (Files::new(), Files::new(), false, vec![]);
         let mut metadata = folder::Metadata::new();
-        let interval = pending.take.as_ref().and_then(|t| t.video_span.as_deref());
+        let interval = pending.interval();
         if let Some(span) = interval {
             if pending.stopped || run.cancel_requested {
                 return Err(Error::new(Kind::Validation, CANCELED, "The interval render was canceled before assembly."));
