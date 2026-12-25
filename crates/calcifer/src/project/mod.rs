@@ -847,8 +847,8 @@ const LOCKED: &str = "locked-";
 /// The project the index knows by `text`, its id, public code or its name (in any case). A locked one by its keybag's (`as_named`).
 fn known(api: &Api, text: &str) -> Result<crate::state::KnownProject, Error> {
     let mut indexed: Vec<_> = indexed(api)?.into_iter().map(as_named).collect();
-    // Copies of an encrypted project share its id and code: they name the one that's unlocked.
-    indexed.sort_by_key(|entry| !vault::unlocked(&entry.path));
+    // Copies of an encrypted project share its id and code, also with one that was decrypted: they name the one that can be read.
+    indexed.sort_by_key(|entry| vault::locked_now(&entry.path));
     if let Some(at) = indexed.iter().position(|entry| entry.id == text) {
         return Ok(indexed.swap_remove(at));
     }
