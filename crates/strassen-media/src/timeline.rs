@@ -52,6 +52,10 @@ pub struct Timeline {
 impl Timeline {
     /// Validate the editable rows without opening media, running models or changing the draft.
     pub fn validate(&self) -> Result<()> {
+        self.ordered().map(drop)
+    }
+
+    fn ordered(&self) -> Result<Vec<(usize, &Span)>> {
         let invalid = |why: &str| MediaError::Config(why.to_owned());
         let limit = i32::MAX as u32;
         if self.version != 1 {
@@ -85,10 +89,10 @@ impl Timeline {
             }
         }
         let mut ids = BTreeSet::new();
-        let mut spans: Vec<_> = self.generate.iter().collect();
-        spans.sort_unstable_by_key(|s| s.start);
+        let mut spans: Vec<_> = self.generate.iter().enumerate().collect();
+        spans.sort_unstable_by_key(|(_, s)| s.start);
         let mut cursor = 0;
-        for span in spans {
+        for &(_, span) in &spans {
             if span.id.trim().is_empty() || !ids.insert(&span.id) {
                 return Err(invalid(
                     "Every Generate span needs a distinct, nonempty ID.",
@@ -101,6 +105,9 @@ impl Timeline {
             }
             cursor = span.end;
         }
-        Ok(())
+        Ok(spans)
     }
 }
+
+mod windows;
+pub use windows::{Kind, Plan, Window};
