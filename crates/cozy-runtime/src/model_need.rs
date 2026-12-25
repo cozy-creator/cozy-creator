@@ -21,6 +21,10 @@ use tensorfs::store::{Error as StoreError, ObjectFetcher, Result as StoreResult}
 /// Frame-level writer sink shared between the main command loop and `IpcObjectFetcher`.
 pub(crate) trait FrameSink: Send + Sync {
     fn send_frame(&self, value: &Value) -> io::Result<()>;
+    /// Sends a frame and, before any other, the shared memory it announces.
+    fn send_frame_with_slab(&self, _value: &Value, _slab: &SharedSlabRo) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this stream carries no shared memory"))
+    }
     /// Write pre-framed length-prefixed wire bytes atomically under the shared stream lock.
     fn write_raw_framed(&self, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() >= 4 {
@@ -78,12 +82,17 @@ impl Write for FrameSinkWriter {
 /// concurrent read-through `ModelNeed` requests never interleave bytes on the wire.
 pub(crate) struct SharedWriter<W> {
     inner: Arc<Mutex<W>>,
+    send_slab: Option<SendSlab<W>>,
 }
+
+/// Sends shared memory over a stream that can carry it (`platform::shm::send_slab_fd`).
+pub(crate) type SendSlab<W> = fn(&W, &SharedSlabRo) -> io::Result<()>;
 
 impl<W> Clone for SharedWriter<W> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            send_slab: self.send_slab,
         }
     }
 }
@@ -92,7 +101,13 @@ impl<W: Write + Send + 'static> SharedWriter<W> {
     pub(crate) fn new(writer: W) -> Self {
         Self {
             inner: Arc::new(Mutex::new(writer)),
+            send_slab: None,
         }
+    }
+
+    pub(crate) fn with_slabs(mut self, send_slab: Option<SendSlab<W>>) -> Self {
+        self.send_slab = send_slab;
+        self
     }
 
     pub(crate) fn frame_sink(&self) -> Arc<dyn FrameSink> {
@@ -104,6 +119,14 @@ impl<W: Write + Send> FrameSink for SharedWriter<W> {
     fn send_frame(&self, value: &Value) -> io::Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         write_frame(&mut *guard, value)
+    }
+
+    fn send_frame_with_slab(&self, value: &Value, slab: &SharedSlabRo) -> io::Result<()> {
+        let send_slab = self.send_slab.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "this stream carries no shared memory"))?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        write_frame(&mut *guard, value)?;
+        guard.flush()?;
+        send_slab(&guard, slab)
     }
 
     fn write_raw_framed(&self, bytes: &[u8]) -> io::Result<()> {

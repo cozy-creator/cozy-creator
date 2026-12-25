@@ -216,6 +216,12 @@ mod sys {
             if err.kind() != io::ErrorKind::Interrupted { return Err(Error::os("ftruncate shared slab")(err)); }
         }
         let mapping = mmap_fd(&fd, len, libc::PROT_READ | libc::PROT_WRITE)?;
+        // A program that another thread starts would hold a copy of the mapping until it runs, and sealing would fail (`EBUSY`).
+        // SAFETY: `mapping` is live and `len` bytes long.
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::madvise(mapping.ptr.as_ptr().cast(), len, libc::MADV_DONTFORK) } < 0 {
+            return Err(Error::os("keep shared slab from children")(io::Error::last_os_error()));
+        }
         Ok((fd, mapping))
     }
 
@@ -334,6 +340,22 @@ mod tests {
 
     const FOUR_MIB: usize = 4 * 1024 * 1024;
     fn pattern_byte(i: usize) -> u8 { ((i.wrapping_mul(131)) ^ (i >> 8) ^ (i >> 16) ^ 0x5A) as u8 }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slab_is_sealed_while_a_program_starts() {
+        use std::os::unix::process::CommandExt;
+        let slab = SharedSlab::create("cozy-seal-fork", 4096).unwrap();
+        let (forked, child) = std::sync::mpsc::channel();
+        let (mut said, says) = std::io::pipe().unwrap();
+        let mut program = std::process::Command::new("true");
+        // SAFETY: only calls that are safe between fork and exec.
+        unsafe { program.pre_exec(move || { (&says).write_all(b"x")?; libc::usleep(500_000); Ok(()) }) };
+        std::thread::spawn(move || forked.send(program.status()).unwrap());
+        said.read_exact(&mut [0]).unwrap();
+        slab.seal().unwrap();
+        assert!(child.recv().unwrap().unwrap().success());
+    }
 
     #[test]
     fn shared_slab_4mib_seal_ipc_roundtrip_and_drop() {
